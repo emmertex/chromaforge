@@ -491,6 +491,7 @@
   "{name}: {e}": "{name}: {e}",
   "{n} JPEG files": "JPEG ფაილები: {n}",
   "{n} JPEGs in {dir}": "{n} JPEG: {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "გამოტოვებულია ლოკალური ფოტო: {n}{:.0}. კოლექციებში მხოლოდ კატალოგის ფოტოებია (ჯერ შემოიტანეთ)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "{n} მონიშნული, როგორც ერთი ფირი",
   "{n} Selected, Each on Its Own": "{n} მონიშნული, თითოეული ცალ-ცალკე",

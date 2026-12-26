@@ -419,6 +419,7 @@
   "{name}: click to open this photo": "{name}：按一下以開啟此相片",
   "{name}: {e}": "{name}：{e}",
   "{n} JPEGs in {dir}": "{dir} 中的 {n} 個 JPEG",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "已略過 {n} 張本機照片{0:.0}：集合只能收錄目錄中的照片（請先匯入）",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "將 {n} 張選取的照片視為整卷",
   "{n} Selected, Each on Its Own": "{n} 張選取的照片，各自處理",

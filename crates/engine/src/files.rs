@@ -3193,7 +3193,7 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
 /// TIFF-based raw (CR2, NEF, ARW, DNG, ORF…) is read without the inside of its image data
 /// ([`crate::sparse_read`]) and not hashed (its bytes are not the file's). Anything else, or a raw whose directories
 /// don't parse or whose sparse read the probe refuses, is read whole by the full probe, and keeps the hashes that read
-/// gave: an import or Add to My Photos then need not read it again. An import reads a browsed file that has no
+/// gave: an import then need not read it again. An import reads a browsed file that has no
 /// hashes again with the full probe, so what joins the library carries its hashes.
 pub fn fs_browse_probe() -> FileProbe {
     let (_, full) = fs_hooks();

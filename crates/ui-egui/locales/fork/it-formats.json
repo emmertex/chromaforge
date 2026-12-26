@@ -430,6 +430,7 @@
   "{name}: click to open this photo": "{name}: fai clic per aprire questa foto",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "{n} JPEG in {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "Foto locali saltate: {n}{0:.0}; le raccolte contengono foto del catalogo (prima importale)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "{n} selezionate come rullino",
   "{n} Selected, Each on Its Own": "{n} selezionate, ognuna a sé",

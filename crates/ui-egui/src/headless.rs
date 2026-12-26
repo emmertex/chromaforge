@@ -4287,7 +4287,7 @@ mod tests {
     }
 
     /// Local: a folder's photos show without joining the library; the breadcrumb, Include
-    /// subfolders and Add to My Photos work from the grid header.
+    /// subfolders work from the grid header, which offers no way of adding the photos but Import.
     #[test]
     fn browse_a_local_folder() {
         let dir = lcc_testkit::TempDir::new("lc-ui-browse");
@@ -4330,9 +4330,8 @@ mod tests {
         assert_eq!(h.request("ui.clickWidget", json!({"id": "check:includeSubfolders"}), t)["ok"], true);
         h.settle(SETTLE);
         assert_eq!(h.app.session.visible_cloned().len(), 2);
-        assert_eq!(h.request("ui.clickWidget", json!({"id": "button:addToLibrary"}), t)["ok"], true);
-        h.settle(SETTLE);
-        assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before + 2);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:addToLibrary"), "no Add button in the header");
+        assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before, "browsing adds nothing");
         // Truncated ancestors remain clickable and still open the original, unabridged path.
         let inner = dir.join("inner");
         h.request("engine.execute", json!({"command": "library.browse", "params": {"path": inner.to_string_lossy()}}), t);

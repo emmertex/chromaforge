@@ -742,9 +742,6 @@ pub struct Session {
     /// The camera profile each camera body starts with (`profile_bodies::key` → `dcp:…`, `cal:…` or `lc`),
     /// applied to that body's raws at import ([`profile_bodies`]).
     pub body_profiles: std::collections::BTreeMap<String, String>,
-    /// The Import panel's camera profile choice as it stands (Automatic / one for all / per body):
-    /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
-    pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
     pub(crate) file_serials: profile_bodies::FileSerials,
     /// Browsed photos as they render with their body's camera profile ([`Session::rendered_photo`]).
@@ -1217,7 +1214,6 @@ impl Session {
             profile_hidden: Vec::new(),
             profile_edits: Default::default(),
             body_profiles: Default::default(),
-            import_profile_choice: Default::default(),
             file_serials: Default::default(),
             browse_renders: Default::default(),
             app_store: None,

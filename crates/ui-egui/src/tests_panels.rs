@@ -1988,11 +1988,10 @@ fn recognise_faces_stays_off_until_a_model_is_chosen() {
 }
 
 /// Issue #684: albums hold library photos. For a browsed (Local) photo the grid's right-click
-/// Add to Album is off, Photo ▸ Add to Album says to Add to My Photos first with its entries off,
-/// and a drop onto an album row is refused with that hint; once the photo is in My Photos all
-/// three work.
+/// Add to Album is off, Photo ▸ Add to Album has its entries off, and a drop onto an album row is
+/// refused with the hint to import; once the photo is imported all three work.
 #[test]
-fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
+fn local_photos_cannot_be_added_to_albums_until_they_are_imported() {
     let dir = lcc_testkit::TempDir::new("lc-ui-albums-local");
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     // (dragging browsed photos onto the library's albums: Cull before import off)
@@ -2032,7 +2031,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
 
-    // Photo ▸ Add to Album: the hint item first (off), the album and New Album… off
+    // Photo ▸ Add to Album: the album and New Album… off, and no item of its own for joining the library
     let add_to_album = |app: &LccApp| -> Vec<crate::menubar::MenuNode> {
         let bar = crate::menubar::menu_bar(app);
         let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
@@ -2051,7 +2050,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
         })
     };
     let nodes = add_to_album(&h.app);
-    assert!(matches!(nodes.first(), Some(crate::menubar::MenuNode::Item { id, enabled: false, .. }) if id == "photo.addToLibrary"), "{nodes:?}");
+    assert_eq!(enabled_of(&nodes, "photo.addToLibrary"), None, "{nodes:?}");
     assert_eq!(enabled_of(&nodes, "album.addPhotos"), Some(false), "{nodes:?}");
     assert_eq!(enabled_of(&nodes, "dialog.newAlbum"), Some(false), "{nodes:?}");
 
@@ -2063,17 +2062,16 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     assert!(h.app.session.catalog.album(album_id).unwrap().photos.is_empty(), "nothing invisible was added");
     assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
     let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
-    assert!(toast.contains("Add to My Photos first"), "{toast:?}");
+    assert!(toast.contains("import these first"), "{toast:?}");
 
-    // in My Photos: the menu entries come on, the submenu opens, and the album takes the photo
-    h.app.run("photo.addToLibrary", json!({"ids": [local.0]})).unwrap();
+    // imported: the menu entries come on, the submenu opens, and the album takes the photo
+    h.app.session.execute("library.import", &json!({"paths": [dir.join("a.png").to_string_lossy()]})).unwrap();
     // the photo joined the library, so the quick filter's not-imported view would leave it out:
     // Show All keeps it in the folder view for the rest of the test
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy(), "show": "all"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let nodes = add_to_album(&h.app);
-    assert!(!matches!(nodes.first(), Some(crate::menubar::MenuNode::Item { id, .. }) if id == "photo.addToLibrary"), "{nodes:?}");
     assert_eq!(enabled_of(&nodes, "album.addPhotos"), Some(true), "{nodes:?}");
     assert_eq!(enabled_of(&nodes, "dialog.newAlbum"), Some(true), "{nodes:?}");
     let thumb = widget(&h, &format!("thumb:{}", local.0));
@@ -2090,6 +2088,23 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     h.step();
     h.step();
     assert_eq!(h.app.session.catalog.album(album_id).unwrap().photos, vec![local]);
+
+    // a drop of an imported and a browsed photo takes the first and says how the other gets in
+    std::fs::write(dir.join("b.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy(), "show": "all"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let both = h.app.session.visible_cloned();
+    assert_eq!(both.len(), 2, "{both:?}");
+    h.app.session.selection = lcc_engine::Selection { ids: both.to_vec(), active: Some(local) };
+    h.step();
+    let thumb = widget(&h, &format!("thumb:{}", local.0));
+    let row = widget(&h, &format!("source:album:{album}"));
+    let r = h.request("ui.drag", json!({"x": thumb.center().x, "y": thumb.center().y, "toX": row.center().x, "toY": row.center().y, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(toast.contains("1 Local photo skipped") && toast.contains("(import them first)"), "{toast:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3319,4 +3334,14 @@ fn show_in_folders_from_develop_opens_the_folders_row() {
     h.settle(SETTLE);
     h.step();
     assert!(has(&h, "source:libfolder:/pics/trip"), "the folder's row is opened");
+}
+
+/// An album command that skipped browsed photos says how many, and how they get in.
+#[test]
+fn the_skipped_local_photos_message_says_to_import_them() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let ctx = h.view.ctx.clone();
+    crate::panels::grid::toast_skipped(&mut h.app, &ctx, &json!({"skipped": 2}));
+    let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert_eq!(toast, "2 Local photos skipped: collections hold catalog photos (import them first)");
 }

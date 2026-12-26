@@ -429,6 +429,7 @@
   "{name}: click to open this photo": "{name}: klikněte pro otevření této fotky",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "{n} JPEGů ve složce {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "Přeskočené místní fotografie: {n}{:.0}; kolekce obsahují fotografie z katalogu (nejprve je importujte)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "Vybrané ({n}) jako jeden film",
   "{n} Selected, Each on Its Own": "Vybrané ({n}), každá zvlášť",

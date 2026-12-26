@@ -1350,7 +1350,7 @@ fn drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, a: &A
                 if skipped > 0 {
                     msg.push_str(" · ");
                     msg.push_str(&crate::i18n::tr_format!(
-                        "{n} Local photo{} skipped: collections hold catalog photos (Add to My Photos first)",
+                        "{n} Local photo{} skipped: collections hold catalog photos (import them first)",
                         if skipped == 1 { "" } else { "s" },
                         n = skipped
                     ));
@@ -1793,7 +1793,7 @@ fn folder_drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response
     let refused = if !n.selectable {
         Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
     } else if photos.iter().any(|p| p.local) {
-        Some(crate::i18n::tr("Local photos aren't in the catalog yet: Add to My Photos first, then move them"))
+        Some(crate::i18n::tr("Local photos aren't in the catalog yet: import them first, then move them"))
     } else {
         None
     };
@@ -2185,7 +2185,6 @@ pub(crate) enum FolderRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FolderItem {
     ImportHere,
-    AddToMyPhotos,
     AddNew,
     Synchronize,
     ScanFaces,
@@ -2228,9 +2227,7 @@ pub(crate) fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderIt
             &[Reveal, CopyPath],
             &[RemoveDisk],
         ],
-        FolderRow::Local { .. } => {
-            &[&[AddToMyPhotos, Synchronize, ScanFaces], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]]
-        }
+        FolderRow::Local { .. } => &[&[Synchronize, ScanFaces], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]],
     }
 }
 
@@ -2323,19 +2320,6 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             if r.clicked() {
                 // the folder picker, then the Import review copying into this folder
                 if let Err(e) = app.run("file.addFolder", json!({"destination": path})) {
-                    app.toast_error(ui.ctx(), e);
-                }
-                ui.close();
-            }
-        }
-        FolderItem::AddToMyPhotos => {
-            let r = ui
-                .add_enabled(crate::import::can_open(app), egui::Button::new(crate::i18n::tr("Add to My Photos…")))
-                .on_hover_text(crate::i18n::tr("Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched"))
-                .on_disabled_hover_text(crate::i18n::tr("An import is running"));
-            register(ui.ctx(), "folderAddToMyPhotos", r.rect);
-            if r.clicked() {
-                if let Err(e) = app.run("file.addFolder", json!({"path": path})) {
                     app.toast_error(ui.ctx(), e);
                 }
                 ui.close();

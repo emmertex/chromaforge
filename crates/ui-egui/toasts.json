@@ -1753,10 +1753,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#8",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
    "class": "failure"
   },

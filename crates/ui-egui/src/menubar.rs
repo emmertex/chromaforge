@@ -175,7 +175,6 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "app.showInFinder",
             "app.showInFolders",
             "photo.reload",
-            "photo.addToLibrary",
             "---",
             "photo.duplicate",
             "photo.convertToDng",
@@ -1060,13 +1059,9 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Add to Collection" => {
             let targets = app.session.selected();
             let sel = !targets.is_empty();
-            // albums hold library photos (issue #684): a Local-only selection is told what to do first
+            // albums hold library photos (issue #684): a Local-only selection has the entries off
             let local_only = crate::panels::grid::local_only(app, &targets);
             let mut v: Vec<MenuNode> = vec![];
-            if local_only {
-                v.push(item("photo.addToLibrary", Value::Null, crate::i18n::tr("Add to My Photos First"), None, false, None));
-                v.push(MenuNode::Separator);
-            }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
             albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();

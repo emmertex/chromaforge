@@ -205,7 +205,7 @@ fn local_photos_are_refused_with_the_reason() {
     assert_eq!(hint(&h).as_deref(), Some("Can't be moved here"));
     release(&mut h, target.center());
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "stays");
-    assert!(toast(&h).contains("Add to My Photos"), "{}", toast(&h));
+    assert!(toast(&h).contains("import them first"), "{}", toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -559,14 +559,25 @@ fn import_to_this_folder_does_nothing_when_the_picker_is_cancelled_and_needs_a_p
 }
 
 #[test]
-fn add_to_my_photos_reviews_a_local_folders_browsed_photos() {
+fn importing_a_local_folder_reviews_its_browsed_photos() {
     let (root, trip, _home) = folders("menu-add-local");
     write_png(&trip.join("dunes.png"), [210, 180, 90]);
     let mut h = app(&[(trip.join("beach.png"), true), (trip.join("dunes.png"), true)]);
     let place = trip.to_string_lossy().to_string();
     h.app.run("local.addRoot", json!({"path": place})).unwrap();
     assert!(h.step_until(std::time::Duration::from_secs(60), |h| widget(h, &format!("source:local:{place}")).is_some()));
-    menu_click(&mut h, &format!("source:local:{place}"), "folderAddToMyPhotos");
+    // the Local folder's menu has no entry of its own for this: Import is the way
+    let at = widget(&h, &format!("source:local:{place}")).expect("the Local row").center();
+    let t = std::time::Duration::from_secs(10);
+    assert_eq!(h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), t)["ok"], true);
+    h.step();
+    h.step();
+    assert!(widget(&h, "folderCopyPath").is_some(), "the menu is open");
+    assert!(widget(&h, "folderAddToMyPhotos").is_none(), "no Add entry");
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), t)["ok"], true);
+    h.step();
+
+    h.app.run("file.addFolder", json!({"path": place})).unwrap();
     let d = review(&mut h);
     assert_eq!(d.sources, std::slice::from_ref(&place));
     assert!(!d.copy, "added where they are");
@@ -605,15 +616,6 @@ fn the_import_rows_are_grayed_out_while_a_scan_runs() {
     }
     assert!(h.app.ui.dialog.is_none(), "a grayed-out row opens nothing: {:?}", h.app.ui.dialog);
     assert!(h.app.ui.toast().is_none(), "and says nothing: {}", toast(&h));
-
-    let place = trip.to_string_lossy().to_string();
-    h.app.run("local.addRoot", json!({"path": place})).unwrap();
-    assert!(h.step_until(std::time::Duration::from_secs(60), |h| widget(h, &format!("source:local:{place}")).is_some()));
-    menu_click(&mut h, &format!("source:local:{place}"), "folderAddToMyPhotos");
-    for _ in 0..5 {
-        h.step();
-    }
-    assert!(h.app.ui.dialog.is_none() && h.app.ui.toast().is_none(), "{:?} {}", h.app.ui.dialog, toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
 
