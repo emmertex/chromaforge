@@ -259,8 +259,13 @@ fn psd(b: &[u8]) -> Option<SourceColour> {
         9 => ColourModel::Lab,
         _ => ColourModel::Other,
     };
-    // image resources follow the colour mode data; resource 1039 is the ICC profile
-    let mut profile = String::new();
+    // a file cut short before the resources keeps what the header said
+    let profile = psd_profile(b).unwrap_or_default();
+    Some(SourceColour { bits: depth.min(255) as u8, model, profile, version: 0 })
+}
+
+/// Image resources follow the colour mode data; resource 1039 is the ICC profile.
+fn psd_profile(b: &[u8]) -> Option<String> {
     let res_at = 30usize.checked_add(be32(b, 26)? as usize)?;
     let res_len = be32(b, res_at)? as usize;
     let mut p = res_at.checked_add(4)?;
@@ -278,12 +283,11 @@ fn psd(b: &[u8]) -> Option<SourceColour> {
         let size = be32(b, size_at)? as usize;
         let data = size_at.checked_add(4)?;
         if id == 1039 {
-            profile = profile_of(b.get(data..data.checked_add(size)?).map(<[u8]>::to_vec));
-            break;
+            return Some(profile_of(b.get(data..data.checked_add(size)?).map(<[u8]>::to_vec)));
         }
         p = data.checked_add(size)?.checked_add(size & 1)?;
     }
-    Some(SourceColour { bits: depth.min(255) as u8, model, profile, version: 0 })
+    None
 }
 
 fn tiff(b: &[u8]) -> Option<SourceColour> {
@@ -309,13 +313,14 @@ fn exr(b: &[u8]) -> Option<SourceColour> {
         let data = type_end.checked_add(5)?;
         if name == b"channels" {
             let list = b.get(data..data.checked_add(size)?)?;
-            let (mut bits, mut has_r, mut has_y, mut channels) = (0u8, false, false, 0u32);
+            let (mut bits, mut has_r, mut has_y, mut has_chroma, mut channels) = (0u8, false, false, false, 0u32);
             let mut q = 0usize;
             while q < list.len() && list.get(q) != Some(&0) {
                 let end = q.checked_add(list.get(q..)?.iter().position(|&c| c == 0)?)?;
                 let channel = list.get(q..end)?;
                 has_r |= channel == b"R";
                 has_y |= channel == b"Y";
+                has_chroma |= channel == b"RY" || channel == b"BY";
                 bits = bits.max(match le32(list, end.checked_add(1)?)? {
                     1 => 16,
                     _ => 32,
@@ -327,7 +332,8 @@ fn exr(b: &[u8]) -> Option<SourceColour> {
                     break;
                 }
             }
-            let model = if has_r {
+            // (luminance with chroma differences is a colour picture)
+            let model = if has_r || (has_y && has_chroma) {
                 ColourModel::Rgb
             } else if has_y {
                 ColourModel::Gray
@@ -369,14 +375,50 @@ fn child<'a>(list: &[(&[u8], &'a [u8])], kind: &[u8]) -> Option<&'a [u8]> {
     list.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
 }
 
+/// The `ipco` positions of the primary item's properties (`pitm`, then `ipma`); empty when the file doesn't say.
+fn primary_properties(meta: &[(&[u8], &[u8])], iprp: &[(&[u8], &[u8])]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(primary) = child(meta, b"pitm").and_then(crate::heif::primary_item) else { return out };
+    for (_, ipma) in iprp.iter().filter(|(kind, _)| *kind == b"ipma") {
+        let narrow_ids = ipma.first() == Some(&0);
+        let width = if ipma.get(3).is_some_and(|flags| flags & 1 == 1) { 2 } else { 1 };
+        let mut p = 8usize;
+        for _ in 0..be32(ipma, 4).unwrap_or(0) {
+            let (id, id_len) = if narrow_ids { (be16(ipma, p).map(u32::from), 2) } else { (be32(ipma, p), 4) };
+            let count_at = p.saturating_add(id_len);
+            let (Some(id), Some(&count)) = (id, ipma.get(count_at)) else { break };
+            let from = count_at.saturating_add(1);
+            p = from.saturating_add(usize::from(count).saturating_mul(width));
+            let Some(associations) = ipma.get(from..p) else { break };
+            if id == primary {
+                // the top bit marks an essential property; positions count from 1
+                out.extend(associations.chunks_exact(width).filter_map(|a| {
+                    let index = match *a {
+                        [x] => u16::from(x & 0x7f),
+                        [high, low] => u16::from_be_bytes([high & 0x7f, low]),
+                        _ => 0,
+                    };
+                    usize::from(index).checked_sub(1)
+                }));
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn isobmff(b: &[u8]) -> Option<SourceColour> {
     let top = boxes(b);
     let meta = child(&top, b"meta")?;
     let inner = boxes(meta.get(4..)?);
     let iprp = boxes(child(&inner, b"iprp")?);
     let props = boxes(child(&iprp, b"ipco")?);
+    // the primary item's own properties first; what it doesn't have comes from the file's others
+    let own: Vec<(&[u8], &[u8])> = primary_properties(&inner, &iprp).into_iter().filter_map(|i| props.get(i).copied()).collect();
+    let has_colr = own.iter().any(|(kind, _)| *kind == b"colr");
+    let others = props.iter().filter(|(kind, _)| !(has_colr && *kind == b"colr"));
     let (mut bits, mut channels, mut icc) = (0u8, 0u8, None);
-    for (kind, data) in &props {
+    for (kind, data) in own.iter().chain(others) {
         match *kind {
             // channels, then the depth of each
             b"pixi" if bits == 0 => {
