@@ -1223,8 +1223,8 @@ pub mod transcode {
         }
 
         // The descriptor walk mirrors `descriptor.rs` (`read_descriptor`, `read_value`) step for
-        // step, nesting accounting included: a nested descriptor or list costs one level for the
-        // value and one for the descriptor, and the same inputs are accepted or refused by both
+        // step, nesting accounting included: a nested descriptor costs one level and so does a
+        // list, and the same inputs are accepted or refused by both
         // (`tests_parity`). The depth is a parameter, so an early `?` cannot leave it raised.
         fn descriptor(&mut self, depth: usize) -> Result<()> {
             if depth > MAX_DEPTH {
@@ -1269,7 +1269,7 @@ pub mod transcode {
                         self.reference_item()?;
                     }
                 }
-                b"Objc" | b"GlbO" => self.descriptor(depth + 1)?,
+                b"Objc" | b"GlbO" => self.descriptor(depth)?,
                 b"VlLs" => {
                     let n = self.u32()?;
                     self.r.check_count(u64::from(n), 4)?;
@@ -1311,7 +1311,7 @@ pub mod transcode {
                 }
                 b"ObAr" => {
                     self.u32()?;
-                    self.descriptor(depth + 1)?;
+                    self.descriptor(depth)?;
                 }
                 other => return Err(PsdError::Unsupported(format!("descriptor OSType {:?}", String::from_utf8_lossy(other)))),
             }
@@ -1880,16 +1880,16 @@ pub mod transcode {
         }
 
         /// The deepest nesting each reader accepts, found by trying: they must be the same, and
-        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs two
-        /// levels, a list in a list one).
+        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs one
+        /// level, as does a list in a list).
         #[test]
         fn the_nesting_limit_is_the_same_and_pinned() {
             let deepest = |build: &dyn Fn(usize) -> Descriptor, max: usize| {
                 (1..=max).take_while(|&k| descriptor_agrees(&format!("nesting {k}"), &bytes(build(k)))).last().unwrap_or(0)
             };
-            // The descriptor at nesting k sits at depth 2 (k - 1), and an empty one may sit at 64.
+            // The descriptor at nesting k sits at depth k - 1, and an empty one may sit at 64.
             let descriptors = deepest(&nested_descriptors, 80);
-            assert_eq!(descriptors, MAX_DEPTH / 2 + 1);
+            assert_eq!(descriptors, MAX_DEPTH + 1);
             // Past the limit both readers must still agree (and both refuse).
             for k in descriptors + 1..=descriptors + 40 {
                 assert!(!descriptor_agrees(&format!("nesting {k}"), &bytes(nested_descriptors(k))));
@@ -1900,8 +1900,7 @@ pub mod transcode {
             for m in lists + 1..=lists + 40 {
                 assert!(!descriptor_agrees(&format!("lists {m}"), &bytes(nested_lists(m))));
             }
-            // An empty descriptor at the end of `m` lists sits at depth m + 2 (odd depths happen
-            // here), so the descriptor's own check is what refuses the first one past the limit.
+            // An empty descriptor at the end of `m` lists sits at depth m + 1.
             let in_lists = |m: usize| {
                 let mut v = Value::Descriptor(Descriptor::new("innr"));
                 for _ in 0..m {
@@ -1910,8 +1909,8 @@ pub mod transcode {
                 Descriptor::new("null").with("list", v)
             };
             let in_lists_max = deepest(&in_lists, 90);
-            assert_eq!(in_lists_max, MAX_DEPTH - 2);
-            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH - 1))));
+            assert_eq!(in_lists_max, MAX_DEPTH - 1);
+            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH))));
         }
 
         /// The depth is a parameter now: a failed probe cannot leave it raised, so the second
@@ -1920,7 +1919,7 @@ pub mod transcode {
         #[test]
         fn a_failed_first_probe_does_not_spend_the_nesting_budget() {
             let mut data = 3u32.to_be_bytes().to_vec();
-            data.extend(bytes(nested_descriptors(MAX_DEPTH / 2 + 1)));
+            data.extend(bytes(nested_descriptors(MAX_DEPTH + 1)));
             let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little);
             assert!(t.descriptor_shaped(), "the descriptor at the limit must be recognised after the version prefix");
             assert_eq!(t.remaining(), 0);
