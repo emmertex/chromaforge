@@ -20,7 +20,6 @@ pub(crate) const MAX_LAYERS: usize = 64;
 /// Max 16-bit canvas*layers pixels in memory for Open as Layers.
 pub(crate) const MAX_LAYER_PIXELS: u64 = 800_000_000;
 /// PSD v1 max side; larger documents use PSB.
-pub(crate) const PSD_MAX_SIDE: u32 = 30_000;
 
 /// How Edit In hands the photo over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,30 +726,50 @@ fn decode_tiff_f32(bytes: &[u8]) -> std::result::Result<RenderedF32, String> {
     Ok(RenderedF32 { width: w, height: h, rgb, icc })
 }
 
-/// A layered PSD (PSB when a side passes 30 000 px): `layers` bottom to top, each centred on a
+/// A layered document's bytes and the extension its version goes by.
+#[derive(Debug)]
+pub(crate) struct LayeredDocument {
+    pub bytes: Vec<u8>,
+    /// `psd`, or `psb` when a PSD could not hold it.
+    pub extension: &'static str,
+}
+
+/// 16-bit samples as the pixels of a PSD of 8 or 16 bits.
+pub(crate) fn psd_pixels(v: Vec<u16>, eight: bool) -> lcc_psd::PixelData {
+    if eight {
+        lcc_psd::PixelData::Rgba8(v.into_iter().map(|x| ((u32::from(x) * 255 + 32_767) / 65_535) as u8).collect())
+    } else {
+        lcc_psd::PixelData::Rgba16(v)
+    }
+}
+
+/// Serialize `b` (a PSB where a PSD cannot hold the document), stopping when `keep_going` says so.
+pub(crate) fn layered_document(b: lcc_psd::PsdBuilder, keep_going: &dyn Fn() -> bool) -> std::result::Result<LayeredDocument, String> {
+    let file = b.large_document_if_needed().build_cancellable(keep_going).map_err(|e| e.to_string())?;
+    let extension = if file.header.version.is_psb() { "psb" } else { "psd" };
+    Ok(LayeredDocument { bytes: file.to_bytes().map_err(|e| e.to_string())?, extension })
+}
+
+/// A layered PSD (PSB when a PSD cannot hold it): `layers` bottom to top, each centred on a
 /// canvas as large as the largest, and the composite (layers are opaque: the topmost covering a
-/// pixel shows; uncovered pixels are transparent).
-fn layered_psd(layers: &[(String, Rendered16)], depth: u8, icc: Option<Vec<u8>>, xmp: Option<String>) -> std::result::Result<Vec<u8>, String> {
+/// pixel shows; uncovered pixels are transparent, over white).
+fn layered_psd(
+    layers: &[(String, Rendered16)],
+    depth: u8,
+    icc: Option<Vec<u8>>,
+    xmp: Option<String>,
+) -> std::result::Result<LayeredDocument, String> {
     let w = layers.iter().map(|(_, r)| r.width).max().unwrap_or(0);
     let h = layers.iter().map(|(_, r)| r.height).max().unwrap_or(0);
     if w == 0 || h == 0 {
         return Err("nothing to write".into());
     }
     let canvas = (w as usize).saturating_mul(h as usize);
-    let mut comp = vec![0u16; canvas.saturating_mul(4)];
+    // white under the transparency, for a reader that takes only the colour
+    let mut comp = [u16::MAX, u16::MAX, u16::MAX, 0].repeat(canvas);
     // RLE: what every reader takes (ours reads no ZIP composites)
     let eight = depth == 8;
-    let pixels = |v: Vec<u16>| {
-        if eight {
-            lcc_psd::PixelData::Rgba8(v.into_iter().map(|x| ((u32::from(x) * 255 + 32_767) / 65_535) as u8).collect())
-        } else {
-            lcc_psd::PixelData::Rgba16(v)
-        }
-    };
     let mut b = lcc_psd::PsdBuilder::new(w, h).depth(if eight { 8 } else { 16 });
-    if w > PSD_MAX_SIDE || h > PSD_MAX_SIDE {
-        b = b.version(lcc_psd::Version::Psb);
-    }
     if let Some(icc) = icc {
         b = b.icc_profile(icc);
     }
@@ -771,10 +790,10 @@ fn layered_psd(layers: &[(String, Rendered16)], depth: u8, icc: Option<Vec<u8>>,
         }
         let left = i32::try_from(left).map_err(|_| "too large")?;
         let top = i32::try_from(top).map_err(|_| "too large")?;
-        b.push_layer(lcc_psd::LayerSpec::new(name.clone(), left, top, r.width, r.height, pixels(px)));
+        b.push_layer(lcc_psd::LayerSpec::new(name.clone(), left, top, r.width, r.height, psd_pixels(px, eight)));
     }
-    b.composite(pixels(comp));
-    b.to_bytes().map_err(|e| e.to_string())
+    b.composite(psd_pixels(comp, eight));
+    layered_document(b, &|| true)
 }
 
 fn xmp_of(s: &Session, id: PhotoId) -> Option<String> {
@@ -940,8 +959,8 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
                     let r = render16(s, id, space, w, C)?;
                     let icc = r.icc.clone();
                     let xmp = linked_xmp(s, id, &picked("psd")?);
-                    let bytes = layered_psd(&[(stem_of(&ph.file_name), r)], pr.bit_depth, icc, xmp).map_err(|e| bad(C, e))?;
-                    write_new_copy(&dir, &stem, &["psd"], &bytes, C)?
+                    let doc = layered_psd(&[(stem_of(&ph.file_name), r)], pr.bit_depth, icc, xmp).map_err(|e| bad(C, e))?;
+                    write_new_copy(&dir, &stem, &[doc.extension], &doc.bytes, C)?
                 }
             };
             let n = add_and_stack(s, &dest, id, pr.stack, C)?;
@@ -1058,9 +1077,9 @@ fn open_as_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let stem = capped_stem(stem);
     let seed = unique_path(&dir, &stem, "psd")?;
     let xmp = linked_xmp(s, on, &seed.to_string_lossy());
-    let bytes = layered_psd(&layers, depth, icc, xmp).map_err(|e| bad(C, e))?;
+    let doc = layered_psd(&layers, depth, icc, xmp).map_err(|e| bad(C, e))?;
     drop(layers);
-    let dest = write_new_copy(&dir, &stem, &["psd"], &bytes, C)?;
+    let dest = write_new_copy(&dir, &stem, &[doc.extension], &doc.bytes, C)?;
     let new = add_and_stack(s, &dest, on, bool_or(p, "stack", true), C)?;
     let opened = hand_over(s, &pr, &dest, new, p, C)?;
     let mut out = json!({
@@ -1362,7 +1381,7 @@ mod tests {
     fn layered_psd_has_named_layers_and_a_composite() {
         let a = Rendered16 { width: 4, height: 2, rgb: vec![1000; 4 * 2 * 3], icc: None };
         let b = Rendered16 { width: 2, height: 2, rgb: vec![60000; 2 * 2 * 3], icc: None };
-        let bytes = layered_psd(&[("bottom".into(), a), ("top".into(), b)], 16, None, Some("<x:xmpmeta/>".into())).unwrap();
+        let bytes = layered_psd(&[("bottom".into(), a), ("top".into(), b)], 16, None, Some("<x:xmpmeta/>".into())).unwrap().bytes;
         let f = lcc_psd::PsdFile::from_bytes(&bytes).unwrap();
         assert_eq!((f.header.width, f.header.height, f.header.depth), (4, 2, 16));
         assert_eq!(f.layer(0).unwrap().name(), "bottom");
