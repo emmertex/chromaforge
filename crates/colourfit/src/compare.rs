@@ -410,6 +410,7 @@ mod tests {
         // the other render's height is checked before a grid of it is made
         assert_eq!(height_like(16, 4_000_000, 4096, 2730, 0.03), None);
         assert_eq!(height_like(600, 400, 300, 200, 0.03), Some(200));
+        assert_eq!(height_like(600, 400, 300, 204, 0.03), Some(200));
         assert_eq!(height_like(600, 400, 300, 207, 0.03), None);
         assert_eq!(height_like(0, 0, 0, 0, 0.03), Some(1));
         // extreme sizes are clamped, not trusted
