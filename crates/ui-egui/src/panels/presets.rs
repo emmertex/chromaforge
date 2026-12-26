@@ -24,10 +24,6 @@ const THUMB_EDGE: usize = 128;
 /// the panel takes in the left column.
 pub const HEADER_H: f32 = 28.0;
 
-/// The state the Presets panel of Develop's left column folds under (its own key, kept from when
-/// the panel was also drawn elsewhere, so saved fold states still apply).
-pub const IN_COLUMN_KEY: &str = "panel:presets-inline";
-
 /// The preset amount slider may replace only the undo step it created.
 #[derive(Clone)]
 struct AppliedPreset {
@@ -104,7 +100,7 @@ pub fn shown(app: &LccApp) -> bool {
     app.ui.module == crate::module::ModuleId::Develop
         && crate::module::edge_visible(app, crate::module::Edge::Left)
         && !app.ui.hidden_panels.contains(&PanelId::Presets)
-        && super::classic::is_open_with_key(app, IN_COLUMN_KEY)
+        && super::classic::is_open(app, PanelId::Presets)
 }
 
 /// Bring the presets on screen where they live: Develop, its left column shown, the Presets panel
@@ -133,7 +129,7 @@ pub fn set_shown(app: &mut LccApp, open: bool) {
         }
         return;
     }
-    super::classic::set_open_with_key(app, PanelId::Presets, IN_COLUMN_KEY, open);
+    app.ui.set_panel_open(crate::module::ModuleId::Develop, PanelId::Presets, open);
 }
 
 /// `in_column`: drawn as the Presets panel of Develop's left column (which gives it a share of the
@@ -143,12 +139,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
     egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // The panel's own Classic header in the left column (issue #75): the chevron folds the
-        // list to give the panels below the room, folding under `IN_COLUMN_KEY`. The header keeps
+        // list to give the panels below the room, as every panel folds. The header keeps
         // room for the Create and More buttons at the right (`header_inset`). Outside the left
         // column (docking), the panel is drawn whole and does not fold, so it carries no collapse
         // triangle (issue #238).
         let (hr, unfolded) = if in_column {
-            super::classic::header_inset(app, ui, PanelId::Presets, side, IN_COLUMN_KEY, 62.0)
+            super::classic::header_inset(app, ui, PanelId::Presets, side, 62.0)
         } else {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
             register(ui.ctx(), "panelHeader:presets", r);

@@ -1360,7 +1360,7 @@ fn local_folder_tree_expands_and_browses() {
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
     let mut h = library_loupe();
     exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // the Local Folders panel at the top of the column (it comes last by default)
     h.app.ui.panel_order = vec![crate::module::PanelId::Local];
     h.hide_home_above(&base);

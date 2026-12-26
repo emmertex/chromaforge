@@ -1,68 +1,27 @@
 //! Classic panel columns: a module side drawn as a stack of collapsible panels (Library's
 //! Navigator / Catalog / Folders / Collections on the left; Quick Develop / Keywording / Keyword
 //! List / Metadata on the right). Each panel has a header that folds it; Solo Mode (`panel.solo`)
-//! keeps one open per side; the header's context menu shows or hides panels (`panel.show`), and
-//! the order is the user's (`panel.order`). Open/closed state is remembered in `ui.json`.
+//! keeps one open per column; the context menu of a header, or of the column's empty space, shows or
+//! hides panels (`panel.show`), and the order is the user's (`panel.order`). Solo Mode and the folds
+//! are kept for each column of each module (`UiState::columns`), and saved with the catalog.
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
 use crate::LccApp;
 use crate::look;
-use crate::module::PanelId;
+use crate::module::{Edge, PanelId};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-fn state_key(p: PanelId) -> String {
-    format!("panel:{}", p.key())
-}
-
-/// Whether a Classic panel is unfolded.
+/// Whether a panel of the module on show is unfolded.
 pub fn is_open(app: &LccApp, p: PanelId) -> bool {
-    is_open_with_key(app, &state_key(p))
+    app.ui.panel_open(app.ui.module, p)
 }
 
-/// Whether the panel folded under `key` is unfolded: a panel drawn in more than one place (the
-/// presets, in the left column and in their own column) keeps a state per place.
-pub fn is_open_with_key(app: &LccApp, key: &str) -> bool {
-    match edit_section(key) {
-        // an Edit section's panel: folded unless it is one that starts open (`UiState::section_open`)
-        Some(id) => app.ui.section_open(id),
-        None => !app.ui.sidebar_section_collapsed(key),
-    }
-}
-
-/// The Edit section whose panel folds under `key`, if it is one.
-fn edit_section(key: &str) -> Option<&str> {
-    key.strip_prefix("panel:").filter(|id| PanelId::parse(id).is_some_and(PanelId::is_edit_section))
-}
-
-/// Fold or unfold a Classic panel; in Solo Mode, unfolding one folds the others on its side.
+/// Fold or unfold a panel of the module on show; in its column's Solo Mode, unfolding one folds the others there.
 pub fn set_open(app: &mut LccApp, p: PanelId, open: bool) {
-    set_open_with_key(app, p, &state_key(p), open);
-}
-
-/// [`set_open`] for a panel with a state of its own (`key`): the side's other panels are still the
-/// ones Solo Mode folds.
-pub fn set_open_with_key(app: &mut LccApp, p: PanelId, key: &str, open: bool) {
-    if open == is_open_with_key(app, key) {
-        return;
-    }
-    if let Some(id) = edit_section(key) {
-        // Solo Mode folds the other sections in there
-        app.ui.set_section_open(id, open);
-        return;
-    }
-    if open && app.ui.single_panel {
-        let m = crate::module::get(app.ui.module);
-        let side: &[PanelId] = if m.left_panels().contains(&p) { m.left_panels() } else { m.right_panels() };
-        for other in side.iter().filter(|o| **o != p) {
-            if is_open(app, *other) {
-                app.ui.toggle_sidebar_section(&state_key(*other));
-            }
-        }
-    }
-    app.ui.toggle_sidebar_section(key);
+    app.ui.set_panel_open(app.ui.module, p, open);
 }
 
 pub fn toggle(app: &mut LccApp, p: PanelId) {
@@ -180,27 +139,24 @@ pub fn title(p: PanelId) -> &'static str {
 /// panel, the context menu lists the side's panels (show/hide) and Solo Mode. Returns the header
 /// rect and whether the panel is open. `widget id`: `classicPanel:<key>`.
 pub fn header(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId]) -> (Rect, bool) {
-    let key = state_key(p);
-    header_inset(app, ui, p, side, &key, 0.0)
+    header_inset(app, ui, p, side, 0.0)
 }
 
-/// [`header`] for a panel that folds under a state of its own (`key`): the presets in the left
-/// column fold there without touching the same panel in its own column (see `PanelId::Presets`).
+/// [`header`] with room for the panel's own buttons.
 /// `right_inset` points at the bar's right end are kept for what the panel draws there (the presets
 /// put their Create and More buttons at the edge, as the sections of upstream's sidebar do with
 /// their own), so the disclosure triangle does not land on them.
-pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId], key: &str, right_inset: f32) -> (Rect, bool) {
+pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId], right_inset: f32) -> (Rect, bool) {
     let t = Tokens::get(ui.ctx());
     let dense = crate::look::dense(ui);
     let height = dense.map_or(28.0, |s| s.grid.header_h);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     register(ui.ctx(), format!("classicPanel:{}", p.key()), r);
     if resp.clicked() {
-        let open = is_open_with_key(app, key);
-        set_open_with_key(app, p, key, !open);
+        toggle(app, p);
     }
     drag_to_reorder(app, ui, p, side, r, &resp);
-    let open = is_open_with_key(app, key);
+    let open = is_open(app, p);
     let name = crate::i18n::tr(title(p));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
     if dense.is_some() {
@@ -209,7 +165,7 @@ pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[Pan
         let state = crate::look::parts::state_of(&resp, crate::look::PLAIN);
         let placed = crate::look::Draw::of(ui).header(r, name, open, state);
         let resp = if placed.elided { resp.on_hover_text(name) } else { resp };
-        side_menu(app, &resp, side);
+        header_menu(app, &resp, side_edge(side));
         return (r, open);
     }
     let painter = ui.painter();
@@ -219,7 +175,7 @@ pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[Pan
     let right = ui.clip_rect().right().min(r.right()) - right_inset;
     triangle(painter, pos2(right - 16.0, r.center().y), open, col);
     painter.text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
-    side_menu(app, &resp, side);
+    header_menu(app, &resp, side_edge(side));
     (r, open)
 }
 
@@ -322,64 +278,71 @@ pub fn move_before(all: &[PanelId], p: PanelId, before: Option<PanelId>, last: O
 
 /// Window edge a side's panels sit on: a module's declared left column (Library/Develop/Map) is left, any other
 /// group right. Compared by content: a `const` slice has no guaranteed single address, so `std::ptr::eq` could miss.
-fn side_edge(side: &[PanelId]) -> crate::module::Edge {
+fn side_edge(side: &[PanelId]) -> Edge {
     // a column is on the left when its group says so (`<module>.left`); a list that is no group is a right one
     let left = crate::module::group_of(side).is_some_and(|g| g.name.ends_with(".left"));
-    if left { crate::module::Edge::Left } else { crate::module::Edge::Right }
+    if left { Edge::Left } else { Edge::Right }
 }
 
-/// The header context menu: every panel of the side with a check (show/hide), Solo Mode, expand /
-/// collapse all, and the side's hiding mode (manual, auto hide, auto hide & show).
-pub fn side_menu(app: &mut LccApp, resp: &egui::Response, side: &[PanelId]) {
-    resp.context_menu(|ui| {
-        let drawn: Vec<PanelId> = side.iter().copied().filter(|q| crate::module::panel_applies(app, *q)).collect();
-        for q in &drawn {
-            let mut shown = !app.ui.hidden_panels.contains(q);
-            if ui.checkbox(&mut shown, crate::i18n::tr(title(*q))).changed() {
-                let _ = app.run("panel.show", json!({"panel": q.key(), "visible": shown}));
-            }
-        }
-        ui.separator();
-        side_menu_items(app, ui, side);
-    });
+/// The context menu of a panel's header.
+pub(crate) fn header_menu(app: &mut LccApp, resp: &egui::Response, edge: Edge) {
+    crate::widgets::context_menu(resp, |ui| column_menu(app, ui, edge));
 }
 
-/// The part of [`side_menu`] after the panels' checks: Solo Mode, expand / collapse all, and the side's hiding
-/// mode (Develop's tool row shares it under its own entries).
-pub fn side_menu_items(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
-    let mut solo = app.ui.single_panel;
-    if ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode")).changed() {
-        let _ = app.run("panel.solo", json!({"on": solo}));
-    }
-    fold_and_hide_items(app, ui, side);
+/// The same menu on the column's empty space (`rect`): below the last panel, in the unused part of a panel, the margins.
+pub(crate) fn empty_space_menu(app: &mut LccApp, ui: &egui::Ui, rect: Rect, edge: Edge) {
+    crate::widgets::empty_space_menu(ui, rect, egui::Id::new(("column-menu", edge.key())), |ui| column_menu(app, ui, edge));
 }
 
-/// Expand / collapse all of the side's panels, and the side's hiding mode: the end of a side's header menu
-/// (the Edit sections' menu has its own Solo Mode item before it).
-pub fn fold_and_hide_items(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
-    if ui.button(crate::i18n::tr("Expand All Panels")).clicked() {
-        for q in side {
-            set_open(app, *q, true);
-        }
-    }
-    if ui.button(crate::i18n::tr("Collapse All Panels")).clicked() {
-        for q in side {
-            set_open(app, *q, false);
+/// The one menu of every side column: a check for each panel of it (shown or hidden), then [`column_menu_end`]. A panel
+/// that doesn't apply now (Print's Cells, an Edit section the tool profile hides) is left out.
+fn column_menu(app: &mut LccApp, ui: &mut egui::Ui, edge: Edge) {
+    let Some(column) = crate::module::columns_here(app).into_iter().find(|c| c.edge == edge) else { return };
+    let applies = |p: PanelId| if p.is_edit_section() { super::edit::section_applies(app, p) } else { crate::module::panel_applies(app, p) };
+    let listed: Vec<PanelId> = ordered_all(app, column.panels).into_iter().filter(|p| applies(*p)).collect();
+    for q in listed {
+        let mut shown = !app.ui.hidden_panels.contains(&q);
+        let item = ui.checkbox(&mut shown, crate::i18n::tr(title(q)));
+        register(ui.ctx(), format!("columnMenu:show:{}", q.key()), item.rect);
+        if item.clicked() {
+            app.run_reported(ui.ctx(), "panel.show", json!({"panel": q.key(), "visible": shown}));
+            ui.close();
         }
     }
     ui.separator();
-    let e = side_edge(side);
-    let edge = e.key();
-    let (hide, show) = (app.ui.auto_hide.get(e), app.ui.auto_show.get(e));
+    column_menu_end(app, ui, edge);
+}
+
+/// The part of [`column_menu`] after the panels: Solo Mode, expand and collapse all, and the column's hiding mode
+/// (Develop's tool row has it under entries of its own).
+pub(crate) fn column_menu_end(app: &mut LccApp, ui: &mut egui::Ui, edge: Edge) {
+    let side = edge.key();
+    let mut solo = crate::module::columns_here(app).iter().any(|c| c.edge == edge && app.ui.solo(c.name));
+    let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
+    register(ui.ctx(), "columnMenu:solo", item.rect);
+    if item.clicked() {
+        app.run_reported(ui.ctx(), "panel.solo", json!({"on": solo, "side": side}));
+        ui.close();
+    }
+    for (name, command) in [("Expand All Panels", "panel.expandAll"), ("Collapse All Panels", "panel.collapseAll")] {
+        let item = ui.button(crate::i18n::tr(name));
+        register(ui.ctx(), format!("columnMenu:{command}"), item.rect);
+        if item.clicked() {
+            app.run_reported(ui.ctx(), command, json!({"side": side}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    let (hide, show) = (app.ui.auto_hide.get(edge), app.ui.auto_show.get(edge));
     if ui.radio(!hide && !show, crate::i18n::tr("Manual")).clicked() {
-        let _ = app.run("panel.autoShow", json!({"edge": edge, "on": false}));
-        let _ = app.run("panel.autoHide", json!({"edge": edge, "on": false}));
+        let _ = app.run("panel.autoShow", json!({"edge": side, "on": false}));
+        let _ = app.run("panel.autoHide", json!({"edge": side, "on": false}));
     }
     if ui.radio(hide, crate::i18n::tr("Auto Hide")).clicked() {
-        let _ = app.run("panel.autoHide", json!({"edge": edge, "on": true}));
+        let _ = app.run("panel.autoHide", json!({"edge": side, "on": true}));
     }
     if ui.radio(show, crate::i18n::tr("Auto Hide & Show")).clicked() {
-        let _ = app.run("panel.autoShow", json!({"edge": edge, "on": true}));
+        let _ = app.run("panel.autoShow", json!({"edge": side, "on": true}));
     }
 }
 
@@ -395,6 +358,7 @@ pub fn stack(
     applies: impl Fn(&LccApp, PanelId) -> bool,
     mut body: impl FnMut(&mut LccApp, &mut egui::Ui, PanelId),
 ) {
+    let column = ui.max_rect();
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for p in ordered(app, side) {
@@ -417,6 +381,7 @@ pub fn stack(
         }
         crate::widgets::follow_focus(ui);
     });
+    empty_space_menu(app, ui, column, side_edge(side));
 }
 
 /// A small disclosure triangle (down when `open`), painted.
@@ -494,6 +459,7 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
                 crate::widgets::follow_focus(ui);
             });
         });
+        empty_space_menu(app, ui, rest, Edge::Right);
     });
     if let Some(d) = drag {
         app.ui.set_side_width(false, d);
@@ -558,20 +524,18 @@ fn dense_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, s: &'static look::Style, 
 /// A section's bar of the right column in the new look: the same folding, dragging and menu as the classic
 /// header (`classicPanel:<key>`), drawn with the look's bar.
 fn right_header(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId]) -> (Rect, bool) {
-    let key = state_key(p);
     let r = super::lib_form::header_rect(ui);
     let resp = ui.interact(r, ui.id().with(("right-header", p.key())), Sense::click_and_drag());
     register(ui.ctx(), format!("classicPanel:{}", p.key()), r);
     if resp.clicked() {
-        let open = is_open_with_key(app, &key);
-        set_open_with_key(app, p, &key, !open);
+        toggle(app, p);
     }
     drag_to_reorder(app, ui, p, side, r, &resp);
-    let open = is_open_with_key(app, &key);
+    let open = is_open(app, p);
     let name = crate::i18n::tr(title(p));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
     look::Draw::of(ui).header(r, name, open, look::parts::state_of(&resp, look::PLAIN));
-    side_menu(app, &resp, side);
+    header_menu(app, &resp, side_edge(side));
     (r, open)
 }
 

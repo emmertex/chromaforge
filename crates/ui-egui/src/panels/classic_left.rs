@@ -36,6 +36,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
     // The Navigator stays at the top and the panels scroll under it, as in Lightroom Classic (issue #76): the loupe's
     // level and the way back are always in reach. Not a panel of the scroll: `columns` skips it.
+    let mut column = ui.available_rect_before_wrap();
     if side.contains(&PanelId::Navigator) && !app.ui.hidden_panels.contains(&PanelId::Navigator) {
         pinned_navigator(app, ui);
     }
@@ -46,8 +47,10 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
         let r = Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| bottom_bar(app, ui, r, buttons));
         body.max.y = r.top();
+        column.max.y = r.top();
     }
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| scrolled_columns(app, ui, side, total, picks, deleted));
+    crate::panels::classic::empty_space_menu(app, ui, column, crate::module::Edge::Left);
 }
 
 const BOTTOM_BAR_H: f32 = 46.0;
@@ -250,7 +253,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
             }
             PanelId::Presets => {
                 let avail = ui.available_height();
-                let open = crate::panels::classic::is_open_with_key(app, crate::panels::presets::IN_COLUMN_KEY);
+                let open = crate::panels::classic::is_open(app, p);
                 // (its usual share; the grip under it makes it taller or shorter, remembered)
                 let usual = if avail.is_finite() { (avail * 0.5).clamp(200.0, 420.0) } else { 320.0 };
                 let (min, max) = (120.0, 4000.0);
@@ -721,7 +724,7 @@ mod tests_look {
             if let Some(a) = h.app.session.active() {
                 let _ = a;
             }
-            crate::panels::classic::set_open_with_key(&mut h.app, crate::module::PanelId::Presets, crate::panels::presets::IN_COLUMN_KEY, false);
+            crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::Presets, false);
             for _ in 0..8 {
                 h.step();
             }

@@ -133,24 +133,24 @@ fn a_section_panel_dragged_by_its_header_moves_and_keeps_its_place_after_a_resta
 #[test]
 fn a_section_panel_is_hidden_from_a_header_menu_and_comes_back_from_it_or_window_edit_panels() {
     let mut h = folded("eboda");
-    header_menu(&mut h, "light", "sectionMenu:show:curve");
+    header_menu(&mut h, "light", "columnMenu:show:curve");
     assert!(!has(&h, "section:curve"), "hidden from Basic's header menu");
     assert!(!edit_panels(&mut h).contains(&"curve".to_string()));
     assert!(h.app.ui.hidden_panels.contains(&PanelId::Curve));
 
-    header_menu(&mut h, "detail", "sectionMenu:show:curve");
+    header_menu(&mut h, "detail", "columnMenu:show:curve");
     assert!(has(&h, "section:curve"), "shown again from another header's menu");
 
     // Basic hidden: the profile rows it heads stay, above the sections
     exec(&mut h, "section.light", json!({}));
     assert!(has(&h, "button:treatment-bw"), "the profile rows, in Basic");
-    header_menu(&mut h, "detail", "sectionMenu:show:light");
+    header_menu(&mut h, "detail", "columnMenu:show:light");
     assert!(!has(&h, "section:light"));
     assert!(has(&h, "button:treatment-bw"), "Basic hidden, the profile rows head the panel");
-    header_menu(&mut h, "detail", "sectionMenu:show:light");
+    header_menu(&mut h, "detail", "columnMenu:show:light");
     exec(&mut h, "section.light", json!({}));
 
-    header_menu(&mut h, "curve", "sectionMenu:show:curve");
+    header_menu(&mut h, "curve", "columnMenu:show:curve");
     assert!(!has(&h, "section:curve"), "a section hides itself from its own menu too");
     let entry = window_items(&h.app, "Edit Panels").into_iter().find(|(id, ..)| id == "section.curve").expect("Tone Curve's entry");
     assert_eq!(entry.2, Some(false), "a hidden section's entry is not checked");
@@ -265,7 +265,7 @@ fn the_section_command_and_the_header_fold_the_same_panel() {
     click(&mut h, "section:effects");
     assert_eq!(marks_shown(&h), ["effects"], "in Solo Mode a header opens its section alone");
     exec(&mut h, "panel.solo", json!({"on": false}));
-    assert!(!h.app.ui.single_panel);
+    assert!(!h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN));
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn the_window_menu_offers_the_sections_that_apply_to_the_photo_and_the_mode() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(has(&h, "sectionMenu:show:effects") && !has(&h, "sectionMenu:show:detail"), "nor in a header's menu");
+    assert!(has(&h, "columnMenu:show:effects") && !has(&h, "columnMenu:show:detail"), "nor in a header's menu");
     // a hidden Primaries panel in Witchcraft is not drawn
     exec(&mut h, "panel.show", json!({"panel": "primaries", "visible": false}));
     assert!(!sections(&h).iter().any(|k| k == "primaries"));

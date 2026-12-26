@@ -649,15 +649,14 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     if !basic {
         header_rows(app, ui, id, &d, cx.preview_only.as_deref(), false);
     }
-    // each section is a panel of the Edit stack, in the user's order; the header menu lists the ones that apply here
+    // each section is a panel of the Edit stack, in the user's order
     let applies = |app: &LccApp, p: PanelId| section_of(p).is_some_and(|s| (s.shown)(app, &d) && crate::tool_profiles::group_shown(app, s.key));
-    let menu: Vec<PanelId> = crate::panels::classic::ordered_all(app, DEVELOP_EDIT).into_iter().filter(|p| applies(app, *p)).collect();
     for p in crate::panels::classic::ordered(app, DEVELOP_EDIT) {
         let Some(s) = section_of(p).filter(|_| applies(app, p)) else { continue };
         if s.key == "optics" {
             refresh_lens_profiles(app, ui.ctx(), id, &d);
         }
-        let head = Head { key: s.key, panel: p, title: s.title, switch: s.eye.shown(&d), badge: s.badge, menu: &menu };
+        let head = Head { key: s.key, panel: p, title: s.title, switch: s.eye.shown(&d), badge: s.badge };
         section_with(app, ui, &d, &head, |app, ui, d| (s.body)(app, ui, &cx, d));
     }
     ui.add_space(40.0);
@@ -1690,8 +1689,6 @@ struct Head<'a> {
     /// The eye switch is on the header.
     switch: bool,
     badge: Option<&'a str>,
-    /// The sections the header menu lists with a check (the ones that apply to this photo and mode).
-    menu: &'a [PanelId],
 }
 
 /// A section of the Edit stack: its header (fold, Alt-click solo, the eye, dragged to move the panel, the panels'
@@ -1719,27 +1716,7 @@ fn section_with(
         // (`section.<id>` exists for every id of SECTIONS)
         app.run_reported(ui.ctx(), &format!("section.{id}"), json!({"solo": solo}));
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        // the panels' menu: each section with a check (shown or hidden), Solo Mode, fold all, the column's hiding
-        for q in head.menu {
-            let mut shown = !app.ui.hidden_panels.contains(q);
-            let item = ui.checkbox(&mut shown, crate::i18n::tr(section_title(*q)));
-            register(ui.ctx(), format!("sectionMenu:show:{}", q.key()), item.rect);
-            if item.clicked() {
-                app.run_reported(ui.ctx(), "panel.show", json!({"panel": q.key(), "visible": shown}));
-                ui.close();
-            }
-        }
-        ui.separator();
-        let mut solo = app.ui.single_panel;
-        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
-        register(ui.ctx(), "sectionMenu:solo", item.rect);
-        if item.clicked() {
-            app.run_reported(ui.ctx(), "view.soloSections", json!({"on": solo}));
-            ui.close();
-        }
-        crate::panels::classic::fold_and_hide_items(app, ui, head.menu);
-    });
+    crate::panels::classic::header_menu(app, &resp, crate::module::Edge::Right);
     if open {
         // the new look: one pad under the bar
         if let Some(s) = crate::look::dense(ui) {

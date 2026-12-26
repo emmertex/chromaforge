@@ -97,6 +97,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             });
             ui.data_mut(|d| d.insert_temp(egui::Id::new(AREA), scrolled.id));
         });
+        if app.ui.right == RightPanel::Edit {
+            super::classic::empty_space_menu(app, ui, body, crate::module::Edge::Right);
+        }
         if let Some(f) = footer {
             ui.scope_builder(egui::UiBuilder::new().max_rect(f), |ui| sync_bar(app, ui, f));
         }

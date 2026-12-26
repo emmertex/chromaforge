@@ -14,6 +14,11 @@
 //! module entered (or a catalog opened) gets its groups' saved orders; a group with none keeps the order it has, the
 //! last-used catalog's (`ui.json`). An entry that names no group or no panel of its group is dropped on read.
 //!
+//! And each column's Solo Mode and folded panels, under one `"folds"` key: `{"folds": {"<module>.<left|right>":
+//! {"solo": bool, "open": {"<panel>": bool}}}}` (`crate::module::columns`). The first fold or Solo change in a catalog
+//! saves every column; until then the catalog shows the last-used one's (`ui.json`). A column, panel or value that is
+//! none is dropped on read.
+//!
 //! Every value is read on its own: one that is not a number is the default width, one outside the limits is brought
 //! into them, and a key that names nothing is kept as it is.
 
@@ -22,7 +27,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::LccApp;
-use crate::module::{ModuleId, PanelId};
+use crate::module::{ModuleId, PanelId, columns};
 use crate::state::{LEFT_WIDTH, RIGHT_WIDTH};
 
 /// Seconds a change waits before it is saved, so a drag writes the file about once a second, not every frame.
@@ -31,6 +36,7 @@ const SAVE_SECONDS: f64 = 1.0;
 const IMPORT_SOURCES: &str = "import:sources";
 const IMPORT_SETTINGS: &str = "import:settings";
 const ORDER: &str = "order";
+const FOLDS: &str = "folds";
 
 fn left_key(module: ModuleId) -> String {
     format!("{}:left", module.key())
@@ -62,6 +68,8 @@ pub struct PanelWidths {
     seen: Widths,
     /// Each module's flat panel order as last compared (an empty one for a module with none yet).
     seen_order: std::collections::BTreeMap<ModuleId, Vec<PanelId>>,
+    /// Every column's Solo Mode and open panels as last compared ([`folds_of`]).
+    seen_folds: Vec<(bool, Vec<bool>)>,
     /// Since when a change has waited to be saved.
     dirty_since: Option<f64>,
     failing: bool,
@@ -74,6 +82,9 @@ fn read(value: Option<&Value>) -> Map<String, Value> {
         .map(|(key, v)| {
             if key == ORDER {
                 return (key.clone(), read_order(v));
+            }
+            if key == FOLDS {
+                return (key.clone(), read_folds(v));
             }
             let limits = if key.ends_with(":right") || key == IMPORT_SETTINGS { RIGHT_WIDTH } else { LEFT_WIDTH };
             let known = key.ends_with(":left") || key.ends_with(":right") || key == IMPORT_SOURCES || key == IMPORT_SETTINGS;
@@ -120,6 +131,28 @@ fn read_order(value: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Every column's Solo Mode and which of its panels are open, in the order [`columns`] and each column declare them.
+fn folds_of(app: &LccApp) -> Vec<(bool, Vec<bool>)> {
+    columns().map(|c| (app.ui.solo(c.name), c.panels.iter().map(|p| app.ui.panel_open(c.module, *p)).collect())).collect()
+}
+
+/// The saved folds as `value` holds them: a column that exists, with the panels of it that exist.
+fn read_folds(value: &Value) -> Value {
+    let mut out = Map::new();
+    for column in columns() {
+        let Some(Value::Object(saved)) = value.get(column.name) else { continue };
+        let mut keep = Map::new();
+        if let Some(solo @ Value::Bool(_)) = saved.get("solo") {
+            keep.insert("solo".into(), solo.clone());
+        }
+        let open = column.panels.iter().map(|p| p.key());
+        let open = open.filter_map(|key| saved.get("open")?.get(&key).filter(|v| v.is_boolean()).map(|v| (key, v.clone())));
+        keep.insert("open".into(), Value::Object(open.collect()));
+        out.insert(column.name.to_string(), Value::Object(keep));
+    }
+    Value::Object(out)
+}
+
 fn number(width: f32) -> Value {
     serde_json::Number::from_f64(f64::from(width)).map_or(Value::Null, Value::Number)
 }
@@ -159,6 +192,37 @@ impl PanelWidths {
             let wanted: Vec<PanelId> = list.iter().filter_map(Value::as_str).filter_map(PanelId::parse).collect();
             app.ui.panel_order = crate::module::place_group(&app.ui.panel_order, group.members, &wanted);
         }
+    }
+
+    /// The folds and Solo Mode the catalog holds are the interface's now, for every module (each column has its own).
+    fn apply_folds(&self, app: &mut LccApp) {
+        let Some(saved) = self.entries.get(FOLDS) else { return };
+        for column in columns() {
+            let Some(saved) = saved.get(column.name) else { continue };
+            for p in column.panels {
+                if let Some(open) = saved.get("open").and_then(|o| o.get(p.key())).and_then(Value::as_bool) {
+                    app.ui.fold_panel(&column, *p, open);
+                }
+            }
+            // (set as it is: turning it on would fold what Expand All left open)
+            if let Some(solo) = saved.get("solo").and_then(Value::as_bool) {
+                app.ui.columns.entry(column.name.to_string()).or_default().solo = solo;
+            }
+        }
+    }
+
+    /// Folds or a Solo Mode that changed since they were last looked at: every column is what the catalog holds now.
+    fn sync_folds(&mut self, app: &LccApp) {
+        let now = folds_of(app);
+        if now == self.seen_folds {
+            return;
+        }
+        let saved = columns().zip(&now).map(|(column, (solo, open))| {
+            let open: Map<String, Value> = column.panels.iter().zip(open).map(|(p, open)| (p.key(), Value::Bool(*open))).collect();
+            (column.name.to_string(), serde_json::json!({"solo": solo, "open": open}))
+        });
+        self.entries.insert(FOLDS.to_string(), Value::Object(saved.collect()));
+        self.seen_folds = now;
     }
 
     /// `module`'s groups, as the interface holds them, are what the catalog holds. `flat` is the module's flat order
@@ -240,6 +304,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
         }
         pw.sync_order(app, None);
     }
+    pw.sync_folds(app);
     pw.seen = widths_of(app);
     pw.seen_order = orders_of(app);
     let changed = Some(Value::Object(pw.entries.clone())) != pw.written && !(pw.entries.is_empty() && pw.written.is_none());
@@ -269,6 +334,8 @@ fn opened(app: &mut LccApp, dir: Option<PathBuf>) {
         PanelWidths { dir, loaded: true, entries: read(stored.as_ref()), written: stored, module: Some(app.ui.module), ..PanelWidths::default() };
     pw.apply(app);
     pw.apply_order(app, app.ui.module);
+    pw.apply_folds(app);
+    pw.seen_folds = folds_of(app);
     pw.seen = widths_of(app);
     pw.seen_order = orders_of(app);
     app.panel_widths = pw;
@@ -293,6 +360,7 @@ pub fn flush(app: &mut LccApp) {
         pw.take(app, module);
         pw.seen = widths;
     }
+    pw.sync_folds(app);
     if pw.module == Some(module) {
         pw.sync_order(app, None);
         pw.seen_order = orders_of(app);

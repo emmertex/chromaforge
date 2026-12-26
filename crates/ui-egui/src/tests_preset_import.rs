@@ -226,15 +226,12 @@ fn importing_presets_in_library_leaves_develop_its_edit_panel() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(toast(&h).contains("Imported 1 preset"), "{}", toast(&h));
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Library, "the import leaves the screen as it is");
-    assert!(crate::panels::classic::is_open_with_key(&h.app, crate::panels::presets::IN_COLUMN_KEY), "Develop's Presets panel is unfolded");
+    assert!(h.app.ui.panel_open(crate::module::ModuleId::Develop, crate::module::PanelId::Presets), "Develop's Presets panel is unfolded");
 
     h.request("engine.execute", json!({"command": "module.develop"}), T);
     h.settle(SETTLE);
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "Develop opens with its Edit panel");
-    assert!(
-        crate::panels::classic::is_open_with_key(&h.app, crate::panels::presets::IN_COLUMN_KEY),
-        "the Presets panel is unfolded in Develop's left column"
-    );
+    assert!(crate::panels::classic::is_open(&h.app, crate::module::PanelId::Presets), "the Presets panel is unfolded in Develop's left column");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -56,11 +56,34 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
 }
 
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
-    let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
+    let popup = egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick));
+    scrolling_menu(popup, &response.ctx, response.id, add_contents)
+}
+
+/// [`context_menu`] for the empty space of `rect`: it opens on a right-click there that no control took. Nothing is laid
+/// over the space, so what is drawn in it takes its clicks as before.
+pub fn empty_space_menu(ui: &Ui, rect: Rect, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx();
+    let at = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None });
+    let opened = at.is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()))
+        && ctx.interaction_snapshot(|s| s.clicked.is_none());
+    // (the click that opens it is not one outside it)
+    let close = if opened { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClick };
+    let popup = egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::PointerFixed, ui.layer_id())
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(close);
+    scrolling_menu(popup, ctx, id, add_contents);
+}
+
+fn scrolling_menu(popup: egui::Popup<'_>, ctx: &egui::Context, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
+    let limit = (ctx.content_rect().height() - 24.0).max(120.0);
     // (judged from the pass before: the first pass of a tall menu is drawn whole)
-    let tall_id = response.id.with("context-menu-tall");
-    let tall = response.ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
-    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(|ui| {
+    let tall_id = id.with("context-menu-tall");
+    let tall = ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
+    popup.show(|ui| {
         // (the items get new ids when the menu turns tall, which happens on its second pass, before any
         // key can have put the highlight on one; a scroll area around every menu changes how they size)
         let height = if tall {

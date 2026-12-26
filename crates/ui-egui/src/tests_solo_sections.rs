@@ -42,7 +42,7 @@ fn solo_mode_closes_the_other_sections_when_one_opens() {
         let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
         assert_eq!(r["ok"], false, "{command} {params}: {r}");
     }
-    assert!(!h.app.ui.single_panel);
+    assert!(!h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN));
     assert_eq!(h.app.ui.open_sections, ["light"]);
     click(&mut h, json!({"id": "section:mixer"}));
     assert_eq!(h.app.ui.open_sections, ["light", "mixer"], "off: sections open side by side");
@@ -76,13 +76,13 @@ fn option_click_opens_just_that_section_and_the_header_menu_turns_solo_mode_on()
     assert_eq!(h.app.ui.open_sections, ["light"], "⌥-click closes the others");
     click(&mut h, json!({"id": "section:mixer", "alt": true}));
     assert_eq!(h.app.ui.open_sections, ["mixer"], "⌥-click opens a closed section alone");
-    assert!(!h.app.ui.single_panel, "⌥-click doesn't turn Solo Mode on");
+    assert!(!h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN), "⌥-click doesn't turn Solo Mode on");
 
     exec(&mut h, "section.calibration", json!({"solo": true}));
     assert_eq!(h.app.ui.open_sections, ["calibration"]);
 
     click(&mut h, json!({"id": "section:light", "button": "right"}));
-    click(&mut h, json!({"id": "sectionMenu:solo"}));
-    assert!(h.app.ui.single_panel, "the header's Solo Mode item turns it on");
+    click(&mut h, json!({"id": "columnMenu:solo"}));
+    assert!(h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN), "the header's Solo Mode item turns it on");
     assert_eq!(h.app.ui.open_sections, ["calibration"]);
 }

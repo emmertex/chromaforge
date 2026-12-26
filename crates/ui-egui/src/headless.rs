@@ -4418,7 +4418,7 @@ mod tests {
         };
         let ids = |h: &mut Headless| -> Vec<String> { rects(h).into_iter().map(|(id, _)| id).collect() };
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         // the Local Folders panel at the top of the column (it comes last by default)
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
@@ -4519,7 +4519,7 @@ mod tests {
         }
         let path = dir.to_string_lossy().to_string();
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
         let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), t);

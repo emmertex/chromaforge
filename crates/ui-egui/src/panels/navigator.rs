@@ -138,6 +138,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if title_resp.clicked() {
         super::classic::toggle(app, crate::module::PanelId::Navigator);
     }
+    super::classic::header_menu(app, &title_resp, crate::module::Edge::Left);
     let open = super::classic::is_open(app, crate::module::PanelId::Navigator);
     let custom = custom_level(ui.ctx());
     let cur = if app.ui.view == ViewMode::Detail { current(app.ui.zoom) } else { None };

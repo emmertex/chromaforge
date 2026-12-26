@@ -2388,8 +2388,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Some(other) => Err(format!("mask.solo: unknown section {other} (one of {})", crate::state::MASK_SECTIONS.join(", "))),
         },
         "view.soloSections" => bool_param(id, p, "on").map(|on| {
-            app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
-            json!({"soloSections": app.ui.single_panel})
+            let column = crate::module::DEVELOP_RIGHT_COLUMN;
+            app.ui.set_solo(column, on.unwrap_or(!app.ui.solo(column)));
+            json!({"soloSections": app.ui.solo(column)})
         }),
         "view.filterBar" => {
             // Develop's loupe has its own bar above the photo (#1317): the photo stays

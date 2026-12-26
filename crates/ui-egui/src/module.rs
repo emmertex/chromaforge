@@ -373,6 +373,9 @@ pub struct ModuleLayout {
 
     pub right: RightPanel,
 
+    /// Solo Mode as older settings files held it, one switch a module: `UiState::adopt_panel_folds` moves it to
+    /// `UiState::columns`, and it is always false after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
 
     pub order: Vec<PanelId>,
@@ -708,6 +711,67 @@ pub fn groups() -> [PanelGroup; 14] {
     ]
 }
 
+/// The name of the column Develop's Edit panels are in.
+pub const DEVELOP_RIGHT_COLUMN: &str = "develop.right";
+
+/// A side column of foldable panels: a module's left or right side.
+#[derive(Clone, Copy, Debug)]
+pub struct Column {
+    /// `<module>.<left|right>`, what the settings and the catalog name it by.
+    pub name: &'static str,
+    pub module: ModuleId,
+    pub edge: Edge,
+    pub panels: &'static [PanelId],
+}
+
+/// Every side column with foldable panels. Develop's right one is the Edit stack. The histogram is above the panels and
+/// is not one of them: Solo Mode, Expand All and Collapse All leave it alone.
+pub fn columns() -> impl Iterator<Item = Column> {
+    groups().into_iter().filter(|g| g.name != "develop.tools").map(|g| {
+        let name = if g.members == DEVELOP_EDIT { DEVELOP_RIGHT_COLUMN } else { g.name };
+        let edge = if name.ends_with(".left") { Edge::Left } else { Edge::Right };
+        Column { name, module: g.module, edge, panels: g.members }
+    })
+}
+
+/// `module`'s column that holds panel `p`.
+pub fn column_of(module: ModuleId, p: PanelId) -> Option<Column> {
+    columns().find(|c| c.module == module && c.panels.contains(&p))
+}
+
+/// The columns of foldable panels on screen's module, left first. The Import tab has none: Library's are behind it.
+pub fn columns_here(app: &LccApp) -> Vec<Column> {
+    if crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    columns().filter(|c| c.module == app.ui.module).collect()
+}
+
+/// Whether `panel.solo` with no side is on: Solo Mode in every column of the module.
+pub fn solo_here(app: &LccApp) -> bool {
+    let here = columns_here(app);
+    !here.is_empty() && here.iter().all(|c| app.ui.solo(c.name))
+}
+
+/// The columns a command's optional `side` names: that one, or every column of the module.
+fn columns_param(app: &LccApp, p: &Value) -> Result<Vec<Column>, String> {
+    let mut here = columns_here(app);
+    if let Some(side) = p.get("side").filter(|v| !v.is_null()) {
+        let edge = match side.as_str() {
+            Some("left") => Edge::Left,
+            Some("right") => Edge::Right,
+            _ => return Err(format!("side: {side} is not left or right")),
+        };
+        here.retain(|c| c.edge == edge);
+        if here.is_empty() {
+            return Err(format!("no panels that fold on the {} side here", edge.key()));
+        }
+    } else if here.is_empty() {
+        return Err("no panels that fold here".into());
+    }
+    Ok(here)
+}
+
 /// The group a declared list of panels (a column, the Edit stack or the tool strip) belongs to.
 pub fn group_of(declared: &[PanelId]) -> Option<PanelGroup> {
     let declared = if declared == DEVELOP_RIGHT { crate::panels::strip::strip_declared(ModuleId::Develop) } else { declared };
@@ -1017,7 +1081,7 @@ fn capture(app: &LccApp) -> ModuleLayout {
         auto_hide: u.auto_hide,
         toolbar: u.toolbar,
         right,
-        solo: u.single_panel,
+        solo: false,
         order: u.panel_order.clone(),
         hidden: u.hidden_panels.clone(),
         view: (u.module == ModuleId::Library).then_some(u.view),
@@ -1035,7 +1099,6 @@ fn apply(app: &mut LccApp, l: &ModuleLayout, full: bool) {
     u.auto_show = l.auto_show;
     u.auto_hide = l.auto_hide;
     u.toolbar = l.toolbar;
-    u.single_panel = l.solo;
     u.panel_order = l.order.clone();
     u.hidden_panels = l.hidden.clone();
     if full {
@@ -1255,7 +1318,8 @@ fn edges_json(app: &LccApp) -> Value {
     json!({
         "module": app.ui.module,
         "top": app.ui.module_bar, "bottom": app.ui.filmstrip, "left": edge_shown(app, Edge::Left), "right": edge_shown(app, Edge::Right),
-        "toolbar": app.ui.toolbar, "autoShow": app.ui.auto_show, "autoHide": app.ui.auto_hide, "solo": app.ui.single_panel,
+        "toolbar": app.ui.toolbar, "autoShow": app.ui.auto_show, "autoHide": app.ui.auto_hide, "solo": solo_here(app),
+        "soloSides": columns_here(app).iter().map(|c| (c.edge.key().to_string(), json!(app.ui.solo(c.name)))).collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -1282,7 +1346,11 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("panel.toolbar", "Show Toolbar", None, "Window>Panels"),
     ("panel.autoShow", "Auto Hide & Show", None, ""),
     ("panel.autoHide", "Auto Hide", None, ""),
+    // {on?, side?}: Solo Mode in one side column (left | right), or in both
     ("panel.solo", "Solo Mode", None, "Window>Panels"),
+    // {side?}: fold or unfold every panel of one side column, or of both
+    ("panel.expandAll", "Expand All Panels", None, ""),
+    ("panel.collapseAll", "Collapse All Panels", None, ""),
     ("panel.show", "Show Panel", None, ""),
     ("panel.order", "Panel Order", None, ""),
     ("panel.state", "Panel State", None, ""),
@@ -1413,6 +1481,7 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
             app.session.active().is_some() || (id == "module.develop" && !app.session.catalog.is_empty())
         }
         "module.previous" => app.ui.previous_module.is_some(),
+        "panel.solo" | "panel.expandAll" | "panel.collapseAll" => !columns_here(app).is_empty(),
         _ => true,
     })
 }
@@ -1549,10 +1618,20 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(edges_json(app))
         }
         "panel.solo" => {
-            // the one Solo Mode, the Edit sections' too (`view.soloSections`): turning it on keeps the one opened last
-            let on = bool_param(p, "on").unwrap_or(!app.ui.single_panel);
-            app.ui.set_single_panel(on);
+            let columns = columns_param(app, p)?;
+            let on = bool_param(p, "on").unwrap_or(!columns.iter().all(|c| app.ui.solo(c.name)));
+            for c in &columns {
+                app.ui.set_solo(c.name, on);
+            }
             Ok(edges_json(app))
+        }
+        "panel.expandAll" | "panel.collapseAll" => {
+            let columns = columns_param(app, p)?;
+            for c in &columns {
+                app.ui.fold_column(c, id == "panel.expandAll");
+            }
+            let open = |c: &Column| c.panels.iter().filter(|q| app.ui.panel_open(c.module, **q)).map(|q| q.key()).collect::<Vec<_>>();
+            Ok(columns.iter().map(|c| (c.edge.key().to_string(), json!({"open": open(c)}))).collect::<serde_json::Map<_, _>>().into())
         }
         "panel.show" => {
             let name = p.get("panel").and_then(Value::as_str).ok_or("missing panel")?;
