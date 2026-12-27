@@ -472,16 +472,27 @@ fn discarding_one_to_one_previews_leaves_no_full_size_copy() {
     let (mut s, id, dir) = on_disk("discard", 3000, 200);
     s.execute("library.previewSettings", &json!({"standardEdge": 1024})).unwrap();
     assert_eq!(build(&mut s, id, "full")["failed"], json!(0));
+    wait_for_preview_writes(&s);
     assert_eq!(full_preview_on_disk(&s, id), Some(3000));
     let latest = crate::media::latest_view_key(s.catalog.photo(id).unwrap(), true);
     let edge = crate::cmd::previews::standard_edge(&s);
     assert!(edge < 3000, "{edge}");
     assert_eq!(s.media.rendered.disk().unwrap().dims(latest).map(|d| d.0), Some(edge));
     assert_eq!(discard_full(&s, &[id], None).removed, 1);
+    wait_for_preview_writes(&s);
     assert_eq!(full_preview_on_disk(&s, id), None);
     let largest = files_under(&dir).iter().filter_map(|p| lcc_preview::jpeg_dims(&std::fs::read(p).unwrap())).map(|d| d.0).max();
     assert_eq!(largest, Some(edge), "a full-size copy is still on disk");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// (the background writer renames temporary files into place: list the folder only once it is done)
+fn wait_for_preview_writes(s: &Session) {
+    let t = std::time::Instant::now();
+    while s.media.rendered.queued_bytes() > 0 {
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "preview writes did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
