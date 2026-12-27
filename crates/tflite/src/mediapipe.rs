@@ -184,8 +184,11 @@ pub fn merge_windows(mut dets: Vec<Detection>, thr: f32) -> Vec<Detection> {
 }
 
 pub fn face_windows(w: usize, h: usize) -> Vec<(usize, usize, usize)> {
-    let mut out = vec![(0, 0, w.max(h))];
-    let side = (w.min(h) * 45 / 100).max(1);
+    let long = w.max(h);
+    let mut out = vec![(0, 0, long)];
+    // 45 % of the shorter edge, but never under a 24th of the longer one: on a strip (a panorama, a film strip) the
+    // first alone makes thousands of tiles, each of them an input held in memory
+    let side = (w.min(h).saturating_mul(45) / 100).max(long / 24).max(1);
     let step = (side / 2).max(1);
     let starts = |len: usize| {
         let mut v: Vec<usize> = (0..).map(|i| i * step).take_while(|s| s + side < len).collect();
@@ -966,5 +969,27 @@ mod tests {
         let mut cls = vec![-10f32; 896];
         (cls[0], huge[2], huge[3]) = (5.0, 1e27, 1e27);
         assert!(decode_blazeface(&huge, &cls, 0.5).is_empty(), "an area that overflows");
+    }
+
+    #[test]
+    fn a_strip_is_not_cut_into_thousands_of_windows() {
+        for (w, h) in [(2048, 8), (8, 2048), (60_000, 100), (4000, 1)] {
+            let ws = face_windows(w, h);
+            assert!(ws.len() <= 200, "{w}x{h}: {} windows", ws.len());
+            // the long edge is still covered from end to end, with no gap
+            let along = |t: &(usize, usize, usize)| if w > h { t.0 } else { t.1 };
+            let mut starts: Vec<usize> = ws[1..].iter().map(along).collect();
+            starts.sort_unstable();
+            starts.dedup();
+            let side = ws[1].2;
+            assert_eq!(starts.first(), Some(&0), "{w}x{h}");
+            assert!(starts.windows(2).all(|p| p[1] - p[0] <= side), "{w}x{h}: {starts:?}");
+            assert!(starts.last().unwrap() + side >= w.max(h), "{w}x{h}");
+        }
+        // a photo and a 10:1 panorama keep tiles of 45 % of the shorter edge; past about 11:1 the longer edge decides
+        assert_eq!(face_windows(4000, 3000)[1].2, 1350);
+        assert_eq!(face_windows(2000, 200)[1].2, 90);
+        assert_eq!(face_windows(2160, 200)[1].2, 90);
+        assert_eq!(face_windows(2400, 200)[1].2, 100);
     }
 }
