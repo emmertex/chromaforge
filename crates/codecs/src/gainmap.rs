@@ -55,6 +55,14 @@ impl Default for GainMapMeta {
 }
 
 impl GainMapMeta {
+    /// The weight [`apply`] takes on a screen whose peak is `headroom` times SDR white, as ISO 21496-1 viewers weigh
+    /// the map.
+    pub fn weight(&self, headroom: f32) -> f32 {
+        let stops = if headroom.is_finite() && headroom > 1.0 { headroom.log2() } else { 0.0 };
+        let range = self.alternate_headroom - self.base_headroom;
+        if range > 0.0 { ((stops - self.base_headroom) / range).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
     fn channels(&self) -> usize {
         if self.multichannel { 3 } else { 1 }
     }
@@ -484,19 +492,30 @@ pub fn compute(
 
 /// Reconstruct HDR rendition in place at `weight` in 0..1 (`(H - base_headroom) / (alternate_headroom - base_headroom)`).
 pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImage, m: &GainMapMeta, weight: f32) -> Result<()> {
+    apply_part(base, width, height, [0.0, 0.0, 1.0, 1.0], gain, m, weight)
+}
+
+/// [`apply`] to a `base` that shows only part `[x, y, w, h]` of the whole picture (each a fraction of it), at any size:
+/// what a viewer shows zoomed in, without rebuilding the whole picture.
+pub fn apply_part(base: &mut [[f32; 3]], width: usize, height: usize, part: [f32; 4], gain: &GainImage, m: &GainMapMeta, weight: f32) -> Result<()> {
     let n = width.checked_mul(height).ok_or_else(|| Error::Encode("gain map: image too large".into()))?;
-    if base.len() < n || gain.width == 0 || gain.height == 0 || !matches!(gain.channels, 1 | 3) || !gain.has_samples() {
+    if base.len() < n || n == 0 || gain.width == 0 || gain.height == 0 || !matches!(gain.channels, 1 | 3) || !gain.has_samples() {
         return Err(Error::Encode("gain map: base and gain map sizes don't match".into()));
     }
     if !m.is_valid() {
         return Err(Error::Encode("gain map: unusable metadata".into()));
     }
+    if !part.iter().all(|v| v.is_finite()) {
+        return Err(Error::Encode("gain map: unusable part".into()));
+    }
     let weight = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 1.0 };
-    let (sx, sy) = (gain.width as f32 / width as f32, gain.height as f32 / height as f32);
+    let [left, top, wide, high] = part;
+    let (x0, y0) = (left * gain.width as f32, top * gain.height as f32);
+    let (sx, sy) = (wide * gain.width as f32 / width as f32, high * gain.height as f32 / height as f32);
     let inv_gamma = m.gamma.map(|g| 1.0 / g);
-    for (i, p) in base.iter_mut().enumerate().take(n) {
+    let pixel = |i: usize, p: &mut [f32; 3]| {
         let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
-        let (gx, gy) = (x * sx, y * sy);
+        let (gx, gy) = (x0 + x * sx, y0 + y * sy);
         let mut g = [0f32; 3];
         for (c, gc) in g.iter_mut().enumerate() {
             let src = if gain.channels == 3 { c } else { 0 };
@@ -507,6 +526,13 @@ pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImag
             let v = (p[c] + m.base_offset[c]) * (g[c] * weight).exp2() - m.alternate_offset[c];
             p[c] = v.max(0.0);
         }
+    };
+    if let Some(base) = base.get_mut(..n) {
+        lcc_raster::par_rows(base, width, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                pixel(y * width + x, p);
+            }
+        });
     }
     Ok(())
 }
@@ -1037,5 +1063,24 @@ mod tests {
         let g = GainImage { width: 2, height: 2, channels: 1, data: vec![0; 3] };
         assert!(apply(&mut [[0.0; 3]; 4], 2, 2, &g, &GainMapMeta::default(), 1.0).is_err());
         assert!(compute(&[], &[], 0, 0, [0.3, 0.6, 0.1], &GainMapOptions::default()).is_err());
+    }
+
+    /// What a zoomed view rebuilds for the part on screen is that part of the whole picture rebuilt.
+    #[test]
+    fn a_part_rebuilds_as_that_part_of_the_whole_picture() {
+        let (w, h) = (64, 48);
+        let sdr: Vec<[f32; 3]> = (0..w * h).map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5]).collect();
+        let hdr: Vec<[f32; 3]> = sdr.iter().enumerate().map(|(i, p)| p.map(|v| v * (1.0 + 3.0 * ((i % 7) as f32 / 7.0)))).collect();
+        let (map, meta) = compute(&sdr, &hdr, w, h, [0.2126, 0.7152, 0.0722], &GainMapOptions::default()).unwrap();
+        let mut whole = sdr.clone();
+        apply(&mut whole, w, h, &map, &meta, 0.8).unwrap();
+        let (x0, y0, pw, ph) = (16, 8, 32, 24);
+        let mut part: Vec<[f32; 3]> = (0..pw * ph).map(|i| sdr[(y0 + i / pw) * w + x0 + i % pw]).collect();
+        let region = [x0 as f32 / w as f32, y0 as f32 / h as f32, pw as f32 / w as f32, ph as f32 / h as f32];
+        apply_part(&mut part, pw, ph, region, &map, &meta, 0.8).unwrap();
+        for (i, p) in part.iter().enumerate() {
+            let want = whole[(y0 + i / pw) * w + x0 + i % pw];
+            assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "pixel {i}: {p:?}, not {want:?}");
+        }
     }
 }

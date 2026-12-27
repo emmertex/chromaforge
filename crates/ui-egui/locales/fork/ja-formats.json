@@ -143,6 +143,7 @@
   "Generative fills take {size} now.": "生成塗りつぶしは現在 {size} を使用しています。",
   "Go Back to Version {version}": "バージョン {version} に戻す",
   "Goes into the group “{group}” that exists already.": "既存のグループ「{group}」に入ります。",
+  "HDR shows a {n} px version": "HDR は {n} px 版を表示しています",
   "Healed {n} blemishes": "{n} か所のシミを修復しました",
   "Hold {} and drag or scroll": "{} を押したままドラッグまたはスクロール",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}：位置合わせ合成は通常合成よりノイズが目立つことがあります。「ピクセルシフト（通常合成）」はカメラ自身のパターンを使います。",

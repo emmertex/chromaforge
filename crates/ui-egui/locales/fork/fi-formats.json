@@ -150,6 +150,7 @@
   "Generative fills take {size} now.": "Generatiiviset täytöt vievät nyt tilaa {size}.",
   "Go Back to Version {version}": "Palaa versioon {version}",
   "Goes into the group “{group}” that exists already.": "Menee olemassa olevaan ryhmään ”{group}”.",
+  "HDR shows a {n} px version": "HDR näyttää {n} px:n version",
   "Healed {n} blemishes": "Korjattu {n} näppylää",
   "Hold {} and drag or scroll": "Pidä {} ja vedä tai vieritä",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}: rekisteröity yhdistäminen voi olla kohinaisempi kuin tavallinen. Pixel Shift, tavallinen yhdistäminen käyttää kameran omaa kuviota.",

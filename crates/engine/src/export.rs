@@ -3033,6 +3033,27 @@ fn finish_deep_over_at<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &Ex
     std::borrow::Cow::Owned(img)
 }
 
+/// The 8-bit picture `img` of colour space `space` as sRGB, colours outside it cut off.
+pub fn to_srgb8(img: &mut Rgba8, space: OutputSpace) {
+    if space == OutputSpace::Srgb {
+        return;
+    }
+    let trc = space.trc();
+    let m = lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
+    let lut: [f32; 256] = std::array::from_fn(|v| trc.decode(v as f32 / 255.0));
+    lcc_raster::par_rows(&mut img.data, img.width.max(1), |_, row| {
+        for p in row {
+            let lin = [0, 1, 2].map(|c| lut.get(usize::from(p[c])).copied().unwrap_or(0.0));
+            let out = [0, 1, 2].map(|i| {
+                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
+                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
+            });
+            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
+            *p = [v[0], v[1], v[2], p[3]];
+        }
+    });
+}
+
 /// Encode a gain map file of `o.format` (JPEG, AVIF or JPEG XL; see [`ExportOptions::gain_map`])
 /// from an SDR and an HDR rendition: the JPEG path with its file-size limit, or the single encode
 /// of AVIF and JPEG XL (their gain map is written once, with the base).
@@ -3947,6 +3968,15 @@ fn full_preview_on(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize, gpu:
     }
 }
 
+/// [`full_preview`] for a preview that also shows HDR ([`crate::export_hdr_preview`]): the plan, and whether HDR is
+/// part of it at full size. When only the SDR picture fits, the plan is the SDR one and HDR is shown from a smaller
+/// render.
+pub fn full_preview_with_hdr(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize) -> (FullPreview, bool) {
+    let (w, h) = output_size(p, o);
+    let both = full_preview(p, o, limit.saturating_sub(w.saturating_mul(h).saturating_mul(GAIN_MAP_BYTES_PER_PX)));
+    if both != FullPreview::TooLarge { (both, true) } else { (full_preview(p, o, limit), false) }
+}
+
 /// Hold `bytes` of the export's memory while a preview renders, so that it and a running export don't add up. `None`:
 /// `stop()` said so while it waited.
 pub fn hold_preview_memory(bytes: usize, stop: &dyn Fn() -> bool) -> Option<impl Sized> {
@@ -4572,18 +4602,8 @@ impl ExportPreview {
     /// than sRGB both are converted with the same matrix the pipeline uses.
     pub fn to_display(&self) -> (Rgba8, Option<(usize, usize, Vec<[f32; 3]>)>) {
         let to_srgb = |space: OutputSpace| lcc_color::RgbSpace::to_space(&space.rgb_space(), &lcc_color::SRGB).to_f32();
-        let trc = self.space.trc();
-        let m = to_srgb(self.space);
         let mut sdr = self.sdr.clone();
-        for p in sdr.data.iter_mut() {
-            let lin = [0, 1, 2].map(|c| trc.decode(f32::from(p[c]) / 255.0));
-            let out = [0, 1, 2].map(|i| {
-                let v = (0..3).map(|k| m[i][k] * lin[k]).sum::<f32>();
-                lcc_color::transfer::linear_to_srgb(if v.is_finite() { v.max(0.0) } else { 0.0 })
-            });
-            let v: [u8; 3] = out.map(|v| (v * 255.0 + 0.5) as u8);
-            *p = [v[0], v[1], v[2], p[3]];
-        }
+        to_srgb8(&mut sdr, self.space);
         let hdr = self.hdr.as_ref().map(|h| {
             let m = to_srgb(h.space);
             let v = match &h.samples {
@@ -5897,7 +5917,7 @@ pub fn export_mix() -> bool {
 
 /// Working memory a gain map JPEG adds per output pixel ([`encode_gain_map_jpeg`]): the float HDR
 /// rendition (12 B), the SDR one in linear light (12 B) and the stages its two renders share.
-const GAIN_MAP_BYTES_PER_PX: usize = 48;
+pub const GAIN_MAP_BYTES_PER_PX: usize = 48;
 /// Mixed into an export job's key: its exact-size request renders differently from a fitted one.
 const EXACT_SIZE_KEY: u64 = 0x86e2_fadc_0917_b435;
 

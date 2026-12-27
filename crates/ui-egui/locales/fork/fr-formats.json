@@ -141,6 +141,7 @@
   "Generative fills take {size} now.": "Les remplissages génératifs occupent actuellement {size}.",
   "Go Back to Version {version}": "Revenir à la version {version}",
   "Goes into the group “{group}” that exists already.": "Va dans le groupe « {group} », qui existe déjà.",
+  "HDR shows a {n} px version": "Le HDR affiche une version de {n} px",
   "Healed {n} blemishes": "{n} imperfections corrigées",
   "Hold {} and drag or scroll": "Maintenir {} et faire glisser ou défiler",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso} : une fusion recalée peut être plus bruitée que la fusion simple. « Pixel Shift, fusion simple » utilise le motif propre de l’appareil.",

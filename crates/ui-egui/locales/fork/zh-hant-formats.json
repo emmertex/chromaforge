@@ -143,6 +143,7 @@
   "Generative fills take {size} now.": "生成式填滿目前佔用 {size}。",
   "Go Back to Version {version}": "返回版本 {version}",
   "Goes into the group “{group}” that exists already.": "將放入已存在的群組「{group}」。",
+  "HDR shows a {n} px version": "HDR 顯示的是 {n} px 版本",
   "Healed {n} blemishes": "已修復 {n} 處瑕疵",
   "Hold {} and drag or scroll": "按住 {} 並拖曳或捲動",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}：對位合併的雜訊可能比一般合併更明顯。「像素位移，一般合併」使用相機本身的圖樣。",
