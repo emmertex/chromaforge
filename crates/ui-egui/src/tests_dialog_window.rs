@@ -1,6 +1,7 @@
 //! The sizes held by `dialog_window` (docs/dialog-windows.md).
 
 use super::*;
+use crate::window_memory::KeptWindows;
 
 /// What the last of `n` runs of `each` gave.
 fn after<T>(n: u32, mut each: impl FnMut() -> T) -> T {
@@ -11,6 +12,8 @@ fn after<T>(n: u32, mut each: impl FnMut() -> T) -> T {
 }
 
 const ID: &str = "dialog-window-test";
+/// The name its size and place are saved under.
+const NAME: &str = "test";
 
 /// One frame of a window that asks for `width`, with `add` in it: its rect.
 fn frame(ctx: &Context, screen: egui::Vec2, width: f32, page: u32, add: impl Fn(&mut Ui)) -> Rect {
@@ -223,8 +226,9 @@ struct Sized {
     /// The height of its content when it isn't filled.
     content: f32,
     opens: Option<egui::Vec2>,
-    kept: Option<[f32; 2]>,
-    keeps: bool,
+    /// The behaviour it names, and what the settings hold of the windows.
+    keeps: Option<Keeps>,
+    settings: KeptWindows,
     page: u32,
     /// What the system takes of the screen's left and right.
     insets: f32,
@@ -243,8 +247,8 @@ impl Sized {
             title_bar: false,
             content: 200.0,
             opens: None,
-            kept: None,
-            keeps: false,
+            keeps: None,
+            settings: KeptWindows::default(),
             page: 0,
             insets: 0.0,
             footer,
@@ -257,14 +261,15 @@ impl Sized {
         let safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32::symmetric(self.insets, 0.0)));
         let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen));
         let input = egui::RawInput { screen_rect, safe_area_insets, events, ..Default::default() };
-        let mut kept = self.kept;
+        let settings = &mut self.settings;
         let mut out = self.ctx.run_ui(input, |ui| {
+            crate::window_memory::sync(ui.ctx(), settings);
             let mut window = egui::Window::new("test").title_bar(self.title_bar).held(self.kind, id, 400.0).page(self.page);
             if let Some(opens) = self.opens {
                 window = window.sized(opens, vec2(300.0, 200.0));
             }
-            if self.keeps {
-                window = window.kept(&mut kept);
+            if let Some(keeps) = self.keeps {
+                window = window.keeps(keeps, NAME);
             }
             let shown = window.show(ui.ctx(), |ui| {
                 let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
@@ -280,8 +285,14 @@ impl Sized {
             crate::dialog_frame::ModalLayout::finish(ui.ctx(), id, shown.map(|w| w.response.rect));
         });
         out.textures_delta.clear();
-        self.kept = kept;
         self.ctx.memory(|m| m.area_rect(id)).expect("the window")
+    }
+
+    /// The app is started again with the settings it left.
+    fn restart(&mut self) {
+        let file = serde_json::to_string(&self.settings).expect("the settings");
+        self.settings = serde_json::from_str(&file).expect("what they were");
+        self.ctx = Context::default();
     }
 
     /// It isn't drawn for a few frames.
@@ -318,7 +329,7 @@ fn near(a: f32, b: f32) -> bool {
 #[test]
 fn a_question_has_no_sides_to_drag_and_forms_and_lists_have_both() {
     for (kind, resizes) in [(Kind::Question, false), (Kind::Form, true), (Kind::Content, true)] {
-        assert_eq!(kind.resizable(), resizes);
+        assert_eq!(kind.usual(), if resizes { Keeps::UntilQuit } else { Keeps::Fixed });
         let mut w = Sized::new(kind);
         let open = w.settle();
         assert!(near(open.width(), 400.0) && open.height() < 300.0, "{kind:?} opens as large as its content: {open:?}");
@@ -385,28 +396,104 @@ fn the_text_size_and_the_language_leave_the_users_size() {
     assert_eq!(after, given);
 }
 
+/// A window that opens at a size and is kept across restarts.
+fn kept_across() -> Sized {
+    Sized { opens: Some(vec2(600.0, 500.0)), keeps: Some(Keeps::AcrossRestarts), ..Sized::new(Kind::Content) }
+}
+
 #[test]
-fn a_window_that_opens_at_a_size_keeps_the_users_across_starts() {
-    let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, ..Sized::new(Kind::Content) };
+fn a_window_kept_across_restarts_opens_as_large_and_where_it_was_left() {
+    let mut w = kept_across();
     let open = w.settle();
     assert!(near(open.width(), 600.0) && near(open.height(), 500.0), "{open:?}");
-    assert_eq!(w.kept, None, "the size it opens at is nobody's choice");
+    assert!(w.settings.is_empty(), "the size and the place it opens at are nobody's choice");
     let given = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(-1000.0, 40.0)).size();
     assert!(near(given.x, 300.0) && near(given.y, 540.0), "no narrower than its least: {given:?}");
-    let kept = w.kept.expect("the user's size is kept");
-    assert!(near(kept[0], given.x) && near(kept[1], given.y), "{kept:?}");
-    // the next start
-    let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(kept), ..Sized::new(Kind::Content) };
-    assert!((w.settle().size() - given).length() < 1.5);
-    for nonsense in [[f32::NAN, 400.0], [-5.0, 400.0], [f32::INFINITY, 1.0], [0.0, 0.0]] {
-        let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(nonsense), ..Sized::new(Kind::Content) };
-        assert_eq!(w.settle().size(), open.size(), "{nonsense:?}");
+    let now = w.settle();
+    let left = w.drag(header(now), vec2(-120.0, -30.0));
+    assert!((left.min - now.min - vec2(-120.0, -30.0)).length() < 1.5, "{now:?} to {left:?}");
+    w.restart();
+    let again = w.settle();
+    assert!((again.size() - given).length() < 1.5 && (again.min - left.min).length() < 1.5, "{left:?}, then {again:?}");
+}
+
+#[test]
+fn each_behaviour_keeps_a_form_as_long_as_it_says() {
+    for (keeps, reopened, restarted) in [(Keeps::Fixed, false, false), (Keeps::UntilQuit, true, false), (Keeps::AcrossRestarts, true, true)] {
+        let mut w = Sized { keeps: Some(keeps), ..Sized::new(Kind::Form) };
+        let open = w.settle();
+        let larger = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(90.0, 80.0));
+        assert_eq!((larger.size() - open.size()).length() > 100.0, keeps != Keeps::Fixed, "{keeps:?}: its sides: {open:?} to {larger:?}");
+        let left = w.drag(header(larger), vec2(-130.0, 60.0));
+        assert!((left.min - larger.min - vec2(-130.0, 60.0)).length() < 1.5, "{keeps:?}: it can be moved: {larger:?} to {left:?}");
+        let close = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.size() - b.size()).length() < 1.5;
+        w.close();
+        let again = w.settle();
+        assert!(close(again, if reopened { left } else { open }), "{keeps:?}: opened again: {again:?}");
+        w.restart();
+        let next = w.settle();
+        assert!(close(next, if restarted { left } else { open }), "{keeps:?}: after a restart: {next:?}");
+        assert_eq!(w.settings.is_empty(), !restarted, "{keeps:?}");
     }
-    for (kept, screen) in [([1e9, 1e9], SCREEN), ([1.0, 1.0], SCREEN), ([900.0, 900.0], vec2(200.0, 100.0))] {
-        let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(kept), screen, ..Sized::new(Kind::Content) };
+}
+
+#[test]
+fn a_question_is_fixed_whatever_it_names() {
+    let mut w = Sized { keeps: Some(Keeps::AcrossRestarts), ..Sized::new(Kind::Question) };
+    let open = w.settle();
+    w.drag(header(open), vec2(130.0, -70.0));
+    w.close();
+    assert_eq!(w.settle(), open);
+    assert!(w.settings.is_empty());
+}
+
+#[test]
+fn a_screen_too_small_for_what_is_saved_doesnt_change_it() {
+    let mut w = kept_across();
+    let open = w.settle();
+    w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(200.0, 60.0));
+    let now = w.settle();
+    let left = w.drag(header(now), vec2(190.0, 40.0));
+    let saved = w.settings.clone();
+    for screen in [vec2(500.0, 360.0), vec2(200.0, 100.0), vec2(1.0, 1.0)] {
+        w.restart();
+        w.screen = screen;
         let r = w.settle();
-        assert!(r.width() <= screen.x && r.height() <= screen.y && r.width() >= 1.0, "{kept:?} on {screen:?}: {r:?}");
-        assert_eq!(w.kept, Some(kept), "a small screen doesn't change what is kept");
+        let on = Rect::from_min_size(egui::Pos2::ZERO, screen);
+        assert!(screen.x < 100.0 || (on.contains_rect(r) && r.width() >= 1.0), "{screen:?}: {r:?}");
+        assert_eq!(w.settings, saved, "{screen:?}");
+    }
+    w.screen = SCREEN;
+    let back = w.settle();
+    assert!((back.min - left.min).length() < 1.5 && (back.size() - left.size()).length() < 1.5, "{left:?}, then {back:?}");
+}
+
+#[test]
+fn a_saved_value_that_is_no_size_or_place_is_the_usual_one() {
+    let open = kept_across().settle();
+    for value in [
+        r#"{"size": [-5, 400], "at": [-3, 10]}"#,
+        r#"{"size": [0, 0], "at": [1e30, 4]}"#,
+        r#"{"size": [1e30, 400], "at": "left"}"#,
+        r#"{"size": [null, 400], "at": [1]}"#,
+        r#"{"size": "large"}"#,
+        "7",
+        "null",
+        "[]",
+    ] {
+        let mut w = kept_across();
+        w.settings = serde_json::from_str(&format!(r#"{{"{NAME}": {value}}}"#)).expect("damage is no error");
+        assert_eq!(w.settle(), open, "{value}");
+    }
+    // (each part on its own)
+    let mut w = kept_across();
+    w.settings = serde_json::from_str(&format!(r#"{{"{NAME}": {{"size": "large", "at": [20, 30]}}}}"#)).expect("read");
+    assert_eq!(w.settle(), Rect::from_min_size(egui::pos2(20.0, 30.0), open.size()));
+    for size in [[30000.0, 30000.0], [1.0, 1.0]] {
+        let mut w = kept_across();
+        w.settings = serde_json::from_str(&format!(r#"{{"{NAME}": {{"size": {size:?}}}}}"#)).expect("read");
+        let r = w.settle();
+        assert!(Rect::from_min_size(egui::Pos2::ZERO, SCREEN).contains_rect(r) && r.width() >= 300.0, "{size:?}: {r:?}");
     }
 }
 
@@ -495,10 +582,11 @@ fn a_place_that_is_no_place_gives_the_middle() {
     let mut w = Sized::new(Kind::Form);
     let open = w.settle();
     for at in [egui::pos2(f32::NAN, 10.0), egui::pos2(f32::INFINITY, f32::NEG_INFINITY)] {
-        w.ctx.data_mut(|d| d.insert_temp(Id::new(ID).with(PLACE), Place { at: Some(at), ..Place::default() }));
+        give(&w.ctx, &Kept::Run(Id::new(ID)), |g| g.at = Some(at));
         assert_eq!(w.settle(), open, "{at:?}");
     }
-    w.ctx.data_mut(|d| d.insert_temp(Id::new(ID).with(PLACE), Place { at: Some(egui::pos2(1e30, -1e30)), moving: true, page: 1, last: u64::MAX }));
+    give(&w.ctx, &Kept::Run(Id::new(ID)), |g| g.at = Some(egui::pos2(1e30, -1e30)));
+    w.ctx.data_mut(|d| d.insert_temp(Id::new(ID).with(PLACE), Place { moving: true, page: 1, last: u64::MAX }));
     let r = w.settle();
     assert!(Rect::from_min_size(egui::Pos2::ZERO, SCREEN).contains_rect(r), "{r:?}");
 }
