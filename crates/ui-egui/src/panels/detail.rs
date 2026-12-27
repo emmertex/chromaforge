@@ -3893,10 +3893,6 @@ pub(crate) fn request_hdr(app: &mut LccApp, view: u8, job: lcc_engine::media::Re
     }
     let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
     app.renderer.set_hdr_headroom(headroom);
-    // (an extended-linear surface takes sRGB: no monitor profile conversion)
-    if let Some(o) = app.services.hdr_output.as_ref() {
-        app.renderer.set_surface_extended_linear(o.extended());
-    }
     let job = if edited && editing(app, job.photo) && adjust_drafts(app) { job.draft() } else { job };
     let mut job = hdr_view_job(job, headroom);
     // (on the GPU its texture's texels are made there, for the headroom the output uploads with)

@@ -868,11 +868,6 @@ pub trait HdrOutput {
     fn gpu_memory(&mut self) -> Option<u64> {
         None
     }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
-    }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.
     /// `None` (the default): views come back with their floats, for [`Self::upload`].
