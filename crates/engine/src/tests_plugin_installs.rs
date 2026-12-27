@@ -512,40 +512,6 @@ fn a_filters_about_fields_are_checked_as_a_plugins() {
     assert_eq!(row.unwrap()["about"], about);
 }
 
-/// Plug-ins and pixel filters keep the About checks in two copies (`lcc-filters` doesn't depend on
-/// the plug-in host): both copies keep and drop the same values, with the same reasons.
-#[test]
-fn plugin_and_filter_about_checks_agree() {
-    let huge = format!("https://example.com/{}", "a".repeat(lcc_plugins::about::MAX_LINK_BYTES));
-    let values = [
-        json!("https://example.com"),
-        json!("https://github.com/me/x/tree/main/y"),
-        json!("http://example.com"),
-        json!("javascript:alert(1)"),
-        json!("https://a@b.com/"),
-        json!("https://éxample.com/"),
-        json!(""),
-        json!(null),
-        json!(7),
-        json!({"a": 1}),
-        json!(huge),
-        json!("MIT\nOR GPL"),
-        json!("MIT\u{202E}LPG"),
-        json!("x".repeat(lcc_plugins::about::MAX_LICENSE_BYTES + 1)),
-    ];
-    for field in lcc_plugins::about::ABOUT_FIELDS {
-        for v in &values {
-            let raw = json!({ *field: v });
-            let (p, pd) = lcc_plugins::About::parse(&raw);
-            let (f, fd) = lcc_filters::About::parse(&raw);
-            assert_eq!((p.info(), pd), (f.info(), fd), "{raw}");
-        }
-    }
-    for url in ["https://GitHub.com/a", "https://x.com:1/", "https://x.com:/", "https://a..b/"] {
-        assert_eq!(lcc_plugins::about::link_host(url), lcc_filters::about::link_host(url), "{url}");
-    }
-}
-
 /// A plug-in whose `lcc_manifest` returns `manifest` (or traps, when `None`), stamped with `section`,
 /// written to `<name>.wasm` in a Temp folder of its own.
 pub(crate) fn stamped_file(name: &str, manifest: Option<&Value>, section: &Value) -> lcc_testkit::TempFile {

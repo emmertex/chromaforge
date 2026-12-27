@@ -1,5 +1,6 @@
 //! The filter manifest (`pc_manifest`) and parameter schema (ported from the PhotoCraft plug-in host).
 
+use lcc_pluginkit::text::printable;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -172,11 +173,10 @@ pub struct ParamSection {
 /// `v` as parameter sections, for a manifest with parameters `params`.
 fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<ParamSection> {
     let Some(list) = v.and_then(Value::as_array) else { return Vec::new() };
-    let printable = |l: &str| l.chars().count() <= 64 && l.chars().all(|c| !c.is_control() && !hidden_format(c)) && l.chars().any(visible);
     let mut placed: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for sec in list.iter().take(MAX_SECTIONS) {
-        let Some(label) = sec.get("label").and_then(Value::as_str).map(str::trim).filter(|l| printable(l)) else { continue };
+        let Some(label) = sec.get("label").and_then(Value::as_str).map(str::trim).filter(|l| printable(l, 64)) else { continue };
         let Some(names) = sec.get("params").and_then(Value::as_array) else { continue };
         let mut mine = Vec::new();
         for n in names.iter().filter_map(Value::as_str) {
@@ -274,8 +274,7 @@ pub const MAX_STATUS_CHARS: usize = 120;
 /// Anything else (another type, control or hidden formatting characters, too long, blank) is none.
 pub fn analysis_status(analysis: &Value) -> Option<&str> {
     let t = analysis.get(STATUS_KEY)?.as_str()?.trim();
-    let ok = t.chars().count() <= MAX_STATUS_CHARS && t.chars().all(|c| !c.is_control() && !hidden_format(c)) && t.chars().any(visible);
-    ok.then_some(t)
+    printable(t, MAX_STATUS_CHARS).then_some(t)
 }
 
 /// How the image is cut into bands (see [`Manifest::bands`]).
@@ -412,7 +411,7 @@ impl Manifest {
             .get("shortcut")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|t| !t.is_empty() && t.chars().count() <= 32 && t.chars().all(|c| !c.is_control() && !hidden_format(c)) && t.chars().any(visible))
+            .filter(|t| printable(t, 32))
             .map(str::to_string);
         if let Some(ps) = raw.get("params").and_then(Value::as_object) {
             man.labels = man
@@ -420,8 +419,7 @@ impl Manifest {
                 .iter()
                 .filter_map(|(k, _)| {
                     let l = ps.get(k)?.get("label")?.as_str()?.trim();
-                    let ok = l.chars().count() <= 64 && l.chars().all(|c| !c.is_control() && !hidden_format(c)) && l.chars().any(visible);
-                    ok.then(|| (k.clone(), l.to_string()))
+                    printable(l, 64).then(|| (k.clone(), l.to_string()))
                 })
                 .collect();
             man.groups = man
@@ -431,10 +429,8 @@ impl Manifest {
                     let ParamSpec::Choice { options, .. } = spec else { return None };
                     let names: Vec<String> =
                         ps.get(k)?.get("groups")?.as_array()?.iter().map(|g| g.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>()?;
-                    let printable = |g: &String| {
-                        g.is_empty() || (g.chars().count() <= 64 && g.chars().all(|c| !c.is_control() && !hidden_format(c)) && g.chars().any(visible))
-                    };
-                    (names.len() == options.len() && names.iter().all(printable) && names.iter().any(|g| !g.is_empty())).then(|| (k.clone(), names))
+                    let shows = |g: &String| g.is_empty() || printable(g, 64);
+                    (names.len() == options.len() && names.iter().all(shows) && names.iter().any(|g| !g.is_empty())).then(|| (k.clone(), names))
                 })
                 .collect();
             man.remember = man
@@ -452,8 +448,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("invalid id {:?}: use 1-64 characters from A-Z a-z 0-9 . _ -", self.id)));
         }
         let name = self.name.trim();
-        let printable = name.chars().all(|c| !c.is_control() && !hidden_format(c)) && name.chars().any(visible);
-        if !printable || name.chars().count() > 64 {
+        if !printable(name, 64) {
             return Err(Error::Manifest("`name` must be 1-64 printable characters".into()));
         }
         if self.version.len() > 32 || self.description.len() > 1024 || self.author.len() > 128 {
@@ -649,62 +644,6 @@ pub fn humanise(key: &str) -> String {
 /// `[A-Za-z0-9._-]{1,64}`.
 pub fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// The Unicode format characters (general category Cf, Unicode 15.1). Most draw nothing, and the bidi
-/// controls among them (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) reorder surrounding text.
-const FORMAT: &[(char, char)] = &[
-    ('\u{AD}', '\u{AD}'),
-    ('\u{600}', '\u{605}'),
-    ('\u{61C}', '\u{61C}'),
-    ('\u{6DD}', '\u{6DD}'),
-    ('\u{70F}', '\u{70F}'),
-    ('\u{890}', '\u{891}'),
-    ('\u{8E2}', '\u{8E2}'),
-    ('\u{180E}', '\u{180E}'),
-    ('\u{200B}', '\u{200F}'),
-    ('\u{202A}', '\u{202E}'),
-    ('\u{2060}', '\u{2064}'),
-    ('\u{2066}', '\u{206F}'),
-    ('\u{FEFF}', '\u{FEFF}'),
-    ('\u{FFF9}', '\u{FFFB}'),
-    ('\u{110BD}', '\u{110BD}'),
-    ('\u{110CD}', '\u{110CD}'),
-    ('\u{13430}', '\u{1343F}'),
-    ('\u{1BCA0}', '\u{1BCA3}'),
-    ('\u{1D173}', '\u{1D17A}'),
-    ('\u{E0001}', '\u{E0001}'),
-    ('\u{E0020}', '\u{E007F}'),
-];
-
-/// Default-ignorable characters outside Cf (fillers, variation selectors): allowed in a name, but
-/// they draw nothing on their own.
-const BLANK: &[(char, char)] = &[
-    ('\u{34F}', '\u{34F}'),
-    ('\u{115F}', '\u{1160}'),
-    ('\u{17B4}', '\u{17B5}'),
-    ('\u{180B}', '\u{180D}'),
-    ('\u{180F}', '\u{180F}'),
-    ('\u{3164}', '\u{3164}'),
-    ('\u{FE00}', '\u{FE0F}'),
-    ('\u{FFA0}', '\u{FFA0}'),
-    ('\u{E0100}', '\u{E01EF}'),
-];
-
-fn in_ranges(c: char, ranges: &[(char, char)]) -> bool {
-    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
-}
-
-/// A format character a label must not carry: it hides in the label or reorders it. The zero-width
-/// non-joiner and joiner stay allowed: Persian, Indic scripts and emoji sequences need them, and they
-/// cannot reorder text.
-fn hidden_format(c: char) -> bool {
-    !matches!(c, '\u{200C}' | '\u{200D}') && in_ranges(c, FORMAT)
-}
-
-/// A character that draws something on its own.
-fn visible(c: char) -> bool {
-    !c.is_whitespace() && !c.is_control() && !in_ranges(c, FORMAT) && !in_ranges(c, BLANK)
 }
 
 fn valid_key(k: &str) -> bool {

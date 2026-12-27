@@ -5530,6 +5530,8 @@ dependencies = [
 name = "lcc-pluginkit"
 version = "26.52.1"
 dependencies = [
+ "serde",
+ "serde_json",
  "wasmi",
  "wat",
 ]

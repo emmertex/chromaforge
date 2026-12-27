@@ -3,14 +3,13 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod about;
 mod apply;
 pub mod manifest;
 mod registry;
 mod runtime;
 mod sniff;
 
-pub use about::About;
+pub use lcc_pluginkit::about::{self, About};
 pub use apply::{FrameInfo, ImageSource, MAX_MERGE, MAX_MERGE_BYTES};
 pub use manifest::{
     Analyze, AnalyzeArea, Area, Bands, BaseTone, Header, Kind, MAX_STATUS_CHARS, Manifest, ParamSection, ParamSpec, STATUS_KEY, Stage,

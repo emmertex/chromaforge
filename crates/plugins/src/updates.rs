@@ -17,9 +17,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::about::{hidden, link_field};
+use crate::about::link_field;
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id};
 use crate::permissions::{Group, Permissions, Request};
+use lcc_pluginkit::text::hidden;
 
 /// Feed format this version reads: a feed's top-level `format` must equal it.
 pub const FORMAT: u64 = 1;
