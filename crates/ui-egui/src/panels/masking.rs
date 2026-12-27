@@ -1382,9 +1382,9 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
         .resizable(true)
         .default_pos(at.max(usable.min))
         .default_width(280.0)
-        .min_width(220.0)
-        .max_height((usable.height() - 120.0).max(160.0))
         .held(crate::dialog_window::Kind::Palette, egui::Id::new("maskListWindow"), None)
+        .between(220.0..=usable.width().max(220.0), Some(64.0..=(usable.height() - 120.0).max(160.0)))
+        .keeps(crate::window_memory::Keeps::AcrossRestarts, "masks")
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());
             egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show(ui, |ui| {

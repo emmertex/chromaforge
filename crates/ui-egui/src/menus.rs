@@ -94,6 +94,7 @@ pub const DELETE_SOURCES_LABEL: &str = "Delete Merge Sources";
 pub const UI_COMMANDS: &[UiCommand] = &[
     ("ui.dock", "Arrange Panel", None, ""),
     ("ui.dock.reset", "Reset Panel Layout", None, "Window>Panels"),
+    ("view.resetWindows", "Reset Window Sizes and Positions", None, "Window>Panels"),
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
     // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
@@ -966,6 +967,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
+    }
+    if id == "view.resetWindows" {
+        // {}: every dialog and floating window goes back to its usual size and place, the saved ones too
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        crate::window_memory::reset(&ctx, &mut app.ui);
+        return Some(Ok(json!({})));
     }
     if (id.starts_with("import.") || id.starts_with("view.") && id.ends_with("Tab"))
         && let Some(r) = crate::import_tab::run(app, id, p)

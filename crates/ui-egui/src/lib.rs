@@ -196,6 +196,7 @@ pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
 pub mod window_config;
+pub mod window_memory;
 pub mod window_place;
 
 #[cfg(test)]
@@ -4439,6 +4440,8 @@ impl LccApp {
             ctx.request_repaint();
             return;
         }
+        window_memory::take_over(&ctx, &mut self.ui);
+        window_memory::sync(&ctx, &mut self.ui.kept_windows);
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {

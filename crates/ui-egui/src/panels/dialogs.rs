@@ -530,10 +530,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     };
     // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
-    // The two managers' lists fill the window and never widen it; each keeps the size it is given, across starts.
-    let profiles_manager = matches!(dlg, Dialog::ProfileManager { .. });
-    let presets = matches!(dlg, Dialog::PresetsManager { .. }) || profiles_manager;
-    let mut kept = if profiles_manager { app.ui.profile_manager_size } else { app.ui.presets_manager_size };
+    // The two managers' lists fill the window and never widen it; each keeps its size and place across restarts.
+    let manager = match dlg {
+        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
+        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
+        _ => None,
+    };
     let window_id = window_id(&dlg);
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
@@ -579,9 +581,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let aside = (insets.left - insets.right) / 2.0;
     let window = if sheet {
         window.held(kind, window_id, None).sheet(width, egui::vec2(aside, -insets.bottom))
-    } else if presets {
+    } else if let Some(name) = manager {
         let opens = egui::vec2(width, (screen.height() * 0.8).min(900.0));
-        window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into()).kept(&mut kept)
+        let window = window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into());
+        window.keeps(crate::window_memory::Keeps::AcrossRestarts, name)
     } else {
         window.held(kind, window_id, width)
     };
@@ -2521,7 +2524,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             };
             // (these scroll by themselves)
-            if export || presets {
+            if export || manager.is_some() {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2833,11 +2836,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    if profiles_manager {
-        app.ui.profile_manager_size = kept;
-    } else if presets {
-        app.ui.presets_manager_size = kept;
-    }
     if let Some(w) = &shown
         && app.ui.settings.close_dialogs_outside
         && clicked_backdrop(ctx, w.response.rect, popup_was_open)
