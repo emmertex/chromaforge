@@ -520,9 +520,36 @@ fn a_build_that_cannot_write_the_grid_thumbnail_reports_it() {
     let edge = crate::cmd::previews::standard_edge(&s);
     let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(edge));
     let key = jobs.iter().find_map(|j| j.cache.as_ref()).expect("a thumbnail job").asked();
+    block(&dir, key);
+    let r = build(&mut s, id, "standard");
+    assert_eq!(r["failed"], json!(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Makes the preview under `key` impossible to write: its name is taken by a folder that is not empty.
+fn block(dir: &std::path::Path, key: lcc_preview::Hash128) {
     let hex = key.to_string();
-    // its name is taken by a folder that is not empty
     std::fs::create_dir_all(dir.join(&hex[..2]).join(format!("{hex}.{}", lcc_preview::disk::EXT)).join("in-the-way")).unwrap();
+}
+
+// The view preview alone failing to reach the disk fails the photo too
+#[test]
+fn a_build_that_cannot_write_the_view_preview_reports_it() {
+    let (mut s, id, dir) = on_disk("view-blocked", 600, 400);
+    let edge = crate::cmd::previews::standard_edge(&s);
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(edge));
+    let key = jobs.iter().find_map(|j| j.view_cache.as_ref()).expect("a view job").asked();
+    block(&dir, key);
+    let r = build(&mut s, id, "standard");
+    assert_eq!(r["failed"], json!(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// So does the copy kept as the photo's latest view
+#[test]
+fn a_build_that_cannot_write_the_latest_view_reports_it() {
+    let (mut s, id, dir) = on_disk("latest-blocked", 600, 400);
+    block(&dir, crate::media::latest_view_key(s.catalog.photo(id).unwrap(), true));
     let r = build(&mut s, id, "standard");
     assert_eq!(r["failed"], json!(1), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
