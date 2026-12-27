@@ -713,7 +713,18 @@ const SUB: &[(&str, &str, &[&str])] = &[
     (
         "Window",
         "Panels",
-        &["panel.top", "panel.left", "panel.right", "panel.bottom", "panel.sides", "panel.all", "---", "panel.solo", "ui.dock.reset"],
+        &[
+            "panel.top",
+            "panel.left",
+            "panel.right",
+            "panel.bottom",
+            "panel.sides",
+            "panel.all",
+            "---",
+            "panel.solo",
+            "ui.dock.reset",
+            "view.resetWindows",
+        ],
     ),
     ("Window", "Screen Mode", &["view.fullScreenPreview", "view.enterFullScreen", "---", "view.screenMode", "view.screenModeNormal"]),
     (

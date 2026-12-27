@@ -10,13 +10,13 @@ const MANIFEST: &str = r#"{
   "author": "the app's authors",
   "permissions": {"catalog": true, "metadataWrite": true},
   "commands": [
-    {"id": "template", "label": "Title / Caption from Template…", "menu": "Batch Metadata",
+    {"id": "template", "label": "Title / Caption from Template…", "menu": "Batch Metadata", "dialogKeeps": "acrossRestarts",
      "dialog": [
        {"key": "field", "label": "Field", "type": "choice", "options": ["title", "caption"], "default": "title"},
        {"key": "template", "label": "Template", "type": "text", "default": "{name} · {date}"},
        {"key": "start", "label": "Start number", "type": "number", "min": 0, "max": 1000000, "default": 1}
      ]},
-    {"id": "keywords", "label": "Add Keywords…", "menu": "Batch Metadata",
+    {"id": "keywords", "label": "Add Keywords…", "menu": "Batch Metadata", "dialogKeeps": "untilQuit",
      "dialog": [{"key": "keywords", "label": "Keywords (comma-separated)", "type": "text", "default": ""}]}
   ]
 }"#;

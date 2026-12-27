@@ -379,7 +379,7 @@ fn request_show(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, long: usize,
         app.ui.slides.shown.push(id);
     }
     if let Some(job) = app.session.loupe_job(id, long, long, true)
-        && app.renderer.textures.get(&Slot::Show(id)).is_none_or(|t| t.key != job.key)
+        && app.renderer.textures.get(&Slot::Show(id)).is_none_or(|t| t.stale || t.key != job.key)
         && !app.renderer.is_pending(Slot::Show(id))
     {
         app.renderer.request(Slot::Show(id), job, priority);

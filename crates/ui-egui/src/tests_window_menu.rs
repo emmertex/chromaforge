@@ -214,7 +214,8 @@ fn the_import_tab_has_no_column_or_histogram_submenu() {
 
 #[test]
 fn each_panel_and_window_edge_has_one_item() {
-    let edges = ["panel.top", "panel.left", "panel.right", "panel.bottom", "panel.sides", "panel.all", "panel.solo", "ui.dock.reset"];
+    let edges =
+        ["panel.top", "panel.left", "panel.right", "panel.bottom", "panel.sides", "panel.all", "panel.solo", "ui.dock.reset", "view.resetWindows"];
     for m in ModuleId::ALL {
         let h = on(m);
         let panels: Vec<String> = items(&submenu(&h.app, "Panels")).into_iter().map(|i| i.0).collect();

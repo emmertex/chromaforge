@@ -3361,6 +3361,7 @@
   "Reset Slideshow Settings": "Nollaa diaesityksen asetukset",
   "Reset Straighten": "Nollaa suoristus",
   "Reset Trim": "Nollaa trimmaus",
+  "Reset Window Sizes and Positions": "Nollaa ikkunoiden koot ja sijainnit",
   "Reset all": "Nollaa kaikki",
   "Reset removes every face region, name, recognition example, and decision across the catalog, then pauses the face scan.": "Nollaus poistaa kaikki kasvotietueet, nimet, tunnistusesimerkit ja päätökset koko kuvastosta ja keskeyttää sitten kasvojen haun.",
   "Reset settings on new mask": "Nollaa asetukset uudelle maskille",
