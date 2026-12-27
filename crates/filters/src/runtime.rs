@@ -138,7 +138,16 @@ pub(crate) struct Live {
 }
 
 fn wasm_err(e: wasmi::Error) -> Error {
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit("instruction budget".into()) } else { Error::Trap(e.to_string()) }
+    use wasmi::errors::{ErrorKind, InstantiationError, MemoryError};
+    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) {
+        return Error::Limit("instruction budget".into());
+    }
+    match e.kind() {
+        ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(MemoryError::ResourceLimiterDeniedAllocation)) => {
+            Error::Limit("memory cap".into())
+        }
+        _ => Error::Trap(e.to_string()),
+    }
 }
 
 impl Filter {

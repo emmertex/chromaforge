@@ -6,8 +6,11 @@
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use lcc_filters::{Error, Filter, FrameInfo, ImageSource, Limits, Registry, is_filter_module};
+use lcc_filters::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use lcc_filters::{Error, Filter, FrameInfo, ImageSource, Limits, MAX_MERGE, MAX_MERGE_BYTES, Registry, is_filter_module};
 use serde_json::{Value, json};
+
+const PAGE: usize = 65_536;
 
 /// A module implementing the ABI: `manifest` JSON, `version`, `filter` body (params
 /// `$buf $len $w $h $ch $fmt $pp $pl`, result i32) and extra module items.
@@ -16,7 +19,7 @@ fn module(manifest: &str, version: i32, filter: &str, extra: &str) -> Vec<u8> {
     let src = format!(
         r#"(module
   {extra}
-  (memory (export "memory") 1)
+  (memory (export "memory") {pages})
   (data (i32.const 16) "{escaped}")
   (func (export "pc_abi_version") (result i32) (i32.const {version}))
   (func (export "pc_manifest") (result i64)
@@ -54,7 +57,9 @@ fn module(manifest: &str, version: i32, filter: &str, extra: &str) -> Vec<u8> {
     (local $i i32) (local $x i32) (local $y i32) (local $p i32)
     {filter})
 )"#,
-        len = manifest.len()
+        len = manifest.len(),
+        // room for the manifest itself
+        pages = (16 + manifest.len()) / PAGE + 1,
     );
     wat::parse_str(&src).unwrap_or_else(|e| panic!("bad test WAT: {e}\n{src}"))
 }
@@ -249,7 +254,6 @@ fn hostile_modules_fail_cleanly() {
         ("trap", ok_module("(unreachable)")),
         ("infinite loop", ok_module("(loop $l (br $l)) (i32.const 0)")),
         ("infinite loop in manifest", module(&manifest(""), 1, INVERT, "(func $spin (loop $l (br $l))) (start $spin)")),
-        ("memory bomb", ok_module("(block $d (loop $l (br_if $d (i32.eq (memory.grow (i32.const 1000)) (i32.const -1))) (br $l))) (i32.const 0)")),
         ("out of bounds", ok_module("(i32.store (i32.const -4) (i32.const 1)) (i32.const 0)")),
         ("error code", ok_module("(i32.const 7)")),
         ("imports", module(&manifest(""), 1, INVERT, r#"(import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))"#)),
@@ -279,10 +283,80 @@ fn infinite_loop_hits_the_instruction_budget() {
 }
 
 #[test]
-fn oversized_declared_memory_is_rejected() {
-    let limits = Limits { max_memory_bytes: 1 << 20, ..Limits::default() };
-    let bytes = wat::parse_str(r#"(module (memory (export "memory") 100))"#).unwrap();
-    assert!(Filter::load(&bytes, limits).is_err());
+fn a_filters_memory_is_capped() {
+    // little fuel: growing past a broken cap must run out of it long before the machine's memory
+    let limits = Limits { max_memory_bytes: 16 * PAGE, fuel_base: 5_000_000, fuel_per_sample: 0, ..Limits::default() };
+    // a valid filter whose memory is declared `pages` long
+    let declaring = |pages: usize| {
+        let extra = format!(r#"(data (i32.const {}) "x")"#, 2 * PAGE);
+        let src = wat::parse_str(format!(
+            r#"(module (memory (export "memory") {pages}) {extra}
+  (data (i32.const 16) "{m}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+            m = manifest("").replace('"', "\\\""),
+            len = manifest("").len(),
+        ))
+        .unwrap();
+        Filter::load(&src, limits.clone())
+    };
+    declaring(16).expect("memory at the cap loads");
+    let over = declaring(17).expect_err("one page over the cap");
+    assert!(matches!(&over, Error::Limit(m) if m.contains("memory")), "{over:?}");
+
+    // growing stops at the cap (`memory.grow` gives -1): the filter reports the size it reached
+    let grow = r#"
+    (block $d (loop $l (br_if $d (i32.eq (memory.grow (i32.const 1)) (i32.const -1))) (br $l)))
+    (f32.store (local.get $buf) (f32.convert_i32_u (memory.size)))
+    (i32.const 0)"#;
+    let f = Filter::load(&ok_module(grow), limits.clone()).unwrap();
+    let mut img = image(4, 4);
+    run(&f, &mut img, 4, 4, FrameInfo::whole(4, 4)).unwrap();
+    assert_eq!(img[0], 16.0, "pages");
+}
+
+#[test]
+fn a_filter_that_outlasts_its_time_budget_is_stopped() {
+    // far more fuel than the time budget lets it use, so it is the clock that stops it
+    let limits = Limits { fuel_base: 2_000_000_000, fuel_per_sample: 0, wall_time_ms: 300, ..Limits::default() };
+    let f = Filter::load(&ok_module("(loop $l (br $l)) (i32.const 0)"), limits).unwrap();
+    let orig = image(4, 4);
+    let mut img = orig.clone();
+    assert_eq!(run(&f, &mut img, 4, 4, FrameInfo::whole(4, 4)), Err(Error::Limit("time budget".into())));
+    assert_eq!(img, orig);
+}
+
+#[test]
+fn a_module_and_its_manifest_are_held_to_their_size_caps() {
+    let bytes = ok_module(INVERT);
+    let limit = |max_module_bytes| Limits { max_module_bytes, ..Limits::default() };
+    Filter::load(&bytes, limit(bytes.len())).expect("a module at the cap loads");
+    let over = Filter::load(&bytes, limit(bytes.len() - 1)).expect_err("one byte over");
+    assert!(matches!(&over, Error::Module(m) if m.contains("limit")), "{over:?}");
+
+    let padded = |len: usize| {
+        let text = manifest("");
+        format!("{text}{}", " ".repeat(len - text.len()))
+    };
+    let at = padded(MAX_MANIFEST_BYTES);
+    Manifest::parse(at.as_bytes()).expect("a manifest at the cap parses");
+    Filter::load(&module(&at, 1, INVERT, ""), Limits::default()).expect("and loads");
+    let over = padded(MAX_MANIFEST_BYTES + 1);
+    let e = Manifest::parse(over.as_bytes()).expect_err("one byte over");
+    assert!(matches!(&e, Error::Manifest(m) if m.contains("limit")), "{e:?}");
+    let e = Filter::load(&module(&over, 1, INVERT, ""), Limits::default()).expect_err("nor loads");
+    assert!(matches!(&e, Error::Manifest(m) if m.contains("limit")), "{e:?}");
+}
+
+#[test]
+fn only_abi_version_one_loads() {
+    Filter::load(&module(&manifest(""), 1, INVERT, ""), Limits::default()).expect("version 1");
+    for version in [0, 2, -1, i32::MIN, i32::MAX] {
+        let e = Filter::load(&module(&manifest(""), version, INVERT, ""), Limits::default()).expect_err("not this host's version");
+        assert!(matches!(&e, Error::Abi(m) if m.contains("pc_abi_version")), "{version}: {e:?}");
+    }
 }
 
 #[test]
@@ -367,7 +441,7 @@ fn pc_merge_is_optional_and_combines_measurements() {
     assert_eq!(r, Some(json!({"base_r": 150, "roll": true})));
     // hostile input: no measurements, or too many, is an error, not a panic
     assert!(f.merge_analyses(&[], &json!({}), &AtomicBool::new(false)).is_err());
-    let many: Vec<Value> = (0..=lcc_filters::MAX_MERGE).map(|_| one.clone()).collect();
+    let many: Vec<Value> = (0..=MAX_MERGE).map(|_| one.clone()).collect();
     assert!(f.merge_analyses(&many, &json!({}), &AtomicBool::new(false)).is_err());
 
     // a pc_merge pointing outside memory errors
@@ -375,6 +449,24 @@ fn pc_merge_is_optional_and_combines_measurements() {
     (i64.or (i64.shl (i64.const 100) (i64.const 32)) (i64.const 0x7ffffff0)))"#;
     let f = Filter::load(&module(&manifest(""), 1, INVERT, bad), Limits::default()).unwrap();
     assert!(f.merge_analyses(&[one], &json!({}), &AtomicBool::new(false)).is_err());
+}
+
+#[test]
+fn pc_merge_takes_measurements_up_to_its_count_and_size_limits() {
+    let extra = r#"(func (export "pc_merge") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i64) (i64.const 0))"#;
+    let f = Filter::load(&module(&manifest(""), 1, INVERT, extra), Limits::default()).unwrap();
+    let merge = |list: &[Value]| f.merge_analyses(list, &json!({}), &AtomicBool::new(false));
+    let one = json!({"a": 1});
+    assert_eq!(merge(&vec![one.clone(); MAX_MERGE]), Ok(None), "at the count limit");
+    let e = merge(&vec![one; MAX_MERGE + 1]).expect_err("one more");
+    assert!(matches!(&e, Error::Params(m) if m.contains("measurements")), "{e:?}");
+
+    // `[{"a":"xx…"}]`: 10 bytes around the text
+    let sized = |bytes: usize| vec![json!({"a": "x".repeat(bytes - 10)})];
+    assert_eq!(serde_json::to_vec(&sized(MAX_MERGE_BYTES)).unwrap().len(), MAX_MERGE_BYTES);
+    assert_eq!(merge(&sized(MAX_MERGE_BYTES)), Ok(None), "at the size limit");
+    let e = merge(&sized(MAX_MERGE_BYTES + 1)).expect_err("one byte over");
+    assert!(matches!(&e, Error::Params(m) if m.contains("limit")), "{e:?}");
 }
 
 /// Filter that dumps `params` JSON bytes into `$buf` (length in `[0]`, bytes as `f32` in `[1..]`)
