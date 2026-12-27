@@ -782,6 +782,12 @@
     },
     {
       "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-list",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
       "thread": "lc-gpu-card",
       "sort": "infra",
       "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"

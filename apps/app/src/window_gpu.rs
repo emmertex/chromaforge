@@ -115,6 +115,31 @@ impl Files {
             let _ = std::fs::remove_file(p);
         }
     }
+    fn hung(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("window-hung"))
+    }
+    /// The renderers a start of this version hung or died in, `failed` (the last start's) added. Kept across starts so
+    /// processing leaves their drivers alone ([`backend::avoid_compute_backends`]); a new version tries them again.
+    pub fn hung_renderers(&self, failed: Option<WindowRenderer>) -> Vec<WindowRenderer> {
+        let Some(p) = self.hung() else { return failed.into_iter().collect() };
+        let text = read_capped(&p).unwrap_or_default();
+        let version = env!("CARGO_PKG_VERSION");
+        let mut hung: Vec<WindowRenderer> = text
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, v)| v.trim() == version)
+            .filter_map(|(name, _)| WindowRenderer::parse(name))
+            .collect();
+        if let Some(r) = failed.filter(|r| !hung.contains(r)) {
+            hung.push(r);
+            let text: String = hung.iter().map(|r| format!("{} {version}\n", r.name())).collect();
+            let written = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&p, text));
+            if let Err(e) = written {
+                log::warn!("window: could not write {}: {e}", p.display());
+            }
+        }
+        hung
+    }
     fn remembered(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-renderer-2"))
     }
@@ -257,12 +282,24 @@ fn read_capped(p: &std::path::Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The graphics APIs behind `renderers` (glow is none of them).
+fn wgpu_backends(renderers: &[WindowRenderer]) -> wgpu::Backends {
+    renderers.iter().fold(wgpu::Backends::empty(), |all, r| match r {
+        WindowRenderer::Wgpu(b) => all | *b,
+        WindowRenderer::Glow => all,
+    })
+}
+
 /// The renderer for this start: see the module docs. `preferred` is Settings ▸ Performance ▸
 /// Graphics interface (issue #1736): first unless the environment forces another or the last start
 /// died in it, and never moved last by a lost device.
 pub fn choose(files: &Files, compose_window: bool, preferred: Option<WindowRenderer>) -> Chosen {
     let forced = backend::forced_window_renderer(lcc_brand::env("GPU_BACKEND").as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
     let failed = files.take_failed();
+    // only Windows probes the window's renderer, and only there does processing have a second backend to go to
+    if cfg!(windows) {
+        backend::avoid_compute_backends(wgpu_backends(&files.hung_renderers(failed)));
+    }
     // before the remembered renderer is read: a stale lost record deletes it
     let lost = files.lost_renderer();
     let remembered = if cfg!(windows) { Files::read(files.remembered()) } else { None };
@@ -754,6 +791,42 @@ mod tests {
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(&path, perms);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_hung_renderer_is_remembered_until_the_next_version() {
+        let d = dir("hung");
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let files = Files::new(Some(d.clone()));
+        assert_eq!(files.hung_renderers(None), []);
+        assert_eq!(files.hung_renderers(Some(vk)), [vk]);
+        // later starts that fail at nothing still know
+        assert_eq!(Files::new(Some(d.clone())).hung_renderers(None), [vk]);
+        assert_eq!(files.hung_renderers(Some(dx)), [vk, dx]);
+        assert_eq!(wgpu_backends(&files.hung_renderers(Some(WindowRenderer::Glow))), Backends::VULKAN | Backends::DX12);
+        std::fs::write(d.join("window-hung"), "vulkan 0.0.1\n").unwrap();
+        assert_eq!(files.hung_renderers(None), [], "another version tries it again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_damaged_or_unwritable_hung_record_never_stops_the_start() {
+        let d = dir("hung-damaged");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("window-hung");
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        let files = Files::new(Some(d.clone()));
+        for bytes in [&b""[..], b"vulkan", b"nonsense 1\n", &[0xff, 0xfe, 0x00], &vec![b'x'; 1 << 20]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(files.hung_renderers(None), [], "{} bytes", bytes.len());
+            assert_eq!(files.hung_renderers(Some(vk)), [vk]);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(files.hung_renderers(Some(vk)), [vk], "this start still leaves it alone");
+        assert_eq!(Files::new(None).hung_renderers(Some(vk)), [vk]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -610,6 +610,11 @@ pub(crate) fn recognition_gpu_state(s: &Session) -> GpuState {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // asked for on the UI thread (the People view is where a start can open): no driver is waited for before one
+        // has answered a listing
+        if s.draws_a_window && lcc_gpu::adapters_or_list_later().is_none() {
+            return GpuState { checking: true, ..GpuState::default() };
+        }
         let (device_choice, prec, cache_dir) = configured_gpu(s);
         lcc_gpu::faces::set_cache_dir(cache_dir);
         match lcc_gpu::faces::accelerator_for((device_choice != "auto").then_some(device_choice.as_str()), prec) {
@@ -647,7 +652,8 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_devices: Vec<Value> = {
-        let cards = lcc_gpu::faces::available_devices();
+        // a one-shot CLI or MCP call waits for the list: it has no later moment to show it
+        let cards = if s.draws_a_window { lcc_gpu::adapters_or_list_later().unwrap_or_default() } else { lcc_gpu::faces::available_devices() };
         cards
             .iter()
             .map(|a| {

@@ -331,6 +331,7 @@ pub fn broken_reason() -> Option<String> {
 
 /// The graphics cards usable for face acceleration (populates the adapter list if not yet cached).
 pub fn available_devices() -> Vec<AdapterEntry> {
+    crate::steps::note_driver_ask();
     let cached = crate::adapters();
     if !cached.is_empty() {
         return cached;
@@ -520,7 +521,7 @@ pub(crate) fn auto_card_for(entries: &[AdapterEntry], idx: usize) -> Card {
 
 fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
     let instance = new_compute_instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::backend::enumerate("for faces", &instance, backends);
     let entries = crate::remember_adapters(&adapters);
     let wanted_hit = crate::backend::wanted_adapter().and_then(|wanted| {
         entries.iter().enumerate().find(|(_, e)| e.usable && crate::backend::adapter_name_matches(&wanted, &e.name)).map(|(i, e)| (i, e.key.clone()))
@@ -545,7 +546,7 @@ fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
 
 fn make_named_device(backends: wgpu::Backends, key: AdapterKey) -> Result<Dev, String> {
     let instance = new_compute_instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::backend::enumerate("for faces", &instance, backends);
     let entries = crate::remember_adapters(&adapters);
     let found = crate::cards::find_card(&entries, &key, |_| true);
     let idx = found.ok_or_else(|| format!("graphics card `{}` is not available", key.name))?;

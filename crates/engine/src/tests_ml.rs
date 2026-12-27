@@ -1140,8 +1140,10 @@ fn the_chosen_onnx_runtime_library_is_saved_and_the_restart_is_reported() {
     // the restart flag is a flag in the status too, so the UI can read it as one
     assert!(status["onnxRuntime"]["restartRequired"].is_boolean(), "{status}");
 
-    // automatic discovery again
+    // automatic discovery again, without asking a graphics driver (the app does this while drawing its first frame)
+    let asks = lcc_gpu::steps::driver_asks_on_this_thread();
     let r = s.execute("ml.onnxRuntime.configure", &json!({"path": ""})).unwrap();
+    assert_eq!(lcc_gpu::steps::driver_asks_on_this_thread(), asks, "only `probe` asks the drivers");
     assert_eq!(r["libraryOrFolder"], Value::Null, "{r}");
     let status = s.execute("ml.status", &json!({})).unwrap();
     assert!(status["onnxRuntime"]["configuredLibrary"].is_null(), "{status}");

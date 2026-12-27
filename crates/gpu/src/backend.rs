@@ -102,6 +102,35 @@ pub fn pick_compute_backend(order: &[Backends], compiled: Backends, window: Opti
         .unwrap_or_else(|| order.first().copied().unwrap_or(Backends::PRIMARY))
 }
 
+/// Backends the automatic choice leaves out ([`avoid_compute_backends`]).
+static AVOID: Mutex<Backends> = Mutex::new(Backends::empty());
+
+/// Leave `backends` out of the automatic compute choice: their drivers hung or died while the window was starting, and
+/// asking them again can hang too. A backend named by the settings or the environment is still used. Call it at launch,
+/// before any compute device is created.
+pub fn avoid_compute_backends(backends: Backends) {
+    *AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = backends;
+}
+
+/// [`pick_compute_backend`] among the backends of `order` outside `avoid`; empty (no card, so the CPU) when that leaves
+/// none of them.
+pub fn pick_automatic(
+    order: &[Backends],
+    avoid: Backends,
+    compiled: Backends,
+    window: Option<Backends>,
+    has_adapter: impl Fn(Backends) -> bool,
+) -> Backends {
+    let left: Vec<Backends> = order.iter().copied().filter(|b| !avoid.intersects(*b)).collect();
+    if left.len() < order.len() {
+        log::warn!("gpu: not trying {:?}: it hung or died while the window was starting", avoid);
+    }
+    if left.is_empty() && !order.is_empty() {
+        return Backends::empty();
+    }
+    pick_compute_backend(&left, compiled, window, has_adapter)
+}
+
 /// The backend the window's renderer runs on (set by [`crate::offer_window_device`]).
 static WINDOW_BACKEND: Mutex<Option<Backends>> = Mutex::new(None);
 
@@ -117,6 +146,11 @@ pub(crate) fn list_adapters(purpose: &str, backends: Backends) -> (wgpu::Instanc
         let adapters = pollster::block_on(instance.enumerate_adapters(backends));
         (instance, adapters)
     })
+}
+
+/// The cards of `instance` on `backends`, logged as [`list_adapters`] is.
+pub(crate) fn enumerate(purpose: &str, instance: &wgpu::Instance, backends: Backends) -> Vec<wgpu::Adapter> {
+    crate::steps::run(format!("listing {backends:?} graphics cards {purpose}"), || pollster::block_on(instance.enumerate_adapters(backends)))
 }
 
 /// Whether `backends` offers a hardware graphics card (not a software adapter).
@@ -142,7 +176,8 @@ fn auto_compute_backends() -> Backends {
     *AUTO.get_or_init(|| {
         let os = this_platform();
         let window = *WINDOW_BACKEND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let b = pick_compute_backend(&compute_backend_order(os), wgpu::Instance::enabled_backend_features(), window, has_hardware_adapter);
+        let avoid = *AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = pick_automatic(&compute_backend_order(os), avoid, wgpu::Instance::enabled_backend_features(), window, has_hardware_adapter);
         log::info!("gpu: compute backend {b:?} (window {window:?})");
         b
     })
@@ -210,7 +245,16 @@ fn env_choice() -> BackendChoice {
 /// Why there is no GPU when `{ENV_PREFIX}_GPU_BACKEND=off`: the one text of it ([`crate::env_off_reason`], the render
 /// device's creation and every module's creation say it).
 pub(crate) fn off_reason() -> String {
-    format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+    off_text(env_choice() == BackendChoice::Off)
+}
+
+fn off_text(by_environment: bool) -> String {
+    if by_environment {
+        format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+    } else {
+        // the only other way to have no backend: the automatic choice left every one out
+        "the graphics driver hung while the window was starting; choose a graphics interface in Settings ▸ Performance".into()
+    }
 }
 
 /// [`compute_backends`], or [`off_reason`] when the backend is switched off.
@@ -218,12 +262,16 @@ pub(crate) fn compute_backends_or_off() -> Result<Backends, String> {
     compute_backends().ok_or_else(off_reason)
 }
 
-/// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`).
+/// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`, or every automatic one hung).
 pub fn compute_backends() -> Option<Backends> {
     let choice = compute_choice(env_choice(), env_is_set(), COMPUTE_PREFERENCE.get().copied());
     let compiled = wgpu::Instance::enabled_backend_features();
     match choice {
-        BackendChoice::Auto => Some(auto_compute_backends()),
+        BackendChoice::Auto => {
+            crate::steps::note_driver_ask();
+            let chosen = auto_compute_backends();
+            (!chosen.is_empty()).then_some(chosen)
+        }
         c => resolve(c, default_compute_backends(this_platform()), compiled),
     }
 }
@@ -345,7 +393,7 @@ pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted:
             });
     }
     if let Some(w) = wanted {
-        let all = pollster::block_on(instance.enumerate_adapters(backends));
+        let all = enumerate("to pick one", instance, backends);
         let infos: Vec<wgpu::AdapterInfo> = all.iter().map(|a| a.get_info()).collect();
         let found = find_named_adapter(w, infos.iter().map(|i| (i.name.as_str(), i.device_type)));
         if let Some(adapter) = found.and_then(|i| all.into_iter().nth(i)) {
@@ -930,5 +978,31 @@ mod tests {
         assert!(!m.exists(), "the last surviving scope removes the marker");
         assert_eq!(*active.lock().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backend_that_hung_while_the_window_started_is_not_asked_again() {
+        let (vk, dx) = (Backends::VULKAN, Backends::DX12);
+        let order = [vk, dx];
+        let all = Backends::all();
+        let stand_in = |b: Backends| {
+            assert_ne!(b, vk, "the hung backend's driver was asked");
+            true
+        };
+        assert_eq!(pick_automatic(&order, vk, all, None, stand_in), dx);
+        // not even as the window's backend, and not as the fallback when the other has no card
+        assert_eq!(pick_automatic(&order, vk, all, Some(vk), stand_in), dx);
+        assert_eq!(pick_automatic(&order, vk, all, None, |_| false), dx);
+        // both: the CPU, without asking either
+        assert_eq!(pick_automatic(&order, vk | dx, all, None, |b| panic!("asked {b:?}")), Backends::empty());
+        // nothing hung, or something processing never uses: as before
+        assert_eq!(pick_automatic(&order, Backends::empty(), all, None, |_| true), vk);
+        assert_eq!(pick_automatic(&order, Backends::GL, all, None, |_| true), vk);
+    }
+
+    #[test]
+    fn no_backend_left_says_why() {
+        assert!(off_text(true).ends_with("=off"));
+        assert!(off_text(false).contains("hung") && off_text(false).contains("Settings"));
     }
 }

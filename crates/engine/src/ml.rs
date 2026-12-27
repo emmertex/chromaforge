@@ -1282,8 +1282,13 @@ impl Session {
         let load_error = probe.then(|| lcc_onnxrt::runtime().err()).flatten();
         let status = lcc_onnxrt::status();
         let runtime = lcc_onnxrt::peek().and_then(|runtime| runtime.ok());
+        // only a probe asks the drivers: the app sets the library while drawing its first frame, and a driver that never
+        // answers there leaves it with no window (issue #2503). Otherwise the cards as last listed, maybe none yet.
         #[cfg(not(target_arch = "wasm32"))]
-        let nvidia_gpu_detected = lcc_gpu::faces::available_devices().iter().any(|device| device.key.vendor == 0x10de);
+        let nvidia_gpu_detected = {
+            let cards = if probe { lcc_gpu::faces::available_devices() } else { lcc_gpu::adapters() };
+            cards.iter().any(|device| device.key.vendor == 0x10de)
+        };
         #[cfg(target_arch = "wasm32")]
         let nvidia_gpu_detected = false;
         let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
