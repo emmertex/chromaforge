@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
-use lcc_develop::DevelopSettings;
+use lcc_develop::{DevelopSettings, FilterStage};
 use lcc_pipeline::{Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lcc_preview::{Hash128, Hasher128, Lru, PreviewCache};
 use lcc_raster::{Histogram, Rgb32f, Rgba8};
@@ -624,6 +624,10 @@ pub struct Made {
     generation: Option<u64>,
     /// The denoise term of the picture the render took, when the source says which it is (`None`: the job's own).
     denoise: Option<u64>,
+    /// For a render that runs plug-in filters, [`plugin_filters_term`] when it began and the filter registry's
+    /// generation before that was read: a render during which a filter was installed or removed may have run either
+    /// build, and is not kept ([`Self::keepable`]). `None`: it runs none, or this is not known (the job's own).
+    filters: Option<(u64, u64)>,
     /// Whether the original's film inputs, which a render of a source that lacks them asks for ([`RenderJob::film_lookup`]),
     /// were got or are known not to exist; `false`: the file did not decode or could not be read, and the render went
     /// without them (a base curve with no white scale to divide by). That may have been the machine's, a later ask may
@@ -634,15 +638,18 @@ pub struct Made {
 impl Made {
     /// A render backed by `backing`, with nothing else known of what it ran under: the job's own terms stand for them.
     pub const fn of(backing: Backing) -> Self {
-        Made { backing, models: None, generation: None, denoise: None, film_settled: true }
+        Made { backing, models: None, generation: None, denoise: None, filters: None, film_settled: true }
     }
 
     /// Whether what a render made is to be kept: not when the AI models changed while it ran (it may have used the
-    /// one that was removed or the one that came, and either key would name the other's picture), and not when it went
+    /// one that was removed or the one that came, and either key would name the other's picture), likewise when a
+    /// plug-in filter was installed or removed while a render that runs filters ran, and not when it went
     /// without film inputs it could not get (a failure the key does not name, so the picture would stand in for the one
     /// the inputs make until something else moved the key).
     pub(crate) fn keepable(&self) -> bool {
-        self.film_settled && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+        self.film_settled
+            && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+            && self.filters.is_none_or(|(_, before)| before == crate::filter_plugins::registry().generation())
     }
 }
 
@@ -1754,6 +1761,8 @@ impl MediaCache {
             linear_dng: crate::linear_dng::cache_term(p),
             // (a camera profile over Calibrated camera colour)
             profile_tone: profile_tone_term(p, settings),
+            // (a plug-in filter installed, updated or removed)
+            plugin_filters: plugin_filters_term(settings),
             models_identity: if models { models_identity() } else { 0 },
             model_generation: if models { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
@@ -2354,7 +2363,12 @@ impl RenderJob {
                 Some(twin) => twin.key.as_deref().map(denoise_term),
             }
         };
-        Made { backing: source.backing(), models, generation, denoise, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
+        let filters = (!self.settings.plugin_filters.is_empty()).then(|| {
+            // (the generation before the term, so a change after the term was read is seen by `keepable`)
+            let generation = crate::filter_plugins::registry().generation();
+            (plugin_filters_term(&self.settings), generation)
+        });
+        Made { backing: source.backing(), models, generation, denoise, filters, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
     }
 
     /// The film inputs this job's render takes from the original, when it takes any: a base curve divides the scene value
@@ -3575,6 +3589,11 @@ key_terms! {
     /// contrast no longer follows that option: its pictures kept before are not found. 0 for any other photo. The
     /// earlier state is not listed: the cache's size limit takes those pictures.
     Stable profile_tone = 0x0B, at_thumb Keep, earlier never, up_to 0;
+    /// Stable: the installed builds of the plug-in filters the settings run ([`plugin_filters_term`]): 0 when they run
+    /// none. Installing, updating or removing one of them is another value, so a picture kept from the old build (or
+    /// made without the filter) is not found. The earlier builds are not known: the cache's size limit takes those
+    /// pictures.
+    Stable plugin_filters = 0x0C, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
     PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
@@ -3644,6 +3663,22 @@ pub(crate) fn models_identity_alone(slot: lcc_pipeline::auto_mask::ModelSlot) ->
 pub(crate) fn profile_tone_term(p: &Photo, settings: &DevelopSettings) -> u64 {
     let calibrated = settings.profile.camera_colour == lcc_develop::CameraColour::Colorimetric;
     u64::from(calibrated && crate::camera_profiles::photo_profile_with(p, settings).is_some())
+}
+
+/// Which installed builds the plug-in filters of `settings` would run, as one number that is the same in every launch with
+/// the same modules installed: each filter the render runs, by id, with the installed module's hash (none when it is not
+/// installed). 0 when the settings run no plug-in filter ([`KeyTerms::plugin_filters`]).
+pub(crate) fn plugin_filters_term(settings: &DevelopSettings) -> u64 {
+    let mut k = Hasher128::new();
+    let mut any = false;
+    for stage in [FilterStage::Source, FilterStage::Display] {
+        for f in settings.active_plugin_filters(stage) {
+            let installed = crate::filter_plugins::registry().get(&f.plugin);
+            k.str(&f.plugin).str(installed.as_ref().map_or("", |m| m.module_hash()));
+            any = true;
+        }
+    }
+    if any { k.finish().0 as u64 | 1 } else { 0 }
 }
 
 impl KeyTerms {
@@ -3909,6 +3944,9 @@ impl KeptKey {
         }
         if let Some(denoise) = made.denoise {
             actual.denoise = denoise;
+        }
+        if let Some((filters, _)) = made.filters {
+            actual.plugin_filters = filters;
         }
         self.finish(self.level.map_or(actual, |level| actual.at(level)))
     }

@@ -595,3 +595,64 @@ fn a_display_filter_measures_the_developed_photo() {
     assert_eq!(r["analysis"]["encoding"], "linear");
     s.execute("plugin.uninstall", &json!({"id": "test.engine.echostages"})).unwrap();
 }
+
+/// A kept picture is keyed by the installed builds of the filters it ran: after an update or a removal the old one
+/// is not served, a photo without the filter keeps its key, and a render during which the filters changed is not kept.
+#[test]
+fn an_updated_or_removed_filter_is_not_answered_by_a_kept_picture() {
+    let mut s = Session::with_demo();
+    let id = "test.engine.keyed";
+    let inverts = invert_module(id);
+    // the same id, a build that leaves the picture alone
+    let manifest = format!(r#"{{"id":"{id}","name":"Invert","version":"2","kind":"filter"}}"#);
+    let leaves = wat::parse_str(format!(
+        r#"(module (memory (export "memory") 1) (data (i32.const 16) "{m}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param $n i32) (result i32) (local $old i32)
+    (local.set $old (memory.grow (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))))
+    (i32.mul (local.get $old) (i32.const 65536)))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+        m = manifest.replace('"', "\\\""),
+        len = manifest.len()
+    ))
+    .unwrap();
+
+    let photos: Vec<_> = s.catalog.photos().map(|p| p.id).take(2).collect();
+    let (photo, other) = (s.active().unwrap(), photos.into_iter().find(|p| Some(*p) != s.active()).unwrap());
+    let key = |s: &mut Session, p| s.thumb_job(p, 256).unwrap().cache.unwrap().asked();
+    let thumb = |s: &mut Session| {
+        let job = s.thumb_job(photo, 256).unwrap();
+        job.run().rendered.unwrap().image.data
+    };
+    let plain = thumb(&mut s);
+    let other_key = key(&mut s, other);
+
+    // (a filtered render runs on the CPU, so it may round a pixel unlike the unfiltered one)
+    let near = |a: &[[u8; 4]], b: &[[u8; 4]]| a.len() == b.len() && a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.abs_diff(*y) <= 2);
+
+    install_bytes(&mut s, id, &inverts);
+    s.execute("develop.pluginFilter.add", &json!({"plugin": id, "stage": "display"})).unwrap();
+    let inverted = thumb(&mut s);
+    assert!(!near(&inverted, &plain));
+    let inverted_key = key(&mut s, photo);
+
+    install_bytes(&mut s, id, &leaves);
+    assert_ne!(key(&mut s, photo), inverted_key, "another build, another key");
+    assert!(near(&thumb(&mut s), &plain), "the new build's picture, not the one kept of the old");
+    assert_eq!(key(&mut s, other), other_key, "a photo that runs no filter keeps its key");
+
+    // a filter installed or removed while a render runs: what it made is not kept
+    let job = s.thumb_job(photo, 256).unwrap();
+    // (any source stands for the one the render takes: only the filters are at stake here)
+    let source = crate::media::DecodedSource::new(std::sync::Arc::new(lcc_raster::Rgb32f::new(1, 1)), None);
+    let made = job.made_by(&source);
+    assert!(made.keepable());
+    s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    assert!(!made.keepable(), "the filters changed since the render began");
+    let removed = key(&mut s, photo);
+    assert_ne!(removed, inverted_key);
+    install_bytes(&mut s, id, &inverts);
+    assert_eq!(key(&mut s, photo), inverted_key, "the same build again finds its pictures");
+    s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+}
