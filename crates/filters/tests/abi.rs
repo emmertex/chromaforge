@@ -613,3 +613,128 @@ fn hostile_frame_metadata_never_panics() {
         }
     }
 }
+
+/// A module with the four required exports, each part replaceable.
+struct Parts {
+    /// Items before the rest.
+    extra: &'static str,
+    memory: &'static str,
+    alloc: &'static str,
+    filter: &'static str,
+}
+
+impl Parts {
+    fn new() -> Self {
+        Self {
+            extra: "",
+            memory: r#"(memory (export "memory") 1)"#,
+            alloc: r#"(func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))"#,
+            filter: r#"(func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))"#,
+        }
+    }
+
+    fn load(&self) -> lcc_filters::Result<Filter> {
+        let m = manifest("");
+        let memory = if self.memory.is_empty() { "(memory 1)" } else { self.memory };
+        let src = format!(
+            r#"(module {extra} {memory}
+  (data (i32.const 16) "{escaped}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const 16)))
+  {alloc} {filter})"#,
+            extra = self.extra,
+            escaped = m.replace('"', "\\\""),
+            len = m.len(),
+            alloc = self.alloc,
+            filter = self.filter,
+        );
+        Filter::load(&wat::parse_str(&src).unwrap_or_else(|e| panic!("bad test WAT: {e}\n{src}")), Limits::default())
+    }
+}
+
+#[test]
+fn a_filter_may_have_four_tables_of_a_hundred_thousand_elements() {
+    let tables = |extra: &'static str| Parts { extra, ..Parts::new() }.load();
+    tables("(table 1 funcref) (table 1 funcref) (table 1 funcref) (table 1 funcref)").expect("four tables");
+    let e = tables("(table 1 funcref) (table 1 funcref) (table 1 funcref) (table 1 funcref) (table 1 funcref)").expect_err("five");
+    assert!(e.to_string().contains("tables"), "{e}");
+    tables("(table 100000 funcref)").expect("100000 elements");
+    assert!(tables("(table 100001 funcref)").is_err(), "100001 elements");
+
+    // growing: the last element still fits, one more gives -1
+    let extra = "(table $t 99999 funcref)";
+    let grow = r#"
+    (f32.store (local.get $buf) (f32.convert_i32_s (table.grow $t (ref.null func) (i32.const 1))))
+    (f32.store offset=4 (local.get $buf) (f32.convert_i32_s (table.grow $t (ref.null func) (i32.const 1))))
+    (i32.const 0)"#;
+    let f = Filter::load(&module(&manifest(""), 1, grow, extra), Limits::default()).unwrap();
+    let mut img = image(2, 2);
+    run(&f, &mut img, 2, 2, FrameInfo::whole(2, 2)).unwrap();
+    assert_eq!(img[..2], [99999.0, -1.0]);
+}
+
+#[test]
+fn a_module_without_its_memory_or_with_a_wrongly_typed_export_is_refused() {
+    Parts::new().load().expect("the well-formed one loads");
+    let refused = |parts: Parts, what: &str| {
+        let e = parts.load().expect_err(what);
+        assert!(matches!(&e, Error::Abi(m) if m.contains(what)), "{what}: {e:?}");
+    };
+    refused(Parts { memory: "", ..Parts::new() }, "memory");
+    refused(Parts { alloc: r#"(func (export "pc_alloc") (param i64) (result i32) (i32.const 1024))"#, ..Parts::new() }, "pc_alloc");
+    refused(Parts { filter: r#"(func (export "pc_filter") (param i32) (result i32) (i32.const 0))"#, ..Parts::new() }, "pc_filter");
+    refused(Parts { extra: r#"(func (export "pc_analyze") (param i32) (result i64) (i64.const 0))"#, ..Parts::new() }, "pc_analyze");
+    refused(Parts { extra: r#"(global (export "pc_merge") i32 (i32.const 0))"#, ..Parts::new() }, "pc_merge");
+}
+
+#[test]
+fn a_filter_whose_allocator_fails_or_lies_leaves_the_image() {
+    let run_with = |alloc: &'static str| {
+        let f = Parts { alloc, ..Parts::new() }.load().unwrap();
+        let orig = image(4, 4);
+        let mut img = orig.clone();
+        let out = run(&f, &mut img, 4, 4, FrameInfo::whole(4, 4));
+        assert_eq!(img, orig);
+        out
+    };
+    let null = run_with(r#"(func (export "pc_alloc") (param i32) (result i32) (i32.const 0))"#);
+    assert!(matches!(&null, Err(Error::Failed(m)) if m.contains("returned 0")), "{null:?}");
+    // one page of memory: a block that starts inside and ends outside, one wholly outside, and a
+    // "negative" (huge) address
+    for alloc in [
+        r#"(func (export "pc_alloc") (param i32) (result i32) (i32.const 65535))"#,
+        r#"(func (export "pc_alloc") (param i32) (result i32) (i32.const 1000000))"#,
+        r#"(func (export "pc_alloc") (param i32) (result i32) (i32.const -1))"#,
+        // only the image's block (the first asked for) is outside, then only the parameters' (the second)
+        r#"(global $n (mut i32) (i32.const 0)) (func (export "pc_alloc") (param i32) (result i32)
+          (global.set $n (i32.add (global.get $n) (i32.const 1)))
+          (select (i32.const 65535) (i32.const 1024) (i32.eq (global.get $n) (i32.const 1))))"#,
+        r#"(global $n (mut i32) (i32.const 0)) (func (export "pc_alloc") (param i32) (result i32)
+          (global.set $n (i32.add (global.get $n) (i32.const 1)))
+          (select (i32.const 65535) (i32.const 1024) (i32.eq (global.get $n) (i32.const 2))))"#,
+    ] {
+        let out = run_with(alloc);
+        assert!(matches!(&out, Err(Error::Abi(m)) if m.contains("outside memory")), "{alloc}: {out:?}");
+    }
+}
+
+#[test]
+fn an_analysis_result_must_be_a_json_object() {
+    for (text, ok) in [(r#"{"a":1}"#, true), ("[1]", false), ("1", false), ("null", false), (r#""x""#, false), ("{", false)] {
+        let extra = format!(
+            r#"(data (i32.const 40000) "{}")
+  (func (export "pc_analyze") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i64)
+    (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 40000)))"#,
+            text.replace('"', "\\\""),
+            text.len()
+        );
+        let f = Filter::load(&module(&manifest(""), 1, INVERT, &extra), Limits::default()).unwrap();
+        let img = image(2, 2);
+        let out = f.analyze_rgb(&img, 2, 2, &json!({}), &AtomicBool::new(false));
+        match &out {
+            Ok(Some(v)) => assert!(ok && v.is_object(), "{text}: {v}"),
+            Err(Error::Failed(_)) => assert!(!ok, "{text}: {out:?}"),
+            _ => panic!("{text}: {out:?}"),
+        }
+    }
+}
