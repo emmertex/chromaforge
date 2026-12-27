@@ -347,7 +347,7 @@ fn pool_drop_is_bounded_when_a_job_never_ends() {
 }
 
 #[test]
-fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
+fn pool_survives_a_panicked_job_and_stops_when_dropped_by_its_own_job() {
     // a job that panics does not end its worker: the only one runs the next job too
     let mut p: JobPool<u8, u32> = JobPool::new(1);
     p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
