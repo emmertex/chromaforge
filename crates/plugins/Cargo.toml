@@ -36,6 +36,8 @@ wat = "1.228"
 lcc-fuzzkit = { workspace = true }
 # The SDK's manifest stamp tool (sdk/stamp, outside the workspace): stamped plug-ins load as before.
 plugin-stamp = { path = "../../sdk/stamp" }
+# The guest SDK (sdk/plugin, outside the workspace): its base64 codec is checked against the host's.
+lcc-plugin-sdk = { path = "../../sdk/plugin" }
 lcc-testkit = { workspace = true }
 # Hand-made signature sections for the hostile-input tests (MIT OR Apache-2.0).
 base64 = { workspace = true }
