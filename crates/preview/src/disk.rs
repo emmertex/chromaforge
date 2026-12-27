@@ -3,8 +3,8 @@
 //! so OS galleries ignore it (#610, #1066). Only touches own-shape files (#98); ignores symlinked shards (#1504).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use lcc_raster::Rgba8;
 
@@ -50,23 +50,23 @@ fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
 }
 
-/// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB).
-const MAX_ENTRY_BYTES: u64 = 64 << 20;
+/// Most bytes of one cache entry read into memory or written (a thumbnail is a few hundred KB; a
+/// 1:1 preview of a 200 MP photo is tens of MB).
+pub(crate) const MAX_ENTRY_BYTES: u64 = 128 << 20;
 
-/// The entry at `path`: the OPENED file must be a regular file within [`MAX_ENTRY_BYTES`], so a link planted in
-/// the cache to an endless source or a FIFO is not read to its end (upstream #3728).
-fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let f = std::fs::File::open(path)?;
-    if !f.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let mut b = Vec::new();
-    f.take(MAX_ENTRY_BYTES.saturating_add(1)).read_to_end(&mut b)?;
-    if u64::try_from(b.len()).is_ok_and(|n| n > MAX_ENTRY_BYTES) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
-    }
-    Ok(b)
+/// The entry at `path`: a plain file within [`MAX_ENTRY_BYTES`], never read through a link, and looked at before
+/// it is opened, so a link or a FIFO planted in the cache is neither followed nor waited on (upstream #3728).
+fn read_regular(path: &Path) -> Result<Vec<u8>, lcc_readcap::ReadError> {
+    lcc_readcap::read_no_follow(path, MAX_ENTRY_BYTES)
+}
+
+/// Most keys remembered as not saved ([`DiskCache::is_unsaved`]) before the set starts over.
+const MAX_UNSAVED: usize = 1 << 16;
+
+/// Where the record of an alias's picture is kept ([`DiskCache::put_latest`]): its own inverse, so
+/// the record's key also names the alias ([`DiskCache::prune`] keeps the two together).
+pub(crate) fn latest_meta_key(alias: Hash128) -> Hash128 {
+    Hash128(alias.0 ^ 0x6c61_7465_7374_2d6d_6574_612d_7265_636f)
 }
 
 pub struct DiskCache {
@@ -87,6 +87,20 @@ pub struct DiskCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub writes: AtomicU64,
+    /// Writes that did not reach the disk (it is full or read-only, or the entry is too large).
+    pub failed_writes: AtomicU64,
+    /// Deferred writes given up because too many bytes were already waiting.
+    pub skipped_writes: AtomicU64,
+    /// Bytes the writes have added to the total (less what they replaced), ever: a prune adds what
+    /// landed while it was at work. Changed under `total`'s lock.
+    added: AtomicI64,
+    /// One prune at a time (and no prune while the cache is cleared).
+    pruning: Mutex<()>,
+    /// Held to write while a picture and its record are replaced ([`Self::put_latest`]), to read
+    /// while the two are read, so neither is seen with the other's partner.
+    pairs: RwLock<()>,
+    /// Pictures whose latest write did not happen ([`Self::is_unsaved`]).
+    unsaved: Mutex<std::collections::HashSet<u128>>,
     /// The thumbnails read in this session: a full cache lets them go last ([`Self::prune`]).
     read: Mutex<std::collections::HashSet<u128>>,
     /// Pictures a full cache lets go only after everything else ([`Self::keep_last`]): the edited
@@ -108,6 +122,12 @@ impl DiskCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             writes: AtomicU64::new(0),
+            failed_writes: AtomicU64::new(0),
+            skipped_writes: AtomicU64::new(0),
+            added: AtomicI64::new(0),
+            pruning: Default::default(),
+            pairs: Default::default(),
+            unsaved: Default::default(),
             read: Mutex::new(Default::default()),
             last: Mutex::new(Default::default()),
             last_pending: Default::default(),
@@ -143,7 +163,52 @@ impl DiskCache {
 
     /// Whether `key` is among the pictures a full cache lets go last ([`Self::keep_last`]).
     pub fn is_kept_last(&self, key: Hash128) -> bool {
-        self.last.lock().unwrap_or_else(|e| e.into_inner()).contains(&key.0)
+        goes_last(&self.last.lock().unwrap_or_else(|e| e.into_inner()), key.0)
+    }
+
+    /// Whether the last write meant to put the picture of `key` on disk did not happen (skipped or
+    /// failed): the file, if there is one, is an older picture.
+    pub(crate) fn is_unsaved(&self, key: Hash128) -> bool {
+        self.unsaved.lock().unwrap_or_else(PoisonError::into_inner).contains(&key.0)
+    }
+
+    fn mark_saved(&self, key: Hash128, saved: bool) {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        if saved {
+            unsaved.remove(&key.0);
+        } else {
+            if unsaved.len() >= MAX_UNSAVED {
+                unsaved.clear();
+            }
+            unsaved.insert(key.0);
+        }
+    }
+
+    /// Count a write that did not reach the disk (said once at `warn`, then quietly).
+    fn note_failed_write(&self, p: &Path, why: &dyn std::fmt::Display) {
+        if self.failed_writes.fetch_add(1, Ordering::Relaxed) == 0 {
+            log::warn!("preview cache: could not write {}: {why} (later failures are not repeated here)", p.display());
+        } else {
+            log::debug!("preview cache: could not write {}: {why}", p.display());
+        }
+    }
+
+    /// The deferred write of `key` was given up (`latest`: it was a photo's latest picture).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn note_skipped_write(&self, key: Hash128, latest: bool) {
+        self.skipped_writes.fetch_add(1, Ordering::Relaxed);
+        if latest {
+            self.mark_saved(key, false);
+        }
+    }
+
+    /// The deferred write of `key` could not be handed to a writer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn note_no_writer(&self, key: Hash128, latest: bool) {
+        self.note_failed_write(&self.path(key), &"no writer thread");
+        if latest {
+            self.mark_saved(key, false);
+        }
     }
 
     /// Add one key to [`Self::keep_last`]'s set.
@@ -240,19 +305,66 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        let f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
+        // (a plain file only, looked at before it is opened: this runs on the interface's thread)
+        let open = |p: &Path| lcc_readcap::open_read(p, lcc_readcap::Follow::Never);
+        let (f, _) = open(&p).or_else(|_| open(&self.named(key, OLD_EXT))).ok()?;
         let mut head = Vec::with_capacity(HEADER_BYTES as usize);
         f.take(HEADER_BYTES).read_to_end(&mut head).ok()?;
         jpeg_dims(&head)
     }
 
-    pub fn put(&self, key: Hash128, img: &Rgba8) {
-        // what `get` would refuse to read back isn't written
-        if img.width.max(img.height) > MAX_EDGE {
-            return;
+    /// Keep `img` under `key`; whether it is on disk now.
+    #[must_use]
+    pub fn put(&self, key: Hash128, img: &Rgba8) -> bool {
+        let ok = self.encode(key, img).is_some_and(|bytes| self.write(self.path(key), &bytes));
+        self.mark_saved(key, ok);
+        ok
+    }
+
+    /// `img` as the cache stores it; `None` (counted as a failed write) for what `get` would refuse
+    /// to read back, or what can't be encoded.
+    fn encode(&self, key: Hash128, img: &Rgba8) -> Option<Vec<u8>> {
+        let bytes = fits_cache(img.width, img.height).then(|| encode_jpeg(img)).flatten();
+        if bytes.is_none() {
+            self.note_failed_write(&self.path(key), &format_args!("a {}×{} picture is not one the cache holds", img.width, img.height));
         }
-        let Some(bytes) = encode_jpeg(img) else { return };
-        self.write(self.path(key), &bytes);
+        bytes
+    }
+
+    /// Keep `img` as the picture of `alias` with its `record` (`None`: it has none); whether both are on disk now.
+    /// The old record goes before the new picture is written and the new one follows it, so a record on disk never
+    /// belongs to another picture, however the write ends.
+    #[must_use]
+    pub(crate) fn put_latest(&self, alias: Hash128, img: &Rgba8, record: Option<&[u8]>) -> bool {
+        // (encoded before the lock: readers don't wait for it)
+        let Some(bytes) = self.encode(alias, img) else {
+            self.mark_saved(alias, false);
+            return false;
+        };
+        let record_key = latest_meta_key(alias);
+        let mut over = false;
+        let ok = {
+            let _pair = self.pairs.write().unwrap_or_else(PoisonError::into_inner);
+            self.remove_data(record_key);
+            let old = self.named(record_key, DATA_EXT);
+            if old.parent().is_some_and(is_real_dir) && std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+                self.note_failed_write(&old, &"the old record could not be removed");
+                false
+            } else {
+                self.write_counted(&self.path(alias), &bytes, &mut over)
+                    && record.is_none_or(|r| self.write_counted(&self.named(record_key, DATA_EXT), r, &mut over))
+            }
+        };
+        self.mark_saved(alias, ok);
+        self.prune_if(over);
+        ok
+    }
+
+    /// The picture of `alias` and the record kept with it ([`Self::put_latest`]), read as one.
+    pub(crate) fn latest(&self, alias: Hash128) -> Option<(Rgba8, Option<Vec<u8>>)> {
+        let _pair = self.pairs.read().unwrap_or_else(PoisonError::into_inner);
+        let img = self.get(alias)?;
+        Some((img, self.get_data(latest_meta_key(alias))))
     }
 
     /// The record kept under `key` with [`Self::put_data`] (`None`: there is none). A read
@@ -281,9 +393,10 @@ impl DiskCache {
     }
 
     /// Keep `bytes` under `key` (written via temp + rename, counted in the cache's size and let
-    /// go like a thumbnail when the cache is full).
-    pub fn put_data(&self, key: Hash128, bytes: &[u8]) {
-        self.write(self.named(key, DATA_EXT), bytes);
+    /// go like a thumbnail when the cache is full). Whether it is on disk now.
+    #[must_use]
+    pub fn put_data(&self, key: Hash128, bytes: &[u8]) -> bool {
+        self.write(self.named(key, DATA_EXT), bytes)
     }
 
     /// Drop the record under `key` (one that could not be read).
@@ -303,38 +416,69 @@ impl DiskCache {
         }
     }
 
-    /// Write `bytes` to the cache file `p` (via temp + rename) and trim the cache when that takes
-    /// it over its budget.
-    fn write(&self, p: PathBuf, bytes: &[u8]) {
-        let Some(parent) = p.parent() else { return };
+    /// Write `bytes` to the cache file `p` and trim the cache when that takes it over its budget;
+    /// whether the file is there now.
+    fn write(&self, p: PathBuf, bytes: &[u8]) -> bool {
+        let mut over = false;
+        let ok = self.write_counted(&p, bytes, &mut over);
+        self.prune_if(over);
+        ok
+    }
+
+    fn prune_if(&self, over: bool) {
+        // (not while the pictures to keep last are being worked out: the first write after prunes)
+        if over && !self.is_keep_last_pending() {
+            self.prune();
+        }
+    }
+
+    /// [`Self::replace`], counting a failure. Sets `over` when the cache is then over its budget.
+    fn write_counted(&self, p: &Path, bytes: &[u8], over: &mut bool) -> bool {
+        match self.replace(p, bytes) {
+            Ok(o) => {
+                *over |= o;
+                true
+            }
+            Err(e) => {
+                self.note_failed_write(p, &e);
+                false
+            }
+        }
+    }
+
+    /// Put `bytes` at the cache file `p` (via temp + rename); whether the cache is over its budget.
+    fn replace(&self, p: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind};
+        if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_ENTRY_BYTES) {
+            return Err(Error::new(ErrorKind::InvalidData, "larger than a cache entry may be"));
+        }
+        let Some(parent) = p.parent() else { return Err(Error::new(ErrorKind::InvalidInput, "no folder")) };
         // a folder the cache makes for itself says that it is a cache; one that was there
         // already may hold somebody's files, and is not declared one
         let made = !self.dir.exists();
-        if std::fs::create_dir_all(parent).is_err() || !is_real_dir(parent) {
-            return;
+        std::fs::create_dir_all(parent)?;
+        if !is_real_dir(parent) {
+            return Err(Error::new(ErrorKind::InvalidInput, "the folder is a link"));
         }
-        if made {
-            let _ = write_fresh(&self.dir.join(TAG), tag_text().as_bytes());
+        if made && let Err(e) = write_fresh(&self.dir.join(TAG), tag_text().as_bytes()) {
+            log::debug!("preview cache: could not tag {}: {e}", self.dir.display());
         }
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
-        let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
+        let old_len = std::fs::metadata(p).map_or(0, |m| m.len());
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
-        if write_fresh(&tmp, bytes).is_err() || std::fs::rename(&tmp, &p).is_err() {
+        if let Err(e) = write_fresh(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, p)) {
             let _ = std::fs::remove_file(&tmp);
-            return;
+            return Err(e);
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
-        *used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
+        let new_len = bytes.len() as u64;
+        *used = used.saturating_sub(old_len).saturating_add(new_len);
+        self.added.fetch_add((new_len as i64).saturating_sub(i64::try_from(old_len).unwrap_or(i64::MAX)), Ordering::Relaxed);
         self.known.store(*used, Ordering::Relaxed);
-        let over = *used > self.budget();
-        drop(total);
-        // (not while the pictures to keep last are being worked out: the first write after prunes)
-        if over && !self.is_keep_last_pending() {
-            self.prune();
-        }
+        Ok(*used > self.budget())
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
@@ -471,21 +615,35 @@ impl DiskCache {
 
     /// Remove least recently used files until the cache is at most 80 % of its budget: by the
     /// date of each file, the ones read in this session later, the ones to keep last
-    /// ([`Self::keep_last`]) last of all.
+    /// ([`Self::keep_last`]) last of all (a picture's record goes with its picture). Does
+    /// nothing while another prune is at work.
     pub fn prune(&self) {
+        let _one = match self.pruning.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let added_before = {
+            let _total = self.total.lock().unwrap_or_else(PoisonError::into_inner);
+            self.added.load(Ordering::Relaxed)
+        };
         let mut files = self.scan();
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let target = self.budget() / 5 * 4;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let in_use = |p: &Path| key_of(p).is_some_and(|k| read.contains(&k));
-        let kept = |p: &Path| key_of(p).is_some_and(|k| last.contains(&k));
+        let kept = |p: &Path| key_of(p).is_some_and(|k| goes_last(&last, k));
         files.sort_by_cached_key(|f| (kept(&f.0), in_use(&f.0), f.2));
         let mut gone = Vec::new();
         for (p, len, _) in files {
             if total <= target {
                 break;
             }
+            // a temp file is only ever there while a write holds the size's lock: taking the lock
+            // first leaves a write in progress alone, and what is still there then is a leftover
+            let temp = p.extension().is_some_and(|x| x.to_str().is_some_and(|x| x.starts_with("tmp")));
+            let _no_write = temp.then(|| self.total.lock().unwrap_or_else(PoisonError::into_inner));
             if std::fs::remove_file(&p).is_ok() {
                 total = total.saturating_sub(len);
                 gone.extend(key_of(&p));
@@ -498,8 +656,10 @@ impl DiskCache {
                 read.remove(&key);
             }
         }
-        // published under the lock, so a write that lands meanwhile can't be overtaken by this older count
+        // published under the lock, with what writes added since the scan began (one the scan had
+        // already seen counts twice until the next prune, which scans again)
         let mut published = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let total = total.saturating_add_signed(self.added.load(Ordering::Relaxed).saturating_sub(added_before));
         *published = Some(total);
         self.known.store(total, Ordering::Relaxed);
         drop(published);
@@ -528,6 +688,12 @@ impl DiskCache {
     #[cfg(test)]
     pub(crate) fn hold_count(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
         self.total.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The set read this session, held as a prune looks at it after its scan (tests only).
+    #[cfg(test)]
+    pub(crate) fn hold_read(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<u128>> {
+        self.read.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bytes on disk (scans if not yet known: a walk of the whole folder, for a background thread).
@@ -559,10 +725,13 @@ impl DiskCache {
     }
 
     pub fn clear(&self) {
+        // (no prune and no write while the files go: neither's count survives it)
+        let _one = self.pruning.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut published = self.total.lock().unwrap_or_else(|e| e.into_inner());
         for (p, _, _) in self.scan() {
             let _ = std::fs::remove_file(p);
         }
-        let mut published = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        self.unsaved.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *published = Some(0);
         self.known.store(0, Ordering::Relaxed);
         drop(published);
@@ -575,6 +744,12 @@ const UNKNOWN: u64 = u64::MAX;
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether a full cache lets `key` go last: it is in the set ([`DiskCache::keep_last`]), or it is the
+/// key of the record of a picture that is ([`latest_meta_key`]).
+fn goes_last(last: &std::collections::HashSet<u128>, key: u128) -> bool {
+    last.contains(&key) || last.contains(&latest_meta_key(Hash128(key)).0)
 }
 
 /// The key a cache file is of, by its name.
@@ -626,32 +801,28 @@ pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Longest side of an image the cache keeps: the loupe's largest render (`LOUPE_EDGE_CEILING`).
-/// [`decode_jpeg`] refuses larger ones from their header, so a file planted in the cache folder
-/// costs at most 200 MB to read, not the decoder's default 16384² (issue #2140).
-pub const MAX_EDGE: usize = 8192;
+/// Longest side of an image the cache keeps: a 1:1 preview is the photo's own size.
+pub const MAX_EDGE: usize = 16_384;
+
+/// Most pixels of an image the cache keeps (a 200 MP photo's 1:1 preview). With [`MAX_EDGE`] this
+/// bounds what a file planted in the cache folder can cost to read: both are checked from its
+/// header, before pixels are allocated (issue #2140).
+pub const MAX_PIXELS: usize = 16_384 * 12_288;
+
+/// Whether the cache keeps a `width × height` image.
+pub const fn fits_cache(width: usize, height: usize) -> bool {
+    width > 0 && height > 0 && width <= MAX_EDGE && height <= MAX_EDGE && matches!(width.checked_mul(height), Some(n) if n <= MAX_PIXELS)
+}
 
 /// How much of a cached file [`DiskCache::dims`] reads: the JPEG headers this cache writes come
 /// first and are a few hundred bytes.
 const HEADER_BYTES: u64 = 64 << 10;
 
-/// A JPEG's (width, height) from its headers (`None`: not a JPEG, or cut short before its frame header).
-pub fn jpeg_dims(bytes: &[u8]) -> Option<(usize, usize)> {
-    use zune_core::bytestream::ZCursor;
-    let mut d = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
-    d.decode_headers().ok()?;
-    let info = d.info()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    (w > 0 && h > 0).then_some((w, h))
-}
+type Decoder<'a> = zune_jpeg::JpegDecoder<zune_core::bytestream::ZCursor<&'a [u8]>>;
 
-/// Decode a cached thumbnail (see [`encode_jpeg`]): `None` for anything else, larger than
-/// [`MAX_EDGE`] (from the header, before its pixels are allocated), or that panics the decoder.
-pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
-    std::panic::catch_unwind(|| decode_jpeg_unguarded(bytes)).ok().flatten()
-}
-
-fn decode_jpeg_unguarded(bytes: &[u8]) -> Option<Rgba8> {
+/// A decoder that has read the headers of a JPEG the cache may hold, and its (width, height):
+/// the one look [`jpeg_dims`] and [`decode_jpeg`] share.
+fn headers(bytes: &[u8]) -> Option<(Decoder<'_>, usize, usize)> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
@@ -659,11 +830,25 @@ fn decode_jpeg_unguarded(bytes: &[u8]) -> Option<Rgba8> {
     let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
     d.decode_headers().ok()?;
     let info = d.info()?;
-    if usize::from(info.width).max(usize::from(info.height)) > MAX_EDGE {
-        return None;
-    }
+    let (w, h) = (usize::from(info.width), usize::from(info.height));
+    fits_cache(w, h).then_some((d, w, h))
+}
+
+/// A JPEG's (width, height) from its headers (`None`: not a JPEG, cut short before its frame
+/// header, larger than the cache keeps, or one that panics the decoder).
+pub fn jpeg_dims(bytes: &[u8]) -> Option<(usize, usize)> {
+    std::panic::catch_unwind(|| headers(bytes).map(|(_, w, h)| (w, h))).ok().flatten()
+}
+
+/// Decode a cached thumbnail (see [`encode_jpeg`]): `None` for anything else, larger than the cache
+/// keeps ([`fits_cache`], from the header, before its pixels are allocated), or that panics the decoder.
+pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
+    std::panic::catch_unwind(|| decode_jpeg_unguarded(bytes)).ok().flatten()
+}
+
+fn decode_jpeg_unguarded(bytes: &[u8]) -> Option<Rgba8> {
+    let (mut d, w, h) = headers(bytes)?;
     let px = d.decode().ok()?;
-    let (w, h) = (info.width as usize, info.height as usize);
     if px.len() < w * h * 3 {
         return None;
     }

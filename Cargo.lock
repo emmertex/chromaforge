@@ -5548,6 +5548,7 @@ dependencies = [
  "jpeg-encoder",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-sysmem",
  "log",
  "siphasher",

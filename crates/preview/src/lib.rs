@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use disk::latest_meta_key;
 pub use disk::{DATA_EXT, DiskCache, decode_jpeg, encode_jpeg, jpeg_dims};
 pub use hash::{Hash128, Hasher128, hash_bytes};
 use lcc_raster::Rgba8;
@@ -22,7 +23,7 @@ pub use pool::JobPool;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_BYTES: usize = 128 << 20;
 
-#[cfg(not(target_arch = "wasm32"))]
+/// A disk write to make (in the browser, at once).
 struct Write {
     generation: u64,
     key: Hash128,
@@ -30,6 +31,8 @@ struct Write {
     cost: usize,
     /// Coalesces writes in a series until quiet for [`SERIES_QUIET`].
     series: Option<u64>,
+    /// `Some` when `key` is a photo's latest picture, written together with its record (if any).
+    latest: Option<Option<Arc<[u8]>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,22 +41,42 @@ const SERIES_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 /// Max photos tracked in memory by alias before the alias map resets (disk files remain).
 const MAX_ALIASES: usize = 1 << 16;
 
+/// A photo's latest picture of a kind and its record, held together: the picture is the one in
+/// memory under `real`.
+#[derive(Clone)]
+struct Latest {
+    real: Hash128,
+    record: Option<Arc<[u8]>>,
+}
+
+type Generation = Arc<RwLock<Option<u64>>>;
+
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
+///
+/// The methods that write return whether what they were asked to keep is on its way to the disk or
+/// there: `false` means the disk cache was to hold it and does not (failures are counted in
+/// [`DiskCache::failed_writes`]). Without a disk cache, and for a job from before a clear, there is
+/// nothing to lose and they return `true`.
 pub struct PreviewCache {
     /// Current generation; `None` once [`Self::retire`]d (nothing is read or written any more).
-    generation: RwLock<Option<u64>>,
+    /// Held to read across every disk access, so a clear or retire waits for those in progress.
+    generation: Generation,
     mem: Mutex<Lru<Hash128, Arc<Rgba8>>>,
-    disk: Option<DiskCache>,
+    disk: Option<Arc<DiskCache>>,
     /// A photo's latest picture of a kind (its last loupe view, its last grid thumbnail, whatever its
-    /// settings were then): alias -> the key it is kept under in memory ([`Self::put_latest`]).
-    aliases: Mutex<std::collections::HashMap<Hash128, Hash128>>,
-    /// What each alias's picture was made with ([`Self::put_latest_with`]): a small record the
-    /// caller reads back with the picture (where it lies in its photo, its look).
-    latest_meta: Mutex<std::collections::HashMap<Hash128, Arc<[u8]>>>,
+    /// settings were then), by alias, with the record of what it was made with
+    /// ([`Self::put_latest_with`]).
+    latest: Mutex<std::collections::HashMap<Hash128, Latest>>,
     /// The writer thread's queue (started with the first deferred write), and the bytes waiting in it.
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
     queued: Arc<AtomicUsize>,
+    /// The bytes of each series' newest queued image: the next one of the series replaces it.
+    #[cfg(not(target_arch = "wasm32"))]
+    series_queued: Arc<Mutex<std::collections::HashMap<u64, usize>>>,
+    /// [`MAX_QUEUED_BYTES`] (tests lower it).
+    #[cfg(not(target_arch = "wasm32"))]
+    max_queued: usize,
 }
 
 impl PreviewCache {
@@ -64,15 +87,30 @@ impl PreviewCache {
 
     fn new(mem_bytes: usize, disk: Option<DiskCache>) -> PreviewCache {
         PreviewCache {
-            generation: RwLock::new(Some(0)),
+            generation: Arc::new(RwLock::new(Some(0))),
             mem: Mutex::new(Lru::new(mem_bytes)),
-            disk,
-            aliases: Mutex::new(Default::default()),
-            latest_meta: Mutex::new(Default::default()),
+            disk: disk.map(Arc::new),
+            latest: Mutex::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
             queued: Arc::new(AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            series_queued: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            max_queued: MAX_QUEUED_BYTES,
         }
+    }
+
+    /// The generation, held for as long as the disk is used; `None` once retired.
+    fn live(&self) -> Option<std::sync::RwLockReadGuard<'_, Option<u64>>> {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.is_some().then_some(current)
+    }
+
+    /// A lower bound on waiting bytes than [`MAX_QUEUED_BYTES`], to reach it with small images.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_max_queued(&mut self, bytes: usize) {
+        self.max_queued = bytes;
     }
 
     /// Bytes of images waiting for a deferred disk write.
@@ -86,7 +124,7 @@ impl PreviewCache {
     }
 
     pub fn disk(&self) -> Option<&DiskCache> {
-        self.disk.as_ref()
+        self.disk.as_deref()
     }
 
     /// The disk cache's bytes, for the interface: never waits. `None` while they are not known yet
@@ -135,34 +173,29 @@ impl PreviewCache {
         self.get_at(self.generation(), key)
     }
 
-    /// `key` if it is held in memory (never reads the disk).
     /// A small record kept on disk beside the thumbnails ([`DiskCache::get_data`]); `None` without
     /// a disk cache, or once retired.
     pub fn get_data(&self, key: Hash128) -> Option<Vec<u8>> {
-        if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-            return None;
-        }
+        let _live = self.live()?;
         self.disk.as_ref()?.get_data(key)
     }
 
     /// Keep a small record on disk beside the thumbnails ([`DiskCache::put_data`]): nothing
     /// without a disk cache, or once retired.
-    pub fn put_data(&self, key: Hash128, bytes: &[u8]) {
-        if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-            return;
-        }
-        if let Some(d) = &self.disk {
-            d.put_data(key, bytes);
-        }
+    pub fn put_data(&self, key: Hash128, bytes: &[u8]) -> bool {
+        let (Some(_live), Some(d)) = (self.live(), &self.disk) else { return true };
+        d.put_data(key, bytes)
     }
 
-    /// Drop a record that could not be read ([`DiskCache::remove_data`]).
+    /// Drop a record that could not be read ([`DiskCache::remove_data`]); nothing once retired.
     pub fn remove_data(&self, key: Hash128) {
+        let Some(_live) = self.live() else { return };
         if let Some(d) = &self.disk {
             d.remove_data(key);
         }
     }
 
+    /// `key` if it is held in memory (never reads the disk).
     pub fn get_in_memory(&self, key: Hash128) -> Option<Arc<Rgba8>> {
         if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
             return None;
@@ -199,20 +232,34 @@ impl PreviewCache {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
     }
 
-    pub fn put(&self, key: Hash128, img: Arc<Rgba8>) {
-        self.put_at(self.generation(), key, img);
+    pub fn put(&self, key: Hash128, img: Arc<Rgba8>) -> bool {
+        self.put_at(self.generation(), key, img)
     }
 
-    pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+    pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
-            return;
+            return true;
         }
-        if let Some(d) = &self.disk {
-            d.put(key, &img);
-        }
+        let saved = self.disk.as_ref().is_none_or(|d| d.put(key, &img));
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
+        saved
+    }
+
+    /// Have the picture held in memory under `key` on disk too (a write that failed, or was still
+    /// waiting); `false` when it can't be put there. `true` also for a key not held.
+    pub fn persist(&self, generation: u64, key: Hash128) -> bool {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != Some(generation) {
+            return true;
+        }
+        let Some(d) = &self.disk else { return true };
+        if d.dims(key).is_some() {
+            return true;
+        }
+        let img = self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key).cloned();
+        img.is_none_or(|img| d.put(key, &img))
     }
 
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
@@ -240,7 +287,7 @@ impl PreviewCache {
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
         drop(current);
-        self.write_deferred(generation, series, key, img, c);
+        self.write_deferred(Write { generation, key, img, cost: c, series, latest: None });
     }
 
     /// `img`, just kept under `real` (by [`Self::put_at`] or [`Self::put_deferred_at`]), is also
@@ -249,54 +296,60 @@ impl PreviewCache {
     /// rendered picture, never the camera's unedited JPEG). In memory the alias points at `real`
     /// (the picture is kept once); on disk it is a file of its own, so the next session has it too.
     /// `now`: written before this returns (a preview build), else by the cache's writer thread.
-    pub fn put_latest(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool) {
-        self.put_latest_with(generation, alias, real, img, now, None);
+    pub fn put_latest(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool) -> bool {
+        self.put_latest_with(generation, alias, real, img, now, None)
     }
 
     /// [`Self::put_latest`] with a small record of what the picture was made with, read back with it
     /// by [`Self::get_latest_with`] (kept beside the picture on disk too). `None` forgets the
     /// alias's record: a picture never pairs with the record of another.
-    pub fn put_latest_with(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool, meta: Option<&[u8]>) {
-        if *self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner) != Some(generation) {
-            return;
+    pub fn put_latest_with(
+        self: &Arc<Self>,
+        generation: u64,
+        alias: Hash128,
+        real: Hash128,
+        img: Arc<Rgba8>,
+        now: bool,
+        meta: Option<&[u8]>,
+    ) -> bool {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != Some(generation) {
+            return true;
         }
-        {
-            let mut m = self.latest_meta.lock().unwrap_or_else(|e| e.into_inner());
-            if m.len() >= MAX_ALIASES && !m.contains_key(&alias) {
-                m.clear();
-            }
-            match meta {
-                Some(b) => {
-                    m.insert(alias, Arc::from(b));
-                }
-                None => {
-                    m.remove(&alias);
-                }
-            }
+        // (a picture read from the disk under the alias earlier is the old one)
+        if alias != real {
+            self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&alias);
         }
-        if let Some(d) = &self.disk {
-            match meta {
-                Some(b) => d.put_data(latest_meta_key(alias), b),
-                None => d.remove_data(latest_meta_key(alias)),
-            }
+        self.remember(alias, Latest { real, record: meta.map(Arc::from) });
+        let Some(d) = &self.disk else { return true };
+        // (the photo's only picture of its edit, until its next render: pruned last)
+        d.keep_last_one(alias);
+        if now || cfg!(target_arch = "wasm32") {
+            d.put_latest(alias, &img, meta)
+        } else {
+            let c = cost(&img);
+            self.write_deferred(Write { generation, key: alias, img, cost: c, series: None, latest: Some(meta.map(Arc::from)) })
         }
-        {
-            let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
-            if a.len() >= MAX_ALIASES && !a.contains_key(&alias) {
-                a.clear();
-            }
-            a.insert(alias, real);
+    }
+
+    fn remember(&self, alias: Hash128, latest: Latest) {
+        let mut all = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= MAX_ALIASES && !all.contains_key(&alias) {
+            all.clear();
         }
-        if let Some(d) = &self.disk {
-            // (the photo's only picture of its edit, until its next render: pruned last)
-            d.keep_last_one(alias);
-            if now || cfg!(target_arch = "wasm32") {
-                d.put(alias, &img);
-            } else {
-                let c = cost(&img);
-                self.write_deferred(generation, None, alias, img, c);
-            }
-        }
+        all.insert(alias, latest);
+    }
+
+    /// `alias`'s latest picture and its record when the picture is held in memory.
+    fn held_latest(&self, alias: Hash128) -> Option<(Arc<Rgba8>, Option<Arc<[u8]>>)> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).cloned()?;
+        Some((self.get_in_memory(latest.real)?, latest.record))
+    }
+
+    /// Whether the latest write of `alias`'s picture to the disk did not happen (skipped or failed):
+    /// worth putting again, though memory holds it.
+    pub fn latest_unsaved(&self, alias: Hash128) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.is_unsaved(alias))
     }
 
     /// The latest picture kept under `alias` ([`Self::put_latest`]): from memory when the picture it
@@ -306,39 +359,33 @@ impl PreviewCache {
     }
 
     /// [`Self::get_latest`] and the record kept with it ([`Self::put_latest_with`]; `None` for a
-    /// picture kept without one).
+    /// picture kept without one). The record is always the one of the picture returned.
     pub fn get_latest_with(&self, alias: Hash128) -> Option<(Arc<Rgba8>, Option<Arc<[u8]>>)> {
-        let img = self.get_latest_picture(alias)?;
-        let meta = self.latest_meta.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).cloned();
-        let meta = meta.or_else(|| self.get_data(latest_meta_key(alias)).map(Arc::from));
-        Some((img, meta))
+        if let Some(pair) = self.held_latest(alias) {
+            return Some(pair);
+        }
+        let _live = self.live()?;
+        let Some(d) = &self.disk else {
+            let img = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).cloned()?;
+            return Some((img, None));
+        };
+        let (img, record) = d.latest(alias)?;
+        let (img, record): (Arc<Rgba8>, Option<Arc<[u8]>>) = (Arc::new(img), record.map(Arc::from));
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(alias, img.clone(), cost(&img));
+        self.remember(alias, Latest { real: alias, record: record.clone() });
+        Some((img, record))
     }
 
-    /// The record kept with `alias`'s picture ([`Self::put_latest_with`]) without reading the picture: from memory,
-    /// else from its file on disk (then kept in memory). `None`: no record, or none kept with it.
+    /// The record kept with `alias`'s picture ([`Self::put_latest_with`]) without reading the picture: the one of the
+    /// picture [`Self::get_latest_with`] would return, from memory when that picture is held there, else from its file.
+    /// `None`: no record, or none kept with it.
     pub fn latest_meta(&self, alias: Hash128) -> Option<Arc<[u8]>> {
-        if let Some(m) = self.latest_meta.lock().unwrap_or_else(|e| e.into_inner()).get(&alias) {
-            return Some(m.clone());
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).cloned();
+        match latest {
+            // (without a disk there is no other picture it could belong to)
+            Some(l) if self.disk.is_none() || self.get_in_memory(l.real).is_some() => l.record,
+            _ => self.get_data(latest_meta_key(alias)).map(Arc::from),
         }
-        let m: Arc<[u8]> = Arc::from(self.get_data(latest_meta_key(alias))?);
-        let mut map = self.latest_meta.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_ALIASES {
-            map.clear();
-        }
-        map.insert(alias, m.clone());
-        Some(m)
-    }
-
-    fn get_latest_picture(&self, alias: Hash128) -> Option<Arc<Rgba8>> {
-        let generation = self.generation();
-        if generation == u64::MAX {
-            return None;
-        }
-        let real = self.aliases.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).copied();
-        if let Some(img) = real.and_then(|k| self.get_in_memory(k)) {
-            return Some(img);
-        }
-        self.get_at(generation, alias)
     }
 
     /// Whether a picture is kept under `key` or as the latest picture `key` aliases, in memory or on
@@ -347,7 +394,7 @@ impl PreviewCache {
         if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
             return false;
         }
-        let real = self.aliases.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        let real = self.latest.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|l| l.real);
         {
             let m = self.mem.lock().unwrap_or_else(|e| e.into_inner());
             if m.peek(&key).is_some() || real.is_some_and(|r| m.peek(&r).is_some()) {
@@ -357,52 +404,77 @@ impl PreviewCache {
         self.disk.as_ref().is_some_and(|d| d.modified(key).is_some())
     }
 
-    /// Queue `img`'s disk write under `key` for the writer thread (nothing without a disk).
-    fn write_deferred(self: &Arc<Self>, generation: u64, series: Option<u64>, key: Hash128, img: Arc<Rgba8>, c: usize) {
-        let Some(d) = &self.disk else { return };
+    /// Queue a disk write for the writer thread (nothing without a disk); whether it was taken.
+    fn write_deferred(self: &Arc<Self>, write: Write) -> bool {
+        let Some(d) = &self.disk else { return true };
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (generation, series, c);
-            d.put(key, &img);
+            let _ = (write.generation, write.series, write.cost);
+            match &write.latest {
+                Some(record) => d.put_latest(write.key, &write.img, record.as_deref()),
+                None => d.put(write.key, &write.img),
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = d;
-            if self.queued.load(Ordering::Relaxed).saturating_add(c) > MAX_QUEUED_BYTES {
+            let (key, c, series, latest) = (write.key, write.cost, write.series, write.latest.is_some());
+            let mut series_queued = self.series_queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // (the queued image of the same series makes way for this one)
+            let replaced = series.and_then(|s| series_queued.get(&s).copied()).unwrap_or(0);
+            let others = self.queued.load(Ordering::Relaxed).saturating_sub(replaced);
+            // (one image alone is always taken: a big one would otherwise never be written)
+            if others > 0 && others.saturating_add(c) > self.max_queued {
                 log::debug!("preview cache: disk writes are behind; this one is skipped (the image stays in memory)");
-                return;
+                d.note_skipped_write(key, latest);
+                return false;
             }
             let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if writer.is_none() {
-                *writer = self.start_writer();
+                *writer = self.start_writer(d.clone());
             }
-            let Some(tx) = writer.as_ref() else { return };
+            let Some(tx) = writer.as_ref() else {
+                d.note_no_writer(key, latest);
+                return false;
+            };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c, series }).is_err() {
+            if tx.send(write).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
+                d.note_no_writer(key, latest);
+                return false;
             }
+            if let Some(s) = series {
+                series_queued.insert(s, c);
+            }
+            true
         }
     }
 
     /// The thread that makes the deferred disk writes, one after another; a series' writes wait until it is quiet
-    /// and only its last is made. It holds the cache weakly, so it ends once the cache is dropped (its queue's sender
-    /// with it), writing what it still holds first.
+    /// and only its last is made. It holds the disk cache and the generation, not this cache, so it ends once the
+    /// cache is dropped (its queue's sender with it), writing what it still holds first. A retired cache's writes
+    /// are not made.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_writer(self: &Arc<Self>) -> Option<std::sync::mpsc::Sender<Write>> {
+    fn start_writer(&self, disk: Arc<DiskCache>) -> Option<std::sync::mpsc::Sender<Write>> {
         use std::sync::mpsc::RecvTimeoutError;
         let (tx, rx) = std::sync::mpsc::channel::<Write>();
-        let cache = Arc::downgrade(self);
+        let generation = self.generation.clone();
         let queued = self.queued.clone();
+        let series_queued = self.series_queued.clone();
         let spawned = std::thread::Builder::new().name("lc-preview-write".into()).spawn(move || {
             let write = |job: Write| {
-                if let Some(me) = cache.upgrade() {
-                    let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *current == Some(job.generation)
-                        && let Some(d) = &me.disk
-                    {
-                        d.put(job.key, &job.img);
+                {
+                    let current = generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *current == Some(job.generation) {
+                        // (a failure is counted and remembered by the disk cache)
+                        let _ = match &job.latest {
+                            Some(record) => disk.put_latest(job.key, &job.img, record.as_deref()),
+                            None => disk.put(job.key, &job.img),
+                        };
                     }
+                }
+                if let Some(s) = job.series {
+                    series_queued.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&s);
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);
             };
@@ -450,15 +522,16 @@ impl PreviewCache {
         // (never reaches u64::MAX, which stands for "retired")
         *g = g.wrapping_add(1) % u64::MAX;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.latest_meta.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(d) = &self.disk {
             d.clear();
         }
     }
 
-    /// Drop one image (memory and disk); whether there was one.
+    /// Drop one image (memory and disk); whether there was one. Nothing once retired (the files
+    /// may be the replacement cache's).
     pub fn remove(&self, key: Hash128) -> bool {
+        let Some(_live) = self.live() else { return false };
         let in_mem = self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some();
         let on_disk = self.disk.as_ref().is_some_and(|d| d.remove(key) > 0);
         in_mem || on_disk
@@ -467,17 +540,26 @@ impl PreviewCache {
     /// The size of the image kept under `key` (memory, else disk: read from its file's header),
     /// without loading it or changing what is kept.
     pub fn dims(&self, key: Hash128) -> Option<(usize, usize)> {
-        if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-            return None;
-        }
+        let _live = self.live()?;
         if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key) {
             return Some((v.width, v.height));
         }
         self.disk.as_ref()?.dims(key)
     }
 
+    /// The size of the image kept under `key` as the next session will find it: the disk cache's,
+    /// else (without one) memory's.
+    pub fn saved_dims(&self, key: Hash128) -> Option<(usize, usize)> {
+        let _live = self.live()?;
+        match &self.disk {
+            Some(d) => d.dims(key),
+            None => self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key).map(|v| (v.width, v.height)),
+        }
+    }
+
     /// Whether `key` is held in memory or on disk (without reading it).
     pub fn contains(&self, key: Hash128) -> bool {
+        let Some(_live) = self.live() else { return false };
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) || self.disk.as_ref().is_some_and(|d| d.modified(key).is_some())
     }
 
@@ -524,8 +606,3 @@ fn cost(img: &Rgba8) -> usize {
 
 #[cfg(test)]
 mod tests;
-
-/// Where the record of an alias's picture is kept on disk ([`PreviewCache::put_latest_with`]).
-fn latest_meta_key(alias: Hash128) -> Hash128 {
-    Hash128(alias.0 ^ 0x6c61_7465_7374_2d6d_6574_612d_7265_636f)
-}

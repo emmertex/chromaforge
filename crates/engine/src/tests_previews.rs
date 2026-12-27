@@ -159,6 +159,8 @@ fn a_builds_discard_of_old_full_previews_runs_on_the_builds_thread() {
     let id = s.active().unwrap();
     assert!(s.preview_prefs.discard_full.max_age().is_some(), "1:1 previews expire by default");
     let cache = std::sync::Arc::as_ptr(&s.media.rendered) as usize;
+    // (an earlier test's cache may have had this address: nothing else can have it while this one lives)
+    crate::cmd::previews::DISCARDED_ON.lock().unwrap().retain(|(c, _)| *c != cache);
     s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 256, "ids": [id.0]})).unwrap();
     let b = s.preview_build.clone().unwrap();
     let t0 = std::time::Instant::now();
@@ -421,4 +423,76 @@ fn a_huge_original_is_read_smaller_for_the_window_and_previews_but_whole_for_an_
     assert!(edge(&export.source) >= 200_000, "an export reads the original whole");
     let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(3000));
     assert!(edge(&jobs[0].source) <= 3000, "a standard preview reads only what it shows");
+}
+
+/// One `w`×`h` photo and an empty disk preview cache in a fresh folder `name`.
+fn on_disk(name: &str, w: usize, h: usize) -> (Session, lcc_catalog::PhotoId, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lc-engine-previews-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&dir);
+    let (mut s, ids) = decoded_photos(1, w, h, crate::media::SourceLevel::Full);
+    s.media.reduced_loader = None;
+    s.media.preview_loader = None;
+    s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+        let mut image = lcc_raster::Rgb32f::new(w, h);
+        image.data.fill([0.3, 0.2, 0.1]);
+        Ok((image, Default::default()))
+    }));
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    // (these builds take no part in the automatic discard, which another test watches by cache address)
+    s.preview_prefs.discard_full = DiscardAfter::Never;
+    (s, ids[0], dir)
+}
+
+fn build(s: &mut Session, id: lcc_catalog::PhotoId, size: &str) -> serde_json::Value {
+    s.execute("library.buildPreviews", &json!({"size": size, "ids": [id.0], "wait": true})).unwrap()
+}
+
+/// The width of the 1:1 preview of `id` on disk.
+fn full_preview_on_disk(s: &Session, id: lcc_catalog::PhotoId) -> Option<usize> {
+    let p = s.catalog.photo(id).unwrap();
+    let disk = s.media.rendered.disk().unwrap();
+    s.full_view_keys_of(p).into_iter().find_map(|k| disk.dims(k)).map(|d| d.0)
+}
+
+// Given a photo longer than any loupe render (9000 px), Build 1:1 Previews leaves its preview on disk
+#[test]
+fn a_one_to_one_preview_longer_than_the_loupes_is_on_disk() {
+    let (mut s, id, dir) = on_disk("long", 9000, 64);
+    let r = build(&mut s, id, "full");
+    assert_eq!((r["done"].clone(), r["failed"].clone()), (json!(1), json!(0)), "{r}");
+    assert_eq!(full_preview_on_disk(&s, id), Some(9000));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Given a cache folder that can't be written, Build Previews says the photo failed, and building again once it can be
+// written puts the previews there (although memory held them)
+#[test]
+fn a_build_that_cannot_write_its_previews_reports_it_and_the_next_one_writes_them() {
+    let (mut s, id, dir) = on_disk("unwritable", 600, 400);
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let r = build(&mut s, id, "standard");
+    assert_eq!((r["done"].clone(), r["failed"].clone()), (json!(1), json!(1)), "{r}");
+    std::fs::remove_file(&dir).unwrap();
+    let r = build(&mut s, id, "standard");
+    assert_eq!((r["failed"].clone(), r["skipped"].clone()), (json!(0), json!(0)), "{r}");
+    let edge = crate::cmd::previews::standard_edge(&s);
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(edge));
+    assert!(crate::cmd::previews::already_built(&jobs));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The grid thumbnail alone failing to reach the disk fails the photo too
+#[test]
+fn a_build_that_cannot_write_the_grid_thumbnail_reports_it() {
+    let (mut s, id, dir) = on_disk("thumb-blocked", 600, 400);
+    let edge = crate::cmd::previews::standard_edge(&s);
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(edge));
+    let key = jobs.iter().find_map(|j| j.cache.as_ref()).expect("a thumbnail job").asked();
+    let hex = key.to_string();
+    // its name is taken by a folder that is not empty
+    std::fs::create_dir_all(dir.join(&hex[..2]).join(format!("{hex}.{}", lcc_preview::disk::EXT)).join("in-the-way")).unwrap();
+    let r = build(&mut s, id, "standard");
+    assert_eq!(r["failed"], json!(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

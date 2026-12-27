@@ -18,9 +18,14 @@ fn cleared_generation_cannot_read_or_repopulate_memory_or_disk() {
     assert!(cache.get(key).is_none());
     assert!(cache.get_at(old, key).is_none());
     cache.put_at(old, key, wrong.clone());
-    cache.put_deferred_at(old, key, wrong);
+    cache.put_deferred_at(old, key, wrong.clone());
     assert!(cache.get(key).is_none());
     assert!(cache.disk().unwrap().get(key).is_none());
+    // a write already waiting for the writer when the cache is cleared is not made either
+    cache.put_deferred_series(cache.generation(), 1, key, wrong);
+    cache.clear();
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the writer took the queued image");
+    assert!(cache.disk().unwrap().get(key).is_none(), "a write queued before the clear reached the disk");
     cache.put_at(cache.generation(), key, correct.clone());
     assert_eq!(cache.get(key).unwrap().as_bytes(), correct.as_bytes());
     cache.clear();
@@ -43,6 +48,8 @@ fn retired_cache_keeps_its_files_but_refuses_every_read_and_write() {
     old.put(late, img.clone());
     old.put_deferred(late, img.clone());
     old.clear();
+    assert!(!old.remove(kept), "a retired cache removes nothing");
+    assert!(!old.contains(kept), "and holds nothing");
     // a replacement for the same directory still finds the valid file, and only that
     let new = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
     assert_eq!(new.get(kept).map(|i| (i.width, i.height)), Some((8, 8)), "the disk file stays (JPEG: lossy)");
@@ -64,6 +71,9 @@ fn gradient(w: usize, h: usize, seed: u8) -> Rgba8 {
 #[test]
 fn hashes_are_stable_and_distinct() {
     let a = hash_bytes(b"hello");
+    // the hash names files in the disk cache: another function would orphan every cache
+    assert_eq!(a.to_string(), "53c495508d545b11b066c30b5fc951c1");
+    assert_eq!(Hasher128::new().str("ab").str("c").u64(7).finish().to_string(), "a8813f19e3a2dce0798ce0a66c41362d");
     assert_eq!(a, hash_bytes(b"hello"));
     assert_ne!(a, hash_bytes(b"hellp"));
     assert_eq!(Hash128::parse(&a.to_string()), Some(a));
@@ -96,7 +106,7 @@ fn disk_cache_roundtrip_and_prune() {
     let img = gradient(160, 100, 7);
     let k = hash_bytes(b"k1");
     assert!(d.get(k).is_none());
-    d.put(k, &img);
+    assert!(d.put(k, &img));
     let back = d.get(k).expect("hit");
     assert_eq!((back.width, back.height), (160, 100));
     let err: i64 = img.data.iter().zip(&back.data).map(|(a, b)| (a[0] as i64 - b[0] as i64).abs() + (a[1] as i64 - b[1] as i64).abs()).max().unwrap();
@@ -105,14 +115,14 @@ fn disk_cache_roundtrip_and_prune() {
     // fill past the budget: the oldest entries go, the newest stay
     let keys: Vec<_> = (0..40u8).map(|i| hash_bytes(&[i, 1])).collect();
     for (i, k) in keys.iter().enumerate() {
-        d.put(*k, &gradient(160, 100, i as u8));
+        assert!(d.put(*k, &gradient(160, 100, i as u8)));
     }
     assert!(d.size() <= 40_000, "{}", d.size());
     assert!(d.get(*keys.last().unwrap()).is_some());
     assert!(d.get(keys[0]).is_none());
     // a corrupt file is a miss and gets removed
     let k2 = hash_bytes(b"corrupt");
-    d.put(k2, &img);
+    assert!(d.put(k2, &img));
     let hex = k2.to_string();
     let p = dir.join(&hex[..2]).join(format!("{hex}.lcthumb"));
     std::fs::write(&p, b"not a jpeg").unwrap();
@@ -131,7 +141,7 @@ fn data_records_roundtrip_count_and_prune() {
     let d = DiskCache::new(&dir, 40_000);
     let k = hash_bytes(b"eyes-1");
     assert!(d.get_data(k).is_none());
-    d.put_data(k, b"hello eyes");
+    assert!(d.put_data(k, b"hello eyes"));
     assert_eq!(d.get_data(k).as_deref(), Some(&b"hello eyes"[..]));
     assert_eq!(d.size(), 10);
     // a thumbnail under another key and the record are both cache files
@@ -140,7 +150,7 @@ fn data_records_roundtrip_count_and_prune() {
     // fill past the budget: the oldest records go
     let keys: Vec<_> = (0..40u8).map(|i| hash_bytes(&[i, 9])).collect();
     for k in &keys {
-        d.put_data(*k, &[7u8; 2000]);
+        assert!(d.put_data(*k, &[7u8; 2000]));
     }
     assert!(d.size() <= 40_000, "{}", d.size());
     assert!(d.get_data(*keys.last().unwrap()).is_some());
@@ -165,18 +175,18 @@ fn disk_cache_overwrite_accounts_for_replaced_jpeg_only_once() {
     let cache = DiskCache::new(&dir, 1 << 20);
     let (a, b) = (hash_bytes(b"overwrite-a"), hash_bytes(b"overwrite-b"));
     let first = gradient(80, 60, 4);
-    cache.put(a, &first);
-    cache.put(b, &gradient(80, 60, 7));
+    assert!(cache.put(a, &first));
+    assert!(cache.put(b, &gradient(80, 60, 7)));
     let initial = cache.size();
 
     // Re-rendering the same key used to double-count bytes although the
     // replacement occupied exactly the same pathname on disk.
-    cache.put(a, &first);
+    assert!(cache.put(a, &first));
     assert_eq!(cache.size(), initial);
     assert!(cache.get(b).is_some());
 
     // A replacement with a different encoded size must also update the total.
-    cache.put(a, &gradient(120, 90, 9));
+    assert!(cache.put(a, &gradient(120, 90, 9)));
     let path = |key: Hash128| {
         let hex = key.to_string();
         dir.join(&hex[..2]).join(format!("{hex}.lcthumb"))
@@ -403,7 +413,7 @@ fn disk_cache_never_touches_foreign_files() {
     assert_eq!(d.size(), 7, "only the cache's own temp file counts");
     // fill past the budget (forces prunes), then clear
     for i in 0..40u8 {
-        d.put(hash_bytes(&[i, 2]), &gradient(160, 100, i));
+        assert!(d.put(hash_bytes(&[i, 2]), &gradient(160, 100, i)));
     }
     assert!(d.size() <= 40_000);
     d.clear();
@@ -455,7 +465,7 @@ fn nothing_the_cache_writes_is_named_as_a_picture() {
     let dir = temp_dir("not-pictures");
     let d = DiskCache::new(&dir, 10 << 20);
     for i in 0..12u8 {
-        d.put(hash_bytes(&[i, 9]), &gradient(160, 100, i));
+        assert!(d.put(hash_bytes(&[i, 9]), &gradient(160, 100, i)));
     }
     let written = files_under(&dir);
     assert!(written.len() >= 12, "{written:?}");
@@ -502,7 +512,7 @@ fn disk_cache_ignores_symlinked_shard_directories() {
     d.prune();
     assert!(sentinel.exists(), "prune followed the link");
     assert!(d.get(key).is_none(), "get read through the link");
-    d.put(key, &gradient(16, 16, 1));
+    assert!(!d.put(key, &gradient(16, 16, 1)));
     assert_eq!(std::fs::metadata(&sentinel).unwrap().len(), 50_000, "put wrote through the link");
     d.clear();
     assert!(sentinel.exists(), "clear followed the link");
@@ -591,7 +601,7 @@ fn thumbnails_cached_as_jpg_files_are_taken_over_under_the_new_name() {
     assert_eq!(d.take_over_old(&|| false, &|_, _| {}), 0);
     // a thumbnail written while the size was not known is counted with the rest, not alone
     let fresh = DiskCache::new(&dir, 100 << 20);
-    fresh.put(hash_bytes(b"one more"), &gradient(32, 20, 9));
+    assert!(fresh.put(hash_bytes(b"one more"), &gradient(32, 20, 9)));
     assert_eq!(fresh.size(), cache_bytes_on_disk(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -661,12 +671,12 @@ fn a_full_cache_keeps_what_was_read_this_session() {
     let d = DiskCache::new(&dir, 60_000);
     let keys: Vec<Hash128> = (0..8u8).map(|i| hash_bytes(&[i, 7])).collect();
     for (i, k) in keys.iter().enumerate() {
-        d.put(*k, &gradient(160, 100, i as u8));
+        assert!(d.put(*k, &gradient(160, 100, i as u8)));
     }
     // the first two written are the ones in use
     assert!(d.get(keys[0]).is_some() && d.get(keys[1]).is_some());
     for i in 0..40u8 {
-        d.put(hash_bytes(&[i, 8]), &gradient(160, 100, i));
+        assert!(d.put(hash_bytes(&[i, 8]), &gradient(160, 100, i)));
     }
     assert!(d.size() <= 60_000, "{}", d.size());
     assert!(d.get(keys[0]).is_some() && d.get(keys[1]).is_some(), "what was read stayed");
@@ -691,8 +701,8 @@ fn reading_a_thumbnail_writes_nothing() {
         let hex = k.to_string();
         dir.join(&hex[..2]).join(format!("{hex}.lcthumb"))
     };
-    d.put(fresh, &gradient(160, 100, 1));
-    d.put(stale, &gradient(160, 100, 2));
+    assert!(d.put(fresh, &gradient(160, 100, 1)));
+    assert!(d.put(stale, &gradient(160, 100, 2)));
     let day = std::time::Duration::from_secs(24 * 3600);
     let now = std::time::SystemTime::now();
     let set = |k: Hash128, at: std::time::SystemTime| std::fs::File::options().write(true).open(path(k)).unwrap().set_modified(at).unwrap();
@@ -717,7 +727,7 @@ fn a_folder_the_cache_makes_is_tagged_as_a_cache_and_one_that_was_there_is_not()
     let own = made.join("thumbs");
     let d = DiskCache::new(&own, 10 << 20);
     assert!(!own.exists(), "nothing is made before there is something to keep");
-    d.put(hash_bytes(b"a"), &gradient(160, 100, 1));
+    assert!(d.put(hash_bytes(b"a"), &gradient(160, 100, 1)));
     let tag = std::fs::read_to_string(own.join("CACHEDIR.TAG")).expect("tagged");
     assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"), "{tag}");
     d.clear();
@@ -727,7 +737,7 @@ fn a_folder_the_cache_makes_is_tagged_as_a_cache_and_one_that_was_there_is_not()
     std::fs::create_dir_all(&theirs).unwrap();
     std::fs::write(theirs.join("holiday.jpg"), b"somebody's picture").unwrap();
     let d = DiskCache::new(&theirs, 10 << 20);
-    d.put(hash_bytes(b"a"), &gradient(160, 100, 1));
+    assert!(d.put(hash_bytes(b"a"), &gradient(160, 100, 1)));
     assert!(d.get(hash_bytes(b"a")).is_some());
     assert!(!theirs.join("CACHEDIR.TAG").exists(), "a folder with somebody's files in it is not declared a cache");
     for dir in [made, theirs] {
@@ -920,24 +930,50 @@ fn deferred_writes_are_bounded_and_drain_to_disk() {
 }
 
 /// A cached file whose JPEG header claims more than the cache ever writes is refused from the
-/// header, without decoding it, and an image past that size isn't written (issue #2140).
+/// header, without decoding it, by the size looked up too, and an image past that size isn't written (issue #2140).
 #[test]
 fn oversized_cached_files_are_refused_from_their_header() {
     let small = disk::encode_jpeg(&gradient(32, 20, 3)).unwrap();
     assert!(disk::decode_jpeg(&small).is_some());
+    assert_eq!(disk::jpeg_dims(&small), Some((32, 20)));
     let sof = small.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
-    let mut huge = small.clone();
-    // 9000 × 9000 (height, then width, big-endian)
-    huge[sof + 5..sof + 9].copy_from_slice(&[0x23, 0x28, 0x23, 0x28]);
-    assert!(disk::decode_jpeg(&huge).is_none());
+    let claiming = |w: u16, h: u16| {
+        let mut f = small.clone();
+        // (height, then width, big-endian)
+        f[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+        f[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+        f
+    };
+    // too long a side; sides within the limit but too many pixels
+    for (w, h) in [(17_000, 16), (16, 17_000), (16_384, 16_384)] {
+        assert!(disk::decode_jpeg(&claiming(w, h)).is_none(), "{w}x{h} decoded");
+        assert_eq!(disk::jpeg_dims(&claiming(w, h)), None, "{w}x{h} has a size");
+    }
+    assert_eq!(disk::jpeg_dims(&claiming(16_320, 12_240)), Some((16_320, 12_240)), "a 200 MP photo");
     assert!(disk::decode_jpeg(b"\xFF\xD8\xFF\xC0 not a jpeg").is_none());
+    assert!(disk::fits_cache(disk::MAX_EDGE, disk::MAX_PIXELS / disk::MAX_EDGE));
+    assert!(!disk::fits_cache(disk::MAX_EDGE, disk::MAX_PIXELS / disk::MAX_EDGE + 1));
+    assert!(!disk::fits_cache(disk::MAX_EDGE + 1, 1) && !disk::fits_cache(0, 1) && !disk::fits_cache(1, 0));
     let dir = temp_dir("disk-oversized");
     let d = DiskCache::new(&dir, 1 << 30);
     let k = hash_bytes(b"wide");
-    d.put(k, &gradient(disk::MAX_EDGE + 1, 2, 1));
+    assert!(!d.put(k, &gradient(disk::MAX_EDGE + 1, 2, 1)));
     assert!(d.get(k).is_none());
-    d.put(k, &gradient(disk::MAX_EDGE, 2, 1));
+    assert!(d.put(k, &gradient(disk::MAX_EDGE, 2, 1)));
     assert_eq!(d.get(k).map(|i| i.width), Some(disk::MAX_EDGE));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The 1:1 preview of a photo longer than the loupe renders (8256 px, 9504 px) is on disk, and is
+/// there for the next session.
+#[test]
+fn a_preview_longer_than_the_loupes_is_kept_on_disk() {
+    let dir = temp_dir("disk-long");
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 30);
+    let key = hash_bytes(b"one-to-one");
+    assert!(cache.put(key, Arc::new(gradient(9504, 64, 2))));
+    let next = PreviewCache::with_disk(1 << 20, &dir, 1 << 30);
+    assert_eq!(next.get(key).map(|i| (i.width, i.height)), Some((9504, 64)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1231,7 +1267,7 @@ fn a_full_cache_prunes_the_pictures_kept_last_after_everything_else() {
     let disk = DiskCache::new(&dir, 1 << 30);
     let keys: Vec<Hash128> = (0..10u8).map(|i| hash_bytes(&[i])).collect();
     for (i, k) in keys.iter().enumerate() {
-        disk.put(*k, &gradient(32, 32, i as u8));
+        assert!(disk.put(*k, &gradient(32, 32, i as u8)));
     }
     // the oldest file is the one to keep
     disk.keep_last([keys[0]]);
@@ -1268,18 +1304,18 @@ fn a_full_cache_waits_for_the_pictures_to_keep_last() {
     let disk = DiskCache::new(&dir, 1 << 30);
     disk.keep_last_pending();
     let keys: Vec<Hash128> = (0..10u8).map(|i| hash_bytes(&[i, 7])).collect();
-    disk.put(keys[0], &gradient(32, 32, 0));
+    assert!(disk.put(keys[0], &gradient(32, 32, 0)));
     let one = disk.size();
     disk.set_budget(one * 4);
     for (i, k) in keys.iter().enumerate().skip(1) {
-        disk.put(*k, &gradient(32, 32, i as u8));
+        assert!(disk.put(*k, &gradient(32, 32, i as u8)));
     }
     assert_eq!(keys.iter().filter(|k| disk.modified(**k).is_some()).count(), 10, "nothing let go while the set is unknown");
     disk.keep_last_one(keys[9]);
     disk.keep_last([keys[0]]);
     assert!(!disk.is_keep_last_pending());
     assert!(disk.is_kept_last(keys[0]) && disk.is_kept_last(keys[9]), "the key added meanwhile stays in the set");
-    disk.put(hash_bytes(b"one more"), &gradient(32, 32, 11));
+    assert!(disk.put(hash_bytes(b"one more"), &gradient(32, 32, 11)));
     assert!(disk.modified(keys[0]).is_some() && disk.modified(keys[9]).is_some(), "the pictures to keep last stay");
     assert!(keys.iter().filter(|k| disk.modified(**k).is_some()).count() <= 4, "the next write pruned");
     let _ = std::fs::remove_dir_all(dir);
@@ -1293,10 +1329,10 @@ fn a_cache_whose_keep_last_search_stopped_prunes_again() {
     disk.keep_last_pending();
     disk.keep_last_unknown();
     let keys: Vec<Hash128> = (0..10u8).map(|i| hash_bytes(&[i, 8])).collect();
-    disk.put(keys[0], &gradient(32, 32, 0));
+    assert!(disk.put(keys[0], &gradient(32, 32, 0)));
     disk.set_budget(disk.size() * 4);
     for (i, k) in keys.iter().enumerate().skip(1) {
-        disk.put(*k, &gradient(32, 32, i as u8));
+        assert!(disk.put(*k, &gradient(32, 32, i as u8)));
     }
     assert!(keys.iter().filter(|k| disk.modified(**k).is_some()).count() <= 4);
     let _ = std::fs::remove_dir_all(dir);
@@ -1312,7 +1348,7 @@ fn truncated_cache_files_are_misses_that_go() {
     let img = gradient(160, 100, 3);
     let full = encode_jpeg(&img).unwrap();
     let k = hash_bytes(b"cut in its data");
-    d.put(k, &img);
+    assert!(d.put(k, &img));
     let hex = k.to_string();
     std::fs::write(dir.join(&hex[..2]).join(format!("{hex}.lcthumb")), full.get(..full.len() / 2).unwrap()).unwrap();
     if let Some(back) = d.get(k) {
@@ -1320,7 +1356,7 @@ fn truncated_cache_files_are_misses_that_go() {
     }
     for (i, bytes) in [&[][..], &[0xff, 0xd8][..], full.get(..20).unwrap()].into_iter().enumerate() {
         let k = hash_bytes(&[i as u8, 9]);
-        d.put(k, &img);
+        assert!(d.put(k, &img));
         let hex = k.to_string();
         let p = dir.join(&hex[..2]).join(format!("{hex}.lcthumb"));
         std::fs::write(&p, bytes).unwrap();
@@ -1372,6 +1408,490 @@ fn a_rank_orders_only_the_jobs_of_one_priority_that_have_one() {
     assert_eq!(run(&moved), [6, 4, 3, 7, 5, 9, 8, 2, 1]);
     // dropped jobs don't run
     assert_eq!(run(&|p| assert_eq!(p.reorder(|s, pr, rank| (*s != 5).then_some((pr, rank))), [5])), [6, 4, 7, 3, 1, 9, 8, 2]);
+}
+
+// ---- what is planted in the cache folder
+
+fn entry(dir: &std::path::Path, key: Hash128, ext: &str) -> std::path::PathBuf {
+    let hex = key.to_string();
+    dir.join(&hex[..2]).join(format!("{hex}.{ext}"))
+}
+
+fn jpg(w: usize, h: usize) -> Vec<u8> {
+    disk::encode_jpeg(&gradient(w, h, 3)).unwrap()
+}
+
+/// A shard that links somewhere else gives no record and no size, and nothing behind it is dropped.
+#[cfg(unix)]
+#[test]
+fn records_and_sizes_are_not_read_or_dropped_through_a_symlinked_shard() {
+    let (dir, outside) = (temp_dir("shard-records"), temp_dir("shard-records-outside"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let key = hash_bytes(&[7, 7]);
+    let hex = key.to_string();
+    let record = outside.join(format!("{hex}.{DATA_EXT}"));
+    std::fs::write(&record, b"somebody's").unwrap();
+    std::fs::write(outside.join(format!("{hex}.{}", disk::EXT)), jpg(16, 16)).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join(&hex[..2])).unwrap();
+    let d = DiskCache::new(&dir, 1 << 20);
+    assert_eq!(d.get_data(key), None, "a record was read through the link");
+    assert_eq!(d.dims(key), None, "a size was read through the link");
+    d.remove_data(key);
+    assert!(record.exists(), "remove_data deleted through the link");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A link planted at a name the cache writes is never written through (issue #2122).
+#[cfg(unix)]
+#[test]
+fn a_write_does_not_go_through_a_planted_link() {
+    let (dir, outside) = (temp_dir("planted"), temp_dir("planted-outside"));
+    std::fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim");
+    std::fs::write(&victim, b"untouched").unwrap();
+    let (key, record) = (hash_bytes(b"planted"), hash_bytes(b"planted-record"));
+    let entries = [entry(&dir, key, disk::EXT), entry(&dir, record, DATA_EXT)];
+    // the temp names a write of this thread uses
+    let temps = entries.clone().map(|p| p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], "")));
+    for link in entries.iter().chain(&temps).chain(&[dir.join(disk::TAG), dir.join(crate::legacy::TIDIED)]) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, link).unwrap();
+    }
+    let d = DiskCache::new(&dir, 1 << 20);
+    assert!(d.put(key, &gradient(16, 16, 1)));
+    assert!(d.put_data(record, b"a record"));
+    d.take_over_old(&|| false, &|_, _| ());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A FIFO (or a link) at an entry's name is a miss at once, for the pictures, the records and the size looked up on
+/// the interface's thread.
+#[cfg(unix)]
+#[test]
+fn a_planted_fifo_or_link_is_not_opened() {
+    let dir = temp_dir("fifo");
+    let (fifo, linked) = (hash_bytes(b"fifo"), hash_bytes(b"linked"));
+    for ext in [disk::EXT, DATA_EXT] {
+        let p = entry(&dir, fifo, ext);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&p).status().unwrap().success());
+        let target = dir.join(format!("target.{ext}"));
+        std::fs::write(&target, jpg(16, 16)).unwrap();
+        let p = entry(&dir, linked, ext);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+    }
+    let (done, finished) = std::sync::mpsc::channel();
+    let at = dir.clone();
+    std::thread::spawn(move || {
+        let d = DiskCache::new(&at, 1 << 20);
+        let _ = done.send((d.dims(fifo), d.get(fifo).is_some(), d.get_data(fifo), d.dims(linked), d.get(linked).is_some()));
+    });
+    let got = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("a read waits on the FIFO");
+    assert_eq!(got, (None, false, None, None, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_oversized_entry_is_a_miss_and_is_not_written() {
+    let dir = temp_dir("entry-cap");
+    let d = DiskCache::new(&dir, 1 << 40);
+    let (at, over) = (hash_bytes(b"at-the-cap"), hash_bytes(b"over-the-cap"));
+    // sparse files: their length without their bytes on disk
+    for (key, len) in [(at, disk::MAX_ENTRY_BYTES), (over, disk::MAX_ENTRY_BYTES + 1)] {
+        for ext in [disk::EXT, DATA_EXT] {
+            let p = entry(&dir, key, ext);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+        }
+    }
+    assert!(d.get(over).is_none());
+    assert!(entry(&dir, over, disk::EXT).exists(), "not read, so not judged unreadable and dropped");
+    assert!(d.get_data(over).is_none());
+    assert_eq!(d.get_data(at).map(|b| b.len() as u64), Some(disk::MAX_ENTRY_BYTES));
+    // what would be a miss when read back is not written, and counts as a failed write
+    let big = hash_bytes(b"big-write");
+    assert!(!d.put_data(big, &vec![0; disk::MAX_ENTRY_BYTES as usize + 1]));
+    assert!(!entry(&dir, big, DATA_EXT).exists());
+    assert_eq!(d.failed_writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_written_entry_reports_its_width_and_height() {
+    let dir = temp_dir("dims");
+    let d = DiskCache::new(&dir, 1 << 20);
+    let k = hash_bytes(b"dims");
+    assert!(d.put(k, &gradient(33, 17, 1)));
+    assert_eq!(d.dims(k), Some((33, 17)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- pruning
+
+fn age(p: &std::path::Path, secs_ago: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+}
+
+#[test]
+fn prune_stops_exactly_at_the_target() {
+    let dir = temp_dir("prune-target");
+    let d = DiskCache::new(&dir, 1 << 20);
+    let keys = [hash_bytes(b"oldest"), hash_bytes(b"middle"), hash_bytes(b"newest")];
+    for (i, k) in keys.iter().enumerate() {
+        assert!(d.put_data(*k, &[0; 400]));
+        age(&entry(&dir, *k, DATA_EXT), 300 - i as u64 * 100);
+    }
+    // the target is four fifths of the budget: 800, what two entries make
+    d.set_budget(1000);
+    d.prune();
+    assert_eq!(keys.map(|k| entry(&dir, k, DATA_EXT).exists()), [false, true, true]);
+    assert_eq!(d.size(), 800);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that lands while a prune is at work stays in the size, and no second prune starts.
+#[test]
+fn a_write_during_a_prune_is_counted_and_only_one_prune_runs() {
+    let dir = temp_dir("prune-concurrent");
+    let d = Arc::new(DiskCache::new(&dir, 1 << 20));
+    let old = [hash_bytes(b"one"), hash_bytes(b"two"), hash_bytes(b"three")];
+    for (i, k) in old.iter().enumerate() {
+        assert!(d.put_data(*k, &[0; 400]));
+        age(&entry(&dir, *k, DATA_EXT), 300 - i as u64 * 100);
+    }
+    d.set_budget(1000);
+    // the prune has scanned the folder and waits
+    let read = d.hold_read();
+    let first = std::thread::spawn({
+        let d = d.clone();
+        move || d.prune()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (done, second) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let d = d.clone();
+        move || {
+            d.prune();
+            let _ = done.send(());
+        }
+    });
+    second.recv_timeout(std::time::Duration::from_secs(10)).expect("a second prune waits for, or runs beside, the first");
+    d.set_budget(1 << 20);
+    assert!(d.put_data(hash_bytes(b"landed"), &[0; 100]));
+    d.set_budget(1000);
+    drop(read);
+    first.join().unwrap();
+    assert_eq!(d.known_size(), Some(cache_bytes_on_disk(&dir)), "the size lost the write made during the prune");
+    assert_eq!(d.known_size(), Some(900));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A temp file is a write in progress while the size's lock is held: a prune leaves it, and drops a leftover.
+#[test]
+fn a_prune_leaves_a_write_in_progress_alone() {
+    let dir = temp_dir("prune-temp");
+    let d = Arc::new(DiskCache::new(&dir, 1 << 20));
+    let k = hash_bytes(b"in-progress");
+    assert_eq!(d.size(), 0);
+    let tmp = entry(&dir, k, "tmpThreadId1");
+    std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+    std::fs::write(&tmp, [0; 400]).unwrap();
+    d.set_budget(10);
+    let read = d.hold_read();
+    let prune = std::thread::spawn({
+        let d = d.clone();
+        move || d.prune()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // a write holds the size's lock while its temp file is there
+    let writing = d.hold_count();
+    drop(read);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(tmp.exists(), "the temp file of a write in progress was deleted");
+    drop(writing);
+    prune.join().unwrap();
+    assert!(!tmp.exists(), "a leftover temp file stays for ever");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The record of a picture kept last goes with it: the picture is no use without it.
+#[test]
+fn a_full_cache_keeps_the_record_of_a_picture_kept_last() {
+    let dir = temp_dir("keep-record");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let alias = hash_bytes(b"edited");
+    assert!(cache.put_latest_with(0, alias, hash_bytes(b"real"), Arc::new(gradient(32, 32, 1)), true, Some(b"its record")));
+    let d = cache.disk().unwrap();
+    let record = latest_meta_key(alias);
+    assert!(d.is_kept_last(record), "the record is not among what goes last");
+    // oldest of all, in a cache with room for the pair and little else
+    age(&entry(&dir, alias, disk::EXT), 1000);
+    age(&entry(&dir, record, DATA_EXT), 1000);
+    let pair = cache_bytes_on_disk(&dir);
+    for i in 0..4u8 {
+        assert!(d.put_data(hash_bytes(&[i]), &[0; 4000]));
+    }
+    d.set_budget((pair + 5000) * 5 / 4);
+    d.prune();
+    assert!(cache_bytes_on_disk(&dir) <= pair + 5000, "nothing was pruned");
+    assert!(d.dims(alias).is_some() && d.get_data(record).is_some(), "the pair was pruned before newer records");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- a latest picture and its record
+
+/// What the next session finds under `alias`: the picture's width and the record.
+fn next_session(dir: &std::path::Path, alias: Hash128) -> Option<(usize, Option<Vec<u8>>)> {
+    let next = PreviewCache::with_disk(1 << 20, dir, 1 << 30);
+    next.get_latest_with(alias).map(|(img, record)| (img.width, record.map(|r| r.to_vec())))
+}
+
+/// A picture that does not reach the disk (the queue is full) takes its record with it: disk keeps the old pair, in
+/// this session and the next, and the cache says the alias is not saved.
+#[test]
+fn a_skipped_write_never_pairs_the_new_record_with_the_old_picture() {
+    let dir = temp_dir("pair-skipped");
+    let mut cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 30);
+    cache.set_max_queued(1);
+    let cache = Arc::new(cache);
+    let alias = hash_bytes(b"alias");
+    assert!(cache.put_latest_with(0, alias, hash_bytes(b"old"), Arc::new(gradient(16, 16, 1)), true, Some(b"old")));
+    assert!(!cache.latest_unsaved(alias));
+    // something waits for the writer, so the queue has no room
+    cache.put_deferred_series(0, 1, hash_bytes(b"other"), Arc::new(gradient(8, 8, 1)));
+    let taken = cache.put_latest_with(0, alias, hash_bytes(b"new"), Arc::new(gradient(24, 24, 1)), false, Some(b"new"));
+    assert!(!taken, "the write was to be skipped");
+    assert_eq!(cache.disk().unwrap().skipped_writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(cache.latest_unsaved(alias));
+    // (the new picture is not held under its own key here: what is read is the disk's)
+    assert_eq!(cache.latest_meta(alias).as_deref(), Some(&b"old"[..]));
+    assert_eq!(cache.get_latest_with(alias).map(|(i, r)| (i.width, r.map(|r| r.to_vec()))), Some((16, Some(b"old".to_vec()))));
+    assert_eq!(next_session(&dir, alias), Some((16, Some(b"old".to_vec()))));
+    // a later write that lands saves it
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    assert!(cache.put_latest_with(0, alias, hash_bytes(b"new"), Arc::new(gradient(24, 24, 1)), true, Some(b"new")));
+    assert!(!cache.latest_unsaved(alias));
+    assert_eq!(next_session(&dir, alias), Some((24, Some(b"new".to_vec()))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture write that fails leaves no record that claims the new picture, and is reported.
+#[test]
+fn a_failed_write_never_pairs_the_new_record_with_the_old_picture() {
+    let dir = temp_dir("pair-failed");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let (blocked, big) = (hash_bytes(b"blocked"), hash_bytes(b"too-big"));
+    assert!(cache.put_latest_with(0, big, hash_bytes(b"old"), Arc::new(gradient(16, 16, 1)), true, Some(b"old")));
+    let huge = Arc::new(gradient(disk::MAX_EDGE + 1, 1, 1));
+    assert!(!cache.put_latest_with(0, big, hash_bytes(b"new"), huge, true, Some(b"new")));
+    assert_eq!(next_session(&dir, big), Some((16, Some(b"old".to_vec()))));
+    // the picture's name is taken by a folder that is not empty: the rename fails
+    std::fs::create_dir_all(entry(&dir, blocked, disk::EXT).join("in-the-way")).unwrap();
+    assert!(!cache.put_latest_with(0, blocked, hash_bytes(b"real"), Arc::new(gradient(16, 16, 1)), true, Some(b"new")));
+    assert_eq!(cache.disk().unwrap().get_data(latest_meta_key(blocked)), None, "a record without its picture");
+    assert!(cache.latest_unsaved(blocked));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A deferred latest picture reaches the disk with its record.
+#[test]
+fn a_deferred_latest_picture_is_written_with_its_record() {
+    let dir = temp_dir("pair-deferred");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let alias = hash_bytes(b"alias");
+    assert!(cache.put_latest_with(0, alias, hash_bytes(b"real"), Arc::new(gradient(16, 16, 1)), false, Some(b"rec")));
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    assert_eq!(next_session(&dir, alias), Some((16, Some(b"rec".to_vec()))));
+    // and one put without a record takes the old record away
+    assert!(cache.put_latest(0, alias, hash_bytes(b"real2"), Arc::new(gradient(8, 8, 1)), false));
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    assert_eq!(next_session(&dir, alias), Some((8, None)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn alias_maps_are_bounded() {
+    let cache = Arc::new(PreviewCache::memory(1 << 20));
+    let img = Arc::new(gradient(2, 2, 1));
+    let real = hash_bytes(b"real");
+    cache.put(real, img.clone());
+    let alias = |i: usize| Hash128(i as u128 + 1);
+    for i in 0..MAX_ALIASES {
+        cache.put_latest_with(0, alias(i), real, img.clone(), false, Some(b"r"));
+    }
+    assert!(cache.latest_meta(alias(0)).is_some(), "the map holds its bound");
+    // one already there does not reset it
+    cache.put_latest_with(0, alias(1), real, img.clone(), false, Some(b"r"));
+    assert!(cache.latest_meta(alias(0)).is_some());
+    cache.put_latest_with(0, alias(MAX_ALIASES), real, img.clone(), false, Some(b"r"));
+    assert!(cache.latest_meta(alias(0)).is_none(), "the map grew past its bound");
+    assert!(cache.latest_meta(alias(MAX_ALIASES)).is_some() && cache.get_latest(alias(MAX_ALIASES)).is_some());
+}
+
+// ---- writes, clears and retiring
+
+#[test]
+fn clear_drops_queued_writes() {
+    let dir = temp_dir("clear-queued");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let key = hash_bytes(b"queued");
+    // held by the writer until its series is quiet
+    cache.put_deferred_series(cache.generation(), 1, key, Arc::new(gradient(8, 8, 1)));
+    cache.clear();
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    assert!(cache.disk().unwrap().get(key).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the writer still holds is written when the cache is dropped.
+#[test]
+fn a_dropped_cache_writes_what_it_still_holds() {
+    let dir = temp_dir("drop-writes");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let key = hash_bytes(b"held");
+    cache.put_deferred_series(cache.generation(), 1, key, Arc::new(gradient(8, 8, 1)));
+    drop(cache);
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(eventually(30, || d.dims(key).is_some()), "the held write was discarded");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An image larger than the whole queue allows is written when nothing else waits, also as one of a series that
+/// replaces its predecessor.
+#[test]
+fn an_image_larger_than_the_queue_bound_is_still_written() {
+    let dir = temp_dir("queue-big");
+    let mut cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 30);
+    cache.set_max_queued(10);
+    let cache = Arc::new(cache);
+    let (alone, first, last) = (hash_bytes(b"alone"), hash_bytes(b"first"), hash_bytes(b"last"));
+    cache.put_deferred(alone, Arc::new(gradient(16, 16, 1)));
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    let d = cache.disk().unwrap();
+    assert!(d.dims(alone).is_some(), "a big image was never written");
+    cache.put_deferred_series(0, 1, first, Arc::new(gradient(16, 16, 1)));
+    cache.put_deferred_series(0, 1, last, Arc::new(gradient(16, 16, 2)));
+    assert!(eventually(30, || cache.queued_bytes() == 0));
+    assert!(d.dims(last).is_some(), "the last of the series was skipped for the one it replaces");
+    assert!(d.dims(first).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clear or retire waits for disk writes in progress, so none lands after it.
+#[test]
+fn retiring_waits_for_a_record_or_picture_being_written() {
+    let dir = temp_dir("retire-waits");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let retired_while = |write: Box<dyn FnOnce(Arc<PreviewCache>) + Send>| {
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+        let held = cache.disk().unwrap().hold_count();
+        let writer = std::thread::spawn({
+            let cache = cache.clone();
+            move || write(cache)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (done, retired) = std::sync::mpsc::channel();
+        let retire = std::thread::spawn({
+            let cache = cache.clone();
+            move || {
+                cache.retire();
+                let _ = done.send(());
+            }
+        });
+        let early = retired.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+        drop(held);
+        writer.join().unwrap();
+        retire.join().unwrap();
+        early
+    };
+    assert!(
+        !retired_while(Box::new(|c| {
+            c.put_data(hash_bytes(b"data"), b"x");
+        })),
+        "retire did not wait for put_data"
+    );
+    assert!(
+        !retired_while(Box::new(|c| {
+            c.put_latest_with(0, hash_bytes(b"alias"), hash_bytes(b"real"), Arc::new(gradient(8, 8, 1)), true, Some(b"r"));
+        })),
+        "retire did not wait for put_latest_with"
+    );
+    // and a retired cache drops no record: the folder may be its replacement's
+    let key = hash_bytes(b"theirs");
+    cache.put_data(key, b"theirs");
+    cache.retire();
+    cache.remove_data(key);
+    assert!(DiskCache::new(&dir, 1 << 30).get_data(key).is_some(), "a retired cache deleted a record");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_write_that_fails_is_reported_and_counted() {
+    let dir = temp_dir("unwritable");
+    // the cache folder's name is taken by a file
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+    let key = hash_bytes(b"lost");
+    let img = Arc::new(gradient(8, 8, 1));
+    assert!(!cache.put(key, img.clone()));
+    assert!(!cache.put_data(key, b"x"));
+    assert!(!cache.put_latest(0, hash_bytes(b"alias"), key, img, true));
+    assert!(!cache.persist(0, key), "it is in memory and cannot be put on disk");
+    assert_eq!(cache.saved_dims(key), None, "memory alone is not saved");
+    assert_eq!(cache.dims(key), Some((8, 8)));
+    assert!(cache.disk().unwrap().failed_writes.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+    let _ = std::fs::remove_file(&dir);
+}
+
+#[test]
+fn a_memory_only_cache_has_nothing_to_lose() {
+    let cache = PreviewCache::memory(1 << 20);
+    let key = hash_bytes(b"m");
+    assert!(cache.put(key, Arc::new(gradient(8, 8, 1))));
+    assert!(cache.put_data(key, b"x") && cache.persist(0, key));
+    assert_eq!(cache.saved_dims(key), Some((8, 8)));
+}
+
+// ---- the memory budget and the job pool
+
+#[test]
+fn an_lru_exactly_at_its_budget_keeps_everything() {
+    let mut l = Lru::new(10);
+    l.insert(1, (), 5);
+    l.insert(2, (), 5);
+    assert_eq!((l.len(), l.cost()), (2, 10));
+    l.insert(2, (), 6);
+    assert_eq!((l.len(), l.cost()), (1, 6));
+}
+
+#[test]
+fn the_memory_budget_evicts_oldest_first_and_never_the_last() {
+    let one = 8 * 8 * 4 + 64;
+    let cache = PreviewCache::memory(1 << 20);
+    let (a, b, c) = (hash_bytes(b"a"), hash_bytes(b"b"), hash_bytes(b"c"));
+    for k in [a, b, c] {
+        cache.put_memory(k, Arc::new(gradient(8, 8, 1)));
+    }
+    let tick = cache.oldest_tick().unwrap();
+    cache.set_mem_budget(3 * one + 1);
+    assert_eq!(cache.mem_usage(), (3, 3 * one));
+    cache.set_mem_budget(3 * one);
+    assert_eq!(cache.mem_usage(), (3, 3 * one), "exactly at the budget");
+    cache.set_mem_budget(3 * one - 1);
+    assert_eq!(cache.mem_usage(), (2, 2 * one));
+    assert!(cache.get_in_memory(a).is_none(), "the oldest goes");
+    assert!(cache.oldest_tick().unwrap() > tick);
+    cache.set_mem_budget(0);
+    assert_eq!(cache.mem_usage(), (1, one), "the last is never dropped by the budget");
+    assert!(cache.get_in_memory(c).is_some());
+    assert_eq!(cache.evict_oldest(), Some(one), "but can be taken");
+    assert_eq!((cache.evict_oldest(), cache.oldest_tick()), (None, None));
 }
 
 #[test]

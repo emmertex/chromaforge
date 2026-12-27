@@ -313,9 +313,10 @@ pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
         && jobs.iter().all(|j| {
             if let Some(view) = &j.view_cache {
                 let want = j.request.max_w.max(j.request.max_h) as f64;
-                view.cache().dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
+                // (on disk, when there is one: a preview only memory holds is built again)
+                view.cache().saved_dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
             } else if let Some(thumb) = &j.cache {
-                thumb.cache().dims(thumb.asked()).is_some()
+                thumb.cache().saved_dims(thumb.asked()).is_some()
             } else {
                 false
             }
@@ -435,6 +436,8 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
         let thumb = j.cache_key_for(made);
+        // (the grid thumbnail's cache: the render puts its picture there itself)
+        let thumbs = j.cache.as_ref().map(|c| c.cache().clone());
         let generation = j.cache_generation;
         let r = j.run();
         // (a render during which the AI models changed is not kept: either key would name the other model's picture)
@@ -442,15 +445,20 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
             let img = Arc::new(img.image.clone());
             let real = match keep {
                 Some(((cache, key), generation)) => {
-                    cache.put_at(generation, key, img.clone());
+                    ok &= cache.put_at(generation, key, img.clone());
                     Some(key)
                 }
-                None => thumb,
+                None => {
+                    if let (Some(cache), Some(key)) = (&thumbs, thumb) {
+                        ok &= cache.persist(generation, key);
+                    }
+                    thumb
+                }
             };
             if let (Some((cache, alias)), Some(real)) = (latest, real)
                 && r.quick != Some(crate::media::QuickSource::Cached)
             {
-                cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
+                ok &= cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
             }
         }
         ok &= r.rendered.is_ok();
@@ -633,7 +641,7 @@ fn give_way_to_screen(cancel: &AtomicBool) -> bool {
 /// size, or what the loupe asks for on this screen when that is more ([`Session::loupe_edge`]), so
 /// the loupe finds what was built.
 pub fn standard_edge(s: &Session) -> usize {
-    s.preview_prefs.standard_edge().max(s.loupe_edge.min(8192))
+    s.preview_prefs.standard_edge().max(s.loupe_edge.min(crate::media::MAX_VIEW_EDGE))
 }
 
 fn build(s: &mut Session, p: &Value) -> Result<Value> {
@@ -644,7 +652,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
     let standard = if background { standard_edge(s) } else { s.preview_prefs.standard_edge() };
     let edge = match str_param(p, "size").unwrap_or("standard") {
-        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or(standard, |e| e.clamp(256, 8192) as usize)),
+        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or(standard, |e| e.clamp(256, crate::media::MAX_VIEW_EDGE as u64) as usize)),
         "full" | "1:1" => None,
         other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
     };
@@ -874,7 +882,10 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.previewSettings";
     let mut next = s.preview_prefs;
     if let Some(v) = p.get("standardEdge") {
-        let e = v.as_u64().filter(|e| (256..=8192).contains(e)).ok_or_else(|| bad(C, "standardEdge must be 256–8192 px"))?;
+        let e = v
+            .as_u64()
+            .filter(|e| (256..=crate::media::MAX_VIEW_EDGE as u64).contains(e))
+            .ok_or_else(|| bad(C, "standardEdge must be 256–8192 px"))?;
         next.standard_edge = e as u32;
     }
     if let Some(v) = p.get("discardFull") {

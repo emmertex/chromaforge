@@ -1184,7 +1184,7 @@ pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
 pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
+pub const LOUPE_EDGE_CEILING: u32 = lcc_engine::media::MAX_VIEW_EDGE as u32;
 
 /// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
 /// than the photos there are (a window holds only what is on screen, so the frame costs nothing).

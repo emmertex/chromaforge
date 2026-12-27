@@ -2046,6 +2046,11 @@ impl MediaCache {
     }
 }
 
+/// The longest edge a view is rendered at for the screen: the loupe's ceiling and the largest standard preview.
+pub const MAX_VIEW_EDGE: usize = 8192;
+// (a view that size, square at most, is one the disk cache keeps)
+const _: () = assert!(lcc_preview::disk::fits_cache(MAX_VIEW_EDGE, MAX_VIEW_EDGE));
+
 /// The error of a render skipped because a newer request replaced it ([`RenderJob::superseded`]).
 pub const SUPERSEDED: &str = "replaced by a newer render";
 
@@ -4043,11 +4048,13 @@ impl KeptThumb {
         // make a picture from before the edit look newer than the edit the next time)
         let saved_at = self.cache.disk().and_then(|d| d.modified(self.alias));
         let trust_old = self.import_look || kept_newer_than_edit(saved_at, self.edited.as_deref());
-        let record = self.cache.latest_meta(self.alias);
-        if !kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old) {
+        let fits = |record: Option<&[u8]>| kept_may_stand_in(record, self.settings_hash, trust_old);
+        if !fits(self.cache.latest_meta(self.alias).as_deref()) {
             return None;
         }
-        self.cache.get_latest(self.alias)
+        // (asked again of the record that comes with the picture: a write may have landed between)
+        let (img, record) = self.cache.get_latest_with(self.alias)?;
+        fits(record.as_deref()).then_some(img)
     }
 
     /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
@@ -4092,7 +4099,13 @@ impl KeptThumb {
         let has = self.cache.latest_meta(self.alias);
         let same_look = has.as_deref().and_then(|r| r.get(..16)) == Some(&look[..]);
         let size = has.as_deref().and_then(|r| r.get(16..24)).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes);
-        if same_look && size.is_some_and(|s| s >= self.bucket as u64) && has.as_deref().is_some_and(|r| r.len() >= 32) && self.cache.has(self.alias) {
+        if same_look
+            && size.is_some_and(|s| s >= self.bucket as u64)
+            && has.as_deref().is_some_and(|r| r.len() >= 32)
+            && self.cache.has(self.alias)
+            // (memory has it, but the disk may not: the write was skipped or failed)
+            && !self.cache.latest_unsaved(self.alias)
+        {
             return;
         }
         self.cache.put_latest_with(self.generation, self.alias, real, img, false, Some(&record));
@@ -8177,6 +8190,34 @@ mod tests {
         assert_eq!(fit_cached(&img, 1010, 505).map(|i| (i.width, i.height)), Some((1000, 500)), "1 % over: as it is");
         assert!(fit_cached(&img, 1011, 506).is_none(), "above the slack: no stand-in");
         assert_eq!(fit_cached(&img, 500, 250).map(|i| (i.width, i.height)), Some((500, 250)));
+    }
+
+    /// A kept thumbnail whose write to the disk failed is written at the next visit, although memory still shows it.
+    #[test]
+    fn a_kept_thumbnail_that_did_not_reach_the_disk_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("lc-kept-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+        let kept = KeptThumb { cache: cache.clone(), generation: cache.generation(), ..cache_and_kept(256, 100).1 };
+        let real = Hash128(7);
+        let img = Arc::new(Rgba8::new(7, 5));
+        cache.put_memory(real, img.clone());
+        let hex = kept.alias.to_string();
+        let file = dir.join(&hex[..2]).join(format!("{hex}.{}", lcc_preview::disk::EXT));
+        std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+        let written = || {
+            let t0 = std::time::Instant::now();
+            while cache.queued_bytes() > 0 && t0.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            file.is_file()
+        };
+        kept.keep(real, img.clone());
+        assert!(!written());
+        std::fs::remove_dir_all(&file).unwrap();
+        kept.keep(real, img);
+        assert!(written(), "the thumbnail was never written again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cache_and_kept(bucket: usize, version: u64) -> (Arc<PreviewCache>, KeptThumb) {
