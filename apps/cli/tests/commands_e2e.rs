@@ -328,6 +328,32 @@ fn synthetic_frames_are_written_and_merge() {
 }
 
 #[test]
+fn the_generative_fill_stand_in_listens_where_it_says() {
+    let d = scratch("mock");
+    let mut child = cli(&d, &["genfill-mock", "--port", "0", "--fill", "mean"]).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stderr.take().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.split("http://").nth(1).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+    // it serves until it is stopped
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let ended = child.try_wait().unwrap();
+    assert!(ended.is_none(), "{ended:?}: {line}");
+    let connected = addr.as_deref().map(std::net::TcpStream::connect);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(connected, Some(Ok(_))), "{line}");
+    for args in [
+        vec!["genfill-mock", "--port"],
+        vec!["genfill-mock", "--port", "70000"],
+        vec!["genfill-mock", "--fill", "magic"],
+        vec!["genfill-mock", "--key"],
+        vec!["genfill-mock", "--frobnicate"],
+    ] {
+        refused(&d, &args);
+    }
+}
+
+#[test]
 fn cull_analyzes_the_folder_it_is_given_and_badges_only_that() {
     let d = scratch("cull");
     // (the shell's working folder is the resolved one, so the photos are imported by that spelling too)
@@ -376,6 +402,50 @@ fn a_command_that_would_keep_nothing_is_refused() {
 }
 
 #[test]
+fn settings_that_are_two_presets_are_refused() {
+    let d = scratch("two-presets");
+    let (input, out, preset) = (d.join("in.png"), d.join("out.png"), d.join("two.lcpreset"));
+    png(&input, 10);
+    succeeds(
+        &d,
+        &[
+            "run",
+            "--import",
+            s(&input),
+            "develop.set",
+            "control=light.exposure",
+            "value=1",
+            "preset.create",
+            "name=One",
+            "preset.export",
+            &format!("path={}", preset.display()),
+        ],
+    );
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&preset).unwrap()).unwrap();
+    let first = file["presets"][0].clone();
+    file["presets"].as_array_mut().unwrap().push(first);
+    std::fs::write(&preset, serde_json::to_vec(&file).unwrap()).unwrap();
+    let err = refused(&d, &["render", s(&input), "-o", s(&out), "--settings", s(&preset)]);
+    assert!(err.contains("2 presets"), "{err}");
+    assert!(!out.exists(), "nothing is written when the settings can't be used");
+}
+
+#[test]
+fn headless_options_are_refused_with_connect_before_anything_is_reached() {
+    let d = scratch("connect-headless");
+    let lib = d.join("lib");
+    // (nothing listens on port 1: a run that went on would say the app is not reachable)
+    for extra in [vec!["--library", s(&lib)], vec!["--demo"], vec!["--import", s(&lib)], vec!["--shared-settings"]] {
+        let mut args = vec!["run", "--connect", "127.0.0.1:1"];
+        args.extend(extra);
+        args.push("library.info");
+        let err = refused(&d, &args);
+        assert!(err.contains("headless mode only"), "{args:?}: {err}");
+    }
+    assert!(!lib.exists());
+}
+
+#[test]
 fn run_and_mcp_refuse_an_empty_address() {
     let d = scratch("empty-address");
     for args in [
@@ -395,6 +465,27 @@ fn run_and_mcp_refuse_an_empty_address() {
 /// `calibrate --max`: 0 takes every raw, a limit that the folder reaches or passes takes them all too, and a smaller
 /// one takes files spread over the whole list, not the first ones. (The files are not really raws: only which are
 /// taken is looked at.)
+#[test]
+fn calibrate_takes_at_most_max_raws_spread_over_the_folder() {
+    let d = scratch("calibrate-max");
+    let raws = d.join("raws");
+    std::fs::create_dir_all(&raws).unwrap();
+    for k in 0..6 {
+        std::fs::write(raws.join(format!("shot{k}.nef")), b"not a raw").unwrap();
+    }
+    let out = d.join("profiles");
+    let all: &[usize] = &[0, 1, 2, 3, 4, 5];
+    for (max, taken) in [("0", all), ("6", all), ("7", all), ("5", &[0, 1, 2, 3, 4][..]), ("3", &[0, 2, 4]), ("2", &[0, 3]), ("1", &[0])] {
+        let log = refused(&d, &["calibrate", "--max", max, "--out", s(&out), s(&raws)]);
+        assert!(log.contains(&format!("calibrate: {} of 6 raw files", taken.len())), "--max {max}: {log}");
+        let read: Vec<usize> = all.iter().copied().filter(|k| log.contains(&format!("shot{k}.nef"))).collect();
+        assert_eq!(read, taken, "--max {max}: {log}");
+    }
+    for bad in ["-1", "many", ""] {
+        assert!(refused(&d, &["calibrate", "--max", bad, s(&raws)]).contains("--max needs a number"), "{bad:?}");
+    }
+}
+
 /// A library with a restore that stopped between setting the old file aside and moving the backup's file in.
 fn interrupted_restore(d: &Path) -> std::path::PathBuf {
     use lcc_engine::catalog::restore_journal::{self as rj, Direction, FORMAT, Kind, RestoreJournal, Restored, Target};
@@ -418,6 +509,18 @@ fn interrupted_restore(d: &Path) -> std::path::PathBuf {
     };
     rj::write(&lib, &journal).unwrap();
     lib
+}
+
+#[test]
+fn finish_completes_an_interrupted_restore_and_rollback_puts_it_back() {
+    for (flag, holds, says) in [("--finish", "new", "finished"), ("--rollback", "old", "rolled back")] {
+        let d = scratch(&format!("restore{flag}"));
+        let lib = interrupted_restore(&d);
+        let (ok, out, err) = run(&d, &["restore", "--library", s(&lib), flag, "--no-open"]);
+        assert!(ok, "{flag}: {out}{err}");
+        assert!(err.contains(says), "{flag}: {err}");
+        assert_eq!(std::fs::read_to_string(lib.join("people.json")).unwrap(), holds, "{flag}");
+    }
 }
 
 #[test]

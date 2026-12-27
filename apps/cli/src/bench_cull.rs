@@ -36,7 +36,6 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]";
 
-
 /// Median, p95 and count of `ms` (milliseconds).
 fn stats(ms: &[f64]) -> Value {
     if ms.is_empty() {
