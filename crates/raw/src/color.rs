@@ -75,6 +75,19 @@ fn ab_cc(color: &ColorData, g: f64) -> Mat3 {
     ab.mul(&cc)
 }
 
+/// A `ColorMatrix` fitted to a file's samples, made the one DNG defines: the samples hold the file's `AnalogBalance`
+/// already, and the renderer puts it in front of the matrix again (DNG 1.7 §6.3), so it is taken out. (The
+/// `ForwardMatrix` path divides it out of the white, so a forward matrix stays.) A balance that is not three positive
+/// numbers is left alone.
+pub fn without_analog_balance(mut matrix: Mat3, analog_balance: Option<[f64; 3]>) -> Mat3 {
+    if let Some(ab) = analog_balance.filter(|ab| ab.iter().all(|v| v.is_finite() && *v > 0.0)) {
+        for (row, gain) in matrix.0.iter_mut().zip(ab) {
+            *row = row.map(|v| v / gain);
+        }
+    }
+    matrix
+}
+
 /// Whether the file carries a usable colour matrix.
 pub fn has_matrix(color: &ColorData) -> bool {
     color.color_matrix.iter().any(|m| m.is_some())
@@ -529,6 +542,15 @@ mod tests {
             assert!(close(cm_only.matrix.0[i], fm_t.matrix.0[i], 1e-9), "{:?} vs {:?}", cm_only.matrix, fm_t.matrix);
         }
         assert_eq!(cm_only.wb, fm_t.wb);
+    }
+
+    #[test]
+    fn a_fitted_matrix_loses_the_balance_only_when_it_is_usable() {
+        let m = Mat3([[2.0, 4.0, 6.0], [1.0, 1.0, 1.0], [3.0, 3.0, 3.0]]);
+        assert_eq!(without_analog_balance(m, Some([2.0, 1.0, 0.5])), Mat3([[1.0, 2.0, 3.0], [1.0, 1.0, 1.0], [6.0, 6.0, 6.0]]));
+        for unusable in [None, Some([0.0, 1.0, 1.0]), Some([1.0, -1.0, 1.0]), Some([1.0, 1.0, f64::NAN]), Some([f64::INFINITY, 1.0, 1.0])] {
+            assert_eq!(without_analog_balance(m, unusable), m, "{unusable:?}");
+        }
     }
 
     #[test]
