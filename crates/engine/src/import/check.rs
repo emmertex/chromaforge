@@ -748,4 +748,27 @@ mod tests {
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The source gone before the small reads: the check ends at once and finds nothing.
+    #[test]
+    fn a_source_that_disappears_is_not_checked() {
+        let dir = std::env::temp_dir().join(format!("lc-check-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.nef", "b.nef"] {
+            std::fs::write(dir.join(name), [7u8; 100]).unwrap();
+        }
+        let mut s = crate::Session::new().with_fs();
+        let paths = vec![dir.to_string_lossy().to_string()];
+        let (input, paths) = ScanInput::new(&mut s, &paths);
+        let (_out, plan) = list_with(input, &paths, &ScanProgress::default(), true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let checker = Checker::start(plan);
+        let started = std::time::Instant::now();
+        while checker.busy(false) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the check ends");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(checker.take().is_empty(), "no results for files that are gone");
+        assert_eq!(checker.progress().not_checked, Some(2));
+    }
 }

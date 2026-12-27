@@ -139,3 +139,25 @@ fn boxes_set_by_hand_survive_the_check() {
     d.set_skip_duplicates(true);
     assert_eq!(d.checked, [false, false, false, true]);
 }
+
+/// The card taken out while the files are read: the review keeps answering, says how many files
+/// were not checked, and marks none of them.
+#[test]
+fn a_source_that_disappears_during_the_check_sets_no_marks() {
+    let dir = Scratch::new("gone");
+    let (mut h, shut) = card(&dir);
+    // wait for the check to reach the read the gate holds
+    assert!(h.step_until(T, |h| crate::import_check::progress(&h.app).is_some_and(|p| p.full_total == 1)));
+    std::fs::remove_dir_all(dir.path("card")).unwrap();
+    for _ in 0..5 {
+        h.step();
+    }
+    shut.store(false, Ordering::Relaxed);
+    assert!(h.step_until(T, |h| !crate::import_check::busy(&h.app)));
+    h.step();
+    let d = review(&h).expect("the review stays open");
+    assert_eq!(d.checked, [true, true]);
+    assert!(d.candidates.iter().all(|c| c.duplicate.is_none()), "nothing is marked");
+    let painted = h.painted_text().join("\n");
+    assert!(painted.contains("The source is no longer available. Not checked: 1 files."), "{painted}");
+}
