@@ -50,7 +50,7 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 | Helper | Semantics |
 |---|---|
 | `list_commands {filter?}` / `run_command {command, params?}` | List or run any command by ID |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). With `--connect`, a file list too long for one control request (4 MiB) is sent as the given folders for the app to scan; that many files named one by one are refused, not sent. `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
 | `query_photos {filter?, sort?, offset?, limit?}` | Query current view or `Filter` |
 | `select_photos {ids, active?, mode?}` | All IDs + `active` must exist (else tool error, selection unchanged) |
 | `list_controls {section?}` / `get_develop {id?}` | Slider specs/values; full develop JSON incl. `process` ([process-versions.md](process-versions.md)) |

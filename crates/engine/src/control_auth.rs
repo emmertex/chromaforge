@@ -32,6 +32,10 @@ pub fn token_env() -> String {
 pub fn env_token() -> Option<String> {
     lcc_brand::env("CONTROL_TOKEN")
 }
+/// Longest request line the app accepts (bytes, without the newline): it refuses a longer one and
+/// closes the connection, so a client checks before sending.
+pub const MAX_REQUEST_LINE: usize = 4 * 1024 * 1024;
+
 /// Hex digits in a token: 32 random bytes.
 pub const TOKEN_HEX_LEN: usize = 64;
 

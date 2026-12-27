@@ -1100,3 +1100,109 @@ fn the_export_tool_leaves_the_default_size_to_a_backend_with_no_window() {
     let sent = &b.0.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"];
     assert!(sent.get("longEdge").is_none(), "{sent}");
 }
+
+const APP_LINE_CAP: usize = 4 * 1024 * 1024;
+
+/// A stand-in for the app's control server, with its line limit: a longer line gets an error with
+/// no id and the connection is closed, as there. Answers `ok` otherwise and keeps each request.
+/// Ends when the client hangs up its first connection after `connections` of them.
+fn capped_app(connections: usize) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = Vec::new();
+                if (&mut reader).take(APP_LINE_CAP as u64 + 2).read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.strip_suffix(b"\n").unwrap_or(&line).len() > APP_LINE_CAP {
+                    let _ = writeln!(out, "{}", json!({"ok": false, "error": "request line longer than the limit; closing the connection"}));
+                    break;
+                }
+                let msg: Value = serde_json::from_slice(&line).unwrap();
+                writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {"imported": []}})).unwrap();
+                seen.push(msg);
+            }
+        }
+        seen
+    });
+    (addr, worker)
+}
+
+/// Photos with long names: `files` of them in one folder, about 200 bytes a path.
+fn long_named_photos(tag: &str, files: usize) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lc-mcp-long-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..files {
+        std::fs::write(dir.join(format!("{i:05}{}.jpg", "p".repeat(150))), b"x").unwrap();
+    }
+    dir
+}
+
+/// Over `--connect`, an `import` whose expanded file list would not fit on one request line sends
+/// the folders for the app to scan, instead of a line that makes the app drop the connection.
+#[test]
+fn a_large_folder_import_over_connect_sends_the_folder() {
+    let _serial = crate::serial_sockets_and_children();
+    let dir = long_named_photos("folder", 100);
+    let folder = dir.to_string_lossy().into_owned();
+    // the folder named many times over: 25,000 paths, well over 4 MiB, from 100 files on disk
+    let folders = vec![folder.clone(); 250];
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let r = call_tool(&mut remote, "import", &json!({"paths": folders, "mode": "add"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(r.structured.as_ref().unwrap()["files"], 25_000, "{r:?}");
+    drop(remote);
+    let seen = app.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    let sent = &seen[0]["params"]["params"];
+    assert_eq!(sent["paths"], json!(folders), "the folders, not their files");
+    assert_eq!(sent["mode"], "add");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Files named one by one that do not fit are refused before anything is sent, with what to do,
+/// and the connection stays good.
+#[test]
+fn an_import_of_too_many_named_files_over_connect_is_refused_unsent() {
+    let _serial = crate::serial_sockets_and_children();
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let files: Vec<String> = (0..25_000).map(|i| format!("/nowhere/{i:05}{}.jpg", "p".repeat(150))).collect();
+    let r = call_tool(&mut remote, "import", &json!({"paths": files}));
+    assert!(r.is_error, "{r:?}");
+    let why = r.content[0]["text"].as_str().unwrap();
+    assert!(why.contains("not sent") && why.contains("4 MiB"), "{why}");
+    let r = call_tool(&mut remote, "import", &json!({"paths": ["/nowhere/a.jpg"]}));
+    assert!(!r.is_error, "{r:?}");
+    drop(remote);
+    let seen = app.join().unwrap();
+    assert_eq!(seen.len(), 1, "only the small one arrived");
+}
+
+/// The request-line limit, at, below and above it: a longer request is never written.
+#[test]
+fn a_request_longer_than_the_apps_line_limit_is_not_sent() {
+    let _serial = crate::serial_sockets_and_children();
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let mut id = 0;
+    for (length, sent) in [(APP_LINE_CAP - 1, true), (APP_LINE_CAP, true), (APP_LINE_CAP + 1, false), (16, true)] {
+        id += 1;
+        let bare = json!({"id": id, "method": "m", "params": {"pad": ""}}).to_string().len();
+        let result = remote.call("m", json!({"pad": "a".repeat(length.saturating_sub(bare))}));
+        assert_eq!(result.is_ok(), sent, "{length}: {result:?}");
+    }
+    drop(remote);
+    let lengths: Vec<usize> = app.join().unwrap().iter().map(|m| m.to_string().len()).collect();
+    assert_eq!(lengths.len(), 3);
+    assert_eq!(lengths[..2], [APP_LINE_CAP - 1, APP_LINE_CAP]);
+}

@@ -24,7 +24,7 @@ mod server;
 mod slideshow;
 mod tools;
 
-pub use backend::{Backend, BackendError, ProgressHook, Remote};
+pub use backend::{Backend, BackendError, ProgressHook, REQUEST_TOO_LARGE, Remote};
 pub use headless::{Headless, encode_image, expand_paths, write_image};
 pub use lcc_engine::base64::{decode as base64_decode, encode as base64_encode};
 pub use policy::{Policy, SAFE_DENY, SAFE_DENY_TOOLS};

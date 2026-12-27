@@ -272,7 +272,6 @@ impl Backend for Headless {
 /// and make paths absolute. Folders take the extensions `library.import` takes
 /// (`lcc_engine::import::EXTENSIONS`), so the two can't drift apart (issue #1080).
 pub fn expand_paths(paths: &[String]) -> Vec<String> {
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
@@ -285,6 +284,11 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// `path` as the backend (another process, with its own working folder) can find it.
+pub(crate) fn absolute(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string()
 }
 
 /// Encode by extension: `.png` (default), `.jpg`/`.jpeg` (quality), `.tif`/`.tiff`, `.webp` (lossless),

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lcc_engine::base64::{decode as base64_decode, encode as base64_encode};
 use serde_json::{Map, Value, json};
 
-use crate::backend::{Backend, BackendError};
-use crate::headless::{encode_image, expand_paths};
+use crate::backend::{Backend, BackendError, REQUEST_TOO_LARGE};
+use crate::headless::{absolute, encode_image, expand_paths};
 
 /// Prefix of the tools generated from the command registry.
 pub const COMMAND_TOOL_PREFIX: &str = "cmd_";
@@ -807,7 +807,14 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     p[k] = v.clone();
                 }
             }
-            ToolResult::from(exec(b, "library.import", p).map(|mut r| {
+            let mut imported = exec(b, "library.import", p.clone());
+            if imported.as_ref().is_err_and(|e| e.kind.as_deref() == Some(REQUEST_TOO_LARGE)) {
+                // too many files to name on one line to the app: send what was asked for, and the
+                // engine looks through the folders itself
+                p["paths"] = json!(paths.iter().map(|path| absolute(path.as_ref())).collect::<Vec<_>>());
+                imported = exec(b, "library.import", p);
+            }
+            ToolResult::from(imported.map(|mut r| {
                 if let Some(o) = r.as_object_mut() {
                     o.insert("files".into(), json!(files.len()));
                 }
