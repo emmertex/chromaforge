@@ -1,6 +1,9 @@
 //! The filter manifest (`pc_manifest`) and parameter schema (ported from the PhotoCraft plug-in host).
 
+pub use lcc_pluginkit::picture::{Header, MAX_PICTURE_BYTES};
+use lcc_pluginkit::picture::{dropped_pictures, svg_document};
 use lcc_pluginkit::text::printable;
+pub use lcc_pluginkit::text::{humanise, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -129,7 +132,7 @@ pub struct Manifest {
     #[serde(skip)]
     pub remember: Vec<String>,
     /// Header picture at the top of the filter's controls (`"header": "<svg…>"` or `{"dark", "light"}`).
-    /// Read by [`Manifest::parse`]; anything but an SVG document of at most [`MAX_HEADER_BYTES`] is
+    /// Read by [`Manifest::parse`]; anything but an SVG document of at most [`MAX_PICTURE_BYTES`] is
     /// dropped.
     #[serde(skip)]
     pub header: Option<Header>,
@@ -145,7 +148,7 @@ pub struct Manifest {
     #[serde(skip)]
     pub shortcut: Option<String>,
     /// Optional square SVG icon, drawn on the host's own background. Read by [`Manifest::parse`];
-    /// anything but an SVG document of at most [`MAX_HEADER_BYTES`] is dropped.
+    /// anything but an SVG document of at most [`MAX_PICTURE_BYTES`] is dropped.
     #[serde(skip)]
     pub icon: Option<String>,
     /// Where the filter comes from (`homepage`, `repository`, `changelog`, `license`; ABI v1.1). Read
@@ -191,38 +194,6 @@ fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<Para
         out.push(ParamSection { label: label.to_string(), params: mine, collapsed: sec.get("collapsed").and_then(Value::as_bool).unwrap_or(false) });
     }
     out
-}
-
-/// Largest header SVG kept (a logo drawn as paths is a few kilobytes).
-pub const MAX_HEADER_BYTES: usize = 24 * 1024;
-
-/// A filter's header picture: SVG documents for dark and light themes, at least one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    pub dark: Option<String>,
-    pub light: Option<String>,
-}
-
-/// `v` as an SVG document of at most [`MAX_HEADER_BYTES`], or `None`.
-fn svg_document(v: Option<&Value>) -> Option<String> {
-    let t = v?.as_str()?.trim();
-    (t.len() <= MAX_HEADER_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
-}
-
-impl Header {
-    fn parse(v: &Value) -> Option<Header> {
-        let h = match v {
-            Value::String(_) => Header { dark: svg_document(Some(v)), light: None },
-            _ => Header { dark: svg_document(v.get("dark")), light: svg_document(v.get("light")) },
-        };
-        (h.dark.is_some() || h.light.is_some()).then_some(h)
-    }
-
-    /// The picture for a dark (`true`) or light theme, falling back to the other one.
-    pub fn for_theme(&self, dark: bool) -> &str {
-        let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
-        want.as_deref().or(other.as_deref()).unwrap_or_default()
-    }
 }
 
 /// The pipeline stage a filter asks for (see [`Manifest::stage`]).
@@ -353,35 +324,6 @@ fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     })
 }
 
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`) that
-/// is present but not an SVG document of at most [`MAX_HEADER_BYTES`].
-fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
-    let why = "not an SVG document of at most {} KiB";
-    let why = why.replace("{}", &(MAX_HEADER_BYTES / 1024).to_string());
-    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
-        dropped.push(format!("icon: {why}"));
-    }
-    match raw.get("header") {
-        None | Some(Value::Null) => {}
-        Some(h @ Value::String(_)) => {
-            if svg_document(Some(h)).is_none() {
-                dropped.push(format!("header: {why}"));
-            }
-        }
-        Some(h) => {
-            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
-            if named.is_empty() {
-                dropped.push("header: neither `dark` nor `light` given".to_string());
-            }
-            for (k, v) in named {
-                if svg_document(Some(v)).is_none() {
-                    dropped.push(format!("header.{k}: {why}"));
-                }
-            }
-        }
-    }
-}
-
 impl Manifest {
     /// Parses and validates manifest JSON.
     pub fn parse(bytes: &[u8]) -> Result<Manifest> {
@@ -407,12 +349,7 @@ impl Manifest {
             }
             keep
         });
-        man.shortcut = raw
-            .get("shortcut")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|t| printable(t, 32))
-            .map(str::to_string);
+        man.shortcut = raw.get("shortcut").and_then(Value::as_str).map(str::trim).filter(|t| printable(t, 32)).map(str::to_string);
         if let Some(ps) = raw.get("params").and_then(Value::as_object) {
             man.labels = man
                 .params
@@ -599,53 +536,6 @@ fn params_as_object<S: serde::Serializer>(p: &[(String, ParamSpec)], s: S) -> st
     m.end()
 }
 
-/// A parameter name as a label: words split at `_` and lower→upper case changes, the first capitalised.
-pub fn humanise(key: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in key.chars() {
-        if c == '_' || c == '-' || c == ' ' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_uppercase() && prev_lower && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut out = String::new();
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        // keep acronyms (`ISO`); lower-case the rest after the first word
-        let lowered = if w.chars().all(|c| !c.is_lowercase()) && w.chars().count() > 1 { w.clone() } else { w.to_lowercase() };
-        if i == 0 {
-            let mut cs = lowered.chars();
-            if let Some(f) = cs.next() {
-                out.extend(f.to_uppercase());
-                out.push_str(cs.as_str());
-            }
-        } else {
-            out.push_str(&lowered);
-        }
-    }
-    if out.is_empty() { key.to_string() } else { out }
-}
-
-/// `[A-Za-z0-9._-]{1,64}`.
-pub fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 fn valid_key(k: &str) -> bool {
     (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.starts_with('_') && k != "id" && k != "layer"
 }
@@ -731,7 +621,7 @@ mod tests {
             let m = Manifest::parse(with(&format!(",{bad}")).as_bytes()).unwrap();
             assert!(m.icon.is_none() && m.header.is_none(), "{bad}");
         }
-        let huge = format!("<svg>{}</svg>", "x".repeat(MAX_HEADER_BYTES));
+        let huge = format!("<svg>{}</svg>", "x".repeat(MAX_PICTURE_BYTES));
         assert!(Manifest::parse(with(&format!(r#","icon":"{huge}""#)).as_bytes()).unwrap().icon.is_none());
     }
 

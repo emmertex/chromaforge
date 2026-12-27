@@ -25,13 +25,7 @@ pub fn engine(max_recursion_depth: usize) -> Engine {
 
 /// What one instance may hold: one linear memory of at most `max_memory_bytes`, and capped tables.
 pub fn store_limits(max_memory_bytes: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(max_memory_bytes)
-        .memories(1)
-        .tables(MAX_TABLES)
-        .table_elements(MAX_TABLE_ELEMENTS)
-        .instances(1)
-        .build()
+    StoreLimitsBuilder::new().memory_size(max_memory_bytes).memories(1).tables(MAX_TABLES).table_elements(MAX_TABLE_ELEMENTS).instances(1).build()
 }
 
 /// What a wasmi error means to a host.

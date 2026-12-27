@@ -9,11 +9,11 @@ mod registry;
 mod runtime;
 mod sniff;
 
-pub use lcc_pluginkit::about::{self, About};
 pub use apply::{FrameInfo, ImageSource, MAX_MERGE, MAX_MERGE_BYTES};
+pub use lcc_pluginkit::about::{self, About};
 pub use manifest::{
-    Analyze, AnalyzeArea, Area, Bands, BaseTone, Header, Kind, MAX_STATUS_CHARS, Manifest, ParamSection, ParamSpec, STATUS_KEY, Stage,
-    analysis_status,
+    Analyze, AnalyzeArea, Area, Bands, BaseTone, Header, Kind, MAX_PICTURE_BYTES, MAX_STATUS_CHARS, Manifest, ParamSection, ParamSpec, STATUS_KEY,
+    Stage, analysis_status, humanise, valid_id,
 };
 pub use registry::{FolderReport, Registry};
 pub use runtime::{ABI_VERSION, Filter, Limits, MAX_ANALYSIS_BYTES};

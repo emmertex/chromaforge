@@ -6,6 +6,9 @@ use serde_json::{Map, Value, json};
 use crate::about::About;
 use crate::permissions::Permissions;
 use crate::{Error, Result};
+pub use lcc_pluginkit::picture::{Header, MAX_PICTURE_BYTES};
+use lcc_pluginkit::picture::{dropped_pictures, svg_document};
+pub(crate) use lcc_pluginkit::text::valid_id;
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_COMMANDS: usize = 64;
@@ -208,41 +211,6 @@ pub struct Manifest {
     /// link"`): the install puts them in the plug-in's log.
     #[serde(skip)]
     pub dropped: Vec<String>,
-}
-
-/// The largest picture (`icon`, each `header` theme) a manifest may carry: a logo drawn as paths
-/// is a few kilobytes. The manifest as a whole stays within [`MAX_MANIFEST_BYTES`].
-pub const MAX_PICTURE_BYTES: usize = 24 * 1024;
-
-/// A plug-in's header picture (see [`Manifest::header`]): SVG documents for dark and light
-/// interface themes, at least one of them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    pub dark: Option<String>,
-    pub light: Option<String>,
-}
-
-/// `v` as an SVG document of at most [`MAX_PICTURE_BYTES`], or `None`.
-fn svg_document(v: Option<&serde_json::Value>) -> Option<String> {
-    let t = v?.as_str()?.trim();
-    (t.len() <= MAX_PICTURE_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
-}
-
-impl Header {
-    fn parse(v: &serde_json::Value) -> Option<Header> {
-        let h = match v {
-            serde_json::Value::String(_) => Header { dark: svg_document(Some(v)), light: None },
-            _ => Header { dark: svg_document(v.get("dark")), light: svg_document(v.get("light")) },
-        };
-        (h.dark.is_some() || h.light.is_some()).then_some(h)
-    }
-
-    /// The picture for a dark (`true`) or light interface theme, or the other one when the
-    /// plug-in gives only one.
-    pub fn for_theme(&self, dark: bool) -> &str {
-        let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
-        want.as_deref().or(other.as_deref()).unwrap_or_default()
-    }
 }
 
 /// An export destination ("Upload to my server").
@@ -582,42 +550,9 @@ fn show_path(path: &[Step]) -> String {
     s
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// Plug-in manifest fields read leniently (a picture the host can't use is dropped, not an
 /// error): never reported as unknown.
 const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl"];
-
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
-/// that is there but isn't an SVG document of at most [`MAX_PICTURE_BYTES`], so `parse` kept none of it.
-fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
-    let why = "not an SVG document of at most {} KiB";
-    let why = why.replace("{}", &(MAX_PICTURE_BYTES / 1024).to_string());
-    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
-        dropped.push(format!("icon: {why}"));
-    }
-    match raw.get("header") {
-        None | Some(Value::Null) => {}
-        Some(h @ Value::String(_)) => {
-            if svg_document(Some(h)).is_none() {
-                dropped.push(format!("header: {why}"));
-            }
-        }
-        Some(h) => {
-            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
-            if named.is_empty() {
-                dropped.push("header: neither `dark` nor `light` given".to_string());
-            }
-            for (k, v) in named {
-                if svg_document(Some(v)).is_none() {
-                    dropped.push(format!("header.{k}: {why}"));
-                }
-            }
-        }
-    }
-}
 
 impl Manifest {
     /// Parses and validates a manifest.

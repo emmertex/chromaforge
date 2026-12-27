@@ -149,8 +149,7 @@ fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, tiles: bool) -> R
     let side = budget_px.isqrt().saturating_sub(2 * ov);
     // the height of its own a band should keep
     let want = (2 * ov).min(h).max(1) + 2 * ov;
-    let mut bw =
-        if (w + 2 * ov).saturating_mul(want) <= budget_px { w } else { (budget_px / want).saturating_sub(2 * ov).max(side).clamp(1, w) };
+    let mut bw = if (w + 2 * ov).saturating_mul(want) <= budget_px { w } else { (budget_px / want).saturating_sub(2 * ov).max(side).clamp(1, w) };
     if tiles && ov > 0 {
         // widest square tile that fits, then the fewest columns, shared evenly
         let cols = w.div_ceil(side.clamp(1, w));
@@ -356,7 +355,17 @@ mod tests {
 
     #[test]
     fn bands_cover_the_image_exactly_once() {
-        let cases = [(100, 80, 0, 1000), (7, 300, 3, 200), (1, 1, 0, 10), (5000, 3, 2, 600), (2624, 3936, 16, 349_525), (601, 37, 5, 900), (6000, 90, 28, 349_525), (900, 700, 64, 65_536), (50, 3, 40, 9000)];
+        let cases = [
+            (100, 80, 0, 1000),
+            (7, 300, 3, 200),
+            (1, 1, 0, 10),
+            (5000, 3, 2, 600),
+            (2624, 3936, 16, 349_525),
+            (601, 37, 5, 900),
+            (6000, 90, 28, 349_525),
+            (900, 700, 64, 65_536),
+            (50, 3, 40, 9000),
+        ];
         for ((w, h, ov, budget), tiles) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let bands = plan_bands(w, h, ov, budget, tiles).unwrap();
             let mut seen = vec![0u8; w * h];

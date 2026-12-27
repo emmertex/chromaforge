@@ -130,7 +130,22 @@ mod tests {
         for c in ['\u{200C}', '\u{200D}'] {
             assert!(hidden(c) && !hidden_in_label(c), "{c:?}");
         }
-        for c in ['\u{0}', '\n', '\u{AD}', '\u{61C}', '\u{180E}', '\u{200B}', '\u{200E}', '\u{202E}', '\u{2028}', '\u{2029}', '\u{2065}', '\u{206A}', '\u{FFF9}', '\u{E0041}'] {
+        for c in [
+            '\u{0}',
+            '\n',
+            '\u{AD}',
+            '\u{61C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200E}',
+            '\u{202E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{FFF9}',
+            '\u{E0041}',
+        ] {
             assert!(hidden(c) && hidden_in_label(c), "{c:?}");
         }
         for c in ['a', ' ', 'é', '色', '\u{FE0F}', '\u{3164}'] {
@@ -160,7 +175,15 @@ mod tests {
 
     #[test]
     fn keys_become_labels() {
-        for (key, label) in [("temp", "Temp"), ("dynamic_range", "Dynamic range"), ("dynamicRange", "Dynamic range"), ("ISO_boost", "ISO boost"), ("a-b c", "A b c"), ("_", "_"), ("", "")] {
+        for (key, label) in [
+            ("temp", "Temp"),
+            ("dynamic_range", "Dynamic range"),
+            ("dynamicRange", "Dynamic range"),
+            ("ISO_boost", "ISO boost"),
+            ("a-b c", "A b c"),
+            ("_", "_"),
+            ("", ""),
+        ] {
             assert_eq!(humanise(key), label, "{key:?}");
         }
     }
