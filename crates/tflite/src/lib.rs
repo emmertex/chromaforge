@@ -225,9 +225,24 @@ struct Builder {
     tensors: Vec<TensorDef>,
     consts: Vec<Option<Const>>,
     live: Vec<bool>,
+    /// How many more values the file may be expanded into ([`Builder::charge`]).
+    room: usize,
+}
+
+/// The room a file of `len` bytes gets: an honest model makes a few copies of what it holds (decoded, dequantized,
+/// packed), so a generous floor and a multiple of the length, up to [`MAX_TOTAL`].
+fn room_for(len: usize) -> usize {
+    len.saturating_mul(4).saturating_add(16 << 20).min(MAX_TOTAL)
 }
 
 impl Builder {
+    /// Takes `n` values' worth of room, before they are made. Everything the loader copies out of the file is charged
+    /// here: any number of tensors and operators can point at the same bytes, so the file's length alone bounds nothing.
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.room = self.room.checked_sub(n).ok_or_else(|| bad("the model's tensors and operators expand to far more than the file holds"))?;
+        Ok(())
+    }
+
     fn def(&self, t: i32) -> Result<&TensorDef> {
         usize::try_from(t).ok().and_then(|t| self.tensors.get(t)).ok_or_else(|| bad(&format!("tensor index {t} out of range")))
     }
@@ -290,7 +305,12 @@ fn parse(buf: &[u8]) -> Result<Model> {
     if tv.len() > MAX_TENSORS {
         return Err(bad(&format!("{} tensors (at most {MAX_TENSORS})", tv.len())));
     }
-    let mut b = Builder { tensors: Vec::with_capacity(tv.len()), consts: Vec::with_capacity(tv.len()), live: vec![false; tv.len()] };
+    let mut b = Builder {
+        tensors: Vec::with_capacity(tv.len()),
+        consts: Vec::with_capacity(tv.len()),
+        live: vec![false; tv.len()],
+        room: room_for(buf.len()),
+    };
     for i in 0..tv.len() {
         let t = tv.table(i)?;
         let shape: Vec<usize> = t
@@ -305,6 +325,7 @@ fn parse(buf: &[u8]) -> Result<Model> {
         let n = numel(&shape)?;
         let dtype = t.u8(1, 0)?;
         let name = t.string(3)?;
+        b.charge(name.len())?;
         let bi = t.u32(2, 0)? as usize;
         if bi >= buffers.len() && bi != 0 {
             return Err(bad(&format!("tensor {name}: buffer {bi} out of range")));
@@ -334,14 +355,17 @@ fn parse(buf: &[u8]) -> Result<Model> {
             Some(match dtype {
                 FLOAT32 => {
                     want(4)?;
+                    b.charge(n)?;
                     Const::F(data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
                 }
                 FLOAT16 => {
                     want(2)?;
+                    b.charge(n)?;
                     Const::F(data.as_chunks::<2>().0.iter().map(|c| f16_to_f32(u16::from_le_bytes(*c))).collect())
                 }
                 INT32 => {
                     want(4)?;
+                    b.charge(n)?;
                     Const::I(data.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
                 }
                 t => return Err(bad(&format!("tensor {name}: type {t} is not supported (FLOAT32, FLOAT16, INT32 are)"))),
@@ -355,6 +379,16 @@ fn parse(buf: &[u8]) -> Result<Model> {
         |v: i32| -> Result<usize> { usize::try_from(v).ok().filter(|&v| v < tv.len()).ok_or_else(|| bad(&format!("tensor index {v} out of range"))) };
     let inputs: Vec<usize> = g.vector(1, 4)?.i32s()?.into_iter().map(index).collect::<Result<_>>()?;
     let outputs: Vec<usize> = g.vector(2, 4)?.i32s()?.into_iter().map(index).collect::<Result<_>>()?;
+    // an output listed again is one more copy of its values at every run
+    let mut listed = vec![false; b.tensors.len()];
+    for &o in &outputs {
+        if let Some(seen) = listed.get_mut(o)
+            && std::mem::replace(seen, true)
+        {
+            let n = numel(&b.shape(o as i32)?)?;
+            b.charge(n)?;
+        }
+    }
     for &i in &inputs {
         let t = &b.tensors[i];
         if t.dtype != FLOAT32 {
@@ -381,7 +415,9 @@ fn parse(buf: &[u8]) -> Result<Model> {
                 *u += 1;
             }
         }
-        ops.push((code, ins, op.vector(2, 4)?.i32s()?, op.u8(3, 0)?, op.table(4)?));
+        let outs = op.vector(2, 4)?.i32s()?;
+        b.charge(ins.len().saturating_add(outs.len()))?;
+        ops.push((code, ins, outs, op.u8(3, 0)?, op.table(4)?));
     }
     let mut steps: Vec<Step> = Vec::with_capacity(ops.len());
     for (i, (code, ins, outs, options_type, opts)) in ops.into_iter().enumerate() {
@@ -401,7 +437,7 @@ fn parse(buf: &[u8]) -> Result<Model> {
         }
         if let Some(last) = steps.last_mut()
             && usize::try_from(input(&ins, 0)).is_ok_and(|x| x == last.out && uses[x] == 1)
-            && fuse(&b, last, code, &ins, out).map_err(ctx)?
+            && fuse(&mut b, last, code, &ins, out).map_err(ctx)?
         {
             last.out = out;
             b.live[out] = true;
@@ -442,7 +478,7 @@ fn parse(buf: &[u8]) -> Result<Model> {
     Ok(Model { tensors: b.tensors, consts, steps, inputs, outputs, free_after, pool: Pool::default(), device: device::Device::default() })
 }
 
-fn fuse(b: &Builder, step: &mut Step, code: i32, ins: &[i32], out: usize) -> Result<bool> {
+fn fuse(b: &mut Builder, step: &mut Step, code: i32, ins: &[i32], out: usize) -> Result<bool> {
     let x = step.out;
     if b.tensors.get(x).map(|t| &t.shape) != b.tensors.get(out).map(|t| &t.shape) {
         return Ok(false);
@@ -459,10 +495,12 @@ fn fuse(b: &Builder, step: &mut Step, code: i32, ins: &[i32], out: usize) -> Res
             let Ok(alpha) = b.floats(input(ins, 1), "alpha") else { return Ok(false) };
             let a = b.shape(input(ins, 1))?;
             let channels = b.tensors.get(x).and_then(|t| t.shape.last().copied()).unwrap_or(0);
-            if a.last() != Some(&channels) || a.iter().rev().skip(1).any(|&d| d != 1) || alpha.len() != channels {
+            let n = alpha.len();
+            if a.last() != Some(&channels) || a.iter().rev().skip(1).any(|&d| d != 1) || n != channels {
                 return Ok(false);
             }
-            post.alpha = Some(alpha.to_vec());
+            b.charge(n)?;
+            post.alpha = Some(b.floats(input(ins, 1), "alpha")?.to_vec());
             return Ok(true);
         }
         _ => return Ok(false),
@@ -479,7 +517,8 @@ fn expect_shape(b: &Builder, out: usize, got: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn bias_of(b: &Builder, t: i32, n: usize) -> Result<Vec<f32>> {
+fn bias_of(b: &mut Builder, t: i32, n: usize) -> Result<Vec<f32>> {
+    b.charge(n)?;
     if t < 0 {
         return Ok(vec![0.0; n]);
     }
@@ -543,8 +582,9 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
             if numel(&b.tensors[out].shape)? != n_in {
                 return Err(bad(&format!("{} values reshaped to {:?}", n_in, b.tensors[out].shape)));
             }
-            if let Ok(v) = b.floats(x, "x") {
-                let v = v.to_vec();
+            if b.floats(x, "x").is_ok() {
+                b.charge(n_in)?;
+                let v = b.floats(x, "x")?.to_vec();
                 b.consts[out] = Some(Const::F(v));
                 return Ok(None);
             }
@@ -569,8 +609,9 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
                 (usize_of(o.i32(2, 0)?, "stride")?, usize_of(o.i32(1, 0)?, "stride")?),
                 (usize_of(o.i32(5, 1)?, "dilation")?, usize_of(o.i32(4, 1)?, "dilation")?),
             );
-            let w = b.floats(wt, "CONV_2D weights")?;
             let k = kh * kw * ic;
+            b.charge(Packed::size(k, oc))?;
+            let w = b.floats(wt, "CONV_2D weights")?;
             let conv = Conv {
                 g,
                 w: Packed::new(k, oc, |ki, oi| w.get(oi * k + ki).copied().unwrap_or(0.0)),
@@ -590,6 +631,7 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
             if d[3] == 0 || !oc.is_multiple_of(d[3]) {
                 return Err(bad(&format!("{oc} output channels for {} input channels", d[3])));
             }
+            b.charge(numel(&ws)?)?;
             let dw = Depthwise {
                 g: Window::new(
                     same(o.i8(0, 0)?)?,
@@ -621,8 +663,9 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
             let same = same(o.i8(0, 0)?)?;
             let (_, pt) = ops::pad_before(same, oh, kh, sh, 1);
             let (_, pl) = ops::pad_before(same, ow, kw, sw, 1);
-            let w = b.floats(wt, "TRANSPOSE_CONV weights")?;
             let khw = kh * kw;
+            b.charge(Packed::size(ic, khw.saturating_mul(oc)))?;
+            let w = b.floats(wt, "TRANSPOSE_CONV weights")?;
             let weights = Packed::new(ic, khw * oc, |ci, col| {
                 let (tap, oi) = (col / oc.max(1), col % oc.max(1));
                 w.get((oi * khw + tap) * ic + ci).copied().unwrap_or(0.0)

@@ -151,6 +151,8 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 /// Layer / constant ids reserved per model step (a step uses at most four: `id(0)` to `id(3)`).
 const IDS_PER_STEP: usize = 8;
+/// The largest channel-padding matrix (values) the device is given.
+const MAX_PAD_WEIGHTS: usize = 1 << 22;
 
 impl Lower<'_> {
     fn dims(&self, t: usize) -> Result<[usize; 4]> {
@@ -256,6 +258,10 @@ impl Lower<'_> {
                     return Ok(false);
                 }
                 let same = oc == c;
+                // channel padding is a matrix of the output's channels by the input's: past this the CPU does it
+                if !same && oc.saturating_mul(c) > MAX_PAD_WEIGHTS {
+                    return Ok(false);
+                }
                 let groups = if same { c } else { 1 };
                 let weights = if same {
                     vec![1.0; c]
@@ -1128,5 +1134,26 @@ mod tests {
             m.accelerate(Arc::new(Reference::default()), &x, 1e-5, false).unwrap();
             agree(&m.run_cpu(&[&x]).unwrap(), &m.run(&[&x]).unwrap(), 1e-5).unwrap();
         }
+    }
+
+    #[test]
+    fn a_channel_padding_with_a_huge_matrix_stays_on_the_cpu() {
+        use crate::fixtures::{Operator, Tensor, V, model};
+        // a convolution into 1024 channels, then padding to `out` channels: a 1024 × out matrix on the device
+        let lowered = |out: i32| {
+            let c = 1024;
+            let t = vec![
+                Tensor::live(&[1, 1, 1, 1]),
+                Tensor::floats(&[c, 1, 1, 1], &vec![1.0; c as usize]),
+                Tensor::live(&[1, 1, 1, c]),
+                Tensor::ints(&[4, 2], &[0, 0, 0, 0, 0, 0, 0, out - c]),
+                Tensor::live(&[1, 1, 1, out]),
+            ];
+            let conv = Operator::with(3, &[0, 1], 2, vec![Some(V::U8(0)), Some(V::I32(1)), Some(V::I32(1))]);
+            let m = Model::from_bytes(&model(t, &[0], &[4], vec![conv, Operator::new(34, &[2, 3], 4)], &[])).unwrap();
+            m.device_steps()
+        };
+        assert_eq!(lowered(4096), (2, 2), "1024 x 4096 is at the bound");
+        assert_eq!(lowered(4097), (1, 2), "one channel more is left to the CPU");
     }
 }

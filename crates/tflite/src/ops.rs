@@ -131,9 +131,13 @@ pub struct Packed {
 }
 
 impl Packed {
+    /// The values a `k` x `n` matrix takes packed: `n` rounded up to whole panels.
+    pub fn size(k: usize, n: usize) -> usize {
+        n.div_ceil(NR).saturating_mul(k).saturating_mul(NR)
+    }
+
     pub fn new(k: usize, n: usize, w: impl Fn(usize, usize) -> f32) -> Self {
-        let np = n.div_ceil(NR);
-        let mut panels = vec![0f32; np * k * NR];
+        let mut panels = vec![0f32; Self::size(k, n)];
         for (p, panel) in panels.chunks_exact_mut((k * NR).max(1)).enumerate() {
             for (kk, row) in panel.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
                 for (j, v) in row.iter_mut().enumerate() {

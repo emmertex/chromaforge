@@ -1,6 +1,6 @@
 //! The bounds a model file is held to, each at the bound and one past it, and the one activation fusion rule.
 
-use super::fixtures::{Operator, Tensor, V, flatbuffer, model, operator_code};
+use super::fixtures::{Data, FLOAT16, FLOAT32, Operator, Tensor, V, flatbuffer, model, operator_code};
 use super::*;
 
 fn refused(bytes: &[u8], want: &str) {
@@ -221,4 +221,123 @@ fn concatenating_empty_rows_takes_no_longer_than_the_output() {
     let op = Operator::with(CONCATENATION, &vec![0; 10_000], 1, vec![Some(V::I32(1))]);
     let m = Model::from_bytes(&model(tensors, &[0], &[1], vec![op], &[])).expect("loads");
     assert_eq!(lcc_testkit::within(20, move || m.run(&[&[]])), Ok(Ok(vec![Vec::new()])));
+}
+
+/// `count` tensors (from 1) that all hold the same megabyte.
+fn shared_data(count: usize) -> Vec<u8> {
+    let first = Tensor::floats(&[1 << 18], &vec![0.5; 1 << 18]);
+    let rest = (1..count).map(|_| Tensor::new(&[1 << 18], FLOAT32, Data::SameAs(1)));
+    let tensors = [Tensor::live(&[1]), first].into_iter().chain(rest).collect();
+    model(tensors, &[0], &[0], vec![], &[])
+}
+
+/// `count` tensors that all have the same megabyte of a name.
+fn shared_names(count: usize) -> Vec<u8> {
+    let mut tensors: Vec<Tensor> = (0..count).map(|_| Tensor::live(&[1])).collect();
+    tensors.iter_mut().for_each(|t| t.shared_name = Some(0));
+    model(tensors, &[0], &[0], vec![], &[V::Str("n".repeat(1 << 20))])
+}
+
+/// `count` operators that all list the same quarter of a million operands.
+fn shared_operands(count: usize) -> Vec<u8> {
+    let tensors = (0..=count).map(|_| Tensor::live(&[1])).collect();
+    let mut ops: Vec<Operator> = (0..count).map(|i| Operator::new(RELU, &[], i as i32 + 1)).collect();
+    ops.iter_mut().for_each(|o| o.shared_ins = Some(0));
+    model(tensors, &[0], &[1], ops, &[V::Ints(vec![0; 1 << 18])])
+}
+
+/// One constant of a quarter of a million values, then `count` operators that each take a copy of it.
+fn copied_constant(count: usize) -> Vec<u8> {
+    let n = 1 << 18;
+    let half = Tensor::new(&[n], FLOAT16, Data::Bytes(vec![0; 2 << 18]));
+    let tensors = [Tensor::live(&[1]), half].into_iter().chain((0..count).map(|_| Tensor::live(&[n]))).collect();
+    let ops = (0..count).map(|i| Operator::new(DEQUANTIZE, &[1], i as i32 + 2)).collect();
+    model(tensors, &[0], &[0], ops, &[])
+}
+
+fn conv_options() -> Vec<Option<V>> {
+    vec![Some(V::U8(0)), Some(V::I32(1)), Some(V::I32(1))]
+}
+
+/// `count` convolutions with the same weights: `[1, 1, 1, c]` in, one channel out, packed eight channels wide.
+fn shared_conv_weights(count: usize) -> Vec<u8> {
+    let c = 1 << 18;
+    let tensors = [Tensor::live(&[1, 1, 1, c]), Tensor::floats(&[1, 1, 1, c], &vec![0.0; 1 << 18])];
+    let tensors = tensors.into_iter().chain((0..count).map(|_| Tensor::live(&[1, 1, 1, 1]))).collect();
+    let ops = (0..count).map(|i| Operator::with(CONV_2D, &[0, 1], i as i32 + 2, conv_options())).collect();
+    model(tensors, &[0], &[2], ops, &[])
+}
+
+/// The same for a transposed convolution.
+fn shared_transposed_weights(count: usize) -> Vec<u8> {
+    let c = 1 << 18;
+    let tensors = [Tensor::live(&[1, 1, 1, c]), Tensor::floats(&[1, 1, 1, c], &vec![0.0; 1 << 18]), Tensor::ints(&[4], &[1, 1, 1, 1])];
+    let tensors = tensors.into_iter().chain((0..count).map(|_| Tensor::live(&[1, 1, 1, 1]))).collect();
+    let options = || vec![Some(V::U8(0)), Some(V::I32(1)), Some(V::I32(1))];
+    let ops = (0..count).map(|i| Operator::with(TRANSPOSE_CONV, &[2, 1, 0], i as i32 + 3, options())).collect();
+    model(tensors, &[0], &[3], ops, &[])
+}
+
+/// `count` depthwise convolutions with the same weights (and the zero biases made for them).
+fn shared_depthwise_weights(count: usize) -> Vec<u8> {
+    let c = 1 << 18;
+    let tensors = [Tensor::live(&[1, 1, 1, c]), Tensor::floats(&[1, 1, 1, c], &vec![0.0; 1 << 18])];
+    let tensors = tensors.into_iter().chain((0..count).map(|_| Tensor::live(&[1, 1, 1, c]))).collect();
+    let options = || vec![Some(V::U8(0)), Some(V::I32(1)), Some(V::I32(1))];
+    let ops = (0..count).map(|i| Operator::with(DEPTHWISE_CONV_2D, &[0, 1], i as i32 + 2, options())).collect();
+    model(tensors, &[0], &[2], ops, &[])
+}
+
+/// `count` convolutions of one value into `c` channels, sharing weights and bias.
+fn shared_bias(count: usize) -> Vec<u8> {
+    let c = 1 << 16;
+    let zeros = vec![0.0; 1 << 16];
+    let tensors = [Tensor::live(&[1, 1, 1, 1]), Tensor::floats(&[c, 1, 1, 1], &zeros), Tensor::floats(&[c], &zeros)];
+    let tensors = tensors.into_iter().chain((0..count).map(|_| Tensor::live(&[1, 1, 1, c]))).collect();
+    let ops = (0..count).map(|i| Operator::with(CONV_2D, &[0, 1, 2], i as i32 + 3, conv_options())).collect();
+    model(tensors, &[0], &[3], ops, &[])
+}
+
+/// `count` pairs of a convolution into `c` channels and a PRELU fused into it, sharing weights and slopes.
+fn shared_slopes(count: usize) -> Vec<u8> {
+    let c = 1 << 16;
+    let zeros = vec![0.0; 1 << 16];
+    let mut tensors = vec![Tensor::live(&[1, 1, 1, 1]), Tensor::floats(&[c, 1, 1, 1], &zeros), Tensor::floats(&[c], &zeros)];
+    let mut ops = Vec::new();
+    for i in 0..count {
+        let at = 3 + 2 * i as i32;
+        tensors.extend([Tensor::live(&[1, 1, 1, c]), Tensor::live(&[1, 1, 1, c])]);
+        ops.push(Operator::with(CONV_2D, &[0, 1], at, conv_options()));
+        ops.push(Operator::new(PRELU, &[at, 2], at + 1));
+    }
+    model(tensors, &[0], &[4], ops, &[])
+}
+
+/// The input, a megavalue, listed as an output `count` times.
+fn repeated_outputs(count: usize) -> Vec<u8> {
+    model(vec![Tensor::live(&[1 << 20])], &[0], &vec![0; count], vec![], &[])
+}
+
+#[test]
+fn a_file_cannot_be_expanded_into_far_more_than_it_holds() {
+    type Case = (&'static str, fn(usize) -> Vec<u8>, usize, usize);
+    let cases: [Case; 10] = [
+        ("tensors sharing data", shared_data, 10, 100),
+        ("tensors sharing a name", shared_names, 10, 100),
+        ("operators sharing operands", shared_operands, 10, 100),
+        ("copies of a constant", copied_constant, 10, 100),
+        ("convolution weights", shared_conv_weights, 4, 20),
+        ("transposed convolution weights", shared_transposed_weights, 4, 20),
+        ("depthwise weights", shared_depthwise_weights, 4, 60),
+        ("biases", shared_bias, 10, 200),
+        ("fused slopes", shared_slopes, 10, 100),
+        ("repeated outputs", repeated_outputs, 4, 100),
+    ];
+    for (what, file, few, many) in cases {
+        if let Err(e) = Model::from_bytes(&file(few)) {
+            panic!("{what} x{few}: {e}");
+        }
+        let e = Model::from_bytes(&file(many)).err().unwrap_or_else(|| panic!("{what} x{many}: loaded")).to_string();
+        assert!(e.contains("far more than the file holds"), "{what}: {e}");
+    }
 }
