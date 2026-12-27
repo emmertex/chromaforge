@@ -1062,6 +1062,18 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         }),
         #[cfg(not(windows))]
         screen_monitor: None,
+        #[cfg(windows)]
+        screen_managed: window_handle(cc).map(|window| {
+            Box::new(move || {
+                let monitor = lcc_winmonitor::monitor_of_window(window)?;
+                (lcc_winmonitor::advanced_color(monitor) == Some(true)).then(|| match lcc_winmonitor::hdr(monitor) {
+                    Some(false) => lcc_ui_egui::ScreenManaged::AutoColour,
+                    _ => lcc_ui_egui::ScreenManaged::Hdr,
+                })
+            }) as lcc_ui_egui::ScreenManagedFn
+        }),
+        #[cfg(not(windows))]
+        screen_managed: None,
         // Settings ▸ Interface ▸ Click through: macOS asks the window's view on
         // each such click; elsewhere the click is always passed on
         #[cfg(target_os = "macos")]

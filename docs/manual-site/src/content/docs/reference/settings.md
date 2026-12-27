@@ -156,12 +156,13 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   The screen's own profile is that of the monitor showing most of the window: move the window to another monitor
   and the photos follow once the window rests there (Wayland doesn't say where a window is, so there it is the first
   display's). The Secondary
-  Display uses the main window's profile. A profile you choose stays whatever monitor the window is on.
+  Display uses the main window's profile. A profile you choose stays on every monitor (but see Windows below).
   On Windows, while that monitor is in HDR or has **Automatically manage color for apps** on, Windows converts the
-  colours itself and the screen's own profile is not applied (**Profile** says the display is treated as sRGB). A
-  profile you choose still applies, so photos are then converted twice. If you turned on Windows' compatibility option
-  **Use legacy display ICC color management** for ChromaForge, choose a profile that matches the monitor in its current
-  mode; with the option off (the default) leave the screen's own.
+  colours itself, so no monitor profile is applied: not the screen's own and not one you chose, which would correct
+  the colours a second time. **Profile** says **Managed by Windows (HDR)**, or for automatic colour management that the
+  display is treated as sRGB, and there is nothing to choose. A profile chosen earlier stays saved and is used again
+  as soon as the window is on a monitor in standard SDR. Windows' compatibility option **Use legacy display ICC color
+  management** is not supported: leave it off for ChromaForge.
   HDR screens: [Display and HDR](../../platforms/desktop/#display-and-hdr).
 
 ## Interface

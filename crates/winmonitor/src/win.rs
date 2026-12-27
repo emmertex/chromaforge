@@ -115,17 +115,17 @@ fn is_source(path: &DISPLAYCONFIG_PATH_INFO, name: &[u16; 32]) -> bool {
 }
 
 /// The 24H2 query's answer; `None` before 24H2.
-fn mode_24h2(adapter: LUID, target: u32) -> Option<bool> {
+fn mode_24h2(adapter: LUID, target: u32) -> Option<u32> {
     let mut info = AdvancedColorInfo2 { header: header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2, adapter, target)?, ..Default::default() };
     // SAFETY: the header names the type and size of the struct it starts, which is all the call writes to.
     if unsafe { DisplayConfigGetDeviceInfo(&raw mut info.header) } != 0 {
         return None;
     }
-    crate::converts_in_mode(info.active_color_mode)
+    Some(info.active_color_mode)
 }
 
 /// The older query's answer (Windows 10 1709 and later).
-fn mode_before_24h2(adapter: LUID, target: u32) -> Option<bool> {
+fn mode_before_24h2(adapter: LUID, target: u32) -> Option<u32> {
     let header = header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, adapter, target)?;
     let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header, ..Default::default() };
     // SAFETY: the header names the type and size of the struct it starts, which is all the call writes to.
@@ -133,13 +133,19 @@ fn mode_before_24h2(adapter: LUID, target: u32) -> Option<bool> {
         return None;
     }
     // SAFETY: both members of the union are a u32 of flags.
-    Some(crate::converts_by_flags(unsafe { info.Anonymous.value }))
+    Some(if crate::converts_by_flags(unsafe { info.Anonymous.value }) { crate::HDR_MODE } else { 0 })
 }
 
-pub(crate) fn advanced_color(monitor: u64) -> Option<bool> {
+/// The adapter and target of the monitor shown on `monitor`.
+fn target_of(monitor: u64) -> Option<(LUID, u32)> {
     let name = device_name(monitor)?;
     // of mirrored monitors the first answers for both
     let path = active_paths()?.into_iter().find(|p| is_source(p, &name))?;
-    let (adapter, target) = (path.targetInfo.adapterId, path.targetInfo.id);
+    Some((path.targetInfo.adapterId, path.targetInfo.id))
+}
+
+/// The `activeColorMode` of `monitor` (see [`crate::converts_in_mode`]).
+pub(crate) fn color_mode(monitor: u64) -> Option<u32> {
+    let (adapter, target) = target_of(monitor)?;
     mode_24h2(adapter, target).or_else(|| mode_before_24h2(adapter, target))
 }
