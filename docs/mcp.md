@@ -9,6 +9,7 @@
 
 - **Flags:** `--library DIR` (persistent library; `catalog.lock` prevents sharing with open desktop app — use `--connect` instead; with `--demo`, seeds demo photos), `--demo` (procedural demo library), `--compact` (helpers only, omits `cmd_*` tools).
 - **Connect transport:** Connects lazily on first call and reconnects on restart. Retries once only if request never reached app (send error or idle-close notice); mid-reply drops/malformed/oversized (> 64 MiB) replies close socket and fail with `"the outcome is unknown"` without retry. Idless `ok: false` pre-dispatch refusals trigger reconnect on next call.
+- **Leaving:** headless, a quality scan, Assisted Culling or burst-stacking run still going when the server ends is cancelled first, so what it measured is written (a stopped stacking run changes no stacks).
 - **Stdio:** a request line holds at most 16 MiB; a longer line, or one that is not UTF-8, gets a JSON-RPC error with a `null` id and the session goes on. Calls run one at a time, in order; `notifications/cancelled` also withdraws a call still waiting (it is not run and gets no reply). While a call runs stdin is read only so far ahead; during an export, requests beyond 1024 waiting lines or 32 MiB are refused with error `-32000` and can be sent again. A client has to read its replies: unread ones hold back further requests.
 
 ## Client wiring

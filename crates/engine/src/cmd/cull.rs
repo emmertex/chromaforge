@@ -1485,6 +1485,36 @@ impl Session {
         Ok(resp)
     }
 
+    /// [`Session::finish_scans_before_exit`] for `photo.analyze` and `cull.stackBursts`.
+    pub(crate) fn finish_culling_before_exit(&mut self, to_the_end: bool) -> [Option<Value>; 2] {
+        // (no limit: a cancelled run ends with the batch measuring now, and Ctrl+C still stops the process)
+        let analyze = match self.cull_analyze.as_mut() {
+            Some(run) => {
+                if to_the_end {
+                    log::warn!("Assisted Culling: finishing the scan still running before exiting");
+                    run.paced = false;
+                } else {
+                    run.cancel.store(true, Ordering::Relaxed);
+                }
+                Some(self.wait_for_cull_analyze(Duration::MAX))
+            }
+            None => None,
+        };
+        let stacks = match self.cull_stack.as_mut() {
+            Some(run) => {
+                if to_the_end {
+                    log::warn!("Stack Similar Bursts: finishing the run still going before exiting");
+                    run.paced = false;
+                } else {
+                    run.cancel.store(true, Ordering::Relaxed);
+                }
+                Some(self.wait_for_cull_stack(Duration::MAX))
+            }
+            None => None,
+        };
+        [analyze, stacks]
+    }
+
     fn wait_for_cull_analyze(&mut self, limit: Duration) -> Value {
         let began = Instant::now();
         let mut last: Option<(Value, Value)> = None;

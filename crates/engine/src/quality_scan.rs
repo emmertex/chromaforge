@@ -822,9 +822,10 @@ impl Session {
     /// `to_the_end` (the user at a shell asked for the scan) measures the rest first; otherwise (an agent's server going
     /// away) it stops between batches. Either way what was measured is written. The run's summary, when one was running.
     pub fn finish_quality_scan_before_exit(&mut self, to_the_end: bool) -> Option<Value> {
-        let run = self.quality_scan.as_ref()?;
+        let run = self.quality_scan.as_mut()?;
         if to_the_end {
             log::warn!("Image Quality Scan: finishing the scan still running before exiting");
+            run.paced = false;
         } else {
             run.cancel.store(true, Ordering::Relaxed);
         }

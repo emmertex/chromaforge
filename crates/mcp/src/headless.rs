@@ -15,7 +15,7 @@ pub struct Headless {
     pub session: Session,
     progress: Option<ProgressHook>,
     /// The caller is the user at a shell (`run`), not an agent (`mcp`): it may choose the program
-    /// Edit In starts, and a quality scan it left running is measured to its end at exit. Off unless set.
+    /// Edit In starts, and a scan it left running (quality, culling) is run to its end at exit. Off unless set.
     pub trusted: bool,
     /// The last `slideshow.export`'s status ([`crate::slideshow`]).
     pub(crate) slideshow_last: Option<Value>,
@@ -28,9 +28,13 @@ impl Drop for Headless {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.wait_for_photos_imports();
-        // nothing pumps a background quality scan without a window: end it with its scores written (#1768) — the
-        // user's `run` measures the rest, an agent's server stops it between batches
-        let _ = self.session.finish_quality_scan_before_exit(self.trusted);
+        // nothing pumps a background scan without a window: end each with its results written (#1768) — the
+        // user's `run` does the rest of the work, an agent's server stops it between batches
+        for ended in self.session.finish_scans_before_exit(self.trusted) {
+            if let Some(e) = ended["error"].as_str() {
+                log::error!("a scan's results could not be written before exiting: {e}");
+            }
+        }
         let _ = self.session.close_library();
     }
 }
@@ -575,6 +579,86 @@ mod tests {
         assert!(output.join("after.png").is_file(), "{r}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A new library in a temporary folder holding `count` identical small photos, open in a
+    /// headless session. Returns the session, the library folder and the photo ids.
+    fn library_of(tag: &str, count: usize) -> (Headless, std::path::PathBuf, Vec<u64>) {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-exit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..count {
+            // (a different corner pixel: identical files are duplicates, not two photos)
+            let mut data = vec![[90, 120, 30, 255]; 64 * 48];
+            data[0] = [i as u8, 0, 0, 255];
+            let img = lcc_raster::Rgba8 { width: 64, height: 48, data };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let path = source.join(format!("{i:02}.png"));
+            std::fs::write(&path, png).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let lib = dir.join("library");
+        let mut h = Headless::new(Session::new().with_fs());
+        h.session.open_library(&lib, false).unwrap();
+        let r = h.call("engine.execute", json!({"command": "library.import", "params": {"paths": paths}})).unwrap();
+        let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert_eq!(ids.len(), count, "{r}");
+        (h, lib, ids)
+    }
+
+    fn reopened(lib: &Path) -> Headless {
+        let mut h = Headless::new(Session::new().with_fs());
+        h.session.open_library(lib, false).unwrap();
+        h
+    }
+
+    fn culled(h: &Headless, ids: &[u64]) -> usize {
+        ids.iter().filter(|id| h.session.catalog.photo(PhotoId(**id)).unwrap().cull_report.is_some()).count()
+    }
+
+    /// An Assisted Culling run still going when the process ends (a `wait` past its limit, or
+    /// none) keeps its results: the user's `run` measures the rest, an agent's server stops between
+    /// batches and writes what it measured.
+    #[test]
+    fn a_cull_left_running_is_written_before_exit() {
+        for trusted in [true, false] {
+            let (mut h, lib, ids) = library_of(&format!("analyze-{trusted}"), 11);
+            h.trusted = trusted;
+            let started = h.call("engine.execute", json!({"command": "photo.analyze", "params": {"ids": ids}})).unwrap();
+            assert_eq!(started["started"], true, "{started}");
+            // one batch on its way
+            h.call("engine.execute", json!({"command": "photo.analyzePump", "params": {}})).unwrap();
+            drop(h);
+            let h = reopened(&lib);
+            let written = culled(&h, &ids);
+            if trusted {
+                assert_eq!(written, ids.len(), "the user's run is finished");
+            } else {
+                assert!(written > 0 && written < ids.len(), "stopped part way with what was measured: {written}");
+            }
+            drop(h);
+            let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+        }
+    }
+
+    /// The same for a burst-stacking run, whose stacks are written only when it ends: finished for
+    /// the user's `run`; stopped for an agent's server, which (as a cancel does) writes no partial stacks.
+    #[test]
+    fn a_burst_stacking_run_left_running_is_written_before_exit() {
+        for trusted in [true, false] {
+            let (mut h, lib, ids) = library_of(&format!("stack-{trusted}"), 11);
+            h.trusted = trusted;
+            let started = h.call("engine.execute", json!({"command": "cull.stackBursts", "params": {"ids": ids, "ignoreTimestamp": true}})).unwrap();
+            assert_eq!(started["started"], true, "{started}");
+            drop(h);
+            let h = reopened(&lib);
+            let stacked = ids.iter().filter(|id| h.session.catalog.stack_of(PhotoId(**id)).is_some()).count();
+            assert_eq!(stacked, if trusted { ids.len() } else { 0 });
+            drop(h);
+            let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+        }
     }
 
     /// The export file-name template takes the Rename Photos tokens.
