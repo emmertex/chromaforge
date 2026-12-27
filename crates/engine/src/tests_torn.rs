@@ -315,3 +315,112 @@ fn a_reopen_that_fails_leaves_the_library_closed() {
     assert_eq!(s.take_torn_end(), Some(TornEnd::LeftClosed(LeftClosedWhy::ReopenFailed)));
     assert_eq!(s.torn_closed(), Some(LeftClosedWhy::ReopenFailed));
 }
+
+/// The first two photos of a used library with where their sidecars go.
+#[cfg(unix)]
+fn two_photos(s: &mut Session) -> [(PhotoId, std::path::PathBuf); 2] {
+    let ids = s.visible_cloned();
+    [ids[0], ids[1]].map(|id| {
+        let original = crate::sidecar::file_path(s.catalog.photo(id).unwrap()).unwrap();
+        (id, Path::new(original).with_extension("xmp"))
+    })
+}
+
+#[cfg(unix)]
+fn holds_rating(sidecar: &Path, rating: u8) -> bool {
+    std::fs::read_to_string(sidecar).is_ok_and(|x| x.contains(&format!("<xmp:Rating>{rating}</xmp:Rating>")))
+}
+
+/// Background sidecar writes of saved edits still to be made when the catalog tears are made from the library as it is
+/// opened again: the one the writer is in the middle of is waited for and recorded, the queued one is made anew.
+#[cfg(unix)]
+#[test]
+fn a_reopen_makes_the_queued_sidecar_writes_of_saved_edits() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-queued-sidecars");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    let [(a, side_a), (b, side_b)] = two_photos(&mut s);
+    crate::sidecar_writer::stall::hold(&side_a);
+    s.execute("photo.rate", &json!({"rating": 2, "ids": [a.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3, "ids": [b.0]})).unwrap();
+    assert!(!side_b.exists(), "queued behind the held write");
+    // (the tear comes while the first write is being made; it ends while the reopen waits for it)
+    let held = side_a.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        crate::sidecar_writer::stall::release(&held);
+    });
+
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    release.join().unwrap();
+    s.flush_sidecar_writes();
+
+    assert!(holds_rating(&side_a, 2), "the write that was being made");
+    assert!(holds_rating(&side_b, 3), "the queued write was dropped with the torn library");
+    for id in [a, b] {
+        assert!(s.catalog.photo(id).unwrap().xmp.is_some_and(|x| !x.disagrees), "photo {} is in step with its sidecar", id.0);
+    }
+    s.close_library().unwrap();
+}
+
+/// A background write that finished but was not yet taken in when the catalog tore is recorded in the reopened one.
+#[cfg(unix)]
+#[test]
+fn a_reopen_records_a_finished_sidecar_write() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-finished-sidecar");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    let [(a, side_a), _] = two_photos(&mut s);
+    s.execute("photo.rate", &json!({"rating": 2, "ids": [a.0]})).unwrap();
+    assert!(s.sidecar_writer.as_ref().unwrap().wait_idle(std::time::Duration::from_secs(30)));
+    assert!(s.catalog.photo(a).unwrap().xmp.is_none(), "not taken in yet");
+
+    let _ = s.execute_fn("test.tear", tearing);
+    assert!(holds_rating(&side_a, 2));
+    assert!(s.catalog.photo(a).unwrap().xmp.is_some_and(|x| !x.disagrees), "the finished write was forgotten");
+    s.close_library().unwrap();
+}
+
+/// A sidecar write waiting after a failure is not made from the torn catalog, by the frame loop's retry either, and is
+/// made once the library has been opened again.
+#[cfg(unix)]
+#[test]
+fn a_waiting_sidecar_write_outlasts_a_tear_and_is_not_made_while_torn() {
+    use lcc_catalog::manifest::Reason;
+    use std::os::unix::fs::PermissionsExt;
+    let (src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-waiting-sidecar");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let [(a, side_a), _] = two_photos(&mut s);
+    let read_only = |on: bool| std::fs::set_permissions(&*src, std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+    read_only(true);
+    // (root writes anyway: nothing to test there)
+    if std::fs::write(src.join(".probe"), b"x").is_ok() {
+        read_only(false);
+        return;
+    }
+    s.execute("photo.rate", &json!({"rating": 4, "ids": [a.0]})).unwrap();
+    read_only(false);
+    assert_eq!(s.unsaved_sidecars(), 1, "the failed write waits");
+
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    let e = s.run_command("test.tear", None, tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::ReopenPending, "{e}");
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!side_a.exists(), "a sidecar was written from a torn catalog");
+
+    s.cancel_backup();
+    s.hold_backup_start(false);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.backup_running() {
+        let _ = s.poll_backup();
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.persist_if_dirty();
+    assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
+    assert!(holds_rating(&side_a, 4), "the waiting write was dropped with the torn library");
+    assert_eq!(s.unsaved_sidecars(), 0);
+    s.close_library().unwrap();
+}

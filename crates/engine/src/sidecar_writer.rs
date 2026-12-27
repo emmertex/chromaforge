@@ -129,22 +129,18 @@ impl Writer {
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
     }
 
-    /// Forget every write that has not started, and what the finished ones left to take in. A write being made goes on
-    /// (it is of what the library held before): its result is dropped by [`Writer::discard_done`] once it has ended.
-    pub fn discard_queued(&self) -> usize {
+    /// Forget every write that has not started: its packet is of the library as held in memory. Each one's photo and
+    /// original are given back, so the write can be made again from a library opened anew. A write being made goes on,
+    /// and its result comes with the finished ones ([`Writer::take_done`]).
+    pub fn take_queued(&self) -> Vec<(PhotoId, PathBuf)> {
         let mut s = lock(&self.shared);
-        let n = s.jobs.len();
-        s.queue.clear();
-        s.jobs.clear();
+        let State { queue, jobs, .. } = &mut *s;
+        let taken = queue.drain(..).filter_map(|id| jobs.remove(&id).map(|j| (id, j.original))).collect();
+        jobs.clear();
         // (the batch's count is of what was queued: nothing queued is left to count)
         s.batch_total = s.batch_done;
         self.shared.1.notify_all();
-        n
-    }
-
-    /// Drop the results of the writes that finished, without taking them in.
-    pub fn discard_done(&self) {
-        lock(&self.shared).done.clear();
+        taken
     }
 
     /// Wait until every queued write is made, at most `timeout`. Whether it is idle.

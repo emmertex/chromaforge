@@ -195,7 +195,7 @@ fn unloadable(e: lcc_segment::Error, name: &str, dir: &std::path::Path) -> Failu
     }
     let say = |why: String| {
         format!(
-            "{name} couldn't be loaded ({why}). To fix it, delete the model files in {} and download the model again in Settings ▸ AI Models, or copy fresh files there.",
+            "{name} couldn't be loaded ({why}). If the files are damaged, delete the model files in {} and download the model again in Settings ▸ AI Models, or copy fresh files there.",
             dir.display()
         )
     };

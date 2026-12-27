@@ -221,12 +221,10 @@ fn preset(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Files below `dir` that look like raws (by content, else by extension), skipping hidden folders.
+/// Files below `dir` that look like raws (by extension, else by content), skipping hidden folders.
 fn raws_in(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    const EXT: &[&str] =
-        &["arw", "cr2", "cr3", "crw", "dng", "nef", "nrw", "raf", "orf", "rw2", "rwl", "pef", "srw", "x3f", "3fr", "iiq", "erf", "mrw", "kdc", "dcr"];
     if path.is_file() {
-        let by_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let by_ext = lcc_colourfit::dataset::has_raw_extension(path);
         let by_content = || {
             use std::io::Read;
             let mut head = vec![0u8; 64 << 10];
@@ -318,13 +316,14 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     eprintln!("calibrate-lightroom: {} raw file(s), {} export folder(s); pairing and sampling…", raws.len(), exports.len());
     let base = match &base {
         Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("--base {}: {e}", path.display()))?;
+            let text = lcc_readcap::read_text(path, calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
+                .map_err(|e| format!("--base {}: {e}", path.display()))?;
             let cal = calibration::Calibration::parse(&text).map_err(|e| format!("--base {}: {e}", path.display()))?;
             Some(cal)
         }
         None => None,
     };
-    let (mut photos, report) = dataset::collect(&raws, &exports, &CollectOptions::default()).map_err(|e| e.to_string())?;
+    let (mut photos, report) = dataset::collect(&raws, &exports, &CollectOptions { editor, ..Default::default() }).map_err(|e| e.to_string())?;
     if let Some(names) = &hold_out {
         for p in &mut photos {
             let file = p.raw_path.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -362,14 +361,13 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     if since_process.is_some() && base.is_none() {
         return Err("--since-process needs --base: it adds look entries next to an existing calibration's".into());
     }
-    let opts = FitOptions { contributor, editor, rounds: 0, since_process };
+    let opts = FitOptions { contributor, editor, rounds: 0, since_process, lens: lens.map(|l: String| l.trim().to_string()) };
     let mut cal = match &base {
         Some(b) => fit::fit_on_base(&photos, b, replace, &opts),
         None => fit::fit(&photos, &opts),
     }
     .map_err(|e| e.to_string())?;
     cal.tool_version = env!("CARGO_PKG_VERSION").to_string();
-    cal.lens = lens;
     cal.validate().map_err(|e| format!("the fit produced an invalid calibration: {e}"))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let json_path = out.join(cal.file_name());
@@ -391,7 +389,9 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     print_contents(&cal);
     println!();
     println!("Send this file: {}", json_path.display());
-    println!("  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens).");
+    println!(
+        "  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens, or from a --base file made with it)."
+    );
     if lcc_brand::CALIBRATION_DISCORD.is_empty() {
         println!("  Open an issue on {} and attach it (licence {}).", lcc_brand::REPOSITORY, calibration::LICENCE);
     } else {
@@ -498,11 +498,8 @@ fn add(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let file = file.ok_or("add needs the contributed calibration FILE")?;
-    let meta = std::fs::metadata(&file).map_err(|e| format!("{file}: {e}"))?;
-    if meta.len() > calibration::MAX_FILE as u64 {
-        return Err(format!("{file}: {} bytes is too large for a calibration", meta.len()));
-    }
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let text =
+        lcc_readcap::read_text(Path::new(&file), calibration::MAX_FILE as u64, lcc_readcap::Follow::Links).map_err(|e| format!("{file}: {e}"))?;
     let mut cal = Calibration::parse(&text).map_err(|e| format!("{file}: {e}"))?;
     if contributor.is_some() || lens.is_some() {
         if let Some(c) = contributor {

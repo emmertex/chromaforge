@@ -17,9 +17,13 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 mod fork;
 pub(crate) use fork::updates_disabled_by_env;
 
+/// Edit → Language → System default: follow the system's language rather than a chosen one.
+pub const SYSTEM_LANGUAGE_COMMAND: &str = "app.language.system";
+
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.
 pub const LANGUAGE_COMMANDS: &[UiCommand] = &[
+    ("app.language.system", "System default", None, "Edit>Language"),
     ("app.language.english", crate::i18n::Locale::En.name(), None, "Edit>Language"),
     // The picker order (`Locale::for_picker`): alphabetical by the language's own name after
     // English; Cyrillic, Georgian, then CJK names follow the Latin ones. A test keeps them equal.
@@ -133,7 +137,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
     // the older id of `panel.bottom`, which holds the key (F6)
     ("view.filmstrip", "Filmstrip", None, ""),
-    ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", None, "Window>Panels"),
     ("view.beforeAfter", "Compare Before and After", Some("Y"), "View>Before/After"),
     ("view.beforeAfterSplit", "Before/After Split", Some("Shift+Y"), "View>Before/After"),
@@ -175,7 +178,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    // {mode?}: Window ▸ Histogram lists the modes (`menu_choices`)
     ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
     // {on?}: the histogram in a window of its own over the photo (issue #2097)
     ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
@@ -259,7 +262,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
     // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
-    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Edit Panels lists them in Develop, in the
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Right Panels lists them in Develop, in the
     // panels' order (`menubar::expanded`)
     ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
@@ -331,9 +334,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.newFolder", "New Collection Set…", Some("Cmd+Shift+N"), "Library"),
     ("dialog.smartAlbum", "New Smart Collection…", None, "Library"),
     ("view.photoCounts", "Show Photo Counts", None, "Window>Panels"),
-    ("view.sidebarSection", "Show Sidebar Section", None, ""),
-    ("view.sidebarMoveSection", "Move Sidebar Section", None, ""),
-    ("view.sidebarReset", "Reset Sidebar Sections", None, ""),
     ("view.slideshow", "Slideshow", Some("Cmd+Alt+Enter"), "Window>Slideshow"),
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
@@ -743,78 +743,6 @@ pub fn parse_rgb(v: &Value) -> Option<[u8; 3]> {
     Some([c(0)?, c(1)?, c(2)?])
 }
 
-/// The left-sidebar section a `view.sidebar*` command names (`section`), which this build must have.
-fn sidebar_section_param(command: &str, p: &Value) -> Result<crate::sidebar::SidebarSection, String> {
-    use crate::sidebar::SidebarSection;
-    let Some(name) = p.get("section").and_then(Value::as_str) else {
-        return Err(format!("{command}: `section` is needed ({})", SidebarSection::ids()));
-    };
-    let section = SidebarSection::from_id(name).ok_or_else(|| format!("{command}: unknown section `{name}` ({})", SidebarSection::ids()))?;
-    if !section.available() {
-        return Err(format!("{command}: there is no `{name}` section here"));
-    }
-    Ok(section)
-}
-
-/// The left panel that shows a sidebar section in Library's and Develop's column.
-fn sidebar_section_panel_id(section: crate::sidebar::SidebarSection) -> Option<crate::module::PanelId> {
-    use crate::module::PanelId;
-    use crate::sidebar::SidebarSection;
-    match section {
-        SidebarSection::Albums => Some(PanelId::Collections),
-        SidebarSection::Local => Some(PanelId::Local),
-        SidebarSection::ByDate => Some(PanelId::Dates),
-        SidebarSection::Folders => Some(PanelId::Folders),
-        SidebarSection::Keywords => None,
-    }
-}
-
-/// `view.sidebarSection` in a module whose left column is panels (Library, Develop): `None` leaves the command to
-/// the older layout; `Some` is its whole answer. The older layout is read only by Develop's My Photos panel, so while
-/// that is shown the command arranges its sections, as it always did. Otherwise a section with a panel in the column
-/// shows, hides or folds that panel (as `panel.show` and its header do), and one without is an error: nothing would
-/// read what it set.
-fn sidebar_section_panel(
-    app: &mut LccApp,
-    command: &str,
-    section: crate::sidebar::SidebarSection,
-    show: Option<bool>,
-    collapsed: Option<bool>,
-) -> Option<Result<Value, String>> {
-    use crate::module::{ModuleId, PanelId};
-    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) {
-        return None;
-    }
-    let left = crate::module::get(app.ui.module).left_panels();
-    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
-        return None;
-    }
-    let Some(panel) = sidebar_section_panel_id(section).filter(|p| left.contains(p)) else {
-        let here: Vec<String> = left.iter().map(|p| p.key()).collect();
-        return Some(Err(format!(
-            "{command}: there is no `{}` section in this module's left column; use panel.show for one of its panels ({})",
-            section.id(),
-            here.join("|")
-        )));
-    };
-    let shown = !app.ui.hidden_panels.contains(&panel);
-    let show = show.or(if collapsed.is_none() { Some(!shown) } else { None });
-    if let Some(show) = show
-        && let Err(e) = app.run("panel.show", json!({"panel": panel.key(), "visible": show}))
-    {
-        return Some(Err(e));
-    }
-    if let Some(collapsed) = collapsed {
-        crate::panels::classic::set_open(app, panel, !collapsed);
-    }
-    Some(Ok(json!({
-        "section": section.id(),
-        "panel": panel.key(),
-        "show": !app.ui.hidden_panels.contains(&panel),
-        "collapsed": !crate::panels::classic::is_open(app, panel),
-    })))
-}
-
 /// An optional true / false parameter: absent or null is `None`, anything else is refused.
 fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, String> {
     match p.get(key) {
@@ -1101,9 +1029,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "notifications.testFire" {
         return Some(crate::notifications::test_fire(app, p));
     }
-    if let Some(language) = language_from_command(id) {
+    let chosen = language_from_command(id);
+    if chosen.is_some() || id == SYSTEM_LANGUAGE_COMMAND {
         // a language this build left out is English, as `set_language` shows it
-        app.ui.language = language.or_english();
+        app.ui.choose_language(chosen);
         // Immediately, not on the next frame: the reply and anything else run this frame
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);
@@ -1171,65 +1100,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
-        }
-        "view.sidebarSection" => {
-            // {section, show?, collapsed?}: show or hide a section of the left sidebar, fold or
-            // unfold it; with neither, a shown section is hidden and a hidden one shown
-            let args = sidebar_section_param(id, p).and_then(|s| Ok((s, bool_param(id, p, "show")?, bool_param(id, p, "collapsed")?)));
-            let (section, show, collapsed) = match args {
-                Ok(args) => args,
-                Err(e) => return Some(Err(e)),
-            };
-            // Library's and Develop's left column is made of panels: a section with one is that panel (the same
-            // `panel.show` and fold as its header), and one without is refused rather than set where nothing reads it
-            if let Some(refused) = sidebar_section_panel(app, id, section, show, collapsed) {
-                return Some(refused);
-            }
-            let layout = &mut app.ui.sidebar;
-            match (show, collapsed) {
-                (None, None) => layout.set_hidden(section, !layout.is_hidden(section)),
-                _ => {
-                    if let Some(show) = show {
-                        layout.set_hidden(section, !show);
-                    }
-                    if let Some(collapsed) = collapsed {
-                        layout.set_collapsed(section, collapsed);
-                    }
-                }
-            }
-            Ok(json!({"section": section.id(), "show": !layout.is_hidden(section), "collapsed": layout.is_collapsed(section)}))
-        }
-        "view.sidebarMoveSection" => {
-            // {section, direction: up | down} one place among the shown sections, or
-            // {section, before: <section> | null} just above another section (null: last)
-            let section = match sidebar_section_param(id, p) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            let layout = &mut app.ui.sidebar;
-            let moved = match (p.get("direction"), p.get("before")) {
-                (Some(d), None) => match d.as_str() {
-                    Some("up") => layout.move_by(section, true),
-                    Some("down") => layout.move_by(section, false),
-                    _ => return Some(Err(format!("{id}: `direction` must be \"up\" or \"down\", not {d}"))),
-                },
-                (None, Some(Value::Null)) => layout.move_before(section, None),
-                (None, Some(b)) => {
-                    let before = b.as_str().and_then(crate::sidebar::SidebarSection::from_id);
-                    let Some(before) = before else {
-                        return Some(Err(format!("{id}: `before` must be a section ({}) or null, not {b}", crate::sidebar::SidebarSection::ids())));
-                    };
-                    layout.move_before(section, Some(before))
-                }
-                _ => return Some(Err(format!("{id}: give either `direction` (up|down) or `before` (a section, or null for last)"))),
-            };
-            let order: Vec<&str> = layout.sections().iter().map(|s| s.id.id()).collect();
-            Ok(json!({"section": section.id(), "moved": moved, "order": order}))
-        }
-        "view.sidebarReset" => {
-            // every section shown and open, in the usual order
-            app.ui.sidebar = Default::default();
-            Ok(json!({"sidebar": app.ui.sidebar}))
         }
         "view.appearance" => appearance_command(app, p),
         "view.loupeBackground" => background_command(app, p, false),
@@ -1744,10 +1614,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // {show?: bool} (toggles when omitted)
             app.ui.frame_rate = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.frame_rate);
             Ok(json!({"show": app.ui.frame_rate}))
-        }
-        "view.leftPanel" => {
-            crate::module::toggle_left(app);
-            Ok(Value::Null)
         }
         "view.rightPanel" => {
             // Classic's F8, as the top bar's right-panel button: fold the right side away and back

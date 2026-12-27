@@ -85,7 +85,7 @@ impl SeriesFit {
     }
 }
 
-fn spread<T: Copy>(v: &[T], n: usize) -> Vec<T> {
+pub(super) fn spread<T: Copy>(v: &[T], n: usize) -> Vec<T> {
     if v.is_empty() || n == 0 {
         return Vec::new();
     }
@@ -189,4 +189,37 @@ pub fn quick_nominal_check(s: &GreenSeries, tiles: &[Tile]) -> QuickCheck {
         pick.par_iter().filter(|t| measure_tile(s, t, &nom, ROUNDS_NOMINAL, &kernel, Some(EarlyStop::default())).converged()).count()
     };
     QuickCheck { measured: pick.len(), converged, passes: pick.len() >= QUICK_NEEDED && converged >= QUICK_NEEDED }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fewer than [`MIN_CONVERGED_TILES`] settled tiles are too few to fit a model to; unsettled ones don't count.
+    #[test]
+    fn a_fit_needs_four_converged_tiles() {
+        let tiles: Vec<Tile> = (0..6).map(|i| Tile { xc: 0, yc: 0, rx: 100.0 * f64::from(i), ry: 50.0 * f64::from(i % 3) }).collect();
+        let fit = |converged: usize| {
+            let fits: Vec<TileFit> = (0..tiles.len())
+                .map(|i| TileFit {
+                    positions: vec![Some([0.0, 0.0]), Some([1.0, 0.0])],
+                    last_update: if i < converged { CONVERGED } else { CONVERGED * 2.0 },
+                    rounds_run: 1,
+                    stopped_early: false,
+                })
+                .collect();
+            fit_from_tiles(Start::Nominal, &tiles, &fits).map(|f| f.tiles.len())
+        };
+        assert_eq!(fit(3), Err(MeasureError::TooFewTiles(3, 4)));
+        assert_eq!(fit(4), Ok(4));
+    }
+
+    /// `spread` takes its pick over the whole list, also when the list is less than twice as long as the pick.
+    #[test]
+    fn a_subsample_reaches_the_end_of_the_list() {
+        let v: Vec<usize> = (0..19).collect();
+        assert_eq!(spread(&v, 10), [0, 1, 3, 5, 7, 9, 11, 13, 15, 17]);
+        assert_eq!(spread(&v, 19), v);
+        assert_eq!(spread(&v, 30), v);
+    }
 }

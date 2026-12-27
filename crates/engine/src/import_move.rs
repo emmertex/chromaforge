@@ -7,11 +7,11 @@
 //!    source**: a hard link when source and destination share a volume (instant, no extra space,
 //!    never overwrites), else a copy that is written to a new file (never overwriting), synced to
 //!    disk and compared byte for byte with the original. A name that is taken gets -1, -2…
-//!    Anything that fails is undone ([`rollback`]): the partial destination is removed and the
-//!    source stays as it was.
+//!    Anything that fails is undone ([`rollback`]): the partial destination is removed (one that
+//!    can't be removed is named in the error) and the source stays as it was.
 //! 2. Only after the catalog records pointing at the destinations were committed and saved
 //!    does [`finish`] remove each source — after checking once more that its destination is
-//!    still there with the same size. A source that can't be removed (a read-only card, a
+//!    still there with the same bytes. A source that can't be removed (a read-only card, a
 //!    locked file) stays and is reported; the photo is then imported from the copy.
 //!
 //! A `IMG_1.xmp` sidecar is shared by `IMG_1.CR3` and `IMG_1.JPG`: it is copied along with each,
@@ -42,6 +42,8 @@ pub(crate) struct Placed {
 pub(crate) struct PlacedCompanion {
     pub src: PathBuf,
     pub dst: PathBuf,
+    /// The companion's own sidecars (`IMG_1.JPG.xmp`): they move and roll back with it.
+    pub sidecars: Vec<PlacedSidecar>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +54,22 @@ pub(crate) struct PlacedSidecar {
     pub created: bool,
     /// Named after the photo's stem (`IMG_1.xmp`), so possibly shared with a sibling photo.
     pub stem: bool,
+}
+
+/// How many names a placement tries: the file's own, then `-1` … `-99999`.
+pub(crate) const MAX_NAMES: usize = 100_000;
+/// Names [`MAX_NAMES`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const NAMES_LIMIT: &str = "import names";
+
+#[cfg(not(test))]
+fn max_names() -> usize {
+    MAX_NAMES
+}
+
+#[cfg(test)]
+fn max_names() -> usize {
+    lcc_testkit::limit::or(NAMES_LIMIT, MAX_NAMES)
 }
 
 /// Test-only fault injection (per thread), to exercise the failure paths.
@@ -70,6 +88,9 @@ pub(crate) enum Fault {
     Corrupt,
     /// Removing the source fails (as on a read-only card).
     FailRemove,
+    /// Removing something made at the destination fails (as on a share that drops, implies [`Fault::Corrupt`]'s
+    /// verification failure when a copy is made).
+    FailCleanup,
     /// Syncing the destination's folder to disk fails.
     FailDirSync,
     /// Each copy takes a little longer and notes the thread it ran on ([`copy_threads`]), to see
@@ -204,14 +225,11 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
 /// untouched. On failure nothing is left at the destination.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
     on(Side::Dest);
+    #[cfg(test)]
+    lcc_testkit::crash::step(dir);
     create_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
-    };
     let mut dst = None;
-    for i in 0..100_000u32 {
-        let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+    for d in candidates(dir, name) {
         match link_or_copy(src, &d) {
             Ok(()) => {
                 dst = Some(d);
@@ -226,12 +244,26 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
     on(Side::Source);
     // the photo's own sidecars, and the stem one only when it is this file's (a raw's, not its JPEG's: a `{seq}`
     // rename must not give both a copy of one packet), by the rule of `sidecar_owner`
-    let sidecars = crate::sidecar_owner::sidecars_beside(src, false);
+    // (a folder that can't be listed refuses the move: its sidecars would be left behind without a word)
+    let sidecars = match crate::sidecar_owner::sidecars_beside(src, false) {
+        Ok(found) => found,
+        Err(e) => {
+            return Err(with_leftovers(
+                format!("move {}: its sidecars can't be looked for ({e}); the original is kept", src.display()),
+                rollback(&placed),
+            ));
+        }
+    };
     on(Side::Dest);
     for (sc, stem_named) in sidecars {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
-        let sc_dst =
-            if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
+        let sc_dst = if stem_named {
+            placed.dst.with_extension(&sc_ext)
+        } else {
+            let mut whole = placed.dst.clone().into_os_string();
+            whole.push(format!(".{sc_ext}"));
+            PathBuf::from(whole)
+        };
         let r = if sc_dst.exists() {
             match same_bytes(&sc, &sc_dst) {
                 Ok(true) => Ok(false),
@@ -243,10 +275,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
         };
         match r {
             Ok(created) => placed.sidecars.push(PlacedSidecar { src: sc, dst: sc_dst, created, stem: stem_named }),
-            Err(e) => {
-                rollback(&placed);
-                return Err(e);
-            }
+            Err(e) => return Err(with_leftovers(e, rollback(&placed))),
         }
     }
     Ok(placed)
@@ -266,23 +295,17 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
 pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_preview::Hash128>) -> Result<PathBuf, String> {
     on(Side::Dest);
     create_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
-    };
-    for i in 0..100_000u32 {
-        let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+    for d in candidates(dir, name) {
         match copy_verified(src, &d, expect) {
             Ok(()) => {
                 // the copy's contents are on disk; its name in the folder must be too before it counts as imported, or a
                 // crash after the card is wiped could lose it (as for a move, issue #1501)
                 if let Err(e) = sync_dir(dir) {
-                    // best effort: the copy is reported failed either way, and a leftover would only be a duplicate
-                    let _ = fs::remove_file(&d);
-                    return Err(format!(
+                    let why = format!(
                         "copy {}: could not make the copy's folder durable ({e}); nothing was imported from it, the original is untouched",
                         src.display()
-                    ));
+                    );
+                    return Err(with_leftovers(why, remove_made([d.as_path()])));
                 }
                 return Ok(d);
             }
@@ -291,6 +314,33 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
         }
     }
     Err(format!("copy {}: no free name in {}", src.display(), dir.display()))
+}
+
+/// The names `name` may be placed under in `dir`: itself, then `-1`, `-2`… before its extension.
+fn candidates<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    use lcc_catalog::safe_file::{numbered_name, split_extension};
+    let (stem, ext) = split_extension(name);
+    let numbers = u32::try_from(max_names()).unwrap_or(u32::MAX);
+    std::iter::once(dir.join(name)).chain((1..numbers).map(move |i| dir.join(numbered_name(stem, ext, i))))
+}
+
+/// The first of `name`'s [`candidates`] in `dir` that is free both for the file and for its companion (`companion`'s
+/// extension under the same stem): a raw and its JPEG take one number, or the raw would sit beside another photo's
+/// JPEG. `name` when there is none (the placement then says so).
+pub(crate) fn pair_name(dir: &Path, name: &str, companion: &Path) -> String {
+    let ext = companion.extension().map(|e| e.to_string_lossy().into_owned());
+    let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
+    candidates(dir, name)
+        .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .find(|n| {
+            let stem = lcc_catalog::safe_file::split_extension(n).0;
+            let other = match &ext {
+                Some(ext) => format!("{stem}.{ext}"),
+                None => stem.to_string(),
+            };
+            !taken(&dir.join(n)) && !taken(&dir.join(other))
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// Put a raw's companion JPEG (issue #1692) beside a placed raw, under the raw's new name with
@@ -302,30 +352,70 @@ pub(crate) fn place_companion(placed: &mut Placed, src: &Path) -> Result<(), Str
     let stem = placed.dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let dir = placed.dst.parent().map(Path::to_path_buf).unwrap_or_default();
     let c = place(src, &dir, &format!("{stem}{ext}"))?;
-    placed.companions.push(PlacedCompanion { src: c.src, dst: c.dst });
+    placed.companions.push(PlacedCompanion { src: c.src, dst: c.dst, sidecars: c.sidecars });
     Ok(())
 }
 
-/// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
-pub(crate) fn rollback(p: &Placed) {
-    for sc in p.sidecars.iter().filter(|s| s.created) {
-        let _ = fs::remove_file(&sc.dst);
-    }
-    for c in &p.companions {
-        let _ = fs::remove_file(&c.dst);
-    }
-    let _ = fs::remove_file(&p.dst);
+/// Removes files made at the destination; those that are still there, with why.
+fn remove_made<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<(PathBuf, io::Error)> {
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            #[cfg(test)]
+            lcc_testkit::crash::step(p);
+            let r = if injected(Fault::FailCleanup) { Err(io::Error::other("removal failed (injected)")) } else { fs::remove_file(p) };
+            r.err().filter(|e| e.kind() != io::ErrorKind::NotFound).map(|e| (p.to_path_buf(), e))
+        })
+        .collect()
 }
+
+/// `why`, naming what a failed step could not remove from the destination.
+pub(crate) fn with_leftovers(why: String, left: Vec<(PathBuf, io::Error)>) -> String {
+    match left.first() {
+        Some((path, e)) => format!("{why}. {} file(s) made at the destination could not be removed: {} ({e})", left.len(), path.display()),
+        None => why,
+    }
+}
+
+/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). What could not be
+/// removed, for the caller's error ([`with_leftovers`]).
+#[must_use]
+pub(crate) fn rollback(p: &Placed) -> Vec<(PathBuf, io::Error)> {
+    let sidecars = p.sidecars.iter().chain(p.companions.iter().flat_map(|c| &c.sidecars)).filter(|s| s.created).map(|s| s.dst.as_path());
+    remove_made(sidecars.chain(p.companions.iter().map(|c| c.dst.as_path())).chain(std::iter::once(p.dst.as_path())))
+}
+
+/// [`rollback`] where there is no one to tell but the log.
+pub(crate) fn rollback_logged(p: &Placed) {
+    for (path, e) in rollback(p) {
+        log::warn!("import: {} was made at the destination and could not be removed: {e}", path.display());
+    }
+}
+
+/// Why `src` must stay: its copy `dst` is missing or not the same, or one of the two can't be read.
+fn unlike(src: &Path, dst: &Path) -> Option<String> {
+    let regular = |p: &Path| fs::metadata(p).map(|m| m.is_file());
+    let same = match (regular(src), regular(dst)) {
+        (Ok(true), Ok(true)) => same_bytes(src, dst),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Ok(false),
+    };
+    match same {
+        Ok(true) => None,
+        Ok(false) => Some(format!("{} is missing or changed", dst.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(format!("{} is missing or changed", dst.display())),
+        Err(e) => Some(format!("{} can't be compared with the original ({e})", dst.display())),
+    }
+}
+
+/// Once the records pointing at the copies are committed **and saved**: remove the source, when its
 /// destination is still there with the same bytes. Then its sidecars, unless another photo still
-/// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
+/// uses a shared one; then its companions and theirs. `Err` = the source was kept (why), with
+/// everything that goes with it; `Ok` lists what else was kept (path, why).
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     // compare the bytes now: either file may have changed since the copy was verified
-    let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
-    };
-    if !same {
-        return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
+    if let Some(why) = unlike(&p.src, &p.dst) {
+        return Err(format!("{why}: the original is kept"));
     }
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
@@ -335,12 +425,36 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     if let Some(dir) = p.dst.parent() {
         sync_dir(dir).map_err(|e| format!("could not make the copy's folder durable ({e}): the original is kept"))?;
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&p.src);
     fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
     let mut kept = Vec::new();
-    for sc in &p.sidecars {
+    finish_sidecars(&p.sidecars, &mut kept);
+    // the companions move with their raw: their destinations were verified with its, their
+    // sources go once its did (a companion whose copy changed stays at the source, with its sidecars)
+    for c in &p.companions {
+        let path = c.src.to_string_lossy().to_string();
+        if let Some(why) = unlike(&c.src, &c.dst) {
+            kept.push((path, format!("{why}: the companion is kept")));
+            continue;
+        }
+        #[cfg(test)]
+        lcc_testkit::crash::step(&c.src);
+        if let Err(e) = fs::remove_file(&c.src) {
+            kept.push((path, format!("could not remove the companion ({e})")));
+            continue;
+        }
+        finish_sidecars(&c.sidecars, &mut kept);
+    }
+    Ok(kept)
+}
+
+/// Removes the source sidecars of a photo that moved, adding those that stay to `kept`.
+fn finish_sidecars(sidecars: &[PlacedSidecar], kept: &mut Vec<(String, String)>) {
+    for sc in sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
-            kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
+        if let Some(why) = unlike(&sc.src, &sc.dst) {
+            kept.push((path, format!("{why}: the sidecar is kept")));
             continue;
         }
         if sc.stem {
@@ -361,33 +475,24 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
                 Some(None) => {}
             }
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(&sc.src);
         if let Err(e) = fs::remove_file(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
     }
-    // the companions move with their raw: their destinations were verified with its, their
-    // sources go once its did (a companion whose copy changed stays at the source)
-    for c in &p.companions {
-        let path = c.src.to_string_lossy().to_string();
-        if !same_bytes(&c.src, &c.dst).unwrap_or(false) {
-            kept.push((path, format!("{} is missing or changed: the companion is kept", c.dst.display())));
-            continue;
-        }
-        if let Err(e) = fs::remove_file(&c.src) {
-            kept.push((path, format!("could not remove the companion ({e})")));
-        }
-    }
-    Ok(kept)
 }
 
 /// After every photo of an import finished: a stem sidecar its owner left on the card because another photo sharing its
 /// stem was still there (`IMG_1.xmp` while `IMG_1.JPG` waited its turn) goes once none is left, when its copy at the
-/// destination is still the same. Whether it went.
-pub(crate) fn finish_left_stem(sc: &PlacedSidecar) -> bool {
-    if !sc.stem || !sc.src.is_file() || sibling_photo(&sc.src).is_some() || !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
-        return false;
+/// destination is still the same. `Ok`: whether it went; `Err`: it should have and could not be removed.
+pub(crate) fn finish_left_stem(sc: &PlacedSidecar) -> Result<bool, String> {
+    if !sc.stem || !sc.src.is_file() || sibling_photo(&sc.src).is_some() || unlike(&sc.src, &sc.dst).is_some() {
+        return Ok(false);
     }
-    fs::remove_file(&sc.src).is_ok()
+    #[cfg(test)]
+    lcc_testkit::crash::step(&sc.src);
+    fs::remove_file(&sc.src).map(|()| true).map_err(|e| format!("could not remove the sidecar ({e})"))
 }
 
 /// A photo (by extension) still beside a stem-named sidecar, sharing its stem (compared without case). A folder that
@@ -421,7 +526,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 fn create_dir_durable(dir: &Path) -> io::Result<()> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut at = Some(dir);
-    while let Some(d) = at.filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+    // (only a folder known to be missing counts as made here: one that can't be looked at is never removed below)
+    while let Some(d) = at.filter(|d| !d.as_os_str().is_empty() && matches!(d.try_exists(), Ok(false))) {
         missing.push(d);
         at = d.parent();
     }
@@ -443,17 +549,25 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
 /// (`AlreadyExists` when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt) || marked_to_fail(&Source::Path(src));
-    if !force_copy && !is_symlink(src) {
+    let force_copy = injected(Fault::NoLink)
+        || injected(Fault::FailWrite)
+        || injected(Fault::FailCleanup)
+        || injected(Fault::Corrupt)
+        || marked_to_fail(&Source::Path(src));
+    // a hard link of a file only: of a link (or of what can't be looked at) `finish` would remove the only name
+    if !force_copy && fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
         on(Side::Dest);
+        #[cfg(test)]
+        lcc_testkit::crash::step(dst);
         match fs::hard_link(src, dst) {
             Ok(()) => {
-                let (a, b) = (fs::metadata(src)?, fs::metadata(dst)?);
-                if a.len() == b.len() {
-                    return Ok(());
-                }
-                let _ = fs::remove_file(dst);
-                return Err(io::Error::other("the link doesn't match the original"));
+                let checked = fs::metadata(src).and_then(|a| fs::metadata(dst).map(|b| a.len() == b.len()));
+                let why = match checked {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => io::Error::other("the link doesn't match the original"),
+                    Err(e) => e,
+                };
+                return Err(io::Error::other(with_leftovers(why.to_string(), remove_made([dst]))));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             // another volume, or no hard links there (FAT/exFAT cards, some shares): copy
@@ -541,7 +655,11 @@ fn copy_verified_from(
     watch: Option<&CopyWatch>,
 ) -> io::Result<u64> {
     on(Side::Dest);
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let r = (|| {
         check_dst(dst)?;
         on(Side::Source);
@@ -568,9 +686,11 @@ fn copy_verified_from(
         }
         #[cfg(test)]
         held(dst, false);
-        if injected(Fault::Corrupt) {
+        if injected(Fault::Corrupt) || injected(Fault::FailCleanup) {
             out.write_all(b"!")?;
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(dst);
         // (the device writes what the page cache holds: seconds per gigabyte on a slow drive)
         on(Side::Dest);
         crate::memory::while_flushing(|| {
@@ -607,10 +727,10 @@ fn copy_verified_from(
         }
     })();
     drop(out);
-    if r.is_err() {
-        let _ = fs::remove_file(dst);
-    }
-    r
+    r.map_err(|e| {
+        let left = remove_made([dst]);
+        if left.is_empty() { e } else { io::Error::new(e.kind(), with_leftovers(e.to_string(), left)) }
+    })
 }
 
 /// Bytes per write of [`copy_in_chunks`]. `io::copy` from one `File` to another writes 8 KiB at a

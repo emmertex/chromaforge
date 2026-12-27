@@ -10,6 +10,8 @@ pub mod fit;
 pub mod preset;
 pub mod probe;
 pub mod report;
+#[cfg(test)]
+mod testraw;
 pub mod verify;
 
 #[derive(Debug, Clone, PartialEq)]

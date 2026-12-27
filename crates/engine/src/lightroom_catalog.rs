@@ -2209,6 +2209,7 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
     let opts = crate::import::ImportOptions {
         mode: crate::import::ImportMode::Add,
         keep_sidecars: true,
+        import_held_companions: true,
         ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
         ..Default::default()
     };

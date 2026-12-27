@@ -30,6 +30,7 @@ pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -165,7 +166,6 @@ mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
@@ -272,7 +272,6 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
-#[cfg(test)]
 mod tests_context_menus;
 #[cfg(test)]
 mod tests_context_targets;
@@ -346,6 +345,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_example_machine;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
@@ -443,8 +444,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -452,6 +451,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -554,6 +555,8 @@ mod tests_panel_shown;
 mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
@@ -679,6 +682,8 @@ mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_sync_renders;
 #[cfg(test)]
+mod tests_system_language;
+#[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
 mod tests_temp_slider;
@@ -724,6 +729,8 @@ mod tests_vignetting_calibration_ui;
 mod tests_wb_selector;
 #[cfg(test)]
 mod tests_window_config;
+#[cfg(test)]
+mod tests_window_menu;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
@@ -1246,6 +1253,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1901,6 +1910,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -2376,7 +2386,7 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
-            // a command that brought photos in without reading them (Add to My Photos, Import
+            // a command that brought photos in without reading them (Import
             // Alternatives): the background reader reads their originals now, not at the next launch
             if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
                 read_originals::wake(self);
@@ -2536,7 +2546,8 @@ impl LccApp {
                     && id == "catalog.backup"
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
@@ -2564,6 +2575,7 @@ impl LccApp {
                             command: "ml.captions.download".into(),
                             params: serde_json::json!({"acknowledged": true}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2582,6 +2594,7 @@ impl LccApp {
                             command: "app.settings".into(),
                             params: serde_json::json!({"section": "semanticSearch"}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2604,6 +2617,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "autoOrient"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2618,6 +2632,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "semanticSearch"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2838,7 +2853,8 @@ impl LccApp {
     pub fn toast_with_action(&mut self, ctx: &egui::Context, text: impl Into<String>, button: impl Into<String>, command: &str, params: Value) {
         let text = text.into();
         let until = ctx.input(|i| i.time) + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
-        self.ui.toast_action = Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until });
+        self.ui.toast_action =
+            Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until, users_go_back: false });
         ctx.request_repaint();
     }
 
@@ -3531,6 +3547,7 @@ impl LccApp {
             }
             self.perf.was_busy = busy;
             self.last_time = now;
+            self.surface.clock(now);
             self.lap(&mut lap, "logic.frameClock");
             self.drain_control(ctx);
             self.lap(&mut lap, "logic.control");
@@ -4553,7 +4570,6 @@ impl LccApp {
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);

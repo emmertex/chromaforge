@@ -3233,45 +3233,53 @@ impl Session {
     /// Take in the background sidecar writes that finished: a failed one waits for a retry, as a failed write in a
     /// command does. Returns how many were written.
     pub fn poll_sidecar_writes(&mut self) -> usize {
+        // (nothing is recorded in a catalog an internal error left half changed: the results wait for the reopen)
+        if self.catalog.is_suspect() {
+            return 0;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(w) = &self.sidecar_writer else { return 0 };
-            let mut written = 0;
-            for (id, original, result) in w.take_done() {
-                match result {
-                    Ok(crate::sidecar_writer::Written::Wrote { path, bytes, stat, fingerprint }) => {
-                        self.note_sidecar_write(&path, &bytes);
-                        self.unsaved_sidecars.remove(&id);
-                        self.record_written_stamp(id, fingerprint, stat);
-                        written += 1;
-                    }
-                    Ok(crate::sidecar_writer::Written::ChangedOnDisk(path)) => {
-                        self.unsaved_sidecars.remove(&id);
-                        self.mark_xmp_conflict(id, &path.display().to_string());
-                    }
-                    // the original wasn't there: when the photo is still at that path (a share that dropped out, not a
-                    // move or a removal made here) the write waits for a retry, as a write made in the command does
-                    Ok(crate::sidecar_writer::Written::Gone) => {
-                        let same = self
-                            .catalog
-                            .photo(id)
-                            .filter(|p| p.copy_of.is_none())
-                            .and_then(|p| file_path(p))
-                            .is_some_and(|f| Path::new(f) == original);
-                        if same {
-                            self.unsaved_sidecars.insert(id);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("auto-write XMP: {e}");
-                        self.unsaved_sidecars.insert(id);
-                    }
-                }
-            }
-            written
+            let done = w.take_done();
+            self.take_in_sidecar_results(done)
         }
         #[cfg(target_arch = "wasm32")]
         0
+    }
+
+    /// What finished background writes mean for the library ([`Self::poll_sidecar_writes`]). Returns how many were
+    /// written.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_in_sidecar_results(&mut self, done: Vec<crate::sidecar_writer::Done>) -> usize {
+        let mut written = 0;
+        for (id, original, result) in done {
+            match result {
+                Ok(crate::sidecar_writer::Written::Wrote { path, bytes, stat, fingerprint }) => {
+                    self.note_sidecar_write(&path, &bytes);
+                    self.unsaved_sidecars.remove(&id);
+                    self.record_written_stamp(id, fingerprint, stat);
+                    written += 1;
+                }
+                Ok(crate::sidecar_writer::Written::ChangedOnDisk(path)) => {
+                    self.unsaved_sidecars.remove(&id);
+                    self.mark_xmp_conflict(id, &path.display().to_string());
+                }
+                // the original wasn't there: when the photo is still at that path (a share that dropped out, not a
+                // move or a removal made here) the write waits for a retry, as a write made in the command does
+                Ok(crate::sidecar_writer::Written::Gone) => {
+                    let same =
+                        self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p)).is_some_and(|f| Path::new(f) == original);
+                    if same {
+                        self.unsaved_sidecars.insert(id);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("auto-write XMP: {e}");
+                    self.unsaved_sidecars.insert(id);
+                }
+            }
+        }
+        written
     }
 
     /// Wait for the background sidecar writes queued so far (at most 30 s) and take them in: when the library closes
@@ -3314,6 +3322,11 @@ impl Session {
     /// touching the disk for the others); photos that are gone, or with auto-write off, are dropped from the wait.
     /// Returns how many were written.
     pub fn retry_unsaved_sidecars(&mut self) -> usize {
+        // (nothing of a catalog an internal error left half changed is written beside the originals: they wait for the
+        // reopen, which makes them from what is on disk)
+        if self.catalog.is_suspect() {
+            return 0;
+        }
         if !self.xmp.auto_write {
             self.unsaved_sidecars.clear();
             return 0;

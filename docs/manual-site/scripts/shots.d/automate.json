@@ -102,6 +102,7 @@
   },
   {
     "name": "plugin-marketplace-platforms",
+    "base": "plugin-marketplace",
     "layouts": [
       "classic",
       "compact"
