@@ -239,6 +239,16 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
 /// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
+/// The dialogs that keep their size and place across restarts, and the name each is saved under (`cargo xtask windows`
+/// reads this). Any other has what is usual for its kind.
+fn kept(dialog: &Dialog) -> Option<&'static str> {
+    match dialog {
+        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
+        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
+        _ => None,
+    }
+}
+
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
 pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
     use crate::dialog_window::Kind;
@@ -531,11 +541,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
     // The two managers' lists fill the window and never widen it; each keeps its size and place across restarts.
-    let manager = match dlg {
-        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
-        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
-        _ => None,
-    };
+    let manager = kept(&dlg);
     let window_id = window_id(&dlg);
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
