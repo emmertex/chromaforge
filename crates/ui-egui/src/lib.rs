@@ -4372,7 +4372,8 @@ impl LccApp {
             "slow_frame",
             &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
         );
-        let ran = std::mem::take(&mut self.frame_log);
+        // (the frame's log stays as it is for whoever reads it after the frame)
+        let ran = self.frame_log.clone();
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
             self.perf.update_ms,
