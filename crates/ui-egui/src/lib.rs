@@ -1537,7 +1537,7 @@ pub struct LccApp {
     pub enhance: enhance_ui::EnhanceUi,
     /// An import in progress (the import review dialog's batches).
     pub import: Option<import::ImportTask>,
-    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
+    /// The last import's XMP warnings (File ▸ More Imports ▸ Import Report…).
     pub import_report: Option<import_report::Report>,
     /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
     /// ([`torn_notice`]).

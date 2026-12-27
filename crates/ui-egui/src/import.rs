@@ -1705,7 +1705,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
             let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, false);
             app.toast_error(
                 ctx,
-                format!("{} {line} · {}", crate::i18n::tr("Auto Import:"), crate::i18n::tr("File ▸ More Imports ▸ Import Warnings…")),
+                format!("{} {line} · {}", crate::i18n::tr("Auto Import:"), crate::i18n::tr("File ▸ More Imports ▸ Import Report…")),
             );
         } else if task.imported > 0 {
             let msg = if task.camera_roll {
@@ -1721,7 +1721,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.browse {
         if !task.warnings.is_empty() {
             let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, false);
-            app.toast_error(ctx, format!("{line} · {}", crate::i18n::tr("File ▸ More Imports ▸ Import Warnings…")));
+            app.toast_error(ctx, format!("{line} · {}", crate::i18n::tr("File ▸ More Imports ▸ Import Report…")));
         } else if task.failed > 0 || !interrupted.is_empty() {
             let mut msg = if task.failed > 0 {
                 crate::i18n::tr_format!("{} photo{} not readable", task.failed, if task.failed == 1 { "" } else { "s" })

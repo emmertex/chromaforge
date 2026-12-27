@@ -2,8 +2,8 @@
 //! didn't convert (and the files a plug-in's replacement for failed to import), in a window
 //! instead of a toast: a large folder from Lightroom gave one toast
 //! line per photo, thousands of them, gone in eight seconds. The window groups the warnings by reason with counts, selects the photos of a
-//! group, and copies or saves the full list; File ▸ More Imports ▸ Import Warnings… opens it again. An import
-//! from the review also lists here what it skipped as duplicates and restored (window title: Import Report).
+//! group, and copies or saves the full list; File ▸ More Imports ▸ Import Report… opens it again. An import
+//! from the review also lists here what it skipped as duplicates and restored (the window titled Import Report).
 //! Fork-owned.
 
 use crate::dialog_window::HoldWidth as _;
@@ -23,7 +23,7 @@ use crate::widgets::register;
 pub const OPEN: &str = "dialog.importWarnings";
 pub const SAVE: &str = "file.saveImportWarnings";
 
-pub const COMMANDS: &[UiCommand] = &[(OPEN, "Import Warnings…", None, "File>More Imports"), (SAVE, "Save Import Warnings…", None, "")];
+pub const COMMANDS: &[UiCommand] = &[(OPEN, "Import Report…", None, "File>More Imports"), (SAVE, "Save Import Warnings…", None, "")];
 
 /// The last import's warnings, kept until the next import that has any.
 #[derive(Default)]
@@ -311,6 +311,9 @@ pub fn record_import(
         }
     }
     let line = if warnings.is_empty() { String::new() } else { report.summary() };
+    if !warnings.is_empty() {
+        log::warn!("import: {line}");
+    }
     log::info!("import report:\n{}", report.text());
     report.open = true;
     app.import_report = Some(report);
