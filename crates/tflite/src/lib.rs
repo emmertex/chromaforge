@@ -5,6 +5,8 @@
 
 pub mod device;
 mod fb;
+#[doc(hidden)]
+pub mod fixtures;
 pub mod mediapipe;
 pub mod models;
 mod ops;
@@ -977,7 +979,12 @@ impl Model {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::fixtures::{V, flatbuffer, operator_code as code};
     use super::*;
+
+    fn build(root: &[Option<V>]) -> Vec<u8> {
+        flatbuffer(root, &[])
+    }
 
     #[test]
     fn half_floats_convert_exactly() {
@@ -1000,111 +1007,8 @@ pub(crate) mod tests {
         assert!(Model::load(Path::new("/nonexistent/model.tflite")).is_err());
     }
 
-    enum V {
-        U8(u8),
-        I32(i32),
-        U32(u32),
-        Ints(Vec<i32>),
-        Bytes(Vec<u8>),
-        Str(&'static str),
-        T(Vec<Option<V>>),
-        Ts(Vec<Vec<Option<V>>>),
-    }
-
-    struct Writer(Vec<u8>);
-
-    impl Writer {
-        fn align(&mut self) {
-            while !self.0.len().is_multiple_of(4) {
-                self.0.push(0);
-            }
-        }
-
-        fn patch(&mut self, at: usize, target: usize) {
-            self.0[at..at + 4].copy_from_slice(&((target - at) as u32).to_le_bytes());
-        }
-
-        fn table(&mut self, fields: &[Option<V>]) -> usize {
-            self.align();
-            let vt = self.0.len();
-            let n = fields.len();
-            self.0.extend(((4 + 2 * n) as u16).to_le_bytes());
-            self.0.extend(((4 + 4 * n) as u16).to_le_bytes());
-            for (i, f) in fields.iter().enumerate() {
-                self.0.extend((if f.is_some() { 4 + 4 * i as u16 } else { 0 }).to_le_bytes());
-            }
-            self.align();
-            let pos = self.0.len();
-            self.0.extend(((pos - vt) as i32).to_le_bytes());
-            let mut pending = Vec::new();
-            for f in fields {
-                let at = self.0.len();
-                match f {
-                    None => self.0.extend([0; 4]),
-                    Some(V::U8(v)) => self.0.extend([*v, 0, 0, 0]),
-                    Some(V::I32(v)) => self.0.extend(v.to_le_bytes()),
-                    Some(V::U32(v)) => self.0.extend(v.to_le_bytes()),
-                    Some(v) => {
-                        self.0.extend([0; 4]);
-                        pending.push((at, v));
-                    }
-                }
-            }
-            for (at, v) in pending {
-                let target = self.object(v);
-                self.patch(at, target);
-            }
-            pos
-        }
-
-        fn object(&mut self, v: &V) -> usize {
-            self.align();
-            let p = self.0.len();
-            match v {
-                V::Ints(xs) => {
-                    self.0.extend((xs.len() as u32).to_le_bytes());
-                    xs.iter().for_each(|x| self.0.extend(x.to_le_bytes()));
-                }
-                V::Bytes(b) => {
-                    self.0.extend((b.len() as u32).to_le_bytes());
-                    self.0.extend(b);
-                }
-                V::Str(s) => {
-                    self.0.extend((s.len() as u32).to_le_bytes());
-                    self.0.extend(s.as_bytes());
-                    self.0.push(0);
-                }
-                V::T(f) => return self.table(f),
-                V::Ts(ts) => {
-                    self.0.extend((ts.len() as u32).to_le_bytes());
-                    let slots: Vec<usize> = ts
-                        .iter()
-                        .map(|_| {
-                            let at = self.0.len();
-                            self.0.extend([0; 4]);
-                            at
-                        })
-                        .collect();
-                    for (t, at) in ts.iter().zip(slots) {
-                        let target = self.table(t);
-                        self.patch(at, target);
-                    }
-                }
-                _ => panic!("scalars live in tables"),
-            }
-            p
-        }
-    }
-
-    fn build(root: &[Option<V>]) -> Vec<u8> {
-        let mut w = Writer(vec![0; 4]);
-        let r = w.table(root);
-        w.patch(0, r);
-        w.0
-    }
-
     fn tensor(shape: &[i32], dtype: u8, buffer: u32, name: &'static str) -> Vec<Option<V>> {
-        vec![Some(V::Ints(shape.to_vec())), Some(V::U8(dtype)), Some(V::U32(buffer)), Some(V::Str(name))]
+        vec![Some(V::Ints(shape.to_vec())), Some(V::U8(dtype)), Some(V::U32(buffer)), Some(V::Str(name.into()))]
     }
 
     /// An operator; `options` is its options table with the union type it declares.
@@ -1138,7 +1042,6 @@ pub(crate) mod tests {
         let w16: Vec<u8> = (0..54).flat_map(|i| half(WEIGHTS[i % 6]).to_le_bytes()).collect();
         let bias: Vec<u8> = [0.5f32, -1.0, 0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
         let shape: Vec<u8> = [1i32, 12].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let code = |c: i32| vec![Some(V::U8(c.min(127) as u8)), None, Some(V::I32(1)), Some(V::I32(c))];
         let graph = vec![
             Some(V::Ts(vec![
                 tensor(&[1, 4, 4, 2], FLOAT32, 0, "input"),
@@ -1164,14 +1067,13 @@ pub(crate) mod tests {
             Some(V::U32(3)),
             Some(V::Ts(vec![code(DEQUANTIZE), code(conv_code), code(RELU), code(RESHAPE)])),
             Some(V::Ts(vec![graph])),
-            Some(V::Str("test")),
+            Some(V::Str("test".into())),
             Some(V::Ts(vec![empty, vec![Some(V::Bytes(w16))], vec![Some(V::Bytes(bias))], vec![Some(V::Bytes(shape))]])),
         ])
     }
 
     /// A model of activations only (RELU then LOGISTIC over a `[1, 4, 4, 2]` input): nothing in it is a convolution.
     pub(crate) fn activations_only_model() -> Vec<u8> {
-        let code = |c: i32| vec![Some(V::U8(c.min(127) as u8)), None, Some(V::I32(1)), Some(V::I32(c))];
         let graph = vec![
             Some(V::Ts(vec![
                 tensor(&[1, 4, 4, 2], FLOAT32, 0, "input"),
@@ -1186,7 +1088,7 @@ pub(crate) mod tests {
             Some(V::U32(3)),
             Some(V::Ts(vec![code(RELU), code(LOGISTIC)])),
             Some(V::Ts(vec![graph])),
-            Some(V::Str("test")),
+            Some(V::Str("test".into())),
             Some(V::Ts(vec![vec![]])),
         ])
     }

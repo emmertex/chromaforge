@@ -943,4 +943,190 @@ mod tests {
         assert!(m.accelerate(Arc::new(Reference::default()), &x, 1e-3, false).is_err());
         assert!(m.accelerator().is_none());
     }
+
+    // One model per kind of layer the lowering takes: each is run on the stand-in device and must give the CPU's
+    // outputs, with every layer lowered (a layer left to the CPU would agree with it for the wrong reason).
+    mod parity {
+        use super::*;
+        use crate::fixtures::{Data, FLOAT32, Operator, Tensor, V, model};
+
+        const ADD: i32 = 0;
+        const CONV_2D: i32 = 3;
+        const DEPTHWISE: i32 = 4;
+        const LOGISTIC: i32 = 14;
+        const MAX_POOL: i32 = 17;
+        const MUL: i32 = 18;
+        const RELU: i32 = 19;
+        const RESHAPE: i32 = 22;
+        const PAD: i32 = 34;
+        const PRELU: i32 = 54;
+
+        /// Signed values with no pattern a transposed index would preserve.
+        fn values(n: usize, step: f32) -> Vec<f32> {
+            (0..n).map(|i| (i as f32 * step + 0.3).sin() * 2.0).collect()
+        }
+
+        fn floats(shape: &[i32], step: f32) -> Tensor {
+            Tensor::floats(shape, &values(shape.iter().product::<i32>() as usize, step))
+        }
+
+        /// Tensor 0 is the `[1, 4, 5, 3]` input; `rest` follow it.
+        fn tensors(rest: Vec<Tensor>) -> Vec<Tensor> {
+            std::iter::once(Tensor::live(&[1, 4, 5, 3])).chain(rest).collect()
+        }
+
+        fn conv_options(stride_w: i32, stride_h: i32, activation: u8) -> Vec<Option<V>> {
+            vec![Some(V::U8(0)), Some(V::I32(stride_w)), Some(V::I32(stride_h)), Some(V::U8(activation))]
+        }
+
+        fn depthwise_options() -> Vec<Option<V>> {
+            vec![Some(V::U8(0)), Some(V::I32(1)), Some(V::I32(1)), None, Some(V::U8(0))]
+        }
+
+        /// A 1x1 convolution that mixes the three channels: it makes the model one the device takes.
+        fn mix(out: i32, weights: i32) -> Operator {
+            Operator::with(CONV_2D, &[0, weights], out, conv_options(1, 1, 0))
+        }
+
+        fn lowered_matches(what: &str, bytes: Vec<u8>) {
+            let m = Model::from_bytes(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let n = m.steps.len();
+            assert_eq!(m.device_steps(), (n, n), "{what}: every layer is lowered");
+            let x = values(60, 0.71);
+            let device = Arc::new(Reference::default());
+            m.accelerate(device.clone(), &x, 1e-5, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let checked = device.runs();
+            let got = m.run(&[&x]).unwrap();
+            assert!(device.runs() > checked && m.accelerator().is_some(), "{what}: the device ran it");
+            agree(&m.run_cpu(&[&x]).unwrap(), &got, 1e-5).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+
+        #[test]
+        fn convolution_and_its_fused_activations() {
+            let weights = || floats(&[2, 3, 2, 3], 0.37);
+            for activation in [0, 1] {
+                let t = tensors(vec![weights(), floats(&[2], 1.9), Tensor::live(&[1, 4, 3, 2])]);
+                let ops = vec![Operator::with(CONV_2D, &[0, 1, 2], 3, conv_options(2, 1, activation))];
+                lowered_matches("conv", model(t, &[0], &[3], ops, &[]));
+            }
+            // a PRELU fused into the convolution
+            let t = tensors(vec![weights(), Tensor::live(&[1, 4, 3, 2]), Tensor::floats(&[1, 1, 2], &[0.5, -0.25]), Tensor::live(&[1, 4, 3, 2])]);
+            let ops = vec![Operator::with(CONV_2D, &[0, 1], 2, conv_options(2, 1, 0)), Operator::new(PRELU, &[2, 3], 4)];
+            let bytes = model(t, &[0], &[4], ops, &[]);
+            assert_eq!(Model::from_bytes(&bytes).unwrap().steps.len(), 1, "the PRELU is fused");
+            lowered_matches("conv with PRELU", bytes);
+        }
+
+        #[test]
+        fn depthwise_with_one_and_two_outputs_per_channel() {
+            for mult in [1, 2] {
+                // an asymmetric kernel, so height and width, and channel and tap, can't stand for each other
+                let t = tensors(vec![floats(&[1, 2, 3, 3 * mult], 0.53), floats(&[3 * mult], 1.1), Tensor::live(&[1, 4, 5, 3 * mult])]);
+                let ops = vec![Operator::with(DEPTHWISE, &[0, 1, 2], 3, depthwise_options())];
+                lowered_matches(&format!("depthwise x{mult}"), model(t, &[0], &[3], ops, &[]));
+            }
+        }
+
+        #[test]
+        fn padding_on_each_side_of_each_axis() {
+            // [before, after] per axis: top differs from left, and channels are padded too
+            for (pads, out) in [
+                ([0, 0, 2, 0, 1, 3, 0, 0], [1, 6, 9, 3]),
+                ([0, 0, 0, 1, 3, 0, 0, 0], [1, 5, 8, 3]),
+                ([0, 0, 0, 0, 0, 0, 1, 2], [1, 4, 5, 6]),
+                ([0, 0, 1, 0, 2, 1, 2, 0], [1, 5, 8, 5]),
+            ] {
+                let t = tensors(vec![floats(&[3, 1, 1, 3], 0.9), Tensor::live(&[1, 4, 5, 3]), Tensor::ints(&[4, 2], &pads), Tensor::live(&out)]);
+                let ops = vec![mix(2, 1), Operator::new(PAD, &[2, 3], 4)];
+                lowered_matches(&format!("pad {pads:?}"), model(t, &[0], &[4], ops, &[]));
+            }
+        }
+
+        #[test]
+        fn max_pooling_with_a_rectangular_filter_and_stride() {
+            for activation in [0, 1] {
+                // VALID, stride 2 across and 1 down, a filter 3 wide and 2 high
+                let options = vec![Some(V::U8(1)), Some(V::I32(2)), Some(V::I32(1)), Some(V::I32(3)), Some(V::I32(2)), Some(V::U8(activation))];
+                let t = tensors(vec![floats(&[3, 1, 1, 3], 0.9), Tensor::live(&[1, 4, 5, 3]), Tensor::live(&[1, 3, 2, 3])]);
+                let ops = vec![mix(2, 1), Operator::with(MAX_POOL, &[2], 3, options)];
+                lowered_matches("max pool", model(t, &[0], &[3], ops, &[]));
+            }
+        }
+
+        #[test]
+        fn logistic_and_relu_on_their_own() {
+            // the convolution's output is read twice, so the RELU stays a layer of its own
+            let t = tensors(vec![
+                floats(&[3, 1, 1, 3], 0.9),
+                Tensor::live(&[1, 4, 5, 3]),
+                Tensor::live(&[1, 4, 5, 3]),
+                Tensor::live(&[1, 4, 5, 3]),
+                Tensor::live(&[1, 4, 5, 3]),
+            ]);
+            let ops = vec![mix(2, 1), Operator::new(RELU, &[2], 3), Operator::new(ADD, &[3, 2], 4), Operator::new(LOGISTIC, &[4], 5)];
+            let bytes = model(t, &[0], &[5], ops, &[]);
+            assert_eq!(Model::from_bytes(&bytes).unwrap().steps.len(), 4);
+            lowered_matches("relu and logistic", bytes);
+        }
+
+        #[test]
+        fn addition_and_multiplication_with_broadcasting() {
+            for code in [ADD, MUL] {
+                // two computed operands
+                let t = tensors(vec![
+                    floats(&[3, 1, 1, 3], 0.9),
+                    Tensor::live(&[1, 4, 5, 3]),
+                    floats(&[3, 1, 1, 3], 2.3),
+                    Tensor::live(&[1, 4, 5, 3]),
+                    Tensor::live(&[1, 4, 5, 3]),
+                ]);
+                let ops = vec![mix(2, 1), mix(4, 3), Operator::new(code, &[2, 4], 5)];
+                lowered_matches(&format!("{code}: two values"), model(t, &[0], &[5], ops, &[]));
+                // a constant along one axis, on either side
+                for shape in [[1, 1, 1, 3], [1, 4, 1, 1], [1, 1, 5, 1]] {
+                    for constant_first in [false, true] {
+                        let t =
+                            tensors(vec![floats(&[3, 1, 1, 3], 0.9), Tensor::live(&[1, 4, 5, 3]), floats(&shape, 1.7), Tensor::live(&[1, 4, 5, 3])]);
+                        let ins = if constant_first { [3, 2] } else { [2, 3] };
+                        let ops = vec![mix(2, 1), Operator::new(code, &ins, 4)];
+                        lowered_matches(&format!("{code}: {shape:?}"), model(t, &[0], &[4], ops, &[]));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prelu_of_its_own_with_one_slope_or_one_per_channel() {
+            // after a padding, which takes no fused activation
+            for alpha in [vec![0.5, -0.25, 2.0], vec![-0.75]] {
+                let t = tensors(vec![
+                    floats(&[3, 1, 1, 3], 0.9),
+                    Tensor::live(&[1, 4, 5, 3]),
+                    Tensor::ints(&[4, 2], &[0, 0, 1, 0, 0, 0, 0, 0]),
+                    Tensor::live(&[1, 5, 5, 3]),
+                    Tensor::floats(&[alpha.len() as i32], &alpha),
+                    Tensor::live(&[1, 5, 5, 3]),
+                ]);
+                let ops = vec![mix(2, 1), Operator::new(PAD, &[2, 3], 4), Operator::new(PRELU, &[4, 5], 6)];
+                let bytes = model(t, &[0], &[6], ops, &[]);
+                assert_eq!(Model::from_bytes(&bytes).unwrap().steps.len(), 3);
+                lowered_matches(&format!("prelu {alpha:?}"), bytes);
+            }
+        }
+
+        #[test]
+        fn a_reshape_of_the_same_layout_and_the_layers_left_to_the_cpu() {
+            let t = tensors(vec![floats(&[3, 1, 1, 3], 0.9), Tensor::live(&[1, 4, 5, 3]), Tensor::new(&[4, 5, 3], FLOAT32, Data::Live)]);
+            let ops = vec![mix(2, 1), Operator::new(RESHAPE, &[2], 3)];
+            lowered_matches("reshape", model(t, &[0], &[3], ops, &[]));
+            // RELU6 has no device form: the CPU finishes from the values the device hands over
+            let t = tensors(vec![floats(&[3, 1, 1, 3], 0.9), Tensor::live(&[1, 4, 5, 3]), Tensor::live(&[1, 4, 5, 3]), Tensor::live(&[1, 4, 5, 3])]);
+            let ops = vec![mix(2, 1), Operator::new(LOGISTIC, &[2], 3), Operator::new(21, &[3], 4)];
+            let m = Model::from_bytes(&model(t, &[0], &[4, 2], ops, &[])).unwrap();
+            assert_eq!(m.device_steps(), (2, 3));
+            let x = values(60, 0.71);
+            m.accelerate(Arc::new(Reference::default()), &x, 1e-5, false).unwrap();
+            agree(&m.run_cpu(&[&x]).unwrap(), &m.run(&[&x]).unwrap(), 1e-5).unwrap();
+        }
+    }
 }
