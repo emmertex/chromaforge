@@ -2,7 +2,8 @@
 //! didn't convert (and the files a plug-in's replacement for failed to import), in a window
 //! instead of a toast: a large folder from Lightroom gave one toast
 //! line per photo, thousands of them, gone in eight seconds. The window groups the warnings by reason with counts, selects the photos of a
-//! group, and copies or saves the full list; File ▸ More Imports ▸ Import Warnings… opens it again.
+//! group, and copies or saves the full list; File ▸ More Imports ▸ Import Warnings… opens it again. An import
+//! from the review also lists here what it skipped as duplicates and restored (window title: Import Report).
 //! Fork-owned.
 
 use crate::dialog_window::HoldWidth as _;
@@ -388,13 +389,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let mut chosen: Option<Vec<u64>> = None;
     let (mut copy, mut save, mut close) = (false, false, false);
     let mut closed = false;
-    let shown = egui::Window::new(tr("Import Warnings"))
+    let shown = egui::Window::new(tr("Import Report"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .held(crate::dialog_window::Kind::Content, id, 560.0)
         .show(ctx, |ui| {
-            closed = crate::dialog_frame::card_header(ui, tr("Import Warnings"), Some("import-warnings:close"));
+            closed = crate::dialog_frame::card_header(ui, tr("Import Report"), Some("import-warnings:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
             ui.add(egui::Label::new(RichText::new(report.intro()).color(t.text_label)).wrap());
             ui.add_space(6.0);

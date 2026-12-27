@@ -98,13 +98,12 @@ fn a_confirmed_duplicate_is_unticked_and_marked() {
     let d = review(&h).unwrap();
     let by_name: Vec<_> = d.candidates.iter().zip(&d.checked).map(|(c, on)| (c.name.as_str(), c.duplicate.as_deref(), *on)).collect();
     assert_eq!(by_name, [("a-copy.png", Some("content"), false), ("c.png", None, true)]);
-    // the import is never handed the unticked duplicate, and its report lists it all the same
+    // already marked before Import was pressed: not handed to the import, and no report for it
     let d = d.clone();
     crate::import::start(&mut h.app, &d).unwrap();
     h.app.ui.dialog = None;
     assert!(h.step_until(T, |h| h.app.import.is_none()));
-    let report = h.app.import_report.as_ref().expect("a report lists what was skipped");
-    assert_eq!(report.groups.iter().map(|g| (g.kind, g.photos.len())).collect::<Vec<_>>(), [(crate::import_report::Kind::Duplicate, 1)]);
+    assert!(h.app.import_report.is_none(), "no report");
 }
 
 /// Another library opened while the check runs: nothing of it reaches the new one.
