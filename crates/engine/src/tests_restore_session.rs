@@ -308,6 +308,7 @@ fn nothing_read_before_a_restore_is_written_over_what_it_restored() {
 #[test]
 fn plug_in_values_of_discarded_photos_are_set_aside_and_an_undo_brings_them_back() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
     let (src, _lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-plugin-values");
     let newest = s.catalog.photos().map(|p| p.id.0).max().unwrap();
     let plugins = src.join("plug-ins");
@@ -335,6 +336,7 @@ fn plug_in_values_of_discarded_photos_are_set_aside_and_an_undo_brings_them_back
 #[test]
 fn finishing_a_stopped_restore_sets_the_plug_in_values_aside_once() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
     let (src, lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-plugin-finish");
     let newest = s.catalog.photos().map(|p| p.id.0).max().unwrap();
     let library = s.plugin_library().to_string();
@@ -417,6 +419,7 @@ impl PluginValues {
 #[test]
 fn opening_a_restored_library_moves_no_plug_in_values() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
     let mut p = PluginValues::new("rsess-plugin-open");
     let before = crate::cmd::plugins::swap_manager_for_test(p.manager());
     let restored = p.s.restore_library(&p.made, &CopyControl::NONE).map(|_| ());
@@ -445,6 +448,7 @@ fn opening_a_restored_library_moves_no_plug_in_values() {
 #[test]
 fn a_stale_head_record_sets_no_value_of_a_restored_photo_aside() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
     for stopped in [false, true] {
         let (src, lib, mut s) = used_library(&format!("rsess-plugin-head-{stopped}"));
         let import = |s: &mut Session, name: &str, shade: u8| {
@@ -513,6 +517,7 @@ fn a_stale_head_record_sets_no_value_of_a_restored_photo_aside() {
 #[test]
 fn an_undo_that_is_completed_by_a_roll_back_brings_the_plug_in_values_back() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
     let mut p = PluginValues::new("rsess-plugin-rollback");
     let before = crate::cmd::plugins::swap_manager_for_test(p.manager());
     let restored = p.s.restore_library(&p.made, &CopyControl::NONE).map(|_| ());
