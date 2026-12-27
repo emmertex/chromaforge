@@ -487,7 +487,7 @@ fn discarding_one_to_one_previews_leaves_no_full_size_copy() {
 }
 
 // (the background writer renames temporary files into place: list the folder only once it is done)
-fn wait_for_preview_writes(s: &Session) {
+pub(crate) fn wait_for_preview_writes(s: &Session) {
     let t = std::time::Instant::now();
     while s.media.rendered.queued_bytes() > 0 {
         assert!(t.elapsed() < std::time::Duration::from_secs(60), "preview writes did not finish");
@@ -576,19 +576,16 @@ fn previews_from_building_viewing_and_editing_are_each_stored_once() {
     s.media.attach_disk_cache(&dir, 1 << 30);
     s.preview_prefs.discard_full = DiscardAfter::Never;
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).take(3).collect();
-    let wait = |s: &Session| {
-        let t = std::time::Instant::now();
-        while s.media.rendered.queued_bytes() > 0 && t.elapsed() < std::time::Duration::from_secs(60) {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    };
     let built = s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 1024, "ids": [ids[0].0], "wait": true})).unwrap();
     assert_eq!(built["done"], json!(1), "{built}");
+    // (the kept thumbnail is written behind the build; `stored_once` changes the files' dates, after which a
+    // late write rightly takes its file for another one and writes a copy)
+    wait_for_preview_writes(&s);
     stored_once(&dir, "building");
     let view = |s: &mut Session, id| {
         assert!(s.thumb_job(id, 256).unwrap().run().rendered.is_ok());
         assert!(s.loupe_job(id, 800, 800, true).unwrap().run().rendered.is_ok());
-        wait(s);
+        wait_for_preview_writes(s);
     };
     view(&mut s, ids[1]);
     stored_once(&dir, "viewing");
