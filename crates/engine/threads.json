@@ -96,7 +96,7 @@
     },
     {
       "file": "apps/cli/src/bench_cull.rs",
-      "thread": "fn run",
+      "thread": "fn load_in_parallel",
       "sort": "infra",
       "reason": "CLI process, no activity stack"
     },
