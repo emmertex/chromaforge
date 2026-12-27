@@ -692,10 +692,15 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads =
-            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { default_worker_threads() };
         Self::with_worker_threads(threads)
     }
+}
+
+/// The render workers this machine and memory budget get: the fewer of the cores' and the budget's, at most
+/// [`MAX_WORKERS`]. [`Renderer::default`] starts this many, and `bench-cull` times thumbnails with as many.
+pub fn default_worker_threads() -> usize {
+    JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers).clamp(1, MAX_WORKERS)
 }
 
 /// The most render workers whatever the memory. Each holds a photo's worth of float planes while it

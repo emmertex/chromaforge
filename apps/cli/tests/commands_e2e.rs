@@ -119,6 +119,72 @@ fn a_difference_picture_is_never_written_over_a_picture_compared() {
 
 // ---- the bench commands ----------------------------------------------------------------------------------------------
 
+#[test]
+fn a_bench_never_clears_a_folder_it_did_not_make() {
+    let d = scratch("bench-work");
+    let photos = d.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    png(&photos.join("a.png"), 10);
+    let (work, out) = (d.join("work"), d.join("out"));
+    let kept: Vec<_> = [work.join("lib"), work.join("lib-browse"), work.join("lib-add"), work.join("lib-copy"), out.join("work/lib")]
+        .into_iter()
+        .map(|folder| {
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("keep.txt");
+            std::fs::write(&file, "mine").unwrap();
+            file
+        })
+        .collect();
+    let there = |args: &[&str]| {
+        for f in &kept {
+            assert_eq!(std::fs::read_to_string(f).unwrap_or_default(), "mine", "{args:?} removed {f:?}");
+        }
+    };
+    for args in [
+        vec!["bench-tiers", s(&photos), "--work", s(&work), "--out", s(&d.join("out2"))],
+        vec!["bench-tiers", s(&photos), "--out", s(&out)],
+        vec!["bench-cull", s(&photos), "--work", s(&work)],
+    ] {
+        let err = refused(&d, &args);
+        assert!(err.contains("not made by a bench"), "{args:?}: {err}");
+        there(&args);
+    }
+    // each of bench-cull's folders in turn
+    for name in ["lib-add", "lib-copy"] {
+        let w = d.join(format!("work-{name}"));
+        std::fs::create_dir_all(w.join(name)).unwrap();
+        std::fs::write(w.join(name).join("keep.txt"), "mine").unwrap();
+        refused(&d, &["bench-cull", s(&photos), "--work", s(&w)]);
+        assert_eq!(std::fs::read_to_string(w.join(name).join("keep.txt")).unwrap_or_default(), "mine", "{name}");
+    }
+    // a folder a bench made is cleared and used again
+    let own = d.join("own");
+    succeeds(&d, &["bench-cull", s(&photos), "--work", s(&own)]);
+    succeeds(&d, &["bench-cull", s(&photos), "--work", s(&own)]);
+}
+
+#[test]
+fn a_bench_times_only_what_loaded_on_as_many_threads_as_the_app_has() {
+    // (a PNG has no camera preview, so it is one that did not load)
+    let d = scratch("bench-counts");
+    let photos = d.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    png(&photos.join("a.png"), 10);
+    std::fs::write(photos.join("broken.jpg"), b"\xff\xd8not a picture").unwrap();
+    let json_out = d.join("bench.json");
+    succeeds(&d, &["bench-cull", s(&photos), "--n", "0", "--work", s(&d.join("work")), "--json", s(&json_out)]);
+    let v: Value = serde_json::from_slice(&std::fs::read(&json_out).unwrap()).unwrap();
+    assert_eq!(v["threads"], lcc_ui_egui::render::default_worker_threads(), "as many as the app renders with: {v}");
+    let (count, missing) = (v["thumbs"]["count"].as_u64().unwrap(), v["thumbs"]["missing"].as_u64().unwrap());
+    assert_eq!(count + missing, v["browse"]["photos"].as_u64().unwrap(), "{v}");
+    assert!(missing >= 1, "the broken file was timed as a thumbnail: {v}");
+    // the result is never written over one of the photos
+    let before = std::fs::read(photos.join("a.png")).unwrap();
+    let err = refused(&d, &["bench-cull", s(&photos), "--n", "0", "--work", s(&d.join("work")), "--json", s(&photos.join("a.png"))]);
+    assert!(err.contains("would replace"), "{err}");
+    assert_eq!(std::fs::read(photos.join("a.png")).unwrap(), before);
+}
+
 // ---- each command once, on disk --------------------------------------------------------------------------------------
 
 /// A raw whose brightness falls from one side of the frame to the other: not a flat field.
@@ -153,6 +219,31 @@ fn gradient_dng() -> Vec<u8> {
         lens_metadata: Default::default(),
     };
     lcc_raw::write_dng(&raw, &DngWriteOptions::default()).unwrap()
+}
+
+#[test]
+fn bench_tiers_writes_its_numbers_and_renders() {
+    let d = scratch("tiers");
+    let photos = d.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    png(&photos.join("a.png"), 10);
+    png(&photos.join("b.png"), 200);
+    // a photo whose numbers cannot be written (a folder is where its picture goes): it fails, the others are kept
+    png(&photos.join("c.png"), 90);
+    let out = d.join("out");
+    std::fs::create_dir_all(out.join("c-t1.ppm")).unwrap();
+    // twice: the second run clears the library the first made
+    for _ in 0..2 {
+        succeeds(&d, &["bench-tiers", s(&photos), "--out", s(&out)]);
+        let v: Value = serde_json::from_slice(&std::fs::read(out.join("tiers.json")).unwrap()).unwrap();
+        assert_eq!((v["summary"]["photos"].as_u64(), v["summary"]["failed"].as_u64()), (Some(2), Some(1)), "{v}");
+        assert_eq!(v["failed"][0]["photo"], "c", "{v}");
+        assert!(out.join("a-t1.ppm").is_file() && out.join("b-t3.ppm").is_file());
+    }
+    for args in [vec!["bench-tiers"], vec!["bench-tiers", s(&photos)], vec!["bench-tiers", "/no/such/folder", "--out", s(&out)]] {
+        refused(&d, &args);
+    }
+    refused(&d, &["bench-tiers", s(&photos), "--out", s(&out), "--files", "x"]);
 }
 
 /// A library with a restore that stopped between setting the old file aside and moving the backup's file in.
