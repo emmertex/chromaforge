@@ -5694,6 +5694,7 @@ dependencies = [
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",
+ "lcc-zipread",
  "log",
  "rayon",
  "serde",

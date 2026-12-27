@@ -91,8 +91,30 @@ pub fn landmarks_match_detection(d: &Detection, lm: &[[f32; 2]]) -> bool {
         && mesh_size <= size * 2.0
 }
 
+/// The anchors [`decode_blazeface`] and [`decode_far`] read.
+pub const BLAZEFACE_ANCHORS: usize = 896;
+pub const FAR_ANCHORS: usize = (FAR_INPUT / 4) * (FAR_INPUT / 4);
+/// The values a BlazeFace regressor gives for each anchor: a box and six keypoints.
+const BOX_VALUES: usize = 16;
+
+fn values(shapes: &[Vec<usize>], output: usize) -> Option<usize> {
+    shapes.get(output)?.iter().try_fold(1usize, |a, &d| a.checked_mul(d))
+}
+
+/// Whether a detector with these output shapes gives what is read for `anchors` anchors: the regressors, then a score
+/// for each. The decoding stops at the end of the shorter one, so a model that gives less would report no face where
+/// there should be an error.
+pub fn detector_outputs_fit(shapes: &[Vec<usize>], anchors: usize) -> bool {
+    values(shapes, 0) == anchors.checked_mul(BOX_VALUES) && values(shapes, 1) == Some(anchors)
+}
+
+/// Whether a landmark model with these output shapes gives [`MESH_POINTS`] points of three values and a presence score.
+pub fn mesh_outputs_fit(shapes: &[Vec<usize>]) -> bool {
+    values(shapes, 0) == Some(MESH_POINTS * 3) && values(shapes, 1).is_some_and(|n| n > 0)
+}
+
 pub fn blazeface_anchors() -> Vec<[f32; 2]> {
-    let mut out = Vec::with_capacity(896);
+    let mut out = Vec::with_capacity(BLAZEFACE_ANCHORS);
     for (grid, per) in [(16usize, 2usize), (8, 6)] {
         for y in 0..grid {
             for x in 0..grid {
