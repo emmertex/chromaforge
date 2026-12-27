@@ -84,7 +84,8 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     };
     let given = [("--connect", connect), ("--no-open", no_open)]
         .into_iter()
-        .filter_map(|(flag, given)| given.then(|| flag.to_string()))
+        .filter(|(_, given)| *given)
+        .map(|(flag, _)| flag.to_string())
         .chain(params.keys().map(|key| format!("--{key}")));
     for flag in given {
         if !takes.contains(&flag.as_str()) {
