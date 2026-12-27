@@ -25,7 +25,7 @@ const MANIFEST: &str = r#"{
   "hooks": {"beforeImport": true, "afterImport": true, "job": true},
   "metadataFields": [{"key": "convertedFrom", "label": "Converted from", "type": "text", "readOnly": true}],
   "commands": [
-    {"id": "inbox", "label": "Import Inbox…",
+    {"id": "inbox", "label": "Import Inbox…", "dialogKeeps": "fixed",
      "dialog": [{"key": "mode", "label": "Import by", "type": "choice", "options": ["copy", "add"], "default": "copy"}]}
   ]
 }"#;

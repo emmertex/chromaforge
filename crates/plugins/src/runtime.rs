@@ -615,5 +615,6 @@ fn placeholder_manifest() -> Manifest {
         about: Default::default(),
         update_url: None,
         dropped: Vec::new(),
+        advice: Vec::new(),
     }
 }

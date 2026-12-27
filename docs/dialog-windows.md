@@ -21,7 +21,8 @@ window.held(Kind::Content, id, width).keeps(Keeps::AcrossRestarts, "presetsManag
 ```
 
 A question stays `Fixed` whatever it names. Settings, the Presets Manager, the Profile Manager, the floating Histogram and
-the detached Masks list are `AcrossRestarts`. No window remembers a size or a place with code of its own.
+the detached Masks list are `AcrossRestarts`. A plug-in's dialog has the one its manifest names
+([`plugins.md`](plugins.md): `dialogKeeps`), or `UntilQuit`. No window remembers a size or a place with code of its own.
 
 What is remembered is what the user gave, as they left it; it is fitted to the screen each time it is used. A saved value
 that is no size or no place is as if it weren't there. **Window ▸ Panels ▸ Reset Window Sizes and Positions**
@@ -245,7 +246,7 @@ a window whose size is kept *across restarts* keeps its place as long.
 | Plug-in Manager | content | both | 850 × 640 | 650 × 420 | until quit | the middle | until quit | yes |
 | Allow Permission (a plug-in's permission question) | question | no | 420 | – | – | the middle | while open | yes |
 | Install Plug-in | question | no | 420 | – | – | the middle | while open | yes |
-| A plug-in's own window | form | both | 420 | 280 × 160 | until quit | the middle | until quit | yes |
+| A plug-in's own window | form | both | 420 | 280 × 160 | as the plug-in names, or until quit | the middle | until quit | yes |
 | Update (a plug-in update's question) | question | no | 380 | – | – | the middle | while open | no |
 | Live View | palette | both | 520 | – | until quit | the top left, beside other palettes | until quit | no |
 | Tethered Capture Settings | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
@@ -290,7 +291,8 @@ on any other. `held(…)` does it, in `place` and `note_place` of `dialog_window
 - A phone's sheet (the app under 600 points wide) is fixed to the bottom of the screen and can't be moved
   (`HeldWindow::sheet`).
 
-A plug-in's own window is a form, and its permission and install windows are questions, so they follow the same rule.
+A plug-in's own window is a form unless its manifest names it `fixed`, which opens in the middle each time. Its permission
+and install windows are questions, so they follow the same rule.
 
 ## Where a window may be
 

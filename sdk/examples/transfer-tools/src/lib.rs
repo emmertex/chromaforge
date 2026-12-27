@@ -32,12 +32,12 @@ const MANIFEST: &str = r#"{
   ],
   "commands": [
     {"id": "send", "label": "Send to Server", "menu": "HTTP"},
-    {"id": "fetch", "label": "Fetch from Server…", "menu": "HTTP",
+    {"id": "fetch", "label": "Fetch from Server…", "menu": "HTTP", "dialogKeeps": "fixed",
      "dialog": [{"key": "name", "label": "File name on the server", "type": "text", "default": ""}]},
     {"id": "status", "label": "Server Status", "menu": "HTTP"},
     {"id": "sftpCheck", "label": "Check SFTP Server", "menu": "SFTP"},
     {"id": "backup", "label": "Back Up over SFTP", "menu": "SFTP", "job": true},
-    {"id": "restore", "label": "Restore from SFTP…", "menu": "SFTP",
+    {"id": "restore", "label": "Restore from SFTP…", "menu": "SFTP", "dialogKeeps": "fixed",
      "dialog": [{"key": "name", "label": "File name in the remote folder", "type": "text", "default": ""}]},
     {"id": "printers", "label": "List Printers", "menu": "Print"},
     {"id": "print", "label": "Print Selected JPEGs", "menu": "Print"}

@@ -153,7 +153,7 @@
     { "name": "Plug-in Manager", "file": "src/panels/plugins.rs", "function": "show", "kind": "modal", "id": ["plugin-manager"], "content": "content", "width": 850, "opens": "850 × 640", "least": "650 × 420" },
     { "name": "Allow Permission (a plug-in's permission question)", "file": "src/panels/plugins.rs", "function": "ask_ui", "kind": "modal", "id": ["plugin-manager", "ask"], "survey": "a plug-in's permission question", "content": "question", "width": 420 },
     { "name": "Install Plug-in", "file": "src/panels/plugins.rs", "function": "approval_ui", "kind": "modal", "id": ["plugin-manager", "approve"], "content": "question", "width": 420 },
-    { "name": "A plug-in's own window", "file": "src/panels/plugins.rs", "function": "dialog_ui", "kind": "modal", "id": ["plugin-manager", "dialog"], "content": "form", "width": 420 },
+    { "name": "A plug-in's own window", "file": "src/panels/plugins.rs", "function": "dialog_ui", "kind": "modal", "id": ["plugin-manager", "dialog"], "content": "form", "width": 420, "kept": "as the plug-in names, or until quit" },
     { "name": "Update (a plug-in update's question)", "file": "src/panels/plugins.rs", "function": "update_ask_ui", "kind": "modal", "id": ["plugin-manager", "update-ask"], "survey": "a plug-in update's question", "content": "question", "width": 380, "scrolls": false },
     {
       "name": "Live View", "file": "src/panels/tether_bar.rs", "function": "live_view", "kind": "exception", "id": ["tether-live-window"], "content": "palette", "at": "the top left, beside other palettes", "resizable": "both", "opens": "520", "scrolls": false,
