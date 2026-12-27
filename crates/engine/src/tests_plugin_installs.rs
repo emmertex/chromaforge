@@ -353,6 +353,54 @@ fn a_filter_update_replaces_a_module_copied_in_under_another_name() {
     assert_eq!(loaded.as_deref(), Some("2.0"), "the next start loads the update");
 }
 
+/// Installing a filter never writes over another module: not one of another id sitting at `<id>.wasm`, a filter or
+/// a plug-in, and (on a case-insensitive disk) not one whose name differs only in case. The installed filter's own
+/// file under another case is kept, not removed after it was written.
+#[test]
+fn a_filter_install_never_replaces_another_module() {
+    let dir = folder("occupied");
+    let limits = lcc_filters::Limits::default();
+    let write = |id: &str, version: &str, installed: Option<&lcc_filters::Filter>| {
+        let bytes = filter_bytes(id, version);
+        let filter = lcc_filters::Filter::load(&bytes, limits.clone()).unwrap();
+        crate::filter_plugins::write_into(&dir, filter, &bytes, installed).map(|_| bytes)
+    };
+
+    // another filter, and a plug-in, at the very name
+    let taken = dir.join("test.installs.taken.wasm");
+    for occupant in [
+        filter_bytes("test.installs.occupant", "1.0"),
+        std::fs::read(module_file("occupant-plugin", &json!({"id": "test.installs.occupant", "name": "Occupant", "version": "1.0.0"}))).unwrap(),
+    ] {
+        std::fs::write(&taken, &occupant).unwrap();
+        let e = write("test.installs.taken", "1.0", None).unwrap_err();
+        assert!(e.contains("test.installs.occupant") && e.contains("test.installs.taken.wasm"), "{e}");
+        assert_eq!(std::fs::read(&taken).unwrap(), occupant, "left as it was");
+    }
+    // what is no module is replaced
+    std::fs::write(&taken, b"not a module").unwrap();
+    write("test.installs.taken", "1.0", None).unwrap();
+
+    // ids that differ only in case share a file on a case-insensitive disk
+    let lower = write("test.installs.case", "1.0", None).unwrap();
+    std::fs::write(dir.join("probe"), b"").unwrap();
+    let folds = dir.join("PROBE").exists();
+    let upper = write("test.installs.CASE", "1.0", None);
+    assert_eq!(upper.is_err(), folds, "{upper:?}");
+    assert_eq!(std::fs::read(dir.join("test.installs.case.wasm")).unwrap(), lower, "the first one is untouched");
+
+    // the installed filter's file, named in another case
+    let id = "test.installs.recased";
+    let copied = dir.join("Test.Installs.Recased.wasm");
+    std::fs::write(&copied, filter_bytes(id, "1.0")).unwrap();
+    let installed = lcc_filters::Filter::load(&filter_bytes(id, "1.0"), limits.clone()).unwrap().with_source(copied.display().to_string());
+    let new = write(id, "2.0", Some(&installed)).unwrap();
+    assert_eq!(std::fs::read(dir.join(format!("{id}.wasm"))).ok(), Some(new), "the update is there");
+    let names: Vec<String> = std::fs::read_dir(&*dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("test.installs.recased.wasm")).count(), 1, "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plug-in module that failed to load still holds its id: a filter with that id is refused,
 /// so removing the plug-in's file never takes the filter's id with it.
 #[test]
