@@ -10,6 +10,7 @@ use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced, guarded
 use wasmi::{Engine, Instance, Linker, Memory, Module, Store, StoreLimits, TypedFunc, WasmParams, WasmResults};
 
 use crate::manifest::Manifest;
+use crate::sniff::{EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_FILTER, EXPORT_MANIFEST};
 use crate::{Error, Result};
 
 /// The filter ABI version this host implements (`pc_abi_version` must return it).
@@ -184,12 +185,12 @@ impl Filter {
         let mut live = p.instantiate(&deadline)?;
         #[cfg(test)]
         tests_load_panic::maybe_panic();
-        let version: TypedFunc<(), i32> = live.func("pc_abi_version")?;
+        let version: TypedFunc<(), i32> = live.func(EXPORT_ABI_VERSION)?;
         let v = p.call(&mut live, &version, (), p.limits.fuel_base, &deadline)?;
         if v != ABI_VERSION {
             return Err(Error::Abi(format!("pc_abi_version returned {v}; this host implements version {ABI_VERSION}")));
         }
-        let manifest: TypedFunc<(), i64> = live.func("pc_manifest")?;
+        let manifest: TypedFunc<(), i64> = live.func(EXPORT_MANIFEST)?;
         let packed = p.call(&mut live, &manifest, (), p.limits.fuel_base, &deadline)? as u64;
         let (ptr, len) = ((packed & 0xffff_ffff) as usize, (packed >> 32) as usize);
         if len > crate::manifest::MAX_MANIFEST_BYTES {
@@ -200,8 +201,8 @@ impl Filter {
         p.manifest = Manifest::parse(text)?;
         p.manifest_json = String::from_utf8_lossy(text).into_owned();
         // the other exports must exist with the right types
-        live.func::<i32, i32>("pc_alloc")?;
-        live.func::<FilterArgs, i32>("pc_filter")?;
+        live.func::<i32, i32>(EXPORT_ALLOC)?;
+        live.func::<FilterArgs, i32>(EXPORT_FILTER)?;
         p.analyze = match live.instance.get_export(&live.store, "pc_analyze") {
             None => false,
             Some(_) => {
@@ -301,7 +302,7 @@ impl Filter {
         deadline: &Deadline<'_>,
     ) -> Result<()> {
         let (mut live, ptr, end, args) = self.stage_call(data, w, h, channels, format, params, deadline)?;
-        let filter: TypedFunc<FilterArgs, i32> = live.func("pc_filter")?;
+        let filter: TypedFunc<FilterArgs, i32> = live.func(EXPORT_FILTER)?;
         let fuel = self.limits.fuel_base.saturating_add((data.len() as u64).saturating_mul(self.limits.fuel_per_sample));
         let rc = self.call(&mut live, &filter, args, fuel, deadline)?;
         if rc != 0 {
@@ -409,7 +410,7 @@ impl Filter {
             return Err(Error::Limit("memory budget (band too large)".into()));
         }
         let mut live = self.instantiate(deadline)?;
-        let alloc: TypedFunc<i32, i32> = live.func("pc_alloc")?;
+        let alloc: TypedFunc<i32, i32> = live.func(EXPORT_ALLOC)?;
         let ptr = self.call(&mut live, &alloc, bytes.max(1) as i32, self.limits.fuel_base, deadline)? as u32 as usize;
         let pptr = self.call(&mut live, &alloc, params.len().max(1) as i32, self.limits.fuel_base, deadline)? as u32 as usize;
         if ptr == 0 || pptr == 0 {

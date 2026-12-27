@@ -359,6 +359,21 @@ fn only_abi_version_one_loads() {
     }
 }
 
+/// What the sniff looks for and what a load requires are the same four exports.
+#[test]
+fn every_export_the_sniff_looks_for_is_one_a_load_requires() {
+    let whole = ok_module(INVERT);
+    assert!(is_filter_module(&whole) && Filter::load(&whole, Limits::default()).is_ok());
+    for name in ["pc_abi_version", "pc_manifest", "pc_alloc", "pc_filter"] {
+        // the same module with that one export under another name
+        let at = whole.windows(name.len()).position(|w| w == name.as_bytes()).unwrap_or_else(|| panic!("{name}"));
+        let mut without = whole.clone();
+        without[at] = b'x';
+        assert!(!is_filter_module(&without), "{name}");
+        assert!(Filter::load(&without, Limits::default()).is_err(), "{name}");
+    }
+}
+
 #[test]
 fn sniff_recognises_filter_modules() {
     assert!(is_filter_module(&ok_module(INVERT)));
