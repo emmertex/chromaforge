@@ -17,7 +17,7 @@ pub use manifest::{
     analysis_status,
 };
 pub use registry::{FolderReport, Registry};
-pub use runtime::{ABI_VERSION, Filter, Limits};
+pub use runtime::{ABI_VERSION, Filter, Limits, MAX_ANALYSIS_BYTES};
 pub use sniff::is_filter_module;
 
 /// A filter failure; every module misbehaviour ends here, never in a panic.

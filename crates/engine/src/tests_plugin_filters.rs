@@ -656,3 +656,43 @@ fn an_updated_or_removed_filter_is_not_answered_by_a_kept_picture() {
     assert_eq!(key(&mut s, photo), inverted_key, "the same build again finds its pictures");
     s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
 }
+
+/// A module whose `pc_analyze` answers `{"a":[1e5,…]}` with `count` numbers: 4 bytes each as written, 9 once read and
+/// written again.
+fn growing_analysis_module(id: &str, count: usize) -> Vec<u8> {
+    let manifest = format!(r#"{{"id":"{id}","name":"Grows","kind":"filter"}}"#);
+    let json = format!(r#"{{"a":[{}]}}"#, vec!["1e5"; count].join(","));
+    module(&manifest, Some(&json))
+}
+
+/// A measurement the sidecar reader would refuse is not stored (the entry would be lost when the sidecar is read).
+#[test]
+fn a_measurement_too_long_for_a_sidecar_is_refused_not_stored() {
+    use crate::cmd::plugin_filters::{stack_from_xmp, to_xmp};
+    for (count, fits) in [(7_000, true), (12_000, false)] {
+        let mut s = Session::with_demo();
+        let id = format!("test.engine.grows{count}");
+        install_bytes(&mut s, &id, &growing_analysis_module(&id, count));
+        let uid = s.execute("develop.pluginFilter.add", &json!({"plugin": id})).unwrap()["uid"].as_u64().unwrap();
+        let r = s.execute("develop.pluginFilter.analyze", &json!({"uid": uid, "wait": true}));
+        let stack = s.develop_of(s.active().unwrap()).unwrap().plugin_filters.clone();
+        assert_eq!(stack[0].analysis.is_some(), fits, "{count}");
+        match r {
+            Ok(_) => assert!(fits),
+            Err(e) => assert!(!fits && e.to_string().contains("bytes of JSON"), "{e}"),
+        }
+        // and what is stored survives the sidecar
+        let back = stack_from_xmp(&[to_xmp(&stack[0])]);
+        assert_eq!(back.len(), 1, "{count}: the entry is kept");
+        assert_eq!(back[0].analysis, stack[0].analysis);
+
+        // the same from a background measurement: said, not stored
+        s.execute("develop.pluginFilter.setAnalysis", &json!({"uid": uid, "analysis": null})).unwrap();
+        s.execute("develop.pluginFilter.analyze", &json!({"uid": uid})).unwrap();
+        pump_until_idle(&mut s);
+        let photo = s.active().unwrap();
+        assert_eq!(s.develop_of(photo).unwrap().plugin_filters[0].analysis.is_some(), fits, "{count}");
+        assert_eq!(s.plugin_analyze_error(photo, uid as u32).is_some(), !fits, "{count}");
+        s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    }
+}
