@@ -197,7 +197,7 @@ USAGE:
   {cli} calibrate-lightroom add FILE [--repo DIR] [--contributor NAME] [--lens MODEL] [--replace]
       Developers: validate a contributed calibration, write it to crates/camdb/data/calibrations/ and add its
       assets/ATTRIBUTION.md row (DIR: the repository root, default .). A calibration already there for the
-      same camera, lens and editor is kept unless --replace.
+      same camera, lens and editor is kept unless --replace, as is a file there that does not read as one.
   {cli} calibrate-lightroom list
       The calibrations built into this binary, with their looks and held-out colour error.
   {cli} calibrate-lightroom verify --raws DIR… --exports DIR… [--report DIR] [--json] [--size N] [--max N]
@@ -471,11 +471,17 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
 /// parents made the old recursive walk re-read the same folders exponentially often before its depth limit cut it
 /// off (upstream #3643).
 fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let is_raw = |p: &Path| {
+    let by_extension = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| lcc_engine::camera_profiles::CALIBRATION_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
+    raws_under("calibrate", path, by_extension, out);
+}
+
+/// `path` if it is a raw, else the raws below it: the walk of both calibration commands (`is_raw` says what each
+/// takes as one).
+fn raws_under(command: &str, path: &Path, is_raw: impl Fn(&Path) -> bool, out: &mut Vec<std::path::PathBuf>) {
     if path.is_file() {
         if is_raw(path) {
             out.push(path.to_path_buf());
@@ -489,11 +495,11 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         path,
         None,
         lcc_engine::walk::Limits::default(),
-        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| !nas_metadata(p) && p.is_file() && is_raw(p),
         |p| !nas_metadata(p),
     );
     if walked.truncated {
-        eprintln!("calibrate: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
+        eprintln!("{command}: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
     }
     out.extend(walked.files);
 }
@@ -1839,6 +1845,9 @@ mod raw_formats_tests {
 mod raw_files_tests {
     use super::raw_files;
 
+    /// Both calibration commands' walks.
+    type Walk = fn(&std::path::Path, &mut Vec<std::path::PathBuf>);
+
     /// Links back to their own folders are entered once, not once per path that reaches them: a
     /// handful of such links made the old walk list the same folders exponentially often.
     #[test]
@@ -1853,11 +1862,13 @@ mod raw_files_tests {
         for i in 0..8 {
             std::os::unix::fs::symlink(&dir, a.join(format!("up{i}"))).unwrap();
         }
-        let started = std::time::Instant::now();
-        let mut files = Vec::new();
-        raw_files(&dir, &mut files);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "walk took {:?}", started.elapsed());
-        assert_eq!(files, vec![a.join("one.NEF")]);
+        for (name, walk) in [("calibrate", raw_files as Walk), ("calibrate-lightroom", crate::calibrate_lightroom::raws_in)] {
+            let started = std::time::Instant::now();
+            let mut files = Vec::new();
+            walk(&dir, &mut files);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{name}: walk took {:?}", started.elapsed());
+            assert_eq!(files, vec![a.join("one.NEF")], "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
