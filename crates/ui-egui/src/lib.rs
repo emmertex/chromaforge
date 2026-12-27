@@ -98,6 +98,7 @@ pub mod i18n;
 mod i18n_fork;
 pub mod icons;
 pub mod import;
+mod import_check;
 pub mod import_report;
 mod import_screen;
 pub mod import_tab;
@@ -414,6 +415,8 @@ mod tests_i18n_sweep;
 mod tests_immich_ui;
 #[cfg(test)]
 mod tests_import_body_profiles;
+#[cfg(test)]
+mod tests_import_check;
 #[cfg(test)]
 mod tests_import_drives;
 #[cfg(test)]
@@ -1570,6 +1573,8 @@ pub struct LccApp {
     pub(crate) lightroom_result: Option<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
+    /// The import review's background check of its files.
+    pub(crate) import_check: Option<import_check::ImportCheck>,
     /// The library generation the window title and the recent list were last updated for.
     pub shown_library: Option<u64>,
     /// A background export in progress.
@@ -2054,6 +2059,7 @@ impl LccApp {
             onboarding: Default::default(),
             lightroom_result: None,
             review_pending: None,
+            import_check: None,
             shown_library: None,
             export: None,
             export_queue: Default::default(),
@@ -3580,6 +3586,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
+        import_check::poll(self, ctx);
         self.lap(&mut lap, "logic.folderRead");
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);

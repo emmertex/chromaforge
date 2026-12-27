@@ -461,6 +461,7 @@ impl Headless {
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()
+            || crate::import_check::busy(&self.app)
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.folder_poll.task.is_some()
