@@ -322,3 +322,119 @@ fn damaged_kept_windows_cost_nothing_else_in_the_settings() {
     let long: KeptWindows = serde_json::from_value(json!({"x".repeat(5000): {"at": [1, 2]}})).expect("read");
     assert!(long.is_empty());
 }
+
+fn plugin(id: &str, commands: &Value) -> Vec<u8> {
+    let manifest = json!({"id": id, "name": "Window Test", "version": "1.0.0", "commands": commands}).to_string();
+    let src = format!(
+        r#"(module (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 8192) "{{}}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (i64.or (i64.shl (i64.const 2) (i64.const 32)) (i64.const 8192))))"#,
+        m = manifest.replace('"', "\\\""),
+        ml = manifest.len()
+    );
+    wat::parse_str(&src).expect("a module")
+}
+
+#[test]
+fn a_plug_ins_dialog_behaves_as_its_manifest_says() {
+    const ID: &str = "test.uiwindows";
+    let dialog = json!([{"key": "k", "label": "Name", "type": "text"}]);
+    let commands = json!([
+        {"id": "fixed", "label": "One", "dialog": dialog, "dialogKeeps": "fixed"},
+        {"id": "quit", "label": "Two", "dialog": dialog, "dialogKeeps": "untilQuit"},
+        {"id": "restart", "label": "Three", "dialog": dialog, "dialogKeeps": "acrossRestarts"},
+        {"id": "none", "label": "Four", "dialog": dialog},
+        {"id": "odd", "label": "Five", "dialog": dialog, "dialogKeeps": "forever"},
+    ]);
+    let _plugin = crate::tests_plugin_guard::Installed::new(ID, &plugin(ID, &commands));
+    let id = Id::new("plugin-manager").with("dialog");
+    let ask = |h: &mut Headless, command: &str| {
+        run(h, "plugins.runItem", json!({"plugin": ID, "command": command}));
+        rect(h, id)
+    };
+    let cancel = |h: &mut Headless| {
+        let r = h.request("ui.key", json!({"key": "Escape"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..4 {
+            h.step();
+        }
+    };
+    for (command, until_quit, restarts) in
+        [("fixed", false, false), ("quit", true, false), ("restart", true, true), ("none", true, false), ("odd", true, false)]
+    {
+        let mut h = start(UiState::default(), SIZE);
+        let usual = ask(&mut h, command);
+        drag(&mut h, egui::pos2(usual.center().x, usual.top() + 9.0), vec2(-70.0, 20.0));
+        let moved = rect(&h, id);
+        assert!((moved.min - usual.min - vec2(-70.0, 20.0)).length() < 1.5, "{command}: {usual:?} to {moved:?}");
+        drag(&mut h, egui::pos2(moved.right() - 1.0, moved.center().y), vec2(80.0, 0.0));
+        let left = rect(&h, id);
+        assert_eq!(left.width() - moved.width() > 70.0, until_quit, "{command}: only a fixed one can't be made wider");
+        cancel(&mut h);
+        let again = ask(&mut h, command);
+        assert!(same(again, if until_quit { left } else { usual }), "{command}: {usual:?}, left at {left:?}, then {again:?}");
+        assert_eq!(h.app.ui.kept_windows.is_empty(), !restarts, "{command}");
+        let mut h = restart(&h);
+        let again = ask(&mut h, command);
+        assert!(same(again, if restarts { left } else { usual }), "{command}: {left:?}, then after a restart {again:?}");
+    }
+}
+
+#[test]
+fn a_removed_plug_ins_windows_are_forgotten_and_no_others() {
+    const ID: &str = "test.uiwindowsgone";
+    let mut ui = UiState::default();
+    let given = Given { size: None, at: Some(egui::pos2(10.0, 60.0)) };
+    // two plug-ins may use one name; the second was removed while the app wasn't running
+    for name in [plugin_window(ID, "go"), plugin_window("test.neverthere", "go"), "settings".to_string()] {
+        ui.kept_windows.set(&name, given);
+    }
+    let names = |h: &Headless| h.app.ui.kept_windows.0.keys().cloned().collect::<Vec<_>>();
+    let mut h = {
+        let _plugin = crate::tests_plugin_guard::Installed::new(ID, &plugin(ID, &json!([])));
+        let mut h = start(ui, SIZE);
+        for _ in 0..200 {
+            if names(&h).len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        assert_eq!(names(&h), [plugin_window(ID, "go"), "settings".to_string()]);
+        h
+    };
+    // (it doesn't wait for the plug-in manager, which another test may be using)
+    for _ in 0..200 {
+        h.step();
+        if names(&h).len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(names(&h), ["settings"]);
+    assert_eq!(given_at(&h, &plugin_window(ID, "go")), None, "nor is it written back");
+}
+
+fn given_at(h: &Headless, name: &str) -> Option<egui::Pos2> {
+    given(&h.view.ctx, &Key::Saved(name.to_string())).at
+}
+
+#[test]
+fn plug_ins_cant_fill_the_settings_with_windows() {
+    let mut kept = KeptWindows::default();
+    let given = Given { size: None, at: Some(egui::pos2(10.0, 60.0)) };
+    kept.set("settings", given);
+    for i in 0..500 {
+        let name = plugin_window("test.many", &format!("c{i}"));
+        kept.set(&name, given);
+        assert_eq!(kept.get(&name), given, "the one in use is kept");
+    }
+    assert_eq!(kept.0.len(), MOST_OF_PLUGINS + 1);
+    assert_eq!(kept.get("settings"), given);
+    let longest = plugin_window(&"p".repeat(64), &"c".repeat(64));
+    kept.set(&longest, given);
+    assert_eq!(kept.get(&longest), given, "the longest ids a manifest may have");
+}

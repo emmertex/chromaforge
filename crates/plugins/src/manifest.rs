@@ -44,6 +44,9 @@ pub const HOST_FEATURES: &[&str] = &[
     "about",
     // `quickAction` on a command: a button that runs it (the host shows these nowhere for now)
     "quickActions",
+    // `dialogKeeps` on a command: how long its dialog's window keeps the size and place the user gives it
+    // (nothing to require: a host without it ignores the field)
+    "dialogKeeps",
     // `updateUrl` in the manifest: the feed the Plug-in Manager checks for newer versions
     // (the Installed tab's update row), and `requires` in a feed entry
     "updates",
@@ -208,6 +211,9 @@ pub struct Manifest {
     /// link"`): the install puts them in the plug-in's log.
     #[serde(skip)]
     pub dropped: Vec<String>,
+    /// What the plug-in's author should put right, though the host does without it: its log says so. Set by [`Manifest::parse`].
+    #[serde(skip)]
+    pub advice: Vec<String>,
 }
 
 /// The largest picture (`icon`, each `header` theme) a manifest may carry: a logo drawn as paths
@@ -291,6 +297,10 @@ pub struct CommandDecl {
     /// A dialog asked before the command runs; its values arrive as `args`.
     #[serde(default)]
     pub dialog: Vec<Field>,
+    /// How the dialog's window behaves (host feature `dialogKeeps`). `None`: none named, or one the host doesn't know;
+    /// the window is [`DialogKeeps::UntilQuit`] then.
+    #[serde(default, deserialize_with = "known_keeps", skip_serializing_if = "Option::is_none")]
+    pub dialog_keeps: Option<DialogKeeps>,
     /// Ask the plug-in first (`{"hook": "command.prepare"}`): it shows the dialog with options
     /// and defaults of its own, runs the command without it, or explains why it can't run.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -303,6 +313,23 @@ pub struct CommandDecl {
     /// it), drawn with the plug-in's icon and named by `label`; at most [`MAX_QUICK_ACTIONS`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub quick_action: bool,
+}
+
+/// How long a dialog's window keeps the size and the place the user gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DialogKeeps {
+    /// The host decides both; the window can't be resized.
+    Fixed,
+    /// Until the app quits.
+    UntilQuit,
+    /// Also after a restart.
+    AcrossRestarts,
+}
+
+/// A value the host doesn't know is dropped, never an error ([`keeps_advice`] says so).
+fn known_keeps<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<DialogKeeps>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// Which hooks the plug-in implements.
@@ -588,7 +615,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 /// Plug-in manifest fields read leniently (a picture the host can't use is dropped, not an
 /// error): never reported as unknown.
-const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl"];
+const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl", "commands.*.dialogKeeps"];
 
 /// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
 /// that is there but isn't an SVG document of at most [`MAX_PICTURE_BYTES`], so `parse` kept none of it.
@@ -619,6 +646,31 @@ fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
     }
 }
 
+/// The commands of `raw` whose `dialogKeeps` isn't one the host knows, and those whose dialog names none: a line for each
+/// of the two that there is.
+fn keeps_advice(raw: &Value, commands: &[CommandDecl]) -> Vec<String> {
+    const NAMED: usize = 8;
+    let (mut odd, mut unnamed) = (Vec::new(), Vec::new());
+    let raw = raw.get("commands").and_then(Value::as_array).into_iter().flatten();
+    for (c, raw) in commands.iter().zip(raw).filter(|(c, _)| c.dialog_keeps.is_none()) {
+        match raw.get("dialogKeeps") {
+            Some(v) if !v.is_null() => odd.push(format!("{} ({})", c.id, short(&v.to_string()))),
+            _ if !c.dialog.is_empty() => unnamed.push(c.id.clone()),
+            _ => {}
+        }
+    }
+    [("commands with a `dialogKeeps` this version doesn't know", odd), ("commands whose dialog names no `dialogKeeps`", unnamed)]
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(what, ids)| {
+            let more = ids.len().saturating_sub(NAMED);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let ids = ids.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+            format!("{what}: {ids}{more}. It is \"fixed\", \"untilQuit\" or \"acrossRestarts\"; \"untilQuit\" is used")
+        })
+        .collect()
+}
+
 impl Manifest {
     /// Parses and validates a manifest.
     pub fn parse(bytes: &[u8]) -> Result<Manifest> {
@@ -633,6 +685,7 @@ impl Manifest {
         m.header = raw.get("header").and_then(Header::parse);
         (m.about, m.dropped) = About::parse(&raw);
         dropped_pictures(&raw, &mut m.dropped);
+        m.advice = keeps_advice(&raw, &m.commands);
         m.update_url = crate::about::link_field(&raw, "updateUrl", &mut m.dropped);
         m.validate()?;
         m.unknown_fields = ignored_fields(&raw, LENIENT, |v| serde_json::from_value::<Manifest>(v.clone()).ok());
@@ -1063,6 +1116,43 @@ mod tests {
         ] {
             assert!(Manifest::parse(bad.to_string().as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    /// A command names how its dialog's window behaves; one the host doesn't know, or none, is never an error.
+    #[test]
+    fn a_dialog_names_how_its_window_behaves() {
+        let dialog = json!([{"key": "k", "label": "K", "type": "text"}]);
+        let with = |keeps: Option<Value>| {
+            let mut c = json!({"id": "go", "label": "Go", "dialog": dialog});
+            if let Some(k) = keeps {
+                c["dialogKeeps"] = k;
+            }
+            Manifest::parse(json!({"id": "a", "name": "A", "commands": [c]}).to_string().as_bytes()).unwrap()
+        };
+        for (name, keeps) in [("fixed", DialogKeeps::Fixed), ("untilQuit", DialogKeeps::UntilQuit), ("acrossRestarts", DialogKeeps::AcrossRestarts)] {
+            let m = with(Some(json!(name)));
+            assert_eq!(m.command("go").unwrap().dialog_keeps, Some(keeps));
+            assert!(m.advice.is_empty() && m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+            assert_eq!(serde_json::to_value(m.command("go").unwrap()).unwrap()["dialogKeeps"], name);
+        }
+        for none in [None, Some(Value::Null)] {
+            let m = with(none);
+            assert_eq!(m.command("go").unwrap().dialog_keeps, None);
+            assert!(m.advice.len() == 1 && m.advice[0].contains("go") && m.advice[0].contains("dialogKeeps"), "{:?}", m.advice);
+            assert!(m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+        }
+        for odd in [json!("Fixed"), json!(7), json!([[[]]]), json!({"fixed": true}), json!("x".repeat(5000))] {
+            let m = with(Some(odd));
+            assert_eq!(m.command("go").unwrap().dialog_keeps, None);
+            assert!(m.advice.len() == 1 && m.advice[0].contains("doesn't know: go (") && m.advice[0].len() < 400, "{:?}", m.advice);
+            assert!(m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+        }
+        let many: Vec<Value> =
+            (0..MAX_COMMANDS).map(|i| json!({"id": format!("{i:0>64}"), "label": "C", "dialog": dialog, "dialogKeeps": "x".repeat(200)})).collect();
+        let m = Manifest::parse(json!({"id": "a", "name": "A", "commands": many}).to_string().as_bytes()).unwrap();
+        assert!(m.advice.len() == 1 && m.advice[0].len() < 2000 && m.advice[0].contains(" more"), "one line: {:?}", m.advice);
+        let plain = Manifest::parse(json!({"id": "a", "name": "A", "commands": [{"id": "go", "label": "Go"}]}).to_string().as_bytes()).unwrap();
+        assert!(plain.advice.is_empty(), "a command without a dialog has nothing to name: {:?}", plain.advice);
     }
 
     /// A publish service with remote comments needs the `publishServices` host feature named.

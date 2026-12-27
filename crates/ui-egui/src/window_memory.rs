@@ -25,6 +25,10 @@ pub enum Keeps {
 /// The most windows read from the settings, and the longest name of one: a damaged file can't fill the memory.
 const MOST: usize = 128;
 const LONGEST_NAME: usize = 200;
+/// The most windows of plug-ins kept across restarts, so that they leave room for the app's own.
+const MOST_OF_PLUGINS: usize = 64;
+/// What the names of plug-ins' windows start with.
+const PLUGIN: &str = "plugin:";
 /// No side or place is further than this, in points.
 const FURTHEST: f32 = 32_768.0;
 
@@ -77,8 +81,21 @@ impl KeptWindows {
         if given == Given::default() {
             self.0.remove(name);
         } else if name.len() <= LONGEST_NAME {
+            // (one more than plug-ins may have: another plug-in window's goes, never the one in use)
+            if name.starts_with(PLUGIN)
+                && !self.0.contains_key(name)
+                && self.0.keys().filter(|k| k.starts_with(PLUGIN)).count() >= MOST_OF_PLUGINS
+                && let Some(other) = self.0.keys().find(|k| k.starts_with(PLUGIN)).cloned()
+            {
+                self.0.remove(&other);
+            }
             self.0.insert(name.to_string(), given);
         }
+    }
+
+    /// The plug-in a window's name says it belongs to.
+    fn plugin_of(name: &str) -> Option<&str> {
+        name.strip_prefix(PLUGIN).map(|rest| rest.split_once('/').map_or(rest, |(id, _)| id))
     }
 }
 
@@ -94,6 +111,24 @@ impl<'de> Deserialize<'de> for KeptWindows {
         }
         Ok(out)
     }
+}
+
+/// The name a plug-in's window is saved under: `what` is the plug-in's own name for it (neither has a `/`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn plugin_window(id: &str, what: &str) -> String {
+    format!("{PLUGIN}{id}/{what}")
+}
+
+/// Forgets the windows of plug-ins that aren't installed any more, whoever removed them. `seen`: the plug-ins when it last
+/// looked.
+pub(crate) fn forget_removed_plugins(settings: &mut KeptWindows, seen: &mut Option<u64>) {
+    let mut ids: Vec<String> = settings.0.keys().filter_map(|name| KeptWindows::plugin_of(name)).map(str::to_string).collect();
+    if ids.is_empty() {
+        return;
+    }
+    ids.dedup();
+    let gone = lcc_engine::cmd::plugins::gone_since(seen, &ids);
+    settings.0.retain(|name, _| KeptWindows::plugin_of(name).is_none_or(|id| !gone.iter().any(|g| g == id)));
 }
 
 /// Where a window's size and place are remembered.
