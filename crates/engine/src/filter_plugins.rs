@@ -8,15 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lcc_filters::{Filter, Limits, Registry};
+use lcc_filters::{Filter, Limits, MAX_FOLDER_ENTRIES, MAX_MODULES, Registry};
 use serde_json::{Value, json};
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
-
-/// Most filter modules loaded from the folder.
-const MAX_FILTERS: usize = 1000;
-/// Most entries of the folder that are looked at (the `.wasm` files among them are then limited to [`MAX_FILTERS`]).
-const MAX_FOLDER_ENTRIES: usize = 100_000;
 
 /// Filter modules in the folder that didn't load because an earlier one (by file name) has their
 /// id: file → (id, why).
@@ -77,9 +72,9 @@ pub(crate) fn load_dir(r: &Registry, dir: &Path) {
     let mut files: Vec<PathBuf> =
         listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
     files.sort();
-    if files.len() > MAX_FILTERS {
-        log::warn!("filter plug-ins: {} holds {} modules; only the first {MAX_FILTERS} by file name are loaded", dir.display(), files.len());
-        files.truncate(MAX_FILTERS);
+    if files.len() > MAX_MODULES {
+        log::warn!("filter plug-ins: {} holds {} modules; only the first {MAX_MODULES} by file name are loaded", dir.display(), files.len());
+        files.truncate(MAX_MODULES);
     }
     for f in files {
         let bytes = match read_limited(&f) {

@@ -15,7 +15,7 @@ pub use manifest::{
     Analyze, AnalyzeArea, Area, Bands, BaseTone, ENCODING_PARAM, Header, Kind, MAX_OPTION_BYTES, MAX_PICTURE_BYTES, MAX_STATUS_CHARS, Manifest,
     ParamSection, ParamSpec, STATUS_KEY, Stage, analysis_status, humanise, valid_id,
 };
-pub use registry::{FolderReport, Registry};
+pub use registry::{FolderReport, MAX_FOLDER_ENTRIES, MAX_MODULES, Registry};
 pub use runtime::{ABI_VERSION, Filter, Limits, MAX_ANALYSIS_BYTES};
 pub use sniff::is_filter_module;
 
