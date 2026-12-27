@@ -134,14 +134,16 @@ fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: 
             continue;
         }
         let (cx, cy, w, h) = (r[0] / s + a[0], r[1] / s + a[1], r[2] / s, r[3] / s);
-        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        let (x0, y0, x1, y1) = (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
+        // only a box with a positive, finite area can be compared with the others (NaN fails every comparison)
+        if !(x1 > x0 && y1 > y0 && ((x1 - x0) * (y1 - y0)).is_finite()) {
             continue;
         }
         let mut keypoints = [[0f32; 2]; 6];
         for (k, kp) in keypoints.iter_mut().enumerate() {
             *kp = [r[4 + 2 * k] / s + a[0], r[5 + 2 * k] / s + a[1]];
         }
-        raw.push(Detection { x0: cx - w / 2.0, y0: cy - h / 2.0, x1: cx + w / 2.0, y1: cy + h / 2.0, score, keypoints });
+        raw.push(Detection { x0, y0, x1, y1, score, keypoints });
     }
     weighted_nms(raw, 0.3)
 }
@@ -149,11 +151,14 @@ fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: 
 fn weighted_nms(mut dets: Vec<Detection>, iou: f32) -> Vec<Detection> {
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut out = Vec::new();
-    while let Some(best) = dets.first().cloned() {
-        let (cluster, rest): (Vec<Detection>, Vec<Detection>) = dets.into_iter().partition(|d| d.iou(&best) > iou);
+    while !dets.is_empty() {
+        // taken out first, so that every round shortens the list whatever its overlap with itself works out to
+        let best = dets.remove(0);
+        let (mut cluster, rest): (Vec<Detection>, Vec<Detection>) = dets.into_iter().partition(|d| d.iou(&best) > iou);
         dets = rest;
+        cluster.insert(0, best.clone());
         let total: f32 = cluster.iter().map(|d| d.score).sum();
-        if cluster.is_empty() || total <= 0.0 {
+        if total <= 0.0 {
             out.push(best);
             continue;
         }
@@ -920,5 +925,46 @@ mod tests {
         let p = selfie_softmax(&[1.0, 2.0, 3.0, 0.0, -1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!((p[..6].iter().sum::<f32>() - 1.0).abs() < 1e-5 && (p[6..].iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert!(p[5] > p[2]);
+    }
+
+    fn boxed(x0: f32, y0: f32, x1: f32, y1: f32, score: f32) -> Detection {
+        Detection { x0, y0, x1, y1, score, keypoints: [[0.0; 2]; 6] }
+    }
+
+    #[test]
+    fn a_box_with_no_overlap_with_itself_does_not_stop_the_suppression() {
+        let dets = vec![boxed(1.0, 0.0, 1.0, 1.0, 0.9), boxed(0.0, 0.0, 1.0, 1.0, 0.8)];
+        assert_eq!(lcc_testkit::within(2, || weighted_nms(dets, 0.3).len()), Ok(2));
+    }
+
+    #[test]
+    fn a_box_without_a_finite_area_is_not_a_face() {
+        // anchor 100 with a 32 x 32 box, one of its regressors overwritten
+        let decode = |at: usize, v: f32| {
+            let mut reg = vec![0f32; 896 * 16];
+            let mut cls = vec![-10f32; 896];
+            cls[100] = 5.0;
+            reg[100 * 16 + 2] = 32.0;
+            reg[100 * 16 + 3] = 32.0;
+            reg[100 * 16 + at] = v;
+            lcc_testkit::within(2, move || decode_blazeface(&reg, &cls, 0.5).len())
+        };
+        assert_eq!(decode(4, 1.0), Ok(1), "a keypoint offset changes no box");
+        for (at, v, what) in [
+            (0, f32::NAN, "centre x is NaN"),
+            (1, f32::NAN, "centre y is NaN"),
+            (0, f32::INFINITY, "centre x is infinite"),
+            (1, f32::NEG_INFINITY, "centre y is infinite"),
+            (0, 1e30, "the width is lost in the rounding of a far centre"),
+            (2, f32::INFINITY, "width is infinite"),
+            (2, -32.0, "width is negative"),
+            (3, 0.0, "height is zero"),
+        ] {
+            assert_eq!(decode(at, v), Ok(0), "{what}");
+        }
+        let mut huge = vec![0f32; 896 * 16];
+        let mut cls = vec![-10f32; 896];
+        (cls[0], huge[2], huge[3]) = (5.0, 1e27, 1e27);
+        assert!(decode_blazeface(&huge, &cls, 0.5).is_empty(), "an area that overflows");
     }
 }
