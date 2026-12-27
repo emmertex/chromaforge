@@ -1360,7 +1360,7 @@ mod tests_abi {
         for sep in [":", ": "] {
             let ok = get(format!(r#"{{"ok":{{"width":2,"height":2,"data"{sep}"{data}"}}}}"#));
             assert_eq!(ok, Ok(Pixels { width: 2, height: 2, rgb: rgb.clone() }));
-            for (w, h) in [(2u64, 1u64), (2, 3), (3, 2), (1, 2), (0, 0), (4, 4), (u64::MAX, 2), (1 << 32, 1 << 32)] {
+            for (w, h) in [(2u64, 1u64), (2, 3), (3, 2), (1, 2), (0, 0), (4, 4), (u64::MAX, 2), (1 << 32, 1 << 32), ((1 << 63) + 2, 2)] {
                 let got = get(format!(r#"{{"ok":{{"width":{w},"height":{h},"data"{sep}"{data}"}}}}"#));
                 assert!(got.as_ref().is_err_and(|e| e.starts_with("photo.pixels: ")), "{w} x {h}: {got:?}");
             }
