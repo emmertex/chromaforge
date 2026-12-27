@@ -14,6 +14,9 @@ fn a_tensor_has_at_most_max_elems() {
     assert_eq!(numel(&[8192, 8192]), Ok(64 << 20));
     assert!(numel(&[(64 << 20) + 1]).is_err());
     assert!(numel(&[usize::MAX, 2]).is_err(), "a product that overflows");
+    // ones that wrap around to a small number
+    assert!(numel(&[1 << (usize::BITS / 2), 1 << (usize::BITS / 2)]).is_err());
+    assert!(numel(&[usize::MAX / 2 + 5, 2]).is_err());
     let one = |n: i32| model(vec![Tensor::live(&[n])], &[0], &[0], vec![], &[]);
     assert!(Model::from_bytes(&one(64 << 20)).is_ok());
     refused(&one((64 << 20) + 1), "is too large");
