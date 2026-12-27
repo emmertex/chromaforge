@@ -422,3 +422,81 @@ fn a_huge_original_is_read_smaller_for_the_window_and_previews_but_whole_for_an_
     let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(3000));
     assert!(edge(&jobs[0].source) <= 3000, "a standard preview reads only what it shows");
 }
+
+/// Issue #2295: a preview that goes under two or three names is stored once, whether it was made
+/// by Build Previews, by looking at a photo or by editing it.
+#[test]
+fn previews_from_building_viewing_and_editing_are_each_stored_once() {
+    let dir = std::env::temp_dir().join(format!("lc-previews-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::with_demo();
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).take(3).collect();
+    let wait = |s: &Session| {
+        let t = std::time::Instant::now();
+        while s.media.rendered.queued_bytes() > 0 && t.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let built = s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 1024, "ids": [ids[0].0], "wait": true})).unwrap();
+    assert_eq!(built["done"], json!(1), "{built}");
+    stored_once(&dir, "building");
+    let view = |s: &mut Session, id| {
+        assert!(s.thumb_job(id, 256).unwrap().run().rendered.is_ok());
+        assert!(s.loupe_job(id, 800, 800, true).unwrap().run().rendered.is_ok());
+        wait(s);
+    };
+    view(&mut s, ids[1]);
+    stored_once(&dir, "viewing");
+    s.selection = crate::Selection::single(ids[2]);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    view(&mut s, ids[2]);
+    stored_once(&dir, "editing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// No two cached pictures with the same content are separate files, and there is at least one
+/// with several names.
+fn stored_once(dir: &std::path::Path, after: &str) {
+    let mut same: std::collections::HashMap<Vec<u8>, Vec<std::path::PathBuf>> = Default::default();
+    for shard in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            if f.path().extension().is_some_and(|x| x == "lcthumb") {
+                same.entry(std::fs::read(f.path()).unwrap()).or_default().push(f.path());
+            }
+        }
+    }
+    assert!(same.values().any(|v| v.len() > 1), "after {after}: no picture has two names");
+    let set = |p: &std::path::Path, secs: u64| {
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    };
+    for names in same.values() {
+        // (a date set through one name shows through every other name of the same file)
+        for (i, p) in names.iter().enumerate() {
+            set(p, 1_000_000_000 + i as u64);
+        }
+        let dates: std::collections::HashSet<_> = names.iter().map(|p| std::fs::metadata(p).unwrap().modified().unwrap()).collect();
+        assert_eq!(dates.len(), 1, "after {after}: {} names of one picture are {} files", names.len(), dates.len());
+    }
+}
+
+/// Discarding a 1:1 preview that shares its file with the photo's latest view frees no bytes and
+/// is still counted as removed (issue #2295).
+#[test]
+fn discarding_shared_full_previews_counts_them() {
+    let dir = std::env::temp_dir().join(format!("lc-previews-discard-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::with_demo();
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).take(2).collect();
+    s.execute("library.buildPreviews", &json!({"size": "full", "ids": ids, "wait": true})).unwrap();
+    stored_once(&dir, "building 1:1");
+    // (a cache opened again holds nothing in memory: only the files say what there was)
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let before = s.media.rendered.disk().unwrap().size();
+    let removed = s.execute("library.discardPreviews", &json!({"ids": ids})).unwrap();
+    assert_eq!(removed["removed"], json!(2), "{removed}");
+    assert_eq!(s.media.rendered.disk().unwrap().size(), before, "the pictures stay as the latest views");
+    let _ = std::fs::remove_dir_all(&dir);
+}
