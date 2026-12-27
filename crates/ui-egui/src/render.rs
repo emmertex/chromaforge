@@ -5074,6 +5074,7 @@ mod extended_linear_tests {
             display_fit: None,
             hdr_texels: None,
             superseded: None,
+            latest_max_edge: None,
             discard_source: false,
             load_only: false,
             latest: None,

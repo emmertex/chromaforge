@@ -465,6 +465,37 @@ fn a_one_to_one_preview_longer_than_the_loupes_is_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The copy a 1:1 build keeps as the photo's latest view is a standard-sized one, so discarding the 1:1
+// previews leaves no 1:1 picture behind
+#[test]
+fn discarding_one_to_one_previews_leaves_no_full_size_copy() {
+    let (mut s, id, dir) = on_disk("discard", 3000, 200);
+    s.execute("library.previewSettings", &json!({"standardEdge": 1024})).unwrap();
+    assert_eq!(build(&mut s, id, "full")["failed"], json!(0));
+    assert_eq!(full_preview_on_disk(&s, id), Some(3000));
+    let latest = crate::media::latest_view_key(s.catalog.photo(id).unwrap(), true);
+    let edge = crate::cmd::previews::standard_edge(&s);
+    assert!(edge < 3000, "{edge}");
+    assert_eq!(s.media.rendered.disk().unwrap().dims(latest).map(|d| d.0), Some(edge));
+    assert_eq!(discard_full(&s, &[id], None).removed, 1);
+    assert_eq!(full_preview_on_disk(&s, id), None);
+    let largest = files_under(&dir).iter().filter_map(|p| lcc_preview::jpeg_dims(&std::fs::read(p).unwrap())).map(|d| d.0).max();
+    assert_eq!(largest, Some(edge), "a full-size copy is still on disk");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(files_under(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
 // Given a cache folder that can't be written, Build Previews says the photo failed, and building again once it can be
 // written puts the previews there (although memory held them)
 #[test]

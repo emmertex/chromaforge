@@ -2131,6 +2131,9 @@ pub struct RenderJob {
     /// exact size is missing, a larger cached tile serves this job shrunk via [`fit_for_display`]
     /// instead of re-rendering from source. Empty for non-face jobs.
     pub larger_face_keys: Vec<Hash128>,
+    /// The longest edge of the copy a preview build keeps under [`Self::latest`] (`None`: the render as it is).
+    /// A 1:1 build sets it, so the full-size picture is only under the key that discarding 1:1 previews removes.
+    pub latest_max_edge: Option<usize>,
 }
 
 /// A render left on the GPU for the window to draw ([`RenderResult::frame`]).
@@ -4449,6 +4452,7 @@ impl crate::Session {
             discard_source,
             load_only: false,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         })
     }
 
@@ -4564,6 +4568,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         })
     }
 
@@ -4643,6 +4648,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys,
+            latest_max_edge: None,
         })
     }
 

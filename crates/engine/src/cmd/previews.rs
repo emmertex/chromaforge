@@ -293,7 +293,13 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
     {
         *max_edge = needed.min(*max_edge);
     }
-    // a 1:1 preview is kept under its own key, to be discarded on its own
+    // a 1:1 preview is kept under its own key, to be discarded on its own: the copy kept as the photo's latest
+    // view is a standard-sized one, not a second 1:1 picture that the discard would leave
+    if edge.is_none()
+        && let Some(j) = view.as_mut()
+    {
+        j.latest_max_edge = Some(standard_edge(s));
+    }
     if edge.is_none()
         && let Some(j) = view.as_mut()
         && let Some(view) = j.view_cache.as_ref()
@@ -435,6 +441,7 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
+        let latest_max_edge = j.latest_max_edge;
         let thumb = j.cache_key_for(made);
         // (the grid thumbnail's cache: the render puts its picture there itself)
         let thumbs = j.cache.as_ref().map(|c| c.cache().clone());
@@ -458,6 +465,10 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
             if let (Some((cache, alias)), Some(real)) = (latest, real)
                 && r.quick != Some(crate::media::QuickSource::Cached)
             {
+                let img = match latest_max_edge {
+                    Some(edge) if img.width.max(img.height) > edge => Arc::new(crate::media::fit_for_display(&img, edge, edge)),
+                    _ => img,
+                };
                 ok &= cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
             }
         }
