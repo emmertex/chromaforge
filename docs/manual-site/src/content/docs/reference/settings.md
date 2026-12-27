@@ -27,7 +27,7 @@ sidebar:
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
   on the left.
 - **Grading Mode**: Witchcraft or Eboda; see [Two grading modes](../../develop/colour/#two-grading-modes).
-- **Language**: the app's language; English first, then by each language's own name.
+- **Language**: the app's language. **System default** follows your system's preferred languages (see [Languages](../../platforms/languages/)); below it, English first, then by each language's own name.
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
@@ -135,7 +135,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   use, and **Test my machine**.
 
 ### Thumbnail cache and local folders
-- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**.
+- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**. A preview kept under two names is stored and counted once, where the drive can share files (hard links).
 - **Forget unchanged photos**: photos seen in Local but never added or changed leave the catalog after a while.
   Files stay on disk.
 
@@ -153,6 +153,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 ## Display
 - **Monitor profile**: the screen's own profile, an ICC file you choose, or sRGB. Photos are shown through it, so
   colours are right on wide-gamut and calibrated displays; histogram, caches and exports are not affected.
+  The screen's own profile is that of the monitor showing most of the window: move the window to another monitor
+  and the photos follow once the window rests there (Wayland doesn't say where a window is, so there it is the first
+  display's). The Secondary
+  Display uses the main window's profile. A profile you choose stays whatever monitor the window is on.
   HDR screens: [Display and HDR](../../platforms/desktop/#display-and-hdr).
 
 ## Interface

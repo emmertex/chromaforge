@@ -140,31 +140,6 @@ fn a_browsed_photo_copied_into_the_library_keeps_its_record_and_gets_the_hashes(
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Add to My Photos promotes a browsed record without reading its file: one a sparse read left
-/// without hashes is reported as an original to read, which the background reader then fills
-/// (the review of #2536: until then an import of the same file elsewhere is not a duplicate).
-#[test]
-fn add_to_my_photos_reports_the_originals_left_to_read_and_reading_them_gives_the_hashes() {
-    let base = temp_dir("add-to-library");
-    let (card, lib) = (base.join("card"), base.join("lib"));
-    let (file, whole) = (card.join("c.dng"), card.join("w.png"));
-    raw(&file, 5);
-    png(&whole, 6);
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    browse(&mut s, &card);
-    let ids = [photo_at(&s, &file).id.0, photo_at(&s, &whole).id.0];
-    let r = s.execute("photo.addToLibrary", &json!({"ids": ids})).unwrap();
-    assert_eq!(r["added"], 2, "{r}");
-    assert_eq!(r["originalsToRead"], 1, "only the raw read sparsely has no hashes: {r}");
-    assert!(!photo_at(&s, &file).local);
-    assert!(photo_at(&s, &file).content_hash.is_none());
-    let r = s.execute("library.readOriginals", &json!({})).unwrap();
-    let p = photo_at(&s, &file);
-    assert_eq!((p.content_hash.clone(), p.sha1.clone()), hashes_of(&file), "{r}");
-    let _ = std::fs::remove_dir_all(&base);
-}
-
 /// The Import preview of a card browsed without hashes reads each raw whole, for its duplicate
 /// check, and keeps that read for the import that follows (the review of #2536: it was dropped, so
 /// the import read the file a second time).

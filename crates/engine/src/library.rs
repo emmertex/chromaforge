@@ -973,7 +973,7 @@ impl Session {
         // the old library's queued sidecar writes are made against its catalog; one still stuck (a share that stopped
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
-        self.settle_sidecar_writes()?;
+        self.settle_queued_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
@@ -2300,9 +2300,9 @@ fn upgrade_notice(report: &LoadReport) -> Option<String> {
     let (from, kept) = (report.upgraded_from?, report.upgrade_backup.as_ref()?);
     Some(format!(
         "{UPGRADE_NOTICE_START} from format v{from} to v{}, so older versions of the app can't open the library \
-         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit, copy the files \
-         in that folder over the library's own (or open the folder in the older version). Changes made since the upgrade are \
-         not in the copy.",
+         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit and open that \
+         folder in the older version. Don't copy its files over the library's own: what you then did in the older version would be \
+         lost when this one next opened the library. Changes made since the upgrade are not in the copy.",
         lcc_catalog::journal::VERSION,
         kept.display()
     ))

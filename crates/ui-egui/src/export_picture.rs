@@ -13,10 +13,11 @@ use lcc_engine::export::ExportOptions;
 use lcc_raster::Rgba8;
 
 use crate::LccApp;
+use crate::export_detail::{Detail, Source};
 use crate::export_fit::Kind;
 
-const KIND: &str = "exportTabPreview";
-const TASK: &str = "Rendering export preview";
+pub(crate) const KIND: &str = "exportTabPreview";
+pub(crate) const TASK: &str = "Rendering export preview";
 /// How long a wish must stand still before it is rendered (s): a slider being dragged renders nothing.
 const DEBOUNCE: f64 = 0.15;
 
@@ -47,6 +48,8 @@ pub(crate) struct Shown {
     pub photo: PhotoId,
     pub file: FileInfo,
     pub tex: TextureHandle,
+    /// Which settings it shows (without the size it was rendered at).
+    pub of: u64,
     key: u64,
     px: [usize; 2],
 }
@@ -55,6 +58,7 @@ pub(crate) struct Shown {
 #[derive(Clone)]
 struct Frame {
     key: u64,
+    of: u64,
     sdr: Arc<Rgba8>,
 }
 
@@ -67,6 +71,7 @@ struct Job {
     file: FileInfo,
     key: u64,
     px: [usize; 2],
+    of: u64,
     cancel: Arc<AtomicBool>,
     done: Slot,
     /// The render not started yet, and the frame it was asked for in: it runs on the UI thread ([`Picture::inline`]).
@@ -93,6 +98,8 @@ pub(crate) struct Picture {
     pub hold: Option<Arc<Mutex<()>>>,
     /// Full renders started (tests).
     pub renders: u64,
+    /// The full-size version and the part on screen, for zoomed views.
+    pub detail: Detail,
 }
 
 /// What the shown photo is rendered from ([`lcc_engine::Session::render_fingerprint`]), worked out again only when the
@@ -110,13 +117,16 @@ fn source_of(app: &mut LccApp, id: PhotoId) -> u64 {
     print
 }
 
-fn key_of(app: &mut LccApp, w: &Wish) -> u64 {
+/// The wish as two numbers: what to render, and which settings and photo that is (without the size).
+fn key_of(app: &mut LccApp, w: &Wish) -> (u64, u64) {
     let source = source_of(app, w.photo);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
     let opts = crate::export_preview::picture_opts(&w.opts).to_json().to_string();
     let device = (lcc_engine::export::export_gpu(), app.renderer.display_id());
-    (w.photo, source, opts, w.opts.video_max_side, w.edge, device).hash(&mut h);
-    h.finish()
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (w.photo, source, opts, w.opts.video_max_side, device).hash(&mut h);
+    let of = h.finish();
+    w.edge.hash(&mut h);
+    (h.finish(), of)
 }
 
 impl Picture {
@@ -126,7 +136,7 @@ impl Picture {
     }
 
     /// Whether renders run on the UI thread.
-    fn inline(&self) -> bool {
+    pub(crate) fn inline(&self) -> bool {
         cfg!(target_arch = "wasm32") || self.run_inline
     }
 
@@ -150,6 +160,14 @@ impl Picture {
             }
         }
         (self.shown, self.failed, self.frame, self.seen, self.source, self.busy) = (None, None, None, None, None, false);
+        self.detail.forget();
+    }
+
+    /// The render kept, when it is the file's own size (a pixel less for a movie's even sides): a zoomed view is cut
+    /// from it, with no full render of its own.
+    pub(crate) fn real(&self, file: [usize; 2]) -> Option<Source> {
+        let f = self.frame.as_ref()?;
+        (f.sdr.width.max(f.sdr.height).saturating_add(1) >= file[0].max(file[1])).then(|| Source { of: f.of, sdr: Arc::clone(&f.sdr) })
     }
 
     /// Take a finished render over.
@@ -165,7 +183,8 @@ impl Picture {
             Err(e) => self.failed = Some((job.key, e)),
             Ok((frame, picture)) => {
                 let color = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.as_bytes());
-                let options = crate::render::PHOTO_TEXTURE;
+                // smooth: zoomed in, it stands in until the file's own pixels are up
+                let options = egui::TextureOptions::LINEAR;
                 let tex = match self.shown.take() {
                     Some(mut s) => {
                         s.tex.set(color, options);
@@ -175,16 +194,18 @@ impl Picture {
                 };
                 self.frame = Some(frame);
                 self.failed = None;
-                self.shown = Some(Shown { photo: job.photo, file: job.file, tex, key: job.key, px: job.px });
+                self.shown = Some(Shown { photo: job.photo, file: job.file, tex, of: job.of, key: job.key, px: job.px });
             }
         }
     }
 }
 
 /// Bring the tab's picture towards `wish`; `paused` (an export running, the Export dialog open) keeps what is shown.
-pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: bool) {
+/// Returns the wish's settings and whether the picture shown is of them.
+pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: bool) -> (u64, bool) {
     app.export_picture.collect(ctx, wish.photo);
-    let key = key_of(app, &wish);
+    let (key, of) = key_of(app, &wish);
+    let ready = app.export_picture.shown.as_ref().is_some_and(|s| s.key == key);
     let state = &mut app.export_picture;
     if state.failed.as_ref().is_some_and(|(k, _)| *k != key) {
         state.failed = None;
@@ -208,14 +229,14 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
         if job.key != key {
             job.cancel.store(true, Ordering::Relaxed);
         }
-        return;
+        return (of, ready);
     }
     if paused || current {
         state.seen = None;
         if paused {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        return;
+        return (of, ready);
     }
     let now = ctx.input(|i| i.time);
     let since = match state.seen {
@@ -227,12 +248,13 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
     };
     if now - since < DEBOUNCE {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(DEBOUNCE));
-        return;
+        return (of, ready);
     }
-    start(app, ctx, wish, key);
+    start(app, ctx, wish, key, of);
+    (of, ready)
 }
 
-fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64) {
+fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64, of: u64) {
     let kept = app.export_picture.frame.clone().filter(|f| f.key == key);
     let prepared = match kept {
         Some(_) => None,
@@ -267,7 +289,7 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64) {
                 (None, Some(p)) => p.preview_as_exported_until(&stopped).map(|p| {
                     // an sRGB render is what the screen takes; another space is converted
                     let sdr = if p.space == lcc_pipeline::OutputSpace::Srgb { p.sdr } else { p.to_display().0 };
-                    Frame { key, sdr: Arc::new(sdr) }
+                    Frame { key, of, sdr: Arc::new(sdr) }
                 }),
                 (None, None) => Err("there is nothing to render".into()),
             };
@@ -286,7 +308,7 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64) {
             ctx.request_repaint();
         }
     };
-    let mut job = Job { photo: wish.photo, file: wish.file, key, px: wish.px, cancel, done, queued: None };
+    let mut job = Job { photo: wish.photo, file: wish.file, key, of, px: wish.px, cancel, done, queued: None };
     if app.export_picture.inline() {
         job.queued = Some((Box::new(work), ctx.cumulative_frame_nr()));
         ctx.request_repaint();

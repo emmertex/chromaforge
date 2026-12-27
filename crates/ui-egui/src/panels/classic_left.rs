@@ -20,11 +20,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
     // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
     // …and the column scrolls to its row (cleared once the panels are drawn)
-    // (with the Folders panel hidden and My Photos shown, that panel's Folders section opens it instead)
-    let shown = |p: PanelId| side.contains(&p) && !app.ui.hidden_panels.contains(&p);
-    let my_photos_opens_it = !shown(PanelId::Folders) && shown(PanelId::Sources);
     if side.contains(&PanelId::Folders)
-        && !my_photos_opens_it
         && let Some(path) = app.ui.reveal_folder.take()
     {
         crate::panels::classic::set_open(app, PanelId::Folders, true);
@@ -164,7 +160,6 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
             d.insert_temp(egui::Id::new("left-content-width-next"), 0.0f32);
             d.insert_temp(egui::Id::new("left-deepest-indent-next"), 0.0f32);
             d.insert_temp(egui::Id::new("left-visible-right"), ui.cursor().left() + viewport.max.x);
-            d.insert_temp(egui::Id::new("left-view-top"), ui.cursor().top() + viewport.min.y);
         });
         columns(app, ui, viewport, side, total, picks, deleted);
         ui.data_mut(|d| d.remove::<String>(egui::Id::new(super::SCROLL_TO_ROW)));
@@ -279,10 +274,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                     tray(ui, |ui| versions_or_history(app, ui, "history", crate::panels::right::history_body));
                     tray_gap(ui);
                 }
-            }
-            PanelId::Sources => {
-                super::my_photos_title(app, ui);
-                super::my_photos(app, ui, ui.clip_rect().top());
             }
             #[cfg(not(target_arch = "wasm32"))]
             PanelId::Publish => crate::panels::publish::show(app, ui, side),
@@ -438,7 +429,7 @@ fn folders_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let tree = app.caches.folder_tree(&app.session.catalog);
     if tree.is_empty() && crate::look::dense(ui).is_some() {
         // a short quiet line instead of an empty tray
-        super::empty_hint(ui, crate::sidebar::SidebarSection::Folders);
+        super::folders_empty_hint(ui);
         return;
     }
     super::reveal_chosen(app, ui, &tree);

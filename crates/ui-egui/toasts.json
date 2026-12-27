@@ -1646,14 +1646,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::section_drag::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/left.rs::sections_menu::report::<result>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_tree::toast_error::<e>",
    "class": "failure"
   },
@@ -1782,10 +1774,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#7",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#8",
    "class": "failure"
   },
   {

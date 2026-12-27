@@ -40,6 +40,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("winspool", Class::Layer(0)),
     ("winmsi", Class::Layer(0)),
     ("winjob", Class::Layer(0)),
+    ("winmonitor", Class::Layer(0)),
     ("firstclick", Class::Layer(0)),
     ("opendocs", Class::Layer(0)),
     ("quitrequest", Class::Layer(0)),

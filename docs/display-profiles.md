@@ -6,7 +6,7 @@ Converts image previews into the monitor's ICC profile (defaults to sRGB when un
 
 - **macOS**: polls System Settings ▸ Displays profile ~once/sec (tracks window across displays; wgpu Metal layer has no Core Animation color space, #787).
 - **Linux** (`apps/app/src/screen_profile_linux.rs`, safe Rust): X11/XWayland reads `_ICC_PROFILE_n` on root window for highest-overlap RandR monitor, falling back to colord D-Bus default matched by `XRANDR_name`; pure Wayland uses first colord display device.
-- **Windows** (`apps/app/src/screen_profile_windows.rs`, `winreg`): reads per-user `ICMProfile` (`HKCU\…\ICM\ProfileAssociations\Display\{4d36e96e-…}\NNNN`) if enabled, else system (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e96e-…}\NNNN`), resolving in `%SystemRoot%\System32\spool\drivers\color` for first display device with a profile.
+- **Windows** (`apps/app/src/screen_profile_windows.rs`, `winreg`): reads per-user `ICMProfile` (`HKCU\…\ICM\ProfileAssociations\Display\{4d36e96e-…}\NNNN`) if enabled, else system (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e96e-…}\NNNN`), resolving in `%SystemRoot%\System32\spool\drivers\color`. `NNNN` is the entry of the monitor showing the largest part of the window (`crates/winmonitor`: `MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`); only that entry is read, so a monitor without a profile is sRGB and leftover entries don't count. A move to another monitor is followed once the window has rested there for 0.3 s; a minimised window keeps its profile. The Secondary Display uses the main window's profile.
 
 ## Usage & API
 
@@ -23,4 +23,4 @@ Converts image previews into the monitor's ICC profile (defaults to sRGB when un
 ## Performance & gaps
 
 - Cost (2-core VM, 2560×1707): ~5 ms TRC tables, few ms histogram, ~30 ms cached sRGB copy (skipped on slider drafts), ~65 ms LUT profile.
-- **Not implemented**: tracking window across monitors on Windows (`MonitorFromWindow`), per-monitor pure Wayland profiles (awaits Wayland color-management protocol).
+- **Not implemented**: a profile of its own for the Secondary Display's monitor, per-monitor pure Wayland profiles (awaits Wayland color-management protocol).

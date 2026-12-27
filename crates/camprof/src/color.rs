@@ -323,9 +323,10 @@ pub fn rgb_to_xyz_from_primaries(red: [f64; 2], green: [f64; 2], blue: [f64; 2],
     m * Mat3::from_diagonal(s)
 }
 
-/// Linear ProPhoto (ROMM) RGB -> D50 XYZ.
+/// Linear ProPhoto (ROMM) RGB -> D50 XYZ. The renderer's own definition: a hue/saturation map is fitted here and
+/// applied there ([`lcc_color::PROPHOTO`]).
 pub fn prophoto_to_xyz() -> Mat3 {
-    rgb_to_xyz_from_primaries([0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001], D50)
+    Mat3::from_array(lcc_color::PROPHOTO.to_xyz().0)
 }
 
 /// Desaturate D50 `xyz` toward D50 grey (`Y = max(xyz.y, floor)`) until ProPhoto RGB >= 0.
@@ -358,7 +359,7 @@ pub enum Cat {
     Bradford,
 }
 
-const BRADFORD: Mat3 = Mat3::from_rows([0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]);
+const BRADFORD: Mat3 = Mat3::from_array(lcc_color::BRADFORD.0);
 const CAT02: Mat3 = Mat3::from_rows([0.7328, 0.4296, -0.1624], [-0.7036, 1.6975, 0.0061], [0.0030, 0.0136, 0.9834]);
 
 /// 3x3 CAT matrix `src_wp` -> `dst_wp` (clamps negative cone responses at 0).
@@ -756,6 +757,33 @@ fn hue_word(hue_deg: f64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These have a second home in `lcc_color`, which the renderer uses: they must agree.
+    #[test]
+    fn matches_the_colour_crate() {
+        let near = |a: f64, b: f64, tolerance: f64, what: &str| assert!((a - b).abs() <= tolerance, "{what}: {a} vs {b}");
+        let pro = prophoto_to_xyz();
+        for (row, theirs) in pro.v.iter().zip(lcc_color::PROPHOTO.to_xyz().0) {
+            for (a, b) in row.iter().zip(theirs) {
+                near(*a, b, 1e-12, "ProPhoto");
+            }
+        }
+        for (from, to) in [(lcc_color::D65, lcc_color::D50), (lcc_color::D50, lcc_color::D65)] {
+            let ours = bradford_map_white(Vec3::from_array(from.to_xyz()), Vec3::from_array(to.to_xyz()));
+            for (row, theirs) in ours.v.iter().zip(lcc_color::bradford(from, to).0) {
+                for (a, b) in row.iter().zip(theirs) {
+                    near(*a, b, 1e-9, "Bradford");
+                }
+            }
+        }
+        let white = Vec3::from_array(lcc_color::D50.to_xyz());
+        for xyz in [[0.2, 0.18, 0.1], [0.9643, 1.0, 0.8251], [0.001, 0.0008, 0.0002], [0.4, 0.3, 0.05]] {
+            let ours = xyz_to_lab(Vec3::from_array(xyz), white);
+            for (a, b) in ours.v.iter().zip(lcc_color::lab::xyz_d50_to_lab(xyz)) {
+                near(*a, b, 1e-6, "Lab");
+            }
+        }
+    }
 
     fn close(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() <= tol, "{a} vs {b}");

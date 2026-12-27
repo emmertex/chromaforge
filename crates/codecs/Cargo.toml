@@ -15,6 +15,8 @@ lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
 # the Exif block of a TIFF export is read back into the file's own IFDs (FX-188)
 lcc-tiff = { workspace = true }
+# which PSD merged images carry transparency is one rule, shared with the document reader
+lcc-psd = { workspace = true }
 lcc-heif = { workspace = true, optional = true }
 serde = { workspace = true }
 bytemuck = { workspace = true }

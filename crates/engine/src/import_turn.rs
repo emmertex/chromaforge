@@ -317,7 +317,7 @@ impl Session {
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let clears_undo = touches_existing(&op, &mut BTreeSet::new(), &mut BTreeSet::new(), 0) || self.undo.iter().any(|step| at_odds(&step.op, &op));
-        let seen = self.before_apply(&op)?;
+        let seen = self.before_apply(&op, true)?;
         point!("turn.before-apply");
         // (a new edit: one that would make a smart album include itself is refused, as for any other)
         let _inverse = self.catalog.apply_new(op)?;

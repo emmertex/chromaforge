@@ -879,6 +879,12 @@
       "sort": "scoped"
     },
     {
+      "file": "crates/preview/src/disk/count.rs",
+      "thread": "lc-preview-size",
+      "sort": "infra",
+      "reason": "counts the preview cache once after its first save; reads only, nothing waits for it"
+    },
+    {
       "file": "crates/preview/src/lib.rs",
       "thread": "lc-preview-size",
       "sort": "infra",
@@ -956,6 +962,17 @@
       "file": "crates/ui-egui/src/enhance_ui.rs",
       "thread": "enhance-preview",
       "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_detail.rs",
+      "thread": "lc-export-tab-full",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_detail.rs",
+      "thread": "lc-export-tab-window",
+      "sort": "infra",
+      "reason": "a short cut and resize of a picture in memory for the zoomed view; writes nothing"
     },
     {
       "file": "crates/ui-egui/src/export_picture.rs",

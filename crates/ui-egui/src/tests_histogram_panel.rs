@@ -1,5 +1,5 @@
 //! The histogram panel's own toggles (issue #2097): folding it to a bar, floating it in a window of its
-//! own, the second histogram's button, and Window ▸ Second Histogram's list of modes.
+//! own, the second histogram's button, and Window ▸ Histogram's list of modes.
 
 use std::time::Duration;
 
@@ -102,10 +102,10 @@ fn window_second_histogram_lists_every_mode() {
     let children = window
         .iter()
         .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Second Histogram" => Some(children.clone()),
+            MenuNode::Submenu { label, children } if label == "Histogram" => Some(children.clone()),
             _ => None,
         })
-        .expect("Window ▸ Second Histogram");
+        .expect("Window ▸ Histogram");
     let items: Vec<(&str, Option<bool>, String)> = children
         .iter()
         .filter_map(|n| match n {

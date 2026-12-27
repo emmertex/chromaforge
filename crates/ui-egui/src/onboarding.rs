@@ -85,6 +85,7 @@ struct Look {
     font: crate::theme::UiFontSize,
     grading: crate::state::GradingMode,
     language: crate::i18n::Locale,
+    language_system: bool,
 }
 
 impl Look {
@@ -99,6 +100,7 @@ impl Look {
             font: s.ui_font_size,
             grading: s.grading_mode,
             language: app.ui.language,
+            language_system: app.ui.language_system,
         }
     }
 
@@ -113,6 +115,7 @@ impl Look {
         s.ui_font_size = self.font;
         s.grading_mode = self.grading;
         app.ui.language = self.language;
+        app.ui.language_system = self.language_system;
         crate::i18n::set_language(self.language);
     }
 }
@@ -235,16 +238,19 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     out
 }
 
-fn graphics() -> (Option<String>, bool) {
+fn graphics(example: bool) -> (Option<String>, bool) {
+    if example {
+        return (Some(crate::example_machine::GRAPHICS_CARD.to_string()), true);
+    }
     let on = lcc_engine::gpu::ready() && lcc_engine::gpu::available();
     let name = if on { lcc_engine::gpu::adapter_name() } else { None };
     (name, on && !lcc_engine::gpu::software_adapter())
 }
 
 pub fn open(app: &mut LccApp, step: usize) {
-    let ram = lcc_engine::memory::installed_ram().map(|b| b as u64);
+    let ram = if app.example_machine { Some(crate::example_machine::RAM_BYTES) } else { lcc_engine::memory::installed_ram().map(|b| b as u64) };
     let ram_gb = ram.map(|b| b as f64 / f64::from(1u32 << 30));
-    let (gpu, real_gpu) = graphics();
+    let (gpu, real_gpu) = graphics(app.example_machine);
     let rows = rows(app, ram_gb, real_gpu);
     let look = Look::of(app);
     app.onboarding.wizard = Some(Wizard { step: step.min(STEP_FINISH), rows, ram, gpu, slow_gpu: !real_gpu, look });
@@ -364,7 +370,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut w) = app.onboarding.wizard.take() else { return };
 
     if w.gpu.is_none() {
-        let (gpu, real) = graphics();
+        let (gpu, real) = graphics(app.example_machine);
         w.gpu = gpu;
         w.slow_gpu = !real;
     }
@@ -557,16 +563,8 @@ fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
         }
     });
     ui.label(RichText::new(tr("Language")).strong());
-    let current = crate::panels::settings::language_label(ui.ctx(), app.ui.language);
-    let combo = egui::ComboBox::from_id_salt("wizardLanguage").selected_text(current).width(220.0).height(320.0).show_ui(ui, |ui| {
-        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-            let label = crate::panels::settings::language_label(ui.ctx(), language);
-            let r = ui.pick_value(&mut app.ui.language, language, label);
-            register(ui.ctx(), format!("button:wizardLanguage-{i}"), r.rect);
-        }
-    });
-    register(ui.ctx(), "combo:wizardLanguage", combo.response.rect);
-    crate::i18n::set_language(app.ui.language);
+    let combo = crate::panels::settings::language_combo(ui, app, "wizardLanguage", 220.0, 320.0);
+    register(ui.ctx(), "combo:wizardLanguage", combo.rect);
     ui.label(RichText::new(tr("Grading Mode")).strong());
     ui.horizontal_wrapped(|ui| {
         for (m, label) in [(crate::state::GradingMode::Witchcraft, "Witchcraft"), (crate::state::GradingMode::Eboda, "Eboda")] {

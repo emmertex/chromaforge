@@ -765,16 +765,8 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         row(ui, t, crate::i18n::tr("Language"), |ui| {
             // a list, not a row of buttons: there are too many languages for one line
-            let current = language_label(ui.ctx(), app.ui.language);
-            let combo =
-                egui::ComboBox::from_id_salt("settingsLanguage").selected_text(current).width(combo_w(ui, 220.0)).height(420.0).show_ui(ui, |ui| {
-                    // English first, then by each language's own name (as Edit ▸ Language lists them)
-                    for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-                        let r = ui.pick_value(&mut app.ui.language, language, language_label(ui.ctx(), language));
-                        register(ui.ctx(), format!("button:settingsLanguage-{i}"), r.rect);
-                    }
-                });
-            register(ui.ctx(), "combo:settingsLanguage", combo.response.rect);
+            let combo = language_combo(ui, app, "settingsLanguage", combo_w(ui, 220.0), 420.0);
+            register(ui.ctx(), "combo:settingsLanguage", combo.rect);
             crate::i18n::set_language(app.ui.language);
         });
     });
@@ -885,6 +877,33 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         check(ui, "settings.closeWindowQuits", &mut app.ui.settings.close_window_quits, "Closing the window quits the app");
     });
     cards.end(ui);
+}
+
+/// The language list of Settings and the setup wizard: System default, then English and the rest by
+/// their own names (as Edit ▸ Language lists them). Its rows are `button:<name>-system` and
+/// `button:<name>-<index>`. A choice is applied at once.
+pub(crate) fn language_combo(ui: &mut egui::Ui, app: &mut LccApp, name: &str, width: f32, height: f32) -> egui::Response {
+    let mut choice = (!app.ui.language_system).then_some(app.ui.language);
+    let before = choice;
+    let system = crate::i18n::tr("System default");
+    let current = match choice {
+        Some(language) => language_label(ui.ctx(), language),
+        None => system.to_string(),
+    };
+    let combo = egui::ComboBox::from_id_salt(name).selected_text(current).width(width).height(height).show_ui(ui, |ui| {
+        let r = ui.pick_value(&mut choice, None, system);
+        register(ui.ctx(), format!("button:{name}-system"), r.rect);
+        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
+            let label = language_label(ui.ctx(), language);
+            let r = ui.pick_value(&mut choice, Some(language), label);
+            register(ui.ctx(), format!("button:{name}-{i}"), r.rect);
+        }
+    });
+    if choice != before {
+        app.ui.choose_language(choice);
+    }
+    crate::i18n::set_language(app.ui.language);
+    combo.response
 }
 
 /// A language's name as the picker shows it: its own name (`Deutsch`), or, when no loaded font
@@ -3204,6 +3223,7 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
+        app.screen_monitor = None;
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }

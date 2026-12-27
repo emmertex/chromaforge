@@ -47,7 +47,6 @@ fn samples() -> Vec<Value> {
         json!({"kind": "labelNames", "names": ["Red", "Yellow", "Green", "Blue", "Purple"], "save_as": ""}),
         json!({"kind": "renamePhoto", "id": 1, "name": "DSC_0001.NEF"}),
         json!({"kind": "rename", "template": "{date}-{text:Event}-{seq:3}", "start": 1}),
-        json!({"kind": "renameKeyword", "from": "lake", "to": "lakes"}),
         json!({"kind": "renamePerson", "from": "Anna", "to": "Anna B", "merge": true}),
         json!({"kind": "keywordTag", "editing": null, "name": "lake", "parent": null, "inside": false, "synonyms": "", "include_on_export": true,
             "export_containing": true, "export_synonyms": true, "person": false, "add_to_selected": true}),
@@ -55,7 +54,6 @@ fn samples() -> Vec<Value> {
         json!({"kind": "keywordCategories", "groups": [{"name": "Places", "included": true, "keywords": [{"path": "lake", "included": true}]}]}),
         json!({"kind": "moveKeyword", "keyword": "lake", "parent": "places"}),
         json!({"kind": "deleteKeyword", "keyword": "lake", "count": 12}),
-        json!({"kind": "mergeKeywords", "from": ["lake", "lakes"], "into": "lake"}),
         json!({"kind": "autoStack", "gap": 2.0}),
         json!({"kind": "advancedSearch"}),
         json!({"kind": "newSmartAlbum", "name": "Best"}),
@@ -138,7 +136,8 @@ pub(crate) fn dialogs() -> Vec<(String, Dialog)> {
 
 /// The variants of `Dialog`, read from its source.
 fn variants() -> Vec<String> {
-    let source = include_str!("state.rs");
+    // (a Windows checkout may end its lines with CRLF)
+    let source = include_str!("state.rs").replace("\r\n", "\n");
     let body = source.split("pub enum Dialog {").nth(1).unwrap().split("\n}\n").next().unwrap();
     let name = |l: &str| {
         let l = l.strip_prefix("    ")?;

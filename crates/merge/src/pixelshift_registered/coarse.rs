@@ -11,6 +11,7 @@
 use super::fft::{Fft2, phase_correlation_filtered};
 use super::measure::Kernel;
 use super::model::{self, Similarity};
+use super::positions::spread;
 use super::series::GreenSeries;
 use super::tiles::{PLANE, Tile, diamond_plane};
 use crate::pixelshift;
@@ -54,13 +55,8 @@ pub fn phase_start(s: &GreenSeries, tiles: &[Tile]) -> Option<Vec<[f64; 2]>> {
         return None;
     }
     let fft = Fft2::new(PLANE)?;
-    let step = (tiles.len() / COARSE_TILES).max(1);
-    let planes: Vec<Vec<Vec<f64>>> = tiles
-        .iter()
-        .step_by(step)
-        .take(COARSE_TILES)
-        .filter_map(|t| (0..n).map(|k| diamond_plane(s, k, t.xc, t.yc)).collect::<Option<Vec<_>>>())
-        .collect();
+    let planes: Vec<Vec<Vec<f64>>> =
+        spread(tiles, COARSE_TILES).iter().filter_map(|t| (0..n).map(|k| diamond_plane(s, k, t.xc, t.yc)).collect::<Option<Vec<_>>>()).collect();
     if planes.is_empty() {
         return None;
     }
@@ -80,11 +76,15 @@ pub fn phase_start(s: &GreenSeries, tiles: &[Tile]) -> Option<Vec<[f64; 2]>> {
     for k in 1..n {
         let st = shift(k - 1, k)?;
         chain = [chain[0] + st[0], chain[1] + st[1]];
-        let d = shift(0, k)?;
-        let use_direct = (d[0] - chain[0]).abs() <= CHAIN_AGREEMENT && (d[1] - chain[1]).abs() <= CHAIN_AGREEMENT;
-        out.push(if use_direct { d } else { chain });
+        out.push(agreed(shift(0, k)?, chain));
     }
     Some(out)
+}
+
+/// The direct shift of a frame against frame 0 where it agrees with the chain of consecutive shifts, else the chain.
+fn agreed(direct: [f64; 2], chain: [f64; 2]) -> [f64; 2] {
+    let close = (direct[0] - chain[0]).abs() <= CHAIN_AGREEMENT && (direct[1] - chain[1]).abs() <= CHAIN_AGREEMENT;
+    if close { direct } else { chain }
 }
 
 /// Start positions of one tile from a similarity model per frame (frame 0 at the origin).
@@ -120,15 +120,15 @@ fn fit_models(tiles: &[Tile], stage: &[Vec<Option<[f64; 2]>>], n: usize, fallbac
 pub fn wide_start(s: &GreenSeries, tiles: &[Tile]) -> Option<Vec<Similarity>> {
     let n = s.frame_count();
     let mut init = phase_start(s, tiles)?;
-    let sub: Vec<Tile> = tiles.iter().step_by((tiles.len() / WIDE_TILES).max(1)).take(WIDE_TILES).copied().collect();
+    let sub: Vec<Tile> = spread(tiles, WIDE_TILES);
     let kernel = Kernel::wide(n);
     let mut models: Option<Vec<Similarity>> = None;
-    for pass in 0..2 {
+    for _pass in 0..2 {
         let inits: Vec<Vec<[f64; 2]>> = sub
             .iter()
-            .map(|t| match (&models, pass) {
-                (Some(m), 1) => tile_start(m, t),
-                _ => init.clone(),
+            .map(|t| match &models {
+                Some(m) => tile_start(m, t),
+                None => init.clone(),
             })
             .collect();
         let stage: Vec<Vec<Option<[f64; 2]>>> =
@@ -165,6 +165,17 @@ mod tests {
         assert_eq!(n[4], [0.5, 0.0]);
         assert_eq!(n[8], [0.5, 0.5]);
         assert_eq!(n[12], [0.0, 0.5]);
+    }
+
+    #[test]
+    fn a_direct_shift_is_used_up_to_a_site_and_a_half_from_the_chain() {
+        let chain = [2.0, -3.0];
+        for direct in [[3.5, -3.0], [2.0, -4.5], [0.5, -1.5]] {
+            assert_eq!(agreed(direct, chain), direct);
+        }
+        for direct in [[3.5001, -3.0], [2.0, -4.5001], [f64::NAN, -3.0]] {
+            assert_eq!(agreed(direct, chain), chain);
+        }
     }
 
     #[test]

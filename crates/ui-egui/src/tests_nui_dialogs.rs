@@ -207,6 +207,7 @@ fn messages_and_activity_draw_in_the_compact_look() {
         command: "edit.undo".into(),
         params: json!({}),
         until: now + 600.0,
+        users_go_back: false,
     });
     let g1 = h.app.session.activity.start("export", "Exporting 412 photos", lcc_engine::activity::Cancel::Yes);
     g1.progress(177, 412);

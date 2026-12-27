@@ -1,0 +1,302 @@
+//! What a zoomed Export preview needs beyond its picture: the file at full size, rendered when first zoomed in
+//! on a file whose picture is smaller, and the part of it on screen. The web build has no threads: it renders no full
+//! version, and cuts the part on screen on the UI thread.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use egui::{Rect, TextureHandle, pos2, vec2};
+use lcc_catalog::PhotoId;
+use lcc_engine::activity::Cancel;
+use lcc_engine::export::{ExportOptions, FullPreview, PREVIEW_LONG_EDGE};
+use lcc_raster::Rgba8;
+
+use crate::LccApp;
+use crate::export_fit::Placed;
+
+/// Screen pixels uploaded beyond the visible part, on each side, so that a small pan shows sharp pixels at once.
+const MARGIN_PX: f32 = 256.0;
+
+/// The rendered picture zoomed views are cut from.
+#[derive(Clone)]
+pub(crate) struct Source {
+    /// Which settings it shows.
+    pub of: u64,
+    pub sdr: Arc<Rgba8>,
+}
+
+/// What the zoomed view wants now.
+pub(crate) struct Wish {
+    pub photo: PhotoId,
+    pub opts: ExportOptions,
+    /// Which settings and photo (without the size the picture is shown at).
+    pub of: u64,
+    /// The size of the file.
+    pub file: [usize; 2],
+    /// The picture's render, when it is the file's own size.
+    pub real: Option<Source>,
+}
+
+struct FullJob {
+    of: u64,
+    cancel: Arc<AtomicBool>,
+    done: Arc<Mutex<Option<Result<Source, String>>>>,
+}
+
+/// The part of a [`Source`] uploaded.
+pub(crate) struct Window {
+    pub of: u64,
+    pub tex: TextureHandle,
+    /// The part of the picture it shows, 0 to 1 each way.
+    pub covers: Rect,
+    scale: f32,
+    /// The source's long edge.
+    from: usize,
+}
+
+struct Cut {
+    of: u64,
+    covers: Rect,
+    scale: f32,
+    from: usize,
+    nearest: bool,
+    done: Arc<Mutex<Option<Rgba8>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Detail {
+    full: Option<Source>,
+    job: Option<FullJob>,
+    failed: Option<(u64, String)>,
+    pub window: Option<Window>,
+    cut: Option<Cut>,
+    /// Something is on its way (the headless tests wait for it).
+    pub busy: bool,
+    /// Full renders started (tests).
+    pub renders: u64,
+    /// Stands in for the engine's memory limit (tests).
+    pub(crate) limit: Option<usize>,
+}
+
+impl Detail {
+    /// Why the full version of `of` can't be made.
+    pub(crate) fn error(&self, of: u64) -> Option<&str> {
+        self.failed.as_ref().filter(|(k, _)| *k == of).map(|(_, e)| e.as_str())
+    }
+
+    /// The source zoomed views of `wish` are cut from, if there is one.
+    pub(crate) fn source(&self, wish: &Wish) -> Option<Source> {
+        wish.real.clone().filter(|s| s.of == wish.of).or_else(|| self.full.clone().filter(|s| s.of == wish.of))
+    }
+
+    /// Whether the full render in progress has been cancelled; `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn cancelled(&self) -> Option<bool> {
+        self.job.as_ref().map(|j| j.cancel.load(Ordering::Relaxed))
+    }
+
+    /// The long edge of the full version held (tests).
+    #[cfg(test)]
+    pub(crate) fn full_edge(&self) -> Option<usize> {
+        self.full.as_ref().map(|s| s.sdr.width.max(s.sdr.height))
+    }
+
+    /// Free everything and stop the full render (it ends at its next step). Called every frame the tab is away.
+    pub(crate) fn forget(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            if job.done.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                self.job = None;
+            }
+        }
+        (self.full, self.failed, self.window, self.cut, self.busy) = (None, None, None, None, false);
+    }
+
+    /// The picture is at home: nothing of the zoomed view stays on the GPU. A running full render goes on and is kept.
+    pub(crate) fn rest(&mut self) {
+        (self.window, self.cut) = (None, None);
+    }
+
+    /// Every frame on the tab, zoomed or not: take finished work over, and cancel and free what is of other settings or
+    /// another photo.
+    pub(crate) fn tend(&mut self, ctx: &egui::Context, of: u64) {
+        // the full version of other settings is memory held for nothing
+        if self.full.as_ref().is_some_and(|s| s.of != of) {
+            self.full = None;
+        }
+        if let Some(job) = &self.job {
+            if job.of != of {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            let result = job.done.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(result) = result
+                && let Some(job) = self.job.take()
+                && !job.cancel.load(Ordering::Relaxed)
+            {
+                match result {
+                    Ok(source) => self.full = Some(source),
+                    Err(e) => self.failed = Some((job.of, e)),
+                }
+            }
+        }
+        let cut = self.cut.as_ref().and_then(|c| c.done.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if let Some(picture) = cut
+            && let Some(c) = self.cut.take()
+        {
+            let color = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.as_bytes());
+            // the file's own pixels as squares; anything else smooth
+            let options = if c.nearest { crate::render::PHOTO_TEXTURE } else { egui::TextureOptions::LINEAR };
+            let tex = match self.window.take() {
+                Some(mut w) => {
+                    w.tex.set(color, options);
+                    w.tex
+                }
+                None => ctx.load_texture("export-tab-window", color, options),
+            };
+            self.window = Some(Window { of: c.of, tex, covers: c.covers, scale: c.scale, from: c.from });
+        }
+    }
+}
+
+/// Bring the zoomed view towards `wish`, drawn at `at` in `area`. `ready`: the picture itself is of these settings.
+pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, at: Placed, area: Rect, ready: bool, paused: bool) {
+    let detail = &app.export_picture.detail;
+    let source = detail.source(wish);
+    let needs_full = !app.export_picture.inline() && source.is_none() && wish.real.is_none() && detail.error(wish.of).is_none();
+    if needs_full && ready && !paused && detail.job.is_none() {
+        start_full(app, ctx, wish);
+    }
+    if let Some(source) = source {
+        cut(app, ctx, wish, source, at, area);
+    }
+    let detail = &mut app.export_picture.detail;
+    detail.busy = !paused && (detail.job.is_some() || detail.cut.is_some());
+}
+
+fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
+    let limit = app.export_picture.detail.limit.unwrap_or_else(lcc_engine::export::full_preview_limit);
+    let Some(photo) = app.session.catalog.photo(wish.photo) else { return };
+    let plan = lcc_engine::export::full_preview(photo, &wish.opts, limit);
+    let gpu = lcc_engine::export::export_gpu() && plan != FullPreview::OnProcessor;
+    let (edge, bytes) = match plan {
+        FullPreview::TooLarge => (PREVIEW_LONG_EDGE, 0),
+        _ => (u32::MAX, lcc_engine::export::full_preview_bytes(photo, &wish.opts, gpu)),
+    };
+    let prepared = match lcc_engine::export::prepare_preview_at(&mut app.session, wish.photo, &wish.opts, edge) {
+        Ok(p) => p.keep_hdr(false),
+        Err(e) => {
+            app.export_picture.detail.failed = Some((wish.of, e));
+            ctx.request_repaint();
+            return;
+        }
+    };
+    let prepared = if plan == FullPreview::OnProcessor { prepared.on_processor() } else { prepared };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(Mutex::new(None));
+    let guard = app.session.activity.start(
+        crate::export_picture::KIND,
+        crate::export_picture::TASK,
+        Cancel::Drop("a preview render that writes nothing; a newer one replaces it"),
+    );
+    #[cfg(test)]
+    let hold = app.export_picture.hold.clone();
+    let started = std::thread::Builder::new().name("lc-export-tab-full".into()).spawn({
+        let (cancel, done, ctx, of) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.of);
+        move || {
+            let _guard = guard;
+            #[cfg(test)]
+            let _held = hold.as_ref().map(|h| h.lock().unwrap_or_else(PoisonError::into_inner));
+            let stopped = || cancel.load(Ordering::Relaxed);
+            let result = match lcc_engine::export::hold_preview_memory(bytes, &stopped) {
+                None => Err("cancelled".to_string()),
+                Some(_memory) => prepared.preview_as_exported_until(&stopped).map(|p| {
+                    let sdr = if p.space == lcc_pipeline::OutputSpace::Srgb { p.sdr } else { p.to_display().0 };
+                    Source { of, sdr: Arc::new(sdr) }
+                }),
+            };
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            ctx.request_repaint();
+        }
+    });
+    let detail = &mut app.export_picture.detail;
+    match started {
+        Ok(_) => {
+            detail.renders = detail.renders.saturating_add(1);
+            detail.job = Some(FullJob { of: wish.of, cancel, done });
+        }
+        Err(e) => detail.failed = Some((wish.of, format!("the preview could not be started: {e}"))),
+    }
+}
+
+/// The visible part of the picture drawn at `at` in `area`, 0 to 1 each way.
+fn visible(at: Placed, area: Rect) -> Rect {
+    let seen = at.rect.intersect(area);
+    let size = at.rect.size().max(vec2(f32::MIN_POSITIVE, f32::MIN_POSITIVE));
+    let part = |p: egui::Pos2| pos2(((p.x - at.rect.left()) / size.x).clamp(0.0, 1.0), ((p.y - at.rect.top()) / size.y).clamp(0.0, 1.0));
+    Rect::from_min_max(part(seen.min), part(seen.max))
+}
+
+/// Upload the part of `source` on screen, unless what is up covers it.
+fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: Placed, area: Rect) {
+    let detail = &mut app.export_picture.detail;
+    if detail.cut.is_some() {
+        return;
+    }
+    let seen = visible(at, area);
+    let from = source.sdr.width.max(source.sdr.height);
+    let covered = detail.window.as_ref().is_some_and(|w| {
+        // (a pixel of slack: the part is cut at whole source pixels)
+        w.of == source.of && w.from == from && w.scale == at.scale && w.covers.expand(1e-4).contains_rect(seen)
+    });
+    if covered {
+        return;
+    }
+    // the picture's size on screen, in screen pixels
+    let on_screen = vec2(wish.file[0] as f32, wish.file[1] as f32) * at.scale;
+    let margin = vec2(MARGIN_PX, MARGIN_PX) / on_screen.max(vec2(1.0, 1.0));
+    let want = Rect::from_min_max(seen.min - margin, seen.max + margin).intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    let (sw, sh) = (source.sdr.width.max(1), source.sdr.height.max(1));
+    let x0 = ((want.left() * sw as f32).floor().max(0.0) as usize).min(sw - 1);
+    let y0 = ((want.top() * sh as f32).floor().max(0.0) as usize).min(sh - 1);
+    let x1 = ((want.right() * sw as f32).ceil().max(0.0) as usize).clamp(x0 + 1, sw);
+    let y1 = ((want.bottom() * sh as f32).ceil().max(0.0) as usize).clamp(y0 + 1, sh);
+    let covers = Rect::from_min_max(pos2(x0 as f32 / sw as f32, y0 as f32 / sh as f32), pos2(x1 as f32 / sw as f32, y1 as f32 / sh as f32));
+    // the screen pixels that part covers: a source with more of them is scaled down, else uploaded as it is
+    let screen = [(covers.width() * on_screen.x).round().max(1.0) as usize, (covers.height() * on_screen.y).round().max(1.0) as usize];
+    let real = sw.max(sh) >= wish.file[0].max(wish.file[1]);
+    let done = Arc::new(Mutex::new(None));
+    let display = app.renderer.display().cloned();
+    let work = {
+        let (done, ctx, src) = (Arc::clone(&done), ctx.clone(), Arc::clone(&source.sdr));
+        move || {
+            let (w, h) = (x1 - x0, y1 - y0);
+            let mut part = Rgba8::new(w, h);
+            for (row, out) in part.data.chunks_mut(w).enumerate() {
+                let start = (y0 + row).saturating_mul(sw).saturating_add(x0);
+                if let Some(line) = src.data.get(start..start.saturating_add(out.len())) {
+                    out.copy_from_slice(line);
+                }
+            }
+            let mut part = if screen[0] < w { crate::export_preview::resize8(&part, screen[0], screen[1]) } else { part };
+            if let Some(d) = &display
+                && let Err(e) = d.profile.from_srgb(&mut part)
+            {
+                log::warn!("display profile: {e}");
+            }
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
+            ctx.request_repaint();
+        }
+    };
+    // without threads it runs here: a crop and a resize of about what the screen shows
+    let started = if app.export_picture.inline() {
+        work();
+        Ok(())
+    } else {
+        std::thread::Builder::new().name("lc-export-tab-window".into()).spawn(work).map(|_| ())
+    };
+    let detail = &mut app.export_picture.detail;
+    match started {
+        Ok(()) => detail.cut = Some(Cut { of: source.of, covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done }),
+        Err(e) => log::warn!("export preview: the zoomed view could not be started: {e}"),
+    }
+}

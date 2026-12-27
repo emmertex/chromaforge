@@ -1,8 +1,8 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/reference/mod.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
-// Modified by the porting contributors (2026): the ColorChecker 24 (before Nov 2014) only, the app's frame type.
+// Modified by the porting contributors (2026): the ColorChecker 24 (before Nov 2014) and SpyderCHECKR 24 only, the app's
+// frame type, perspective patch placement.
 //! Built-in chart definitions (D50 CIELAB), patch-grid geometry ([`ChartCorners`]), and un-demosaiced raw measurement.
-//! External charts are loaded via [`file`].
 
 use std::borrow::Cow;
 
@@ -11,6 +11,11 @@ use crate::frame::RawFrame;
 use crate::linalg::Vec3;
 use crate::profile::CLIP_LEVEL;
 use crate::target::{Patch, PatchSet};
+use lcc_geom::{Homography, Point};
+
+/// How much longer than it should be the short way of a grid may look (perspective) before the quarter turn is taken
+/// to be wrong: the charts are 1.5 to 1.
+pub const SHAPE_SLACK: f64 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -21,6 +26,11 @@ pub struct Layout {
 impl Layout {
     pub fn patches(self) -> usize {
         self.columns * self.rows
+    }
+
+    /// The grid as it lies in the frame after `turns` quarter turns: an odd number swaps columns and rows.
+    pub fn turned(self, turns: u8) -> Layout {
+        if turns % 2 == 1 { Layout { columns: self.rows, rows: self.columns } } else { self }
     }
 }
 
@@ -214,7 +224,17 @@ impl ChartCorners {
         [self.top_left, self.top_right, self.bottom_right, self.bottom_left]
     }
 
-    /// True if all edges >= 8 px and quadrilateral is strictly convex (non-self-intersecting).
+    /// True if the grid's shape says `turns` is a quarter turn out: it is clearly (by more than [`SHAPE_SLACK`])
+    /// wider than tall where the chart so turned is taller than wide, or the other way round.
+    pub fn contradicts_turns(&self, chart: &Chart, turns: u8) -> bool {
+        let width = (distance(self.top_left, self.top_right) + distance(self.bottom_left, self.bottom_right)) / 2.0;
+        let height = (distance(self.top_left, self.bottom_left) + distance(self.top_right, self.bottom_right)) / 2.0;
+        let layout = chart.layout.turned(turns);
+        if layout.rows > layout.columns { width > height * SHAPE_SLACK } else { height > width * SHAPE_SLACK }
+    }
+
+    /// True if all edges >= 8 px, the quadrilateral is strictly convex (non-self-intersecting) and its corners go
+    /// round clockwise on screen (the other way round is a mirrored grid, which no chart is).
     pub fn is_usable(&self) -> bool {
         let p = self.points();
         for i in 0..4 {
@@ -226,22 +246,31 @@ impl ChartCorners {
             }
         }
         let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-        let turns: Vec<f64> = (0..4).map(|i| cross(p[i], p[(i + 1) % 4], p[(i + 2) % 4])).collect();
-        turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0)
+        (0..4).all(|i| cross(p[i], p[(i + 1) % 4], p[(i + 2) % 4]) > 0.0)
     }
 
-    /// Bilinear centre of patch `index` in `layout`.
+    /// Where the grid's point `(u, v)` (each `0..=1`, from the top left) lies in the frame. A chart is flat, so
+    /// the four corners fix a perspective view of it (the same mapping `lcc_geom` and the colour fit use); corners
+    /// that fix none (three in a line) are interpolated.
+    pub fn point(&self, u: f64, v: f64) -> [f64; 2] {
+        let unit = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(x, y)| Point::new(x, y));
+        let quad = self.points().map(|[x, y]| Point::new(x, y));
+        match Homography::from_quads(&unit, &quad) {
+            Some(h) => {
+                let p = h.apply(Point::new(u, v));
+                [p.x, p.y]
+            }
+            None => lerp(lerp(self.top_left, self.top_right, u), lerp(self.bottom_left, self.bottom_right, u), v),
+        }
+    }
+
+    /// Centre of patch `index` in `layout`.
     pub fn patch_centre(&self, layout: Layout, index: usize) -> [f64; 2] {
         let columns = layout.columns.max(1);
         let rows = layout.rows.max(1);
         let column = (index % columns) as f64;
         let row = (index / columns) as f64;
-        let u = (column + 0.5) / columns as f64;
-        let v = (row + 0.5) / rows as f64;
-
-        let top = lerp(self.top_left, self.top_right, u);
-        let bottom = lerp(self.bottom_left, self.bottom_right, u);
-        lerp(top, bottom, v)
+        self.point((column + 0.5) / columns as f64, (row + 0.5) / rows as f64)
     }
 
     /// Half-extent `[hx, hy]` in frame pixels for `fraction` of a cell (`centre - extent .. centre + extent`).
@@ -258,7 +287,7 @@ impl ChartCorners {
     }
 }
 
-pub(crate) fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
@@ -270,10 +299,10 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 pub struct ChartMeasurement {
     /// Camera-native mean RGB per patch (reading order).
     pub camera_rgb: Vec<Vec3>,
-    /// Reference XYZ under fitting illuminant.
+    /// Reference XYZ, D50.
     pub reference_xyz: Vec<Vec3>,
     pub ids: Vec<String>,
-    /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples.
+    /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples or no channel has any signal.
     pub variation: Vec<f64>,
     pub sample_counts: Vec<usize>,
     /// Blown patches, from the pixels as read: the mean or at least [`CLIPPED_SHARE`] of the pixels reach
@@ -310,14 +339,8 @@ impl ChartMeasurement {
 
     /// Recover D50 CIELAB from `reference_xyz`.
     pub fn reference_lab(&self, index: usize) -> Vec3 {
-        let xyz = self.reference_xyz[index];
-        let adapt = color::white_map(color::Cat::Bradford, xyz_white(), d50());
-        color::xyz_to_lab(adapt * xyz, d50())
+        color::xyz_to_lab(self.reference_xyz[index], d50())
     }
-}
-
-fn xyz_white() -> Vec3 {
-    d50()
 }
 
 /// Map `(frame_row, frame_column)` (in rotated grid) under `turns` CW quarter turns to `(chart_row, chart_column)` (pure rotation).
@@ -340,9 +363,7 @@ pub fn measure(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_f
 /// Sample un-demosaiced camera-native RGB with screen-order `corners` and `quarter_turns` CW (`0..4`; odd turns transpose `layout`).
 pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_fraction: f64, quarter_turns: u8) -> ChartMeasurement {
     let turns = quarter_turns % 4;
-    let layout = if turns % 2 == 1 { Layout { columns: chart.layout.rows, rows: chart.layout.columns } } else { chart.layout };
-    let half_width = frame.width;
-    let half_height = frame.height;
+    let layout = chart.layout.turned(turns);
     let count = layout.patches();
 
     let mut camera_rgb = Vec::with_capacity(count);
@@ -362,12 +383,10 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         let (chart_row, chart_column) = chart_cell(turns, frame_row, frame_column, chart_rows, chart_columns);
         let chart_index = (chart_row * chart_columns + chart_column).min(count - 1);
         let centre = corners.patch_centre(layout, index);
-        let x0 = (centre[0] - extent[0]).floor().max(0.0) as usize;
-        let x1 = ((centre[0] + extent[0]).ceil() as usize).min(half_width);
-        let y0 = (centre[1] - extent[1]).floor().max(0.0) as usize;
-        let y1 = ((centre[1] + extent[1]).ceil() as usize).min(half_height);
-
-        let (values, _, _) = frame.block_means(1, [x0, y0, x1.max(x0 + 1), y1.max(y0 + 1)]);
+        let values = match frame.window(centre, extent) {
+            Some(window) => frame.block_means(1, window).0,
+            None => Vec::new(),
+        };
         let mut sums = [0.0f64; 3];
         let mut sums_sq = [0.0f64; 3];
         let n = values.len();
@@ -384,15 +403,19 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
 
         let mut mean = [0.0f64; 3];
         let mut spread = 0.0f64;
+        // a patch with no signal at all has no evenness to speak of
+        let mut signal = false;
         if n > 0 {
             for c in 0..3 {
                 mean[c] = sums[c] / n as f64;
                 let var = (sums_sq[c] / n as f64 - mean[c] * mean[c]).max(0.0);
                 if mean[c] > 0.0 {
+                    signal = true;
                     spread = spread.max(var.sqrt() / mean[c]);
                 }
             }
-        } else {
+        }
+        if !signal {
             spread = f64::INFINITY;
         }
 
@@ -400,9 +423,10 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         variation.push(spread);
         sample_counts.push(n);
         clipped.push(mean.iter().any(|v| *v >= CLIP_LEVEL) || (n > 0 && blown as f64 >= CLIPPED_SHARE * n as f64));
-        let patch = &chart.patches[chart_index];
-        ids.push(patch.id.to_string());
-        reference_xyz.push(color::lab_to_xyz(Vec3::new(patch.lab[0], patch.lab[1], patch.lab[2]), d50()));
+        // (a chart short of patches for its layout, which no built-in one is, leaves the rest unnamed and black)
+        let (id, lab) = chart.patches.get(chart_index).map_or_else(|| (String::new(), [0.0; 3]), |p| (p.id.to_string(), p.lab));
+        ids.push(id);
+        reference_xyz.push(color::lab_to_xyz(Vec3::new(lab[0], lab[1], lab[2]), d50()));
     }
 
     ChartMeasurement { camera_rgb, reference_xyz, ids, variation, sample_counts, clipped }
@@ -410,6 +434,13 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_patch_with_no_signal_is_not_taken_for_an_even_one() {
+        let black = crate::frame::RawFrame::from_rgb(120, 80, vec![[0.0; 3]; 9600]).unwrap();
+        let measured = super::measure(&black, &super::COLORCHECKER_CLASSIC, &super::ChartCorners::from_rect(0.0, 0.0, 120.0, 80.0), 0.6);
+        assert!(measured.variation.iter().all(|v| v.is_infinite()), "{:?}", measured.variation);
+    }
+
     use super::*;
 
     #[test]
@@ -551,6 +582,40 @@ mod tests {
         let back = turned.transposed();
         assert_eq!(back.patches, COLORCHECKER_CLASSIC.patches);
         assert_eq!(back.layout, COLORCHECKER_CLASSIC.layout);
+    }
+
+    #[test]
+    fn a_grid_contradicts_a_quarter_turn_only_when_clearly_the_wrong_way_round() {
+        let chart = &COLORCHECKER_CLASSIC;
+        for (width, height, wrong_upright, wrong_turned) in [
+            (300.0, 200.0, false, true),
+            (200.0, 300.0, true, false),
+            (100.0, 119.0, false, false),
+            (100.0, 121.0, true, false),
+            (119.0, 100.0, false, false),
+            (121.0, 100.0, false, true),
+        ] {
+            let corners = ChartCorners::from_rect(0.0, 0.0, width, height);
+            assert_eq!(corners.contradicts_turns(chart, 0), wrong_upright, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 2), wrong_upright, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 1), wrong_turned, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 3), wrong_turned, "{width} x {height}");
+        }
+    }
+
+    #[test]
+    fn a_grid_seen_at_an_angle_is_placed_in_perspective() {
+        // nearer side longer: the grid's middle is where the diagonals cross, not the corners' average (50, 50)
+        let corners = ChartCorners { top_left: [0.0, 0.0], top_right: [100.0, 20.0], bottom_right: [100.0, 80.0], bottom_left: [0.0, 100.0] };
+        let middle = corners.patch_centre(Layout { columns: 1, rows: 1 }, 0);
+        assert!((middle[0] - 62.5).abs() < 1e-9 && (middle[1] - 50.0).abs() < 1e-9, "{middle:?}");
+        for (point, (u, v)) in corners.points().iter().zip([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]) {
+            let got = corners.point(u, v);
+            assert!((got[0] - point[0]).abs() < 1e-9 && (got[1] - point[1]).abs() < 1e-9, "{got:?} vs {point:?}");
+        }
+        // corners that fix no view are interpolated, and stay finite
+        let line = ChartCorners { top_left: [0.0, 0.0], top_right: [10.0, 0.0], bottom_right: [20.0, 0.0], bottom_left: [30.0, 0.0] };
+        assert!(line.point(0.5, 0.5).iter().all(|v| v.is_finite()));
     }
 
     #[test]

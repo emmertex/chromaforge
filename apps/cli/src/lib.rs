@@ -6,7 +6,7 @@
 //! <cli> open-url [--library DIR | --connect [ADDR]] URL
 //! <cli> mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
 //! <cli> render <in> -o <out> [--set control=value]… [--settings FILE.json|PRESET-FILE] [--preset ID] [--size N] [--quality Q] [--trim IN,OUT]
-//! <cli> snapshot [--library DIR | --demo] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
+//! <cli> snapshot [--library DIR | --demo] [--example-machine] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! <cli> merge hdr|panorama|hdr-panorama|hdr-batch|focus|pixel-shift [OPTIONS] FILES…
 //! <cli> synth-merge hdr|panorama|focus -o DIR
 //! <cli> denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
@@ -124,10 +124,13 @@ USAGE:
       Options:
         --demo            the procedural demo library (default unless --library or FILES)
         --library DIR     open (or create) a {app} library
+        --example-machine show a made-up computer (addresses, memory, graphics card, folders)
+                          instead of this one, for pictures that get published
         --script FILE     JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
-                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
+                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?, frames?}` waits for renders
+                          (after running `frames` frames, 60 to a second).
                           A failed request (\"ok\": false) does not stop the script, but the exit
                           status is non-zero when any request failed. `--script -` reads
                           stdin and answers each line as it arrives (until EOF).
@@ -1299,11 +1302,13 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let mut output: Option<String> = None;
     let mut size = [1600.0f32, 1000.0];
     let mut scale = 1.0f32;
+    let mut example_machine = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args.get(i).map_or("", String::as_str) {
             "--demo" => {}
+            "--example-machine" => example_machine = true,
             "--library" => library = Some(library_arg(take_value(args, &mut i, "--library")?)?),
             "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
             "-o" | "--output" => output = Some(take_value(args, &mut i, "-o")?.to_string()),
@@ -1383,6 +1388,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // before the first frame can start background adapter discovery.
     // This UI state is session-local: the CLI neither loads nor saves desktop ui.json.
     app.ui.settings.gpu = false;
+    app.example_machine = example_machine;
     // as the desktop app opens it: an empty library on the grid, where Import is offered
     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
     let mut h = Headless::new(app, size, scale);
@@ -1430,6 +1436,10 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             let mut reply = match method.as_str() {
                 "ui.settle" => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
+                    // `frames`: run this many first (60 a second), so timed things on screen have run out
+                    for _ in 0..params.get("frames").and_then(Value::as_u64).unwrap_or(0).min(36_000) {
+                        h.step();
+                    }
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
                 "ui.screenshot" => {

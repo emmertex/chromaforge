@@ -283,7 +283,6 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::LabelNames { .. }
         | Dialog::RenamePhoto { .. }
         | Dialog::Rename { .. }
-        | Dialog::RenameKeyword { .. }
         | Dialog::RenamePerson { .. }
         | Dialog::KeywordTag { .. }
         | Dialog::KeywordSet { .. }
@@ -316,7 +315,6 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         Dialog::Import { .. }
         | Dialog::LightroomResult { .. }
         | Dialog::KeywordCategories { .. }
-        | Dialog::MergeKeywords { .. }
         | Dialog::AdvancedSearch { .. }
         | Dialog::WhatsNew
         | Dialog::SystemInfo { .. }
@@ -422,7 +420,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::LightroomStopped { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
-        Dialog::RenameKeyword { .. } => "Rename Keyword",
         Dialog::RenamePerson { .. } => "Rename Person",
         Dialog::KeywordTag { editing: None, .. } => "Create Keyword Tag",
         Dialog::KeywordTag { .. } => "Edit Keyword Tag",
@@ -430,7 +427,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::MoveKeyword { .. } => "Merge Keywords",
         Dialog::KeywordSet { .. } => "Edit Keyword Set",
         Dialog::KeywordCategories { .. } => "Review Keyword Categories",
-        Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
         Dialog::AllMetadata { .. } => "All Metadata",
         Dialog::SystemInfo { .. } => "System Info",
@@ -538,10 +534,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     };
     // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
-    // The two managers' lists fill the window and never widen it; each keeps the size it is given, across starts.
-    let profiles_manager = matches!(dlg, Dialog::ProfileManager { .. });
-    let presets = matches!(dlg, Dialog::PresetsManager { .. }) || profiles_manager;
-    let mut kept = if profiles_manager { app.ui.profile_manager_size } else { app.ui.presets_manager_size };
+    // The two managers' lists fill the window and never widen it; each keeps its size and place across restarts.
+    let manager = match dlg {
+        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
+        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
+        _ => None,
+    };
     let window_id = window_id(&dlg);
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
@@ -587,9 +585,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let aside = (insets.left - insets.right) / 2.0;
     let window = if sheet {
         window.held(kind, window_id, None).sheet(width, egui::vec2(aside, -insets.bottom))
-    } else if presets {
+    } else if let Some(name) = manager {
         let opens = egui::vec2(width, (screen.height() * 0.8).min(900.0));
-        window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into()).kept(&mut kept)
+        let window = window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into());
+        window.keeps(crate::window_memory::Keeps::AcrossRestarts, name)
     } else {
         window.held(kind, window_id, width)
     };
@@ -1820,39 +1819,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::widgets::register(ui.ctx(), "check:personMerge", r.rect);
                     }
                 }
-                Dialog::RenameKeyword { from, to } => {
-                    let n = app.caches.dialog_count(&app.session.catalog, ("renameKeyword", from.as_str()), || {
-                        app.session.catalog.photos().filter(|p| p.meta.keywords.iter().any(|k| lcc_catalog::keywords::is_under(k, from))).count()
-                    });
-                    if dialog_field(ui, "field:keywordName", to, "New name") {
-                        confirm = true;
-                    }
-                    crate::dialog_frame::note(ui,
-                        egui::RichText::new(crate::i18n::tr_format!("Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.",
-                            if n == 1 { "" } else { "s" }, from = from, n = n))
-                        .color(t.text_dim),
-                    );
-                }
-                Dialog::MergeKeywords { from, into } => {
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Replace {} with:", from.iter().map(|f| format!("“{f}”")).collect::<Vec<_>>().join(", "))).color(t.text_label));
-                    if dialog_field(ui, "field:keywordInto", into, "Keyword") {
-                        confirm = true;
-                    }
-                    let options: Vec<String> = app
-                        .caches
-                        .suggestions(&app.session.catalog, from, into, 12)
-                        .iter()
-                        .filter(|k| !from.iter().any(|f| lcc_catalog::keywords::is_under(k, f)))
-                        .cloned()
-                        .collect();
-                    ui.horizontal_wrapped(|ui| {
-                        for k in options {
-                            if ui.add(egui::Button::new(egui::RichText::new(&k).color(t.text_label)).corner_radius(10.0)).clicked() {
-                                *into = k;
-                            }
-                        }
-                    });
-                }
                 Dialog::TextPrompt { value, hint, .. } => {
                     if dialog_field(ui, "field:prompt", value, hint) {
                         confirm = true;
@@ -2571,7 +2537,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             };
             // (these scroll by themselves)
-            if export || presets {
+            if export || manager.is_some() {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2734,9 +2700,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::PublishService { form, .. } => crate::panels::publish::dialog_ok(form),
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Republish All",
-                    Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lcc_catalog::keywords::same(from, to) => "Merge Keywords",
-                    Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
-                    Dialog::MergeKeywords { .. } => "Merge Keywords",
+                    Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenamePerson { .. } => "Rename",
                     Dialog::AutoStack { .. } => "Create Stacks",
                     Dialog::AdvancedSearch { .. } => "Search",
                     Dialog::CaptureTime { .. } => "Change Time",
@@ -2898,11 +2862,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    if profiles_manager {
-        app.ui.profile_manager_size = kept;
-    } else if presets {
-        app.ui.presets_manager_size = kept;
-    }
     if let Some(w) = &shown
         && app.ui.settings.close_dialogs_outside
         && clicked_backdrop(ctx, w.response.rect, popup_was_open)
@@ -3765,7 +3724,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.run("photo.rename", json!({"ids": [*id], "template": template}))
         }
         Dialog::Rename { template, start, texts } => app.run("photo.rename", json!({"template": template, "start": start, "texts": texts})),
-        Dialog::RenameKeyword { from, to } => app.run("keyword.rename", json!({"from": from, "to": to})),
         Dialog::RenamePerson { from, to, merge } => app.run("faces.renamePerson", json!({"from": from, "to": to.trim(), "merge": merge})),
         Dialog::KeywordTag {
             editing,
@@ -3778,7 +3736,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             export_synonyms,
             person,
             add_to_selected,
-            reveal,
         } => {
             let mut params = json!({
                 "synonyms": synonyms.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
@@ -3805,11 +3762,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                     *params.field_mut("name") = json!(name);
                     *params.field_mut("parent") = if *inside { json!(parent) } else { serde_json::Value::Null };
                     *params.field_mut("addToSelected") = json!(add_to_selected);
-                    let r = app.run("keyword.create", params);
-                    if *reveal && let Ok(made) = &r {
-                        app.ui.reveal_keyword = made["keyword"].as_str().map(str::to_string);
-                    }
-                    r
+                    app.run("keyword.create", params)
                 }
             }
         }
@@ -3871,7 +3824,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             r
         }
-        Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
         Dialog::AutoStack { gap, top } => app.run("stack.auto", json!({"gap": gap, "top": top})),
         Dialog::AdvancedSearch { search } => {
             // a half-typed number or an unsupported condition keeps the panel open on the problem

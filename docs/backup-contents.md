@@ -2,7 +2,7 @@
 
 # What a backup holds
 
-A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked "a backup only", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, and the engine's tests fail when the app writes one.
+A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked "a backup only", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, so a file the app starts writing has to be added to the table.
 
 ## In a library's folder
 
@@ -12,6 +12,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `catalog.log` | the catalog | **yes** |  |
 | `catalog.snap` | the catalog | **yes** |  |
 | `lineage.json` | the catalog | **yes** |  |
+| `catalog.log.damaged-*` | set aside for you to look at | no | a damaged log the app set aside, kept for the user to look at |
 | `prefs.json` | your own work | **yes** |  |
 | `presets.json` | your own work | **yes** |  |
 | `folder-stamps.json` | tied to the catalog | **yes** |  |
@@ -26,8 +27,8 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
 | `face-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
 | `ml-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
-| `denoise/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
-| `subject-masks/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
+| `denoise/` | large, built again on demand | a backup only (its `.lcdn` files) | the copy kept before an upgrade leaves it out |
+| `subject-masks/` | large, built again on demand | a backup only (its `.lcsm` files) | the copy kept before an upgrade leaves it out |
 | `view.json` | where you left off | no | where the user left off (source, sort, selection), not something set up; rewritten at every close |
 | `import-finishing.json` | where you left off | no | the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done |
 | `background-skipped.json` | tied to the catalog | no | which photos the background jobs found nothing to do for; they are tried again if it is lost |
@@ -74,3 +75,13 @@ None of this belongs to one library, so no backup of a library holds it, and a r
 | `immich/` | large, built again on demand | the Immich accounts' cache |
 | `logs/` | a working file | the log files |
 | `window-init.marker` | a working file | a marker that a window opened, to notice a graphics failure |
+| `window-lost` | a working file | which graphics backend a window lost its device with |
+| `window-renderer-2` | a working file | the graphics backend chosen for the window |
+| `gpu-init.marker` | a working file | a marker that the graphics card was being set up, to notice a failure |
+| `gpu-lost.marker` | a working file | a marker that the graphics card was lost |
+| `control-surfaces.json` | your own work | the settings of control surfaces |
+| `ui.json.corrupt-*` | set aside for you to look at | a damaged settings file of the interface, set aside |
+| `ui.json.layout-*` | set aside for you to look at | the interface's settings as they were before a damaged layout was dropped |
+| `models/` | large, built again on demand | downloaded face models |
+| `denoise-models/` | large, built again on demand | downloaded denoise models |
+| `ml-models/` | large, built again on demand | downloaded search and selection models |

@@ -53,6 +53,8 @@ struct State {
     stop: bool,
     /// The folder of the write being made.
     current: Option<PathBuf>,
+    /// The photo file of the write being made.
+    writing: Option<PathBuf>,
     /// The batch running (jobs queued since the writer was last idle): how many are done of how many, and its row in
     /// the activity stack while it runs.
     batch_done: u64,
@@ -129,22 +131,23 @@ impl Writer {
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
     }
 
-    /// Forget every write that has not started, and what the finished ones left to take in. A write being made goes on
-    /// (it is of what the library held before): its result is dropped by [`Writer::discard_done`] once it has ended.
-    pub fn discard_queued(&self) -> usize {
+    /// The photo file whose sidecar is being written now.
+    pub fn writing(&self) -> Option<PathBuf> {
+        lock(&self.shared).writing.clone()
+    }
+
+    /// Forget every write that has not started: its packet is of the library as held in memory. Each one's photo and
+    /// original are given back, so the write can be made again from a library opened anew. A write being made goes on,
+    /// and its result comes with the finished ones ([`Writer::take_done`]).
+    pub fn take_queued(&self) -> Vec<(PhotoId, PathBuf)> {
         let mut s = lock(&self.shared);
-        let n = s.jobs.len();
-        s.queue.clear();
-        s.jobs.clear();
+        let State { queue, jobs, .. } = &mut *s;
+        let taken = queue.drain(..).filter_map(|id| jobs.remove(&id).map(|j| (id, j.original))).collect();
+        jobs.clear();
         // (the batch's count is of what was queued: nothing queued is left to count)
         s.batch_total = s.batch_done;
         self.shared.1.notify_all();
-        n
-    }
-
-    /// Drop the results of the writes that finished, without taking them in.
-    pub fn discard_done(&self) {
-        lock(&self.shared).done.clear();
+        taken
     }
 
     /// Wait until every queued write is made, at most `timeout`. Whether it is idle.
@@ -193,13 +196,6 @@ impl Writer {
     }
 }
 
-impl Writer {
-    /// Give the writer up without waiting: the write it is making ends on its thread, and nobody takes in what it did.
-    pub fn leave(mut self) {
-        self.shutdown(Duration::ZERO);
-    }
-}
-
 impl Drop for Writer {
     /// The queued writes are still made while the process runs (the thread ends when the queue is empty). A write the
     /// app quit before (this waits at most [`SHUTDOWN_LIMIT`]) is lost: its photo is never recorded in step. A photo
@@ -223,6 +219,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                     if let Some(job) = s.jobs.remove(&id) {
                         s.busy += 1;
                         s.current = job.preferred.parent().map(PathBuf::from);
+                        s.writing = Some(job.original.clone());
                         let guard = row.get_or_insert_with(|| {
                             activity.start(
                                 "sidecars",
@@ -253,6 +250,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         let mut s = lock(shared);
         s.busy = s.busy.saturating_sub(1);
         s.current = None;
+        s.writing = None;
         s.batch_done += 1;
         if s.queue.is_empty() && s.busy == 0 {
             // the batch is over: its row goes

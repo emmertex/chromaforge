@@ -265,7 +265,8 @@ fn psd(b: &[u8]) -> Option<SourceColour> {
     let mut p = res_at.checked_add(4)?;
     let stop = p.checked_add(res_len)?.min(b.len());
     for _ in 0..4096 {
-        if p.checked_add(12)? > stop || b.get(p..p.checked_add(4)?) != Some(b"8BIM") {
+        let signature = b.get(p..p.checked_add(4)?);
+        if p.checked_add(12)? > stop || !crate::psd::RESOURCE_SIGNATURES.iter().any(|s| signature == Some(&s[..])) {
             break;
         }
         let id = be16(b, p.checked_add(4)?)?;
