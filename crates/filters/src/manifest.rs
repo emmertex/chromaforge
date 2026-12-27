@@ -941,6 +941,44 @@ mod tests {
         assert!(Manifest::parse(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
     }
 
+    /// A minimal manifest with `extra` members (each starting with a comma).
+    fn with(extra: &str) -> Result<Manifest> {
+        Manifest::parse(format!(r#"{{"id":"a.b","name":"A","kind":"filter"{extra}}}"#).as_bytes())
+    }
+
+    #[test]
+    fn param_overlap_and_choice_limits_hold_at_the_cap_and_one_over() {
+        let params = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!(r#""p{i}":{{"type":"bool"}}"#)).collect();
+            format!(r#","params":{{{}}}"#, list.join(","))
+        };
+        assert_eq!(with(&params(MAX_PARAMS)).unwrap().params.len(), 64);
+        assert!(with(&params(MAX_PARAMS + 1)).is_err(), "65 parameters");
+
+        assert_eq!(with(r#","overlap":256"#).unwrap().overlap, MAX_OVERLAP);
+        assert!(with(r#","overlap":257"#).is_err());
+
+        let choice = |options: &[String]| with(&format!(r#","params":{{"c":{{"type":"choice","options":{}}}}}"#, json!(options)));
+        let numbered = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+        choice(&numbered(64)).expect("64 options");
+        assert!(choice(&numbered(65)).is_err(), "65 options");
+        assert!(choice(&[]).is_err(), "no option");
+        for bad in ["", "a|b", "a\"b"] {
+            assert!(choice(&["ok".into(), bad.into()]).is_err(), "option {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parameter_names_the_host_uses_are_refused() {
+        let named = |key: &str| with(&format!(r#","params":{{"{key}":{{"type":"bool"}}}}"#));
+        for reserved in ["id", "layer", "_image", "_analysis", "_"] {
+            assert!(named(reserved).is_err(), "{reserved}");
+        }
+        for free in ["ids", "layers", "Id", "a_"] {
+            assert!(named(free).is_ok(), "{free}");
+        }
+    }
+
     fn with_name(name: &str) -> Result<Manifest> {
         Manifest::parse(json!({"id": "org.example.tone", "name": name, "kind": "filter"}).to_string().as_bytes())
     }
