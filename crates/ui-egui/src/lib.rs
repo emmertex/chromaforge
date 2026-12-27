@@ -30,6 +30,7 @@ pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -343,6 +344,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_example_machine;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
@@ -1249,6 +1252,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1902,6 +1907,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),

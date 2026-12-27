@@ -110,4 +110,4 @@ Discover via `engine.commands` and `develop.controls {section?}`. Do not infer s
 
 - CPU egui rasterizer (`crates/ui-egui/src/softpaint.rs`, `headless.rs`): used by `ui.screenshot {headless: true}` (and windowed screenshot 2 s fallback) and `chromaforge-cli snapshot --demo|--library DIR --script tour.jsonl -o out.png --size 1600x1000 [--scale 2]`.
 - Snapshots always use CPU photo pipeline (`CHROMAFORGE_GPU=1` ignored) and never modify `ui.json`.
-- Dimension bounds: ≥1 logical pt, finite positive scale, rounded pixels ≥1/edge, ≤16,384 px/edge, ≤64 MP total. `ui.settle {timeoutMs?}` awaits idle renders; script exits non-zero if any line returns `"ok": false`.
+- Dimension bounds: ≥1 logical pt, finite positive scale, rounded pixels ≥1/edge, ≤16,384 px/edge, ≤64 MP total. `ui.settle {timeoutMs?, frames?}` awaits idle renders (in `snapshot`, after running `frames` frames, 60 to a second, e.g. to let popup messages run out); script exits non-zero if any line returns `"ok": false`.

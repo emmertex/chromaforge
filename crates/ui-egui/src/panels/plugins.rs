@@ -1347,7 +1347,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.separator();
                 let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
-                if let Some(dir) = list.field("dir").as_str() {
+                let dir = if app.example_machine { Some(crate::example_machine::PLUGINS_DIR) } else { list.field("dir").as_str() };
+                if let Some(dir) = dir {
                     // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new("Show Folder").small().widget("button:pluginShowFolder").show(ui).clicked() {
