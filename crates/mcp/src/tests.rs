@@ -1101,6 +1101,106 @@ fn the_export_tool_leaves_the_default_size_to_a_backend_with_no_window() {
     assert!(sent.get("longEdge").is_none(), "{sent}");
 }
 
+/// An app that writes screenshots of a set size and notes the render size asked of it.
+struct Sizes {
+    screen: (usize, usize),
+    asked: Vec<u64>,
+}
+
+impl Backend for Sizes {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let small = lcc_raster::Rgba8 { width: 1, height: 1, data: vec![[1, 2, 3, 255]] };
+        match method {
+            "ui.render" => {
+                self.asked.push(params["size"].as_u64().unwrap());
+                let png = crate::encode_image("png", &small, 92)?;
+                Ok(json!({"width": 1, "height": 1, "png": lcc_engine::base64::encode(&png)}))
+            }
+            "ui.screenshot" => {
+                let (width, height) = self.screen;
+                let img = lcc_raster::Rgba8 { width, height, data: vec![[1, 2, 3, 255]; width * height] };
+                crate::write_image(std::path::Path::new(params["path"].as_str().unwrap()), &img, 92)?;
+                Ok(json!({"width": width, "height": height}))
+            }
+            other => Err(format!("unexpected {other}")),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "sizes (test)".into()
+    }
+}
+
+/// `render_photo` and `render_preview` ask for 16..=4096 px, whatever they are asked.
+#[test]
+fn the_render_size_is_kept_between_16_and_4096() {
+    let mut b = Sizes { screen: (1, 1), asked: Vec::new() };
+    let cases = [(0, 16), (15, 16), (16, 16), (17, 17), (4095, 4095), (4096, 4096), (4097, 4096), (u64::MAX, 4096)];
+    for (asked, used) in cases {
+        for (tool, key) in [("render_photo", "size"), ("render_preview", "max_side")] {
+            let r = call_tool(&mut b, tool, &json!({"id": 1, key: asked}));
+            assert!(!r.is_error, "{r:?}");
+            assert_eq!(b.asked.pop(), Some(used), "{tool} {asked}");
+        }
+    }
+    assert!(!call_tool(&mut b, "render_photo", &json!({"id": 1})).is_error);
+    assert_eq!(b.asked.pop(), Some(1024), "the default");
+}
+
+/// `screenshot` shrinks to a `maxSize` of 64..=8192 px (default 1600).
+#[test]
+fn the_screenshot_size_is_kept_between_64_and_8192() {
+    let long_edge = |screen: usize, max: Option<u64>| {
+        let mut b = Sizes { screen: (screen, 2), asked: Vec::new() };
+        let args = max.map_or(json!({}), |m| json!({"maxSize": m}));
+        let r = call_tool(&mut b, "screenshot", &args);
+        assert!(!r.is_error, "{r:?}");
+        let info: Value = serde_json::from_str(r.content[1]["text"].as_str().unwrap()).unwrap();
+        info["width"].as_u64().unwrap()
+    };
+    for (max, width) in [(0, 64), (63, 64), (64, 64), (65, 65)] {
+        assert_eq!(long_edge(100, Some(max)), width, "{max}");
+    }
+    for (max, width) in [(8191, 8191), (8192, 8192), (8193, 8192), (u64::MAX, 8192)] {
+        assert_eq!(long_edge(8200, Some(max)), width, "{max}");
+    }
+    assert_eq!(long_edge(1700, None), 1600, "the default");
+}
+
+/// The window-less renderer draws 16..=16384 px on the long edge.
+#[test]
+fn the_headless_render_size_is_kept_between_16_and_16384() {
+    let dir = std::env::temp_dir().join(format!("lc-mcp-render-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // a strip wider than the upper bound, so that bound is what limits it
+    let wide = lcc_raster::Rgba8 { width: 16_400, height: 40, data: vec![[90, 90, 90, 255]; 16_400 * 40] };
+    crate::write_image(&dir.join("wide.png"), &wide, 92).unwrap();
+    let mut b = Headless::default();
+    let r = call_tool(&mut b, "import", &json!({"paths": [dir.join("wide.png").to_string_lossy()]}));
+    assert!(!r.is_error, "{r:?}");
+    for (size, width) in [(0, 16), (15, 16), (16, 16), (17, 17), (16_383, 16_383), (16_384, 16_384), (16_385, 16_384), (u64::MAX, 16_384)] {
+        assert_eq!(b.render(&json!({"size": size}), 1600).unwrap().width, width, "{size}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A quality outside 1..=100 encodes as the nearest of the two.
+#[test]
+fn the_encoding_quality_is_kept_between_1_and_100() {
+    let data = (0..64usize * 64).map(|i| [(i * 37) as u8, (i * 11) as u8, (i * 5) as u8, 255]).collect();
+    let img = lcc_raster::Rgba8 { width: 64, height: 64, data };
+    let jpeg = |q| crate::encode_image("jpg", &img, q).unwrap();
+    assert_eq!(jpeg(0), jpeg(1));
+    assert_ne!(jpeg(1), jpeg(2), "2 is inside the range");
+    assert_ne!(jpeg(99), jpeg(100), "99 is inside the range");
+    assert_eq!(jpeg(101), jpeg(100));
+    assert_eq!(jpeg(u8::MAX), jpeg(100));
+}
+
+/// The longest request line the app's control server reads.
 const APP_LINE_CAP: usize = 4 * 1024 * 1024;
 
 /// A stand-in for the app's control server, with its line limit: a longer line gets an error with
