@@ -151,3 +151,56 @@ fn paddings_are_0_to_65536() {
     refused(&pad(65537, 65538), "paddings");
     refused(&pad(-1, 0), "paddings");
 }
+
+#[test]
+fn transpose_and_sum_refuse_ranks_over_four() {
+    for rank in [5, 8] {
+        let shape = vec![1; rank];
+        let perm: Vec<i32> = (0..rank as i32).collect();
+        let n = [rank as i32];
+        let t = vec![Tensor::live(&shape), Tensor::ints(&n, &perm), Tensor::live(&shape)];
+        refused(&model(t, &[0], &[2], vec![Operator::new(TRANSPOSE, &[0, 1], 2)], &[]), "are not supported");
+        let t = vec![Tensor::live(&shape), Tensor::ints(&[1], &[rank as i32 - 1]), Tensor::live(&shape[1..])];
+        let op = Operator::with(SUM, &[0, 1], 2, vec![Some(V::U8(0))]);
+        refused(&model(t, &[0], &[2], vec![op], &[]), "are not supported");
+    }
+}
+
+#[test]
+fn a_scalar_has_no_axis() {
+    assert!(axis(0, 0).is_err());
+    let t = vec![Tensor::live(&[]), Tensor::ints(&[1], &[0]), Tensor::live(&[])];
+    let op = Operator::with(SUM, &[0, 1], 2, vec![Some(V::U8(0))]);
+    refused(&model(t, &[0], &[2], vec![op], &[]), "axis 0 out of range for rank 0");
+    let t = vec![Tensor::live(&[]), Tensor::live(&[])];
+    let op = Operator::with(CONCATENATION, &[0, 0], 1, vec![Some(V::I32(0))]);
+    refused(&model(t, &[0], &[1], vec![op], &[]), "axis 0 out of range for rank 0");
+}
+
+/// Every byte of models with axis-taking operators, overwritten: the loader answers, it does not panic.
+#[test]
+fn damaged_models_are_refused_or_loaded_without_panicking() {
+    let sum = Operator::with(SUM, &[0, 1], 2, vec![Some(V::U8(1))]);
+    let concat = Operator::with(CONCATENATION, &[0, 0], 1, vec![Some(V::I32(-1))]);
+    let models = [
+        model(vec![Tensor::live(&[2, 3]), Tensor::ints(&[1], &[1]), Tensor::live(&[2, 1])], &[0], &[2], vec![sum], &[]),
+        model(
+            vec![Tensor::live(&[2, 3]), Tensor::ints(&[2], &[1, 0]), Tensor::live(&[3, 2])],
+            &[0],
+            &[2],
+            vec![Operator::new(TRANSPOSE, &[0, 1], 2)],
+            &[],
+        ),
+        model(vec![Tensor::live(&[2, 3]), Tensor::live(&[2, 6])], &[0], &[1], vec![concat], &[]),
+    ];
+    for bytes in models {
+        assert!(Model::from_bytes(&bytes).is_ok());
+        for at in 0..bytes.len() {
+            for value in [0, 1, 2, 4, 5, 7, 8, 9, 0x7f, 0x80, 0xff] {
+                let mut damaged = bytes.clone();
+                damaged[at] = value;
+                let _ = Model::from_bytes(&damaged);
+            }
+        }
+    }
+}

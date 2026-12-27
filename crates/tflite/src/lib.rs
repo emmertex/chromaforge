@@ -193,6 +193,11 @@ fn dims4(s: &[usize]) -> Result<[usize; 4]> {
     Ok(d)
 }
 
+/// A shape in four dimensions, and how many of them were added in front.
+fn padded4(s: &[usize]) -> Result<([usize; 4], usize)> {
+    Ok((dims4(s)?, 4usize.saturating_sub(s.len())))
+}
+
 fn numel(s: &[usize]) -> Result<usize> {
     s.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n <= MAX_ELEMS).ok_or_else(|| bad(&format!("tensor of shape {s:?} is too large")))
 }
@@ -200,7 +205,7 @@ fn numel(s: &[usize]) -> Result<usize> {
 fn axis(a: i32, rank: usize) -> Result<usize> {
     let r = rank as i64;
     let v = if a < 0 { a as i64 + r } else { a as i64 };
-    if v < 0 || v >= r.max(1) {
+    if v < 0 || v >= r {
         return Err(bad(&format!("axis {a} out of range for rank {rank}")));
     }
     Ok(v as usize)
@@ -690,8 +695,7 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
             if pads.len() != 2 * s.len() || pads.iter().any(|&v| !(0..=1 << 16).contains(&v)) {
                 return Err(bad(&format!("paddings {pads:?} for rank {}", s.len())));
             }
-            let lead = 4usize.saturating_sub(s.len());
-            let d = dims4(&s)?;
+            let (d, lead) = padded4(&s)?;
             let mut before = [0; 4];
             let mut outd = d;
             for i in 0..s.len() {
@@ -706,8 +710,9 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
         TRANSPOSE => {
             let (x, p) = (input(ins, 0), input(ins, 1));
             let s = b.shape(x)?;
+            // (the arrays below have four places: a higher rank is refused before anything indexes them)
+            let (d, lead) = padded4(&s)?;
             let perm = b.ints(p, "TRANSPOSE permutation")?;
-            let lead = 4usize.saturating_sub(s.len());
             let mut p4 = [0, 1, 2, 3];
             let mut seen = [false; 4];
             if perm.len() != s.len() {
@@ -720,7 +725,7 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
                 }
                 p4[lead + i] = a;
             }
-            let t = Transpose { d: dims4(&s)?, perm: p4 };
+            let t = Transpose { d, perm: p4 };
             expect_shape(b, out, t.out_shape().get(lead..).unwrap_or(&[]))?;
             step(Kind::Transpose(t), vec![b.data(x)?])
         }
@@ -735,7 +740,7 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
             let keep = opts.map(|o| o.bool(0)).transpose()?.unwrap_or(false);
             let (x, a) = (input(ins, 0), input(ins, 1));
             let s = b.shape(x)?;
-            let lead = 4usize.saturating_sub(s.len());
+            let (d, lead) = padded4(&s)?;
             let mut reduce = [false; 4];
             for &v in b.ints(a, "SUM axes")? {
                 reduce[axis(v, s.len())? + lead] = true;
@@ -750,7 +755,7 @@ fn compile(b: &mut Builder, code: i32, ins: &[i32], out: usize, opts: Option<Tab
                 })
                 .collect();
             expect_shape(b, out, &shape)?;
-            step(Kind::Sum(Sum { d: dims4(&s)?, reduce }), vec![b.data(x)?])
+            step(Kind::Sum(Sum { d, reduce }), vec![b.data(x)?])
         }
         RESIZE_BILINEAR | RESIZE_NEAREST_NEIGHBOR => {
             let bilinear = code == RESIZE_BILINEAR;
