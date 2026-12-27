@@ -93,8 +93,19 @@ fn importing_early_skips_the_real_duplicate_and_imports_the_new_photo() {
 fn a_confirmed_duplicate_is_unticked_and_marked() {
     let dir = Scratch::new("confirm");
     let (mut h, shut) = card(&dir);
+    let rows = |h: &Headless| h.app.session.activity.list().iter().filter(|t| t.label == "Scanning folder").count();
+    assert_eq!(rows(&h), 1, "the running check has a row in the activity stack");
     shut.store(false, Ordering::Relaxed);
     assert!(h.step_until(T, |h| !crate::import_check::busy(&h.app)));
+    h.step();
+    assert_eq!(rows(&h), 0, "and none once it has finished");
+    // the mark names the file: German has another word for the Duplicate command
+    h.app.ui.language = crate::i18n::Locale::De;
+    h.step();
+    let painted = h.painted_text();
+    h.app.ui.language = crate::i18n::Locale::En;
+    h.step();
+    assert!(painted.iter().any(|t| t == "Duplikat"), "{painted:?}");
     let d = review(&h).unwrap();
     let by_name: Vec<_> = d.candidates.iter().zip(&d.checked).map(|(c, on)| (c.name.as_str(), c.duplicate.as_deref(), *on)).collect();
     assert_eq!(by_name, [("a-copy.png", Some("content"), false), ("c.png", None, true)]);

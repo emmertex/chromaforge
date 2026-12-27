@@ -25,6 +25,8 @@ mod native {
     /// The running (or finished) check of the review's files.
     pub(crate) struct ImportCheck {
         checker: Checker,
+        /// The check's row in the activity stack, until it has finished.
+        row: Option<lcc_engine::activity::TaskGuard>,
         /// The library the files are compared with.
         library: u64,
     }
@@ -36,7 +38,12 @@ mod native {
     }
 
     pub(crate) fn start(app: &mut LccApp, pending: Option<Pending>) {
-        app.import_check = pending.map(|p| ImportCheck { checker: Checker::start(p), library: app.session.library_generation() });
+        app.import_check = pending.map(|p| {
+            // (only reads: quitting never waits for it or asks)
+            let cut = lcc_engine::activity::Cancel::Drop("reads the files to import; writes nothing");
+            let row = Some(app.session.activity.start("scan", "Scanning folder", cut));
+            ImportCheck { checker: Checker::start(p), row, library: app.session.library_generation() }
+        });
     }
 
     /// Stop the check, keeping the whole reads it made for the import.
@@ -53,13 +60,19 @@ mod native {
 
     /// Put what the check found into the review (called every frame).
     pub(crate) fn poll(app: &mut LccApp, ctx: &egui::Context) {
-        let Some(check) = app.import_check.as_ref() else { return };
+        let Some(check) = app.import_check.as_mut() else { return };
         // closed, or another library: the reads stop after their current file
         if (app.ui.dialog.is_none() && app.review_pending.is_none()) || check.library != app.session.library_generation() {
             app.import_check = None;
             return;
         }
-        if !check.checker.progress().finished {
+        let p = check.checker.progress();
+        if p.finished {
+            check.row = None;
+        } else {
+            if let Some(row) = &check.row {
+                row.progress((p.heads_done + p.full_done) as u64, (p.heads_total + p.full_total) as u64);
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         // (under another dialog the results wait in the checker)
