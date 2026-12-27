@@ -204,3 +204,21 @@ fn damaged_models_are_refused_or_loaded_without_panicking() {
         }
     }
 }
+
+#[test]
+fn an_empty_axis_does_not_excuse_the_others() {
+    assert_eq!(numel(&[64 << 20, 0]), Ok(0));
+    assert_eq!(numel(&[0, 64 << 20, 0]), Ok(0));
+    assert!(numel(&[(64 << 20) + 1, 0]).is_err());
+    assert!(numel(&[1 << 14, 1 << 14, 0]).is_err());
+    assert!(numel(&[0, usize::MAX, usize::MAX]).is_err());
+    refused(&model(vec![Tensor::live(&[i32::MAX, i32::MAX, 0])], &[0], &[0], vec![], &[]), "is too large");
+}
+
+#[test]
+fn concatenating_empty_rows_takes_no_longer_than_the_output() {
+    let tensors = vec![Tensor::live(&[64 << 20, 0]), Tensor::live(&[64 << 20, 0])];
+    let op = Operator::with(CONCATENATION, &vec![0; 10_000], 1, vec![Some(V::I32(1))]);
+    let m = Model::from_bytes(&model(tensors, &[0], &[1], vec![op], &[])).expect("loads");
+    assert_eq!(lcc_testkit::within(20, move || m.run(&[&[]])), Ok(Ok(vec![Vec::new()])));
+}

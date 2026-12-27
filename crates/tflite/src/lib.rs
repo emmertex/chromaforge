@@ -198,8 +198,18 @@ fn padded4(s: &[usize]) -> Result<([usize; 4], usize)> {
     Ok((dims4(s)?, 4usize.saturating_sub(s.len())))
 }
 
+/// How many values a shape holds. An empty axis does not excuse the others: the product with each 0 counted as 1 is
+/// held to [`MAX_ELEMS`] too, so no product over a part of an accepted shape overflows, and no loop over one runs on
+/// for longer than over a full tensor.
 fn numel(s: &[usize]) -> Result<usize> {
-    s.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n <= MAX_ELEMS).ok_or_else(|| bad(&format!("tensor of shape {s:?} is too large")))
+    s.iter()
+        .try_fold((1usize, 1usize), |(n, bound), &d| {
+            let bound = bound.checked_mul(d.max(1)).filter(|&b| b <= MAX_ELEMS)?;
+            // (n is never over bound, so this cannot overflow)
+            Some((n * d, bound))
+        })
+        .map(|(n, _)| n)
+        .ok_or_else(|| bad(&format!("tensor of shape {s:?} is too large")))
 }
 
 fn axis(a: i32, rank: usize) -> Result<usize> {

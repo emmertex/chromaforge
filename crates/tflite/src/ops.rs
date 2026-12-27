@@ -825,9 +825,11 @@ pub fn concat(xs: &[&[f32]], outer: usize, inners: &[usize], post: &Post, out: &
         check("CONCATENATION input", x, outer * inner)?;
     }
     check("CONCATENATION output", out, outer * inners.iter().sum::<usize>())?;
+    // an input that gives a row nothing is left out: the loop is then no longer than the output
+    let parts: Vec<(&[f32], usize)> = xs.iter().copied().zip(inners.iter().copied()).filter(|&(_, inner)| inner > 0).collect();
     let mut at = 0;
     for o in 0..outer {
-        for (x, &inner) in xs.iter().zip(inners) {
+        for &(x, inner) in &parts {
             if let (Some(d), Some(s)) = (out.get_mut(at..at + inner), x.get(o * inner..(o + 1) * inner)) {
                 d.copy_from_slice(s);
             }
