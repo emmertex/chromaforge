@@ -184,6 +184,15 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let (Some(probes), Some(exports)) = (probes, exports) else {
         return Err("probe-check needs --probes DIR (from `probe`) and --exports DIR (Lightroom's exports of them)".into());
     };
+    if let Some(path) = &out {
+        // the pictures and the manifest the check reads; an earlier report in either folder may be replaced
+        let read: Vec<PathBuf> = [&probes, &exports]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()))
+            .filter(|p| lcc_engine::import::is_supported(p) || p.file_name().is_some_and(|n| n == lcc_colourfit::probe::MANIFEST))
+            .collect();
+        crate::outputs::check(&[("-o", path.as_path())], &read.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
     // the app's side of the comparison is its default render, so the camera's calibration and the
     // installed profiles apply as they do in a render (they are installed by a session, and none is made here)
     lcc_engine::camera_profiles::install_dcps();

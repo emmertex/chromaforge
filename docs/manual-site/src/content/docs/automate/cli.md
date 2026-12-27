@@ -26,5 +26,6 @@ chromaforge-cli run --library ~/lib --import ~/Photos/shoot library.info
 chromaforge-cli run --demo --script steps.jsonl --keep-going
 ```
 
+- A command that writes a file you name (`compare --diff`, `vignetting-calibration --save` and `--save-settings`, the profile, report and pictures of the calibration tools) refuses a name that is one of the files it reads, and writes nothing.
 - Exit status is non-zero when a command fails; `--keep-going` continues after a failure.
 - A library is open in one program at a time. While the app has it open, use `--connect` instead of `--library`.

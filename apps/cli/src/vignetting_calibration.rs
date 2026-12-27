@@ -51,11 +51,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let [reference] = files.as_slice() else {
         return Err("vignetting-calibration needs one reference raw: REFERENCE.raw".into());
     };
+    let written: Vec<(&str, &Path)> = [("--save", &save), ("--save-settings", &save_settings)]
+        .into_iter()
+        .filter_map(|(flag, out)| out.as_deref().map(|out| (flag, Path::new(out))))
+        .collect();
+    let read: Vec<&Path> = [Some(reference.as_str()), check.as_deref()].into_iter().flatten().map(Path::new).collect();
+    crate::outputs::check(&written, &read)?;
     let mut a = Shot::load(reference)?;
     let mut map = vignetting_calibration::build(&a.normalized, a.source.clone(), &opts).map_err(|e| format!("{reference}: {e}"))?;
     map.window = a.window;
     // (the samples aren't needed any more; a second reference is decoded next)
     a.normalized.data = Vec::new();
+    let measured = Profile::of(&a.frame, &|p| map.ev_at(p.x, p.y));
+    let centre = vignetting_calibration::fit_centre(&map.ev_grid());
+    let lens = lens_profile(&a);
+    let checked = match &check {
+        Some(path) => Some(check_against(&map, &a, path, &opts, force)?),
+        None => None,
+    };
+    // (written only now: a run that is refused above leaves nothing behind)
     if let Some(out) = &save {
         let text = serde_json::to_string(&map).map_err(|e| e.to_string())?;
         std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
@@ -70,13 +84,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
         std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
     }
-    let measured = Profile::of(&a.frame, &|p| map.ev_at(p.x, p.y));
-    let centre = vignetting_calibration::fit_centre(&map.ev_grid());
-    let lens = lens_profile(&a);
-    let checked = match &check {
-        Some(path) => Some(check_against(&map, &a, path, &opts, force)?),
-        None => None,
-    };
     if json_out {
         let v = json!({
             "file": reference,

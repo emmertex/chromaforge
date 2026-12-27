@@ -39,6 +39,7 @@ mod calibrate_lightroom;
 mod catalog_migrate;
 mod compare;
 mod cull;
+mod outputs;
 mod quality_scan;
 mod restore_cmd;
 mod run_action;
