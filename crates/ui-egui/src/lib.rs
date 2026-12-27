@@ -1577,6 +1577,8 @@ pub struct LccApp {
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
     /// The import review's background check of its files.
+    // (the web build reads every file before the review opens: nothing to poll there)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) import_check: Option<import_check::ImportCheck>,
     /// The library generation the window title and the recent list were last updated for.
     pub shown_library: Option<u64>,
