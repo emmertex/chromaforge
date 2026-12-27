@@ -109,10 +109,19 @@ pub(crate) fn note_window_backend(b: wgpu::Backend) {
     *WINDOW_BACKEND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Backends::from(b));
 }
 
+/// The graphics cards on `backends`, logged before the driver is loaded and once it has answered
+/// (`purpose` tells the listings of one start apart).
+pub(crate) fn list_adapters(purpose: &str, backends: Backends) -> (wgpu::Instance, Vec<wgpu::Adapter>) {
+    crate::steps::run(format!("listing {backends:?} graphics cards {purpose}"), || {
+        let instance = crate::ctx::instance(backends);
+        let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        (instance, adapters)
+    })
+}
+
 /// Whether `backends` offers a hardware graphics card (not a software adapter).
 fn has_hardware_adapter(backends: Backends) -> bool {
-    let instance = crate::ctx::instance(backends);
-    let adapters = with_marker(&format!("adapter probe ({backends:?})"), || pollster::block_on(instance.enumerate_adapters(backends)));
+    let (_instance, adapters) = with_marker(&format!("adapter probe ({backends:?})"), || list_adapters("to choose a backend", backends));
     adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu || software_forced())
 }
 

@@ -55,7 +55,19 @@ fn rank(name: &str) -> (bool, String, &str) {
 /// file beside this stem's sidecar": [`stem_user`] and [`stem_user_beside`] are both this.
 fn sharing<'a>(stem: &str, names: &'a [String]) -> impl Iterator<Item = &'a str> {
     let stem = fold(stem);
-    names.iter().map(String::as_str).filter(move |n| !is_xmp(n) && crate::import::is_supported(Path::new(n)) && fold(split(n).0) == stem)
+    names.iter().map(String::as_str).filter(move |n| stem_key(n).is_some_and(|k| k == stem))
+}
+
+/// The key the listed entry `n` shares a stem sidecar by (its stem, [`fold`]ed), when it is a photo file that can:
+/// not a sidecar itself, of a type the app imports. [`stem_user`] and Delete from Disk's per-folder table are both
+/// built from this.
+pub(crate) fn stem_key(n: &str) -> Option<String> {
+    (!is_xmp(n) && crate::import::is_supported(Path::new(n))).then(|| fold(split(n).0))
+}
+
+/// The stem of the file name `name`, [`fold`]ed: what [`stem_key`] and a `<stem>.xmp` are matched by.
+pub(crate) fn folded_stem(name: &str) -> String {
+    fold(split(name).0)
 }
 
 /// Whether listed entry `n` is the file `name` names: the same spelling, or the same letters in another case while
@@ -123,19 +135,37 @@ pub(crate) fn sidecars_of<'a>(name: &str, names: &'a [String], with_shared_stem:
 
 /// The names in folder `dir`, or `None` when it can't be listed (a sidecar then counts as shared: never removed).
 pub(crate) fn list(dir: &Path) -> Option<Vec<String>> {
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let mut names = Vec::new();
-    for e in std::fs::read_dir(dir).ok()? {
-        names.push(e.ok()?.file_name().to_string_lossy().into_owned());
-    }
-    Some(names)
+    try_list(dir).ok()
 }
 
-/// [`sidecars_of`] for the file at `path`, from its folder's listing, as paths. Empty when the folder can't be listed.
-pub(crate) fn sidecars_beside(path: &Path, with_shared_stem: bool) -> Vec<(PathBuf, bool)> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Vec::new() };
-    let Some(names) = list(dir) else { return Vec::new() };
-    sidecars_of(&name, &names, with_shared_stem).into_iter().map(|(n, stem)| (dir.join(n), stem)).filter(|(p, _)| p.is_file()).collect()
+/// [`list`], with why the folder can't be listed.
+fn try_list(dir: &Path) -> std::io::Result<Vec<String>> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        names.push(e?.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+/// [`sidecars_of`] for the file at `path`, from its folder's listing, as paths. For a step that must not take "can't be
+/// read" for "there are none" (a Move removes the photo from its folder): the error says why the folder, or a sidecar
+/// listed in it, can't be read.
+pub(crate) fn sidecars_beside(path: &Path, with_shared_stem: bool) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Ok(Vec::new()) };
+    let names = try_list(dir)?;
+    let mut out = Vec::new();
+    for (n, stem) in sidecars_of(&name, &names, with_shared_stem) {
+        let p = dir.join(n);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => out.push((p, stem)),
+            Ok(_) => {}
+            // gone since the listing, or a link to nothing: there is no sidecar to carry
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -826,9 +826,9 @@ impl eframe::App for WebApp {
     }
 }
 
-/// "Auto" follows the browser's languages (issue #2085): the first of `navigator.languages` (else
+/// System default follows the browser's languages (issue #2085): the first of `navigator.languages` (else
 /// `navigator.language`) that the app ships becomes the UI's default. Every step is fallible
-/// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
+/// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator System default is English,
 /// as before.
 fn install_browser_language() {
     let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };

@@ -250,7 +250,9 @@ pub(super) mod loaded {
         {
             return Ok(m.clone());
         }
-        let m = Arc::new(load(dir).map_err(|e| format!("the {what} model doesn't load ({e}): remove it and download it again"))?);
+        let m = Arc::new(
+            load(dir).map_err(|e| format!("the {what} model doesn't load ({e}): if its files are damaged, remove it and download it again"))?,
+        );
         *g = Some((dir.to_path_buf(), m.clone()));
         Ok(m)
     }

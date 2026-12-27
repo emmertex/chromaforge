@@ -53,8 +53,12 @@ pub struct PeerSyncUi {
     name: String,
     name_loaded: bool,
     pub(crate) errors: BTreeMap<String, String>,
-    /// The "Address" field's text of each paired device (by id), as typed.
-    addresses: BTreeMap<String, String>,
+    /// Each paired device's "Address" field (by id): its text as typed, and the saved address it started from.
+    addresses: BTreeMap<String, (String, String)>,
+    /// The text of "Device not listed? Enter its address:".
+    pair_address: String,
+    /// The pairing in progress was started with that address: once it succeeded, the field empties.
+    pair_address_sent: bool,
     ticked: f64,
     /// The engine was given a waker that repaints on a queued job ([`pump`]).
     waker_set: bool,
@@ -72,6 +76,16 @@ impl PeerSyncUi {
         self.addresses.retain(|id, _| paired.iter().any(|d| s(d, "deviceId") == id));
     }
 
+    /// The text of a paired device's "Address" field, whose saved address is `saved`. One saved elsewhere meanwhile
+    /// (a pairing by address) replaces what the field held, or leaving the field would put the old one back.
+    fn address_text(&mut self, id: &str, saved: &str) -> &mut String {
+        let (text, was) = self.addresses.entry(id.to_string()).or_insert_with(|| (saved.to_string(), saved.to_string()));
+        if was != saved {
+            (*text, *was) = (saved.to_string(), saved.to_string());
+        }
+        text
+    }
+
     #[cfg(test)]
     pub(crate) fn addresses_in_status(&self) -> Vec<String> {
         arr(&self.status, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect()
@@ -80,6 +94,16 @@ impl PeerSyncUi {
     #[cfg(test)]
     pub(crate) fn status_port(&self) -> Option<u64> {
         self.status["port"].as_u64()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_pairing(&self) -> &Value {
+        &self.status["pairing"]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pair_address_typed(&self) -> &str {
+        &self.pair_address
     }
 
     #[cfg(test)]
@@ -114,6 +138,14 @@ fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
     }
 }
 
+#[cfg(test)]
+impl PeerSyncUi {
+    /// What the Name field holds.
+    pub(crate) fn shown_name(&self) -> &str {
+        &self.name
+    }
+}
+
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     if !app.peer_sync.waker_set {
@@ -129,7 +161,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
     // Settings ▸ Sync ▸ Previews kept on this device (a lower size removes previews at once; unchanged, nothing)
     app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
-    if !app.peer_sync.started {
+    if !app.peer_sync.started && !app.example_machine {
         app.peer_sync.started = true;
         match app.session.execute("sync.start", &json!({})) {
             Ok(v) => {
@@ -260,7 +292,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         app.peer_sync.seen = now;
         if app.peer_sync.finding.is_none() {
             app.peer_sync.finding = Some(now);
-            if run(app, "find", "sync.find", json!({"on": true})).is_some() {
+            if !app.example_machine && run(app, "find", "sync.find", json!({"on": true})).is_some() {
                 app.peer_sync.polled = now;
             }
         }
@@ -272,7 +304,10 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
     }
-    let st = app.peer_sync.status.clone();
+    let mut st = app.peer_sync.status.clone();
+    if app.example_machine {
+        crate::example_machine::sync_status(Arc::make_mut(&mut st));
+    }
     if !app.peer_sync.name_loaded && !s(&st, "name").is_empty() {
         app.peer_sync.name = s(&st, "name").to_string();
         app.peer_sync.name_loaded = true;
@@ -301,7 +336,13 @@ fn previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         "A photo that holds only its thumbnail downloads its full preview once it has been on screen this long, or at once when you zoom in. Photos you swipe past are not downloaded.",
     );
     // (read off screen for the Settings search: nothing is counted then)
-    let kept = if crate::settings_search::off_screen(ui.ctx()) { None } else { app.session.sync_previews_kept() };
+    let kept = if app.example_machine {
+        Some(crate::example_machine::PREVIEWS_KEPT)
+    } else if crate::settings_search::off_screen(ui.ctx()) {
+        None
+    } else {
+        app.session.sync_previews_kept()
+    };
     super::settings::row(ui, t, "Previews kept on this device", |ui| {
         let size = |b: u64| super::settings::memory_size(b >> 20);
         let auto = match kept {
@@ -377,7 +418,7 @@ fn problem_text(p: lcc_engine::device_sync::AddressProblem) -> String {
 }
 
 /// "Address for other devices:" and one line per address of this machine (`ip:port`), each with a Copy button:
-/// what to type into the Address field of this device on another device that can't find it by itself.
+/// what to type on another device that can't find this one by itself, to pair with it or into its Address field.
 fn addresses_row(ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     let addresses: Vec<String> = arr(st, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
     if addresses.is_empty() {
@@ -392,14 +433,45 @@ fn addresses_row(ui: &mut egui::Ui, t: &Tokens, st: &Value) {
             }
         });
     }
-    super::settings::hint(ui, t, "Type one of these into the Address field for this device on another device, when they aren't on the same network.");
+    super::settings::hint(ui, t, "To pair another device that doesn't list this one, type one of these there, under Devices.");
+}
+
+/// "Device not listed? Enter its address:", a field and Pair: for a device this one doesn't find, on another network
+/// (a VPN such as Tailscale). The text stays until a pairing with it succeeded.
+fn pair_address_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    const KEY: &str = "pairAddress";
+    let label = tr("Device not listed? Enter its address:");
+    crate::dialog_frame::note(ui, RichText::new(label).color(t.text_label));
+    let text = &mut app.peer_sync.pair_address;
+    let mut go = false;
+    crate::dialog_frame::control_row(ui, |ui| {
+        // (room for the button beside it, also on a phone)
+        let w = (ui.available_width() - 110.0).clamp(120.0, 260.0);
+        let r = crate::text_field::TextField::singleline("field:syncPairAddress", text).label(label).hint(tr("host:port")).width(w).show(ui);
+        go = r.ending == Some(crate::text_field::Ending::Return);
+        let typed = !text.trim().is_empty();
+        go |= ui.add_enabled_ui(typed, |ui| text_button(ui, "syncPairAddress", "Pair", false)).inner.clicked();
+    });
+    if go {
+        let typed = app.peer_sync.pair_address.clone();
+        match lcc_engine::device_sync::parse_address(&typed) {
+            Ok(Some(address)) => app.peer_sync.pair_address_sent = run(app, KEY, "sync.pairAddress", json!({"address": address})).is_some(),
+            Ok(None) => {
+                app.peer_sync.errors.remove(KEY);
+            }
+            Err(p) => {
+                app.peer_sync.errors.insert(KEY.to_string(), problem_text(p));
+            }
+        }
+    }
+    error_line(app, ui, t, KEY);
 }
 
 /// A paired device's "Address" field: where to reach it when it isn't found on the network (another network,
 /// a VPN such as Tailscale). Saved at once when valid, else a short error and nothing saved.
 fn address_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, saved: &str) {
     let key = format!("address:{id}");
-    let text = app.peer_sync.addresses.entry(id.to_string()).or_insert_with(|| saved.to_string());
+    let text = app.peer_sync.address_text(id, saved);
     let mut committed = false;
     crate::dialog_frame::in_control_column(ui, |ui| {
         super::settings::row(ui, t, "Address", |ui| {
@@ -413,7 +485,7 @@ fn address_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, saved:
             Ok(address) => {
                 let typed = address.unwrap_or_default();
                 if run(app, &key, "sync.setAddress", json!({"device": id, "address": typed})).is_some() {
-                    app.peer_sync.addresses.insert(id.to_string(), typed);
+                    app.peer_sync.addresses.insert(id.to_string(), (typed.clone(), typed));
                 }
             }
             Err(p) => {
@@ -459,11 +531,20 @@ fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) 
 
 fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64) {
     super::settings::heading(ui, t, "Devices");
-    match st.get("pairing").filter(|p| !p.is_null()).cloned() {
-        Some(p) => pairing_box(app, ui, t, &p),
+    let pairing = st.get("pairing").filter(|p| !p.is_null()).cloned();
+    match &pairing {
+        Some(p) => pairing_box(app, ui, t, p),
         None => found_list(app, ui, t, st, now),
     }
     error_line(app, ui, t, "pair");
+    let stage = pairing.as_ref().map_or("", |p| s(p, "stage"));
+    if !matches!(stage, "connecting" | "confirm" | "waiting") {
+        let sent = std::mem::take(&mut app.peer_sync.pair_address_sent);
+        if sent && stage == "paired" && !pairing.as_ref().is_some_and(|p| flag(p, "incoming")) {
+            app.peer_sync.pair_address.clear();
+        }
+        pair_address_box(app, ui, t);
+    }
 
     let paired = arr(st, "paired");
     app.peer_sync.forget_unpaired(&paired);
@@ -507,7 +588,7 @@ fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64
     super::settings::hint(
         ui,
         t,
-        "Address: only for a device {app} doesn't find by itself, such as one reached over a VPN like Tailscale. Type one of the addresses that device shows under Address for other devices.",
+        "Address: only for a device {app} doesn't find by itself, such as one reached over a VPN like Tailscale. Pairing by address fills it in; change it here if that device's address changes.",
     );
 }
 
@@ -560,6 +641,7 @@ fn found_list(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: 
                 "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.",
             )
         };
+        let text = format!("{text} {}", tr("A device on another network, such as over a VPN, is never listed: enter its address below."));
         let r = crate::dialog_frame::note(ui, RichText::new(text).size(11.0).color(t.text_dim));
         register(ui.ctx(), "text:syncNothingFound", r.rect);
     }
@@ -579,6 +661,18 @@ fn found_list(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: 
                 ui.label(RichText::new(tr("It no longer has this device paired")).size(11.0).color(t.text_dim));
             }
         });
+    }
+}
+
+/// Why a pairing failed: what to do about it where that is known, in the user's language, else the engine's message.
+pub(crate) fn failure_text(pairing: &Value) -> &str {
+    match s(pairing, "problem") {
+        "unreachable" => tr(
+            "No answer at that address. Check the address, that both devices are on the same network or VPN, and that {app} is open there on the Sync tab of Settings.",
+        ),
+        "notLooking" => tr("The other device answered, but it isn't looking for devices. Open the Sync tab of Settings there, then pair again."),
+        "itself" => tr("That is this device's own address. Enter one the other device shows under Address for other devices."),
+        _ => s(pairing, "message"),
     }
 }
 
@@ -624,9 +718,10 @@ fn pairing_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
                 ui.label(RichText::new(tr("Paired.")).color(t.accent));
             } else {
                 ui.label(RichText::new(tr("Pairing failed.")).color(t.reject));
-                let why = s(p, "message");
+                let why = failure_text(p);
                 if !why.is_empty() {
-                    ui.label(RichText::new(why).size(11.0).color(t.text_dim));
+                    let r = ui.label(RichText::new(why).size(11.0).color(t.text_dim));
+                    register(ui.ctx(), "text:syncPairingFailed", r.rect);
                 }
             }
             if text_button(ui, "syncPairingDone", "OK", false).clicked() {
@@ -1139,15 +1234,43 @@ pub(crate) fn choose_camera_roll_folder(app: &mut LccApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_address_field_shows_an_address_saved_elsewhere_and_else_what_is_typed() {
+        let mut ui = PeerSyncUi::default();
+        assert_eq!(ui.address_text("aa", "desk:1"), "desk:1");
+        ui.address_text("aa", "desk:1").push_str("23");
+        assert_eq!(ui.address_text("aa", "desk:1"), "desk:123", "typing, nothing saved yet");
+        assert_eq!(ui.address_text("aa", "100.64.0.7:4711"), "100.64.0.7:4711", "a pairing by address saved another");
+        assert_eq!(ui.address_text("aa", ""), "", "removed elsewhere");
+    }
+
+    /// Only a picture's made-up computer hides this machine's addresses: a person sees their own.
+    #[test]
+    fn a_person_sees_the_addresses_of_their_own_computer() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        // as after a poll that found the service running, with nothing to poll or start again
+        app.peer_sync.status = Arc::new(json!({"name": "Desk", "available": true, "running": true, "addresses": ["10.1.2.3:4711"]}));
+        app.peer_sync.started = true;
+        app.peer_sync.finding = Some(0.0);
+        app.peer_sync.polled = f64::MAX;
+        app.run("app.settings", json!({"tab": "sync"})).unwrap();
+        let mut h = crate::headless::Headless::new(app, [1600.0, 1000.0], 1.0);
+        for _ in 0..3 {
+            h.step();
+        }
+        let text = h.painted_text().join("\n");
+        assert!(text.contains("10.1.2.3:4711") && !text.contains(crate::example_machine::ADDRESS), "{text}");
+    }
+
     /// Typed address text belongs to a paired device only: an unpaired one's is dropped, the others keep theirs.
     #[test]
     fn typed_addresses_of_unpaired_devices_are_forgotten() {
         let mut ui = PeerSyncUi::default();
-        ui.addresses.insert("aa".into(), "a.example:1".into());
-        ui.addresses.insert("bb".into(), "b.example:2".into());
+        ui.addresses.insert("aa".into(), ("a.example:1".into(), String::new()));
+        ui.addresses.insert("bb".into(), ("b.example:2".into(), String::new()));
         ui.forget_unpaired(&[json!({"deviceId": "bb"})]);
         assert_eq!(ui.addresses.keys().collect::<Vec<_>>(), ["bb"]);
-        assert_eq!(ui.addresses["bb"], "b.example:2");
+        assert_eq!(ui.addresses["bb"].0, "b.example:2");
         ui.forget_unpaired(&[]);
         assert!(ui.addresses.is_empty());
     }

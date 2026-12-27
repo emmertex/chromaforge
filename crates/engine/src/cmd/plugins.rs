@@ -30,6 +30,40 @@ pub fn plugins_dir() -> Option<PathBuf> {
     lcc_brand::env_os("PLUGINS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("plugins")))
 }
 
+/// A catalog was restored over the open one. Plug-ins keep their values outside it, by catalog and photo number, and the
+/// numbers from the restored catalog's counter on will be given to other photos: those values move aside under the
+/// restore's stamp. → what to tell the person, if there is anything to.
+pub(crate) fn set_aside_values(library: &str, from: u64, stamp: &str) -> Option<String> {
+    let (moved, failed) = manager().as_mut()?.set_aside_photo_data(library, from, stamp);
+    values_note(
+        (moved > 0).then(|| {
+            format!("Plug-in fields of {moved} photos that the restored catalog does not have were set aside, so that new photos don't get them.")
+        }),
+        failed,
+    )
+}
+
+/// The restore of `stamp` was undone: the plug-in values it moved aside are the catalog's again.
+pub(crate) fn bring_back_values(library: &str, stamp: &str) {
+    if let Some(m) = manager().as_mut() {
+        let (_, failed) = m.bring_back_photo_data(library, stamp);
+        for why in failed {
+            log::warn!("restore: plug-in values can't be brought back: {why}");
+        }
+    }
+}
+
+fn values_note(moved: Option<String>, failed: Vec<String>) -> Option<String> {
+    for why in &failed {
+        log::warn!("restore: plug-in values: {why}");
+    }
+    let failed = (!failed.is_empty()).then(|| {
+        format!("Some plug-in fields could not be set aside, so photos imported from now on may show another photo's: {}", failed.join("; "))
+    });
+    let said: Vec<String> = moved.into_iter().chain(failed).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// Process-wide manager; open failure leaves an in-memory manager with `failed` populated.
 pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager_slot();
@@ -53,6 +87,12 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
         });
     }
     g
+}
+
+/// Puts `m` in the place of the process-wide manager and hands back what was there (hold [`TEST_PLUGINS`]).
+#[cfg(test)]
+pub(crate) fn swap_manager_for_test(m: Option<Manager>) -> Option<Manager> {
+    std::mem::replace(&mut *manager_slot(), m)
 }
 
 /// Forces in-memory plug-in manager for tests (if not yet opened).
@@ -85,6 +125,30 @@ fn with_library<R>(library: &str, f: impl FnOnce(&mut Manager) -> Result<R>) -> 
     let mut g = manager_for(library);
     let m = g.get_or_insert_with(Manager::in_memory);
     f(m)
+}
+
+/// Which plug-ins of `ids` are gone, when the installed ones may have changed since `seen`. One that is disabled or didn't
+/// load is installed, and while the plug-ins folder can't be read none is known to be gone. It never waits: nothing is said
+/// until the manager is open, or while it is in use, and `seen` stays, so that the next call looks.
+pub fn gone_since(seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    let g = match MANAGER.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    gone_from(g.as_ref(), lcc_plugins::background::generation(), seen, ids)
+}
+
+/// [`gone_since`] for the manager `m` (none: not open yet) at generation `now`.
+fn gone_from(m: Option<&Manager>, now: u64, seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    match m {
+        Some(m) if *seen != Some(now) => {
+            *seen = Some(now);
+            let unread = m.dir().is_none() && !m.failed.is_empty();
+            ids.iter().filter(|id| !unread && !m.knows(id)).cloned().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub struct SessionHost<'a>(pub &'a mut Session);
@@ -999,7 +1063,7 @@ fn commands(_: &mut Session, _: &Value) -> Result<Value> {
                 pm.commands.iter().map(move |c| {
                     let values = m.command_values(&pm.id, &c.id, &c.dialog);
                     json!({"plugin": pm.id, "pluginName": pm.name, "command": c.id, "label": c.label, "menu": c.menu, "dialog": c.dialog,
-                        "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
+                        "dialogKeeps": c.dialog_keeps, "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
                 })
             })
             .collect();
@@ -2676,7 +2740,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.stopBackground", "Stop Plug-in Background Work", [], None, "{id, kind: watch|timer, name: the watch's or timer's id}: stops a folder the plug-in watches or a timer it runs (plugin.list → background: [{kind, id, path?, recursive?, patterns?, everySeconds?, state: active|disabled|noHook|notGranted}]), as Stop in the Plug-in Manager does; it doesn't resume at the next start. The plug-in starts it again only from one of its commands → {stopped: whether it was running}", always, stop_background),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
-        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
+        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, dialogKeeps: \"fixed\" | \"untilQuit\" | \"acrossRestarts\" | null, how long its window keeps its size and place, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
         cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`. A plug-in is given at most 10,000 of the selected photos; the reply says `selectionLeftOut` for the rest", always, run),
         cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set. A folder setting's value is its path, a host setting's the host (\"\": none chosen); a secret setting has no value, only stored: whether one is kept (null with storeError when the secret store can't say)", always, settings),
@@ -4385,5 +4449,21 @@ pub(crate) mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog").unwrap();
         assert_eq!(missing, json!(false), "a program this machine lacks is listed as not installed");
         assert_eq!(present, json!(true), "and one it has as installed");
+    }
+
+    /// What was saved for a plug-in is forgotten only when the manager can tell that the plug-in is gone.
+    #[test]
+    fn a_plug_in_counts_as_gone_only_when_the_installed_ones_are_known() {
+        let ids = ["org.example.one".to_string()];
+        let mut seen = None;
+        assert!(gone_from(None, 1, &mut seen, &ids).is_empty(), "nothing is known before the manager is open");
+        assert_eq!(seen, None, "so the next call looks again");
+        let mut unread = Manager::in_memory();
+        unread.failed.push(lcc_plugins::Failed::new("plugins".into(), "permission denied".into()));
+        assert!(gone_from(Some(&unread), 1, &mut seen, &ids).is_empty(), "a folder that can't be read says nothing about what is in it");
+        let open = Manager::in_memory();
+        assert_eq!(gone_from(Some(&open), 2, &mut seen, &ids), ids, "one that isn't installed is gone");
+        assert!(gone_from(Some(&open), 2, &mut seen, &ids).is_empty(), "and is looked for once per change");
+        assert_eq!(gone_from(Some(&open), 3, &mut seen, &ids), ids, "a change makes it look again");
     }
 }

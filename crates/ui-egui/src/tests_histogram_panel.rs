@@ -1,5 +1,5 @@
 //! The histogram panel's own toggles (issue #2097): folding it to a bar, floating it in a window of its
-//! own, the second histogram's button, and Window ▸ Second Histogram's list of modes.
+//! own, the second histogram's button, and Window ▸ Histogram's list of modes.
 
 use std::time::Duration;
 
@@ -24,6 +24,12 @@ fn edit_panel() -> Headless {
     h
 }
 
+/// The Compact layout, where the bar is (Classic has a header: `tests_histogram_header`).
+fn compact(h: &mut Headless) {
+    h.app.run("view.compactLayout", json!({"on": true})).expect("Compact");
+    h.settle(SETTLE);
+}
+
 fn on_screen(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
@@ -31,6 +37,7 @@ fn on_screen(h: &Headless, id: &str) -> bool {
 #[test]
 fn the_histogram_folds_to_a_bar_and_unfolds_from_it() {
     let mut h = edit_panel();
+    compact(&mut h);
     assert!(on_screen(&h, "histogram:plot"), "the histogram is drawn");
     assert!(h.click_as_user("histogram:fold"), "the fold chevron is on screen");
     assert!(!h.app.ui.histogram, "the chevron folded the histogram");
@@ -57,6 +64,7 @@ fn the_second_histogram_button_toggles_it() {
 #[test]
 fn the_histogram_floats_in_a_window_and_docks_again() {
     let mut h = edit_panel();
+    compact(&mut h);
     assert!(h.click_as_user("histogram:float"));
     assert!(h.app.ui.histogram_floating, "the float button floated it");
     h.settle(SETTLE);
@@ -94,10 +102,10 @@ fn window_second_histogram_lists_every_mode() {
     let children = window
         .iter()
         .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Second Histogram" => Some(children.clone()),
+            MenuNode::Submenu { label, children } if label == "Histogram" => Some(children.clone()),
             _ => None,
         })
-        .expect("Window ▸ Second Histogram");
+        .expect("Window ▸ Histogram");
     let items: Vec<(&str, Option<bool>, String)> = children
         .iter()
         .filter_map(|n| match n {

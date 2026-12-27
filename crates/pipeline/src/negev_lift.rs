@@ -177,7 +177,7 @@ mod tests {
 
     fn tone() -> ToneMap {
         let s = lcc_develop::DevelopSettings::default();
-        assert_eq!(s.process.process(), lcc_develop::Process::V17);
+        assert!(s.process.process() >= lcc_develop::Process::V17);
         let info = crate::SourceInfo { raw: true, camera_tone: None, ..Default::default() };
         crate::finish::base_tone(&s, &info, 1.0)
     }

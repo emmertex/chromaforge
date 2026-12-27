@@ -296,7 +296,13 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
         return Err(Error(format!("{}: probe version {} (this tool reads {VERSION}); write the probes again", p.display(), m.version)));
     }
     let ok = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
-    if m.patches.is_empty() || m.patches.len() > 10_000 || !m.patches.iter().all(|p| p.pos.iter().all(|v| ok(*v))) || !m.half.iter().all(|v| ok(*v)) {
+    if m.width == 0
+        || m.height == 0
+        || m.patches.is_empty()
+        || m.patches.len() > 10_000
+        || !m.patches.iter().all(|p| p.pos.iter().all(|v| ok(*v)))
+        || !m.half.iter().all(|v| ok(*v))
+    {
         return Err(Error(format!("{}: not a usable probe manifest", p.display())));
     }
     Ok(m)
@@ -333,9 +339,7 @@ fn patch_means(grid: &[[f64; 3]], w: usize, h: usize, m: &Manifest) -> Vec<Optio
 fn export_patches(path: &Path, m: &Manifest) -> Result<Vec<Option<[f64; 3]>>> {
     let name = crate::dataset::file_name(path);
     let bytes = crate::dataset::read_file(path).map_err(|e| Error(format!("{name}: {e}")))?;
-    let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::fit(2048, 2048)).map_err(|e| Error(format!("{name}: cannot decode: {e}")))?;
-    let mat = d.space.to_xyz_d50;
-    let img = d.image.into_oriented(lcc_raw::Orientation::from_exif(d.orientation));
+    let (img, mat) = crate::dataset::decode_image(&bytes, 2048).map_err(|e| Error(format!("{name}: cannot decode: {e}")))?;
     let (want, got) = (m.width as f64 / m.height as f64, img.width as f64 / img.height.max(1) as f64);
     if img.width < 64 || (want / got - 1.0).abs() > 0.02 {
         return Err(Error(format!("{name}: not the probe's shape ({}×{}): export it uncropped and unrotated", img.width, img.height)));
@@ -356,22 +360,15 @@ impl OurProbe {
         // (or `render`) gets, so a camera with a calibration is compared as it renders there
         lcc_engine::camera_profiles::install_dcps();
         let bytes = crate::dataset::read_file(path).map_err(Error)?;
-        let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, lcc_engine::media::LoadOptions::default()).map_err(Error)?;
+        let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, lcc_engine::media::LoadOptions::fresh_raw()).map_err(Error)?;
         Ok(OurProbe { img, info })
     }
 
     fn patches(&self, s: &lcc_develop::DevelopSettings, m: &Manifest) -> Result<Vec<Option<[f64; 3]>>> {
-        use lcc_pipeline::{DeepSamples, OutputDepth, OutputSpace, RenderRequest};
+        use lcc_pipeline::{OutputDepth, OutputSpace, RenderRequest};
         let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::ProPhoto, ..RenderRequest::fit(EDGE, EDGE) };
-        let out = lcc_pipeline::render(&self.img, &self.info, s, &req);
-        let deep = out.deep.ok_or_else(|| Error("render: no float output".into()))?;
-        let DeepSamples::F32(px) = deep.samples else { return Err(Error("render: no float samples".into())) };
-        let mat = lcc_color::PROPHOTO.to_xyz();
-        let grid: Vec<[f64; 3]> = px.as_chunks::<3>().0.iter().map(|c| mat.apply([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])])).collect();
-        if grid.len() < deep.width.saturating_mul(deep.height) {
-            return Err(Error("render: short output".into()));
-        }
-        Ok(patch_means(&grid, deep.width, deep.height, m))
+        let (w, h, grid) = crate::fit::render_to_xyz(&self.img, &self.info, s, &req)?;
+        Ok(patch_means(&grid, w, h, m))
     }
 }
 
@@ -409,27 +406,14 @@ pub struct ProbeReport {
 }
 
 /// The exports under `dir` (TIFF / JPEG, with subfolders) by lower-case file stem.
-fn exports_by_stem(dir: &Path) -> Vec<(String, PathBuf)> {
-    fn walk(d: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-                continue;
-            }
-            if p.is_dir() {
-                if depth < 8 {
-                    walk(&p, depth + 1, out);
-                }
-            } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["tif", "tiff", "jpg", "jpeg"].iter().any(|e| x.eq_ignore_ascii_case(e)))
-                && let Some(stem) = p.file_stem()
-            {
-                out.push((stem.to_string_lossy().to_lowercase(), p.clone()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, 0, &mut out);
+fn exports_by_stem(dir: &Path, skipped: &mut Vec<(String, String)>) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    crate::dataset::pair::walk_ext(dir, 0, &["tif", "tiff", "jpg", "jpeg"], &mut files, skipped);
+    let mut out: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter_map(|p| Some((p.file_stem()?.to_string_lossy().to_lowercase(), p.clone())))
+        .collect();
     out.sort();
     out
 }
@@ -491,13 +475,13 @@ fn changes(base: &[Option<[f64; 3]>], step: &[Option<[f64; 3]>], keep: &[bool]) 
 /// Check a probe folder against Lightroom's exports of it.
 pub fn check(probes: &Path, exports: &Path) -> Result<ProbeReport> {
     let m = read_manifest(probes)?;
-    let found = exports_by_stem(exports);
+    let mut skipped = Vec::new();
+    let found = exports_by_stem(exports, &mut skipped);
     if found.is_empty() {
         return Err(Error(format!("{}: no TIFF or JPEG exports found", exports.display())));
     }
     let ours = OurProbe::load(&probes.join(format!("{BASE}.dng")))?;
     let base_settings = crate::fit::pipe::settings();
-    let mut skipped = Vec::new();
     let mut missing = Vec::new();
     let ours_base = ours.patches(&base_settings, &m)?;
     let lr_base = match find_export(&found, BASE) {
@@ -528,6 +512,9 @@ pub fn check(probes: &Path, exports: &Path) -> Result<ProbeReport> {
                 let Some(path) = find_export(&found, &f.stem) else { return Ok(None) };
                 let lr = export_patches(path, &m).map_err(|e| (crate::dataset::file_name(path), e.0))?;
                 let keep: Vec<bool> = lr_base.iter().zip(&lr).zip(&ours_base).map(|((a, b), c)| usable(a) && usable(b) && usable(c)).collect();
+                if !keep.contains(&true) {
+                    return Err((crate::dataset::file_name(path), "no patch can be compared: all clipped or black".into()));
+                }
                 let lr_change = changes(lr_base, &lr, &keep);
                 let size = lr_change.iter().map(|d| (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()).sum::<f64>() / lr_change.len().max(1) as f64;
                 // the app's own reading of the setting
@@ -745,9 +732,49 @@ mod tests {
         assert!(read_manifest(&d).is_err(), "missing");
         std::fs::write(d.join(MANIFEST), "{not json").unwrap();
         assert!(read_manifest(&d).is_err(), "garbage");
-        std::fs::write(d.join(MANIFEST), r#"{"version":1,"make":"a","model":"b","unique_camera_model":"c","width":10,"height":10,"half":[2.0,0.1],"patches":[{"camera":[0,0,0],"balanced":[0,0,0],"pos":[0.5,0.5]}],"files":[]}"#).unwrap();
+        let manifest = |width: u32, height: u32, half: f32| {
+            format!(
+                r#"{{"version":1,"make":"a","model":"b","unique_camera_model":"c","width":{width},"height":{height},"half":[{half},0.1],"patches":[{{"camera":[0,0,0],"balanced":[0,0,0],"pos":[0.5,0.5]}}],"files":[]}}"#
+            )
+        };
+        std::fs::write(d.join(MANIFEST), manifest(10, 10, 0.1)).unwrap();
+        assert!(read_manifest(&d).is_ok());
+        std::fs::write(d.join(MANIFEST), manifest(10, 10, 2.0)).unwrap();
         assert!(read_manifest(&d).is_err(), "out-of-range half size");
+        for (w, h) in [(0, 0), (0, 10), (10, 0)] {
+            std::fs::write(d.join(MANIFEST), manifest(w, h, 0.1)).unwrap();
+            assert!(read_manifest(&d).is_err(), "{w}x{h}");
+        }
         assert!(check(&d, &d).is_err());
+    }
+
+    /// Every swept setting is one the import maps to one app control, so each step can say which app value matches.
+    #[test]
+    fn every_sweep_maps_to_one_control() {
+        for f in files().iter().filter(|f| f.group != "base") {
+            let props: std::collections::BTreeMap<String, Vec<String>> = f.crs.iter().map(|(k, v)| (format!("crs:{k}"), vec![v.clone()])).collect();
+            let partial = lcc_engine::crs::to_partial(&props, lcc_engine::crs::Target::RawAbsolute);
+            let mut leaves = Vec::new();
+            control_leaves(&partial, "", &mut leaves);
+            assert_eq!(leaves.len(), 1, "{}: {partial}", f.stem);
+        }
+    }
+
+    /// A step whose export leaves no patch to compare (all clipped) is not reported as matching with no change.
+    #[test]
+    fn a_step_with_no_usable_patch_is_skipped() {
+        let (probes, exports) = (scratch("unusable"), scratch("unusable-exports"));
+        let m = write(&probes, "SONY", "ILCE-7M3", None, true).unwrap();
+        let step = m.files.iter().find(|f| f.group == "Exposure2012").unwrap().stem.clone();
+        for (stem, value) in [(BASE.to_string(), 110u8), (step.clone(), 255)] {
+            let data = vec![value; m.width as usize * m.height as usize * 3];
+            let image = lcc_codecs::EncodeImage::new(m.width as u32, m.height as u32, 3, lcc_codecs::Samples::U8(&data));
+            let jpg = lcc_codecs::encode::encode_jpeg(&image, 95, Default::default(), &Default::default()).unwrap();
+            std::fs::write(exports.join(format!("{stem}.jpg")), jpg).unwrap();
+        }
+        let r = check(&probes, &exports).unwrap();
+        assert!(r.steps.is_empty(), "{:?}", r.steps);
+        assert!(r.skipped.iter().any(|(f, why)| f.contains(&step) && why.contains("no patch")), "{:?}", r.skipped);
     }
 
     #[test]

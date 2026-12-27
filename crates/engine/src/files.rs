@@ -2018,7 +2018,8 @@ fn load_bytes_now(
                             &bytes,
                             lens_geometry.as_ref(),
                             embedded,
-                            options.colour,
+                            // (Calibrated camera colour is a choice for a photo without a camera profile)
+                            lcc_develop::CameraColour::Auto,
                             &mut trace,
                         )
                     });
@@ -2110,7 +2111,9 @@ fn load_bytes_now(
             let mut trace = crate::camera_preview::StartTrace::default();
             // (the photo's process's fit, as the starting colour beside it: `with_fit_gen` is per thread)
             let tone = crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
-                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace)
+                // (Auto, as in the fit before the starting colour)
+                let auto = lcc_develop::CameraColour::Auto;
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), auto, &mut trace)
             });
             if lcc_pipeline::profiling() {
                 eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -2572,7 +2575,7 @@ fn matte_kind(name: &str) -> Option<lcc_pipeline::masks::MatteKind> {
 /// A DNG `ProfileToneCurve` (linear in, linear out, 1.0 = white after exposure compensation) as the
 /// finish stage's camera tone curve: 32 knots, log-spaced over 12 stops below white; above white
 /// the camera tone's shoulder continues it.
-pub(crate) fn dng_tone_curve(curve: &lcc_raw::profile::ToneCurve) -> Option<lcc_pipeline::tone::CameraTone> {
+pub fn dng_tone_curve(curve: &lcc_raw::profile::ToneCurve) -> Option<lcc_pipeline::tone::CameraTone> {
     let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
         [x, curve.eval(x).min(0.9995)]
@@ -3190,7 +3193,7 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
 /// TIFF-based raw (CR2, NEF, ARW, DNG, ORF…) is read without the inside of its image data
 /// ([`crate::sparse_read`]) and not hashed (its bytes are not the file's). Anything else, or a raw whose directories
 /// don't parse or whose sparse read the probe refuses, is read whole by the full probe, and keeps the hashes that read
-/// gave: an import or Add to My Photos then need not read it again. An import reads a browsed file that has no
+/// gave: an import then need not read it again. An import reads a browsed file that has no
 /// hashes again with the full probe, so what joins the library carries its hashes.
 pub fn fs_browse_probe() -> FileProbe {
     let (_, full) = fs_hooks();

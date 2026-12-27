@@ -34,11 +34,14 @@ fn compact_is_denser_and_switching_keeps_the_edit_the_panel_and_a_dragged_width(
         let panel = h.app.ui.right;
         let classic_style = h.view.ctx.global_style();
         let classic = rect(&h, "section:light").expect("the Light section header");
+        let classic_row = rect(&h, "slider:light.exposure").expect("Exposure");
 
         assert_eq!(run(&mut h, "view.compactLayout", json!({"on": true}))["on"], true);
         h.step();
         let compact = rect(&h, "section:light").expect("the Light section header, compact");
-        assert!(compact.height() < classic.height(), "compact header {compact:?} vs classic {classic:?}");
+        assert!(compact.height() <= classic.height(), "compact header {compact:?} vs classic {classic:?}");
+        let compact_row = rect(&h, "slider:light.exposure").expect("Exposure, compact");
+        assert!(compact_row.height() < classic_row.height(), "compact row {compact_row:?} vs classic {classic_row:?}");
         assert!(crate::theme::compact(&h.view.ctx));
         assert_eq!(exposure(&h), 0.7, "the edit stays");
         assert_eq!(h.app.ui.right, panel, "the panel stays");

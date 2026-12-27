@@ -73,6 +73,7 @@ impl Flow {
 pub fn estimate(reference: &Plane, frame: &Plane, h: &Homography, radius: usize) -> Flow {
     let (w, ht) = (reference.width, reference.height);
     // an even step, so a patch centred on a tile has a whole-pixel corner
+    // (tiles are at least a patch apart: frames under about GRID × PATCH pixels get fewer than GRID of them)
     let step = ((w.max(ht) / GRID).max(PATCH) + 1) & !1;
     let (gw, gh) = (w / step, ht / step);
     if gw == 0 || gh == 0 || frame.data.is_empty() {

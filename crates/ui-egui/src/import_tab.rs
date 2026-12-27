@@ -169,11 +169,7 @@ pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
                 app.ui.library_source = Some(app.session.source);
                 app.ui.library_union = app.session.union().map(<[_]>::to_vec).unwrap_or_default();
             }
-            // culling happens in Library's grid and loupe
-            app.ui.module = crate::module::ModuleId::Library;
-            if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid | crate::state::ViewMode::Detail) {
-                app.ui.view = app.ui.grid_style;
-            }
+            crate::module::to_library_for_import(app);
             if let Some(b) = app.session.browse.clone()
                 && std::path::Path::new(&b.path).is_dir()
                 && app.session.source != LibrarySource::Folder
@@ -221,7 +217,7 @@ pub fn keep_in_step(app: &mut LccApp) {
     }
     if browsing && app.ui.tab != Tab::Import && !developing {
         app.ui.tab = Tab::Import;
-        app.ui.module = crate::module::ModuleId::Library;
+        crate::module::to_library_for_import(app);
         enter(app);
     } else if !browsing && app.ui.import_was_browsing && app.ui.tab == Tab::Import {
         app.ui.tab = Tab::Library;
@@ -541,16 +537,22 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // each column's inner edge drags it (the handles are drawn after the contents, below); the widths are kept in the UI
     // state
     let limits = crate::state::LEFT_WIDTH;
-    let (sources_r, rest) = if wide {
+    // a narrow window shows the panes one at a time, chosen in the bar, whether or not the columns are hidden
+    // (Modern has no side panels to hide, and nothing on screen here to bring one back)
+    let always = crate::modern::on(app);
+    let left = wide && (always || crate::module::edge_visible(app, crate::module::Edge::Left));
+    let right = wide && (always || crate::module::edge_visible(app, crate::module::Edge::Right));
+    let pair = (left && right).then(|| area.width());
+    let (sources_r, rest) = if left {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, pair);
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
-    let (middle, settings_r) = if wide {
+    let (middle, settings_r) = if right {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, pair);
         (middle, Some((r, max)))
     } else {
         (rest, None)
@@ -577,7 +579,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // the handles after the contents, so a row reaching a column's edge doesn't take the drag
     if let Some((r, max)) = sources_r
-        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, true)
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, pair.is_some())
     {
         app.ui.import_sources_width = d.width;
         if d.shift {
@@ -585,7 +587,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     if let Some((r, max)) = settings_r
-        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, true)
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, pair.is_some())
     {
         app.ui.import_settings_width = d.width;
         if d.shift {

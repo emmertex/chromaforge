@@ -81,7 +81,8 @@ pub fn find_chart(frame: &RawFrame) -> Option<Located> {
         .map(|(found, chart)| Located { corners: found.corners, turns: found.quarter_turns % 4, score: Some(found.score), chart })
 }
 
-/// Snap hand-placed corners onto the chart (preserves `turns`). `None` if too far.
+/// Snap hand-placed corners onto the chart, keeping the grid's shape as placed (preserves `turns`). `None` when
+/// the chart is not within a patch of them ([`align::align`]).
 pub fn refine(frame: &RawFrame, chart: &'static reference::Chart, corners: &ChartCorners, turns: u8) -> Option<Located> {
     if !corners.is_usable() {
         return None;
@@ -128,6 +129,8 @@ pub struct PatchReport {
     pub reference_lab: [f64; 3],
     /// CIELAB D50.
     pub rendered_lab: [f64; 3],
+    /// Too bright to read: not in the fit, nor in the mean and largest ΔE.
+    pub left_out: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +142,8 @@ pub struct Built {
     pub matrix_mean_delta_e: f64,
     pub patches_read: usize,
     pub patches_used: usize,
+    /// Patches too bright to read, left out of the fit and of the ΔE figures.
+    pub patches_clipped: usize,
     pub neutral_ids: Vec<String>,
     pub patches: Vec<PatchReport>,
     pub notes: Vec<String>,
@@ -152,25 +157,28 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     if !located.corners.is_usable() {
         return Err(CamprofError::NoChart("the chart corners don't make a usable grid".into()));
     }
-    let illuminant = opts.illuminant.trim();
-    if !ILLUMINANTS.iter().any(|i| i.eq_ignore_ascii_case(illuminant)) {
-        return Err(CamprofError::Options(format!("unknown illuminant `{illuminant}` (one of {})", ILLUMINANTS.join(", "))));
-    }
-    let illuminant = illuminant.to_ascii_uppercase();
+    let given = opts.illuminant.trim();
+    let Some(illuminant) = canonical_illuminant(given) else {
+        return Err(CamprofError::Options(format!("unknown illuminant `{given}` (one of {})", ILLUMINANTS.join(", "))));
+    };
+    let illuminant = illuminant.to_string();
     if opts.camera_model.trim().is_empty() {
         return Err(CamprofError::Options("the camera's name (UniqueCameraModel) is empty".into()));
     }
+    if opts.camera_model.chars().any(char::is_control) {
+        return Err(CamprofError::Options("the camera's name (UniqueCameraModel) has control characters".into()));
+    }
     let white = illuminants::white_point_by_name("1931_2", &illuminant).map_err(|e| CamprofError::Options(e.to_string()))?;
     let turns = located.turns % 4;
+    if located.corners.contradicts_turns(chart, turns) {
+        return Err(CamprofError::NoChart("the grid lies the other way round from the chart: turn it a quarter turn".into()));
+    }
     let mut measurement = reference::measure_rotated(frame, chart, &located.corners, SAMPLE_FRACTION, turns);
     if measurement.sample_counts.contains(&0) {
         return Err(CamprofError::NoChart("part of the chart grid lies outside the picture".into()));
     }
-    let light_notes = if opts.even_light {
-        uneven::even_out(frame, &located.corners, uneven::frame_layout(chart.layout, turns), &mut measurement).describe()
-    } else {
-        Vec::new()
-    };
+    let light_notes =
+        if opts.even_light { uneven::even_out(frame, &located.corners, chart.layout.turned(turns), &mut measurement).describe() } else { Vec::new() };
     let patch_set = measurement.to_patch_set(white);
     let fit_options = profile::FitOptions {
         illuminant_name: Some(illuminant.clone()),
@@ -204,9 +212,10 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
             matrix_delta_e: prof.matrix_patch_errors.get(i).copied().unwrap_or(f64::NAN),
             reference_lab: lab(*reference),
             rendered_lab: lab(rendered),
+            left_out: report.clipped_ids.contains(id),
         });
     }
-    let errors: Vec<f64> = patches.iter().map(|p| p.delta_e).filter(|d| d.is_finite()).collect();
+    let errors: Vec<f64> = patches.iter().filter(|p| !p.left_out).map(|p| p.delta_e).filter(|d| d.is_finite()).collect();
     let max_delta_e = errors.iter().copied().fold(0.0, f64::max);
     let mean_delta_e = if errors.is_empty() { report.lut_mean_de } else { errors.iter().sum::<f64>() / errors.len() as f64 };
     Ok(Built {
@@ -217,6 +226,7 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
         matrix_mean_delta_e: report.matrix_mean_de,
         patches_read: report.patches_read,
         patches_used: report.patches_used,
+        patches_clipped: report.patches_clipped,
         neutral_ids: report.neutral_ids,
         patches,
         notes: light_notes.into_iter().chain(report.notes).collect(),
@@ -225,10 +235,21 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     })
 }
 
+/// The one of [`ILLUMINANTS`] that `name` names (any case; `StdA` is `A`), else `None`.
+pub fn canonical_illuminant(name: &str) -> Option<&'static str> {
+    let light = illuminants::ExifLightSource::from_name(name)?;
+    let short = match light {
+        illuminants::ExifLightSource::StandardLightA => "A",
+        other => other.name(),
+    };
+    ILLUMINANTS.iter().copied().find(|i| *i == short)
+}
+
+/// How a light reads in a profile's name: `Tungsten` for A, `Daylight` for D55, else the name itself.
 pub fn light_code(illuminant: &str) -> &str {
-    match illuminant.trim().to_ascii_uppercase().as_str() {
-        "A" | "STDA" => "Tungsten",
-        "D55" => "Daylight",
+    match canonical_illuminant(illuminant) {
+        Some("A") => "Tungsten",
+        Some("D55") => "Daylight",
         _ => illuminant.trim(),
     }
 }
@@ -271,15 +292,10 @@ pub fn file_stem(name: &str) -> String {
     out
 }
 
+/// Colour temperature (K) of one of [`ILLUMINANTS`], as the renderer has it for the DCP's `CalibrationIlluminant`.
 pub fn illuminant_cct(name: &str) -> Option<f64> {
-    Some(match name.trim().to_ascii_uppercase().as_str() {
-        "A" | "STDA" => 2856.0,
-        "D50" => 5003.0,
-        "D55" => 5503.0,
-        "D65" => 6504.0,
-        "D75" => 7504.0,
-        _ => return None,
-    })
+    let light = illuminants::ExifLightSource::from_name(canonical_illuminant(name)?)?;
+    lcc_raw::color::illuminant_temperature(u16::from(light.tag()))
 }
 
 /// Nearest [`ILLUMINANTS`] entry to `cct` in mired.
@@ -306,6 +322,8 @@ pub struct Shot<'a> {
 pub struct BuiltDual {
     pub dcp: Dcp,
     pub calibrations: [Built; 2],
+    /// Which of the two shots each of `calibrations` came from (0: the first one given).
+    pub source: [usize; 2],
 }
 
 /// Build a dual-illuminant profile from two shots >= `MIN_MIRED_APART` apart.
@@ -331,7 +349,7 @@ pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<Bui
             "the greys of the two chart photos read the same to the camera: they were taken under the same light, whatever it is called".into(),
         ));
     }
-    let (low, high) = if ta <= tb { (first, second) } else { (second, first) };
+    let (low, high, source) = if ta <= tb { (first, second, [0, 1]) } else { (second, first, [1, 0]) };
     let name = if opts.name.trim().is_empty() {
         default_name(opts.camera_model.trim(), &format!("{} + {}", low.illuminant, high.illuminant), opts.natural, "")
     } else {
@@ -353,7 +371,7 @@ pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<Bui
     color.forward_matrix = [c1.forward_matrix[0], c2.forward_matrix[0]];
     color.profile.hue_sat_map = maps;
     let dcp = Dcp { name, model: low.dcp.model.clone(), color, copyright: String::new() };
-    Ok(BuiltDual { dcp, calibrations: [low, high] })
+    Ok(BuiltDual { dcp, calibrations: [low, high], source })
 }
 
 /// `UniqueCameraModel` string: `model` if it starts with `make`'s first word, else `<TitleCase(make[0])> <model>`.

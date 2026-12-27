@@ -138,7 +138,7 @@ fn merge_does_not_depend_on_the_frame_order() {
     let opts = HdrOptions { align: true, deghost: Deghost::Medium };
     let base = merge_hdr(shot.clone(), &opts, &no_progress).unwrap();
     assert_eq!(base.reference, 1);
-    for perm in [[2usize, 0, 1], [1, 2, 0], [0, 2, 1]] {
+    for perm in [[2usize, 0, 1], [1, 2, 0], [0, 2, 1], [1, 0, 2], [2, 1, 0]] {
         let r = merge_hdr(perm.iter().map(|&i| shot[i].clone()).collect(), &opts, &no_progress).unwrap();
         assert!(r.radiance.data == base.radiance.data, "{perm:?}: the radiance differs");
         assert!(r.ghost.data == base.ghost.data, "{perm:?}: the deghost overlay differs");

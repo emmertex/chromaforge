@@ -846,6 +846,13 @@ pub(crate) fn pair(s: &mut Session, device: &str) -> Result<Value> {
     status(s)
 }
 
+/// Pairs with the device at a typed address ("host:port"), for one the network doesn't announce.
+pub(crate) fn pair_address(s: &mut Session, typed: &str) -> Result<Value> {
+    let a = s.activity.clone();
+    s.device_sync.ensure(&a)?.pair_address(typed).map_err(other)?;
+    status(s)
+}
+
 pub(crate) fn confirm(s: &mut Session, accept: bool) -> Result<Value> {
     let a = s.activity.clone();
     s.device_sync.ensure(&a)?.confirm(accept).map_err(other)?;
@@ -950,7 +957,7 @@ fn library_name(dir: &Path) -> String {
 }
 
 fn replica_path(dir: &Path) -> PathBuf {
-    dir.join("sync").join("replica.json")
+    dir.join(lcc_catalog::library_files::DEVICE_SYNC_DIR).join("replica.json")
 }
 
 /// The largest replica file read (about 400 bytes a photo: room for well over a million).

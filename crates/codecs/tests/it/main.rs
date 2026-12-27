@@ -13,6 +13,8 @@ mod heif;
 mod jpeg_segment_caps;
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 mod jxl_streaming;
+mod psd_resources;
+mod psd_transparency;
 mod rgbi;
 mod roundtrip;
 mod tiff_zip;

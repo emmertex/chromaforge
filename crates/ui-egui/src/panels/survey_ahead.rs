@@ -12,7 +12,7 @@ use lcc_engine::SourceLevel;
 use lcc_engine::pipeline::PixelWindow;
 
 use crate::LccApp;
-use crate::panels::survey_zoom::{original_bytes, originals_room, soft_hdr};
+use crate::panels::survey_zoom::{original_bytes, originals_room};
 use crate::render::{HDR_COMPARE, Slot};
 
 /// How long Survey must have stood still, every photo drawn, before anything is decoded ahead:
@@ -105,7 +105,7 @@ pub(crate) fn step(app: &mut LccApp, ctx: &egui::Context, photos: &[PhotoId]) {
 
     // Zoomed photos come first: while one still waits for its pixels, only the other zoomed ones
     // are decoded ahead, and only once the active one is sharp. Otherwise the Fit view comes first.
-    let waiting: Vec<PhotoId> = app.survey_zoom.unready().filter(|id| !soft_hdr(app, *id)).collect();
+    let waiting: Vec<PhotoId> = app.survey_zoom.unready().collect();
     let drawn = (0..photos.len()).all(|i| {
         let i = u8::try_from(i).unwrap_or(u8::MAX);
         !app.renderer.is_pending(Slot::Compare(i)) && !app.renderer.is_pending(Slot::HdrView(HDR_COMPARE.saturating_add(i)))

@@ -125,7 +125,9 @@ pub fn build(prof: &Profile, camera_model: &str, name: &str) -> Result<Dcp, DcpB
     // When writing HueSatMap, use gamut-safe `dcp_forward_matrix` as base so the map carries the full rendering.
     let writes_map = prof.lut.as_ref().is_some_and(|t| !t.is_noop(1.0e-4) || prof.free.is_some());
     let (base, color_matrix) = match prof.dcp_forward_matrix {
-        Some(base) if writes_map => (base, prof.color_matrix_for(&base)),
+        Some(base) if writes_map => {
+            (base, prof.color_matrix_for(&base).ok_or_else(|| DcpBuildError::Degenerate("the forward matrix is singular".into()))?)
+        }
         _ => (prof.forward_matrix, prof.color_matrix),
     };
     // White-lock ForwardMatrix to DNG SDK D50 chromaticity.
@@ -146,6 +148,10 @@ pub fn build(prof: &Profile, camera_model: &str, name: &str) -> Result<Dcp, DcpB
         ..Default::default()
     };
     color.profile = ProfileLook { hue_sat_map: [hue_sat, None], ..Default::default() };
+    // (a fit this far out would install for this run and then fail to load)
+    if !lcc_raw::dcp::matrices_in_range(&color) {
+        return Err(DcpBuildError::Degenerate("the fitted colour matrices are out of range".into()));
+    }
     Ok(Dcp { model: camera_model.to_string(), name: name.to_string(), copyright: String::new(), color })
 }
 
@@ -159,6 +165,29 @@ mod tests {
             let (h, s, v) = dng_rgb_to_hsv(Vec3::new(r, g, b));
             let back = dng_hsv_to_rgb(h, s, v);
             assert!((back[0] - r).abs() < 1e-9 && (back[1] - g).abs() < 1e-9 && (back[2] - b).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_matrix_the_reader_would_refuse_is_not_built_or_written() {
+        let chart = crate::chart();
+        let corners = crate::ChartCorners::from_rect(20.0, 20.0, 180.0, 120.0);
+        let data = crate::synthetic::chart_frame(220, 160, &corners, 0, crate::color::D50, 0.5);
+        let frame = crate::RawFrame::from_rgb(220, 160, data).unwrap();
+        let target = crate::reference::measure(&frame, chart, &corners, 0.6).to_patch_set(crate::color::D50);
+        let options = crate::profile::FitOptions { illuminant_name: Some("D50".into()), make_lut: false, ..Default::default() };
+        let (mut prof, _) = crate::profile::fit(&target, &options, &mut |_| {}).unwrap();
+        let fitted = build(&prof, "Cam", "n").expect("an ordinary fit builds");
+        for (value, fine) in [(63.999, true), (64.0, false), (-64.0, false), (1e9, false)] {
+            prof.color_matrix.v[1][2] = value;
+            assert_eq!(build(&prof, "Cam", "n").is_ok(), fine, "{value}");
+            let mut hostile = fitted.clone();
+            hostile.color.color_matrix[0].as_mut().unwrap().0[1][2] = value;
+            let written = lcc_raw::dcp::write(&hostile);
+            assert_eq!(written.is_ok(), fine, "{value}");
+            if let Ok(bytes) = written {
+                lcc_raw::dcp::parse(&bytes).expect("what is written reads back");
+            }
         }
     }
 

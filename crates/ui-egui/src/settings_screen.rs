@@ -8,6 +8,8 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const LAYER: &str = "settings-screen";
+/// The name its size and place are saved under.
+pub const KEPT: &str = "settings";
 
 pub const ROOMY: f32 = 640.0;
 const HEADER_H: f32 = 56.0;
@@ -273,6 +275,18 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
+/// What the window has around its content: the frame's margin, and the header bar of the new look.
+fn around(ctx: &egui::Context) -> Vec2 {
+    let look = crate::look::active(ctx).then(|| crate::look::style_ctx(ctx));
+    let pad = look.map_or(WINDOW_PAD, |s| s.grid.gutter);
+    Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h))
+}
+
+/// The window's size from the one an earlier version saved, which was its content's.
+pub(crate) fn size_from_before(ctx: &egui::Context, saved: Option<[f32; 2]>) -> Option<Vec2> {
+    crate::panels::settings::chosen_size(saved).map(|s| Vec2::from(s) + around(ctx))
+}
+
 fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
@@ -286,15 +300,11 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     // (the sizes are the content's, inside the frame's margin)
     // (at least as wide as the row of tabs, so none is under More until the user narrows it)
     let look = crate::look::active(ctx).then(|| crate::look::style_ctx(ctx));
-    let pad = look.map_or(WINDOW_PAD, |s| s.grid.gutter);
     // (the new look opens wider: two columns of cards)
     let tabs_w = (if left { 0.0 } else { crate::panels::settings::tab_row_width(ctx) }).max(if look.is_some() { DENSE_WINDOW_W } else { 0.0 });
-    // (kept as the size inside the frame and the header bar, which differ between the layouts)
-    let more = Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h));
+    let more = around(ctx);
     let opens = crate::panels::settings::opens_at(tabs_w) + more;
     let min = Vec2::from(crate::panels::settings::MIN_SIZE) + more;
-    let saved = crate::panels::settings::chosen_size(app.ui.settings.settings_size).map(|s| (Vec2::from(s) + more).into());
-    let mut kept: Option<[f32; 2]> = saved;
     let frame = match look {
         Some(s) => crate::look::rows::window_frame(s),
         None => egui::Frame::window(&ctx.global_style())
@@ -309,7 +319,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         .frame(frame)
         .held(crate::dialog_window::Kind::Form, Id::new(LAYER), opens.x)
         .sized(opens, min)
-        .kept(&mut kept)
+        .keeps(crate::window_memory::Keeps::AcrossRestarts, KEPT)
         .show(ctx, |ui| {
             if let Some(s) = look {
                 // the shared shell: the header bar with the title and a close key, then the body inside one gutter
@@ -363,9 +373,6 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
                 }
             });
         });
-    if let Some(size) = kept.filter(|_| kept != saved) {
-        app.ui.settings.settings_size = Some((Vec2::from(size) - more).round().into());
-    }
     let layer = egui::LayerId::new(egui::Order::Middle, Id::new(LAYER));
     ctx.move_to_top(layer);
     ctx.memory_mut(|m| m.set_modal_layer(layer));

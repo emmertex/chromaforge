@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::beacon::{self, Beacon};
 use crate::dns::{self, Data, Message, Question, Record};
-use crate::identity::{Peer, Store, clean_name};
+use crate::identity::{Peer, Store, clean_name, parse_address};
 use crate::secure::{Channel, HANDSHAKE_WITHIN};
 use crate::{Error, Result};
 
@@ -154,6 +154,8 @@ struct Pairing {
     decide: Option<Sender<bool>>,
     /// The other device asked.
     incoming: bool,
+    /// What went wrong, where the app has words of its own for it ([`Error::problem`]).
+    problem: Option<&'static str>,
 }
 
 impl Pairing {
@@ -211,9 +213,34 @@ impl State {
             stage: Stage::Connecting,
             decide: None,
             incoming,
+            problem: None,
         });
         id
     }
+
+    /// [`State::begin`] for a pairing this side starts: a request from another device that is still open gives
+    /// way to it, one this side started doesn't ([`Error::Busy`]).
+    fn begin_own(&mut self, device_id: &str, name: &str) -> Result<u64> {
+        match self.pairing.as_ref() {
+            Some(p) if p.active() && p.incoming => {
+                // the person chose a device over the other device's request: the request ends
+                if let Some(tx) = &p.decide {
+                    let _ = tx.send(false);
+                }
+            }
+            Some(p) if p.active() => return Err(Error::Busy),
+            _ => {}
+        }
+        Ok(self.begin(device_id, name, false))
+    }
+}
+
+/// What this side starts a pairing with.
+enum Wanted {
+    /// A device chosen from the found list: only that one will do.
+    Found { device_id: String, name: String, addr: SocketAddr },
+    /// Whichever device answers at an address typed by hand ("host:port", as [`parse_address`] returns it).
+    At(String),
 }
 
 struct Inner {
@@ -339,8 +366,8 @@ pub struct Status {
     pub name_collides: bool,
     /// The port connections are accepted on now.
     pub port: u16,
-    /// This machine's addresses other devices can reach it on, as `ip:port` (IPv6 in brackets): every
-    /// interface address that isn't loopback or link-local, then the port ([`Status::port`]).
+    /// This machine's addresses other devices can reach it on, as `ip:port`: every IPv4 interface address that
+    /// isn't loopback or link-local (the listener is IPv4 only), then the port ([`Status::port`]).
     pub addresses: Vec<String>,
     /// The stored pairings couldn't be read at start and were set aside ([`Service::pairings_lost`]).
     pub pairings_lost: bool,
@@ -381,6 +408,9 @@ pub struct PairingStatus {
     pub stage: Stage,
     /// The other device asked for this pairing (this side didn't choose it).
     pub incoming: bool,
+    /// Why it failed, by name, where there is something to do about it ([`Error::problem`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<&'static str>,
 }
 
 /// The first message on a connection.
@@ -388,7 +418,14 @@ pub struct PairingStatus {
 #[serde(tag = "t", rename_all = "camelCase")]
 enum Opening {
     /// Asks to pair (the receiver must be looking for devices).
-    Pair { name: String },
+    Pair {
+        name: String,
+        /// The port the asking device listens on, sent when it dialled a typed address: the two then don't find
+        /// each other by mDNS, and this lets the receiver connect back ([`address_back`]). Versions before this
+        /// field don't send it and ignore it.
+        #[serde(default, deserialize_with = "port_or_none", skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
     /// A paired device saying hello (the catalog exchange starts from here).
     Hello {
         #[serde(default)]
@@ -417,6 +454,12 @@ enum Reply {
     Decision {
         ok: bool,
     },
+}
+
+/// A port in another device's message; anything but a number from 1 to 65535 counts as not sent.
+fn port_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u16>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0))
 }
 
 /// The peer service; dropping it stops every thread.
@@ -477,20 +520,21 @@ fn interface_addrs() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
-/// The addresses of this machine other devices could reach it on: not loopback, not link-local, not
-/// multicast; IPv4 first, then global IPv6.
+/// The addresses of this machine other devices could reach it on.
 fn reachable_addrs() -> Vec<IpAddr> {
-    let mut v4: Vec<IpAddr> = Vec::new();
-    let mut v6: Vec<IpAddr> = Vec::new();
-    for ip in all_interface_ips() {
-        match ip {
-            IpAddr::V4(a) if !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast()) => v4.push(ip),
-            // global unicast 2000::/3 only (not unique-local, link-local or loopback)
-            IpAddr::V6(a) if a.segments()[0] & 0xe000 == 0x2000 => v6.push(ip),
-            _ => {}
-        }
-    }
-    v4.extend(v6);
+    listed_addrs(all_interface_ips())
+}
+
+/// Those of `ips` to list: IPv4 only, as the connection listener is (nothing answers at an IPv6 address), and
+/// not loopback, link-local or multicast ones.
+fn listed_addrs(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut v4: Vec<IpAddr> = ips
+        .into_iter()
+        .filter(|ip| match ip {
+            IpAddr::V4(a) => !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast()),
+            IpAddr::V6(_) => false,
+        })
+        .collect();
     v4.dedup();
     v4.truncate(MAX_SHOWN_ADDRS);
     v4
@@ -668,6 +712,7 @@ impl Service {
             code: p.code.clone(),
             stage: p.stage.clone(),
             incoming: p.incoming,
+            problem: p.problem,
         });
         let others: Vec<String> = st.found.values().map(|f| f.beacon.name.clone()).collect();
         Status {
@@ -691,8 +736,7 @@ impl Service {
     /// The device that answers must be the chosen one, and one this device already knows must
     /// still have the key it was paired under; otherwise the pairing fails.
     pub fn pair(&self, device_id: &str) -> Result<()> {
-        let known = lock(&self.inner.store).peer(device_id).cloned();
-        let (addr, advertised, id) = {
+        let (wanted, id) = {
             let mut st = lock(&self.inner.state);
             let f = st
                 .found
@@ -703,42 +747,33 @@ impl Service {
                 return Err(Error::Version);
             }
             let addr = SocketAddr::new(f.ip, f.beacon.port);
-            let advertised = f.beacon.name.clone();
-            match st.pairing.as_ref() {
-                Some(p) if p.active() && p.incoming => {
-                    // the person chose a device over the other device's request: the request ends
-                    if let Some(tx) = &p.decide {
-                        let _ = tx.send(false);
-                    }
-                }
-                Some(p) if p.active() => return Err(Error::Busy),
-                _ => {}
-            }
-            let id = st.begin(device_id, &advertised, false);
-            (addr, advertised, id)
+            let name = f.beacon.name.clone();
+            let id = st.begin_own(device_id, &name)?;
+            (Wanted::Found { device_id: device_id.to_string(), name, addr }, id)
         };
+        self.start_pairing(id, wanted)
+    }
+
+    /// Starts pairing with the device at `address` ("host:port", typed by hand), for one the network doesn't
+    /// announce. As [`Service::pair`] otherwise: that device must be looking for devices, both people compare the
+    /// code, and one this device already knows must still have its key. The name is looked up and the
+    /// connection made on the pairing's thread; until then the status shows the address in place of a name.
+    ///
+    /// Once paired, each side keeps the other's address: this one what was typed (in place of an older one), the
+    /// other one where this device connected from, if it had none ([`address_back`]).
+    pub fn pair_address(&self, address: &str) -> Result<()> {
+        let address = parse_address(address)
+            .map_err(|p| Error::Protocol(p.to_string()))?
+            .ok_or_else(|| Error::Protocol("type the other device's address as host:port".into()))?;
+        let id = lock(&self.inner.state).begin_own("", &address)?;
+        self.start_pairing(id, Wanted::At(address))
+    }
+
+    /// Runs the pairing that took the slot as `id`, on a thread of its own.
+    fn start_pairing(&self, id: u64, wanted: Wanted) -> Result<()> {
         let inner = self.inner.clone();
-        let chosen = device_id.to_string();
         let spawned = std::thread::Builder::new().name("peer-pair".into()).spawn(move || {
-            let r = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(Error::from).and_then(|s| {
-                let me = lock(&inner.store).identity.clone();
-                let mut ch = Channel::handshake(s, &me, true)?;
-                // the advert that put the device in the list proves nothing; the handshake does
-                if ch.peer_device != chosen {
-                    return Err(Error::Protocol("another device answered where the chosen one was found".into()));
-                }
-                if known.as_ref().is_some_and(|k| k.public_key != ch.peer_key) {
-                    return Err(Error::Protocol("that device isn't the one paired under its name before; unpair it first, then pair again".into()));
-                }
-                ch.set_deadline(OPENING_WITHIN);
-                ch.send_json(&Opening::Pair { name: me.name.clone() })?;
-                let name = match ch.recv_json::<Reply>()? {
-                    Reply::Ready { name } => clean_name(&name, &advertised),
-                    Reply::No { why } => return Err(Error::Protocol(brief(&why))),
-                    Reply::NotPaired | Reply::Decision { .. } => return Err(Error::Protocol("unexpected answer".into())),
-                };
-                decide(&inner, id, ch, &name)
-            });
+            let r = ask_to_pair(&inner, id, &wanted);
             finish(&inner, id, r);
         });
         if let Err(e) = spawned {
@@ -1338,7 +1373,7 @@ fn accept_loop(inner: &Arc<Inner>, tcp: &TcpListener) {
                 let spawned = std::thread::Builder::new().name("peer-conn".into()).spawn(move || {
                     let i = slot.inner.clone();
                     let _slot = slot;
-                    if let Err(e) = serve(&i, stream) {
+                    if let Err(e) = serve(&i, stream, from.ip()) {
                         log::info!("peer: connection from {from}: {e}");
                     }
                 });
@@ -1394,8 +1429,8 @@ fn known_peer(inner: &Inner, ch: &mut Channel) -> Result<Peer> {
     }
 }
 
-/// An incoming connection.
-fn serve(inner: &Arc<Inner>, stream: TcpStream) -> Result<()> {
+/// An incoming connection, from the address `from`.
+fn serve(inner: &Arc<Inner>, stream: TcpStream, from: IpAddr) -> Result<()> {
     stream.set_nonblocking(false)?;
     let me = lock(&inner.store).identity.clone();
     let mut ch = match Channel::handshake_within(stream, &me, false, PRE_AUTH_WITHIN) {
@@ -1417,7 +1452,7 @@ fn serve(inner: &Arc<Inner>, stream: TcpStream) -> Result<()> {
         }
     };
     match opening {
-        Opening::Pair { name } => serve_pairing(inner, ch, &me.name, &name),
+        Opening::Pair { name, port } => serve_pairing(inner, ch, &me.name, &name, port.and_then(|p| address_back(from, p, inner.reach))),
         Opening::Hello { name } => {
             let peer = known_peer(inner, &mut ch)?;
             note_name(inner, &peer.device_id, &name);
@@ -1440,13 +1475,30 @@ fn serve(inner: &Arc<Inner>, stream: TcpStream) -> Result<()> {
     }
 }
 
+/// What a device that takes no pairing answers; the side that asked knows it by this text.
+const NOT_LOOKING: &str = "the other device isn't looking for devices";
+
+/// The address to keep for a device that connected from `from` and says it listens on `port`: only the port is its
+/// word. `None` for a source that says nothing about where to connect to it: loopback (but for a service that is
+/// itself on loopback, as in tests) and link-local.
+fn address_back(from: IpAddr, port: u16, reach: Reach) -> Option<String> {
+    let ip = from.to_canonical();
+    let link_local = match ip {
+        IpAddr::V4(a) => a.is_link_local(),
+        IpAddr::V6(a) => a.is_unicast_link_local(),
+    };
+    let usable = !ip.is_unspecified() && !link_local && (!ip.is_loopback() || reach == Reach::Loopback);
+    usable.then(|| SocketAddr::new(ip, port).to_string())
+}
+
 /// A pairing request: takes the one pairing slot (only now, after the handshake) unless this
-/// device isn't looking, is busy, or has reason to refuse.
-fn serve_pairing(inner: &Inner, mut ch: Channel, my_name: &str, name: &str) -> Result<()> {
+/// device isn't looking, is busy, or has reason to refuse. `back` is where to reach the device
+/// that asks, kept once paired if this one has no address for it.
+fn serve_pairing(inner: &Inner, mut ch: Channel, my_name: &str, name: &str, back: Option<String>) -> Result<()> {
     let name = clean_name(name, "Device");
     let no = |ch: &mut Channel, why: &str| ch.send_json(&Reply::No { why: why.into() });
     if !inner.finding.load(Ordering::Relaxed) {
-        return no(&mut ch, "the other device isn't looking for devices");
+        return no(&mut ch, NOT_LOOKING);
     }
     if too_many_abandoned(inner) {
         return no(&mut ch, "the other device saw too many unfinished connection attempts; try again in a few minutes");
@@ -1467,23 +1519,86 @@ fn serve_pairing(inner: &Inner, mut ch: Channel, my_name: &str, name: &str) -> R
         finish(inner, id, Err(e.clone()));
         return Err(e);
     }
-    let r = decide(inner, id, ch, &name);
+    let r = decide(inner, id, ch, &name, |had| had.or(back));
     finish(inner, id, r);
     Ok(())
 }
 
+fn cancelled() -> Error {
+    Error::Protocol("pairing cancelled".into())
+}
+
+/// The asking side of a pairing: connects, asks, and sees it through ([`decide`]).
+fn ask_to_pair(inner: &Inner, id: u64, wanted: &Wanted) -> Result<Peer> {
+    let typed = match wanted {
+        Wanted::At(address) => Some(address.clone()),
+        Wanted::Found { .. } => None,
+    };
+    let (ch, name) = connect_to_pair(inner, id, wanted).map_err(|e| match (e, &typed) {
+        (Error::Io(why), Some(address)) => {
+            log::info!("peer: pairing at {address}: {why}");
+            Error::Unreachable
+        }
+        (e, _) => e,
+    })?;
+    decide(inner, id, ch, &name, |had| typed.or(had))
+}
+
+/// Connects to the wanted device, checks who answered and asks it to pair; returns the channel and its name.
+///
+/// Looking up a name and connecting take seconds: a pairing cancelled meanwhile stops there, before the other
+/// device is asked.
+fn connect_to_pair(inner: &Inner, id: u64, wanted: &Wanted) -> Result<(Channel, String)> {
+    let still_wanted = || {
+        let ended = inner.stop.load(Ordering::Relaxed) || lock(&inner.state).current(id).is_none();
+        if ended { Err(cancelled()) } else { Ok(()) }
+    };
+    let (addr, fallback, port) = match wanted {
+        Wanted::Found { name, addr, .. } => (*addr, name.as_str(), None),
+        Wanted::At(address) => (resolve(address)?, "Device", Some(inner.tcp_port)),
+    };
+    still_wanted()?;
+    let s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    still_wanted()?;
+    let me = lock(&inner.store).identity.clone();
+    let mut ch = Channel::handshake(s, &me, true).map_err(|e| match (e, wanted) {
+        // some other program at the typed address: as good as no answer
+        (Error::Protocol(why), Wanted::At(_)) => Error::Io(why),
+        (e, _) => e,
+    })?;
+    // the advert that put a device in the list proves nothing; the handshake does
+    if let Wanted::Found { device_id, .. } = wanted
+        && ch.peer_device != *device_id
+    {
+        return Err(Error::Protocol("another device answered where the chosen one was found".into()));
+    }
+    if lock(&inner.store).peer(&ch.peer_device).is_some_and(|k| k.public_key != ch.peer_key) {
+        return Err(Error::Protocol("that device isn't the one paired under its name before; unpair it first, then pair again".into()));
+    }
+    still_wanted()?;
+    ch.set_deadline(OPENING_WITHIN);
+    ch.send_json(&Opening::Pair { name: me.name, port })?;
+    match ch.recv_json::<Reply>()? {
+        Reply::Ready { name } => Ok((ch, clean_name(&name, fallback))),
+        Reply::No { why } if why == NOT_LOOKING => Err(Error::NotLooking),
+        Reply::No { why } => Err(Error::Protocol(brief(&why))),
+        Reply::NotPaired | Reply::Decision { .. } => Err(Error::Protocol("unexpected answer".into())),
+    }
+}
+
 /// Shows the code, waits for both sides' answers and, if both said yes, stores the pairing.
-/// Returns the paired device.
+/// Returns the paired device. `address` turns the address stored for that device so far into the
+/// one to store.
 ///
 /// The channel is watched the whole time: the other side's "no" (declined, cancelled, timed out)
 /// or its closed connection ends the pairing here at once, not when this side answers. This
 /// side's "no", at any time before the pairing is stored, is sent at once too.
-fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str) -> Result<Peer> {
-    let cancelled = || Error::Protocol("pairing cancelled".into());
+fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str, address: impl FnOnce(Option<String>) -> Option<String>) -> Result<Peer> {
     let (tx, rx): (Sender<bool>, Receiver<bool>) = channel();
     {
         let mut st = lock(&inner.state);
         let p = st.current(id).ok_or_else(cancelled)?;
+        p.device_id = ch.peer_device.clone();
         p.name = name.to_string();
         p.code = Some(ch.code.clone());
         p.stage = Stage::Confirm;
@@ -1529,8 +1644,7 @@ fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str) -> Result<Peer> {
         }
     }
     let mut store = lock(&inner.store);
-    // pairing the same device again keeps the address set for it by hand
-    let address = store.peer(&ch.peer_device).and_then(|p| p.address.clone());
+    let address = address(store.peer(&ch.peer_device).and_then(|p| p.address.clone()));
     let peer = Peer { device_id: ch.peer_device.clone(), name: name.to_string(), public_key: ch.peer_key.clone(), paired_at: now_secs(), address };
     store.add_peer(peer.clone());
     store.save_merged(&inner.store_path, None)?;
@@ -1541,11 +1655,14 @@ fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str) -> Result<Peer> {
 fn finish(inner: &Inner, id: u64, r: Result<Peer>) {
     let mut st = lock(&inner.state);
     if let Ok(peer) = &r {
-        // paired (again) on both sides, whatever the status shows now
+        // paired (again) on both sides, whatever the status shows now; its address may be a new one: try it soon
         st.not_paired_there.remove(&peer.device_id);
+        st.by_address.remove(&peer.device_id);
+        st.checked.remove(&peer.device_id);
     }
     if let Some(p) = st.current(id) {
         p.decide = None;
+        p.problem = r.as_ref().err().and_then(Error::problem);
         p.stage = match r {
             Ok(_) => Stage::Paired,
             Err(e) => Stage::Failed(e.to_string()),

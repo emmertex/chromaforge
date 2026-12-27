@@ -314,29 +314,11 @@ pub(crate) fn begin(app: &mut LccApp, photos: &[PhotoId]) {
     }
 
     let z = &app.survey_zoom;
-    if z.turn.is_none_or(|id| !z.zoomed(id) || !photos.contains(&id) || soft_hdr(app, id)) {
+    if z.turn.is_none_or(|id| !z.zoomed(id) || !photos.contains(&id)) {
         let active = app.session.selection.active.filter(|a| photos.contains(a));
-        let next = active
-            .into_iter()
-            .chain(photos.iter().copied())
-            .find(|id| z.zoomed(*id) && !z.ready.contains(id) && !z.tried.contains(id) && !soft_hdr(app, *id));
+        let next = active.into_iter().chain(photos.iter().copied()).find(|id| z.zoomed(*id) && !z.ready.contains(id) && !z.tried.contains(id));
         app.survey_zoom.turn = next;
     }
-}
-
-/// Whether photo `id` gets no sharp detail: an HDR edit shown in HDR gets it only while active (each
-/// such photo's detail is a large float render of its own).
-pub(crate) fn soft_hdr(app: &LccApp, id: PhotoId) -> bool {
-    super::detail::hdr_shown(app) && app.session.selection.active != Some(id) && app.session.catalog.photo(id).is_some_and(|p| p.develop.hdr.enabled)
-}
-
-/// The photo in cell `index` is zoomed and gets no sharp detail: what it held is freed.
-pub(crate) fn set_soft(app: &mut LccApp, index: usize, id: PhotoId) {
-    let pane = pane_of(index);
-    if app.survey_zoom.panes.get(&pane) == Some(&id) {
-        release(app, pane);
-    }
-    app.survey_zoom.ready.remove(&id);
 }
 
 /// Show every surveyed photo whole again.
@@ -378,7 +360,12 @@ pub(crate) fn detail(app: &mut LccApp, index: usize, id: PhotoId) -> Option<Deta
     }
     let pane = pane_of(index);
     app.survey_zoom.panes.insert(pane, id);
-    Some(Detail { pane, active: app.session.selection.active == Some(id), may_render: app.survey_zoom.turn == Some(id) })
+    let active = app.session.selection.active == Some(id);
+    // (only the active photo keeps earlier HDR windows to go back to: with every photo they add up)
+    if !active {
+        app.renderer.drop_hdr_history(pane);
+    }
+    Some(Detail { pane, active, may_render: app.survey_zoom.turn == Some(id) })
 }
 
 /// After the renders of photo `id` were asked for: whether its visible part is sharp. Its
@@ -405,7 +392,7 @@ pub(crate) fn set_ready(app: &mut LccApp, id: PhotoId, ready: bool, waiting: boo
 pub(crate) fn wake(app: &LccApp, ctx: &egui::Context) {
     app.renderer.keep_polling(ctx);
     // a turn just ended with photos still waiting: the next frame picks the next one
-    if app.survey_zoom.turn.is_none() && app.survey_zoom.unready().any(|id| !soft_hdr(app, id)) {
+    if app.survey_zoom.turn.is_none() && app.survey_zoom.unready().next().is_some() {
         ctx.request_repaint();
     }
 }

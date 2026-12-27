@@ -1,12 +1,10 @@
 <!--
 Title: start with the checklist id or the issue, as the commits do:
 `LR-IMP-FORMATS: folder import finds Sony SR2 and SRF files`, or `Issue #123: …` when there is no checklist row.
+With neither, `Area: summary`.
 
-One change per pull request. Unrelated fixes and clean-ups (clippy, formatting, a second feature) go in their own:
-small ones land fast, bundles get sent back to be split. The rules are in AGENTS.md.
-
-Delete the sections and lines that don't apply, and these comments. A translation or a one-line fix needs only the
-first three sections.
+The rules are in CONTRIBUTING.md and AGENTS.md. Delete the sections that don't apply, and these comments. A translation
+or a one-line fix needs only the first three sections.
 -->
 
 Fixes #
@@ -26,49 +24,21 @@ Fixes #
 
 ## How it was checked
 
-- [ ] `cargo xtask ci --quick`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
-      date with `staging` (merged in, not rebased)
-- [ ] A test that fails without this change (for a crash fix: a hostile-input check that the bad input gives an
-      error, not a panic)
-- [ ] User-visible change: ran the app and looked at the result
+<!-- What you ran and saw, including the test that failed without this change. -->
 
-<!-- Numbers, when it changes rendering, decoding or speed: before and after, on more than one photo or camera
-(ΔE against the reference, `cargo xtask bench`, `/usr/bin/time`, memory). Name the files or corpus entries used. -->
+Manual: <!-- the pages updated, or "none, no user-visible change" -->
 
 ## Screenshots
 
 <!-- For a visible change: before and after, labelled. Never a screenshot of an Adobe app. -->
 
-## Merging
+## Risks
 
-<!-- Pull requests land in batches, merged together. This is what the person merging can't see in the diff. -->
-
-- **Overlap:** <!-- open pull requests that fix the same issue or change the same functions, by number, and how
-  this one differs. Search the open pull requests for the issue number and checklist id first. "none found" is fine. -->
-- **Existing edits and libraries:** <!-- does any photo already edited render differently, or any saved setting,
-  preset, sort order or default change? Then it goes behind a new process version (docs/process-versions.md) or is a
-  setting that is off by default, with an entry in docs/whats-new/. "unchanged" is fine. -->
-- **Shared numbers taken:** <!-- catalog format `VERSION` (crates/catalog/src/journal.rs), `RENDER_CACHE_VERSION`,
-  `LOOK_VERSION`, process version: the number this takes. If another pull request lands with it first, take one
-  past staging's when you merge staging in. -->
-- **Where it came from:** <!-- for a decoder, camera or lens data, or fitted constants: the public spec, your own
-  measurements, or observed output, and the files measured. Material that forbids derivation is out (Adobe
-  profiles/files, CC BY-NC/ND, no licence); anything permitting derivatives, sharing and commercial use is in —
-  AGENTS.md → "Third-party sources". Name the source on a `Sources:` line. -->
-- **New dependencies, `unsafe`, build scripts, network access, spawned processes, deleted files, CI or `xtask` gate
-  changes:** <!-- each with its reason, or "none". Dependencies are Rust (a C/C++ library only as AGENTS.md → "Rust first" allows) and use `workspace = true`; actions are
-  pinned by SHA; downloads are checked against a sha256; nothing leaves the machine unless the person asked. -->
-
-## Checklist
-
-- [ ] No new panic path in non-test code: no `unwrap` / `expect` / `panic!`, no indexing or unchecked arithmetic on a
-      number from a file, a person or an agent (`get`, `checked_mul`, NaN and char boundaries handled)
-- [ ] New text on screen goes through `tr()` and has its key in `crates/ui-egui/locales/*.json`; a new shortcut is
-      free in `docs/library-shortcuts.md`
-- [ ] The feature's rows in `docs/parity-checklist.md` and its entry in `docs/gaps.md` are updated, honestly (🟡 when
-      it is partial), in the same commit
-- [ ] User-visible change: the manual is updated in the same commit (`docs/manual-site/`; pages: ______),
-      and screenshots it made stale are retaken or marked `<NeedsImage>` — or this changes nothing a user sees
-- [ ] New code has a caller: no command, module or setting that nothing reaches yet
-- [ ] Every new image, icon or other asset has its entry in `assets/ATTRIBUTION.md`; no font or media files added
-- [ ] Ready to merge (otherwise open it as a draft)
+<!-- Delete this section when nothing applies. Otherwise one line for each that does:
+- an existing edit or saved setting behaves differently
+- a new dependency, `unsafe`, network access, spawned process or file deletion, each with its reason
+- anything that runs on CI (workflows, build scripts, `xtask`, packaging, toolchain)
+- third-party code or data, or fitted constants: where they came from, and the files measured
+- a shared version number taken (catalog format, render cache, look, process version)
+- an open pull request that overlaps, and how this one differs
+-->

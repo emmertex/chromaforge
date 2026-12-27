@@ -79,34 +79,6 @@ const LAB_2014: [[f64; 3]; 24] = [
     [20.64, 0.07, -0.46],
 ];
 
-/// X-Rite (2016), ColorChecker Classic made before November 2014 (matches GretagMacbeth's 2005 values).
-const LAB_2005: [[f64; 3]; 24] = [
-    [37.986, 13.555, 14.059],
-    [65.711, 18.13, 17.81],
-    [49.927, -4.88, -21.905],
-    [43.139, -13.095, 21.905],
-    [55.112, 8.844, -25.399],
-    [70.719, -33.397, -0.199],
-    [62.661, 36.067, 57.096],
-    [40.02, 10.41, -45.964],
-    [51.124, 48.239, 16.248],
-    [30.325, 22.976, -21.587],
-    [72.532, -23.709, 57.255],
-    [71.941, 19.363, 67.857],
-    [28.778, 14.179, -50.297],
-    [55.261, -38.342, 31.37],
-    [42.101, 53.378, 28.19],
-    [81.733, 4.039, 79.819],
-    [51.935, 49.986, -14.574],
-    [51.038, -28.631, -28.638],
-    [96.539, -0.425, 1.186],
-    [81.257, -0.638, -0.335],
-    [66.766, -0.734, -0.504],
-    [50.867, -0.153, -0.27],
-    [35.656, -0.421, -1.231],
-    [20.461, -0.079, -0.973],
-];
-
 /// Which edition of the chart (X-Rite changed the pigments in November 2014).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum Edition {
@@ -133,18 +105,23 @@ impl Edition {
 
     /// The reference colours as XYZ relative to D50 (white Y = 1).
     pub fn reference_xyz(self) -> [[f64; 3]; 24] {
-        let lab = match self {
-            Edition::After2014 => &LAB_2014,
-            Edition::Before2014 => &LAB_2005,
-        };
-        lab.map(lab_to_xyz)
+        match self {
+            Edition::After2014 => LAB_2014.map(lab_to_xyz),
+            Edition::Before2014 => {
+                let patches = &lcc_camprof::reference::COLORCHECKER_CLASSIC.patches;
+                std::array::from_fn(|i| lab_to_xyz(patches.get(i).map_or([0.0; 3], |p| p.lab)))
+            }
+        }
     }
 }
 
-/// ICC D50 white (Y = 1).
-const WHITE_D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 /// Neutral patches used for the white and the exposure (white 9.5 is a little yellow, black 2 too noisy).
 const NEUTRALS: [usize; 4] = [19, 20, 21, 22];
+/// Largest mean ΔE76 of a shot's best linear fit that still reads as the chart: a camera's 3 × 3 matrix reaches a few;
+/// patches read off the chart, tens.
+const MAX_LINEAR_ERROR: f64 = 12.0;
+/// Two `--light` values this close in CIE x and y are one light (`tungsten` and `2856`).
+const SAME_LIGHT_XY: f64 = 0.003;
 /// Camera value at or above which a patch counts as clipped.
 const CLIP: f64 = 0.97;
 /// Half the side of the box read in each patch, as a fraction of the patch pitch: the middle half of a patch, clear of
@@ -156,7 +133,8 @@ fn lab_to_xyz(l: [f64; 3]) -> [f64; 3] {
     let fx = fy + l[1] / 500.0;
     let fz = fy - l[2] / 200.0;
     let inv = |t: f64| if t > 6.0 / 29.0 { t * t * t } else { 3.0 * (6.0f64 / 29.0).powi(2) * (t - 4.0 / 29.0) };
-    [WHITE_D50[0] * inv(fx), WHITE_D50[1] * inv(fy), WHITE_D50[2] * inv(fz)]
+    let white = D50.to_xyz();
+    [white[0] * inv(fx), white[1] * inv(fy), white[2] * inv(fz)]
 }
 
 /// The light a shot was taken under.
@@ -317,21 +295,19 @@ fn read_patch(img: &lcc_raster::Rgb32f, h: &[[f64; 3]; 3], u: f64, v: f64, half:
     rgb.iter().all(|v| v.is_finite()).then_some((rgb, mx, [x0, y0, x1, y1]))
 }
 
-/// Largest raw file read.
-const MAX_FILE: u64 = 2 << 30;
-
 /// Decode and develop a shot (camera RGB, oriented), and read the patches for the best of the eight orientations.
 pub fn sample(shot: &Shot, edition: Edition) -> Result<Sampled> {
     let name = crate::dataset::file_name(&shot.path);
     if !shot.corners.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
         return Err(Error(format!("{name}: corners must be fractions of the photo's width and height (0 to 1)")));
     }
-    let len = std::fs::metadata(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?.len();
-    if len > MAX_FILE {
-        return Err(Error(format!("{name}: file too large")));
+    let bytes = crate::dataset::read_file(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?;
+    let mut raw = lcc_raw::decode(&bytes).map_err(|e| Error(format!("{name}: not a raw this app reads: {e}")))?;
+    // the corners are of the photo as the app shows it: a lens warp the app doesn't apply by default would move the
+    // patches (the vignette correction moves nothing and evens the chart's exposure, so it stays)
+    if !crate::fit::real::lens_applied_by_default(&shot.path, &bytes, &raw) {
+        raw.opcodes.list3.retain(|op| !matches!(op, lcc_raw::Opcode::WarpRectilinear { .. } | lcc_raw::Opcode::WarpRectilinear2 { .. }));
     }
-    let bytes = std::fs::read(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?;
-    let raw = lcc_raw::decode(&bytes).map_err(|e| Error(format!("{name}: not a raw this app reads: {e}")))?;
     drop(bytes);
     let img = match raw.develop_binned(2, 1.0) {
         Ok(Some(img)) => img,
@@ -374,11 +350,16 @@ pub fn sample(shot: &Shot, edition: Edition) -> Result<Sampled> {
             best = Some((score, cams, maxes, boxes));
         }
     }
-    let Some((_, cams, maxes, boxes)) = best else {
+    let Some((score, cams, maxes, boxes)) = best else {
         return Err(Error(format!(
             "{name}: could not read the chart at those corners (are they the centres of the four corner patches, inside the photo?)"
         )));
     };
+    if score > MAX_LINEAR_ERROR {
+        return Err(Error(format!(
+            "{name}: what is at those corners does not read like the chart (mean colour error {score:.0} after a linear fit): check the corners and the chart edition"
+        )));
+    }
     let camera: [[f64; 3]; 24] = std::array::from_fn(|i| cams.get(i).copied().unwrap_or([0.0; 3]));
     let clipped: Vec<usize> = (0..24).filter(|i| maxes.get(*i).is_some_and(|m| *m >= CLIP)).collect();
     if NEUTRALS.iter().any(|i| clipped.contains(i)) {
@@ -428,9 +409,10 @@ fn balance(cam: &[[f64; 3]; 24], reference: &[[f64; 3]; 24]) -> Option<Balanced>
 /// The forward matrix from its six free entries: each row's third entry makes the row sum to D50's white.
 fn fm_of(x: &[f64]) -> Mat3 {
     let g = |i: usize| x.get(i).copied().unwrap_or(0.0);
+    let white = D50.to_xyz();
     Mat3(std::array::from_fn(|r| {
         let (a, b) = (g(r * 2), g(r * 2 + 1));
-        [a, b, WHITE_D50.get(r).copied().unwrap_or(0.0) - a - b]
+        [a, b, white.get(r).copied().unwrap_or(0.0) - a - b]
     }))
 }
 
@@ -448,7 +430,7 @@ fn linear_fit(b: &Balanced, clipped: &[usize], reference: &[[f64; 3]; 24]) -> Op
     }
     let mut x = Vec::with_capacity(6);
     for r in 0..3 {
-        let white = WHITE_D50.get(r).copied()?;
+        let white = D50.to_xyz().get(r).copied()?;
         // target_r = a·(c0 − c2) + b·(c1 − c2) + white·c2
         let (mut a11, mut a12, mut a22, mut b1, mut b2) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for &i in &idx {
@@ -532,8 +514,8 @@ pub struct ChartReport {
     pub edition: Edition,
     pub lights: Vec<LightFit>,
     pub shots: Vec<ShotReport>,
-    /// What the camera's colour came from before (the database's provenance, the file's own matrices, or the
-    /// neutral fallback).
+    /// What the camera's colour came from before (the calibration, the file's own matrices, the database's
+    /// provenance, or the neutral fallback).
     pub before_from: String,
 }
 
@@ -555,6 +537,13 @@ fn fit_lights(shots: &[(&Shot, Sampled)], edition: Edition) -> Result<Vec<LightF
             .collect();
         let Some((first, _, _)) = group.first() else { continue };
         let light = first.light;
+        // one matrix is fitted per illuminant code, under one white: lights that share a code must be the same light
+        if let Some((other, _, _)) = group.iter().find(|(s, _, _)| (0..2).any(|i| (s.light.xy[i] - light.xy[i]).abs() > SAME_LIGHT_XY)) {
+            return Err(Error(format!(
+                "shots under {:.0} K and {:.0} K would both be filed as one calibration illuminant: give the same light for both, or take the second further away (daylight and tungsten)",
+                light.kelvin, other.light.kelvin
+            )));
+        }
         // start from the first shot's linear fit, then minimise L*a*b* error over every shot of this light
         let x0 = group
             .iter()
@@ -606,6 +595,26 @@ fn errors_through(color: &lcc_raw::ColorData, d: &Sampled, b: &Balanced, neutral
         .collect()
 }
 
+/// The colour the app renders a camera's raw with now, short of an imported profile and the fits to its JPEG, for
+/// the report's "before": the calibration, else the file's own matrices, else the camera database, else the neutral
+/// fallback. With where it came from.
+fn before_color(
+    calibrated: Option<&lcc_raw::ColorData>,
+    file: &lcc_raw::ColorData,
+    database: Option<&lcc_camdb::Entry>,
+) -> (lcc_raw::ColorData, String) {
+    if let Some(c) = calibrated {
+        return (c.clone(), "the bundled calibration".into());
+    }
+    if lcc_raw::color::has_matrix(file) {
+        return (file.clone(), "the file's own matrices".into());
+    }
+    match database {
+        Some(e) => (e.color_data(), format!("camera database ({:?})", e.provenance.source)),
+        None => (file.clone(), "the neutral fallback".into()),
+    }
+}
+
 /// Sample and fit `shots`: the camera database entry, its report and the samples (for previews).
 pub fn calibrate(shots: &[Shot], edition: Edition, contributor: Option<&str>) -> Result<(lcc_camdb::Entry, ChartReport, Vec<Sampled>)> {
     if shots.is_empty() {
@@ -652,26 +661,21 @@ pub fn calibrate(shots: &[Shot], edition: Edition, contributor: Option<&str>) ->
 
     // before: the camera's colour as the app had it (database, else the file's own matrices, else the fallback)
     let reference = edition.reference_xyz();
-    let prior = lcc_camdb::find(Some(&make), &model);
-    let before_from = match &prior {
-        Some(e) => format!("camera database ({:?})", e.provenance.source),
-        None if lcc_raw::color::has_matrix(&first.color) => "the file's own matrices".into(),
-        None => "the neutral fallback".into(),
-    };
+    let calibrated = lcc_camdb::calibration::find(Some(&make), &model, None).and_then(|c| Some(c.look_dcp(c.default_look()?).color));
+    let database = lcc_camdb::find(Some(&make), &model);
+    let (before_color, before_from) = before_color(calibrated.as_ref(), &first.color, database.as_ref());
     let mut reports = Vec::new();
     for (shot, d) in shots.iter().zip(&sampled) {
         let Some(b) = balance(&d.camera, &reference) else { continue };
-        let before_color = match &prior {
-            Some(e) => e.color_data(),
-            None => d.color.clone(),
-        };
+        // (the file's own matrices are each shot's)
+        let before = if calibrated.is_none() && lcc_raw::color::has_matrix(&d.color) { &d.color } else { &before_color };
         // both read at the light's fitted neutral (what a camera's own white balance of the light gives)
         let neutral = lights.iter().find(|l| l.light.code == shot.light.code).map_or(b.neutral, |l| l.neutral);
         reports.push(ShotReport {
             file: crate::dataset::file_name(&shot.path),
             light: shot.light,
             clipped: d.clipped.iter().filter_map(|i| NAMES.get(*i).copied()).collect(),
-            before: errors_through(&before_color, d, &b, neutral, &reference),
+            before: errors_through(before, d, &b, neutral, &reference),
             after: errors_through(&entry.color_data(), d, &b, neutral, &reference),
         });
     }
@@ -767,10 +771,23 @@ pub fn parse_corners(s: &str) -> Option<[[f64; 2]; 4]> {
     Some([[g(0), g(1)], [g(2), g(3)], [g(4), g(5)], [g(6), g(7)]])
 }
 
-/// Where a shot's preview goes inside `dir`.
-pub fn preview_path(dir: &Path, shot: &Shot) -> PathBuf {
-    let stem = shot.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "shot".into());
-    dir.join(format!("{stem}.chart.png"))
+/// Where each shot's preview goes inside `dir`: named for the shot, numbered when two folders' shots share a name.
+pub fn preview_paths(dir: &Path, shots: &[Shot]) -> Vec<PathBuf> {
+    let mut taken = std::collections::BTreeSet::new();
+    shots
+        .iter()
+        .map(|shot| {
+            let stem = shot.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "shot".into());
+            let mut name = stem.clone();
+            let mut n = 1;
+            // (without case: the folder may not tell names apart by it)
+            while !taken.insert(name.to_lowercase()) {
+                n += 1;
+                name = format!("{stem}-{n}");
+            }
+            dir.join(format!("{name}.chart.png"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -799,6 +816,23 @@ mod tests {
         for bad in ["", "purple", "100", "NaN", "1e9"] {
             assert!(Light::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn previews_of_shots_with_one_name_do_not_overwrite_each_other() {
+        let shot = |path: &str| Shot { path: path.into(), light: Light::parse("d65").unwrap(), corners: crate::testraw::CHART_CORNERS };
+        let got = preview_paths(Path::new("out"), &[shot("a/IMG.arw"), shot("b/img.arw"), shot("c/IMG-2.arw"), shot("d/x.arw")]);
+        let names: Vec<_> = got.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["IMG.chart.png", "img-2.chart.png", "IMG-2-2.chart.png", "x.chart.png"]);
+    }
+
+    #[test]
+    fn lights_in_kelvin_are_bounded_and_shots_counted() {
+        assert!(Light::parse("1800").is_some() && Light::parse("12000").is_some());
+        assert!(Light::parse("1799").is_none() && Light::parse("12001").is_none());
+        let shot = Shot { path: "/nonexistent".into(), light: Light::parse("d65").unwrap(), corners: crate::testraw::CHART_CORNERS };
+        let err = calibrate(&vec![shot; 65], Edition::After2014, None).unwrap_err();
+        assert!(err.0.contains("64"), "{err}");
     }
 
     #[test]
@@ -842,5 +876,90 @@ mod tests {
             assert!((r - t).abs() < 0.02, "{fm:?} vs {fm_true:?}");
         }
         assert!(linear_fit(&b, &(0..20).collect::<Vec<_>>(), &reference).is_none(), "too few patches");
+        // eight usable patches fit, seven don't (black 2 is never used)
+        assert!(linear_fit(&b, &(0..15).collect::<Vec<_>>(), &reference).is_some());
+        assert!(linear_fit(&b, &(0..16).collect::<Vec<_>>(), &reference).is_none());
+    }
+
+    /// The camera values of a chart seen by a camera of a known forward matrix and neutral.
+    fn chart_values() -> [[f64; 3]; 24] {
+        let inv = fm_of(&[0.62, 0.25, 0.30, 0.78, 0.06, -0.12]).inverse().unwrap();
+        Edition::After2014.reference_xyz().map(|t| {
+            let wb = inv.apply(t);
+            [wb[0] * 0.55 * 0.6, wb[1] * 0.6, wb[2] * 0.72 * 0.6]
+        })
+    }
+
+    fn shot(dir: &Path, name: &str, camera: &[[f64; 3]; 24], list3: Vec<lcc_raw::Opcode>, light: &str) -> Shot {
+        let path = dir.join(name);
+        std::fs::write(&path, crate::testraw::chart(camera, list3)).unwrap();
+        Shot { path, light: Light::parse(light).unwrap(), corners: crate::testraw::CHART_CORNERS }
+    }
+
+    #[test]
+    fn a_patch_is_clipped_from_97_percent_of_white() {
+        let dir = lcc_testkit::TempDir::new("colourfit-chart-clip");
+        // the white patch is the brightest: expose the chart so that its largest channel lands on either side
+        for (peak, clipped) in [(0.96, vec![]), (0.98, vec![18])] {
+            let values = chart_values();
+            let max = values[18].iter().copied().fold(0.0, f64::max);
+            let camera = values.map(|p| p.map(|v| v * peak / max));
+            let got = sample(&shot(dir.path(), "a.dng", &camera, Vec::new(), "d65"), Edition::After2014).unwrap();
+            assert_eq!(got.clipped, clipped, "{peak}");
+            for (i, (read, want)) in got.camera.iter().zip(&camera).enumerate() {
+                assert!(read.iter().zip(want).all(|(r, w)| (r - w).abs() < 0.005), "patch {i}: {read:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn corners_off_the_chart_are_refused() {
+        let dir = lcc_testkit::TempDir::new("colourfit-chart-corners");
+        let mut s = shot(dir.path(), "a.dng", &chart_values(), Vec::new(), "d65");
+        // the chart's left half and as much again beside it
+        s.corners = s.corners.map(|[x, y]| [0.5 + x * 0.45, y]);
+        let err = sample(&s, Edition::After2014).unwrap_err();
+        assert!(err.0.contains("corners"), "{err}");
+    }
+
+    /// Corners are of the photo as the app shows it: a raw's lens warp is in it only where the app applies it by default.
+    #[test]
+    fn patches_are_read_on_the_photo_as_the_app_shows_it() {
+        let dir = lcc_testkit::TempDir::new("colourfit-chart-lens");
+        let camera = chart_values();
+        let warp = vec![crate::testraw::warp()];
+        let plain = sample(&shot(dir.path(), "plain.arw", &camera, Vec::new(), "d65"), Edition::After2014).unwrap();
+        let arw = sample(&shot(dir.path(), "a.arw", &camera, warp.clone(), "d65"), Edition::After2014).unwrap();
+        assert_eq!(arw.image.data, plain.image.data);
+        let dng = shot(dir.path(), "a.dng", &camera, warp, "d65");
+        let warped = sample(&dng, Edition::After2014).map(|s| s.image.data);
+        assert!(warped.is_ok_and(|d| d != plain.image.data) || sample(&dng, Edition::After2014).is_err());
+    }
+
+    /// One forward matrix per calibration illuminant: two different lights filed under one would be fitted as one, under
+    /// the first one's white.
+    #[test]
+    fn different_lights_under_one_illuminant_are_refused() {
+        let dir = lcc_testkit::TempDir::new("colourfit-chart-lights");
+        let camera = chart_values();
+        let a = shot(dir.path(), "a.dng", &camera, Vec::new(), "tungsten");
+        for (other, ok) in [("3200k", false), ("2856", true), ("tungsten", true), ("d65", true)] {
+            let b = shot(dir.path(), "b.dng", &camera, Vec::new(), other);
+            let r = calibrate(&[a.clone(), b], Edition::After2014, None);
+            assert_eq!(r.is_ok(), ok, "{other}: {:?}", r.err());
+        }
+    }
+
+    #[test]
+    fn the_report_compares_against_what_the_app_uses_first() {
+        let own = lcc_raw::ColorData { color_matrix: [Some(Mat3::IDENTITY), None], ..Default::default() };
+        let none = lcc_raw::ColorData::default();
+        let entry = lcc_camdb::find(Some("Canon"), "Canon EOS R5").unwrap();
+        let mut measured = own.clone();
+        measured.color_matrix = [Some(Mat3::diag(2.0, 2.0, 2.0)), None];
+        assert_eq!(before_color(Some(&measured), &own, Some(&entry)).0.color_matrix, measured.color_matrix);
+        assert_eq!(before_color(None, &own, Some(&entry)), (own.clone(), "the file's own matrices".into()));
+        assert_eq!(before_color(None, &none, Some(&entry)).0, entry.color_data());
+        assert_eq!(before_color(None, &none, None).1, "the neutral fallback");
     }
 }

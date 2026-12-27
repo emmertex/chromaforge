@@ -68,6 +68,8 @@ chrono = { workspace = true }
 # the control port token
 getrandom = { workspace = true }
 log = { workspace = true }
+# the system's preferred languages, for System default
+sys-locale = { workspace = true }
 # HDR metadata on the window's swapchain (Vulkan; no-op elsewhere)
 lcc-hdrmeta = { workspace = true }
 # how much GPU memory the window's adapter offers (the HDR zoom cache needs room)

@@ -8,6 +8,9 @@ use crate::io::{Reader, WriteExt, read_pascal, write_pascal};
 pub mod ids {
     /// Resolution info (`ResolutionInfo` structure).
     pub const RESOLUTION_INFO: u16 = 1005;
+    /// The resources that name a document's extra channels: alpha names (1006), Unicode alpha
+    /// names (1045) and alpha identifiers (1053).
+    pub const ALPHA_CHANNEL_NAMES: [u16; 3] = [1006, 1045, 1053];
     /// Target layer index.
     pub const LAYER_STATE: u16 = 1024;
     /// Layer group ids (one u16 per layer).
@@ -30,11 +33,14 @@ pub mod ids {
     pub const XMP: u16 = 1060;
 }
 
+/// The signatures an image resource block may start with: `8BIM`, and others seen in the wild.
+pub const SIGNATURES: [[u8; 4]; 5] = [*b"8BIM", *b"MeSa", *b"AgHg", *b"PHUT", *b"DCSR"];
+
 /// One image resource block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ImageResource {
-    /// Signature, normally `8BIM` (also `MeSa`, `AgHg`, `PHUT`, `DCSR` seen in the wild).
+    /// Signature, normally `8BIM` (one of [`SIGNATURES`]).
     pub signature: [u8; 4],
     /// Resource id.
     pub id: u16,
@@ -210,7 +216,7 @@ impl ImageResource {
 
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self> {
         let signature = r.array::<4>()?;
-        if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+        if !SIGNATURES.contains(&signature) {
             return Err(PsdError::InvalidSignature { expected: "8BIM resource", found: signature });
         }
         let id = r.u16()?;
