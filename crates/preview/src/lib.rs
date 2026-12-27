@@ -7,6 +7,7 @@ pub mod hash;
 mod legacy;
 pub mod lru;
 pub mod pool;
+mod share;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,11 +86,11 @@ impl PreviewCache {
         Self::new(mem_bytes, None)
     }
 
-    fn new(mem_bytes: usize, disk: Option<DiskCache>) -> PreviewCache {
+    fn new(mem_bytes: usize, disk: Option<Arc<DiskCache>>) -> PreviewCache {
         PreviewCache {
             generation: Arc::new(RwLock::new(Some(0))),
             mem: Mutex::new(Lru::new(mem_bytes)),
-            disk: disk.map(Arc::new),
+            disk,
             latest: Mutex::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
@@ -120,11 +121,20 @@ impl PreviewCache {
 
     /// Memory LRU + disk cache in `dir` (at most `disk_bytes`).
     pub fn with_disk(mem_bytes: usize, dir: &Path, disk_bytes: u64) -> PreviewCache {
-        Self::new(mem_bytes, Some(DiskCache::new(dir, disk_bytes)))
+        Self::new(mem_bytes, Some(Arc::new(DiskCache::new(dir, disk_bytes))))
     }
 
     pub fn disk(&self) -> Option<&DiskCache> {
         self.disk.as_deref()
+    }
+
+    /// The disk cache, for saving to it: its size is counted on the side meanwhile, so the save
+    /// doesn't wait for that.
+    fn disk_to_write(&self) -> Option<&DiskCache> {
+        let d = self.disk.as_ref()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        d.count_in_background();
+        Some(d)
     }
 
     /// The disk cache's bytes, for the interface: never waits. `None` while they are not known yet
@@ -183,7 +193,8 @@ impl PreviewCache {
     /// Keep a small record on disk beside the thumbnails ([`DiskCache::put_data`]): nothing
     /// without a disk cache, or once retired.
     pub fn put_data(&self, key: Hash128, bytes: &[u8]) -> bool {
-        let (Some(_live), Some(d)) = (self.live(), &self.disk) else { return true };
+        let Some(_live) = self.live() else { return true };
+        let Some(d) = self.disk_to_write() else { return true };
         d.put_data(key, bytes)
     }
 
@@ -217,7 +228,7 @@ impl PreviewCache {
         if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(v.clone());
         }
-        let img = Arc::new(self.disk.as_ref()?.get(key)?);
+        let img = self.disk.as_ref()?.get_shared(key)?;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), cost(&img));
         Some(img)
     }
@@ -241,7 +252,7 @@ impl PreviewCache {
         if *current != Some(generation) {
             return true;
         }
-        let saved = self.disk.as_ref().is_none_or(|d| d.put(key, &img));
+        let saved = self.disk_to_write().is_none_or(|d| d.put_shared(key, &img));
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
         saved
@@ -259,7 +270,7 @@ impl PreviewCache {
             return true;
         }
         let img = self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key).cloned();
-        img.is_none_or(|img| d.put(key, &img))
+        img.is_none_or(|img| d.put_shared(key, &img))
     }
 
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
@@ -294,7 +305,9 @@ impl PreviewCache {
     /// its photo's latest picture of a kind: `alias` names it whatever the settings it was made
     /// with (an edited photo whose preview for its current settings is not there yet shows its last
     /// rendered picture, never the camera's unedited JPEG). In memory the alias points at `real`
-    /// (the picture is kept once); on disk it is a file of its own, so the next session has it too.
+    /// (the picture is kept once); on disk it has a name of its own, so the next session has it too: a
+    /// second name of `real`'s file where the file system can do that and both are given the same
+    /// picture (`img`, the same `Arc`), whichever is written first; else a copy (issue #2295).
     /// `now`: written before this returns (a preview build), else by the cache's writer thread.
     pub fn put_latest(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool) -> bool {
         self.put_latest_with(generation, alias, real, img, now, None)
@@ -321,7 +334,7 @@ impl PreviewCache {
             self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&alias);
         }
         self.remember(alias, Latest { real, record: meta.map(Arc::from) });
-        let Some(d) = &self.disk else { return true };
+        let Some(d) = self.disk_to_write() else { return true };
         // (the photo's only picture of its edit, until its next render: pruned last)
         d.keep_last_one(alias);
         if now || cfg!(target_arch = "wasm32") {
@@ -370,7 +383,7 @@ impl PreviewCache {
             return Some((img, None));
         };
         let (img, record) = d.latest(alias)?;
-        let (img, record): (Arc<Rgba8>, Option<Arc<[u8]>>) = (Arc::new(img), record.map(Arc::from));
+        let record: Option<Arc<[u8]>> = record.map(Arc::from);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(alias, img.clone(), cost(&img));
         self.remember(alias, Latest { real: alias, record: record.clone() });
         Some((img, record))
@@ -407,12 +420,15 @@ impl PreviewCache {
     /// Queue a disk write for the writer thread (nothing without a disk); whether it was taken.
     fn write_deferred(self: &Arc<Self>, write: Write) -> bool {
         let Some(d) = &self.disk else { return true };
+        // (the size is counted on the side, as for a write made here)
+        #[cfg(not(target_arch = "wasm32"))]
+        d.count_in_background();
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (write.generation, write.series, write.cost);
             match &write.latest {
                 Some(record) => d.put_latest(write.key, &write.img, record.as_deref()),
-                None => d.put(write.key, &write.img),
+                None => d.put_shared(write.key, &write.img),
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -469,7 +485,7 @@ impl PreviewCache {
                         // (a failure is counted and remembered by the disk cache)
                         let _ = match &job.latest {
                             Some(record) => disk.put_latest(job.key, &job.img, record.as_deref()),
-                            None => disk.put(job.key, &job.img),
+                            None => disk.put_shared(job.key, &job.img),
                         };
                     }
                 }
@@ -533,7 +549,8 @@ impl PreviewCache {
     pub fn remove(&self, key: Hash128) -> bool {
         let Some(_live) = self.live() else { return false };
         let in_mem = self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some();
-        let on_disk = self.disk.as_ref().is_some_and(|d| d.remove(key) > 0);
+        // (also when the picture stays under another name, and nothing is freed)
+        let on_disk = self.disk.as_ref().is_some_and(|d| d.remove(key).is_some());
         in_mem || on_disk
     }
 
@@ -606,3 +623,6 @@ fn cost(img: &Rgba8) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod share_tests;

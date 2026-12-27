@@ -469,6 +469,9 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
                     Some(edge) if img.width.max(img.height) > edge => Arc::new(crate::media::fit_for_display(&img, edge, edge)),
                     _ => img,
                 };
+                // (a thumbnail was kept under its key by the render itself: the alias takes that
+                // very picture, so the two are stored once, issue #2295)
+                let img = cache.get_in_memory(real).filter(|k| (k.width, k.height) == (img.width, img.height) && k.data == img.data).unwrap_or(img);
                 ok &= cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
             }
         }

@@ -1,5 +1,6 @@
 //! Guest WASM plug-in SDK (ABI v1; see `docs/plugins.md`).
 //! `export_plugin!(package: MANIFEST, handle)` fills `version`, `description`, `author`, `homepage`, `repository`, `license` from `Cargo.toml` when absent in JSON.
+//! A command with a `dialog` says how its window behaves: `"dialogKeeps": "fixed"` (a short question), `"untilQuit"` or `"acrossRestarts"`.
 //! No `unsafe` blocks; only `#[unsafe(no_mangle)]` on the four ABI exports.
 
 use std::cell::RefCell;

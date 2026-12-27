@@ -31,6 +31,7 @@ lcc-onnxrt = { path = "crates/onnxrt" }
 lcc-winspool = { path = "crates/winspool" }
 lcc-winmsi = { path = "crates/winmsi" }
 lcc-winjob = { path = "crates/winjob" }
+lcc-winmonitor = { path = "crates/winmonitor" }
 lcc-firstclick = { path = "crates/firstclick" }
 lcc-opendocs = { path = "crates/opendocs" }
 lcc-quitrequest = { path = "crates/quitrequest" }

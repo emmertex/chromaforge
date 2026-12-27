@@ -115,11 +115,11 @@ fn every_tab_is_reachable_the_window_keeps_its_size_and_reopens_where_it_was() {
     assert_eq!(r["ok"], true, "{r}");
     steps(&mut h, 2);
     assert!(h.app.ui.dialog.is_none(), "Close closes");
-    let kept = h.app.ui.settings.settings_size;
+    let kept = h.app.ui.kept_windows.clone();
 
     settings(&mut h, json!({}));
     steps(&mut h, 4);
-    assert_eq!(h.app.ui.settings.settings_size, kept, "reopened at the size it was left at");
+    assert_eq!(h.app.ui.kept_windows, kept, "reopened at the size it was left at");
     assert_eq!(rect(&h, "settings:rows"), Some(page), "reopened at the same place and size");
 
     settings(&mut h, json!({"tab": "library"}));
@@ -202,7 +202,7 @@ fn settings_keeps_the_size_the_user_gives_it_in_either_layout() {
         steps(&mut h, 6);
         let id = egui::Id::new(crate::settings_screen::LAYER);
         let window = |h: &Headless| h.view.ctx.memory(|m| m.area_rect(id)).expect("Settings");
-        assert_eq!(h.app.ui.settings.settings_size, None, "the size it opens at is nobody's choice");
+        assert!(h.app.ui.kept_windows.is_empty(), "the size it opens at is nobody's choice");
         let open = window(&h);
         let corner = open.right_bottom() - egui::vec2(1.0, 1.0);
         let r = h.request("ui.drag", json!({"x": corner.x, "y": corner.y, "toX": corner.x - 80.0, "toY": corner.y - 200.0}), T);
@@ -210,7 +210,7 @@ fn settings_keeps_the_size_the_user_gives_it_in_either_layout() {
         steps(&mut h, 6);
         let given = window(&h);
         assert!(given.width() < open.width() - 50.0 && given.height() < open.height() - 150.0, "{open:?} to {given:?}");
-        assert!(h.app.ui.settings.settings_size.is_some());
+        assert!(h.app.ui.kept_windows.get("settings").size.is_some());
         // (the row of tabs, wider in another language, doesn't widen it, nor does another tab)
         h.app.ui.language = crate::i18n::Locale::De;
         settings(&mut h, json!({"tab": "performance"}));

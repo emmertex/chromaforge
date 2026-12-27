@@ -1197,6 +1197,7 @@ impl Manager {
             }
             let (settings, damaged) = m.open_settings(&id);
             log.extend(damaged.into_iter().map(LogLine::host));
+            log.extend(p.manifest().advice.iter().cloned().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
             let mut installed = Installed {
                 plugin: Arc::new(p),
@@ -1753,7 +1754,8 @@ impl Manager {
                 let unknown = &i.plugin.manifest().unknown_fields;
                 let unknown = (!unknown.is_empty()).then(|| format!("unknown manifest fields: {}", unknown.join(", ")));
                 let ignored = i.plugin.manifest().dropped.iter().map(|d| format!("manifest value dropped: {d}")).collect::<Vec<_>>();
-                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored) {
+                let advice = i.plugin.manifest().advice.clone();
+                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored).chain(advice) {
                     i.push_log(line);
                 }
                 &*i
@@ -1952,6 +1954,7 @@ impl Manager {
             }
         }
         self.failed.remove(at);
+        crate::background::bump();
         Ok(())
     }
 
@@ -2331,6 +2334,11 @@ impl Manager {
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
         self.plugins.get(id)
+    }
+
+    /// Whether `id` is installed in some way: running, disabled, or with a module that is missing or didn't load.
+    pub fn knows(&self, id: &str) -> bool {
+        self.plugins.contains_key(id) || self.kept.contains_key(id) || self.failed.iter().any(|f| f.id == id)
     }
 
     /// Installed plug-ins, by id.

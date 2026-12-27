@@ -104,6 +104,10 @@ pub mod plugins;
 /// The web build has no plug-ins: plug-in fields read from XMP have nowhere to go.
 #[cfg(target_arch = "wasm32")]
 pub mod plugins {
+    /// None is known to be gone.
+    pub fn gone_since(_seen: &mut Option<u64>, _ids: &[String]) -> Vec<String> {
+        Vec::new()
+    }
     /// No plug-ins folder on the web.
     pub fn plugins_dir() -> Option<std::path::PathBuf> {
         None

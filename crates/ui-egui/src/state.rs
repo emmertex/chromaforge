@@ -692,8 +692,8 @@ pub struct AppSettings {
     /// The Settings section shown last: Settings… opens there again (LR-PREF-WINDOW).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub settings_tab: String,
-    /// The Settings window's size in points as the user left it (`None`: the default size; fitted
-    /// to the screen when the window opens; OneSlips, LR-PREF-WINDOW).
+    /// The Settings window's size as an earlier version saved it, without its frame: moved to
+    /// `UiState::kept_windows` at the start.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub settings_size: Option<[f32; 2]>,
     /// Where the Settings window lists its categories in the Classic layout (Settings ▸ General ▸
@@ -1730,12 +1730,14 @@ pub struct UiState {
     /// Widths of the left sidebar and of the right panel in points (dragging their inner edge
     /// resizes them; within [`LEFT_WIDTH`] / [`RIGHT_WIDTH`]).
     pub left_width: f32,
-    /// The Presets Manager's size as the user left it (its content, in points); opened at it
-    /// again, capped to the screen (`panels::presets_manager::window_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The sizes and places of the windows that keep them across restarts ([`crate::window_memory`]).
+    #[serde(skip_serializing_if = "crate::window_memory::KeptWindows::is_empty")]
+    pub kept_windows: crate::window_memory::KeptWindows,
+    /// The Presets Manager's size as an earlier version saved it: moved to `kept_windows` at the start.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub presets_manager_size: Option<[f32; 2]>,
-    /// The Profile Manager's size as the user left it (as `presets_manager_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The Profile Manager's, likewise.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub profile_manager_size: Option<[f32; 2]>,
     pub right_width: f32,
     /// Width of the Import tab's settings column in points (its left edge is dragged to resize
@@ -3411,6 +3413,7 @@ impl Default for UiState {
             import_shelved_filter: false,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
+            kept_windows: Default::default(),
             presets_manager_size: None,
             profile_manager_size: None,
             right_width: RIGHT_WIDTH.default,

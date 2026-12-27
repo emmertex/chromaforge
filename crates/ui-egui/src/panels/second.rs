@@ -426,7 +426,7 @@ fn loupe(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, id: PhotoId) {
     let hdr = super::detail::hdr_texture(app, crate::render::HDR_SECOND, id, hdr_key);
     if !(hdr.is_some() && super::detail::editing(app, id))
         && let Some(job) = app.session.loupe_job(id, w, h, true)
-        && app.renderer.textures.get(&Slot::Second).is_none_or(|t| t.key != job.key)
+        && app.renderer.textures.get(&Slot::Second).is_none_or(|t| t.stale || t.key != job.key)
         && !app.renderer.is_pending(Slot::Second)
     {
         app.renderer.request(Slot::Second, job, 95);
@@ -651,6 +651,7 @@ mod tests {
             warnings: Vec::new(),
             native: Some(egui::TextureId::User(7)),
             placement: None,
+            stale: false,
         };
         let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 300.0));
         let r = tex_rect(area, &tex);
