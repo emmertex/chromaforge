@@ -455,9 +455,9 @@ fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
         .resizable([true, false])
         .default_pos(at.max(usable.min))
         .default_width(320.0)
-        .min_width(220.0)
-        .max_width((usable.width() - 40.0).max(220.0))
         .held(crate::dialog_window::Kind::Palette, egui::Id::new("histogramWindow"), None)
+        .between(220.0..=(usable.width() - 40.0).max(220.0), None)
+        .keeps(crate::window_memory::Keeps::AcrossRestarts, "histogram")
         .show(ctx, |ui| {
             register(ui.ctx(), "window:histogram", ui.max_rect());
             ui.spacing_mut().item_spacing.y = 0.0;
