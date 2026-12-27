@@ -4,7 +4,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod about;
-mod b64;
+/// The host's base64 reader and writer; public for the parity test with the engine's and the SDK's.
+#[doc(hidden)]
+pub mod b64;
 pub mod background;
 mod context;
 pub mod manager;

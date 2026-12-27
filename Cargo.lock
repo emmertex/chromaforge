@@ -5048,6 +5048,7 @@ dependencies = [
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
+ "lcc-plugin-sdk",
  "lcc-plugins",
  "lcc-preview",
  "lcc-print",
@@ -5515,6 +5516,13 @@ dependencies = [
  "serde_json",
  "wat",
  "web-time",
+]
+
+[[package]]
+name = "lcc-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

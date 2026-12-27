@@ -5,10 +5,10 @@
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lcc_engine::base64::{decode as base64_decode, encode as base64_encode};
 use serde_json::{Map, Value, json};
 
 use crate::backend::{Backend, BackendError};
-use crate::base64::{base64_decode, base64_encode};
 use crate::headless::{encode_image, expand_paths};
 
 /// Prefix of the tools generated from the command registry.

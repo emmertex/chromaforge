@@ -18,7 +18,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod backend;
-mod base64;
 mod headless;
 mod policy;
 mod server;
@@ -26,8 +25,8 @@ mod slideshow;
 mod tools;
 
 pub use backend::{Backend, BackendError, ProgressHook, Remote};
-pub use base64::{base64_decode, base64_encode};
 pub use headless::{Headless, encode_image, expand_paths, write_image};
+pub use lcc_engine::base64::{decode as base64_decode, encode as base64_encode};
 pub use policy::{Policy, SAFE_DENY, SAFE_DENY_TOOLS};
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
