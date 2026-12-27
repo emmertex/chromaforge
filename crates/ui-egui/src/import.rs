@@ -1284,6 +1284,14 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.reviewed = true;
+    // the duplicates the review already left out are skipped ones too: counted and listed with
+    // those the import skips itself
+    if !d.import_duplicates {
+        let left_out = d.candidates.iter().enumerate().filter(|(i, _)| d.is_suspected_duplicate(*i));
+        task.skipped = left_out.map(|(_, c)| (c.path.clone(), c.existing)).collect();
+        task.duplicates = task.skipped.len();
+        task.existing = task.skipped.iter().filter_map(|(_, id)| *id).collect();
+    }
     app.import = Some(task);
     app.renderer.forget_imports();
     remember_stack(app, d);
