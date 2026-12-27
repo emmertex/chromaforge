@@ -275,6 +275,10 @@ pub struct Headless {
     pub window_focused: bool,
     /// The simulated window is covered or minimized (off by default).
     pub window_occluded: bool,
+    /// Where the simulated window is on the desktop (`None`: the host doesn't say).
+    pub window_position: Option<egui::Pos2>,
+    /// The simulated window is minimised (off by default).
+    pub window_minimized: bool,
     /// The pretend host asks the window to close in the next frame, as the close button or the system does
     /// (`close_requested`); the app may answer `CancelClose` ([`Self::window_commands`]).
     pub host_close: bool,
@@ -357,6 +361,8 @@ impl Headless {
             window_maximized: false,
             window_focused: true,
             window_occluded: false,
+            window_position: None,
+            window_minimized: false,
             host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
@@ -402,6 +408,8 @@ impl Headless {
             info.maximized = Some(self.window_maximized);
             info.focused = Some(self.window_focused);
             info.occluded = Some(self.window_occluded);
+            info.minimized = Some(self.window_minimized);
+            info.outer_rect = self.window_position.map(|p| egui::Rect::from_min_size(p, egui::vec2(800.0, 600.0)));
             if std::mem::take(&mut self.host_close) {
                 info.events.push(egui::ViewportEvent::Close);
             }
