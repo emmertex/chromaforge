@@ -338,11 +338,20 @@ fn pool_drop_is_bounded_when_a_job_never_ends() {
 
 #[test]
 fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
-    // a worker that unwound is not waited for
-    let mut p: JobPool<u8, ()> = JobPool::new(1);
+    // a job that panics does not end its worker: the only one runs the next job too
+    let mut p: JobPool<u8, u32> = JobPool::new(1);
     p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
-    assert!(eventually(30, || p.live_workers() == 0), "the worker that panicked is still counted");
+    p.submit(2, 0, 0, Box::new(|| 7));
+    assert!(p.wait(std::time::Duration::from_secs(30)), "the job after the one that panicked never ran");
+    assert_eq!(p.try_recv().map(|d| (d.slot, d.result)), Some((2, 7)));
+    assert_eq!(p.live_workers(), 1);
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
+    // nor does it end the thread that runs jobs inline
+    let mut p: JobPool<u8, u32> = JobPool::new(0);
+    p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
+    p.submit(2, 0, 0, Box::new(|| 7));
+    assert_eq!(p.run_inline(2), 2);
+    assert_eq!(p.try_recv().map(|d| d.result), Some(7));
 
     // the last owner of a pool is one of its jobs: the worker must not wait for (or join) itself
     let slot: Arc<std::sync::Mutex<Option<JobPool<u8, ()>>>> = Arc::new(std::sync::Mutex::new(None));
@@ -842,12 +851,12 @@ fn an_overtaking_job_starts_beside_the_slots_running_job() {
     assert_eq!(done, vec![2, 1, 4], "the replaced draft never runs");
 }
 
-/// A job that panics still frees its slot: the slot's next job runs (on another worker).
+/// A job that panics still frees its slot: the slot's next job runs.
 #[test]
 fn a_panicking_job_frees_its_slot() {
     let mut p: JobPool<u8, u32> = JobPool::new(2);
     p.submit(1, 1, 9, Box::new(|| panic!("simulated render panic")));
-    assert!(eventually(10, || !p.is_queued(1) && p.live_workers() == 1));
+    assert!(eventually(10, || !p.is_queued(1)));
     p.submit(1, 2, 9, Box::new(|| 2));
     let mut got = None;
     assert!(eventually(10, || {
@@ -1363,4 +1372,30 @@ fn a_rank_orders_only_the_jobs_of_one_priority_that_have_one() {
     assert_eq!(run(&moved), [6, 4, 3, 7, 5, 9, 8, 2, 1]);
     // dropped jobs don't run
     assert_eq!(run(&|p| assert_eq!(p.reorder(|s, pr, rank| (*s != 5).then_some((pr, rank))), [5])), [6, 4, 7, 3, 1, 9, 8, 2]);
+}
+
+#[test]
+fn a_job_at_the_background_priority_is_not_background() {
+    let mut p: JobPool<u8, u8> = JobPool::new(2);
+    p.cap_background(5, 1);
+    let (end, wait) = std::sync::mpsc::channel::<()>();
+    let (started, running) = std::sync::mpsc::channel();
+    p.submit(
+        1,
+        0,
+        1,
+        Box::new(move || {
+            let _ = started.send(());
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+            1
+        }),
+    );
+    running.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    // the one background place is taken
+    p.submit(2, 0, 4, Box::new(|| 4));
+    p.submit(3, 0, 5, Box::new(|| 5));
+    assert!(p.wait(std::time::Duration::from_secs(10)), "a job at the background priority waits as background work");
+    assert_eq!(p.try_recv().map(|d| d.result), Some(5));
+    assert!(p.is_queued(2), "one below it waits");
+    let _ = end.send(());
 }

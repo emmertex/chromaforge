@@ -2559,6 +2559,12 @@ impl RenderJob {
     }
 
     /// This job's result when it fails with `e`.
+    /// The result of this job failing with `e`: what a frontend answers with when its own work on the job's
+    /// result fails, so the request is still answered.
+    pub fn failure(&self, e: String) -> RenderResult {
+        self.failed(e)
+    }
+
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
             request_id: self.request_id,
@@ -3159,14 +3165,19 @@ impl QuickJob {
     /// The stand-in, from the first source that has one. A panic inside is this job's failure
     /// (see [`RenderJob::run`]).
     pub fn run(self) -> RenderResult {
-        let (request_id, photo, key) = (self.request_id, self.photo, self.key);
-        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult {
-            request_id,
+        let failed = self.failure(String::new());
+        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
+    }
+
+    /// [`RenderJob::failure`] for a stand-in.
+    pub fn failure(&self, e: String) -> RenderResult {
+        RenderResult {
+            request_id: self.request_id,
             source_key: None,
             placement: None,
-            photo,
+            photo: self.photo,
             level: SourceLevel::Thumb,
-            key,
+            key: self.key,
             rendered: Err(e),
             gpu_fallback: None,
             loaded: None,
@@ -3174,7 +3185,7 @@ impl QuickJob {
             display: None,
             hdr_texels: None,
             frame: None,
-        })
+        }
     }
 
     fn run_unguarded(self) -> RenderResult {

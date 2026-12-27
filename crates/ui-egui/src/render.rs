@@ -1165,6 +1165,24 @@ impl Renderer {
         self.display = display;
     }
 
+    /// The pool job that runs `run` for `slot` ([`Self::run_for`]). A panic anywhere in it (the render, or making
+    /// its image ready) is answered with `failed`: the slot waits for an answer to every request.
+    fn pool_job(
+        slot: Slot,
+        failed: RenderResult,
+        run: impl FnOnce() -> RenderResult + Send + 'static,
+        display: Option<Arc<lcc_engine::display::Display>>,
+        headroom: Option<f32>,
+    ) -> lcc_preview::pool::Job<Finished> {
+        Box::new(move || {
+            lcc_engine::guard::catch("preparing the picture", move || Self::run_for(slot, run, &display, headroom)).unwrap_or_else(|e| Finished {
+                result: RenderResult { rendered: Err(e), ..failed },
+                color: None,
+                texels: None,
+            })
+        })
+    }
+
     /// Run `job` for `slot` and make its image ready for `display` (on the worker thread). An
     /// HDR view's result is uploaded from its float samples, so it gets no 8-bit texture pixels,
     /// but those samples as texels for `headroom` (a few ms a frame the UI thread then doesn't spend).
@@ -1510,7 +1528,8 @@ impl Renderer {
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
-        let run: lcc_preview::pool::Job<Finished> = Box::new(move || {
+        let failed = job.failure(String::new());
+        let run = move || {
             // the neighbours prepared ahead take turns at the GPU behind the view's own renders
             // and keep one short submission queued at a time, so the window's frames slot in
             // between (`lcc_gpu::as_batch`); a thumbnail on screen does not wait for an
@@ -1524,8 +1543,9 @@ impl Renderer {
                 _ if slot == Slot::Main => lcc_engine::memory::in_foreground(|| job.run()),
                 _ => job.run(),
             };
-            Self::run_for(slot, run, &display, headroom)
-        });
+            run()
+        };
+        let run = Self::pool_job(slot, failed, run, display, headroom);
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
         } else if cached {
@@ -1582,15 +1602,9 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            Box::new(move || {
-                let run = || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
-                Self::run_for(slot, run, &display, None)
-            }),
-        );
+        let failed = job.failure(String::new());
+        let run = move || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
     }
 
     /// Whether a [`Slot::QuickAhead`] stand-in of `photo` for `key` is made (or being made).
@@ -1678,13 +1692,10 @@ impl Renderer {
         self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
         let key = job.key;
         let display = self.display.clone();
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            // (behind the view's own renders at the GPU, one short submission queued at a time)
-            Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run())), &display, None)),
-        );
+        let failed = job.failure(String::new());
+        // (behind the view's own renders at the GPU, one short submission queued at a time)
+        let run = move || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run()));
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
     }
 
     /// Decode an original ahead of a zoom in Survey ([`RenderJob::load_only`]), behind everything else. `false`: not
@@ -1699,7 +1710,9 @@ impl Renderer {
         self.pending.insert(slot, (job.key, priority));
         self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
         let key = job.key;
-        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| job.run()), &None, None)));
+        let failed = job.failure(String::new());
+        let run = move || lcc_engine::memory::in_background(|| job.run());
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, None, None));
         true
     }
 
@@ -2907,6 +2920,21 @@ mod second_card_tests {
 mod thumbnail_tests {
     use super::*;
     use lcc_catalog::{Catalog, Op, Photo, Source};
+
+    /// A panic while a job's picture is made ready still answers the request: the slot waits for an answer.
+    #[test]
+    fn a_panic_in_a_render_jobs_work_still_answers_the_request() {
+        let (p, mut quick) = queued_quick_thumbnail(PhotoId(1));
+        quick.request_id = 41;
+        let slot = Slot::ThumbQuick(p.id);
+        let failed = quick.failure(String::new());
+        let mut pool: JobPool<Slot, Finished> = JobPool::new(0);
+        pool.submit(slot, quick.key, 1, Renderer::pool_job(slot, failed, || panic!("a render panics (expected in this test)"), None, None));
+        pool.run_inline(1);
+        let done = pool.try_recv().expect("the request is answered");
+        assert_eq!((done.slot, done.result.result.request_id), (slot, 41));
+        assert!(done.result.result.rendered.is_err() && done.result.color.is_none());
+    }
 
     #[test]
     fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
