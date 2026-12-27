@@ -396,3 +396,21 @@ fn a_cancel_withdraws_a_request_waiting_behind_an_ordinary_call() {
     let replies = out.replies();
     assert!(reply(&replies, 2).is_none() && reply(&replies, 1).is_some() && reply(&replies, 3).is_some(), "{replies:?}");
 }
+
+/// Only a cancel notification naming the running request stops it: not one naming another request,
+/// the same digits as a string, or nothing, and not a message that carries an `id` of its own.
+#[test]
+fn only_a_cancel_notification_naming_the_running_request_stops_it() {
+    let mut with_an_id = cancel(1);
+    with_an_id["id"] = json!(9);
+    let nameless = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{}});
+    let other_method = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"requestId":1}});
+    for message in [cancel(2), cancel("1"), with_an_id, nameless, other_method] {
+        let (_, replies) = staged(export(1), lines(&[message.clone(), sentinel()]));
+        let done = reply(&replies, 1).unwrap_or_else(|| panic!("{message} stopped the export: {replies:?}"));
+        assert_eq!(done["result"]["structuredContent"]["cancelled"], false, "{message}");
+    }
+    // the one that does stop it
+    let (_, replies) = staged(export(1), lines(&[cancel(1), sentinel()]));
+    assert!(reply(&replies, 1).is_none(), "{replies:?}");
+}
