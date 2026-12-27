@@ -1703,10 +1703,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.auto {
         if !task.warnings.is_empty() {
             let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, false);
-            app.toast_error(
-                ctx,
-                format!("{} {line} · {}", crate::i18n::tr("Auto Import:"), crate::i18n::tr("File ▸ More Imports ▸ Import Report…")),
-            );
+            app.toast_error(ctx, format!("{} {line} · {}", crate::i18n::tr("Auto Import:"), crate::i18n::tr("File ▸ More Imports ▸ Import Report…")));
         } else if task.imported > 0 {
             let msg = if task.camera_roll {
                 crate::i18n::tr_format!("{n} new photo{} from the camera roll", plural(task.imported), n = task.imported)
