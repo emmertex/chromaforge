@@ -682,7 +682,7 @@ fn fill_service(
             && let Some(dir) = s.immich_dir()
         {
             let coll = lcc_publish::CollectionConfig { album, folder: String::new(), sidecars: Default::default() };
-            let file = dir.join("publish").join(crate::cmd::immich::publish::state_name(svc_id, &coll));
+            let file = dir.join(lcc_catalog::library_files::IMMICH_PUBLISH_SUBDIR).join(crate::cmd::immich::publish::state_name(svc_id, &coll));
             match file.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&file, remote)) {
                 Ok(()) => state_files.push(file),
                 // not fatal: the album is found by name on the first run

@@ -240,7 +240,7 @@ fn browsing_again_forgets_untouched_records_of_deleted_files() {
     let (a2, a4) = (id(&s, "a2.png"), id(&s, "a4.png"));
     s.selection = Selection::single(a2);
     s.execute("photo.rate", &json!({"rating": 3})).unwrap();
-    s.execute("photo.addToLibrary", &json!({"ids": [a4.0]})).unwrap();
+    s.execute("library.import", &json!({"paths": [a.join("a4.png").to_string_lossy()]})).unwrap();
     look_elsewhere(&mut s);
     for n in ["a1.png", "a2.png", "a4.png"] {
         std::fs::remove_file(a.join(n)).unwrap();

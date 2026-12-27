@@ -175,6 +175,39 @@ fn run(cmd: &mut Command) -> String {
     format!("{out}{err}")
 }
 
+/// The XMP a Lightroom export at the baseline preset carries, as far as the fit reads it.
+const LIGHTROOM_SETTINGS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="15.4" crs:HasSettings="True" crs:Exposure2012="0.00" crs:WhiteBalance="As Shot"/></rdf:RDF></x:xmpmeta>"#;
+
+/// Give a little-endian TIFF `xmp` as its XMP packet (tag 700): a new first IFD appended at the end.
+fn set_xmp(path: &Path, xmp: &str) {
+    let mut b = std::fs::read(path).unwrap();
+    assert_eq!(&b[..4], b"II*\0", "a little-endian TIFF");
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = u32_at(&b, 4);
+    let n = u16::from_le_bytes(b[ifd..ifd + 2].try_into().unwrap()) as usize;
+    let mut entries: Vec<[u8; 12]> = (0..n).map(|i| b[ifd + 2 + i * 12..ifd + 14 + i * 12].try_into().unwrap()).collect();
+    let next = u32_at(&b, ifd + 2 + n * 12) as u32;
+    entries.retain(|e| u16::from_le_bytes([e[0], e[1]]) != 700);
+    let at = b.len() as u32;
+    b.extend_from_slice(xmp.as_bytes());
+    if b.len() % 2 == 1 {
+        b.push(0);
+    }
+    let mut e = [0u8; 12];
+    e[..2].copy_from_slice(&700u16.to_le_bytes());
+    e[2..4].copy_from_slice(&1u16.to_le_bytes()); // BYTE
+    e[4..8].copy_from_slice(&(xmp.len() as u32).to_le_bytes());
+    e[8..].copy_from_slice(&at.to_le_bytes());
+    entries.push(e);
+    entries.sort_by_key(|e| u16::from_le_bytes([e[0], e[1]]));
+    let new_ifd = b.len() as u32;
+    b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    entries.iter().for_each(|e| b.extend_from_slice(e));
+    b.extend_from_slice(&next.to_le_bytes());
+    b[4..8].copy_from_slice(&new_ifd.to_le_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
 fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
@@ -206,6 +239,7 @@ fn fit_recovers_a_hidden_profile_and_add_files_it() {
             "--opt",
             "colorSpace=proPhoto",
         ]));
+        set_xmp(&tif, LIGHTROOM_SETTINGS);
     }
 
     let log = run(Command::new(BIN).env_remove(&env_var).args([

@@ -175,7 +175,6 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "app.showInFinder",
             "app.showInFolders",
             "photo.reload",
-            "photo.addToLibrary",
             "---",
             "photo.duplicate",
             "photo.convertToDng",
@@ -391,7 +390,10 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
     let panel = |p: RightPanel| Some(u.right == p);
     match id {
         // Every language's command is checked when it is the active one.
-        _ if crate::menus::language_from_command(id).is_some() => Some(crate::menus::language_from_command(id) == Some(u.language)),
+        crate::menus::SYSTEM_LANGUAGE_COMMAND => Some(u.language_system),
+        _ if crate::menus::language_from_command(id).is_some() => {
+            Some(!u.language_system && crate::menus::language_from_command(id) == Some(u.language))
+        }
         "develop.autoSync" => Some(app.session.auto_sync),
         "webui.guides" => Some(u.web.show_guides),
         "view.photoCounts" => Some(u.show_counts),
@@ -407,7 +409,6 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),
@@ -551,11 +552,6 @@ fn left_panel_rows(app: &LccApp) -> Vec<MenuNode> {
     if left.contains(&PanelId::Catalog) {
         v.push(MenuNode::Separator);
         v.push(command_row(app, "view.photoCounts", "Show Photo Counts"));
-    }
-    // the older layout is read only by My Photos' column: its reset is offered where that is drawn
-    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
-        v.push(MenuNode::Separator);
-        v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
     }
     v
 }
@@ -1063,13 +1059,9 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Add to Collection" => {
             let targets = app.session.selected();
             let sel = !targets.is_empty();
-            // albums hold library photos (issue #684): a Local-only selection is told what to do first
+            // albums hold library photos (issue #684): a Local-only selection has the entries off
             let local_only = crate::panels::grid::local_only(app, &targets);
             let mut v: Vec<MenuNode> = vec![];
-            if local_only {
-                v.push(item("photo.addToLibrary", Value::Null, crate::i18n::tr("Add to My Photos First"), None, false, None));
-                v.push(MenuNode::Separator);
-            }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
             albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();

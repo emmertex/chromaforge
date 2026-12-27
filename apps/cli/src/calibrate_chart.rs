@@ -52,12 +52,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let (entry, rep, sampled) = chart::calibrate(&shots, edition, contributor.as_deref()).map_err(|e| e.to_string())?;
     if let Some(dir) = &preview {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for (shot, d) in shots.iter().zip(&sampled) {
+        for (path, d) in chart::preview_paths(dir, &shots).into_iter().zip(&sampled) {
             let (w, h, px) = chart::preview(d);
             let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else { continue };
             let img = lcc_codecs::EncodeImage::new(w, h, 3, lcc_codecs::Samples::U8(&px));
             let png = lcc_codecs::encode_png(&img, &lcc_codecs::EncodeMeta::default()).map_err(|e| e.to_string())?;
-            let path = chart::preview_path(dir, shot);
             std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
             eprintln!("calibrate-chart: preview {}", path.display());
         }

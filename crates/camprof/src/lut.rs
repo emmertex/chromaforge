@@ -18,7 +18,7 @@ use crate::linalg::Vec3;
 /// Errors from LUT construction or lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LutError {
-    /// A dimension was zero or otherwise unusable.
+    /// A dimension was under 2, too large or otherwise unusable.
     BadDimensions(String),
     /// The node storage does not match the declared dimensions.
     BadStorage {
@@ -66,16 +66,24 @@ pub struct Lut3D {
     interpolation: Interpolation,
 }
 
+/// Most values (nodes times channels) a table holds: far beyond a 129-point cube.
+const MAX_VALUES: usize = 1 << 26;
+
 impl Lut3D {
     /// Allocate a zeroed table.
     pub fn zeros(dims: [usize; 3], channels: usize) -> Result<Self, LutError> {
-        if dims.contains(&0) {
-            return Err(LutError::BadDimensions(format!("{dims:?}")));
+        // the lookups interpolate between two nodes along each axis
+        if dims.iter().any(|&d| d < 2) {
+            return Err(LutError::BadDimensions(format!("{dims:?}: each needs at least 2 nodes")));
         }
         if channels == 0 {
             return Err(LutError::BadDimensions("zero output channels".into()));
         }
-        Ok(Self { dims, channels, nodes: vec![0.0; dims[0] * dims[1] * dims[2] * channels], interpolation: Interpolation::Trilinear })
+        let values = dims.iter().try_fold(channels, |n, &d| n.checked_mul(d)).filter(|&n| n <= MAX_VALUES);
+        let Some(values) = values else {
+            return Err(LutError::BadDimensions(format!("{dims:?} x {channels}: too many nodes")));
+        };
+        Ok(Self { dims, channels, nodes: vec![0.0; values], interpolation: Interpolation::Trilinear })
     }
 
     /// Build from node data ordered with the first axis varying fastest.
@@ -639,6 +647,12 @@ mod tests {
     #[test]
     fn rejects_bad_dimensions() {
         assert!(Lut3D::zeros([0, 2, 2], 3).is_err());
+        // one node along an axis is nothing to interpolate between
+        for dims in [[1, 2, 2], [2, 1, 2], [2, 2, 1]] {
+            assert!(Lut3D::zeros(dims, 3).is_err(), "{dims:?}");
+        }
+        assert!(Lut3D::zeros([usize::MAX, 2, 2], 3).is_err());
+        assert!(Lut3D::zeros([1024, 1024, 1024], 3).is_err());
         assert!(Lut3D::zeros([2, 2, 2], 0).is_err());
         assert_eq!(
             Lut3D::from_nodes([2, 2, 2], 3, vec![0.0; 10], Interpolation::Trilinear).unwrap_err(),

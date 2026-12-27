@@ -142,7 +142,7 @@ fn excluded(c: &Catalog) -> impl Fn(&str) -> bool + '_ {
 
 fn state_path(s: &Session, account: &str) -> Option<PathBuf> {
     let name: String = account.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).take(150).collect();
-    s.immich_dir().map(|d| d.join("sync").join(format!("{name}.json")))
+    s.immich_dir().map(|d| d.join(lcc_catalog::library_files::IMMICH_SYNC_SUBDIR).join(format!("{name}.json")))
 }
 
 /// The account's sync state (loaded from its file on first use).

@@ -30,6 +30,7 @@ pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,12 +75,14 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_detail;
 mod export_fit;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
+mod export_zoom;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
@@ -162,7 +165,6 @@ mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
@@ -269,7 +271,6 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
-#[cfg(test)]
 mod tests_context_menus;
 #[cfg(test)]
 mod tests_context_targets;
@@ -343,6 +344,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_example_machine;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
@@ -440,8 +443,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -449,6 +450,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -551,6 +554,8 @@ mod tests_panel_shown;
 mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
@@ -675,6 +680,8 @@ mod tests_sync_linger;
 mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_sync_renders;
+#[cfg(test)]
+mod tests_system_language;
 #[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
@@ -1245,6 +1252,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1635,6 +1644,8 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
+    /// Its zoom and pan ([`export_zoom`]).
+    pub(crate) export_zoom: export_zoom::Zoom,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1896,6 +1907,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -2076,6 +2088,7 @@ impl LccApp {
             hdr_display_sdr: false,
             export_preview_hdr: None,
             export_picture: Default::default(),
+            export_zoom: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -2369,7 +2382,7 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
-            // a command that brought photos in without reading them (Add to My Photos, Import
+            // a command that brought photos in without reading them (Import
             // Alternatives): the background reader reads their originals now, not at the next launch
             if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
                 read_originals::wake(self);
@@ -2529,7 +2542,8 @@ impl LccApp {
                     && id == "catalog.backup"
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
@@ -3446,6 +3460,7 @@ impl LccApp {
         // the Export tab's picture goes with the tab
         if self.ui.module != module::ModuleId::Export {
             self.export_picture.forget();
+            self.export_zoom.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
@@ -4550,7 +4565,6 @@ impl LccApp {
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);

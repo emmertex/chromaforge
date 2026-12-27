@@ -227,7 +227,6 @@ fn each_panel_and_window_edge_has_one_item() {
         // the other commands that do the same things are commands only
         let gone = [
             "view.filmstrip",
-            "view.leftPanel",
             "view.rightPanel",
             "panel.collapseRight",
             "view.navigator",
@@ -247,7 +246,6 @@ fn each_panel_and_window_edge_has_one_item() {
 fn commands_taken_off_the_window_menu_still_run() {
     let gone = [
         "view.filmstrip",
-        "view.leftPanel",
         "view.rightPanel",
         "panel.collapseRight",
         "view.navigator",

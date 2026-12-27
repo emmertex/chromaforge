@@ -212,6 +212,8 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use cmd::catalog::caches_left_out as catalog_backup_left_out;
+#[cfg(not(target_arch = "wasm32"))]
+pub use cmd::catalog::linked_left_out as catalog_backup_linked_left_out;
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind, add_error_fields};
@@ -740,9 +742,6 @@ pub struct Session {
     /// The camera profile each camera body starts with (`profile_bodies::key` → `dcp:…`, `cal:…` or `lc`),
     /// applied to that body's raws at import ([`profile_bodies`]).
     pub body_profiles: std::collections::BTreeMap<String, String>,
-    /// The Import panel's camera profile choice as it stands (Automatic / one for all / per body):
-    /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
-    pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
     pub(crate) file_serials: profile_bodies::FileSerials,
     /// Browsed photos as they render with their body's camera profile ([`Session::rendered_photo`]).
@@ -1215,7 +1214,6 @@ impl Session {
             profile_hidden: Vec::new(),
             profile_edits: Default::default(),
             body_profiles: Default::default(),
-            import_profile_choice: Default::default(),
             file_serials: Default::default(),
             browse_renders: Default::default(),
             app_store: None,
@@ -1627,11 +1625,22 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_with(label, op, true)
+    }
+
+    /// [`Session::commit`] for records whose files are already in the system trash: they follow even while sidecar
+    /// writes are stuck (the most such a write can leave behind is an `.xmp` with no photo).
+    pub(crate) fn commit_files_gone(&mut self, label: &str, op: Op) -> Result<()> {
+        self.flush_sidecar_writes();
+        self.commit_with(label, op, false)
+    }
+
+    fn commit_with(&mut self, label: &str, op: Op, settle: bool) -> Result<()> {
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let fwd = op.clone();
-        let inv = self.apply_through(op, Catalog::apply_new)?;
+        let inv = self.apply_through(op, Catalog::apply_new, settle)?;
         let upright = fwd.clone();
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
@@ -1667,14 +1676,19 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply)
+        self.apply_through(op, Catalog::apply, true)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>) -> Result<Op> {
+    fn apply_through(
+        &mut self,
+        op: Op,
+        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>,
+        settle: bool,
+    ) -> Result<Op> {
         // a sidecar write still queued for a photo whose file moves, goes or changes would land at the old place
-        if op_moves_files(&op) {
+        if settle && op_moves_files(&op) {
             self.settle_sidecar_writes()?;
         }
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
@@ -3809,6 +3823,8 @@ mod tests_move_to_share;
 mod tests_naming;
 #[cfg(test)]
 mod tests_organize;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 #[cfg(feature = "sam")]
 mod tests_people_corpus;

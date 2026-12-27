@@ -952,6 +952,17 @@
       "sort": "row"
     },
     {
+      "file": "crates/ui-egui/src/export_detail.rs",
+      "thread": "lc-export-tab-full",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_detail.rs",
+      "thread": "lc-export-tab-window",
+      "sort": "infra",
+      "reason": "a short cut and resize of a picture in memory for the zoomed view; writes nothing"
+    },
+    {
       "file": "crates/ui-egui/src/export_picture.rs",
       "thread": "lc-export-tab-preview",
       "sort": "row"
