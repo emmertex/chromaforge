@@ -2593,7 +2593,7 @@
   "Trains on uploads:": "用上傳內容訓練：",
   "Marks added:": "加入的標記：",
   "Yes, unless you opt out where the service allows it (see Data policy)": "是，除非在服務允許時選擇退出（見資料政策）",
-  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.": "推薦用於去除客戶相片中的干擾物：OpenAI（不用你傳送的內容訓練），或在帳戶中關閉訓練的 Stability AI。追求真實紋理：FLUX Fill，但其條款允許用上傳內容訓練。",
+  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.": "推薦用於去除客戶相片中的干擾物：OpenAI（不用你傳送的內容訓練）。追求真實紋理：FLUX Fill，但其條款允許用上傳內容訓練。",
   "The model can't take an area this large. Please select a smaller area.": "模型無法處理這麼大的區域。請選擇較小的區域。",
   "Paint over a distraction and {app} decides what goes there: a click copies the best-matching area nearby and blends it in; a painted stroke is rebuilt from what surrounds it.": "塗抹干擾物，由 {app} 決定用什麼填補：按一下會複製附近最相符的區域並融合；塗抹的筆觸會根據周圍內容重建。",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "用周圍的小塊內容重建塗抹區域，並讓線條和邊緣延續過去。適合較大的物體。不需選擇來源。",

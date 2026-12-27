@@ -252,7 +252,7 @@ pub struct GenfillState {
     pub pending_removal: Option<PendingRemoval>,
     #[cfg(not(target_arch = "wasm32"))]
     pub keys: lcc_genfill::cloud::keys::KeyStore,
-    consent_path: Option<PathBuf>,
+    pub(crate) consent_path: Option<PathBuf>,
     /// Consent given this session when there is no settings folder (tests, a disabled folder).
     consent_mem: BTreeMap<String, String>,
     /// Run generations in the background and apply them in [`Session::genfill_poll`] (the app);
@@ -957,7 +957,7 @@ impl crate::Session {
     pub fn genfill_preview_by_id(&mut self, id: PhotoId, index: usize, provider: &str) -> Result<(usize, usize, Vec<u8>, Vec<u8>), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pr = lcc_genfill::cloud::Provider::from_id(provider).ok_or("unknown provider")?;
+            let pr = lcc_genfill::cloud::Provider::parse(provider)?;
             self.genfill_preview(id, index, pr)
         }
         #[cfg(target_arch = "wasm32")]

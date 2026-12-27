@@ -648,10 +648,6 @@ fn strengths(id: &str) -> (&'static str, &'static str) {
             "Following a written prompt: adding or changing something, and understanding the whole scene.",
             "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).",
         ),
-        "stability" => (
-            "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.",
-            "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.",
-        ),
         "local" => (
             "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.",
             "Smaller and less exact than the online services; at most 1024 px per fill, so large areas come out softer. Quick only with a graphics card with about 8 GB of memory.",
@@ -737,7 +733,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             ui,
             t,
             crate::i18n::tr(
-                "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.",
+                "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.",
             ),
         );
     });

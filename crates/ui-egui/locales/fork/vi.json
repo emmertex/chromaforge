@@ -3362,7 +3362,7 @@
   "Recognize Existing Faces": "Nhận dạng khuôn mặt hiện có",
   "Recognize People": "Nhận dạng người",
   "Recolor": "Tô lại màu",
-  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Khuyên dùng để xóa vật gây rối mắt khỏi ảnh khách hàng: OpenAI (không huấn luyện trên dữ liệu bạn gửi) hoặc Stability AI với tùy chọn huấn luyện đã tắt trong tài khoản. Cho kết cấu chân thực: FLUX Fill, nhưng điều khoản của nó cho phép huấn luyện trên ảnh tải lên.",
+  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Khuyên dùng để xóa vật gây rối mắt khỏi ảnh khách hàng: OpenAI (không huấn luyện trên dữ liệu bạn gửi). Cho kết cấu chân thực: FLUX Fill, nhưng điều khoản của nó cho phép huấn luyện trên ảnh tải lên.",
   "Recompute AI Masks": "Tính lại mặt nạ AI",
   "Reconstructing": "Đang dựng lại",
   "Record": "Ghi",

@@ -3182,7 +3182,7 @@
   "Recognize Existing Faces": "Tunnista nykyiset kasvot",
   "Recognize People": "Tunnista henkilöt",
   "Recolor": "Väritä uudelleen",
-  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Suositellaan häiriötekijöiden poistoon asiakaskuvista: OpenAI (se ei käytä lähettämääsi koulutukseen) tai Stability AI, kun koulutus on kytketty pois tililtäsi. Realistisille tekstuureille: FLUX Fill, mutta sen ehdot sallivat lähetettyjen kuvien käytön koulutukseen.",
+  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Suositellaan häiriötekijöiden poistoon asiakaskuvista: OpenAI (se ei käytä lähettämääsi koulutukseen). Realistisille tekstuureille: FLUX Fill, mutta sen ehdot sallivat lähetettyjen kuvien käytön koulutukseen.",
   "Recompute AI Masks": "Laske tekoälymaskit uudelleen",
   "Reconstructing": "Rekonstruoidaan",
   "Record": "Nauhoita",

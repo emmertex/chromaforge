@@ -3197,7 +3197,7 @@
   "Recognize Existing Faces": "Kenali Wajah yang Ada",
   "Recognize People": "Kenali orang",
   "Recolor": "Warnai Ulang",
-  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Disarankan untuk menghapus objek yang mengganggu dari foto klien: OpenAI (tidak melatih model dengan kiriman Anda) atau Stability AI dengan pelatihan dinonaktifkan di akun Anda. Untuk tekstur realistis: FLUX Fill, tetapi ketentuannya mengizinkan pelatihan dengan unggahan.",
+  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.": "Disarankan untuk menghapus objek yang mengganggu dari foto klien: OpenAI (tidak melatih model dengan kiriman Anda). Untuk tekstur realistis: FLUX Fill, tetapi ketentuannya mengizinkan pelatihan dengan unggahan.",
   "Recompute AI Masks": "Hitung ulang masker AI",
   "Reconstructing": "Merekonstruksi",
   "Record": "Rekam",

@@ -3329,7 +3329,7 @@
   "Recognize Existing Faces": "არსებული სახეების ამოცნობა",
   "Recognize People": "ადამიანების ამოცნობა",
   "Recolor": "ხელახლა შეფერვა",
-  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.": "კლიენტების ფოტოებიდან ხელშემშლელი დეტალების მოსაშორებლად რეკომენდებულია: OpenAI (ის გაგზავნილზე არ სწავლობს) ან Stability AI ანგარიშში გამორთული სწავლებით. რეალისტური ტექსტურებისთვის: FLUX Fill, მაგრამ მისი პირობები ატვირთულზე სწავლებას უშვებს.",
+  "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.": "კლიენტების ფოტოებიდან ხელშემშლელი დეტალების მოსაშორებლად რეკომენდებულია: OpenAI (ის გაგზავნილზე არ სწავლობს). რეალისტური ტექსტურებისთვის: FLUX Fill, მაგრამ მისი პირობები ატვირთულზე სწავლებას უშვებს.",
   "Recompute AI Masks": "AI ნიღბების ხელახლა გამოთვლა",
   "Reconstructing": "რეკონსტრუქცია",
   "Record": "ჩაწერა",
