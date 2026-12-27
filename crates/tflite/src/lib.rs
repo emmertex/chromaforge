@@ -256,8 +256,11 @@ fn usize_of(v: i32, what: &str) -> Result<usize> {
 fn parse(buf: &[u8]) -> Result<Model> {
     let model = Table::root(buf)?;
     let codes_v = model.vector(1, 4)?;
-    let mut codes = Vec::with_capacity(codes_v.len().min(MAX_OPS));
-    for i in 0..codes_v.len().min(MAX_OPS) {
+    if codes_v.len() > MAX_OPS {
+        return Err(bad(&format!("{} operator codes (at most {MAX_OPS})", codes_v.len())));
+    }
+    let mut codes = Vec::with_capacity(codes_v.len());
+    for i in 0..codes_v.len() {
         let c = codes_v.table(i)?;
         codes.push((c.i8(0, 0)? as i32).max(c.i32(3, 0)?));
     }
@@ -976,6 +979,11 @@ impl Model {
         Ok(vals)
     }
 }
+
+#[cfg(test)]
+mod limit_tests;
+#[cfg(test)]
+mod op_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
