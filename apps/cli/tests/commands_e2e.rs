@@ -187,6 +187,56 @@ fn a_bench_times_only_what_loaded_on_as_many_threads_as_the_app_has() {
 
 // ---- each command once, on disk --------------------------------------------------------------------------------------
 
+#[test]
+fn a_saved_calibration_brightens_the_corners_when_rendered_with() {
+    let d = scratch("vc");
+    let (a, b, map, settings) = (d.join("a.dng"), d.join("b.dng"), d.join("map.json"), d.join("settings.json"));
+    std::fs::write(&a, diffuser_dng(0.7, 1)).unwrap();
+    std::fs::write(&b, diffuser_dng(0.5, 2)).unwrap();
+    let out = succeeds(&d, &["vignetting-calibration", s(&a), "--check", s(&b), "--save", s(&map), "--save-settings", s(&settings), "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["falloff"].is_object() && v["check"].is_object(), "{v}");
+    let map: Value = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
+    assert!(map["grid"].is_array(), "{map}");
+    // the command line and the app's Create measure one reference alike
+    let measured = lcc_engine::cmd::vignetting_calibration::measure(s(&a), "a.dng", None).unwrap();
+    let partial: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(partial["optics"]["vignetting_calibration_map"], serde_json::to_value(&measured.map).unwrap());
+    let (plain, corrected) = (d.join("plain.png"), d.join("corrected.png"));
+    succeeds(&d, &["render", s(&b), "-o", s(&plain)]);
+    succeeds(&d, &["render", s(&b), "-o", s(&corrected), "--settings", s(&settings)]);
+    let (plain, corrected) = (corner_mean(&plain), corner_mean(&corrected));
+    assert!(corrected > plain + 10.0, "the saved settings did not correct the corners: {plain:.1} → {corrected:.1}");
+}
+
+#[test]
+fn a_calibration_refuses_what_it_cannot_use() {
+    let d = scratch("vc-bad");
+    let (a, junk, out) = (d.join("a.dng"), d.join("junk.dng"), d.join("map.json"));
+    std::fs::write(&a, diffuser_dng(0.7, 1)).unwrap();
+    std::fs::write(&junk, b"II*\0not a raw").unwrap();
+    // a picture of something, not a flat field: brightness falls across the frame, as no lens does
+    let scene = d.join("scene.dng");
+    std::fs::write(&scene, gradient_dng()).unwrap();
+    for args in [
+        vec!["vignetting-calibration"],
+        vec!["vignetting-calibration", s(&a), s(&a)],
+        vec!["vignetting-calibration", s(&junk), "--save", s(&out)],
+        vec!["vignetting-calibration", "no-such.dng", "--save", s(&out)],
+        vec!["vignetting-calibration", s(&a), "--grid"],
+        vec!["vignetting-calibration", s(&a), "--grid", "-1"],
+        vec!["vignetting-calibration", s(&a), "--smooth", "nan", "--save", s(&out)],
+        vec!["vignetting-calibration", s(&a), "--smooth", "inf", "--save", s(&out)],
+        vec!["vignetting-calibration", s(&a), "--frobnicate"],
+    ] {
+        refused(&d, &args);
+        assert!(!out.exists(), "{args:?} wrote a map");
+    }
+    let err = refused(&d, &["vignetting-calibration", s(&scene), "--save", s(&out)]);
+    assert!(err.contains("flat"), "{err}");
+    assert!(!out.exists(), "a photo of a scene was saved as a calibration");
+}
+
 /// A raw whose brightness falls from one side of the frame to the other: not a flat field.
 fn gradient_dng() -> Vec<u8> {
     use lcc_raw::{BlackLevel, Cfa, ColorData, DngWriteOptions, OpcodeLists, RawData, RawFormat, RawImage, Rect};

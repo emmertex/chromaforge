@@ -17,7 +17,8 @@ sidebar:
 - **`chromaforge-cli commands` / `controls`**: the command and Develop-control registries (`--json` for scripts).
 - **`chromaforge-cli compare REFERENCE TEST`**: how far two renders of one photo are apart (CIEDE2000 by tone band and hue).
 - **Library choice**: `--demo` (procedural demo photos), `--library DIR` (a saved library; `@app` is the one the desktop app opens), `--import PATH`, or `--connect` to drive the running app.
-- **Calibration tools** for contributors: `calibrate`, `calibrate-chart`, `calibrate-lightroom`, `camdb`; `denoise-serve` runs AI Denoise tiles for other computers.
+- **Calibration tools** for contributors: `calibrate`, `calibrate-chart`, `calibrate-lightroom`, `camdb`; `denoise-serve` runs AI Denoise tiles for other computers. `calibrate-lightroom add` keeps a file already there, readable or not, unless you pass `--replace`.
+- **`chromaforge-cli vignetting-calibration REFERENCE.raw`**: measure a flat-field reference without a window. `--save` and `--save-settings` keep a map only of a photo the app's Create would take (`--force` keeps a borderline one); `--check B.raw` compares a second reference of the same setup, by the app's rule (`--force` compares another setup anyway).
 
 ```sh
 chromaforge-cli run --import ~/Photos/a.dng develop.set control=light.exposure value=0.7 \

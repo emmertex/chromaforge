@@ -1,4 +1,4 @@
-//! `<cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw [--force]] [--save MAP.json] [--save-settings PARTIAL.json] [--json]`:
+//! `<cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw] [--force] [--save MAP.json] [--save-settings PARTIAL.json] [--json]`:
 //! measure a flat-field reference (a raw shot through a diffuser, Capture One's LCC "Uniform Light"), print its
 //! light fall-off, its optical centre and the lens database's vignetting profile for the same shot, and with
 //! `--check` how much fall-off the map leaves in a second reference of the same setup ([`lcc_raw::vignetting_calibration`]).
@@ -9,19 +9,20 @@
 
 use std::path::Path;
 
+use lcc_engine::cmd::vignetting_calibration::{self as measuring, MeasureError};
+use lcc_engine::vignetting_calibration_library::{SetupDifference, setup_differences};
 use lcc_geom::{Orientation, Point};
 use lcc_raw::SensorWindow;
 use lcc_raw::vignetting_calibration::{
     self, CentreFit, CheckReport, OffsetFit, SensorFrame, VignettingCalibrationOptions, VignettingCalibrationSource, VignettingMeasurement,
 };
+use lcc_raw::vignetting_plausibility::Verdict;
 use serde_json::{Value, json};
 
 /// Radii of the radial table, in % of the half diagonal.
 const RADII: [u32; 5] = [0, 25, 50, 75, 100];
 /// The lens profile's ratio is shown only where the profile's own fall-off is at least this (EV).
 const MIN_PROFILE_EV: f64 = 0.1;
-/// Focal lengths and apertures this close count as the same.
-const SAME: f64 = 0.05;
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut opts = VignettingCalibrationOptions::default();
@@ -58,6 +59,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let read: Vec<&Path> = [Some(reference.as_str()), check.as_deref()].into_iter().flatten().map(Path::new).collect();
     crate::outputs::check(&written, &read)?;
     let mut a = Shot::load(reference)?;
+    // a map that is kept is held to what the app's Create holds it to; `--force` keeps a borderline one
+    if save.is_some() || save_settings.is_some() {
+        let plausibility = measuring::flat_field_check(&a.normalized).map_err(|e| format!("{reference}: {e}"))?;
+        if plausibility.verdict == Verdict::Borderline && !force {
+            let why = MeasureError::Implausible(Box::new(plausibility));
+            return Err(format!("{reference}: {why}; --force saves it anyway"));
+        }
+    }
     let mut map = vignetting_calibration::build(&a.normalized, a.source.clone(), &opts).map_err(|e| format!("{reference}: {e}"))?;
     map.window = a.window;
     // (the samples aren't needed any more; a second reference is decoded next)
@@ -79,8 +88,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut embedded = lcc_pipeline::vignetting_calibration::embed(&map).ok_or("the map doesn't fit the develop settings' form")?;
         embedded.source.file_name = Path::new(reference).file_name().map(|n| n.to_string_lossy().into_owned());
         // the portable form: the id, and the map for the catalog that reads it to store
-        let id = lcc_develop::VignettingMapId::of(&embedded);
-        let v = json!({"optics": {"vignetting_calibration": id.as_str(), "vignetting_calibration_map": embedded, "vignetting_calibration_amount": 100.0}});
+        let v = lcc_develop::portable_partial(&embedded);
         let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
         std::fs::write(out, text).map_err(|e| format!("{out}: {e}"))?;
     }
@@ -166,28 +174,17 @@ struct Shot {
 impl Shot {
     fn load(path: &str) -> Result<Shot, String> {
         let bytes = std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-        let mut sha = lcc_hash::Sha1::new();
-        sha.update(&bytes);
-        let sha1 = sha.finish().to_hex();
-        let raw = lcc_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        // the file's metadata (as the lens lookup reads it), with the decoder's for whatever it lacks
-        let mut meta = lcc_meta::extract(&bytes);
-        let r = &raw.metadata;
-        meta.make = meta.make.or_else(|| r.make.clone());
-        meta.model = meta.model.or_else(|| r.model.clone());
-        meta.serial_number = meta.serial_number.or_else(|| r.serial_number.clone());
-        meta.lens_make = meta.lens_make.or_else(|| r.lens_make.clone());
-        meta.lens_model = meta.lens_model.or_else(|| r.lens_model.clone());
-        meta.lens_spec = meta.lens_spec.or(r.lens_spec);
-        meta.focal_length = meta.focal_length.or(r.focal_length);
-        meta.focal_length_35mm = meta.focal_length_35mm.or(r.focal_length_35mm);
-        meta.f_number = meta.f_number.or(r.f_number);
-        let normalized = raw.normalized().map_err(|e| format!("{path}: {e}"))?;
-        let window = lcc_raw::sensor_window(&bytes, [normalized.width, normalized.height]);
+        // read as the app reads a reference
+        let measuring::Reference { raw, mut meta, normalized, window, sha1 } =
+            measuring::decode_reference(&bytes).map_err(|e| format!("{path}: {e}"))?;
         drop(bytes);
+        let source = VignettingCalibrationSource::from_metadata(&meta, Some(sha1));
+        // (the lens database's lookup also reads these)
+        let r = &raw.metadata;
+        meta.lens_spec = meta.lens_spec.or(r.lens_spec);
+        meta.focal_length_35mm = meta.focal_length_35mm.or(r.focal_length_35mm);
         let frame = SensorFrame::of(&raw);
         let area = lcc_engine::lens_profiles::ImageArea::of(&raw.info(), window);
-        let source = VignettingCalibrationSource::from_metadata(&meta, Some(sha1));
         Ok(Shot { path: path.to_string(), normalized, frame, window, area, meta, source })
     }
 }
@@ -341,29 +338,21 @@ fn check_against(map: &VignettingMeasurement, a: &Shot, path: &str, opts: &Vigne
     Ok(Checked { path: b.path, source: b.source, window: b.window, size, forced: differs, covers_all, before, after, centre, report, offset: found })
 }
 
-/// What differs between two references' setups: camera, lens, focal length, aperture.
+/// What differs between two references' setups, by the app's rule for one setup
+/// ([`lcc_engine::vignetting_calibration_library::setup_differences`]).
 fn differences(a: &VignettingCalibrationSource, b: &VignettingCalibrationSource) -> Vec<String> {
-    let mut out = Vec::new();
     let text = |s: &Option<String>| s.as_deref().unwrap_or("?").to_string();
-    if (&a.make, &a.model) != (&b.make, &b.model) {
-        out.push(format!("camera {} {} vs {} {}", text(&a.make), text(&a.model), text(&b.make), text(&b.model)));
-    }
-    if a.lens != b.lens {
-        out.push(format!("lens {} vs {}", text(&a.lens), text(&b.lens)));
-    }
-    let near = |x: Option<f64>, y: Option<f64>| match (x, y) {
-        (Some(x), Some(y)) => (x - y).abs() <= SAME,
-        (None, None) => true,
-        _ => false,
-    };
     let num = |v: Option<f64>| v.map_or("?".into(), |v| v.to_string());
-    if !near(a.focal_length, b.focal_length) {
-        out.push(format!("focal length {} vs {} mm", num(a.focal_length), num(b.focal_length)));
-    }
-    if !near(a.aperture, b.aperture) {
-        out.push(format!("aperture f/{} vs f/{}", num(a.aperture), num(b.aperture)));
-    }
-    out
+    let origin = lcc_pipeline::vignetting_calibration::origin_of;
+    setup_differences(&origin(a), &origin(b))
+        .into_iter()
+        .map(|difference| match difference {
+            SetupDifference::Camera => format!("camera {} {} vs {} {}", text(&a.make), text(&a.model), text(&b.make), text(&b.model)),
+            SetupDifference::Lens => format!("lens {} vs {}", text(&a.lens), text(&b.lens)),
+            SetupDifference::FocalLength => format!("focal length {} vs {} mm", num(a.focal_length), num(b.focal_length)),
+            SetupDifference::Aperture => format!("aperture f/{} vs f/{}", num(a.aperture), num(b.aperture)),
+        })
+        .collect()
 }
 
 impl Checked {
@@ -445,6 +434,10 @@ fn describe_window(w: Option<&SensorWindow>) -> String {
 /// Below this mean corner fall-off (EV) there is too little fall-off to place an optical centre.
 const MIN_CENTRE_EV: f64 = 0.1;
 
+fn too_flat(corner_mean: f64) -> bool {
+    corner_mean.is_nan() || corner_mean < MIN_CENTRE_EV
+}
+
 fn centre_json(c: Option<&CentreFit>, p: &Profile) -> Value {
     let corner = p.corner_mean();
     match c {
@@ -453,7 +446,7 @@ fn centre_json(c: Option<&CentreFit>, p: &Profile) -> Value {
             "dyPct": c.dy_pct,
             "rmsEv": c.rms_ev,
             "uneven": c.uneven(corner),
-            "tooFlat": (corner.is_nan() || corner < MIN_CENTRE_EV),
+            "tooFlat": too_flat(corner),
         }),
         None => Value::Null,
     }
@@ -468,7 +461,7 @@ fn print_corners(p: &Profile) {
 fn print_centre(c: Option<&CentreFit>, p: &Profile) {
     let corner = p.corner_mean();
     match c {
-        _ if (corner.is_nan() || corner < MIN_CENTRE_EV) => println!("  optical centre: too little fall-off to place one"),
+        _ if too_flat(corner) => println!("  optical centre: too little fall-off to place one"),
         Some(c) => {
             let note = if c.uneven(corner) { " (uneven: more than a lens's radial fall-off; a sky gradient or uneven light?)" } else { "" };
             println!("  optical centre: {:+.1} % x, {:+.1} % y from the frame centre (fit RMS {:.4} EV){note}", c.dx_pct, c.dy_pct, c.rms_ev);
@@ -488,4 +481,81 @@ fn describe(s: &VignettingCalibrationSource) -> String {
         s.focal_length.map_or("? mm".into(), |f| format!("{f} mm")),
         s.aperture.map_or("?".into(), |a| a.to_string())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(set: impl FnOnce(&mut VignettingCalibrationSource)) -> VignettingCalibrationSource {
+        let mut s = VignettingCalibrationSource {
+            make: Some("Nikon".into()),
+            model: Some("Z 7".into()),
+            serial: Some("1".into()),
+            lens: Some("NIKKOR Z 24-70mm f/4".into()),
+            focal_length: Some(40.0),
+            aperture: Some(4.0),
+            sha1: None,
+        };
+        set(&mut s);
+        s
+    }
+
+    /// `--check` refuses a second reference by the same rule the app keeps one reference per setup by.
+    #[test]
+    fn a_setup_differs_where_the_apps_does() {
+        let a = source(|_| {});
+        // the same: another body, letter case, a zoom within 5 % (at least 2 mm), an aperture within a sixth of a stop
+        let sixth_up = 4.0 * 2f64.powf(1.0 / 12.0);
+        let same: [fn(&mut VignettingCalibrationSource); 4] =
+            [|s| s.serial = Some("2".into()), |s| s.model = Some("z 7".into()), |s| s.focal_length = Some(42.0), |s| s.aperture = Some(4.2)];
+        for (n, set) in same.into_iter().enumerate() {
+            assert_eq!(differences(&a, &source(set)), Vec::<String>::new(), "same {n}");
+        }
+        let mut within = source(|_| {});
+        within.aperture = Some(sixth_up * 0.9999);
+        assert!(differences(&a, &within).is_empty(), "just within a sixth of a stop");
+        let differs: [(&str, fn(&mut VignettingCalibrationSource)); 7] = [
+            ("aperture", |s| s.aperture = Some(4.0 * 2f64.powf(1.0 / 12.0) * 1.0001)),
+            ("aperture", |s| s.aperture = None),
+            ("focal length", |s| s.focal_length = Some(42.2)),
+            ("focal length", |s| s.focal_length = None),
+            ("lens", |s| s.lens = Some("NIKKOR Z 24-70mm f/2.8".into())),
+            ("lens", |s| s.lens = None),
+            ("camera", |s| s.model = Some("Z 8".into())),
+        ];
+        for (what, set) in differs {
+            let got = differences(&a, &source(set));
+            assert!(got.len() == 1 && got[0].starts_with(what), "{what}: {got:?}");
+        }
+        // a prime's name fixes its focal length, so what a file records beside it does not tell two apart
+        let prime = |f| source(|s| (s.lens, s.focal_length) = (Some("NIKKOR Z 85mm f/1.8".into()), Some(f)));
+        assert!(differences(&prime(85.0), &prime(90.0)).is_empty());
+    }
+
+    fn profile(mean: f64, corner: f64) -> Profile {
+        Profile { corners: [corner; 4], rings: vec![Ring { pct: 100, mean, min: mean, max: mean }] }
+    }
+
+    #[test]
+    fn the_ratio_is_shown_from_a_profile_fall_off_of_a_tenth() {
+        let measured = profile(0.3, 0.3);
+        let ratio = |p: f64| ratios(&measured, &profile(p, p)).first().copied().flatten();
+        assert_eq!(ratio(MIN_PROFILE_EV), Some(0.3 / MIN_PROFILE_EV));
+        assert_eq!(ratio(MIN_PROFILE_EV * 1.001), Some(0.3 / (MIN_PROFILE_EV * 1.001)));
+        assert_eq!(ratio(MIN_PROFILE_EV * 0.999), None);
+        assert_eq!(ratio(0.0), None);
+        assert_eq!(ratio(f64::NAN), None);
+    }
+
+    #[test]
+    fn a_centre_is_placed_from_a_corner_fall_off_of_a_tenth() {
+        let fit = CentreFit { dx_pct: 1.0, dy_pct: 2.0, rms_ev: 0.01 };
+        let flat = |corner: f64| centre_json(Some(&fit), &profile(corner, corner))["tooFlat"].clone();
+        assert_eq!(flat(MIN_CENTRE_EV), json!(false));
+        assert_eq!(flat(MIN_CENTRE_EV * 1.001), json!(false));
+        assert_eq!(flat(MIN_CENTRE_EV * 0.999), json!(true));
+        assert_eq!(flat(f64::NAN), json!(true));
+        assert_eq!(centre_json(None, &profile(1.0, 1.0)), Value::Null);
+    }
 }
