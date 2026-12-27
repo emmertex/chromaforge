@@ -5251,26 +5251,8 @@ mod tests {
         let mut h = demo([1200.0, 900.0]);
         let t = Duration::from_secs(10);
         std::fs::create_dir_all(&dir).unwrap();
-        let img = lcc_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
-        let png = lcc_engine::export::encode_image(
-            &img,
-            &lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() },
-        )
-        .unwrap();
-        std::fs::write(dir.join("a.png"), &png).unwrap();
-        // a scan that can't finish until the test lets it: the probe waits on a flag
-        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let g = gate.clone();
-        h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
-        }));
-        let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
-        assert_eq!(r["result"]["scanning"], true, "{r}");
+        // a scan that can't finish: listing reads no file, so no probe can hold a real one open
+        let stalled = crate::import::stall_scan(&mut h.app);
         let r = h.request("engine.execute", json!({"command": "file.addFromDevice", "params": {"path": dir.to_string_lossy()}}), t);
         assert_ne!(r["ok"], true, "a second scan is refused: {r}");
         assert!(!h.app.scan.as_ref().unwrap().copy, "the running scan keeps its options");
@@ -5284,7 +5266,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         assert!(h.app.scan.is_none(), "✕ closes the scan at once");
-        gate.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(stalled);
         h.settle(SETTLE);
         assert!(h.app.ui.dialog.is_none(), "a cancelled scan opens no review");
         let _ = std::fs::remove_dir_all(&dir);
