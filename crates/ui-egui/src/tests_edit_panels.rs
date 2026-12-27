@@ -1,5 +1,5 @@
 //! Develop's Edit sections as panels of the Edit stack: moved by their header, hidden and shown from its menu and
-//! Window ▸ Edit Panels, folded through the one panel store, and listed with the panels of the module on screen.
+//! Window ▸ Right Panels, folded through the one panel store, and listed with the panels of the module on screen.
 
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ fn folded(mode: &str) -> Headless {
     h
 }
 
-/// The items of Window ▸ `label`: (command, shortcut, checked).
+/// The items of Window ▸ `label`: (the panel a row shows, else its command; shortcut; checked).
 fn window_items(app: &LccApp, label: &str) -> Vec<(String, Option<String>, Option<bool>)> {
     let bar = crate::menubar::menu_bar(app);
     let window = &bar.iter().find(|(t, _)| t == "Window").expect("the Window menu").1;
@@ -37,7 +37,9 @@ fn window_items(app: &LccApp, label: &str) -> Vec<(String, Option<String>, Optio
     children
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Item { id, shortcut, checked, .. } => Some((id.clone(), shortcut.clone(), *checked)),
+            MenuNode::Item { id, params, shortcut, checked, .. } => {
+                Some((params["panel"].as_str().unwrap_or(id).to_string(), shortcut.clone(), *checked))
+            }
             _ => None,
         })
         .collect()
@@ -131,70 +133,72 @@ fn a_section_panel_dragged_by_its_header_moves_and_keeps_its_place_after_a_resta
 }
 
 #[test]
-fn a_section_panel_is_hidden_from_a_header_menu_and_comes_back_from_it_or_window_edit_panels() {
+fn a_section_panel_is_hidden_from_a_header_menu_and_comes_back_from_it_or_window_right_panels() {
     let mut h = folded("eboda");
-    header_menu(&mut h, "light", "sectionMenu:show:curve");
+    header_menu(&mut h, "light", "columnMenu:show:curve");
     assert!(!has(&h, "section:curve"), "hidden from Basic's header menu");
     assert!(!edit_panels(&mut h).contains(&"curve".to_string()));
     assert!(h.app.ui.hidden_panels.contains(&PanelId::Curve));
 
-    header_menu(&mut h, "detail", "sectionMenu:show:curve");
+    header_menu(&mut h, "detail", "columnMenu:show:curve");
     assert!(has(&h, "section:curve"), "shown again from another header's menu");
 
     // Basic hidden: the profile rows it heads stay, above the sections
     exec(&mut h, "section.light", json!({}));
     assert!(has(&h, "button:treatment-bw"), "the profile rows, in Basic");
-    header_menu(&mut h, "detail", "sectionMenu:show:light");
+    header_menu(&mut h, "detail", "columnMenu:show:light");
     assert!(!has(&h, "section:light"));
     assert!(has(&h, "button:treatment-bw"), "Basic hidden, the profile rows head the panel");
-    header_menu(&mut h, "detail", "sectionMenu:show:light");
+    header_menu(&mut h, "detail", "columnMenu:show:light");
     exec(&mut h, "section.light", json!({}));
 
-    header_menu(&mut h, "curve", "sectionMenu:show:curve");
+    header_menu(&mut h, "curve", "columnMenu:show:curve");
     assert!(!has(&h, "section:curve"), "a section hides itself from its own menu too");
-    let entry = window_items(&h.app, "Edit Panels").into_iter().find(|(id, ..)| id == "section.curve").expect("Tone Curve's entry");
+    let entry = window_items(&h.app, "Right Panels").into_iter().find(|(id, ..)| id == "curve").expect("Tone Curve's entry");
     assert_eq!(entry.2, Some(false), "a hidden section's entry is not checked");
-    exec(&mut h, &entry.0, json!({}));
-    assert!(has(&h, "section:curve"), "its Window ▸ Edit Panels entry brings it back");
-    assert!(h.app.ui.section_open("curve"), "open");
-    assert_eq!(marks_shown(&h), ["curve"]);
+    crate::menubar::run_item(&mut h.app, "panel.show", json!({"panel": "curve"})).expect("the entry's click");
+    h.step();
+    h.step();
+    assert!(has(&h, "section:curve"), "its Window ▸ Right Panels entry brings it back");
+    let entry = window_items(&h.app, "Right Panels").into_iter().find(|(id, ..)| id == "curve").expect("Tone Curve's entry");
+    assert_eq!(entry.2, Some(true), "and is ticked again");
 }
 
 #[test]
-fn window_edit_panels_takes_in_the_edit_sections_in_develop_only() {
+fn window_right_panels_takes_in_the_edit_sections_in_develop_only() {
     let mut h = develop(session(), "eboda", false);
     assert!(!submenus(&h.app, "Window").iter().any(|s| s == "Edit Sections"), "Window ▸ Edit Sections is gone");
-    let items = window_items(&h.app, "Edit Panels");
+    let items = window_items(&h.app, "Right Panels");
     let ids: Vec<&str> = items.iter().map(|(id, ..)| id.as_str()).collect();
-    for tool in ["panel.edit", "panel.profiles", "view.soloSections", "mask.solo"] {
-        assert!(ids.contains(&tool), "{tool} stays in Edit Panels: {ids:?}");
+    for tool in ["panel.edit", "panel.profiles", "mask.solo"] {
+        assert!(ids.contains(&tool), "{tool} is in Right Panels: {ids:?}");
     }
     // the keys go by position: Eboda draws neither Primaries nor HSL Curves, and there is no tenth key
     let drawn = ["light", "levels", "toneEq", "curve", "mixer", "grading", "detail", "retouch", "optics"];
     for (n, key) in drawn.iter().enumerate() {
-        let id = format!("section.{key}");
-        let found = items.iter().find(|(i, ..)| *i == id).unwrap_or_else(|| panic!("{id} in Edit Panels: {ids:?}"));
-        assert_eq!(found.1, Some(format!("Cmd+{}", n + 1)), "{id} shows the key of its position");
+        let found = items.iter().find(|(i, ..)| i == key).unwrap_or_else(|| panic!("{key} in Right Panels: {ids:?}"));
+        assert_eq!(found.1, Some(format!("Cmd+{}", n + 1)), "{key} shows the key of its position");
     }
-    for id in ["section.levels", "section.toneEq", "section.retouch", "section.lensBlur", "section.pluginFilters"] {
-        assert!(ids.contains(&id), "{id} in Edit Panels: {ids:?}");
+    for key in ["levels", "toneEq", "retouch", "lensBlur", "pluginFilters"] {
+        assert!(ids.contains(&key), "{key} in Right Panels: {ids:?}");
     }
-    assert_eq!(items.iter().find(|(i, ..)| i == "section.light").and_then(|i| i.2), Some(true), "Basic is open: checked");
+    assert_eq!(items.iter().find(|(i, ..)| i == "light").and_then(|i| i.2), Some(true), "Basic is shown: checked");
     // the entries follow the panels' order
     exec(&mut h, "panel.order", json!({"order": ["detail", "light"]}));
-    let sections_listed: Vec<String> =
-        window_items(&h.app, "Edit Panels").into_iter().map(|(id, ..)| id).filter(|id| id.starts_with("section.")).collect();
-    assert_eq!(sections_listed.first().map(String::as_str), Some("section.detail"), "{sections_listed:?}");
+    let sections_listed: Vec<String> = section_rows(&h.app);
+    assert_eq!(sections_listed.first().map(String::as_str), Some("detail"), "{sections_listed:?}");
 
     exec(&mut h, "module.library", json!({}));
-    assert!(!submenus(&h.app, "Window").iter().any(|s| s == "Edit Sections"));
-    let library: Vec<String> = window_items(&h.app, "Edit Panels").into_iter().map(|(id, ..)| id).collect();
-    assert!(!library.iter().any(|id| id.starts_with("section.")), "Library lists no Edit sections: {library:?}");
-    assert!(library.iter().any(|id| id == "panel.edit"), "{library:?}");
+    assert!(section_rows(&h.app).is_empty(), "Library lists no Edit sections");
+}
+
+/// The Edit sections Window ▸ Right Panels lists, in order.
+fn section_rows(app: &LccApp) -> Vec<String> {
+    window_items(app, "Right Panels").into_iter().map(|(id, ..)| id).filter(|id| DEVELOP_EDIT.iter().any(|p| p.key() == *id)).collect()
 }
 
 #[test]
-fn library_keeps_its_panels_and_window_menu() {
+fn library_keeps_its_own_right_panels() {
     let mut h = develop(session(), "eboda", false);
     exec(&mut h, "panel.show", json!({"panel": "detail", "visible": false}));
     exec(&mut h, "module.library", json!({}));
@@ -202,36 +206,6 @@ fn library_keeps_its_panels_and_window_menu() {
     let right: Vec<&str> = state["rightGroup"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let library: Vec<String> = crate::module::LIBRARY_RIGHT.iter().map(|p| p.key()).collect();
     assert_eq!(right, library, "Library's right column is its own panels");
-    let subs = submenus(&h.app, "Window");
-    for s in ["Panels", "Edit Panels", "Sidebar Sections"] {
-        assert!(subs.iter().any(|x| x == s), "Window ▸ {s} in Library: {subs:?}");
-    }
-    assert!(!window_items(&h.app, "Sidebar Sections").is_empty());
-    let ids = |label: &str| -> Vec<String> { window_items(&h.app, label).into_iter().map(|(id, ..)| id).collect() };
-    // Edit Panels as before, with Edit Sections' two Solo entries; no section entry outside Develop
-    assert_eq!(ids("Edit Panels"), ["panel.edit", "panel.profiles", "panel.redeye", "view.soloSections", "mask.solo"]);
-    let panels = [
-        "view.leftPanel",
-        "view.photoCounts",
-        "panel.bottom",
-        "view.navigator",
-        "view.histogram",
-        "view.histogram.mode",
-        "view.histogram.scale",
-        "view.histogram.float",
-        "ui.dock.reset",
-        "view.rightPanel",
-        "panel.collapseRight",
-        "panel.top",
-        "panel.left",
-        "panel.right",
-        "panel.sides",
-        "panel.all",
-        "panel.solo",
-        "view.modernLayout",
-        "view.compactLayout",
-    ];
-    assert_eq!(ids("Panels"), panels, "Window ▸ Panels in Library is unchanged");
 }
 
 #[test]
@@ -242,9 +216,8 @@ fn the_section_command_and_the_header_fold_the_same_panel() {
     assert_eq!(marks_shown(&h), ["curve"], "and the header shows it open");
     click(&mut h, "section:curve");
     assert!(!h.app.ui.section_open("curve") && !crate::panels::classic::is_open(&h.app, PanelId::Curve), "the header folds it");
-    assert_eq!(crate::menubar::checked(&h.app, "section.curve"), None);
-    let entry = window_items(&h.app, "Edit Panels").into_iter().find(|(id, ..)| id == "section.curve").unwrap();
-    assert_eq!(entry.2, Some(false), "the command's entry sees it folded");
+    let entry = window_items(&h.app, "Right Panels").into_iter().find(|(id, ..)| id == "curve").unwrap();
+    assert_eq!(entry.2, Some(true), "folding leaves the panel shown, so its entry stays ticked");
 
     // the panel store's own fold is the section's
     crate::panels::classic::set_open(&mut h.app, PanelId::Detail, true);
@@ -265,7 +238,7 @@ fn the_section_command_and_the_header_fold_the_same_panel() {
     click(&mut h, "section:effects");
     assert_eq!(marks_shown(&h), ["effects"], "in Solo Mode a header opens its section alone");
     exec(&mut h, "panel.solo", json!({"on": false}));
-    assert!(!h.app.ui.single_panel);
+    assert!(!h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN));
 }
 
 #[test]
@@ -310,28 +283,28 @@ fn a_tool_and_back_keeps_the_histogram_the_tool_row_and_the_stack_as_arranged() 
 #[test]
 fn the_window_menu_offers_the_sections_that_apply_to_the_photo_and_the_mode() {
     let mut h = develop(session(), "eboda", false);
-    let listed = |h: &Headless| -> Vec<String> { window_items(&h.app, "Edit Panels").into_iter().map(|(id, ..)| id).collect() };
+    let listed = |h: &Headless| -> Vec<String> { section_rows(&h.app) };
     let l = listed(&h);
-    assert!(!l.iter().any(|i| i == "section.primaries" || i == "section.hsl" || i == "section.custom"), "eboda: {l:?}");
+    assert!(!l.iter().any(|i| i == "primaries" || i == "hsl" || i == "custom"), "eboda: {l:?}");
     exec(&mut h, "view.gradingMode", json!({"mode": "witchcraft"}));
     let l = listed(&h);
-    assert!(l.iter().any(|i| i == "section.primaries") && l.iter().any(|i| i == "section.hsl"), "witchcraft: {l:?}");
+    assert!(l.iter().any(|i| i == "primaries") && l.iter().any(|i| i == "hsl"), "witchcraft: {l:?}");
     exec(&mut h, "develop.quickSet", json!({"treatment": "bw"}));
     let l = listed(&h);
-    assert!(l.iter().any(|i| i == "section.primaries") && !l.iter().any(|i| i == "section.hsl"), "black and white: {l:?}");
+    assert!(l.iter().any(|i| i == "primaries") && !l.iter().any(|i| i == "hsl"), "black and white: {l:?}");
     exec(&mut h, "view.toolProfileEdit", json!({"op": "new", "name": "Mine"}));
     exec(&mut h, "view.toolProfileEdit", json!({"op": "custom", "items": ["vignette.amount"]}));
-    assert!(listed(&h).iter().any(|i| i == "section.custom"), "custom sliders: Custom is offered");
+    assert!(listed(&h).iter().any(|i| i == "custom"), "custom sliders: Custom is offered");
     // a group the tool profile hides is offered by neither menu
     exec(&mut h, "view.toolProfileEdit", json!({"op": "group", "group": "detail", "on": false}));
-    assert!(!listed(&h).iter().any(|i| i == "section.detail"), "a profile without Detail: not in Window ▸ Edit Panels");
+    assert!(!listed(&h).iter().any(|i| i == "detail"), "a profile without Detail: not in Window ▸ Right Panels");
     h.step();
     h.step();
     let r = h.request("ui.clickWidget", json!({"id": "section:light", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(has(&h, "sectionMenu:show:effects") && !has(&h, "sectionMenu:show:detail"), "nor in a header's menu");
+    assert!(has(&h, "columnMenu:show:effects") && !has(&h, "columnMenu:show:detail"), "nor in a header's menu");
     // a hidden Primaries panel in Witchcraft is not drawn
     exec(&mut h, "panel.show", json!({"panel": "primaries", "visible": false}));
     assert!(!sections(&h).iter().any(|k| k == "primaries"));

@@ -21,7 +21,7 @@ fn close(a: &ChartCorners, b: &ChartCorners, tol: f64) -> bool {
 
 #[test]
 fn the_chart_is_found_profiled_and_the_dcp_reads_back() {
-    for turns in [0u8, 1] {
+    for turns in [0u8, 1, 2, 3] {
         let (frame, truth) = frame(turns);
         let found = find_chart(&frame).expect("the chart is found");
         assert_eq!(found.chart.key, "cc24", "the ColorChecker is not taken for another chart");
@@ -30,7 +30,7 @@ fn the_chart_is_found_profiled_and_the_dcp_reads_back() {
         assert!(close(&found.corners, &truth, 12.0), "{:?} vs {truth:?}", found.corners);
         let opts = BuildOptions { camera_model: "the app Test Camera".into(), name: "Chart D55".into(), ..Default::default() };
         let built = build(&frame, &found, &opts).unwrap();
-        assert_eq!(built.patches.len(), 24 - (built.patches_read - built.patches_used));
+        assert_eq!(built.patches.len(), built.patches_read);
         assert!(built.mean_delta_e < 1.0, "mean ΔE {}", built.mean_delta_e);
         assert!(built.max_delta_e < 3.0, "max ΔE {}", built.max_delta_e);
         // the table does work the matrix alone cannot
@@ -152,12 +152,103 @@ fn the_same_light_twice_is_refused() {
 }
 
 #[test]
+fn which_photo_each_calibration_came_from_is_told() {
+    use lcc_camprof::{Located, Shot, build_dual};
+    let (day, dc) = frame_under("D65");
+    let (tung, tc) = frame_under("A");
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let day = Shot { frame: &day, located: Located { corners: dc, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: "D65" };
+    let tung = Shot { frame: &tung, located: Located { corners: tc, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: "StdA" };
+    // the lower colour temperature is the first calibration, whichever way they were given
+    assert_eq!(build_dual(&day, &tung, &opts).unwrap().source, [1, 0]);
+    assert_eq!(build_dual(&tung, &day, &opts).unwrap().source, [0, 1]);
+}
+
+#[test]
+fn lights_less_than_25_mired_apart_are_refused_and_others_accepted() {
+    use lcc_camprof::{Located, Shot, build_dual};
+    let (tung, tc) = frame_under("A");
+    let (day, dc) = frame_under("D65");
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let shot = |f, c, l| Shot { frame: f, located: Located { corners: c, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: l };
+    // the camera sees two lights, but D65 and D75 are 21 mired apart as named
+    let e = build_dual(&shot(&tung, tc, "D65"), &shot(&day, dc, "D75"), &opts).unwrap_err();
+    assert!(e.to_string().contains("mired apart"), "{e}");
+    // D55 and D65 are 28 apart
+    build_dual(&shot(&tung, tc, "D55"), &shot(&day, dc, "D65"), &opts).expect("far enough apart");
+}
+
+#[test]
+fn a_light_has_one_name_and_one_temperature() {
+    let (frame, truth) = frame(0);
+    let located = lcc_camprof::Located { corners: truth, turns: 0, score: None, chart: lcc_camprof::chart() };
+    for (given, is) in [("a", "A"), ("StdA", "A"), (" d55 ", "D55"), ("D-65", "D65")] {
+        let opts = BuildOptions { camera_model: "X".into(), illuminant: given.into(), ..Default::default() };
+        assert_eq!(build(&frame, &located, &opts).unwrap().illuminant, is, "{given}");
+        assert_eq!(lcc_camprof::illuminant_cct(given), lcc_camprof::illuminant_cct(is), "{given}");
+    }
+    for name in lcc_camprof::ILLUMINANTS {
+        // the fit orders the lights by these; the renderer weighs them by the DCP's codes
+        let code = u16::from(lcc_camprof::illuminants::ExifLightSource::from_name(name).unwrap().tag());
+        assert_eq!(lcc_camprof::illuminant_cct(name), lcc_raw::color::illuminant_temperature(code), "{name}");
+    }
+    for other in ["b", "Daylight", "shade", "6500K", ""] {
+        assert_eq!(lcc_camprof::illuminant_cct(other), None, "{other}");
+    }
+}
+
+#[test]
+fn uneven_light_is_evened_out_on_a_chart_lying_any_way_round() {
+    for turns in [0u8, 1, 2, 3] {
+        let (plain, corners) = frame(turns);
+        // the greys lie in one row of the chart: across the frame, or down it when the chart is on its side
+        let ramp = |i: usize| {
+            let along = if turns % 2 == 0 { (i % plain.width) as f32 / plain.width as f32 } else { (i / plain.width) as f32 / plain.height as f32 };
+            1.0 - 0.3 * along
+        };
+        let data: Vec<[f32; 3]> = plain.pixels().iter().enumerate().map(|(i, p)| p.map(|v| v * ramp(i))).collect();
+        let lit = RawFrame::from_rgb(plain.width, plain.height, data).unwrap();
+        let located = lcc_camprof::Located { corners, turns, score: None, chart: lcc_camprof::chart() };
+        let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+        let built = build(&lit, &located, &opts).unwrap();
+        assert!(built.notes.iter().any(|n| n.ends_with("correction kept")), "turns {turns}: {:?}", built.notes);
+        assert!(built.mean_delta_e < 1.0, "turns {turns}: mean ΔE {}", built.mean_delta_e);
+    }
+}
+
+#[test]
+fn a_grid_that_cannot_be_the_chart_is_refused_not_profiled() {
+    let (frame, truth) = frame(0);
+    let chart = lcc_camprof::chart();
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let error = |corners: ChartCorners, turns: u8| {
+        let located = lcc_camprof::Located { corners, turns, score: None, chart };
+        build(&frame, &located, &opts).map(|b| b.mean_delta_e).unwrap_err().to_string()
+    };
+    // a quarter turn would lay 4 columns over a grid that is 6 wide
+    for turns in [1, 3] {
+        assert!(error(truth, turns).contains("quarter turn"), "{}", error(truth, turns));
+    }
+    // mirrored: the corners go round the other way
+    let [tl, tr, br, bl] = truth.points();
+    let mirrored = ChartCorners { top_left: tr, top_right: tl, bottom_right: bl, bottom_left: br };
+    assert!(error(mirrored, 0).contains("usable grid"), "{}", error(mirrored, 0));
+    // partly off the picture, on every side (left and above as much as right and below)
+    for (dx, dy) in [(-300.0, 0.0), (0.0, -220.0), (360.0, 0.0), (0.0, 240.0)] {
+        let [top_left, top_right, bottom_right, bottom_left] = truth.points().map(|p| [p[0] + dx, p[1] + dy]);
+        let moved = ChartCorners { top_left, top_right, bottom_right, bottom_left };
+        assert!(error(moved, 0).contains("outside the picture"), "{dx} {dy}: {}", error(moved, 0));
+    }
+}
+
+#[test]
 fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
     let chart = &lcc_camprof::reference::SPYDERCHECKR_24;
     let (w, h) = (900usize, 600usize);
     let d55 = lcc_camprof::illuminants::white_point_by_name("1931_2", "D55").unwrap();
     // upright (4 columns, 6 rows) and on its side, as it lies in a landscape photo
-    for (turns, truth) in [(0u8, ChartCorners::from_rect(330.0, 90.0, 260.0, 390.0)), (1, ChartCorners::from_rect(220.0, 150.0, 420.0, 280.0))] {
+    let (tall, wide) = (ChartCorners::from_rect(330.0, 90.0, 260.0, 390.0), ChartCorners::from_rect(220.0, 150.0, 420.0, 280.0));
+    for (turns, truth) in [(0u8, tall), (1, wide), (2, tall), (3, wide)] {
         let data = synthetic::chart_frame_of(chart, w, h, &truth, turns, d55, 0.55);
         let frame = RawFrame::from_rgb(w, h, data).unwrap();
         let found = find_chart(&frame).expect("the SpyderCHECKR is found");
@@ -170,4 +261,109 @@ fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
         assert!(built.mean_delta_e < 1.0, "mean ΔE {}", built.mean_delta_e);
         assert!(built.patches.iter().all(|p| p.id.ends_with(['E', 'F', 'G', 'H'])), "the SpyderCHECKR's own patch ids");
     }
+}
+
+/// The chart of [`frame`] with the white patch's pixels replaced: every `one_in`th by `value`, the others left alone.
+fn with_white(value: f32, one_in: usize) -> (RawFrame, lcc_camprof::Located) {
+    let (plain, corners) = frame(0);
+    let chart = lcc_camprof::chart();
+    let white = chart.patches.iter().enumerate().max_by(|a, b| a.1.lab[0].total_cmp(&b.1.lab[0])).unwrap().0;
+    let (centre, half) = (corners.patch_centre(chart.layout, white), corners.patch_extent(chart.layout, 0.84));
+    let mut data = plain.pixels().to_vec();
+    let mut n = 0usize;
+    for y in (centre[1] - half[1]).ceil() as usize..(centre[1] + half[1]) as usize {
+        for x in (centre[0] - half[0]).ceil() as usize..(centre[0] + half[0]) as usize {
+            n += 1;
+            if n.is_multiple_of(one_in) {
+                data[y * plain.width + x] = [value; 3];
+            }
+        }
+    }
+    let located = lcc_camprof::Located { corners, turns: 0, score: None, chart };
+    (RawFrame::from_rgb(plain.width, plain.height, data).unwrap(), located)
+}
+
+fn built_from((frame, located): &(RawFrame, lcc_camprof::Located)) -> lcc_camprof::Built {
+    build(frame, located, &BuildOptions { camera_model: "the app Test Camera".into(), ..Default::default() }).unwrap()
+}
+
+#[test]
+fn a_blown_white_patch_is_left_out_of_the_profile() {
+    let blown = built_from(&with_white(1.08, 1));
+    assert_eq!((blown.patches_read, blown.patches_used, blown.patches_clipped), (24, 23, 1));
+    let out: Vec<&str> = blown.patches.iter().filter(|p| p.left_out).map(|p| p.name.as_str()).collect();
+    assert_eq!(out.len(), 1, "{out:?}");
+    // whatever the blown patch reads, the profile and its figures are the same
+    let other = built_from(&with_white(3.0, 1));
+    assert_eq!(blown.dcp.color.forward_matrix, other.dcp.color.forward_matrix);
+    assert_eq!(blown.dcp.color.color_matrix, other.dcp.color.color_matrix);
+    assert_eq!(blown.neutral, other.neutral);
+    assert_eq!((blown.mean_delta_e, blown.max_delta_e), (other.mean_delta_e, other.max_delta_e));
+    assert!(blown.mean_delta_e < 1.0, "mean ΔE {}", blown.mean_delta_e);
+
+    let clean = built_from(&frame_located());
+    assert_eq!((clean.patches_used, clean.patches_clipped), (24, 0));
+    assert!(clean.patches.iter().all(|p| !p.left_out));
+}
+
+fn frame_located() -> (RawFrame, lcc_camprof::Located) {
+    let (frame, corners) = frame(0);
+    (frame, lcc_camprof::Located { corners, turns: 0, score: None, chart: lcc_camprof::chart() })
+}
+
+#[test]
+fn a_patch_with_a_few_blown_pixels_counts_as_blown_from_two_percent() {
+    // the average stays far below the clip level in both
+    assert_eq!(built_from(&with_white(1.08, 20)).patches_clipped, 1, "5 % of the pixels");
+    assert_eq!(built_from(&with_white(1.08, 200)).patches_clipped, 0, "0.5 % of the pixels");
+}
+
+/// What the app shows of the written profile: the DCP read back and rendered by the renderer's own colour model and
+/// hue/saturation map, at the as-shot white a click on a grey patch gives, its exposure matched on the greys. Returns
+/// the mean and largest CIEDE2000 against the chart.
+fn rendered_by_the_app(frame: &RawFrame, located: &lcc_camprof::Located, built: &lcc_camprof::Built) -> (f64, f64) {
+    use lcc_camprof::color::{ciede2000, lab_to_xyz};
+    use lcc_color::{D50, D65, REC2020, bradford};
+    let back = lcc_raw::dcp::parse(&lcc_raw::dcp::write(&built.dcp).unwrap()).unwrap();
+    let measured = lcc_camprof::reference::measure_rotated(frame, located.chart, &located.corners, lcc_camprof::SAMPLE_FRACTION, located.turns);
+    let greys: Vec<usize> = built.neutral_ids.iter().map(|id| measured.ids.iter().position(|i| i == id).unwrap()).collect();
+    let mut neutral = [0.0f64; 3];
+    for &i in &greys {
+        let c = measured.camera_rgb[i].v;
+        for (n, v) in neutral.iter_mut().zip(c) {
+            *n += v / c[1] / greys.len() as f64;
+        }
+    }
+    let mut color = back.color.clone();
+    color.as_shot_neutral = Some(neutral);
+    let white = lcc_raw::color::neutral_to_xy(&color, neutral);
+    let matrix = lcc_raw::color::camera_to_xyz_d50(&color, white);
+    let tables = lcc_raw::profile::ProfileTables::new(&color.profile, lcc_raw::color::illuminant_weight(&color, white)).expect("a map");
+    let into = REC2020.from_xyz().mul(&bradford(D50, D65));
+    let out = bradford(D65, D50).mul(&REC2020.to_xyz());
+    let rendered: Vec<[f64; 3]> = measured
+        .camera_rgb
+        .iter()
+        .map(|c| {
+            let working = into.apply(matrix.apply(c.v)).map(|v| v as f32);
+            out.apply(tables.apply(working, 1.0).map(f64::from))
+        })
+        .collect();
+    let reference: Vec<Vec3> = (0..measured.ids.len()).map(|i| measured.reference_lab(i)).collect();
+    let d50 = lcc_camprof::target::dng_d50();
+    let gain = (greys.iter().map(|&i| (lab_to_xyz(reference[i], d50).v[1] / rendered[i][1]).ln()).sum::<f64>() / greys.len() as f64).exp();
+    let errors: Vec<f64> =
+        rendered.iter().zip(&reference).map(|(xyz, lab)| ciede2000(lab_to_xyz(*lab, d50), Vec3::from_array(xyz.map(|v| v * gain)), d50)).collect();
+    (errors.iter().sum::<f64>() / errors.len() as f64, errors.iter().copied().fold(0.0, f64::max))
+}
+
+#[test]
+fn the_written_dcp_renders_the_chart_as_well_as_the_report_says() {
+    let (frame, _) = frame(0);
+    let found = find_chart(&frame).expect("the chart is found");
+    let opts = BuildOptions { camera_model: "the app Test Camera".into(), ..Default::default() };
+    let built = build(&frame, &found, &opts).unwrap();
+    let (mean, max) = rendered_by_the_app(&frame, &found, &built);
+    assert!((mean - built.mean_delta_e).abs() < 0.3, "app {mean}, report {}", built.mean_delta_e);
+    assert!(max < built.max_delta_e + 1.0, "app {max}, report {}", built.max_delta_e);
 }

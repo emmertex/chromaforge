@@ -142,7 +142,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.commit("Import Alternatives", Op::Batch { ops })?;
     }
     go_back(s, &chosen);
-    // (as Add to My Photos: a browsed frame without hashes is read by the background reader)
+    // (a browsed frame without hashes is read by the background reader)
     let to_read = crate::cmd::browse::originals_to_read(s, &promoted);
     Ok(json!({"imported": added, "chosen": chosen.iter().map(|i| i.0).collect::<Vec<_>>(), "sameEdit": same_edit, "originalsToRead": to_read}))
 }

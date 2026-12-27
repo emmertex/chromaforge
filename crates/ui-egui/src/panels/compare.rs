@@ -281,11 +281,6 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing, None);
     } else if survey
         && let Slot::Compare(i) = slot
-        && super::survey_zoom::soft_hdr(app, id)
-    {
-        super::survey_zoom::set_soft(app, usize::from(i), id);
-    } else if survey
-        && let Slot::Compare(i) = slot
         && let Some(d) = super::survey_zoom::detail(app, usize::from(i), id)
     {
         let detail = SurveyDetail { d, whole_long: want as f32, slot };
@@ -553,7 +548,7 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         let shown = img.intersect(cell);
         let shown = if shown.is_positive() { shown } else { cell };
         if app.survey_zoom.zoomed(*id) && !app.survey_zoom.sharp(*id) {
-            soft_mark(app, ui, *id, shown);
+            soft_mark(ui, *id, shown);
         }
         if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(shown.right() - 26.0, shown.top() + 6.0), vec2(20.0, 20.0));
@@ -587,11 +582,11 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
 
 /// The mark on a zoomed Survey photo that isn't drawn from its own pixels yet, so it isn't taken
 /// for a blurred one.
-fn soft_mark(app: &LccApp, ui: &mut egui::Ui, id: PhotoId, shown: Rect) {
+fn soft_mark(ui: &mut egui::Ui, id: PhotoId, shown: Rect) {
     let t = Tokens::get(ui.ctx());
     let text = ui.painter().layout_no_wrap(crate::i18n::tr("Preview").to_string(), t.font(11.0), Color32::from_white_alpha(220));
     let r = Rect::from_min_size(shown.min + vec2(6.0, 6.0), text.size() + vec2(10.0, 4.0));
-    let why = if super::survey_zoom::soft_hdr(app, id) { "HDR photos are sharp only while active" } else { "Sharp detail is not ready yet" };
+    let why = "Sharp detail is not ready yet";
     // (hover only: a click on it is a click on the photo)
     let resp = ui.interact(r, egui::Id::new(("survey-soft", id.0)), Sense::hover()).on_hover_text(crate::i18n::tr(why));
     crate::widgets::announce(&resp, crate::i18n::tr(why));
@@ -699,6 +694,7 @@ fn zoomed_tiles(
     let c = WindowCtx {
         boost: survey.as_ref().map_or(0, |s| u32::from(s.d.active) * 2),
         may_render: survey.as_ref().map(|s| s.d.may_render),
+        hdr_waits: survey.as_ref().is_some_and(|s| !s.d.active),
         spot_base: None,
         id,
         frame_edge,

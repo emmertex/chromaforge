@@ -17,7 +17,8 @@
 //! the shadows, where flare adds light rather than multiplying it), with weak priors, then again
 //! without the samples more than three robust deviations off (a moving cloud, a misaligned edge).
 //! Each frame is then divided by `V(r)`. A fit that would change a pixel by more than a factor of
-//! [`MAX_FACTOR`], or rests on too few samples, is not used.
+//! [`MAX_FACTOR`], or rests on too few samples, is not used (samples are counted before outliers are dropped; if too
+//! few are left after that, the first fit stands).
 
 use rayon::prelude::*;
 
@@ -54,31 +55,24 @@ struct Sample {
 /// the overlaps don't say enough, or the fit is implausible.
 pub(crate) fn estimate(tiles: &[Option<Tile>], clip: &[f32]) -> Option<[f64; 3]> {
     let n = tiles.len();
-    let lum = |p: [f32; 3]| 0.25 * p[0] as f64 + 0.6 * p[1] as f64 + 0.15 * p[2] as f64;
     let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect();
     let mut samples: Vec<Sample> = pairs
         .par_iter()
         .flat_map_iter(|&(i, j)| {
             let mut out = Vec::new();
             let (Some(a), Some(b)) = (tiles.get(i).and_then(Option::as_ref), tiles.get(j).and_then(Option::as_ref)) else { return out };
-            let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
-            let (x1, y1) = ((a.x0 + a.w).min(b.x0 + b.w), (a.y0 + a.h).min(b.y0 + b.h));
-            if x1 <= x0 || y1 <= y0 {
-                return out;
-            }
+            let Some((x0, y0, x1, y1)) = super::overlap_rect(a, b) else { return out };
             let area = (x1 - x0) * (y1 - y0);
             let step = ((area / PER_PAIR) as f64).sqrt().ceil().max(1.0) as usize;
             let (ca, cb) = (clip.get(i).copied().unwrap_or(f32::INFINITY), clip.get(j).copied().unwrap_or(f32::INFINITY));
             let mut raw = Vec::new();
             for y in (y0..y1).step_by(step) {
                 for x in (x0..x1).step_by(step) {
-                    let ka = (y - a.y0) * a.w + x - a.x0;
-                    let kb = (y - b.y0) * b.w + x - b.x0;
-                    let (Some(&wa), Some(&wb), Some(&pa), Some(&pb)) = (a.wgt.get(ka), b.wgt.get(kb), a.rgb.get(ka), b.rgb.get(kb)) else { continue };
-                    if wa <= 0.0 || wb <= 0.0 || pa.iter().any(|v| *v >= ca * 0.95) || pb.iter().any(|v| *v >= cb * 0.95) {
+                    let Some((ka, kb, pa, pb)) = super::seen_by_both(a, b, x, y) else { continue };
+                    if !super::unclipped(pa, ca) || !super::unclipped(pb, cb) {
                         continue;
                     }
-                    let (la, lb) = (lum(pa), lum(pb));
+                    let (la, lb) = (crate::align::luma64(pa), crate::align::luma64(pb));
                     if la > 0.0 && lb > 0.0 && la.is_finite() && lb.is_finite() {
                         raw.push((la, lb, r2_of(a, ka), r2_of(b, kb)));
                     }
@@ -161,12 +155,10 @@ pub(crate) fn factor(c: &[f64; 3], r: u16) -> f32 {
 /// Divide every tile by the falloff `V(r)` with coefficients `c`.
 pub(crate) fn correct(tiles: &mut [Option<Tile>], c: &[f64; 3]) {
     for t in tiles.iter_mut().flatten() {
-        let r2 = std::mem::take(&mut t.r2);
-        t.rgb.par_iter_mut().zip(r2.par_iter()).for_each(|(p, &r)| {
+        t.rgb.par_iter_mut().zip(t.r2.par_iter()).for_each(|(p, &r)| {
             let f = factor(c, r);
             *p = p.map(|v| v * f);
         });
-        t.r2 = r2;
     }
 }
 
@@ -176,6 +168,33 @@ mod tests {
 
     /// Two frames of a smooth sky, each darkened by the same falloff, overlapping by a third: the fit
     /// finds the falloff, and dividing it out leaves the frames agreeing.
+    /// Two frames of an even grey under the falloff `ln V = c₁r²`, overlapping by two thirds.
+    fn darkened_pair(c1: f64) -> Vec<Option<Tile>> {
+        let (fw, fh) = (300usize, 200usize);
+        let frame = |x0: usize| {
+            let (mut rgb, mut r2) = (Vec::with_capacity(fw * fh), Vec::with_capacity(fw * fh));
+            for y in 0..fh {
+                for x in 0..fw {
+                    let (dx, dy) = ((x as f64 + 0.5) - fw as f64 / 2.0, (y as f64 + 0.5) - fh as f64 / 2.0);
+                    let rr = (dx * dx + dy * dy) / ((fw * fw + fh * fh) as f64 / 4.0);
+                    rgb.push([(0.3 * (c1 * rr).exp()) as f32; 3]);
+                    r2.push((rr * u16::MAX as f64).round() as u16);
+                }
+            }
+            Tile { x0, y0: 0, w: fw, h: fh, rgb, wgt: vec![1.0; fw * fh], r2 }
+        };
+        vec![Some(frame(0)), Some(frame(100))]
+    }
+
+    /// A falloff beyond [`MAX_FACTOR`] is more than a lens's leftover: something else is wrong, and it is not applied.
+    #[test]
+    fn a_falloff_past_the_limit_is_not_used() {
+        let fitted = |factor: f64| estimate(&darkened_pair(-factor.ln()), &[f32::INFINITY; 2]);
+        assert!(fitted(1.5).is_some());
+        assert!(fitted(1.7).is_none(), "{:?}", fitted(1.7));
+        assert!(fitted(2.0).is_none());
+    }
+
     #[test]
     fn finds_a_shared_falloff() {
         let truth = [-0.35, 0.1, -0.05];

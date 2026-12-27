@@ -14,9 +14,14 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
+    detail_of(panel, 1000.0)
+}
+
+/// [`detail`] in a window `height` points tall (a tall one keeps a whole panel on show).
+fn detail_of(panel: &str, height: f32) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
-    let mut h = Headless::new(app, [1200.0, 1000.0], 1.0);
+    let mut h = Headless::new(app, [1200.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -1019,6 +1024,8 @@ fn double_click_in_crop_box_applies_the_crop() {
 fn option_digit_toggles_keyword_from_set() {
     // Keywording (and its keyword-set buttons) is the Library module's panel
     let mut h = library_loupe();
+    // (Quick Develop folded: the keyword set is on screen)
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::QuickDevelop, false);
     exec(&mut h, "panel.keywords", json!({}));
     // ⌘K left the cursor in the Add keyword box: click the photo so ⌥1 reaches the keyword set
     let c = h.app.image_rect.expect("image on screen").center();
@@ -1359,8 +1366,8 @@ fn local_folder_tree_expands_and_browses() {
     std::fs::create_dir_all(base.join("Trip/Day 1")).unwrap();
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
     let mut h = library_loupe();
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    exec(&mut h, "panel.left", json!({"show": true}));
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // the Local Folders panel at the top of the column (it comes last by default)
     h.app.ui.panel_order = vec![crate::module::PanelId::Local];
     h.hide_home_above(&base);
@@ -1397,7 +1404,7 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     // tall enough that both rows sit above the left column's Import / Export bar (#118): a row
     // scrolled under it is still registered, and a click there lands on the bar
     assert_eq!(h.request("ui.resize", json!({"width": 1600, "height": 1400}), T)["ok"], true);
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
+    exec(&mut h, "panel.left", json!({"show": true}));
     h.hide_home_above(&base);
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();
@@ -3040,8 +3047,12 @@ fn the_next_mask_settings_are_inert_until_a_mask_exists() {
     let mut h = detail("panel.masking");
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "maskNextSettings"), "the next mask's settings show");
+    // (folded, it leaves the row clear of the footer)
+    h.app.ui.histogram = false;
+    h.step();
     let drag = |h: &mut Headless| {
-        let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "dx": 600.0, "steps": 8}), T);
+        // near its top: the lower part of the row is under the footer
+        let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "fy": 0.2, "dx": 600.0, "steps": 8}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
     };
@@ -3809,7 +3820,8 @@ fn shift_wheel_changes_brush_and_radial_feather() {
 /// mode's, the checkbox shows and sets the one in use, and both are saved with the settings.
 #[test]
 fn painting_and_erasing_each_keep_their_own_auto_mask() {
-    let mut h = detail("panel.masking");
+    // (tall: a build with the AI features has more above the brush's checkbox)
+    let mut h = detail_of("panel.masking", 2000.0);
     let r = h.request("ui.set", json!({"brushAutoMask": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     exec(&mut h, "tool.brush", json!({"new": true}));

@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 
 use lcc_merge::pixelshift::{self, DngSource};
-use lcc_merge::pixelshift_registered::pipeline::{Options, Report, merge_series_registered};
+use lcc_merge::pixelshift_registered::pipeline::{MEASURE_END, Options, READ_END, Report, merge_series_registered};
 use lcc_merge::pixelshift_registered::register::FallbackReason;
 use lcc_raw::merge_provenance::{ENGINE, ENGINE_REGISTERED, Provenance, Registration, SourceFrame, Window};
 use serde_json::{Value, json};
@@ -55,11 +55,17 @@ fn verdict_text(report: &Report) -> Option<String> {
     })
 }
 
+/// The plain merge's stage text at `fraction` of the merge: the last report (1.0) is still the last frame.
+fn plain_stage(fraction: f32, count: u16) -> String {
+    let frame = ((fraction * f32::from(count)) as usize + 1).min(usize::from(count));
+    format!("Merging frame {frame} of {count}")
+}
+
 /// What the stage of the progress fraction `f` (of the registered merge's own scale) is called.
 fn stage(f: f32) -> &'static str {
-    if f < 0.15 {
+    if f < READ_END {
         "Reading frames"
-    } else if f < 0.40 {
+    } else if f < MEASURE_END {
         "Measuring positions"
     } else {
         "Reconstructing"
@@ -196,9 +202,7 @@ impl MergeJob {
             (merged, registration, fallback)
         } else {
             // the plain merge: frames are placed one at a time (the merged image is the only large buffer)
-            let step = |f: f32| {
-                progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, &format!("Merging frame {} of {}", (f * plan.count as f32) as usize + 1, plan.count))
-            };
+            let step = |f: f32| progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, &plain_stage(f, plan.count));
             let mut plain_load = |i: usize| load(i);
             let merged = pixelshift::merge_series(pattern, 0..self.sources.len(), &mut plain_load, &step).map_err(|e| e.to_string())?;
             let memory = wanted.then(|| REASON_MEMORY.to_string());
@@ -277,4 +281,17 @@ pub(crate) fn catalog_registration(info: &Value) -> Option<lcc_catalog::MergeReg
 /// The same for a merged file imported on its own: from its XMP block.
 pub(crate) fn catalog_registration_of_file(r: &Registration) -> lcc_catalog::MergeRegistration {
     lcc_catalog::MergeRegistration { registered: r.registered, verdict: r.verdict.clone(), reason: r.reason.clone(), gains: r.gains }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plain_merge_never_names_a_frame_past_the_last_one() {
+        assert_eq!(plain_stage(0.0, 16), "Merging frame 1 of 16");
+        assert_eq!(plain_stage(1.0 / 16.0, 16), "Merging frame 2 of 16");
+        assert_eq!(plain_stage(15.0 / 16.0, 16), "Merging frame 16 of 16");
+        assert_eq!(plain_stage(1.0, 16), "Merging frame 16 of 16");
+    }
 }

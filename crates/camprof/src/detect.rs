@@ -451,7 +451,8 @@ struct Thumbnail {
 
 impl Thumbnail {
     fn from_preview(pixels: &[Vec3], width: usize, height: usize) -> Self {
-        let luma = pixels.iter().map(|p| 0.2126 * p.v[0] + 0.7152 * p.v[1] + 0.0722 * p.v[2]).collect();
+        let [wr, wg, wb] = lcc_color::LUMA_709.map(f64::from);
+        let luma = pixels.iter().map(|p| wr * p.v[0] + wg * p.v[1] + wb * p.v[2]).collect();
         Self { width, height, luma }
     }
 

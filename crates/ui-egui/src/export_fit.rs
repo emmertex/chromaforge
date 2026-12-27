@@ -57,7 +57,7 @@ pub(crate) enum Kind {
 /// The scale as whole percent; never "100" for a picture that is scaled down.
 fn percent(scale: f32) -> String {
     if scale >= 1.0 {
-        return "100".into();
+        return format!("{:.0}", scale * 100.0);
     }
     let p = (scale * 100.0).round().min(99.0);
     if p < 1.0 { "<1".into() } else { format!("{p:.0}") }
@@ -103,6 +103,7 @@ mod tests {
         let portrait = place([1365, 2048], area(900.0, 512.0), 1.5);
         assert_eq!(portrait.px[1], 768, "the height limits a portrait");
         assert_eq!(label(Kind::Picture, [204, 136], 1.0), "204 × 136 px · 100 %");
+        assert_eq!(label(Kind::Picture, [204, 136], 7.0), "204 × 136 px · 700 %", "zoomed in");
         assert_eq!(label(Kind::Picture, [2000, 1000], 0.999), "2000 × 1000 px · 99 %", "scaled down is never 100 %");
         assert_eq!(label(Kind::Original, [8256, 5504], 0.1), "Original file, unchanged · 8256 × 5504 px");
     }

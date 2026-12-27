@@ -20,7 +20,7 @@
 //!    one, as [`crate::align::align_pair`] does. A second, narrower pass starts from that fit.
 //!
 //! When too few patches match, or the fit isn't a plausible handheld motion, the alignment found
-//! on the small versions stays: refining never makes an alignment worse than not refining.
+//! on the small versions stays. (The refined fit is not scored against that start.)
 
 use lcc_geom::{Homography, Point};
 use lcc_raster::{Plane, Rgb32f};
@@ -161,7 +161,8 @@ pub fn match_patch(reference: &Plane, site: (usize, usize), frame: &Plane, h: &H
             pr.push(reference.data.get(y * rw + x).copied().unwrap_or(f32::NAN));
         }
     }
-    // the frame around the patch, through `h`; NaN where it can't be used
+    // the frame around the patch, through `h` (NaN where the frame is clipped, as its plane says); a patch whose search
+    // window leaves the frame is dropped
     let (fw, fh) = (frame.width as f64, frame.height as f64);
     let mut win = vec![f32::NAN; s * s];
     for j in 0..s {

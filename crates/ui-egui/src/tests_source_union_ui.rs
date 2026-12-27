@@ -1,6 +1,6 @@
 //! Choosing several sources in the sidebar: Cmd-click adds or takes out a row, Shift-click shows the rows between the
 //! last plain or Cmd click and this one within one section, a plain click shows one. The Library's Classic panels and
-//! Develop's My Photos sidebar choose alike: both are driven by `ui.clickWidget` with the keys held.
+//! Develop's choose alike: both are driven by `ui.clickWidget` with the keys held.
 use std::time::Duration;
 
 use lcc_catalog::{Op, Photo, PhotoId, Source};
@@ -33,7 +33,7 @@ fn app(ui: Value) -> (Headless, Vec<PhotoId>, Vec<u64>) {
     let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
     // (the rows' highlight is read as a screen reader reads it)
     h.view.ctx.enable_accesskit();
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     let r = h.request("ui.set", ui, T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -47,7 +47,7 @@ fn library() -> (Headless, Vec<PhotoId>, Vec<u64>) {
 fn develop() -> (Headless, Vec<PhotoId>, Vec<u64>) {
     let (mut h, p, a) = app(json!({"view": "detail", "right": "edit", "leftPanel": true, "moduleBar": false}));
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
-    crate::tests_panels::my_photos_only(&mut h);
+    crate::tests_panels::sources_only(&mut h);
     (h, p, a)
 }
 

@@ -34,8 +34,8 @@ pub use manager::{
     SignerAnswer, UpdateCheck, duplicate_error, read_module,
 };
 pub use manifest::{
-    CommandDecl, DestinationDecl, Field, FieldKind, HOST_FEATURES, Header, Hooks, MAX_PICTURE_BYTES, MAX_QUICK_ACTIONS, Manifest, MetadataField,
-    PublishDecl,
+    CommandDecl, DestinationDecl, DialogKeeps, Field, FieldKind, HOST_FEATURES, Header, Hooks, MAX_PICTURE_BYTES, MAX_QUICK_ACTIONS, Manifest,
+    MetadataField, PublishDecl,
 };
 pub use permissions::{FsRoot, Group, Permissions, Request, cert_key, cert_value, host_key_key, host_key_value, local_network_host, refused_root};
 pub use programs::{EndStatus, Exit, Found, ProgramDecl, Ran, Reservation, RunDir, Running, StartRequest};

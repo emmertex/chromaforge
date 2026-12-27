@@ -241,6 +241,12 @@ fn open_as_layers_builds_one_psd_from_the_selection() {
     assert_eq!(f8.header.depth, 8, "an 8-bit preset writes 8-bit layers");
     let new = PhotoId(r["id"].as_u64().unwrap());
     assert!(s.catalog.stack_of(new).is_some());
+    // what no layer covers is transparent to the reader that imports the file, at both depths
+    for (bits, path) in [(16, &r["path"]), (8, &r8["path"])] {
+        let d = lcc_codecs::decode(&std::fs::read(path.as_str().unwrap()).unwrap(), Default::default()).unwrap();
+        let a = d.alpha.unwrap_or_else(|| panic!("{bits}-bit: no transparency read"));
+        assert_eq!((a.data[0], a.data[15 * 30 + 15]), (0.0, 1.0), "{bits}-bit: corner and centre");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

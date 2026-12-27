@@ -32,16 +32,25 @@ with the manual: each feature there needs a page or a line, and stale text is fi
   `{ "name": "x", "steps": [ {control-protocol request}, … ] }`. The runner adds the layout switch, waits for the renders to
   settle and takes the screenshot. Steps are `engine.execute` commands, `ui.clickWidget {id}`, `ui.dragWidget`,
   `ui.pointer` (normalised image coordinates), `ui.set`, `ui.key`, `ui.menu.invoke` — see `docs/control-protocol.md`.
-  Find widget ids with `ui.widgets {filter}` in a scratch script. Shots run in order in one session, so state carries on;
-  start a shot from a known state (`module.library` / `module.develop`, `library.select`).
+  Find widget ids with `ui.widgets {filter}` in a scratch script.
+- Every picture, in every layout, is taken by its own run of the app, starting fresh: the demo library with photo 1 in
+  Develop, no open window or dialog, no search or filter, no edits. Nothing carries over from another picture. A shot
+  that needs what another one leaves on screen (an open dialog, a mask) names it with `"base": "<shot>"`: those steps
+  run first, in the same app.
 - Per shot: `"layouts": ["classic","compact"]` skips Modern (when the feature is menu-only there; also pass
   `menu="Window ▸ …"` to `<Shot>` so the Modern tab says where it is). Per step: `"only": ["modern"]`.
   Layout variables (`$masks`) are in `scripts/shots.json`.
-- Render: `node scripts/shots.mjs --cli <path to app-cli> <shot-name> …`. Output is committed
+- Render: `node scripts/shots.mjs --cli <path to app-cli> <shot-name> …`; without names it takes them all (all of
+  them took 3 minutes on a 16-core computer, and 2 GB of temporary disk space; `--jobs N` sets how many at once) and
+  lists pictures no page uses. A step that fails stops the run and names the picture. Output is committed
   (`src/assets/shots/<layout>/<name>.jpg`). Look at every image you make; a wrong or empty shot is worse than none.
 - Only the procedural demo library (`--demo`) is available: no real photos, no network, no GPU models, no camera, no
   native file dialogs. Where a picture cannot be made headless, use `<NeedsImage what="what it should show" />`
   (`import NeedsImage from '../../../components/NeedsImage.astro';`). Do not fake a screenshot.
+- The one exception: details of the computer. The runner passes `--example-machine`, which makes up the values in
+  `crates/ui-egui/src/example_machine.rs` (Settings ▸ Sync, the AI model folder, the plug-in folder, Getting Started's
+  memory and graphics card). Look at a new picture for anything else of this computer (Settings ▸ Performance still
+  shows values worked out from it, and the Library sidebar in `capture-one-import-result` shows real disk space); a new screen that shows one gets its value there.
 
 ## Modern layout
 Modern shows only Library and Develop on screen; the rest is in the menu (☰). On every page whose feature is menu-only

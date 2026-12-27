@@ -61,6 +61,8 @@ pub struct Patch {
     pub matrix_weight: f64,
     pub cam: Vec3,
     pub xyz: Vec3,
+    /// Too bright for the sensor as read, before any light correction. Counts only with [`PatchSet::white_level_fractions`].
+    pub clipped: bool,
     /// Scratch space for LUT build.
     pub tmp: Vec3,
 }
@@ -89,6 +91,9 @@ pub struct PatchSet {
     pub illuminant_white_point: Vec3,
     pub class_names: Vec<String>,
     pub patches: Vec<Patch>,
+    /// `cam` holds fractions of the camera's white level read from a photo, whose reader set [`Patch::clipped`]. A blown
+    /// patch can read above 1 (the raw maximum can be above the stated white level). False: unscaled values, such as a `.ti3`'s.
+    pub white_level_fractions: bool,
 }
 
 impl PatchSet {
@@ -148,6 +153,9 @@ pub struct NeutralSelection {
 
 /// Picks neutral patch: `white`/`illuminant` class first, else brightest `Y >= 0.1` near-neutral (`C* <= 2`), else min chroma.
 pub fn find_neutral_patch(ps: &PatchSet, wp: Vec3) -> NeutralSelection {
+    if ps.is_empty() {
+        return NeutralSelection { index: 0, is_lightest: true, white_point_de: 0.0 };
+    }
     let named = ps
         .class_names
         .iter()
@@ -224,8 +232,8 @@ pub fn find_neutral_patch(ps: &PatchSet, wp: Vec3) -> NeutralSelection {
 
 /// Adapts XYZ via CAT02 so `neutral` matches `ref_wp` exactly; returns `neutral`.
 pub fn rebalance_to_white_point(ps: &mut PatchSet, ref_wp: Vec3, neutral: usize) -> usize {
-    if ps.is_empty() {
-        return 0;
+    if neutral >= ps.len() {
+        return neutral;
     }
     let old_wp = ps.patches[neutral].xyz.normalized();
     for p in &mut ps.patches {
@@ -402,7 +410,7 @@ pub fn xyz_hex(xyz: Vec3, wp: Vec3) -> String {
 
 /// DNG D50 white point from xy `(0.3457, 0.3585)` via `xy_to_xyz_lightest`.
 pub fn dng_d50() -> Vec3 {
-    crate::color::xy_to_xyz_lightest(0.3457, 0.3585, Vec3::ONE)
+    Vec3::from_array(lcc_color::D50.to_xyz())
 }
 
 /// ICC `wtpt` D50 (`crate::color::D50`).
@@ -458,6 +466,13 @@ mod tests {
         ps.patches[0].xyz = Vec3::new(0.30, 0.31, 0.32);
         let wp = crate::color::D50;
         rebalance_to_white_point(&mut ps, wp, 0);
+        // nothing to choose from, or a choice that isn't there, changes nothing
+        let empty = PatchSet::default();
+        assert_eq!(find_neutral_patch(&empty, crate::color::D50).index, 0);
+        let was: Vec<_> = ps.patches.iter().map(|p| p.xyz).collect();
+        let past = ps.len();
+        rebalance_to_white_point(&mut ps, wp, past);
+        assert!(ps.patches.iter().zip(was).all(|(p, q)| p.xyz == q));
         assert!(ps.patches[0].xyz.normalized().distance(&wp.normalized()) < 1.0e-9);
     }
 

@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::module::PanelId;
+use crate::panels::classic::head;
 use crate::widgets::icon_button;
 
 /// The two buttons of the bar under a column: (widget id, label, command).
@@ -19,11 +20,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
     // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
     // …and the column scrolls to its row (cleared once the panels are drawn)
-    // (with the Folders panel hidden and My Photos shown, that panel's Folders section opens it instead)
-    let shown = |p: PanelId| side.contains(&p) && !app.ui.hidden_panels.contains(&p);
-    let my_photos_opens_it = !shown(PanelId::Folders) && shown(PanelId::Sources);
     if side.contains(&PanelId::Folders)
-        && !my_photos_opens_it
         && let Some(path) = app.ui.reveal_folder.take()
     {
         crate::panels::classic::set_open(app, PanelId::Folders, true);
@@ -36,6 +33,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
     // The Navigator stays at the top and the panels scroll under it, as in Lightroom Classic (issue #76): the loupe's
     // level and the way back are always in reach. Not a panel of the scroll: `columns` skips it.
+    let mut column = ui.available_rect_before_wrap();
     if side.contains(&PanelId::Navigator) && !app.ui.hidden_panels.contains(&PanelId::Navigator) {
         pinned_navigator(app, ui);
     }
@@ -46,8 +44,10 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
         let r = Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| bottom_bar(app, ui, r, buttons));
         body.max.y = r.top();
+        column.max.y = r.top();
     }
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| scrolled_columns(app, ui, side, total, picks, deleted));
+    crate::panels::classic::empty_space_menu(app, ui, column, crate::module::Edge::Left);
 }
 
 const BOTTOM_BAR_H: f32 = 46.0;
@@ -160,7 +160,6 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
             d.insert_temp(egui::Id::new("left-content-width-next"), 0.0f32);
             d.insert_temp(egui::Id::new("left-deepest-indent-next"), 0.0f32);
             d.insert_temp(egui::Id::new("left-visible-right"), ui.cursor().left() + viewport.max.x);
-            d.insert_temp(egui::Id::new("left-view-top"), ui.cursor().top() + viewport.min.y);
         });
         columns(app, ui, viewport, side, total, picks, deleted);
         ui.data_mut(|d| d.remove::<String>(egui::Id::new(super::SCROLL_TO_ROW)));
@@ -222,7 +221,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 }
             }
             PanelId::Folders => {
-                let (r, open) = crate::panels::classic::header(app, ui, p, side);
+                let (r, open) = crate::panels::classic::header_inset(app, ui, p, side, 2.0 * head::BUTTON);
                 crate::panels::folders::header_buttons(app, ui, r, viewport);
                 if open {
                     tray(ui, |ui| folders_body(app, ui));
@@ -234,9 +233,8 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 }
             }
             PanelId::Collections => {
-                let (r, open) = crate::panels::classic::header(app, ui, p, side);
-                // left of the header's disclosure triangle
-                let reserve = if crate::look::dense(ui).is_some() { 0.0 } else { 26.0 };
+                let (r, open) = crate::panels::classic::header_inset(app, ui, p, side, 2.0 * head::BUTTON);
+                let reserve = if crate::look::dense(ui).is_some() { 0.0 } else { head::BUTTON - 13.0 };
                 let mut vp = viewport;
                 vp.max.x -= reserve;
                 collections_plus(app, ui, Rect::from_min_max(r.min, pos2(r.right() - reserve, r.bottom())), vp);
@@ -250,17 +248,19 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
             }
             PanelId::Presets => {
                 let avail = ui.available_height();
-                let open = crate::panels::classic::is_open_with_key(app, crate::panels::presets::IN_COLUMN_KEY);
+                let open = crate::panels::classic::is_open(app, p);
                 // (its usual share; the grip under it makes it taller or shorter, remembered)
                 let usual = if avail.is_finite() { (avail * 0.5).clamp(200.0, 420.0) } else { 320.0 };
                 let (min, max) = (120.0, 4000.0);
-                let h = if open { crate::panels::pane_size::height(app, "presets", usual, min, max) } else { crate::panels::presets::HEADER_H };
-                ui.add_space(6.0);
+                let h = if open { crate::panels::pane_size::height(app, "presets", usual, min, max) } else { crate::panels::presets::header_h(ui) };
+                // (Classic: as close to its neighbours as every other panel)
+                let gap = if crate::look::dense(ui).is_some() { 6.0 } else { 0.0 };
+                ui.add_space(gap);
                 ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui, side, true));
                 if open {
                     crate::panels::pane_size::grip(app, ui, "presets", h, min, max);
                 } else {
-                    ui.add_space(6.0);
+                    ui.add_space(gap);
                 }
             }
             PanelId::Versions => {
@@ -274,10 +274,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                     tray(ui, |ui| versions_or_history(app, ui, "history", crate::panels::right::history_body));
                     tray_gap(ui);
                 }
-            }
-            PanelId::Sources => {
-                super::my_photos_title(app, ui);
-                super::my_photos(app, ui, ui.clip_rect().top());
             }
             #[cfg(not(target_arch = "wasm32"))]
             PanelId::Publish => crate::panels::publish::show(app, ui, side),
@@ -433,7 +429,7 @@ fn folders_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let tree = app.caches.folder_tree(&app.session.catalog);
     if tree.is_empty() && crate::look::dense(ui).is_some() {
         // a short quiet line instead of an empty tray
-        super::empty_hint(ui, crate::sidebar::SidebarSection::Folders);
+        super::folders_empty_hint(ui);
         return;
     }
     super::reveal_chosen(app, ui, &tree);
@@ -532,7 +528,7 @@ mod tests_look {
             classic.step();
         }
         assert_eq!(rect(&classic, "source:all").map(|r| r.height()), Some(super::super::ROW_HEIGHT), "Classic row is as before");
-        assert_eq!(rect(&classic, "classicPanel:catalog").map(|r| r.height()), Some(28.0), "Classic header is as before");
+        assert_eq!(rect(&classic, "classicPanel:catalog").map(|r| r.height()), Some(crate::panels::classic::head::HEIGHT), "Classic header");
     }
 
     #[test]
@@ -721,7 +717,7 @@ mod tests_look {
             if let Some(a) = h.app.session.active() {
                 let _ = a;
             }
-            crate::panels::classic::set_open_with_key(&mut h.app, crate::module::PanelId::Presets, crate::panels::presets::IN_COLUMN_KEY, false);
+            crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::Presets, false);
             for _ in 0..8 {
                 h.step();
             }

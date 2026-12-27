@@ -30,6 +30,7 @@ pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,15 +75,18 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_detail;
 mod export_fit;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
+mod export_zoom;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
+mod film_queue;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -146,6 +150,7 @@ pub mod print_ui;
 pub mod progress;
 mod quality_scan;
 pub mod rating;
+mod reach;
 pub mod read_originals;
 pub mod recheck;
 pub mod region;
@@ -160,7 +165,6 @@ mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
@@ -192,6 +196,7 @@ pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
 pub mod window_config;
+pub mod window_memory;
 pub mod window_place;
 
 #[cfg(test)]
@@ -267,7 +272,6 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
-#[cfg(test)]
 mod tests_context_menus;
 #[cfg(test)]
 mod tests_context_targets;
@@ -342,6 +346,8 @@ mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
+mod tests_example_machine;
+#[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
 mod tests_export_popup;
@@ -353,6 +359,8 @@ mod tests_export_preview_screen;
 mod tests_extend_keys;
 #[cfg(test)]
 mod tests_eye_blink;
+#[cfg(test)]
+mod tests_film_queue;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
@@ -393,6 +401,8 @@ mod tests_hdr_zoom_cache;
 mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
+#[cfg(test)]
+mod tests_histogram_header;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
@@ -436,8 +446,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -445,6 +453,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -532,15 +542,23 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_folds;
+#[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_order;
 #[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
+mod tests_panel_shown;
+#[cfg(test)]
 mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
@@ -668,6 +686,8 @@ mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_sync_renders;
 #[cfg(test)]
+mod tests_system_language;
+#[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
 mod tests_temp_slider;
@@ -713,6 +733,8 @@ mod tests_vignetting_calibration_ui;
 mod tests_wb_selector;
 #[cfg(test)]
 mod tests_window_config;
+#[cfg(test)]
+mod tests_window_menu;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
@@ -1263,6 +1285,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1349,6 +1373,8 @@ pub struct LccApp {
     pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// True while rendering a headless (CPU) screenshot: don't use GPU-only textures.
     headless_screenshotting: bool,
+    /// The plug-ins as they were when [`window_memory`] last looked for removed ones.
+    plugins_seen: Option<u64>,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
@@ -1484,6 +1510,8 @@ pub struct LccApp {
     /// What the loupe's look-ahead was made for last (photo, stepping back, catalog revision,
     /// edge), so it is worked out again only when one of them changes ([`panels::detail`]).
     pub(crate) look_ahead_made_for: Option<(lcc_catalog::PhotoId, bool, u64, usize)>,
+    /// The order the loupe's filmstrip gets its thumbnails in ([`film_queue`]).
+    pub(crate) film_queue: film_queue::FilmQueue,
     /// The frame ([`render::Renderer::frame`]) in which a cell on screen or the loupe last lacked
     /// its first picture ([`LccApp::pictures_missing`]).
     pub pictures_missing_pass: Option<u64>,
@@ -1653,6 +1681,8 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
+    /// Its zoom and pan ([`export_zoom`]).
+    pub(crate) export_zoom: export_zoom::Zoom,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1859,10 +1889,12 @@ impl LccApp {
         if self.sync_catchup_armed {
             self.sync_catchup_armed = false;
             self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+            self.renderer.sync_asked_settle();
         }
         for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
             let Some(id) = self.sync_catchup.pop_front() else { return };
             panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+            self.renderer.note_sync_asked(id);
         }
         if !self.sync_catchup.is_empty() {
             ctx.request_repaint();
@@ -1920,6 +1952,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -1965,6 +1998,7 @@ impl LccApp {
             missing_count_test_delay: None,
             shadow: None,
             headless_screenshotting: false,
+            plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
             user_events: vec![],
@@ -2020,6 +2054,7 @@ impl LccApp {
             thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
+            film_queue: film_queue::FilmQueue::default(),
             pictures_missing_pass: None,
             prep_at: None,
             prep_backward: false,
@@ -2099,6 +2134,7 @@ impl LccApp {
             hdr_display_sdr: false,
             export_preview_hdr: None,
             export_picture: Default::default(),
+            export_zoom: Default::default(),
             hdr_headroom: None,
             hdr_gamut: None,
             gpu_event_seen: 0,
@@ -2397,7 +2433,7 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
-            // a command that brought photos in without reading them (Add to My Photos, Import
+            // a command that brought photos in without reading them (Import
             // Alternatives): the background reader reads their originals now, not at the next launch
             if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
                 read_originals::wake(self);
@@ -2557,7 +2593,8 @@ impl LccApp {
                     && id == "catalog.backup"
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
@@ -2585,6 +2622,7 @@ impl LccApp {
                             command: "ml.captions.download".into(),
                             params: serde_json::json!({"acknowledged": true}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2603,6 +2641,7 @@ impl LccApp {
                             command: "app.settings".into(),
                             params: serde_json::json!({"section": "semanticSearch"}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2625,6 +2664,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "autoOrient"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2639,6 +2679,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "semanticSearch"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2859,7 +2900,8 @@ impl LccApp {
     pub fn toast_with_action(&mut self, ctx: &egui::Context, text: impl Into<String>, button: impl Into<String>, command: &str, params: Value) {
         let text = text.into();
         let until = ctx.input(|i| i.time) + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
-        self.ui.toast_action = Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until });
+        self.ui.toast_action =
+            Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until, users_go_back: false });
         ctx.request_repaint();
     }
 
@@ -3470,6 +3512,7 @@ impl LccApp {
         // the Export tab's picture goes with the tab
         if self.ui.module != module::ModuleId::Export {
             self.export_picture.forget();
+            self.export_zoom.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
@@ -3551,6 +3594,7 @@ impl LccApp {
             }
             self.perf.was_busy = busy;
             self.last_time = now;
+            self.surface.clock(now);
             self.lap(&mut lap, "logic.frameClock");
             self.drain_control(ctx);
             self.lap(&mut lap, "logic.control");
@@ -4328,6 +4372,7 @@ impl LccApp {
 
     /// Frame timings once layout is done (`t0`: when layout started).
     fn end_frame(&mut self, ctx: &egui::Context, t0: f64) {
+        film_queue::settle(self, ctx);
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4521,6 +4566,9 @@ impl LccApp {
             ctx.request_repaint();
             return;
         }
+        window_memory::take_over(&ctx, &mut self.ui);
+        window_memory::forget_removed_plugins(&mut self.ui.kept_windows, &mut self.plugins_seen);
+        window_memory::sync(&ctx, &mut self.ui.kept_windows);
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
@@ -4581,21 +4629,12 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
+        module::follow_undo(self);
         // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
-        let m = if importing && !touch {
-            panels::topbar::show(self, ui);
-            if module::edge_visible(self, module::Edge::Top) {
-                module::module_bar(self, ui);
-            }
-            module::get(self.ui.module)
-        } else if touch {
-            modern::edges(self, ui, &ctx)
-        } else {
-            shell::edges(self, ui, &ctx)
-        };
+        let m = if touch { modern::edges(self, ui, &ctx) } else { shell::edges(self, ui, &ctx) };
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {
@@ -4656,7 +4695,6 @@ impl LccApp {
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);

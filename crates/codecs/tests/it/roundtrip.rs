@@ -807,8 +807,10 @@ fn psd_composite() {
             assert_eq!(d.space.named, Some(NamedSpace::ProPhoto));
             let p = d.image.get(0, 0);
             assert!((p[0] - 1.0).abs() < 1e-5 && p[1].abs() < 1e-6 && p[2].abs() < 1e-6);
+            // stored 20; with alpha 64 the white matte comes off it (to black, as the document reader has it)
             let q = d.image.get(1, 1);
-            assert!((q[0] - Trc::Gamma(1.8).to_linear(20.0 / 255.0)).abs() < 1e-4);
+            let stored = if alpha { 0.0 } else { 20.0 };
+            assert!((q[0] - Trc::Gamma(1.8).to_linear(stored / 255.0)).abs() < 1e-4);
             if alpha {
                 assert!((d.alpha.as_ref().unwrap().get(2, 1) - 1.0).abs() < 1e-6);
             }

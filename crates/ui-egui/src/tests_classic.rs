@@ -131,8 +131,8 @@ fn library_panels_act_on_the_selection() {
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("Anna"));
 
     // Collections: the target collection shows under the tree; its × goes back to the Quick Collection
-    h.app.ui.toggle_sidebar_section("panel:catalog");
-    h.app.ui.toggle_sidebar_section("panel:folders");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Catalog);
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Folders);
     let album = run(&mut h, "album.create", json!({"name": "Keepers"}))["id"].as_u64().unwrap();
     assert!(has(&h, "collectionsTarget") && !has(&h, "collectionsTargetClear"));
     run(&mut h, "album.setTarget", json!({"id": album}));
@@ -293,8 +293,7 @@ fn presets_bottom(h: &Headless) -> f32 {
 }
 
 /// Develop's left column is its own Classic stack — Navigator, Catalog, Folders, Presets, Versions,
-/// History, Collections — drawn like Library's. Keywords stays in Library; upstream's My Photos sidebar is offered
-/// here as a panel of its own, hidden until it is asked for.
+/// History, Collections — drawn like Library's. Keywords, By Date and Favorites stay in Library.
 #[test]
 fn develop_column_is_its_own_classic_stack() {
     let mut h = develop_demo();
@@ -318,17 +317,9 @@ fn develop_column_is_its_own_classic_stack() {
         assert!(!has(&h, &format!("classicPanel:{p}")), "{p} belongs to Library");
     }
     assert!(!has(&h, "sidebarSection:keywords"), "Keywords stays in Library");
-    // upstream's My Photos sidebar: there once asked for, out of the way until then. It draws its
-    // own title row and sections (as the Navigator draws its own header), not a Classic header.
-    assert!(!has(&h, "sidebarTitle") && !has(&h, "sidebarSection:albums"));
-    run(&mut h, "panel.show", json!({"panel": "sources", "visible": true}));
-    assert!(!has(&h, "classicPanel:sources") && has(&h, "sidebarTitle") && has(&h, "sidebarSection:albums"));
-    run(&mut h, "panel.show", json!({"panel": "sources", "visible": false}));
-    assert!(!has(&h, "sidebarTitle") && !has(&h, "sidebarSection:albums"));
-
     // Issue #75: the Presets panel folds from its own Classic header, exactly as the panels below it do. Folded,
     // the panels below are that much higher up the column; the header and its buttons stay either way.
-    let open = |h: &Headless| classic::is_open_with_key(&h.app, crate::panels::presets::IN_COLUMN_KEY);
+    let open = |h: &Headless| classic::is_open(&h.app, crate::module::PanelId::Presets);
     let open_bottom = presets_bottom(&h);
     let versions_top = top(&h, "classicPanel:versions");
     click(&mut h, "classicPanel:presets");
@@ -358,25 +349,6 @@ fn develop_column_is_its_own_classic_stack() {
     }
     run(&mut h, "panel.versions", json!({}));
     assert_eq!(h.app.ui.right, RightPanel::Versions, "the shortcut still opens Versions");
-}
-
-/// A settings file written before Develop had its Classic column has never seen the My Photos
-/// panel that column offers: it starts hidden there, as for a fresh install, and what the file
-/// says about it from then on is kept.
-#[test]
-fn an_older_settings_file_keeps_the_my_photos_panel_hidden() {
-    let older = json!({
-        "leftPanel": true,
-        "hiddenPanels": [],
-        "layouts": {"develop": {"hidden": [], "order": []}},
-    });
-    let ui = serde_json::from_value::<crate::UiState>(older).unwrap().sanitized();
-    assert!(ui.hidden_panels.contains(&PanelId::Sources) && ui.develop_classic);
-    assert!(ui.layouts[&crate::module::ModuleId::Develop].hidden.contains(&PanelId::Sources), "the saved layout too");
-    // a file written since keeps whatever it says (here: shown on purpose)
-    let now = json!({"developClassic": true, "hiddenPanels": [], "layouts": {"develop": {"hidden": [], "order": []}}});
-    let ui = serde_json::from_value::<crate::UiState>(now).unwrap().sanitized();
-    assert!(ui.hidden_panels.is_empty() && ui.layouts[&crate::module::ModuleId::Develop].hidden.is_empty());
 }
 
 /// Issue #44: folded Classic panels (Library and Develop), folded edit sections and Solo Mode are
@@ -409,7 +381,7 @@ fn folded_panels_and_solo_mode_survive_a_restart() {
     click(&mut h, "module:develop");
     h.settle(SETTLE);
     assert!(!classic::is_open(&h.app, PanelId::Versions) && !has(&h, "button:versionCreate"), "Develop's folded panel stays folded");
-    assert!(h.app.ui.single_panel, "Solo Mode is back on in Develop");
+    assert!(h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN), "Solo Mode is back on in Develop");
     if let Some(s) = &section {
         assert!(!h.app.ui.section_open(s), "the folded edit section {s} stays folded");
     }

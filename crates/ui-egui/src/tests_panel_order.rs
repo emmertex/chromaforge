@@ -28,7 +28,7 @@ fn ordering_one_group_leaves_the_modules_other_groups_as_they_were() {
     assert_eq!(&edit[..2], ["effects", "light"], "{edit:?}");
 
     // and the other way round: the left column moves, the Edit sections stay
-    exec(&mut h, "panel.order", json!({"order": ["sources", "history"], "group": "develop.left"}));
+    exec(&mut h, "panel.order", json!({"order": ["collections", "history"], "group": "develop.left"}));
     assert_eq!(keys(&ordered_all(&h.app, DEVELOP_EDIT)), edit, "the Edit sections are untouched");
 }
 
@@ -40,7 +40,7 @@ fn ordering_a_group_in_one_module_leaves_the_other_modules_alone() {
     exec(&mut h, "panel.order", json!({"order": ["local", "catalog"], "group": "library.left"}));
     let (right, left) = (keys(&ordered_all(&h.app, LIBRARY_RIGHT)), keys(&ordered_all(&h.app, LIBRARY_LEFT)));
     exec(&mut h, "module.develop", json!({}));
-    exec(&mut h, "panel.order", json!({"order": ["sources", "navigator"], "group": "develop.left"}));
+    exec(&mut h, "panel.order", json!({"order": ["collections", "navigator"], "group": "develop.left"}));
     exec(&mut h, "module.library", json!({}));
     assert_eq!(keys(&ordered_all(&h.app, LIBRARY_RIGHT)), right, "Library's right column keeps its order");
     assert_eq!(keys(&ordered_all(&h.app, LIBRARY_LEFT)), left, "Library's left column keeps its order");
@@ -254,16 +254,19 @@ fn the_tool_strip_and_the_right_column_share_one_group() {
     assert_eq!(right[..2], ["masking", "crop"], "{right:?}");
 }
 
-/// A group named for a module not yet visited doesn't change the columns when that module is first entered.
+/// A group named for a module not yet visited doesn't change the columns when that module is first entered, and brings
+/// none of the panels hidden here along.
 #[test]
 fn ordering_a_group_of_an_unvisited_module_leaves_the_columns_as_they_are_on_entering_it() {
     let mut h = develop(session(), "eboda", false);
     exec(&mut h, "module.library", json!({}));
     h.app.ui.layouts.remove(&ModuleId::Map);
-    let (hidden, left, edge) = (h.app.ui.hidden_panels.clone(), h.app.ui.left_panel, h.app.ui.right_edge);
+    let (left, edge) = (h.app.ui.left_panel, h.app.ui.right_edge);
+    exec(&mut h, "panel.show", json!({"panel": "folders", "visible": false}));
     exec(&mut h, "panel.order", json!({"order": ["collections", "folders"], "group": "map.left"}));
     exec(&mut h, "module.switch", json!({"module": "map"}));
-    assert_eq!((h.app.ui.hidden_panels.clone(), h.app.ui.left_panel, h.app.ui.right_edge), (hidden, left, edge), "the columns keep their state");
+    assert_eq!((h.app.ui.left_panel, h.app.ui.right_edge), (left, edge), "the columns keep their state");
+    assert!(!h.app.ui.hidden_panels.contains(&PanelId::Folders), "Map shows its own Folders");
     assert_eq!(keys(&ordered_all(&h.app, crate::module::MAP_LEFT))[..2], ["collections", "folders"]);
 }
 

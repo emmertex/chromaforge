@@ -82,8 +82,19 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, room: f32) {
     rows.sort_by_cached_key(|(b, _)| lcc_catalog::names::name_key(crate::i18n::tr(b.label)));
 
     // (a long name wraps: the keys and the command's id beside it stay in view)
-    let name_max = (room - 340.0).max(160.0).min(room * 0.45);
-    let id_max = (room - name_max - 210.0).max(80.0);
+    // The key column is as wide as its longest key: "Ctrl+Alt+Shift+…" (Windows, Linux) is wider than the button's
+    // least width, and the name and id columns give up what it takes beyond that.
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let wider = rows
+        .iter()
+        .filter_map(|(_, sc)| sc.as_deref())
+        .map(|sc| ui.painter().layout_no_wrap(menu_text(sc, mac), font.clone(), t.text).size().x + pad - 110.0)
+        .fold(0.0_f32, f32::max);
+    let name_max = (room - 340.0 - wider).max(160.0).min(room * 0.45);
+    // (wider keys leave nothing to spare for the window's margins beside the list: those come off the id too)
+    let spare = if wider > 0.0 { wider + 40.0 } else { 0.0 };
+    let id_max = (room - name_max - 210.0 - spare).max(80.0);
     let h = crate::panels::dialogs::list_height(ui, 400.0);
     let h = if crate::dialog_frame::plain(ui) { (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(h) } else { h };
     egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, false]).id_salt("shortcuts-list").show(ui, |ui| {

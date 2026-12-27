@@ -1197,6 +1197,7 @@ impl Manager {
             }
             let (settings, damaged) = m.open_settings(&id);
             log.extend(damaged.into_iter().map(LogLine::host));
+            log.extend(p.manifest().advice.iter().cloned().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
             let mut installed = Installed {
                 plugin: Arc::new(p),
@@ -1256,6 +1257,73 @@ impl Manager {
             log::warn!("plug-ins: the signers pinned at start-up couldn't be saved to plugins.json: {e}");
         }
         Ok(m)
+    }
+
+    /// A catalog was restored: every plug-in's values for `library`'s photos numbered `from` and up are moved aside under
+    /// `tag`, since those numbers will be given to other photos. → how many photos' values moved, and what couldn't be
+    /// done. ([`Manager::bring_back_photo_data`].)
+    pub fn set_aside_photo_data(&mut self, library: &str, from: u64, tag: &str) -> (usize, Vec<String>) {
+        self.each_data_store(|store| store.set_aside(library, from, tag))
+    }
+
+    /// The restore under `tag` was undone: what it moved aside is `library`'s again.
+    pub fn bring_back_photo_data(&mut self, library: &str, tag: &str) -> (usize, Vec<String>) {
+        self.each_data_store(|store| store.bring_back(library, tag))
+    }
+
+    /// Change and save the data of every plug-in, loaded or not.
+    fn each_data_store(&mut self, change: impl Fn(&mut NamespaceStore) -> usize) -> (usize, Vec<String>) {
+        /// The most entries of the data folder looked at.
+        const MAX_DATA_FILES: usize = 4_096;
+        let (mut moved, mut failed) = (0, Vec::new());
+        let mut done: std::collections::BTreeSet<String> = Default::default();
+        for (id, p) in &mut self.plugins {
+            if p.busy.is_some() {
+                failed.push(format!("{id} is running, so its values were not changed"));
+                done.insert(format!("{id}.json"));
+            } else if let Some(store) = p.store.as_mut() {
+                done.insert(format!("{id}.json"));
+                moved += change(store);
+                if let Err(e) = store.save() {
+                    failed.push(format!("{id}: {e}"));
+                }
+            }
+        }
+        let Some(data) = self.dir.as_ref().map(|d| d.join("data")) else { return (moved, failed) };
+        let entries = match std::fs::read_dir(&data) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (moved, failed),
+            Err(e) => {
+                failed.push(format!("{}: {e}", data.display()));
+                return (moved, failed);
+            }
+        };
+        for (n, entry) in entries.enumerate() {
+            if n >= MAX_DATA_FILES {
+                failed.push(format!("{}: too many files to look through", data.display()));
+                break;
+            }
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    failed.push(format!("{}: {e}", data.display()));
+                    continue;
+                }
+            };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let is_data = name.strip_suffix(".json").is_some_and(crate::manifest::valid_id);
+            if !is_data || done.contains(&name) {
+                continue;
+            }
+            let saved = NamespaceStore::open(path).and_then(|mut store| {
+                moved += change(&mut store);
+                store.save()
+            });
+            if let Err(e) = saved {
+                failed.push(format!("{name}: {e}"));
+            }
+        }
+        (moved, failed)
     }
 
     /// What plug-in `id` was granted, for a module that isn't loaded (its entry is kept).
@@ -1686,7 +1754,8 @@ impl Manager {
                 let unknown = &i.plugin.manifest().unknown_fields;
                 let unknown = (!unknown.is_empty()).then(|| format!("unknown manifest fields: {}", unknown.join(", ")));
                 let ignored = i.plugin.manifest().dropped.iter().map(|d| format!("manifest value dropped: {d}")).collect::<Vec<_>>();
-                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored) {
+                let advice = i.plugin.manifest().advice.clone();
+                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored).chain(advice) {
                     i.push_log(line);
                 }
                 &*i
@@ -1885,6 +1954,7 @@ impl Manager {
             }
         }
         self.failed.remove(at);
+        crate::background::bump();
         Ok(())
     }
 
@@ -2264,6 +2334,11 @@ impl Manager {
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
         self.plugins.get(id)
+    }
+
+    /// Whether `id` is installed in some way: running, disabled, or with a module that is missing or didn't load.
+    pub fn knows(&self, id: &str) -> bool {
+        self.plugins.contains_key(id) || self.kept.contains_key(id) || self.failed.iter().any(|f| f.id == id)
     }
 
     /// Installed plug-ins, by id.
@@ -3259,5 +3334,27 @@ mod tests_hostile_reads {
         }
         let d = dir.to_path_buf();
         assert!(!lcc_testkit::within(10, move || load_state(&d, 1000).1).expect("a FIFO must not be opened"));
+    }
+}
+
+#[cfg(test)]
+mod photo_data_tests {
+    use super::*;
+
+    /// The data of a plug-in that isn't loaded is changed in its file; what can't be read is said, and the rest go on.
+    #[test]
+    fn the_data_of_every_plug_in_is_set_aside_loaded_or_not() {
+        let dir = lcc_testkit::TempDir::new("lcc-plugin-aside");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/a.json"), r#"{"format":2,"libraries":{"L":{"5":{"k":1}}}}"#).unwrap();
+        std::fs::write(dir.join("data/b.json"), "not json").unwrap();
+        std::fs::write(dir.join("data/notes.txt"), "left alone").unwrap();
+        let mut m = Manager::open(dir.path()).unwrap();
+        let (moved, failed) = m.set_aside_photo_data("L", 5, "t");
+        assert_eq!(moved, 1);
+        assert!(failed.len() == 1 && failed[0].starts_with("b.json"), "{failed:?}");
+        assert!(std::fs::read_to_string(dir.join("data/a.json")).unwrap().contains("L before-restore t"));
+        assert_eq!(m.bring_back_photo_data("L", "t").0, 1);
+        assert!(!std::fs::read_to_string(dir.join("data/a.json")).unwrap().contains("before-restore"));
     }
 }

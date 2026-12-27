@@ -156,7 +156,7 @@ fn v9_lrc_base_tone_per_channel() {
     .under_default_curve();
     let info = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
     let mut s = DevelopSettings::default();
-    assert_eq!(s.process.process(), Process::V17);
+    assert!(s.process.process() >= Process::V17);
     check("V9 base tone per channel", &src, &info, &s, &RenderRequest::fit(320, 240));
     for (ev, contrast) in [(-1.0, 0.0), (-3.0, 25.0), (1.5, -20.0)] {
         s.light.exposure = ev;

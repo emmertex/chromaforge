@@ -135,11 +135,48 @@ fn files_read_ahead_are_used_by_the_next_batches_each_read_once() {
     assert_eq!((n, read.len()), (9, 9), "each original read once: {read:?}");
 }
 
-/// Add to My Photos brings a browsed photo in without reading it (issue #2522: a browse may leave it
+/// The background task compares each sidecar with the catalog's values as the command does (the sidecar is read with
+/// the original, off the UI thread), and it writes no sidecar, with automatic writing on: what reading fills in (the
+/// camera here) is not an edit.
+#[test]
+fn the_background_task_compares_sidecars_and_writes_none() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-read-originals-sidecars-{}", std::process::id())));
+    let (mut app, ids) = app_with_unread_photos(&dir.0, 3);
+    let ctx = egui::Context::default();
+    let rating_in = |rating: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{rating}"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let rating = app.session.catalog.photo(ids[0]).unwrap().rating;
+    let files = dir.0.join("files");
+    std::fs::write(files.join("photo-0.xmp"), rating_in(rating)).unwrap();
+    std::fs::write(files.join("photo-1.xmp"), rating_in(rating + 1)).unwrap();
+    let before = (std::fs::read(files.join("photo-0.xmp")).unwrap(), std::fs::read(files.join("photo-1.xmp")).unwrap());
+    let real = app.session.media.file_probe.clone().expect("file access");
+    app.session.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = real(path)?;
+        info.meta.camera = "Fixture Camera".into();
+        Ok(info)
+    }));
+    app.session.xmp.auto_write = true;
+    crate::read_originals::tick(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
+    app.session.flush_sidecar_writes();
+    assert_eq!(app.session.catalog.photo(ids[0]).unwrap().meta.camera, "Fixture Camera", "the read filled in the camera");
+    assert_eq!(app.session.xmp_status(ids[0]), lcc_catalog::XmpStatus::InSync);
+    assert_eq!(app.session.xmp_status(ids[1]), lcc_catalog::XmpStatus::Conflict);
+    assert_eq!(app.session.xmp_status(ids[2]), lcc_catalog::XmpStatus::Unknown, "the offline original is not read, nor compared");
+    let after = (std::fs::read(files.join("photo-0.xmp")).unwrap(), std::fs::read(files.join("photo-1.xmp")).unwrap());
+    assert!(after == before, "no sidecar was written");
+    assert!(!files.join("photo-2.xmp").exists());
+}
+
+/// Import Alternatives brings a browsed frame in without reading it (issue #2522: a browse may leave it
 /// without hashes): the reply's `originalsToRead` wakes the reader, which reads it now, not at the
 /// next launch.
 #[test]
-fn add_to_my_photos_wakes_the_reader_for_a_photo_browsed_without_hashes() {
+fn importing_an_alternative_wakes_the_reader_for_a_frame_browsed_without_hashes() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-read-originals-add-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
     let card = dir.0.join("card");
@@ -147,9 +184,14 @@ fn add_to_my_photos_wakes_the_reader_for_a_photo_browsed_without_hashes() {
     let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
     let img = lcc_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 40, 255]);
     std::fs::write(card.join("c.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut other = img.clone();
+    other.data[0][1] = 200;
+    std::fs::write(card.join("o.png"), lcc_engine::export::encode_image(&other, &o).unwrap()).unwrap();
     let mut session = lcc_engine::Session::new().with_fs();
     session.open_library(dir.0.join("lib"), false).unwrap();
     session.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "add", "local": true})).unwrap();
+    session.execute("library.import", &json!({"paths": [card.join("o.png").to_string_lossy()]})).unwrap();
+    let original = session.catalog.photos().find(|p| !p.local).expect("the photo in the library").id;
     let p = session.catalog.photos().find(|p| p.local).expect("a browsed record").clone();
     // as a sparse read leaves a raw: no hashes
     session
@@ -173,7 +215,8 @@ fn add_to_my_photos_wakes_the_reader_for_a_photo_browsed_without_hashes() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.tasks.is_empty(), "a browsed record is not the reader's");
-    let r = app.run("photo.addToLibrary", json!({"ids": [p.id.0]})).unwrap();
+    app.run("photo.showAlternatives", json!({"id": original.0})).unwrap();
+    let r = app.run("photo.importAlternatives", json!({"ids": [p.id.0], "sameEdit": false})).unwrap();
     assert_eq!(r["originalsToRead"], 1, "{r}");
     assert!(!app.ui.originals.settled(), "the reply woke the reader");
     crate::read_originals::tick(&mut app);

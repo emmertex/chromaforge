@@ -10,7 +10,7 @@ pub fn header_buttons(app: &mut LccApp, ui: &mut egui::Ui, header: Rect, viewpor
     let can_create = app.services.pick_folder.is_some();
     let can_add = can_create || app.services.picker.is_some();
     let visible = header.left() + viewport.max.x;
-    let right = visible.min(header.right()) - 26.0;
+    let right = visible.min(header.right()) + 11.0 - super::classic::head::BUTTON;
     let classic = Rect::from_min_max(pos2(right - 30.0, header.top()), pos2(right, header.bottom()));
     let (area, side) = super::classic::key_area(ui, header, visible, 1, classic);
     let mut hdr = super::classic::key_layout(ui, area);
