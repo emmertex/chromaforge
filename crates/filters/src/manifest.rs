@@ -844,6 +844,59 @@ mod tests {
         assert!(with(r#","params":{"Encoding":{"type":"bool"},"encodings":{"type":"bool"}}"#).is_ok());
     }
 
+    /// The text limits are inclusive: at the limit is kept, one over is dropped or refused.
+    #[test]
+    fn section_shortcut_label_and_group_limits_hold_at_the_cap_and_one_over() {
+        let parse = |extra: &str| with(extra).unwrap();
+        let text = |n: usize| "é".repeat(n);
+        let params = r#","params":{"c":{"type":"choice","options":["a"]}}"#;
+        let section = |label: &str| parse(&format!(r#"{params},"sections":[{{"label":"{label}","params":["c"]}}]"#)).sections.len();
+        assert_eq!((section(&text(64)), section(&text(65))), (1, 0), "section label");
+
+        let names: Vec<String> = (0..=MAX_SECTIONS).map(|i| format!("p{i}")).collect();
+        let sections = |n: usize| {
+            let declared: Vec<String> = names.iter().map(|k| format!(r#""{k}":{{"type":"bool"}}"#)).collect();
+            let listed: Vec<String> = names.iter().take(n).map(|k| format!(r#"{{"label":"{k}","params":["{k}"]}}"#)).collect();
+            parse(&format!(r#","params":{{{}}},"sections":[{}]"#, declared.join(","), listed.join(","))).sections.len()
+        };
+        assert_eq!((sections(16), sections(17)), (16, 16), "sections");
+
+        let shortcut = |n: usize| parse(&format!(r#","shortcut":"{}""#, text(n))).shortcut.is_some();
+        assert_eq!((shortcut(32), shortcut(33)), (true, false), "shortcut");
+
+        let label = |n: usize| parse(&format!(r#","params":{{"c":{{"type":"bool","label":"{}"}}}}"#, text(n))).labels.len();
+        assert_eq!((label(64), label(65)), (1, 0), "label");
+
+        let group = |n: usize| parse(&format!(r#","params":{{"c":{{"type":"choice","options":["a"],"groups":["{}"]}}}}"#, text(n))).groups.len();
+        assert_eq!((group(64), group(65)), (1, 0), "group");
+
+        let header = |n: usize| {
+            let svg = format!("<svg>{}</svg>", "x".repeat(n - 11));
+            let m = parse(&format!(r#","header":"{svg}","icon":"{svg}""#));
+            (m.header.is_some(), m.icon.is_some())
+        };
+        assert_eq!((header(24 * 1024), header(24 * 1024 + 1)), ((true, true), (false, false)), "pictures");
+    }
+
+    #[test]
+    fn version_description_and_author_limits_hold_at_the_cap_and_one_over() {
+        for (field, max) in [("version", 32), ("description", 1024), ("author", 128)] {
+            let of = |n: usize| with(&format!(r#","{field}":"{}""#, "x".repeat(n)));
+            of(max).unwrap_or_else(|e| panic!("{field} of {max}: {e}"));
+            assert!(of(max + 1).is_err(), "{field} of {}", max + 1);
+        }
+    }
+
+    #[test]
+    fn ids_and_parameter_names_hold_at_64_and_not_65() {
+        let id = |n: usize| Manifest::parse(format!(r#"{{"id":"{}","name":"A","kind":"filter"}}"#, "a".repeat(n)).as_bytes());
+        id(64).expect("an id of 64");
+        assert!(id(65).is_err() && id(0).is_err());
+        let key = |n: usize| with(&format!(r#","params":{{"{}":{{"type":"bool"}}}}"#, "k".repeat(n)));
+        key(64).expect("a name of 64");
+        assert!(key(65).is_err() && key(0).is_err());
+    }
+
     fn with_name(name: &str) -> Result<Manifest> {
         Manifest::parse(json!({"id": "org.example.tone", "name": name, "kind": "filter"}).to_string().as_bytes())
     }
