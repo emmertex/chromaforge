@@ -3310,6 +3310,7 @@
   "Reset Sliders": "スライダーをリセット",
   "Reset Slideshow Settings": "スライドショーの設定をリセット",
   "Reset Trim": "トリミングをリセット",
+  "Reset Window Sizes and Positions": "ウィンドウのサイズと位置をリセット",
   "Reset removes every face region, name, recognition example, and decision across the catalog, then pauses the face scan.": "リセットすると、カタログ全体からすべての顔領域、名前、認識用サンプル、判定が削除され、その後顔スキャンが一時停止します。",
   "Reset the selected photos' edits": "選択した写真の編集をリセット",
   "Reset to Captions": "キャプションに戻す",
