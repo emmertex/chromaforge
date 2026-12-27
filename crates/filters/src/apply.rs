@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::manifest::ENCODING_PARAM;
-use crate::runtime::{Deadline, Filter, Limits};
+use crate::runtime::{Deadline, Filter, Limits, guarded_run};
 use crate::{Error, Result};
 
 const CH: usize = 3;
@@ -276,10 +276,7 @@ impl Filter {
         let pbytes = serde_json::to_vec(&Value::Object(base)).map_err(|e| Error::Params(e.to_string()))?;
         let cancels = [cancel];
         let deadline = Deadline::new(self.limits(), &cancels);
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.analyze_buffer(img, width, height, CH as u32, FORMAT_RGB32, &pbytes, &deadline)
-        }));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))?
+        guarded_run(|| self.analyze_buffer(img, width, height, CH as u32, FORMAT_RGB32, &pbytes, &deadline))
     }
 
     /// Runs the module's optional `pc_merge` on `analyses` (what its `pc_analyze` measured on several
@@ -299,8 +296,7 @@ impl Filter {
         let cancels = [cancel];
         let deadline = Deadline::new(self.limits(), &cancels);
         let count = u32::try_from(analyses.len()).map_err(|_| Error::Params("too many measurements".into()))?;
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.merge_buffer(&text, count, &pbytes, &deadline)));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))?
+        guarded_run(|| self.merge_buffer(&text, count, &pbytes, &deadline))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -331,10 +327,7 @@ impl Filter {
         let (Ok(iw32), Ok(ih32)) = (iw32, ih32) else {
             return Err(Error::Limit("band size".into()));
         };
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.filter_buffer(&mut data, iw32, ih32, CH as u32, FORMAT_RGB32, &pbytes, deadline)
-        }));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))??;
+        guarded_run(|| self.filter_buffer(&mut data, iw32, ih32, CH as u32, FORMAT_RGB32, &pbytes, deadline))?;
         // Keep the band (drop the overlap margins); non-finite samples keep the original.
         let bw = b.x1 - b.x0;
         let mut out = Vec::with_capacity(bw * (b.y1 - b.y0) * CH);

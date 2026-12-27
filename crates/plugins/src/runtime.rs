@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced};
+use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced, guarded};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasmi::{
@@ -257,6 +257,11 @@ fn wasm_err(e: wasmi::Error) -> Error {
     }
 }
 
+/// Runs `f`, which hands a module to the runtime: a panic there is an error like any other misbehaviour.
+fn guarded_run<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    guarded(f).unwrap_or_else(|_| Err(Error::Trap("the runtime panicked".into())))
+}
+
 fn memory_of(caller: &Caller<'_, Data>) -> std::result::Result<Memory, wasmi::Error> {
     caller.get_export("memory").and_then(Extern::into_memory).ok_or_else(|| wasmi::Error::new("module exports no memory"))
 }
@@ -272,12 +277,14 @@ impl Plugin {
     /// `lcc_manifest` returns, so an installed plug-in's section is always true. One with an author
     /// signature that doesn't hold up ([`Signature::Invalid`]) is refused, before anything runs.
     pub fn load(bytes: &[u8], limits: Limits) -> Result<Plugin> {
-        let (engine, module) = compile(bytes, &limits)?;
-        let signature = crate::signature::read(&module, bytes);
-        if let Signature::Invalid(why) = signature {
-            return Err(Error::Signature(why));
-        }
-        Plugin::load_compiled(bytes, limits, engine, module, signature)
+        guarded_run(|| {
+            let (engine, module) = compile(bytes, &limits)?;
+            let signature = crate::signature::read(&module, bytes);
+            if let Signature::Invalid(why) = signature {
+                return Err(Error::Signature(why));
+            }
+            Plugin::load_compiled(bytes, limits, engine, module, signature)
+        })
     }
 
     /// [`Plugin::load`] for a module [`compile`] has already validated, signed as `signature`
@@ -289,6 +296,8 @@ impl Plugin {
         let mut p = Plugin { manifest: placeholder_manifest(), engine, module, limits, size: bytes.len(), digest, signature, stamped };
         let deadline = Deadline::new(&p.limits);
         let mut live = p.instantiate()?;
+        #[cfg(test)]
+        tests_load_panic::maybe_panic();
         let version: TypedFunc<(), i32> = live.func("lcc_abi_version")?;
         let v = p.call(&mut live, &version, (), &deadline, None)?;
         if v != ABI_VERSION {
@@ -318,6 +327,10 @@ impl Plugin {
     /// `lcc_manifest`'s answer ([`ManifestSource::Export`]). Its author signature is read either
     /// way, an invalid one included (installing refuses it; inspecting says why).
     pub fn inspect(bytes: &[u8], limits: Limits, verify: bool) -> Result<Inspection> {
+        guarded_run(|| Plugin::inspect_unguarded(bytes, limits, verify))
+    }
+
+    fn inspect_unguarded(bytes: &[u8], limits: Limits, verify: bool) -> Result<Inspection> {
         let (engine, module) = compile(bytes, &limits)?;
         if !verify && let Some(section) = stamped_section(&module)? {
             check_exports(&module)?;
@@ -602,5 +615,42 @@ fn placeholder_manifest() -> Manifest {
         about: Default::default(),
         update_url: None,
         dropped: Vec::new(),
+    }
+}
+
+/// A stand-in for a bug in the runtime while a module loads.
+#[cfg(test)]
+mod tests_load_panic {
+    use super::*;
+
+    thread_local!(static PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    pub(super) fn maybe_panic() {
+        if PANIC.get() {
+            std::panic::panic_any("runtime bug");
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_runtime_while_loading_is_an_error() {
+        let manifest = r#"{"id":"a.b","name":"A"}"#;
+        let module = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (i64.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        ))
+        .unwrap();
+        Plugin::load(&module, Limits::default()).expect("loads");
+        PANIC.set(true);
+        let loaded = Plugin::load(&module, Limits::default()).map(|_| ());
+        let inspected = Plugin::inspect(&module, Limits::default(), true).map(|_| ());
+        PANIC.set(false);
+        for out in [loaded, inspected] {
+            assert!(matches!(&out, Err(Error::Trap(m)) if m.contains("panicked")), "{out:?}");
+        }
     }
 }

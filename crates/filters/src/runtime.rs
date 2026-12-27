@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced};
+use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced, guarded};
 use wasmi::{Engine, Instance, Linker, Memory, Module, Store, StoreLimits, TypedFunc, WasmParams, WasmResults};
 
 use crate::manifest::Manifest;
@@ -47,6 +47,11 @@ impl Default for Limits {
             wall_time_ms: 60_000,
         }
     }
+}
+
+/// Runs `f`, which hands a module to the runtime: a panic there is an error like any other misbehaviour.
+pub(crate) fn guarded_run<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    guarded(f).unwrap_or_else(|_| Err(Error::Trap("the runtime panicked".into())))
 }
 
 /// A loaded, validated filter. Cheap to share (`Arc`) and safe to run concurrently: every run gets
@@ -143,6 +148,10 @@ fn wasm_err(e: wasmi::Error) -> Error {
 impl Filter {
     /// Validates and loads a module: ABI version, manifest and required exports.
     pub fn load(bytes: &[u8], limits: Limits) -> Result<Filter> {
+        guarded_run(|| Filter::load_unguarded(bytes, limits))
+    }
+
+    fn load_unguarded(bytes: &[u8], limits: Limits) -> Result<Filter> {
         if bytes.len() > limits.max_module_bytes {
             return Err(Error::Module(format!("module is {} bytes (limit {})", bytes.len(), limits.max_module_bytes)));
         }
@@ -173,6 +182,8 @@ impl Filter {
         };
         let deadline = Deadline::new(&p.limits, &[]);
         let mut live = p.instantiate(&deadline)?;
+        #[cfg(test)]
+        tests_load_panic::maybe_panic();
         let version: TypedFunc<(), i32> = live.func("pc_abi_version")?;
         let v = p.call(&mut live, &version, (), p.limits.fuel_base, &deadline)?;
         if v != ABI_VERSION {
@@ -459,5 +470,39 @@ fn placeholder_manifest() -> Manifest {
         shortcut: None,
         analyze: crate::Analyze::Manual,
         analyze_params: Vec::new(),
+    }
+}
+
+/// A stand-in for a bug in the runtime while a module loads.
+#[cfg(test)]
+mod tests_load_panic {
+    use super::*;
+
+    thread_local!(static PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    pub(super) fn maybe_panic() {
+        if PANIC.get() {
+            std::panic::panic_any("runtime bug");
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_runtime_while_loading_is_an_error() {
+        let manifest = r#"{"id":"a.b","name":"A","kind":"filter"}"#;
+        let module = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        ))
+        .unwrap();
+        Filter::load(&module, Limits::default()).expect("loads");
+        PANIC.set(true);
+        let out = Filter::load(&module, Limits::default());
+        PANIC.set(false);
+        assert!(matches!(&out, Err(Error::Trap(m)) if m.contains("panicked")), "{out:?}");
     }
 }
