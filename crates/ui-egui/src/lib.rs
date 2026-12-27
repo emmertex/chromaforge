@@ -1341,6 +1341,8 @@ pub struct LccApp {
     pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// True while rendering a headless (CPU) screenshot: don't use GPU-only textures.
     headless_screenshotting: bool,
+    /// The plug-ins as they were when [`window_memory`] last looked for removed ones.
+    plugins_seen: Option<u64>,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
@@ -1954,6 +1956,7 @@ impl LccApp {
             missing_count_test_delay: None,
             shadow: None,
             headless_screenshotting: false,
+            plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
             user_events: vec![],
@@ -4441,6 +4444,7 @@ impl LccApp {
             return;
         }
         window_memory::take_over(&ctx, &mut self.ui);
+        window_memory::forget_removed_plugins(&mut self.ui.kept_windows, &mut self.plugins_seen);
         window_memory::sync(&ctx, &mut self.ui.kept_windows);
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
