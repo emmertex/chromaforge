@@ -7309,9 +7309,7 @@ mod tests {
         let inside = |i: usize| (48..80).contains(&(i % 128)) && (48..80).contains(&(i / 128));
         let red = [4.0, 0.2, 0.15];
         let img = Rgba8::from_fn(128, 128, |x, y| if inside(y * 128 + x) { [255, 232, 232, 255] } else { [128, 128, 128, 255] });
-        let samples = (0..128 * 128)
-            .flat_map(|i| if inside(i) { red } else { [0, 1, 2].map(|c| 0.2 + noise(i * 3 + c) as f32 / 255.0) })
-            .collect();
+        let samples = (0..128 * 128).flat_map(|i| if inside(i) { red } else { [0, 1, 2].map(|c| 0.2 + noise(i * 3 + c) as f32 / 255.0) }).collect();
         let deep = DeepImage { width: 128, height: 128, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples) };
         let free = ExportOptions { hdr: true, quality: 92, ..Default::default() };
         let limited = ExportOptions { limit_kb: Some(10_000), ..free.clone() };
