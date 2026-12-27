@@ -2775,8 +2775,6 @@
   "Only this area and the outline of what to fill are sent: not the whole photo, not its metadata.": "送信されるのはこの範囲と塗りつぶす部分の輪郭だけです。写真全体やメタデータは送信されません。",
   "Following a written prompt: adding or changing something, and understanding the whole scene.": "文章による指示に従うこと（何かを追加・変更する）と、シーン全体の理解。",
   "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).": "切り抜き全体を描き直すため細部が写真からずれることがあります。広い範囲は柔らかくなります（1 リクエスト最大 1536 px）。遅め（30〜60 秒）。",
-  "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.": "指示なしでの除去（Erase）と広い範囲。1 リクエスト最大 3072 px なので広い範囲もシャープ。速くて安価。",
-  "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.": "文章による指示への追従はやや弱め。アカウントでオフにしない限り、アップロードを学習に使います。",
   "Photographic realism: re-creating textures, extending a scene. Up to 2048 px per request.": "写真らしいリアルさ：質感の再現、シーンの拡張。1 リクエスト最大 2048 px。",
   "Its terms let it train on uploads, with no opt-out. Not for photos of children.": "利用規約上、アップロードを学習に使えます（オプトアウト不可）。子どもの写真には使えません。",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill と被写体除去を従量課金の 1 アカウントで。1 リクエスト最大 2048 px。",

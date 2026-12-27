@@ -485,6 +485,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place} : {token} n’est pas une variable ici et s’affiche tel quel",
   "{plugin} asks to: {permission}": "{plugin} demande à : {permission}",
   "{p} photos, {f} files": "{p} photos, {f} fichiers",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} n’est plus proposé : rien n’a été envoyé. Appuyez de nouveau pour remplir les bords avec {name}.",
   "{reveal}: {collection}": "{reveal} : {collection}",
   "{sel} selected": "{sel} sélectionnées",
   "{sent} sent, {got} received, {files} files": "{sent} envoyés, {got} reçus, {files} fichiers",

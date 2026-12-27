@@ -521,6 +521,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place}: {token} är ingen token här och visas som det skrevs",
   "{plugin} asks to: {permission}": "{plugin} vill: {permission}",
   "{p} photos, {f} files": "{p} foton, {f} filer",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} erbjuds inte längre, så inget skickades. Tryck igen för att fylla kanterna med {name}.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "{sel} markerade",
   "{sent} sent, {got} received, {files} files": "{sent} skickade, {got} mottagna, {files} filer",

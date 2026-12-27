@@ -2429,8 +2429,6 @@
   "Only this area and the outline of what to fill are sent: not the whole photo, not its metadata.": "Wysyłany jest tylko ten obszar i kontur tego, co wypełnić: nie całe zdjęcie ani jego metadane.",
   "Following a written prompt: adding or changing something, and understanding the whole scene.": "Wykonywanie pisemnego polecenia: dodanie lub zmiana czegoś oraz rozumienie całej sceny.",
   "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).": "Rysuje cały wycinek od nowa, więc szczegóły mogą odbiegać od zdjęcia; duże obszary wychodzą miękciej (najwyżej 1536 px na zapytanie); wolniej (30–60 sekund).",
-  "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.": "Usuwanie bez polecenia (Erase) i duże obszary: do 3072 px na zapytanie, więc duże obszary zostają ostrzejsze. Szybko i tanio.",
-  "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.": "Gorzej wykonuje pisemne polecenia. Używa przesłanych zdjęć do trenowania, chyba że wyłączysz to na koncie.",
   "Photographic realism: re-creating textures, extending a scene. Up to 2048 px per request.": "Fotograficzny realizm: odtwarzanie faktur, poszerzanie sceny. Do 2048 px na zapytanie.",
   "Its terms let it train on uploads, with no opt-out. Not for photos of children.": "Jego warunki pozwalają trenować na przesłanych zdjęciach, bez możliwości rezygnacji. Nie do zdjęć dzieci.",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill i usuwanie obiektów na jednym koncie z płatnością za użycie. Do 2048 px na zapytanie.",

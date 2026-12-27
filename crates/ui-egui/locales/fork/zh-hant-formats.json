@@ -493,6 +493,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place}：{token} 在此處不是標記，將依輸入原樣顯示",
   "{plugin} asks to: {permission}": "{plugin} 要求：{permission}",
   "{p} photos, {f} files": "{p} 張相片，{f} 個檔案",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} 已停止提供，因此未傳送任何內容。再按一次即可使用 {name} 填補邊緣。",
   "{reveal}: {collection}": "{reveal}：{collection}",
   "{sel} selected": "已選取 {sel} 張",
   "{sent} sent, {got} received, {files} files": "已傳送 {sent}，已接收 {got}，{files} 個檔案",

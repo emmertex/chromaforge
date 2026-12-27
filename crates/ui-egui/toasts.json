@@ -1550,6 +1550,10 @@
    "class": "guidance"
   },
   {
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast_error::Fill Edges failed: {e}",
    "class": "failure"
   },

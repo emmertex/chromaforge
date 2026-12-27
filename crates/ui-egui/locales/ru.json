@@ -2772,8 +2772,6 @@
   "Only this area and the outline of what to fill are sent: not the whole photo, not its metadata.": "Отправляются только эта область и контур того, что нужно заполнить: не всё фото и не его метаданные.",
   "Following a written prompt: adding or changing something, and understanding the whole scene.": "Следует письменному запросу: добавить или изменить что-то; понимает всю сцену.",
   "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).": "Перерисовывает весь фрагмент, поэтому детали могут отличаться от фото; большие области выходят мягче (не более 1536 px за запрос); медленнее (30–60 секунд).",
-  "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.": "Удаление без запроса (Erase) и большие области: до 3072 px за запрос, поэтому большие области остаются резче. Быстро и дёшево.",
-  "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.": "Хуже следует письменным запросам. Использует загрузки для обучения, если не отключить это в аккаунте.",
   "Photographic realism: re-creating textures, extending a scene. Up to 2048 px per request.": "Фотографический реализм: воссоздание текстур, расширение сцены. До 2048 px за запрос.",
   "Its terms let it train on uploads, with no opt-out. Not for photos of children.": "Условия разрешают обучение на загрузках без возможности отказа. Не для фото детей.",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill и удаление объектов через один аккаунт с оплатой по факту. До 2048 px за запрос.",

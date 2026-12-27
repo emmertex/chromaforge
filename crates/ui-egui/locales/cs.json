@@ -2547,8 +2547,6 @@
   "Only this area and the outline of what to fill are sent: not the whole photo, not its metadata.": "Odešle se jen tato oblast a obrys toho, co vyplnit: ne celá fotografie ani její metadata.",
   "Following a written prompt: adding or changing something, and understanding the whole scene.": "Řídí se psaným zadáním: přidá nebo změní něco a rozumí celé scéně.",
   "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).": "Překreslí celý výřez, takže detaily se mohou od fotografie odchýlit; velké oblasti vyjdou měkčí (nejvýš 1536 px na požadavek); pomalejší (30 až 60 sekund).",
-  "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.": "Odstraňování bez zadání (Erase) a velké oblasti: až 3072 px na požadavek, takže velké oblasti zůstanou ostřejší. Rychlé a levné.",
-  "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.": "Psaná zadání plní hůř. Nahrané snímky používá k trénování, pokud to ve svém účtu nevypnete.",
   "Photographic realism: re-creating textures, extending a scene. Up to 2048 px per request.": "Fotografická věrnost: obnovení textur, rozšíření scény. Až 2048 px na požadavek.",
   "Its terms let it train on uploads, with no opt-out. Not for photos of children.": "Podmínky mu dovolují trénovat na nahraných snímcích, bez možnosti odmítnutí. Ne pro fotografie dětí.",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill a odstraňování objektů přes jeden účet s platbou za použití. Až 2048 px na požadavek.",

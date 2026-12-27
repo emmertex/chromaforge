@@ -81,13 +81,6 @@ pub const ALL: [Provider; 4] = [Provider::Local, Provider::OpenAi, Provider::Bfl
 /// The online services (a key, a consent, a price).
 pub const SERVICES: [Provider; 3] = [Provider::OpenAi, Provider::Bfl, Provider::Fal];
 
-/// Services the app offered once, with what a caller who names one is told. Saved edits keep the name as a label on
-/// their patches; nothing turns it back into a provider.
-const RETIRED: [(&str, &str); 1] = [(
-    "stability",
-    "Stability AI is no longer offered: it retired the image endpoints the app used (10 December 2026). Choose another service; photos filled with it are unchanged.",
-)];
-
 impl Provider {
     pub fn from_id(id: &str) -> Option<Provider> {
         ALL.into_iter().find(|p| p.info().id == id)
@@ -99,8 +92,8 @@ impl Provider {
         if let Some(p) = Provider::from_id(id) {
             return Ok(p);
         }
-        if let Some((_, why)) = RETIRED.iter().find(|(gone, _)| *gone == id) {
-            return Err((*why).to_string());
+        if let Some(gone) = crate::retired(id) {
+            return Err(gone.why.to_string());
         }
         let ids: Vec<&str> = ALL.iter().map(|p| p.info().id).collect();
         Err(format!("unknown provider `{id}` (one of {})", ids.join(", ")))

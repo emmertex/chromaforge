@@ -35,6 +35,13 @@ use lcc_geom::Point;
 use lcc_pipeline::genpatch::{GenStore, PatchSource};
 use lcc_raster::{Plane, Rgb32f};
 
+/// Whether a saved choice names a service that is no longer offered.
+pub use lcc_genfill::retired;
+
+/// The store of the services' keys, for tests to point at a folder of their own.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+pub use lcc_genfill::cloud::keys::KeyStore;
+
 /// Name of the folder (in the library) the patches are kept in.
 pub const DIR: &str = lcc_catalog::library_files::GENFILL_DIR;
 /// Most variations one Generate makes.

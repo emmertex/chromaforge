@@ -854,6 +854,20 @@ pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
         );
         return;
     }
+    // A choice saved for a service that is no longer offered is not a choice of the one standing in for it: say which
+    // that is, and send on the next press.
+    if let Some(gone) = lcc_engine::genfill::retired(&app.ui.genfill_provider) {
+        app.toast(
+            ctx,
+            crate::i18n::tr_format!(
+                "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.",
+                retired = gone.name,
+                name = short_name(&provider)
+            ),
+        );
+        app.ui.genfill_provider = pid;
+        return;
+    }
     if let Err(e) = app.run("crop.fillEdges", json!({"mode": "generative", "provider": pid})) {
         app.toast_error(ctx, crate::i18n::tr_format!("Fill Edges failed: {e}", e = e));
     }
