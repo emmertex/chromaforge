@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 # reading the saved plug-in data as a plain file, up to a cap
 lcc-readcap = { workspace = true }
+# the sandbox and manifest checks shared with the pixel-filter host
+lcc-pluginkit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

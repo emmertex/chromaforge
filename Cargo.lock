@@ -5136,6 +5136,7 @@ dependencies = [
 name = "lcc-filters"
 version = "26.52.1"
 dependencies = [
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-testkit",
  "rayon",
@@ -5526,6 +5527,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcc-pluginkit"
+version = "26.52.1"
+dependencies = [
+ "wasmi",
+ "wat",
+]
+
+[[package]]
 name = "lcc-plugins"
 version = "26.52.1"
 dependencies = [
@@ -5534,6 +5543,7 @@ dependencies = [
  "lcc-fuzzkit",
  "lcc-net",
  "lcc-plugin-sdk",
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",

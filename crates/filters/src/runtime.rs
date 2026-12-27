@@ -6,19 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use wasmi::{
-    Config, EnforcedLimits, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, TypedResumableCall,
-    WasmParams, WasmResults,
-};
+use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced};
+use wasmi::{Engine, Instance, Linker, Memory, Module, Store, StoreLimits, TypedFunc, WasmParams, WasmResults};
 
 use crate::manifest::Manifest;
 use crate::{Error, Result};
 
 /// The filter ABI version this host implements (`pc_abi_version` must return it).
 pub const ABI_VERSION: i32 = 1;
-
-/// Fuel handed out per slice; between slices the host checks the deadline and the abort flag.
-const FUEL_SLICE: u64 = 20_000_000;
 
 /// Resource limits for running filters.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,15 +133,10 @@ pub(crate) struct Live {
 }
 
 fn wasm_err(e: wasmi::Error) -> Error {
-    use wasmi::errors::{ErrorKind, InstantiationError, MemoryError};
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) {
-        return Error::Limit("instruction budget".into());
-    }
-    match e.kind() {
-        ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(MemoryError::ResourceLimiterDeniedAllocation)) => {
-            Error::Limit("memory cap".into())
-        }
-        _ => Error::Trap(e.to_string()),
+    match sandbox::fault(&e) {
+        Fault::Fuel => Error::Limit("instruction budget".into()),
+        Fault::Memory => Error::Limit("memory cap".into()),
+        Fault::Trap(why) => Error::Trap(why),
     }
 }
 
@@ -159,12 +149,7 @@ impl Filter {
         if !bytes.starts_with(b"\0asm") {
             return Err(Error::Module("not a WebAssembly binary (missing \\0asm header)".into()));
         }
-        let mut config = Config::default();
-        config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(limits.max_recursion_depth.max(16));
-        // Translate every function now: lazy translation is charged to the first call that runs a
-        // function, and running out of fuel there cannot be resumed, so calls failed at a slice's end.
-        config.compilation_mode(wasmi::CompilationMode::Eager);
-        let engine = Engine::new(&config);
+        let engine = sandbox::engine(limits.max_recursion_depth);
         let module = Module::new(&engine, bytes).map_err(|e| Error::Module(e.to_string()))?;
         if let Some(imp) = module.imports().next() {
             return Err(Error::Abi(format!(
@@ -263,9 +248,7 @@ impl Filter {
 
     pub(crate) fn instantiate(&self, deadline: &Deadline<'_>) -> Result<Live> {
         deadline.check()?;
-        let limits =
-            StoreLimitsBuilder::new().memory_size(self.limits.max_memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build();
-        let mut store = Store::new(&self.engine, limits);
+        let mut store = Store::new(&self.engine, sandbox::store_limits(self.limits.max_memory_bytes));
         store.limiter(|l| l);
         // the start function (if any) runs on this fuel
         store.set_fuel(self.limits.fuel_base).map_err(wasm_err)?;
@@ -285,27 +268,12 @@ impl Filter {
         fuel: u64,
         deadline: &Deadline<'_>,
     ) -> Result<R> {
-        let mut left = fuel;
-        let give = left.min(FUEL_SLICE);
-        left -= give;
-        live.store.set_fuel(give).map_err(wasm_err)?;
-        let mut call = f.call_resumable(&mut live.store, params).map_err(wasm_err)?;
-        loop {
-            match call {
-                TypedResumableCall::Finished(r) => return Ok(r),
-                TypedResumableCall::HostTrap(_) => return Err(Error::Trap("unexpected host trap".into())),
-                TypedResumableCall::OutOfFuel(inv) => {
-                    let need = inv.required_fuel();
-                    if left == 0 || need > left {
-                        return Err(Error::Limit("instruction budget".into()));
-                    }
-                    deadline.check()?;
-                    let give = left.min(FUEL_SLICE.max(need));
-                    left -= give;
-                    live.store.set_fuel(give).map_err(wasm_err)?;
-                    call = inv.resume(&mut live.store).map_err(wasm_err)?;
-                }
-            }
+        let unexpected = |_: &mut Store<StoreLimits>, _| Err(Error::Trap("unexpected host trap".into()));
+        match call_sliced(&mut live.store, f, params, fuel, FUEL_SLICE, || deadline.check(), unexpected) {
+            Ok((r, _)) => Ok(r),
+            Err(Stop::Fuel) => Err(Error::Limit("instruction budget".into())),
+            Err(Stop::Wasm(e)) => Err(wasm_err(e)),
+            Err(Stop::Host(e)) => Err(e),
         }
     }
 
