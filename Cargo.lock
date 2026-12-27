@@ -4649,6 +4649,7 @@ dependencies = [
  "rayon",
  "rfd",
  "serde_json",
+ "sys-locale",
  "wayland-client",
  "wayland-protocols",
  "winit",
@@ -4717,6 +4718,7 @@ name = "lcc-camprof"
 version = "26.52.1"
 dependencies = [
  "lcc-color",
+ "lcc-geom",
  "lcc-raw",
 ]
 
@@ -4804,6 +4806,7 @@ dependencies = [
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-sysmem",
  "lcc-testkit",
@@ -4847,6 +4850,7 @@ dependencies = [
  "lcc-geom",
  "lcc-heif",
  "lcc-meta",
+ "lcc-psd",
  "lcc-raster",
  "lcc-testkit",
  "lcc-tiff",
@@ -4879,14 +4883,18 @@ version = "26.52.1"
 dependencies = [
  "lcc-brand",
  "lcc-camdb",
+ "lcc-camprof",
+ "lcc-catalog",
  "lcc-codecs",
  "lcc-color",
  "lcc-develop",
  "lcc-engine",
+ "lcc-fidelity",
  "lcc-meta",
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-testkit",
  "rayon",
@@ -9521,6 +9529,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

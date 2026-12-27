@@ -2,6 +2,10 @@
 
 use crate::container::Embedded;
 
+/// The signatures an image resource block may start with, as `lcc_psd::resources::SIGNATURES`
+/// (which this crate does not depend on; `lcc-codecs`' tests hold the readers to agreement).
+pub(crate) const RESOURCE_SIGNATURES: [[u8; 4]; 5] = [*b"8BIM", *b"MeSa", *b"AgHg", *b"PHUT", *b"DCSR"];
+
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -48,7 +52,8 @@ fn parse_resources(bytes: &[u8]) -> Option<Embedded> {
     let mut reader = Reader { bytes, offset: 0 };
     let (mut exif, mut xmp) = (None, None);
     while reader.offset < bytes.len() {
-        if reader.take(4)? != b"8BIM" {
+        let signature = reader.take(4)?;
+        if !RESOURCE_SIGNATURES.iter().any(|s| s == signature) {
             return None;
         }
         let id = reader.u16()?;

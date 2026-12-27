@@ -182,9 +182,23 @@ fn color_channel_count(mode: ColorMode) -> Result<usize> {
 
 /// One 8-bit sample matted against white at alpha `a`, back to straight colour (rounded, at most
 /// 255). At `a == 0` there is no colour to recover and the sample is kept.
-fn unmatte_u8(c: u8, a: u8) -> u8 {
+///
+/// Photoshop stores a transparent RGB merged image matted against white; this and its 16-bit and
+/// float forms are how every reader of that image takes the matte off.
+pub fn unmatte_u8(c: u8, a: u8) -> u8 {
     let a = u32::from(a);
     ((u32::from(c) + a).saturating_sub(255) * 255 + a / 2).checked_div(a).map_or(c, |straight| straight.min(255) as u8)
+}
+
+/// [`unmatte_u8`] for 16-bit samples.
+pub fn unmatte_u16(c: u16, a: u16) -> u16 {
+    let a = u64::from(a);
+    ((u64::from(c) + a).saturating_sub(65535) * 65535 + a / 2).checked_div(a).map_or(c, |straight| straight.min(65535) as u16)
+}
+
+/// [`unmatte_u8`] for float samples (1.0 is white), unclamped: values past 1 are kept.
+pub fn unmatte_f32(c: f32, a: f32) -> f32 {
+    if a > 0.0 { (c + a - 1.0) / a } else { c }
 }
 
 /// [`unmatte_u8`] of every sample, one row per alpha: `table[a][c]`. Built per call (64 KiB, a
@@ -195,10 +209,7 @@ fn unmatte_u8_table() -> Vec<[u8; 256]> {
 }
 
 fn unmatte_to_u8(color: &[u8], alpha: &[u8], depth: u16) -> Result<Vec<u8>> {
-    let convert = |c: f32, a: f32| {
-        let straight = if a > 0.0 { (c + a - 1.0) / a } else { c };
-        (straight.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
+    let convert = |c: f32, a: f32| (unmatte_f32(c, a).clamp(0.0, 1.0) * 255.0).round() as u8;
     Ok(match depth {
         16 => color
             .as_chunks::<2>()

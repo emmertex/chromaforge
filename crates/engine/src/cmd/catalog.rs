@@ -109,7 +109,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
 fn backup(s: &mut Session, p: &Value) -> Result<Value> {
     let root = str_param(p, "dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
     let out = s.backup_catalog(root.as_deref())?;
-    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": caches_left_out(&out)}))
+    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": caches_left_out(&out), "linkedLeftOut": linked_left_out(&out)}))
 }
 
 /// The library folder a restore command is about: `library` if given, else the open library's.
@@ -344,10 +344,20 @@ pub fn caches_left_out(folder: &Path) -> Option<lcc_catalog::manifest::CachesLef
     }
 }
 
+/// The user's own files the backup in `folder` says it does not hold because a link leads elsewhere.
+pub fn linked_left_out(folder: &Path) -> Vec<String> {
+    match lcc_catalog::manifest::read(folder) {
+        Ok(manifest) => manifest.map(|m| m.linked_left_out).unwrap_or_default(),
+        // ([`caches_left_out`] says why in the log)
+        Err(_) => Vec::new(),
+    }
+}
+
 fn backup_if_due(s: &mut Session, _: &Value) -> Result<Value> {
     let out = s.backup_catalog_if_due()?;
     let left = out.as_deref().and_then(caches_left_out);
-    Ok(json!({"backup": out.map(|o| o.display().to_string()), "cachesLeftOut": left}))
+    let linked = out.as_deref().map(linked_left_out).unwrap_or_default();
+    Ok(json!({"backup": out.map(|o| o.display().to_string()), "cachesLeftOut": left, "linkedLeftOut": linked}))
 }
 
 fn check(s: &mut Session, _: &Value) -> Result<Value> {
@@ -455,7 +465,7 @@ pub fn specs() -> Vec<CommandSpec> {
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it)", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}, linkedLeftOut: [name]} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it; linkedLeftOut: files of yours the backup does not hold because a link leads elsewhere)", on_disk, backup),
         cmd!(query "catalog.backups", "Backups of this Catalog", [], None, "{library?}: the backups a restore may take, newest first → {library, backups: [{path, name, kind: backup|beforeUpgrade, created, reason, catalogFormat, seq, nextPhoto, bytes, verified: has a manifest (checksummed), problem}]}", always, backups),
         cmd!(
             query "catalog.restore",
@@ -493,7 +503,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             restore_undo
         ),
-        cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null}", always, backup_if_due),
+        cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null, cachesLeftOut, linkedLeftOut}", always, backup_if_due),
         cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Catalog"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, unreadableRecords: records the catalog could not read when it was opened (they fail the test), inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
         cmd!(query "catalog.optimize", "Optimize Catalog Store", [], None, "{}: rewrite the store, rebuild indexes, compact → {bytesBefore, bytesAfter, ms}", on_disk, optimize),
         cmd!(

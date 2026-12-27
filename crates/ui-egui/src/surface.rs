@@ -79,7 +79,9 @@ pub struct SurfaceHost {
     subscribers: Vec<Subscriber>,
     last_photo: Option<PhotoId>,
 
-    gesture: Option<(PhotoId, String)>,
+    /// The [`lcc_engine::Interaction::serial`] of the step the current turn opened, and whether it was opened to move
+    /// every selected photo (Apply to Selected).
+    gesture: Option<(u64, bool)>,
 
     dirty_since: Option<f64>,
     loaded: bool,
@@ -179,6 +181,13 @@ impl SurfaceHost {
         self.now
     }
 
+    /// The time of the frame being run, set before anything of it takes a surface's input ([`tick`] comes after the
+    /// control channel): a window with nothing to draw runs no frames, and input stamped with the last one's time would
+    /// count the idle wait as a key held or a dial at rest.
+    pub fn clock(&mut self, now: f64) {
+        self.now = now;
+    }
+
     pub fn changed(&mut self) {
         self.runtime.settings_changed();
         self.dirty_since.get_or_insert(self.now);
@@ -206,14 +215,22 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
     let spec = ls::targets::target_spec(target)?;
     match spec.kind {
         TargetKind::Develop => {
-            let d = app.session.develop_of(app.session.active()?)?;
-            lcc_develop::controls::get(&d, target)
+            let id = app.session.active()?;
+            let d = app.session.develop_of(id)?;
+            // white balance as the panel shows it, which is where `develop.adjust` moves it from: on As Shot the stored
+            // numbers aren't the photo's
+            match target {
+                "wb.temp" => Some(crate::panels::edit::displayed_wb(app, id, &d).0),
+                "wb.tint" => Some(crate::panels::edit::displayed_wb(app, id, &d).1),
+                _ => lcc_develop::controls::get(&d, target),
+            }
         }
         TargetKind::Mask => {
             let field = ls::targets::mask_field(target)?;
 
-            let id = app.session.active_mask?;
-            let adjust = app.session.develop_of(app.session.active()?)?.masks.iter().find(|m| m.id == id)?.adjust;
+            app.session.active()?;
+            // as `mask.adjust` takes it: with no mask selected, what the next new mask starts with
+            let adjust = app.session.selected_mask_adjust().unwrap_or(app.session.mask_next);
             serde_json::to_value(adjust).ok()?.get(field)?.as_f64()
         }
         TargetKind::Ui => Some(match target {
@@ -288,15 +305,23 @@ fn label_of(target: &str) -> String {
 }
 
 fn ours(app: &LccApp) -> bool {
-    match (&app.surface.gesture, &app.session.interaction) {
-        (Some((photo, label)), Some(i)) => i.photo == *photo && i.label == *label,
-        _ => false,
-    }
+    matches!((app.surface.gesture, &app.session.interaction), (Some((serial, _)), Some(i)) if i.serial == serial)
+}
+
+/// Whether a mouse drag holds the engine's one interaction: a panel slider's, or a drag on the photo. Beginning another
+/// would end it and split its undo step, so what a surface moves is dropped until it is over.
+fn mouse_drag(app: &LccApp) -> bool {
+    app.ui.dragging_control.is_some() || (app.gesture.is_some() && app.session.interaction.is_some() && !ours(app))
+}
+
+/// Whether Apply to Selected is on for a value of this kind.
+fn moves_selection(app: &LccApp, kind: TargetKind) -> bool {
+    kind == TargetKind::Develop && app.surface.settings().apply_to_selected
 }
 
 fn begin(app: &mut LccApp, target: &str) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
-    if spec.kind == TargetKind::Ui {
+    if spec.kind == TargetKind::Ui || mouse_drag(app) {
         return;
     }
     let Some(photo) = app.session.active() else { return };
@@ -305,22 +330,18 @@ fn begin(app: &mut LccApp, target: &str) {
     // Apply to Selected moves each selected photo by the dial's step from its own value. Auto Sync
     // wins over it and needs no `ids`: the engine's live follow gives every selected photo the same
     // value as the one on screen, as a slider drag does
-    let ids: Vec<u64> = if spec.kind == TargetKind::Develop
-        && app.surface.settings().apply_to_selected
-        && !app.session.auto_sync
-        && app.session.selection.ids.len() > 1
-        && app.session.selection.ids.contains(&photo)
-    {
+    let together = moves_selection(app, spec.kind);
+    let ids: Vec<u64> = if together && !app.session.auto_sync && app.session.selection.ids.len() > 1 && app.session.selection.ids.contains(&photo) {
         app.session.selection.ids.iter().map(|x| x.0).collect()
     } else {
         Vec::new()
     };
     if app.run("develop.beginInteraction", json!({"label": label, "ids": ids})).is_ok() {
-        app.surface.gesture = Some((photo, label));
+        app.surface.gesture = app.session.interaction.as_ref().map(|i| (i.serial, together));
     }
 }
 
-fn end(app: &mut LccApp, _apply_to_selected: bool) {
+fn end(app: &mut LccApp) {
     if ours(app) {
         let _ = app.run("develop.endInteraction", json!({}));
     }
@@ -332,8 +353,15 @@ fn adjust(app: &mut LccApp, target: &str, delta: f64) {
     if !delta.is_finite() {
         return;
     }
-    if spec.kind != TargetKind::Ui && !ours(app) {
-        begin(app, target);
+    if spec.kind != TargetKind::Ui {
+        if mouse_drag(app) {
+            return;
+        }
+        // Apply to Selected switched in the middle of a turn: from here on it is a new step, opened the new way
+        let switched = app.surface.gesture.is_some_and(|(_, together)| together != moves_selection(app, spec.kind));
+        if !ours(app) || switched {
+            begin(app, target);
+        }
     }
     match spec.kind {
         TargetKind::Develop => {
@@ -374,9 +402,20 @@ fn set_position(app: &mut LccApp, control: &str, target: &str, position: f64) {
 
 fn reset(app: &mut LccApp, target: &str) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
+    if spec.kind != TargetKind::Ui && mouse_drag(app) {
+        return;
+    }
     match spec.kind {
         TargetKind::Develop => {
+            // with Apply to Selected the press goes where the turns go: every selected photo, in one step
+            let together = moves_selection(app, spec.kind);
+            if together {
+                begin(app, target);
+            }
             let _ = app.run("develop.resetControl", json!({"control": target}));
+            if together {
+                end(app);
+            }
         }
         TargetKind::Mask => {
             if let Some(field) = ls::targets::mask_field(target) {
@@ -399,7 +438,7 @@ pub fn run_effects(app: &mut LccApp, effects: Vec<Effect>) {
             Effect::Begin { target } => begin(app, &target),
             Effect::Adjust { target, delta } => adjust(app, &target, delta),
             Effect::Set { control, target, position } => set_position(app, &control, &target, position),
-            Effect::End { apply_to_selected, .. } => end(app, apply_to_selected),
+            Effect::End { .. } => end(app),
             Effect::Reset { target } => reset(app, &target),
             Effect::Changed { .. } => {}
             Effect::Save => {
@@ -555,8 +594,7 @@ pub fn layout(app: &LccApp, device: &'static ls::DeviceDef) -> ls::layout::Devic
 }
 
 pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
-    let now = ctx.input(|i| i.time);
-    app.surface.now = now;
+    let now = app.surface.now;
     app.surface.pixels_per_point = ctx.pixels_per_point();
     crate::surface_plugin::poll(app);
     if !app.surface.loaded {
@@ -577,7 +615,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let photo = app.session.active();
     if photo != app.surface.last_photo {
         app.surface.last_photo = photo;
-        let ends: Vec<Effect> = app.surface.runtime.interrupt().into_iter().filter(|e| !matches!(e, Effect::Adjust { .. })).collect();
+        // what was still on the way (a turn, a fader's position) was meant for the photo that was left: only end the turn
+        let ends: Vec<Effect> = app.surface.runtime.interrupt().into_iter().filter(|e| matches!(e, Effect::End { .. })).collect();
         run_effects(app, ends);
         app.surface.gesture = None;
     }
@@ -661,7 +700,10 @@ fn load(app: &mut LccApp) {
         }
     }
 
-    crate::surface_plugin::auto_setup(app);
+    // setting the plugin up changes settings, which saves them: not over a file that couldn't be read
+    if app.surface.load_error.is_none() {
+        crate::surface_plugin::auto_setup(app);
+    }
 }
 
 pub fn save(app: &mut LccApp) {
@@ -791,7 +833,11 @@ fn parse_events(p: &Value) -> Result<Vec<Ev>, String> {
                 let t = t.as_f64().filter(|t| t.is_finite()).ok_or("surface.input: `ticks` must be a number")?;
                 out.push(Ev::Act(entry.binding, Some(t.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)));
             } else if let Some(down) = e.get("press").and_then(Value::as_bool) {
-                out.push(if down { Ev::Act(entry.binding, None) } else { Ev::Input(ls::Input::Release { control: "action".into() }) });
+                out.push(if down {
+                    Ev::Act(entry.binding, None)
+                } else {
+                    Ev::Input(ls::Input::Release { control: ls::runtime::action_control(&entry.binding) })
+                });
             } else {
                 return Err("surface.input: an event needs `ticks` or `press`".into());
             }
@@ -878,7 +924,8 @@ fn pair(app: &mut LccApp, req: &ControlRequest) -> Outcome {
     match app.surface.pairing.ask(client, name, now) {
         Ok(r) => {
             let text = crate::i18n::tr_format!("{name} asks to control {app}: see Settings, Controls", name = r.name.clone());
-            app.ui.show_toast(crate::Toast::sticky(pairing_key(client), text));
+            // keyed by the id as it is kept (cleaned), which is what `clear_answered_pairings` compares with
+            app.ui.show_toast(crate::Toast::sticky(pairing_key(&r.client), text));
             ok(json!({"status": "pending", "request": r.request, "code": r.code}))
         }
         Err(e) => err(e),
@@ -1200,12 +1247,6 @@ pub fn loupedeck_profiles() -> Vec<(String, std::path::PathBuf)> {
     }
 }
 
-fn is_loupedeck(bytes: &[u8]) -> bool {
-    let json = if bytes.starts_with(b"PK") { ls::zip::read_member(bytes, "ProfileInfo.json").unwrap_or_default() } else { bytes.to_vec() };
-    let text = String::from_utf8_lossy(json.get(..json.len().min(8192)).unwrap_or_default());
-    text.contains("\"Loupedeck15\"") || text.contains("\"Loupedeck10\"")
-}
-
 fn import_loupedeck(app: &mut LccApp, s: &mut ls::SurfaceSettings, bytes: &[u8]) -> Result<Value, String> {
     let presets: Vec<(String, String)> = app.session.presets.iter().map(|p| (p.name.to_lowercase(), p.id.clone())).collect();
     let find = |name: &str| {
@@ -1213,6 +1254,11 @@ fn import_loupedeck(app: &mut LccApp, s: &mut ls::SurfaceSettings, bytes: &[u8])
         presets.iter().find(|(p, _)| *p == n).map(|(_, id)| id.clone())
     };
     let imported = ls::loupedeck::import(bytes, &find)?;
+    // its bindings replace the Loupedeck's: with none to put there, keep the ones there are
+    if imported.bindings.is_empty() {
+        app.surface.last_report = Some(imported.report);
+        return Err(crate::i18n::tr("Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.").to_string());
+    }
     for p in &mut s.profiles {
         p.base.retain(|c, _| !c.starts_with("ld."));
         p.base.extend(imported.bindings.clone());
@@ -1226,7 +1272,7 @@ fn import(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let bytes = read_file(path)?;
     let lower = path.to_ascii_lowercase();
     let mut s = app.surface.settings().clone();
-    let result = if is_loupedeck(&bytes) {
+    let result = if ls::loupedeck::is_profile(&bytes) {
         import_loupedeck(app, &mut s, &bytes)?
     } else if lower.ends_with(".lp5") {
         let (mut profile, report) = ls::tactilebridge::import_lp5(&bytes)?;
@@ -1238,7 +1284,14 @@ fn import(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         json!({"profile": name, "report": report})
     } else if lower.ends_with(".lcsurface") {
         let text = String::from_utf8_lossy(&bytes);
-        let mut profile: ls::Profile = serde_json::from_str(&text).map_err(|e| format!("{path}: not a surface layout file ({e})"))?;
+        let mut profile = ls::settings::layout_from_json(&text).map_err(|e| match e {
+            ls::settings::LayoutError::NotALayout(why) => {
+                crate::i18n::tr_format!("{path}: not a surface layout file ({why})", path = path, why = why)
+            }
+            ls::settings::LayoutError::Newer(format) => {
+                crate::i18n::tr_format!("{path}: from a newer version of {app} (layout format {format})", path = path, format = format)
+            }
+        })?;
         profile.name = unique_profile_name(&s, if profile.name.trim().is_empty() { "Imported" } else { &profile.name });
         let name = profile.name.clone();
         s.profiles.push(profile);
@@ -1270,7 +1323,7 @@ fn export(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let path = p.get("path").and_then(Value::as_str).ok_or("surface.export: give `path`")?;
     let name = p.get("profile").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.surface.settings().profile.clone());
     let profile = app.surface.settings().profiles.iter().find(|q| q.name == name).ok_or_else(|| format!("surface.export: no profile `{name}`"))?;
-    let text = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
+    let text = ls::settings::layout_to_json(profile).map_err(|e| e.to_string())?;
     match app.services.write.as_mut() {
         Some(w) => w(path, text.as_bytes())?,
         None => return Err("files can't be written here".into()),

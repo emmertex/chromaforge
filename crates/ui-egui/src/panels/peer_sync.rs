@@ -138,6 +138,14 @@ fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
     }
 }
 
+#[cfg(test)]
+impl PeerSyncUi {
+    /// What the Name field holds.
+    pub(crate) fn shown_name(&self) -> &str {
+        &self.name
+    }
+}
+
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     if !app.peer_sync.waker_set {
@@ -153,7 +161,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
     // Settings ▸ Sync ▸ Previews kept on this device (a lower size removes previews at once; unchanged, nothing)
     app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
-    if !app.peer_sync.started {
+    if !app.peer_sync.started && !app.example_machine {
         app.peer_sync.started = true;
         match app.session.execute("sync.start", &json!({})) {
             Ok(v) => {
@@ -284,7 +292,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         app.peer_sync.seen = now;
         if app.peer_sync.finding.is_none() {
             app.peer_sync.finding = Some(now);
-            if run(app, "find", "sync.find", json!({"on": true})).is_some() {
+            if !app.example_machine && run(app, "find", "sync.find", json!({"on": true})).is_some() {
                 app.peer_sync.polled = now;
             }
         }
@@ -296,7 +304,10 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
     }
-    let st = app.peer_sync.status.clone();
+    let mut st = app.peer_sync.status.clone();
+    if app.example_machine {
+        crate::example_machine::sync_status(Arc::make_mut(&mut st));
+    }
     if !app.peer_sync.name_loaded && !s(&st, "name").is_empty() {
         app.peer_sync.name = s(&st, "name").to_string();
         app.peer_sync.name_loaded = true;
@@ -325,7 +336,13 @@ fn previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         "A photo that holds only its thumbnail downloads its full preview once it has been on screen this long, or at once when you zoom in. Photos you swipe past are not downloaded.",
     );
     // (read off screen for the Settings search: nothing is counted then)
-    let kept = if crate::settings_search::off_screen(ui.ctx()) { None } else { app.session.sync_previews_kept() };
+    let kept = if app.example_machine {
+        Some(crate::example_machine::PREVIEWS_KEPT)
+    } else if crate::settings_search::off_screen(ui.ctx()) {
+        None
+    } else {
+        app.session.sync_previews_kept()
+    };
     super::settings::row(ui, t, "Previews kept on this device", |ui| {
         let size = |b: u64| super::settings::memory_size(b >> 20);
         let auto = match kept {
@@ -1225,6 +1242,24 @@ mod tests {
         assert_eq!(ui.address_text("aa", "desk:1"), "desk:123", "typing, nothing saved yet");
         assert_eq!(ui.address_text("aa", "100.64.0.7:4711"), "100.64.0.7:4711", "a pairing by address saved another");
         assert_eq!(ui.address_text("aa", ""), "", "removed elsewhere");
+    }
+
+    /// Only a picture's made-up computer hides this machine's addresses: a person sees their own.
+    #[test]
+    fn a_person_sees_the_addresses_of_their_own_computer() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        // as after a poll that found the service running, with nothing to poll or start again
+        app.peer_sync.status = Arc::new(json!({"name": "Desk", "available": true, "running": true, "addresses": ["10.1.2.3:4711"]}));
+        app.peer_sync.started = true;
+        app.peer_sync.finding = Some(0.0);
+        app.peer_sync.polled = f64::MAX;
+        app.run("app.settings", json!({"tab": "sync"})).unwrap();
+        let mut h = crate::headless::Headless::new(app, [1600.0, 1000.0], 1.0);
+        for _ in 0..3 {
+            h.step();
+        }
+        let text = h.painted_text().join("\n");
+        assert!(text.contains("10.1.2.3:4711") && !text.contains(crate::example_machine::ADDRESS), "{text}");
     }
 
     /// Typed address text belongs to a paired device only: an unpaired one's is dropped, the others keep theirs.

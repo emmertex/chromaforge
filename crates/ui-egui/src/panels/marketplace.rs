@@ -374,6 +374,10 @@ fn auto_notice(app: &mut LccApp, ctx: &egui::Context, r: &Value, updated: usize)
                 None => tr_format!("Updated {name} to version {version}", name = name, version = version),
             };
             app.toast_with_action(ctx, text, tr("Go Back"), "plugin.rollback", json!({"id": id}));
+            // the one button whose click is the user's own Go Back
+            if let Some(a) = app.ui.toast_action.as_mut() {
+                a.users_go_back = true;
+            }
         }
         (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
     }

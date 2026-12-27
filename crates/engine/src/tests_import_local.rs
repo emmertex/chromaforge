@@ -33,8 +33,7 @@ fn a_browsed_folder_imports_its_local_photos_and_skips_library_ones() {
     s.execute("library.browse", &json!({"path": other.to_string_lossy()})).unwrap();
     s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
     let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id).unwrap();
-    let b = id_of(&s, "b.png");
-    s.execute("photo.addToLibrary", &json!({"ids": [b.0]})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("b.png").to_string_lossy()]})).unwrap();
 
     let preview = s.execute("library.importPreview", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
     let candidates = preview["candidates"].as_array().unwrap();
@@ -91,8 +90,7 @@ fn browse_show_all_and_not_imported() {
     let mut s = Session::new().with_fs();
     s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
     let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id).unwrap();
-    let a = id_of(&s, "a.png");
-    s.execute("photo.addToLibrary", &json!({"ids": [a.0]})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("a.png").to_string_lossy()]})).unwrap();
 
     // everything on disk (the default): a.png is in the library, b.png isn't
     s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();

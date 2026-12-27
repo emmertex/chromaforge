@@ -301,11 +301,11 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     crate::widgets::register(ctx, "toast:action", shown.response.rect);
     if clicked {
         app.ui.toast_action = None;
-        // Go Back on an update notice is the user's click, as the same button on the plug-in's page is
+        // Go Back on the app's own update notice is the user's click, as the same button on the plug-in's page is. Any
+        // other button, a script's `plugin.rollback` one included, runs its command (the web build has no plug-in page).
         let done = match a.command.as_str() {
-            // (the web build has no plug-in page)
             #[cfg(not(target_arch = "wasm32"))]
-            "plugin.rollback" => plugins::go_back(app, &a.params),
+            "plugin.rollback" if a.users_go_back => plugins::go_back(app, &a.params),
             command => app.run(command, a.params.clone()).map(drop),
         };
         if let Err(e) = done {

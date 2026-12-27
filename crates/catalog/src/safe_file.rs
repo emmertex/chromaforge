@@ -362,7 +362,11 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     let real = replace_target(path)?;
     let path = real.as_path();
+    #[cfg(test)]
+    lcc_testkit::crash::step(path);
     let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(path);
     if let Err(e) = keep_mode(&tmp, path).and_then(|()| rename_into_place(&tmp, path)) {
         return Err(discard_temp(&tmp, e));
     }

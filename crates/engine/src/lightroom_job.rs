@@ -297,6 +297,7 @@ impl LightroomJob {
         let opts = ImportOptions {
             mode: ImportMode::Add,
             on_deleted: crate::import::OnDeleted::Skip,
+            import_held_companions: true,
             // a Capture One catalog holds the settings and metadata itself: no sidecar or embedded XMP reaches its photos
             ignore_xmp: crate::capture_one_catalog::is_capture_one(&path),
             ..ImportOptions::default()

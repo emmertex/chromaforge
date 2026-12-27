@@ -3,7 +3,8 @@ use lcc_raw::profile::HsvTable;
 
 pub const HUES: usize = 90;
 pub const SATS: usize = 30;
-/// Full weight when [`SUPPORT_REACH`] neighbours hold > [`SUPPORT_SHARE`] of total weight; fades to 0 otherwise.
+/// A cell keeps half its correction when the cells within [`SUPPORT_REACH`] of it hold [`SUPPORT_SHARE`] of the
+/// total weight, nearly all with much more, and none with nothing near it.
 const SUPPORT_REACH: usize = 2;
 const SUPPORT_SHARE: f64 = 0.002;
 
@@ -84,13 +85,28 @@ impl Splat {
         self.w.iter().sum()
     }
 
+    /// One illuminant's correction: `shared` (every sample's) where this splat has no support, and this splat's own
+    /// more, the more of the `total` weight it holds.
+    pub fn blend_with(&self, shared: &[[f64; 3]], total: f64, smooth: f64) -> Vec<[f64; 3]> {
+        let (own, support) = self.solve_supported(smooth);
+        let k = self.total() / (self.total() + 0.3 * total.max(1e-9));
+        // (`own` is already faded by its support, so the shared part it replaces is too)
+        shared.iter().zip(&own).zip(&support).map(|((s, o), keep)| std::array::from_fn(|i| s[i] + (o[i] - s[i] * keep) * k)).collect()
+    }
+
     /// Solve smooth correction grid (data + Laplacian `smooth` × mean weight + weak zero prior).
     pub fn solve(&self, smooth: f64) -> Vec<[f64; 3]> {
+        self.solve_supported(smooth).0
+    }
+
+    /// [`Splat::solve`] and how far each cell is supported by samples near it (1 fully, 0 not at all).
+    fn solve_supported(&self, smooth: f64) -> (Vec<[f64; 3]>, Vec<f64>) {
         let n = HUES * SATS;
         let total = self.total();
         let mut x = vec![[0.0; 3]; n];
+        let mut support = vec![0.0; n];
         if total.is_nan() || total <= 0.0 {
-            return x;
+            return (x, support);
         }
         let kappa = smooth * total / n as f64;
         let eps = 1e-3 * total / n as f64;
@@ -135,8 +151,11 @@ impl Splat {
             for v in p.iter_mut() {
                 *v *= keep;
             }
+            if let Some(s) = support.get_mut(k) {
+                *s = keep;
+            }
         }
-        x
+        (x, support)
     }
 }
 
@@ -189,5 +208,38 @@ mod tests {
         let stray = x[cell(270.0, 0.85)][0];
         assert!((dense - 10.0).abs() < 1.5, "dense oranges get {dense:.1}°, want about 10°");
         assert!(stray.abs() < 5.0, "an empty purple region turns {stray:.1}° from one sample");
+    }
+
+    #[test]
+    fn an_illuminant_without_samples_of_a_colour_takes_the_shared_correction() {
+        // a red (hue 0) turned by 6 degrees under one illuminant, a blue (hue 240) by -6 under the other
+        let red = ([0.5, 0.2, 0.2], [0.5, 0.23, 0.2]);
+        let blue = ([0.2, 0.2, 0.5], [0.23, 0.2, 0.5]);
+        let (mut shared, mut a) = (Splat::default(), Splat::default());
+        for _ in 0..100 {
+            a.add(red.0, red.0, red.1, 1.0);
+            shared.add(red.0, red.0, red.1, 1.0);
+            shared.add(blue.0, blue.0, blue.1, 1.0);
+        }
+        let cs = shared.solve(0.5);
+        let blended = a.blend_with(&cs, shared.total(), 0.5);
+        let at = |hue: f64| (hue / 360.0 * HUES as f64) as usize * SATS + (0.6 * (SATS - 1) as f64).round() as usize;
+        assert!(cs[at(240.0)][0].abs() > 3.0, "{:?}", cs[at(240.0)]);
+        assert_eq!(blended[at(240.0)], cs[at(240.0)]);
+        assert!(blended[at(0.0)][0] > 3.0, "{:?}", blended[at(0.0)]);
+    }
+
+    #[test]
+    fn hues_are_those_the_profile_table_is_applied_at() {
+        let shift = |h: f64| 10.0 * h.to_radians().sin();
+        let mut table = identity();
+        for (k, d) in table.data.iter_mut().enumerate() {
+            d[0] = shift((k / SATS) as f64 * 360.0 / HUES as f64) as f32;
+        }
+        for c in [[0.5, 0.2, 0.1], [0.2, 0.6, 0.3], [0.1, 0.3, 0.7], [0.6, 0.1, 0.5], [0.4, 0.5, 0.1]] {
+            let (h, ..) = hsv(c).unwrap();
+            let (got, ..) = hsv(table.apply(c)).unwrap();
+            assert!((wrap180(got - h) - shift(h)).abs() < 0.05, "{c:?}: hue {h}, moved {}", wrap180(got - h));
+        }
     }
 }

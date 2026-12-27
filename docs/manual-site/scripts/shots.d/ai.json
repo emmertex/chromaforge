@@ -30,6 +30,7 @@
  },
  {
   "name": "ai-mask-object",
+  "base": "ai-mask-types",
   "layouts": [
    "classic",
    "compact"
@@ -45,6 +46,7 @@
  },
  {
   "name": "ai-mask-people",
+  "base": "ai-mask-types",
   "layouts": [
    "classic",
    "compact"
@@ -60,6 +62,7 @@
  },
  {
   "name": "ai-mask-remembered",
+  "base": "ai-mask-types",
   "layouts": [
    "classic",
    "compact"
@@ -133,12 +136,6 @@
   "name": "ai-enhance",
   "steps": [
    {
-    "method": "ui.key",
-    "params": {
-     "key": "Escape"
-    }
-   },
-   {
     "method": "engine.execute",
     "params": {
      "command": "dialog.enhance",
@@ -155,12 +152,6 @@
   ],
   "steps": [
    {
-    "method": "ui.key",
-    "params": {
-     "key": "Escape"
-    }
-   },
-   {
     "method": "ui.clickWidget",
     "params": {
      "id": "icon:remove"
@@ -170,6 +161,7 @@
  },
  {
   "name": "ai-denoise-detail",
+  "base": "ai-mask-types",
   "layouts": [
    "classic",
    "compact"

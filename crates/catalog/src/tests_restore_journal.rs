@@ -19,6 +19,7 @@ fn journal(targets: Vec<Target>) -> RestoreJournal {
         backup: "/somewhere/backups/2026-12-14 100000".to_string(),
         direction: Direction::Forward,
         targets,
+        installing: false,
         restored: Some(Restored { seq: Some(5), next_photo: Some(9), next_photo_exact: true }),
     }
 }
@@ -197,7 +198,13 @@ fn a_journal_on_disk_that_is_hostile_is_unreadable_and_never_absent() {
     std::fs::write(&file, hostile).unwrap();
     assert!(matches!(rj::state(s.path()), JournalState::Unreadable(_)), "a path out of the folder");
 
-    std::fs::write(&file, vec![b' '; (16 << 20) + 1]).unwrap();
+    // (a good journal padded with space, which is still one: only the cap refuses it)
+    let mut padded = good.clone();
+    padded.resize(16 << 20, b' ');
+    std::fs::write(&file, &padded).unwrap();
+    assert_eq!(rj::state(s.path()), JournalState::Present(Direction::Forward), "at the cap");
+    padded.push(b' ');
+    std::fs::write(&file, &padded).unwrap();
     assert!(matches!(rj::state(s.path()), JournalState::Unreadable(_)), "over the cap");
 
     std::fs::remove_file(&file).unwrap();
@@ -207,8 +214,10 @@ fn a_journal_on_disk_that_is_hostile_is_unreadable_and_never_absent() {
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("/dev/zero", &file).unwrap();
-        assert!(matches!(rj::state(s.path()), JournalState::Unreadable(_)), "a link to an endless source");
+        let elsewhere = s.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, &good).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert!(matches!(rj::state(s.path()), JournalState::Unreadable(_)), "a link, even to a good journal");
         std::fs::remove_file(&file).unwrap();
     }
     std::fs::write(&file, &good).unwrap();
@@ -223,4 +232,73 @@ fn a_journal_names_only_paths_so_there_is_no_from_and_to_to_point_out_of_the_fol
     assert_eq!(j.staged_dir(lib), lib.join(".restore-2026-12-15 120000.staged"));
     assert_eq!(j.aside_dir(lib), lib.join("before-restore 2026-12-15 120000"));
     assert_eq!(j.abandoned_dir(lib), lib.join("restore-abandoned-2026-12-15 120000"));
+}
+
+/// Each limit at its edge: the last that passes and the first that does not.
+#[test]
+fn each_limit_of_a_journal_holds_at_its_edge() {
+    let passes = |path: String| rj::valid_path(&path).is_ok();
+    // depth: eight parts
+    assert!(passes(format!("genfill{}", "/a".repeat(7))));
+    assert!(!passes(format!("genfill{}", "/a".repeat(8))));
+    // a part: 255 bytes
+    assert!(passes(format!("genfill/{}", "a".repeat(255))));
+    assert!(!passes(format!("genfill/{}", "a".repeat(256))));
+    // the whole: 1024 bytes, in parts each short enough
+    let long = |last: usize| format!("genfill/{0}/{0}/{0}/{0}/{1}", "a".repeat(200), "b".repeat(last));
+    assert_eq!(long(212).len(), 1024);
+    assert!(passes(long(212)));
+    assert!(!passes(long(213)));
+    // the backup's path
+    let backup = |n: usize| RestoreJournal { backup: "x".repeat(n), ..journal(vec![]) }.validate().is_ok();
+    assert!(backup(4096) && !backup(4097));
+    // the number of paths
+    let many = |n: usize| journal((0..n).map(|i| target(&format!("genfill/{i}"), Kind::Replace)).collect()).validate().is_ok();
+    assert!(many(rj::MAX_TARGETS));
+    // the format: this one and the ones before it (pinned: there is none before 1)
+    let format = |f: u32| RestoreJournal { format: f, ..journal(vec![]) }.validate().is_ok();
+    assert!(format(0) && format(FORMAT) && !format(FORMAT + 1));
+    // written and read back: a journal that fits is one the reader takes
+    let sized = |backup: usize| RestoreJournal { backup: "x".repeat(backup), ..journal(vec![]) };
+    assert!(rj::fits(&sized(10)));
+}
+
+/// A field this build always writes is not guessed when it is missing, and a name of the evidence or secrets of a library
+/// is never moved.
+#[test]
+fn a_journal_that_leaves_a_field_out_is_refused_and_evidence_is_not_moved() {
+    let s = Scratch::new("rj-fields");
+    let good = serde_json::to_value(journal(vec![target("people.json", Kind::Replace)])).unwrap();
+    for field in ["folder", "bytes", "files", "original", "kind", "path"] {
+        let mut cut = good.clone();
+        cut["targets"][0].as_object_mut().unwrap().remove(field);
+        std::fs::write(s.path().join(JOURNAL_FILE), cut.to_string()).unwrap();
+        assert!(matches!(rj::state(s.path()), JournalState::Unreadable(_)), "{field}");
+    }
+    assert!(rj::valid_path("prefs.json.corrupt-1").is_err());
+}
+
+/// A record of a restore that is over does not keep the library shut, whatever else this version makes of it; a newer
+/// format is named as that.
+#[test]
+fn a_finished_record_this_version_cannot_act_on_does_not_block_and_a_newer_one_is_named() {
+    let s = Scratch::new("rj-newer");
+    let file = s.path().join(JOURNAL_FILE);
+    let edit = |direction: Direction, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut j = serde_json::to_value(RestoreJournal { direction, ..journal(vec![target("people.json", Kind::Replace)]) }).unwrap();
+        change(&mut j);
+        std::fs::write(&file, j.to_string()).unwrap();
+    };
+    for direction in [Direction::Committed, Direction::RolledBack, Direction::Forward, Direction::RollingBack] {
+        edit(direction, &|j| j["targets"][0]["path"] = "a-name-of-a-later-version".into());
+        assert!(rj::read(s.path()).is_err(), "never acted on");
+        assert_eq!(rj::unfinished(s.path()), direction.blocks_open(), "{direction:?}");
+        assert_eq!(crate::restore_apply::pending_restore(s.path()).is_err(), direction.blocks_open(), "{direction:?}");
+    }
+    edit(Direction::Forward, &|j| {
+        j["format"] = 2.into();
+        j["direction"] = "sideways".into();
+    });
+    let why = rj::read(s.path()).unwrap_err();
+    assert!(why.contains("journal format 2"), "{why}");
 }

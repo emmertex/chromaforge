@@ -2,11 +2,12 @@
 //! (longitude/latitude map) and photographed by pinhole cameras with known rotations and focal
 //! length. The stitch must recover the geometry and reproduce the environment without seams.
 
-use lcc_merge::frame::Frame;
+use lcc_merge::frame::{Frame, FrameColor};
 use lcc_merge::linalg::{self, M3};
 use lcc_merge::no_progress;
-use lcc_merge::pano::{PanoOptions, Projection, stitch};
+use lcc_merge::pano::{OutputLimits, PanoOptions, Projection, stitch, stitch_within_limits};
 use lcc_raster::Rgb32f;
+use lcc_raw::Opcode;
 
 const THETA: f64 = 200.0; // degrees of longitude covered by the environment map
 const PHI: f64 = 70.0;
@@ -141,7 +142,7 @@ fn check(res: &lcc_merge::pano::PanoResult, rs: &[M3], e: &Rgb32f, f: f64) -> (f
         errs.push(er);
         emap.data[k] = [er * 5.0, 1.0 - er * 5.0, 0.0];
     }
-    if let Ok(dir) = std::env::var("LC_MERGE_DUMP") {
+    if let Some(dir) = lcc_brand::env("MERGE_DUMP") {
         let tag = format!("{:?}-{}", res.projection, w);
         ppm(&format!("{dir}/{tag}.ppm"), &res.image);
         ppm(&format!("{dir}/{tag}-err.ppm"), &emap);
@@ -328,4 +329,120 @@ fn a_hostile_exif_focal_length_is_ignored() {
         assert!(res.native_megapixels.is_finite() && res.focal.is_finite(), "{bad}: {} MP, focal {}", res.native_megapixels, res.focal);
         assert_eq!((res.image.width, res.image.height), (plain.image.width, plain.image.height), "{bad} is no focal length");
     }
+}
+
+/// Three overlapping shots of the environment, a little pitched so the canvas has empty corners.
+fn three_frames() -> Vec<Frame> {
+    let e = env();
+    [(-18.0, 1.5), (0.0, -1.5), (18.0, 1.5)].iter().map(|&(yaw, pitch)| shoot(&e, &rot(yaw, pitch, 0.0), 800.0, 640, 480, 1.0)).collect()
+}
+
+/// Fill Edges leaves nothing to crop: a crop found on the coverage before filling would cut off exactly what was filled.
+#[test]
+fn filled_edges_are_not_cropped_away() {
+    let base = PanoOptions { projection: Projection::Cylindrical, auto_crop: true, ..Default::default() };
+    let cropped = stitch(three_frames(), &base, &no_progress).unwrap();
+    assert!(cropped.crop.is_some_and(|c| c[3] < 1.0), "without Fill Edges the empty corners are cropped: {:?}", cropped.crop);
+    let filled = stitch(three_frames(), &PanoOptions { fill_edges: true, ..base }, &no_progress).unwrap();
+    assert_eq!(filled.crop, None);
+    assert!(filled.image.data.iter().all(|p| p[1] > 0.0), "every pixel of the filled canvas has a colour");
+}
+
+/// Exposures further apart than any camera records come from damaged EXIF: a gain of 2^1000 is a garbage panorama
+/// reported as a success. One that is not a number is no exposure.
+#[test]
+fn damaged_exposure_data_is_refused_or_ignored() {
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    let with = |a: f64, b: f64| {
+        let mut fs = three_frames();
+        fs[0].exposure = Some(a);
+        fs[1].exposure = Some(b);
+        stitch(fs, &opts, &no_progress)
+    };
+    for bad in [1000.0, -1000.0] {
+        let err = with(0.0, bad).map(|r| r.gains).unwrap_err();
+        assert!(err.to_string().contains("exposure"), "{bad}: {err}");
+    }
+    let r = with(0.0, f64::NAN).unwrap();
+    assert!(r.gains.iter().all(|g| g.is_finite() && *g > 0.0), "{:?}", r.gains);
+    assert!(r.image.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+}
+
+/// Camera RGB and linear RGB (a raw among JPEGs) are not one colour space: blended and tagged with one frame's colour they
+/// would be wrong everywhere the others are.
+#[test]
+fn frames_of_different_colour_are_refused() {
+    let mut fs = three_frames();
+    fs[1].color = FrameColor::Camera(Box::default());
+    let err = stitch(fs, &PanoOptions::default(), &no_progress).unwrap_err();
+    assert!(err.to_string().contains("colour"), "{err}");
+    let mut fs = three_frames();
+    if let FrameColor::Linear { to_xyz_d50 } = &mut fs[2].color {
+        to_xyz_d50.0[0][0] += 0.1;
+    }
+    assert!(stitch(fs, &PanoOptions::default(), &no_progress).is_err(), "other primaries");
+}
+
+/// A frame whose file declares opcodes that could not be read would give a panorama silently lacking them.
+#[test]
+fn a_frame_with_unread_opcodes_is_refused() {
+    let mut fs = three_frames();
+    fs[2].unread_opcodes = 3;
+    let err = stitch(fs, &PanoOptions::default(), &no_progress).unwrap_err();
+    assert_eq!(err, lcc_merge::MergeError::OpcodesUnread(3));
+}
+
+/// A size limit is a limit: the canvas is the scaled bounds plus a border pixel, which must not push it past.
+#[test]
+fn a_panorama_never_exceeds_the_megapixels_asked() {
+    for mp in [0.2, 0.31, 0.42, 0.57] {
+        let r = stitch(three_frames(), &PanoOptions { projection: Projection::Cylindrical, max_megapixels: mp, ..Default::default() }, &no_progress)
+            .unwrap();
+        let n = r.image.width * r.image.height;
+        assert!(n as f64 <= mp * 1e6 && n as f64 > 0.95 * mp * 1e6, "{mp} MP asked, {} × {}", r.image.width, r.image.height);
+    }
+}
+
+/// A raw's lens corrections are applied to each photo before it is stitched, in the unturned pixels they were written
+/// for: the stitched picture has no other way to get them.
+#[test]
+fn lens_corrections_are_applied_before_stitching() {
+    use lcc_geom::Orientation;
+    let lens = [Opcode::FixVignetteRadial { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: [0.45, 0.5], header: Default::default() }];
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    // stored upside down, as a camera held that way records it
+    let stored = || -> Vec<Frame> {
+        let mut frames = three_frames();
+        for f in &mut frames {
+            f.image = f.image.oriented(Orientation::Rotate180);
+            f.orientation = Orientation::Rotate180;
+        }
+        frames
+    };
+    let mut carried = stored();
+    let mut applied = stored();
+    for (c, a) in carried.iter_mut().zip(&mut applied) {
+        c.lens = lens.to_vec();
+        lcc_raw::opcodes::apply_list3(&lens, &mut a.image).unwrap();
+        a.orient();
+    }
+    let got = stitch(carried, &opts, &no_progress).unwrap();
+    let want = stitch(applied, &opts, &no_progress).unwrap();
+    assert!(got.image == want.image, "the corrections were not applied");
+}
+
+/// Tiles hold every pixel a photo covers on the canvas, so photos that overlap much cost more memory than the canvas
+/// alone says: the canvas shrinks until both fit.
+#[test]
+fn a_panorama_keeps_within_the_tile_pixels_given() {
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    let limited = |tile_pixels: usize| {
+        let limits = OutputLimits { pixels: usize::MAX, tile_pixels };
+        stitch_within_limits(three_frames(), &opts, limits, &no_progress).map(|r| r.image.width * r.image.height)
+    };
+    let full = limited(usize::MAX).unwrap();
+    // three 640×480 photos are about 920 000 tile pixels at their own scale
+    let small = limited(300_000).unwrap();
+    assert!(small < full / 2 && small > full / 8, "{small} of {full}");
+    assert!(limited(100).is_err(), "no panorama fits");
 }

@@ -138,8 +138,6 @@ impl EdgeFlags {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PanelId {
-    Sources,
-
     Presets,
     Edit,
     Crop,
@@ -274,8 +272,7 @@ impl PanelId {
             PanelId::Activity => RightPanel::Activity,
             PanelId::Keywords => RightPanel::Keywords,
             PanelId::Info => RightPanel::Info,
-            PanelId::Sources
-            | PanelId::Presets
+            PanelId::Presets
             | PanelId::History
             | PanelId::Navigator
             | PanelId::Catalog
@@ -361,6 +358,13 @@ impl PanelId {
     }
 }
 
+/// A saved list of panels, without the names this version has no panel for (an older or newer version's), so one such
+/// name never makes the whole settings file unreadable.
+pub(crate) fn lenient_panels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PanelId>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().and_then(PanelId::parse)).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModuleLayout {
@@ -378,8 +382,10 @@ pub struct ModuleLayout {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
 
+    #[serde(deserialize_with = "lenient_panels")]
     pub order: Vec<PanelId>,
 
+    #[serde(deserialize_with = "lenient_panels")]
     pub hidden: Vec<PanelId>,
 
     pub view: Option<ViewMode>,
@@ -636,16 +642,8 @@ pub const MAP_RIGHT: &[PanelId] =
     &[PanelId::MapStyle, PanelId::MapMetadata, PanelId::MapLocations, PanelId::MapTrack, PanelId::MapGeocode, PanelId::MapResults];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
-pub const DEVELOP_LEFT: &[PanelId] = &[
-    PanelId::Navigator,
-    PanelId::Catalog,
-    PanelId::Folders,
-    PanelId::Presets,
-    PanelId::Versions,
-    PanelId::History,
-    PanelId::Collections,
-    PanelId::Sources,
-];
+pub const DEVELOP_LEFT: &[PanelId] =
+    &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
 pub const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
 /// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
 /// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
@@ -1000,7 +998,7 @@ pub fn show_edit_for_section(app: &mut LccApp) -> bool {
     true
 }
 /// `section.<id>`: folds or unfolds an Edit section (⌥ / `solo`: opens it alone), from the Edit panel's header,
-/// Window ▸ Edit Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
+/// Window ▸ Right Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
 /// panel to open a section of: nothing happens.
 pub fn run_section(app: &mut LccApp, id: &str, solo: bool) {
     if !show_edit_for_section(app) {
@@ -1351,7 +1349,7 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("panel.toggle", "Toggle Panel", None, ""),
     ("panel.top", "Show Module Picker", None, "Window>Panels"),
     ("panel.bottom", "Show Filmstrip", Some("F6"), "Window>Panels"),
-    ("panel.left", "Show Left Module Panels", None, "Window>Panels"),
+    ("panel.left", "Show Left Module Panels", Some("Cmd+Shift+L"), "Window>Panels"),
     ("panel.right", "Show Right Module Panels", None, "Window>Panels"),
     ("panel.sides", "Toggle Side Panels", None, "Window>Panels"),
     ("panel.all", "Toggle All Panels", None, "Window>Panels"),

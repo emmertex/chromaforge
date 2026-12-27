@@ -84,7 +84,7 @@ pub const LOOK_PREFIX: &str = "cal:";
 /// Largest table accepted (hue × saturation × value entries).
 const MAX_TABLE: usize = 1 << 16;
 /// Largest number of looks per camera.
-const MAX_LOOKS: usize = 16;
+pub const MAX_LOOKS: usize = 16;
 /// The highest process number a look entry may name ([`Look::since_process`]).
 const MAX_PROCESS: u32 = 999;
 /// Largest raw baseline exposure a calibration may carry, in EV either way (converters' baselines stay within ±1).

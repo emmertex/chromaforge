@@ -37,8 +37,9 @@ pub struct Params {
     pub stretch: f64,
     pub ridge: f64,
     pub black: f64,
-    /// Noise variance of a sample is `noise_a` times its level above black.
+    /// Noise variance of a sample is `noise_a` times its level above black plus `noise_b`.
     pub noise_a: f64,
+    pub noise_b: f64,
     /// Target effective number of samples for green and for the colour ratios.
     pub n_g: f64,
     pub n_d: f64,
@@ -61,6 +62,7 @@ impl Params {
             ridge: 0.05,
             black,
             noise_a,
+            noise_b: 0.0,
             n_g: 2.25,
             n_d: 2.0,
             g_scales: [0.10, 0.13, 0.17, 0.22],
@@ -373,7 +375,7 @@ fn kernel_shapes(green: &[Smp], ww: usize, hh: usize, prm: &Params) -> Vec<[f32;
         let [gxx, gxy, gyy] = ts[n];
         let tr = gxx + gyy;
         let level = if g0[n].is_nan() { 1000.0 } else { (g0[n] - prm.black as f32).max(1.0) };
-        let noise2 = (prm.noise_a as f32) * level; // noise variance of one sample
+        let noise2 = (prm.noise_a as f32) * level + prm.noise_b as f32; // noise variance of one sample
         if tr < 2.0 * noise2 {
             continue; // flat: isotropic
         }
