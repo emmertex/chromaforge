@@ -1014,4 +1014,101 @@ mod tests {
         assert_eq!(face_windows(2160, 200)[1].2, 90);
         assert_eq!(face_windows(2400, 200)[1].2, 100);
     }
+
+    /// Anchor 0 and anchor 1 sit at the same place: regressors for the two, with scores, everything else silent.
+    fn two_anchors(first: [f32; 4], second: [f32; 4], logits: [f32; 2]) -> (Vec<f32>, Vec<f32>) {
+        let mut reg = vec![0f32; 896 * 16];
+        let mut cls = vec![-10f32; 896];
+        reg[..4].copy_from_slice(&first);
+        reg[16..20].copy_from_slice(&second);
+        cls[..2].copy_from_slice(&logits);
+        (reg, cls)
+    }
+
+    #[test]
+    fn a_score_at_the_minimum_is_kept() {
+        // a logit of 0 is a score of exactly one half
+        let (reg, cls) = two_anchors([0.0, 0.0, 32.0, 32.0], [0.0; 4], [0.0, -10.0]);
+        assert_eq!(decode_blazeface(&reg, &cls, 0.5).len(), 1);
+        assert_eq!(decode_blazeface(&reg, &cls, 0.5f32.next_down()).len(), 1);
+        assert!(decode_blazeface(&reg, &cls, 0.5f32.next_up()).is_empty());
+    }
+
+    #[test]
+    fn detections_merge_only_above_an_iou_of_three_tenths() {
+        // two boxes 13 wide and 10 high, `shift` apart, in input pixels
+        let faces = |shift: f32| {
+            let (reg, cls) = two_anchors([0.0, 0.0, 13.0, 10.0], [shift, 0.0, 13.0, 10.0], [5.0, 3.0]);
+            decode_blazeface(&reg, &cls, 0.5).len()
+        };
+        assert_eq!(faces(7.0), 2, "an IoU of 6 / 20 is not above 0.3");
+        assert_eq!(faces(7.5), 2);
+        assert_eq!(faces(6.5), 1, "an IoU of a third");
+    }
+
+    #[test]
+    fn windows_merge_only_above_the_threshold() {
+        let kept = |x: f32| merge_windows(vec![boxed(x, 0.0, x + 10.0, 10.0, 0.7), boxed(0.0, 0.0, 10.0, 10.0, 0.9)], 0.3);
+        assert_eq!(kept(7.0).len(), 2, "3 of the 10 columns shared is the threshold itself");
+        assert_eq!(kept(7.5).len(), 2);
+        let one = kept(6.5);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].score, 0.9, "the higher score stays");
+        // the overlap is a share of the smaller box: a small box inside a large one is the same face
+        assert_eq!(merge_windows(vec![boxed(0.0, 0.0, 100.0, 100.0, 0.9), boxed(10.0, 10.0, 20.0, 20.0, 0.8)], 0.3).len(), 1);
+    }
+
+    #[test]
+    fn full_range_anchors_and_decoding() {
+        let a = far_anchors();
+        assert_eq!(a.len(), 2304);
+        assert_eq!((a[0], a[1]), ([0.5 / 48.0, 0.5 / 48.0], [1.5 / 48.0, 0.5 / 48.0]));
+        assert_eq!((a[48], a[2303]), ([0.5 / 48.0, 1.5 / 48.0], [47.5 / 48.0, 47.5 / 48.0]));
+        let mut reg = vec![0f32; 2304 * 16];
+        let mut cls = vec![-10f32; 2304];
+        cls[49] = 5.0;
+        reg[49 * 16..49 * 16 + 5].copy_from_slice(&[19.2, -9.6, 48.0, 96.0, 19.2]);
+        let found = decode_far(&reg, &cls, 0.5);
+        assert_eq!(found.len(), 1);
+        let d = &found[0];
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let at = 1.5 / 48.0;
+        let [cx, cy] = d.center();
+        assert!(close(cx, at + 0.1) && close(cy, at - 0.05) && close(d.width(), 0.25) && close(d.height(), 0.5), "{d:?}");
+        assert!(close(d.keypoints[0][0], at + 0.1) && close(d.keypoints[0][1], at), "{d:?}");
+    }
+
+    #[test]
+    fn box_resizing_averages_and_gives_nothing_for_an_empty_size() {
+        let rgb = [0, 10, 20, 100, 110, 120, 200, 210, 220, 40, 50, 60];
+        assert_eq!(box_resize(&rgb, 4, 1, 2, 1), vec![50, 60, 70, 120, 130, 140]);
+        for (w, h, ow, oh) in [(0, 1, 2, 1), (4, 0, 2, 1), (4, 1, 0, 1), (4, 1, 2, 0)] {
+            assert!(box_resize(&rgb, w, h, ow, oh).is_empty(), "{w}x{h} to {ow}x{oh}");
+        }
+    }
+
+    #[test]
+    fn mesh_size_and_centre_limits_are_inclusive() {
+        let d = boxed(100.0, 100.0, 200.0, 200.0, 0.9);
+        // a face oval with a `w` x `h` bounding box around (cx, cy)
+        let matches = |cx: f32, cy: f32, w: f32, h: f32| {
+            let mut lm = vec![[cx, cy]; MESH_POINTS];
+            for (k, i) in FACE_OVAL.iter().enumerate() {
+                let x = if k % 2 == 0 { -w / 2.0 } else { w / 2.0 };
+                let y = if (k / 2) % 2 == 0 { -h / 2.0 } else { h / 2.0 };
+                lm[*i] = [cx + x, cy + y];
+            }
+            landmarks_match_detection(&d, &lm)
+        };
+        // from 0.4 to 2 times the face box, by the longer side of the mesh
+        assert!(matches(150.0, 150.0, 40.0, 20.0) && matches(150.0, 150.0, 20.0, 40.0));
+        assert!(!matches(150.0, 150.0, 39.9, 20.0));
+        assert!(matches(150.0, 150.0, 200.0, 100.0) && matches(150.0, 150.0, 100.0, 200.0));
+        assert!(!matches(150.0, 150.0, 200.1, 100.0));
+        // the mesh's centre within half a box of the face's centre, on each axis
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            assert!(matches(150.0 + x * 50.0, 150.0 + y * 50.0, 80.0, 80.0), "{x} {y}");
+            assert!(!matches(150.0 + x * 50.1, 150.0 + y * 50.1, 80.0, 80.0), "{x} {y}");
+        }
+    }
 }
