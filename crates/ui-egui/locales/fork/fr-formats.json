@@ -142,6 +142,7 @@
   "Go Back to Version {version}": "Revenir à la version {version}",
   "Goes into the group “{group}” that exists already.": "Va dans le groupe « {group} », qui existe déjà.",
   "Healed {n} blemishes": "{n} imperfections corrigées",
+  "Hold the key: {name}": "Maintenez la touche enfoncée : {name}",
   "Hold {} and drag or scroll": "Maintenir {} et faire glisser ou défiler",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso} : une fusion recalée peut être plus bruitée que la fusion simple. « Pixel Shift, fusion simple » utilise le motif propre de l’appareil.",
   "Ignored {} face": "{} visage ignoré",

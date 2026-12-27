@@ -102,4 +102,4 @@ Per-file asset list: `assets/ATTRIBUTION.md`.
 - `crates/merge/src/pixelshift_registered` (`lcc-merge`): original implementation from published papers (listed in `docs/pixel-shift.md`); uses `rustfft` (`MIT OR Apache-2.0`).
 - `crates/raw/src/demosaic/rcd.rs`: translates RCD v2.3 from RawTherapee `rtengine/rcd_demosaic.cc` (https://github.com/Beep6581/RawTherapee), Copyright (c) 2017-2018 Luis Sanz Rodríguez & RawTherapee developers (`GPL-3.0-or-later`), modified 2026.
 - Linux AppImage: bundles unmodified `libxkbcommon`, `libxkbcommon-x11` (`MIT`/`X11`), `libxcb-xkb` (`X11`) in `usr/lib/chromaforge/` with `LICENSE-libxkbcommon.txt`, `LICENSE-libxcb.txt`.
-- `crates/surface/src/midi.rs` & MIDI settings UI: referenced `MIDI2LR` (https://github.com/rsjaffe/MIDI2LR, Copyright (c) Rory Jaffe & contributors, `GPL-3.0`) for relative encoding & MIDI learn behaviour.
+- `crates/surface/src/{midi,pickup,feedback,midi_layouts}.rs` & MIDI settings UI: referenced `MIDI2LR` (https://github.com/rsjaffe/MIDI2LR, Copyright (c) Rory Jaffe & contributors, `GPL-3.0`) for relative encoding, MIDI learn, pickup and feedback behaviour and the usual bindings of known controllers.

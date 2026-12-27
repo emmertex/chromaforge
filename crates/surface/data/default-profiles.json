@@ -3335,7 +3335,7 @@
       "kind": "command"
      },
      "key.3": {
-      "command": "section.color",
+      "command": "view.colorMixer",
       "kind": "command"
      },
      "key.4": {
@@ -4594,7 +4594,7 @@
       "kind": "command"
      },
      "key.6": {
-      "command": "section.color",
+      "command": "view.colorMixer",
       "kind": "command"
      },
      "key.7": {

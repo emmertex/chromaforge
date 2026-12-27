@@ -144,6 +144,7 @@
   "Go Back to Version {version}": "返回版本 {version}",
   "Goes into the group “{group}” that exists already.": "将放入已存在的分组“{group}”。",
   "Healed {n} blemishes": "已修复 {n} 处瑕疵",
+  "Hold the key: {name}": "请按住按键：{name}",
   "Hold {} and drag or scroll": "按住 {} 并拖动或滚动",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}：配准合并的噪点可能比普通合并更明显。“像素偏移，普通合并”使用相机自身的图案。",
   "Ignored {} face": "已忽略 {} 张人脸",

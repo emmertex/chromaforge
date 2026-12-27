@@ -240,13 +240,18 @@ impl Default for MidiControl {
 /// The least part of the range a control may cover (1 %).
 pub const MIN_SPAN: f64 = 0.01;
 
+/// Whether a range from `from` to `to` is at least [`MIN_SPAN`] wide (0.20 to 0.21 comes out a hair under).
+pub fn wide_enough(from: f64, to: f64) -> bool {
+    (to - from).abs() >= MIN_SPAN - 1e-9
+}
+
 impl MidiControl {
     /// The range it covers, made safe (finite, within 0…1, at least [`MIN_SPAN`] wide; the whole
     /// range otherwise).
     pub fn range(&self) -> (f64, f64) {
         let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
         // (the slack: 0.21 - 0.20 comes out a hair under 0.01)
-        if ok(self.from) && ok(self.to) && (self.to - self.from).abs() >= MIN_SPAN - 1e-9 { (self.from, self.to) } else { (0.0, 1.0) }
+        if ok(self.from) && ok(self.to) && wide_enough(self.from, self.to) { (self.from, self.to) } else { (0.0, 1.0) }
     }
 
     /// Where in the value's range the control at `position` (0…1) puts it.
@@ -423,6 +428,11 @@ impl Decoder {
     /// What a control change of a control with no mode set probably is, from what it sent.
     pub fn guessed(&self, id: &str) -> Option<CcMode> {
         self.settled.get(id).copied().or_else(|| self.history.get(id).and_then(|h| guess_mode(h)))
+    }
+
+    /// Whether the guess for `id` has settled (it was seen to be a button or to have ends).
+    pub fn is_settled(&self, id: &str) -> bool {
+        self.settled.contains_key(id)
     }
 
     /// Forget what `port` picked and showed (it closed).

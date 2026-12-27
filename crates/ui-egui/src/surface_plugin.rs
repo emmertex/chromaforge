@@ -89,6 +89,19 @@ pub fn auto_setup(app: &mut LccApp) {
     }
 }
 
+/// The app listens on `port`: an installed plugin is told where to connect.
+pub fn port_opened(app: &mut LccApp, port: u16) {
+    let Some(i) = installer(app) else { return };
+    // not before a settings file that can't be read is replaced: its port is not the default one
+    if app.surface.load_error.is_some() || i.status().installed.is_none() {
+        return;
+    }
+    if let Err(e) = i.provision(None, port) {
+        log::warn!("Logi plugin: {e}");
+        app.surface.plugin.message = Some(Err(e));
+    }
+}
+
 pub struct PluginJob {
     rx: Receiver<Result<String, String>>,
     _guard: TaskGuard,

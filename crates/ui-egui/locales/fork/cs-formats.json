@@ -149,6 +149,7 @@
   "Go Back to Version {version}": "Zpět na verzi {version}",
   "Goes into the group “{group}” that exists already.": "Půjde do existující skupiny „{group}“.",
   "Healed {n} blemishes": "Vyretušované nedokonalosti: {n}",
+  "Hold the key: {name}": "Podržte klávesu: {name}",
   "Hold {} and drag or scroll": "Podržte {} a táhněte nebo posouvejte",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}: registrované sloučení může být zašuměnější než prosté. Pixel Shift, prosté sloučení použije vlastní vzor fotoaparátu.",
   "Ignored {} face": "Ignorován {} obličej",

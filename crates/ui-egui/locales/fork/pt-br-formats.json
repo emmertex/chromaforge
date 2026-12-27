@@ -144,6 +144,7 @@
   "Go Back to Version {version}": "Voltar para a versão {version}",
   "Goes into the group “{group}” that exists already.": "Vai para o grupo “{group}”, que já existe.",
   "Healed {n} blemishes": "{n} imperfeições corrigidas",
+  "Hold the key: {name}": "Mantenha a tecla pressionada: {name}",
   "Hold {} and drag or scroll": "Segure {} e arraste ou role",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}: uma mesclagem registrada pode ter mais ruído que a simples. “Pixel Shift, mesclagem simples” usa o padrão próprio da câmera.",
   "Ignored {} face": "{} rosto ignorado",

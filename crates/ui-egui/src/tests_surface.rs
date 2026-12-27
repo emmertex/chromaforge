@@ -1232,3 +1232,151 @@ fn a_loupedeck_profile_with_nothing_to_bring_over_removes_no_bindings() {
     assert_eq!(h.app.surface.settings().profiles, kept);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pair `client` over connection `conn` and subscribe it, as a plugin does.
+fn connect(h: &mut Headless, conn: u64, client: &str) -> (EventSink, Receiver<Value>) {
+    let mut s = h.app.surface.settings().clone();
+    let token = h.app.surface.pairing.trust(client, client, &mut s, 0);
+    h.app.surface.runtime.settings_mut().paired = s.paired;
+    let (sink, events) = sink();
+    assert_eq!(request_on(h, conn, &sink, "surface.hello", json!({"token": token}))["result"]["paired"], true);
+    assert_eq!(request_on(h, conn, &sink, "surface.subscribe", json!({}))["ok"], true);
+    (sink, events)
+}
+
+/// A surface that goes away (its connection drops, it unsubscribes, it is unpaired) can't let its keys go.
+#[test]
+fn a_surface_that_goes_away_lets_its_keys_go() {
+    use lcc_surface::Binding;
+    let mut h = demo();
+    open_photo(&mut h);
+    bind_key(&mut h, "key.1", Binding::command("brush.erase"));
+    for (conn, way) in [(11, "drop"), (12, "unsubscribe"), (13, "forget")] {
+        let (sink, _events) = connect(&mut h, conn, way);
+        bind_key(&mut h, "key.1", Binding::command("brush.erase"));
+        let r = request_on(&mut h, conn, &sink, "surface.input", json!({"events": [{"control": "key.1", "press": true}]}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert!(h.app.ui.brush_erase, "{way}: erasing while held");
+        match way {
+            "drop" => sink.open.store(false, std::sync::atomic::Ordering::SeqCst),
+            "unsubscribe" => assert_eq!(request_on(&mut h, conn, &sink, "surface.unsubscribe", json!({}))["ok"], true),
+            _ => drop(run(&mut h, "surface.forget", json!({"client": way}))),
+        }
+        steps(&mut h, 3);
+        assert!(!h.app.ui.brush_erase, "{way}: still erasing");
+    }
+    // the dropped connection is forgotten (the other two are still open)
+    assert_eq!(h.app.surface.authed_connections(), 1);
+}
+
+/// The readout names a preset by its name, and says which key to hold in the app's language.
+#[test]
+fn a_key_readout_names_the_preset_and_the_key_to_hold() {
+    use lcc_surface::Binding;
+    let mut h = demo();
+    open_photo(&mut h);
+    let id = h.app.session.presets.iter().find(|p| p.builtin).unwrap().id.clone();
+    let name = crate::surface::preset_label(&h.app, &id);
+    bind_key(&mut h, "key.1", Binding::command_with("preset.apply", json!({"id": id})));
+    input(&mut h, json!([{"control": "key.1", "press": true}, {"control": "key.1", "press": false}]));
+    let title = crate::panels::surface_osd::surface_content(&h.app).unwrap().0.title;
+    assert_eq!(title, name);
+
+    bind_key(&mut h, "key.2", Binding::command("history.clear"));
+    let label = crate::surface::registry_label(&h.app, "history.clear").unwrap();
+    input(&mut h, json!([{"control": "key.2", "press": true}, {"control": "key.2", "press": false}]));
+    let title = crate::panels::surface_osd::surface_content(&h.app).unwrap().0.title;
+    assert_eq!(title, format!("Hold the key: {label}"));
+
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let german = crate::panels::surface_osd::surface_content(&h.app).unwrap().0.title;
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    assert!(!german.starts_with("Hold") && !german.contains("history.clear"), "{german}");
+}
+
+/// Keys that go to a page or profile still go there once it is renamed.
+#[test]
+fn renaming_a_page_or_profile_keeps_the_keys_that_go_there() {
+    use lcc_surface::Binding;
+    let mut h = demo();
+    let page = h.app.surface.settings().active_profile().unwrap().pages[0].name.clone();
+    let profile = h.app.surface.settings().profile.clone();
+    bind_key(&mut h, "key.1", Binding::Page { page: page.clone() });
+    bind_key(&mut h, "key.2", Binding::Profile { profile: profile.clone() });
+    run(&mut h, "app.settings", json!({"tab": "controls"}));
+    let rename = |h: &mut Headless, section: &str, button: &str, name: &str| {
+        h.app.surface.editor.section = section.into();
+        h.settle(T);
+        h.app.surface.editor.new_name = name.into();
+        crate::settings_screen::reveal(h, button);
+        let r = h.request("ui.clickWidget", json!({"id": button}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+    };
+    rename(&mut h, "pages", "button:surfaceRenamePage-0", "Renamed page");
+    rename(&mut h, "setup", "button:surfaceRename", "Renamed profile");
+    let p = h.app.surface.settings().active_profile().unwrap().clone();
+    assert_eq!(p.name, "Renamed profile");
+    let all: Vec<&Binding> = p.base.values().chain(p.pages.iter().flat_map(|q| q.bindings.values())).collect();
+    assert!(!all.contains(&&Binding::Page { page: page.clone() }) && all.contains(&&Binding::Page { page: "Renamed page".into() }));
+    assert!(!all.contains(&&Binding::Profile { profile }) && all.contains(&&Binding::Profile { profile: "Renamed profile".into() }));
+}
+
+/// A new port is written to the plugin's configuration once the app listens there.
+#[test]
+fn a_new_port_reaches_the_plugin() {
+    let store = MemStore::default();
+    let logi = Arc::new(FakeLogi::default());
+    let services = Services {
+        png: None,
+        surface_store: Some(Box::new(store)),
+        surface_plugin: Some(logi.clone()),
+        surface_listener: Some(Box::new(|_| Ok(()))),
+        ..Default::default()
+    };
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1000.0, 700.0], 1.0);
+    h.settle(T);
+    h.app.surface.runtime.settings_mut().port = 7999;
+    h.app.surface.changed();
+    steps(&mut h, 3);
+    assert_eq!(*logi.port.lock().unwrap(), Some(7999));
+}
+
+/// The zoom a knob works goes as far as the app's zoom does.
+#[test]
+fn a_zoom_knob_reaches_the_apps_range() {
+    let mut h = demo();
+    open_photo(&mut h);
+    let spec = lcc_surface::targets::target_spec("ui.zoom").unwrap();
+    assert_eq!(spec.max, f64::from(crate::state::MAX_ZOOM));
+    h.app.ui.zoom = crate::state::Zoom::Percent(1200.0);
+    let mut s = h.app.surface.settings().clone();
+    let cur = s.profile.clone();
+    s.profiles.iter_mut().find(|p| p.name == cur).unwrap().base.insert("midi.cc.1.20".into(), lcc_surface::Binding::value("ui.zoom"));
+    s.midi
+        .controls
+        .insert("midi.cc.1.20".into(), lcc_surface::midi::MidiControl { mode: lcc_surface::midi::CcMode::SignMagnitude, ..Default::default() });
+    h.app.surface.runtime.replace_settings(s);
+    run(&mut h, "surface.midiInput", json!({"bytes": [0xB0, 20, 1]}));
+    finish_gesture(&mut h);
+    assert!(crate::surface::value(&h.app, "ui.zoom").unwrap() > 1200.0, "{:?}", h.app.ui.zoom);
+}
+
+/// Every Develop section has a context to put pages on, and no context names a section there isn't.
+#[test]
+fn every_develop_section_is_a_context() {
+    let sections: std::collections::BTreeSet<String> = crate::module::DEVELOP_EDIT.iter().map(|p| format!("develop.{}", p.key())).collect();
+    let known: std::collections::BTreeSet<String> =
+        lcc_surface::context::KNOWN.iter().filter(|(k, _)| k.starts_with("develop.")).map(|(k, _)| k.to_string()).collect();
+    assert_eq!(known, sections);
+}
+
+/// The commands a surface holds or waits on are named by id: a renamed one would lose its guard.
+#[test]
+fn held_and_guarded_commands_exist() {
+    let h = demo();
+    for id in lcc_surface::runtime::MOMENTARY.iter().chain(lcc_surface::runtime::HOLD_TO_RUN) {
+        assert!(crate::surface::registry_label(&h.app, id).is_some(), "{id}");
+    }
+}

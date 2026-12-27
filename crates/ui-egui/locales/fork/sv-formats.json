@@ -153,6 +153,7 @@
   "Go Back to Version {version}": "Gå tillbaka till version {version}",
   "Goes into the group “{group}” that exists already.": "Hamnar i den befintliga gruppen ”{group}”.",
   "Healed {n} blemishes": "Läkte {n} hudfläckar",
+  "Hold the key: {name}": "Håll ned tangenten: {name}",
   "Hold {} and drag or scroll": "Håll {} och dra eller rulla",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}: en registrerad sammanfogning kan bli brusigare än den enkla. ”Pixel Shift, enkel sammanfogning” använder kamerans eget mönster.",
   "Ignored {} face": "{} ansikte ignorerat",

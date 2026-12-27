@@ -20,7 +20,7 @@ use egui::{Align2, Color32, Rect, pos2, vec2};
 use lcc_catalog::Flag;
 use lcc_engine::change_report::{ChangeKind, ChangeReport};
 use lcc_surface as ls;
-use ls::runtime::Shown;
+use ls::runtime::{Notice, Shown};
 use ls::settings::{OsdMode, OsdPosition};
 use serde_json::{Value, json};
 
@@ -98,32 +98,20 @@ pub fn surface_content(app: &LccApp) -> Option<(Readout, f64)> {
                 stars: None,
             }
         }
-        // a command without a short label of its own names itself by id: show its registry label
-        Shown::Command { label, icon, .. } => {
-            let text = if !label.contains(' ') && label.contains('.') {
-                crate::surface::registry_label(app, label).unwrap_or_else(|| label.clone())
-            } else {
-                tr(label).to_string()
-            };
-            Readout { title: text, icon: *icon, ..Default::default() }
-        }
-        Shown::Notice { text } => Readout { title: notice_text(text), ..Default::default() },
+        Shown::Command { binding, icon, .. } => Readout { title: crate::surface::binding_label(app, binding), icon: *icon, ..Default::default() },
+        Shown::Notice(notice) => Readout { title: notice_text(app, notice), ..Default::default() },
     };
     Some((r, at / 1000.0))
 }
 
-/// Notices come in English from the engine ("Dial: Exposure", "Apply to all selected: On"):
-/// translate their parts.
-fn notice_text(text: &str) -> String {
-    match text.split_once(": ") {
-        Some((head, tail)) => {
-            let tail = match tail {
-                "On" | "Off" | "page" => tr(tail).to_string(),
-                t => ls::targets::all_targets().into_iter().find(|s| s.label == t).map_or_else(|| t.to_string(), |s| tr(s.label).to_string()),
-            };
-            format!("{}: {tail}", tr(head))
-        }
-        None => tr(text).to_string(),
+/// A surface notice in the app's language.
+fn notice_text(app: &LccApp, notice: &Notice) -> String {
+    let state = |head: &str, on: bool| format!("{}: {}", tr(head), tr(if on { "On" } else { "Off" }));
+    match notice {
+        Notice::Name(name) => tr(name).to_string(),
+        Notice::HoldKey(b) => tr_format!("Hold the key: {name}", name = crate::surface::binding_label(app, b)),
+        Notice::ApplyToSelected(on) => state("Apply to all selected", *on),
+        Notice::FollowContext(on) => state("Pages follow the app", *on),
     }
 }
 

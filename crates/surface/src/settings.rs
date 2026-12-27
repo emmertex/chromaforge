@@ -372,7 +372,8 @@ pub fn hex_color(s: &str, fallback: &str) -> String {
 
 pub fn rgb(s: &str) -> Option<(u8, u8, u8)> {
     let t = s.trim().trim_start_matches('#');
-    if t.len() != 6 || !t.is_ascii() {
+    // (digits only: `from_str_radix` also takes a sign)
+    if t.len() != 6 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let p = |i: usize| t.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
@@ -384,11 +385,24 @@ impl SurfaceSettings {
         if !text.trim_start().starts_with('{') {
             return Err("control-surfaces.json can't be read: it is not a settings object".into());
         }
-        let mut s: SurfaceSettings = serde_json::from_str(text).map_err(|e| format!("control-surfaces.json can't be read: {e}"))?;
-        if s.version > FORMAT_VERSION {
-            return Err(format!("control-surfaces.json is from a newer version of the app (format {}, this one reads {FORMAT_VERSION})", s.version));
+        let unreadable = |e: serde_json::Error| format!("control-surfaces.json can't be read: {e}");
+        // the format first: a newer file may not read as this one's settings at all
+        let v: serde_json::Value = serde_json::from_str(text).map_err(unreadable)?;
+        if let Some(version) = v.get("version").and_then(serde_json::Value::as_u64)
+            && version > u64::from(FORMAT_VERSION)
+        {
+            return Err(format!("control-surfaces.json is from a newer version of the app (format {version}, this one reads {FORMAT_VERSION})"));
         }
+        let mut s: SurfaceSettings = serde_json::from_str(text).map_err(unreadable)?;
         s.merged_mask_pages = migrate(&mut s.profiles, s.version);
+        // a file from before the Actions Ring gets its slots; a later one with none has had them cleared
+        if s.version < 4 && !s.profiles.iter().any(|p| p.base.keys().any(|c| c.starts_with("ring."))) {
+            for p in &mut s.profiles {
+                for (c, b) in crate::defaults::ring() {
+                    p.base.entry(c).or_insert(b);
+                }
+            }
+        }
         s.sanitize();
         Ok(s)
     }
@@ -425,30 +439,37 @@ impl SurfaceSettings {
         if self.profiles.is_empty() {
             self.profiles = crate::defaults::profiles();
         }
-        if !self.profiles.iter().any(|p| p.base.keys().any(|c| c.starts_with("ring."))) {
-            for p in &mut self.profiles {
-                for (c, b) in crate::defaults::ring() {
-                    p.base.entry(c).or_insert(b);
-                }
-            }
-        }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut names = crate::profile::UniqueNames::default();
         for (i, p) in self.profiles.iter_mut().enumerate() {
             if p.name.trim().is_empty() {
                 p.name = format!("Profile {}", i + 1);
             }
-            let base = p.name.clone();
-            let mut n = 2;
-            while !seen.insert(p.name.clone()) {
-                p.name = format!("{base} {n}");
-                n += 1;
-            }
+            p.name = names.claim(&p.name);
             p.sanitize();
         }
         if !self.profiles.iter().any(|p| p.name == self.profile) {
             self.profile = self.profiles.first().map(|p| p.name.clone()).unwrap_or_default();
         }
         self.paired.retain(|c| c.token_sha256.len() == 64 && c.token_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// Call profile `old` `new`, also in the keys of every profile that switch to it.
+    pub fn rename_profile(&mut self, old: &str, new: &str) {
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.name == old) {
+            p.name = new.to_string();
+        }
+        if self.profile == old {
+            self.profile = new.to_string();
+        }
+        for p in &mut self.profiles {
+            for b in p.base.values_mut().chain(p.pages.iter_mut().flat_map(|p| p.bindings.values_mut())) {
+                if let crate::Binding::Profile { profile } = b
+                    && profile == old
+                {
+                    *profile = new.to_string();
+                }
+            }
+        }
     }
 
     pub fn active_profile(&self) -> Option<&Profile> {
@@ -593,5 +614,37 @@ mod tests {
         for (_, _, t) in tuning_presets() {
             assert_eq!(t.sanitized(), t);
         }
+    }
+
+    #[test]
+    fn a_colour_with_signs_is_no_colour() {
+        for bad in ["+1+2+3", "#+f0000", "-1-2-3", "12345g"] {
+            assert_eq!(rgb(bad), None, "{bad}");
+        }
+        assert_eq!(rgb("#0aFF10"), Some((10, 255, 16)));
+    }
+
+    #[test]
+    fn a_newer_file_says_it_is_newer_even_when_its_shape_changed() {
+        let e = SurfaceSettings::from_json(r#"{"version": 99, "port": "another kind of value"}"#).unwrap_err();
+        assert!(e.contains("newer version"), "{e}");
+    }
+
+    #[test]
+    fn a_cleared_actions_ring_stays_cleared() {
+        let mut s = SurfaceSettings::default();
+        for p in &mut s.profiles {
+            p.base.retain(|c, _| !c.starts_with("ring."));
+        }
+        let back = SurfaceSettings::from_json(&s.to_json()).unwrap();
+        assert!(back.profiles.iter().all(|p| !p.base.keys().any(|c| c.starts_with("ring."))));
+        let mut edited = back.clone();
+        edited.sanitize();
+        assert_eq!(edited, back);
+        // a file from before the ring gets it
+        let mut old = s.clone();
+        old.version = 3;
+        let old = SurfaceSettings::from_json(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(old.profiles.iter().all(|p| p.base.contains_key("ring.1")));
     }
 }
