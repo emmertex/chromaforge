@@ -4530,6 +4530,7 @@
   "host:port": "host:porta",
   "host:port, for a device on another network": "host:porta, per un dispositivo su un'altra rete",
   "image file path": "percorso del file immagine",
+  "import badge|Duplicate": "Duplicato",
   "in Immich's trash": "nel cestino di Immich",
   "installed:": "installato:",
   "is in this month": "è in questo mese",

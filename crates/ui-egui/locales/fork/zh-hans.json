@@ -4620,6 +4620,7 @@
   "ignored before) chooses the graphics backend; `off` renders on the CPU. The GPU now starts after the window": "之前被忽略）选择图形后端；`off` 表示在 CPU 上渲染。GPU 现在在窗口",
   "image file path": "图像文件路径",
   "immutable, and HOSTING.md describes the actual build.": "不可变，HOSTING.md 描述了实际的构建。",
+  "import badge|Duplicate": "重复项",
   "import, so \"import complete\" means the copies are good before you format the card, and a name that is taken": "导入，因此“导入完成”意味着在你格式化存储卡之前副本已经完好；已被占用的名称",
   "imported as \"preview only\" switch over on Reload.": "已作为“仅预览”导入的照片在重新读取时会切换。",
   "in Immich's trash": "在 Immich 的回收站中",

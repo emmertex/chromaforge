@@ -5006,6 +5006,7 @@
   "host:port": "máy chủ:cổng",
   "host:port, for a device on another network": "máy chủ:cổng, cho thiết bị ở mạng khác",
   "image file path": "đường dẫn tệp ảnh",
+  "import badge|Duplicate": "Trùng lặp",
   "in Immich's trash": "trong thùng rác của Immich",
   "installed:": "đã cài:",
   "is in this month": "trong tháng này",

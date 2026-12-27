@@ -4787,6 +4787,7 @@
   "host:port": "host:port",
   "host:port, for a device on another network": "host:port, dla urządzenia w innej sieci",
   "image file path": "ścieżka pliku obrazu",
+  "import badge|Duplicate": "Duplikat",
   "in Immich's trash": "w koszu Immich",
   "installed:": "zainstalowano:",
   "is in this month": "jest w tym miesiącu",

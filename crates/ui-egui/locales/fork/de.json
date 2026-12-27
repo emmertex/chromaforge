@@ -4382,6 +4382,7 @@
   "host:port": "Host:Port",
   "host:port, for a device on another network": "Host:Port, für ein Gerät in einem anderen Netzwerk",
   "image file path": "Pfad der Bilddatei",
+  "import badge|Duplicate": "Duplikat",
   "in Immich's trash": "im Papierkorb von Immich",
   "in use": "in Verwendung",
   "installed": "installiert",

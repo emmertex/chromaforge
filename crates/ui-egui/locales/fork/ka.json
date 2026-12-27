@@ -4952,6 +4952,7 @@
   "host:port": "ჰოსტი:პორტი",
   "host:port, for a device on another network": "ჰოსტი:პორტი, სხვა ქსელში მყოფი მოწყობილობისთვის",
   "image file path": "გამოსახულების ფაილის გზა",
+  "import badge|Duplicate": "დუბლიკატი",
   "in Immich's trash": "Immich-ის ურნაში",
   "installed:": "დაინსტალირებულია:",
   "is in this month": "ამ თვეშია",

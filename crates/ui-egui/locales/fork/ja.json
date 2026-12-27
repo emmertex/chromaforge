@@ -4688,6 +4688,7 @@
   "ignored before) chooses the graphics backend; `off` renders on the CPU. The GPU now starts after the window": "以前は無視)でグラフィックバックエンドを選びます。`off` は CPU でレンダリングします。GPU はウィンドウの後に起動するようになりました",
   "image file path": "画像ファイルのパス",
   "immutable, and HOSTING.md describes the actual build.": "不変として扱われず、HOSTING.md は実際のビルドを説明します。",
+  "import badge|Duplicate": "重複",
   "import, so \"import complete\" means the copies are good before you format the card, and a name that is taken": "読み込み。そのため「読み込み完了」はカードをフォーマットする前にコピーが正常であることを意味します。また、既に使われている名前は",
   "imported as \"preview only\" switch over on Reload.": "「プレビューのみ」で読み込んだ写真は再読み込みで切り替わります。",
   "in Immich's trash": "Immich のゴミ箱内",

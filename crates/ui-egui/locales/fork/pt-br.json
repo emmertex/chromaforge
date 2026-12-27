@@ -4685,6 +4685,7 @@
   "ignored before) chooses the graphics backend; `off` renders on the CPU. The GPU now starts after the window": "ignorado antes) escolhe o backend gráfico; `off` renderiza na CPU. A GPU agora inicia depois que a janela",
   "image file path": "caminho do arquivo de imagem",
   "immutable, and HOSTING.md describes the actual build.": "imutáveis, e HOSTING.md descreve a compilação real.",
+  "import badge|Duplicate": "Duplicata",
   "import, so \"import complete\" means the copies are good before you format the card, and a name that is taken": "importação, então “importação concluída” significa que as cópias estão boas antes de formatar o cartão, e um nome já usado",
   "imported as \"preview only\" switch over on Reload.": "importadas como “só prévia” mudam ao recarregar.",
   "in Immich's trash": "na lixeira do Immich",

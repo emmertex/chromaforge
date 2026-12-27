@@ -4501,6 +4501,7 @@
   "host:port": "хост:порт",
   "host:port, for a device on another network": "хост:порт, для пристрою в іншій мережі",
   "image file path": "шлях до файлу зображення",
+  "import badge|Duplicate": "Дублікат",
   "in Immich's trash": "у кошику Immich",
   "installed:": "встановлено:",
   "is in this month": "цього місяця",

@@ -2601,7 +2601,8 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
         (None, None) if d.is_companion(i) => Some("Companion"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In catalog"),
         (Some(_), _) if on => Some("Will be copied"),
-        (Some(_), _) => Some("Duplicate"),
+        // the thing, not the Duplicate command
+        (Some(_), _) => Some("import badge|Duplicate"),
         (None, Some(_)) => Some("Unreadable"),
         _ => None,
     };

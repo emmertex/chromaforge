@@ -4525,6 +4525,7 @@
   "host:port": "hostitel:port",
   "host:port, for a device on another network": "hostitel:port, pro zařízení v jiné síti",
   "image file path": "cesta k souboru obrázku",
+  "import badge|Duplicate": "Duplikát",
   "in Immich's trash": "v koši Immich",
   "installed:": "nainstalováno:",
   "is in this month": "je v tomto měsíci",

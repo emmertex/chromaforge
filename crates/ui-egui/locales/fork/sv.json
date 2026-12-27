@@ -4818,6 +4818,7 @@
   "host:port": "värd:port",
   "host:port, for a device on another network": "värd:port, för en enhet i ett annat nätverk",
   "image file path": "sökväg till bildfil",
+  "import badge|Duplicate": "Dubblett",
   "in Immich's trash": "i Immichs papperskorg",
   "installed:": "installerade:",
   "is in this month": "är denna månad",
