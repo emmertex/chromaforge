@@ -69,7 +69,7 @@ pub fn hdr(monitor: u64) -> Option<bool> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const HDR_MODE: u32 = 2;
 
 /// The `activeColorMode` of the 24H2 query: 0 SDR, 1 automatic colour management (wide colour), 2 HDR.
