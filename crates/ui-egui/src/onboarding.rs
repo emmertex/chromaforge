@@ -235,16 +235,19 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     out
 }
 
-fn graphics() -> (Option<String>, bool) {
+fn graphics(example: bool) -> (Option<String>, bool) {
+    if example {
+        return (Some(crate::example_machine::GRAPHICS_CARD.to_string()), true);
+    }
     let on = lcc_engine::gpu::ready() && lcc_engine::gpu::available();
     let name = if on { lcc_engine::gpu::adapter_name() } else { None };
     (name, on && !lcc_engine::gpu::software_adapter())
 }
 
 pub fn open(app: &mut LccApp, step: usize) {
-    let ram = lcc_engine::memory::installed_ram().map(|b| b as u64);
+    let ram = if app.example_machine { Some(crate::example_machine::RAM_BYTES) } else { lcc_engine::memory::installed_ram().map(|b| b as u64) };
     let ram_gb = ram.map(|b| b as f64 / f64::from(1u32 << 30));
-    let (gpu, real_gpu) = graphics();
+    let (gpu, real_gpu) = graphics(app.example_machine);
     let rows = rows(app, ram_gb, real_gpu);
     let look = Look::of(app);
     app.onboarding.wizard = Some(Wizard { step: step.min(STEP_FINISH), rows, ram, gpu, slow_gpu: !real_gpu, look });
@@ -364,7 +367,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut w) = app.onboarding.wizard.take() else { return };
 
     if w.gpu.is_none() {
-        let (gpu, real) = graphics();
+        let (gpu, real) = graphics(app.example_machine);
         w.gpu = gpu;
         w.slow_gpu = !real;
     }
