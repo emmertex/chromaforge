@@ -160,6 +160,12 @@ pub struct Manifest {
     pub dropped: Vec<String>,
 }
 
+/// Longest choice option, in bytes: what a develop setting (and a sidecar) holds as a parameter's text.
+pub const MAX_OPTION_BYTES: usize = 256;
+
+/// The parameter the host fills in itself on every call: the pixels' encoding.
+pub const ENCODING_PARAM: &str = "encoding";
+
 /// Most parameter sections a manifest may declare.
 pub const MAX_SECTIONS: usize = 16;
 
@@ -404,8 +410,13 @@ impl Manifest {
                 }
                 ParamSpec::Int { min, max, .. } if min > max => return Err(Error::Manifest(format!("parameter `{k}`: bad range"))),
                 ParamSpec::Choice { options, default } => {
-                    if options.is_empty() || options.len() > 64 || options.iter().any(|o| o.is_empty() || o.contains(['|', '"'])) {
-                        return Err(Error::Manifest(format!("parameter `{k}`: choices must be 1-64 non-empty strings without | or \"")));
+                    if options.is_empty()
+                        || options.len() > 64
+                        || options.iter().any(|o| o.is_empty() || o.len() > MAX_OPTION_BYTES || o.contains(['|', '"']))
+                    {
+                        return Err(Error::Manifest(format!(
+                            "parameter `{k}`: choices must be 1-64 strings of 1 to {MAX_OPTION_BYTES} bytes without | or \""
+                        )));
                     }
                     if default.as_ref().is_some_and(|d| !options.contains(d)) {
                         return Err(Error::Manifest(format!("parameter `{k}`: default is not one of the options")));
@@ -516,6 +527,9 @@ fn ordered_params<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
             let mut out = Vec::new();
             while let Some((k, v)) = map.next_entry::<String, ParamSpec>()? {
+                if out.iter().any(|(name, _)| *name == k) {
+                    return Err(serde::de::Error::custom(format!("parameter `{k}` is declared twice")));
+                }
                 if out.len() >= MAX_PARAMS {
                     return Err(serde::de::Error::custom(format!("too many parameters (limit {MAX_PARAMS})")));
                 }
@@ -537,7 +551,10 @@ fn params_as_object<S: serde::Serializer>(p: &[(String, ParamSpec)], s: S) -> st
 }
 
 fn valid_key(k: &str) -> bool {
-    (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.starts_with('_') && k != "id" && k != "layer"
+    (1..=64).contains(&k.len())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !k.starts_with('_')
+        && !matches!(k, "id" | "layer" | ENCODING_PARAM)
 }
 
 #[cfg(test)]
@@ -806,6 +823,25 @@ mod tests {
         for free in ["ids", "layers", "Id", "a_"] {
             assert!(named(free).is_ok(), "{free}");
         }
+    }
+
+    #[test]
+    fn a_choice_option_is_held_to_the_length_a_setting_keeps() {
+        let option = |n: usize| with(&format!(r#","params":{{"c":{{"type":"choice","options":["a","{}"]}}}}"#, "x".repeat(n)));
+        option(256).expect("256 bytes");
+        assert!(option(257).is_err(), "257 bytes");
+    }
+
+    #[test]
+    fn a_parameter_declared_twice_is_refused() {
+        let e = with(r#","params":{"a":{"type":"bool"},"b":{"type":"bool"},"a":{"type":"int"}}"#).expect_err("twice");
+        assert!(e.to_string().contains("declared twice"), "{e}");
+    }
+
+    #[test]
+    fn the_encoding_parameter_is_the_hosts() {
+        assert!(with(r#","params":{"encoding":{"type":"choice","options":["a"]}}"#).is_err());
+        assert!(with(r#","params":{"Encoding":{"type":"bool"},"encodings":{"type":"bool"}}"#).is_ok());
     }
 
     fn with_name(name: &str) -> Result<Manifest> {

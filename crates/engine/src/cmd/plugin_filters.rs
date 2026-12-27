@@ -12,7 +12,7 @@ use crate::catalog::PhotoId;
 use crate::{Result, Session};
 
 /// Longest plug-in id, module hash, display name or parameter key accepted.
-const MAX_TEXT: usize = 256;
+const MAX_TEXT: usize = lcc_filters::MAX_OPTION_BYTES;
 /// Most parameters one entry holds.
 const MAX_PARAMS: usize = 64;
 

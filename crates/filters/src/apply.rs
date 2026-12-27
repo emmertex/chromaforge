@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::manifest::ENCODING_PARAM;
 use crate::runtime::{Deadline, Filter, Limits};
 use crate::{Error, Result};
 
@@ -238,7 +239,7 @@ impl Filter {
         let mut resolved = self.manifest().resolve_params(params)?;
         if let Value::Object(given) = params {
             for (k, v) in given {
-                if (k == "encoding" || k.starts_with('_')) && k != "_image" {
+                if (k == ENCODING_PARAM || k.starts_with('_')) && k != "_image" {
                     resolved.insert(k.clone(), v.clone());
                 }
             }
