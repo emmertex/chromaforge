@@ -119,7 +119,13 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
     }
     // a folder on the command line is what `--scope folder` scans (a scan of the whole catalog
     // otherwise, so a bare `quality-scan --library DIR` scores everything)
-    if let Some(folder) = folder {
+    if params.contains_key("ids") {
+        // the named photos and nothing else: a scope or a folder beside them says something different
+        if folder.is_some() || params.get("scope").is_some_and(|s| s != "selection") {
+            return Err(format!("--ids names the photos: leave out --scope and FOLDER\n{USAGE}"));
+        }
+        params.insert("scope".into(), json!("selected"));
+    } else if let Some(folder) = folder {
         params.insert("scope".into(), json!("folder"));
         params.insert("path".into(), json!(folder));
     } else if !params.contains_key("scope") {
@@ -205,6 +211,19 @@ mod tests {
         // without an address, the next word is not taken as one
         let r = to_run_args(&s(&["--connect"])).unwrap();
         assert_eq!(&r[..2], &s(&["--connect", "photo.qualityScan"])[..]);
+    }
+
+    #[test]
+    fn named_ids_are_not_turned_into_a_whole_catalog_scan() {
+        let p = params(&to_run_args(&s(&["--library", "/l", "--ids", "5", "--apply-flags"])).unwrap());
+        assert_eq!(p["ids"], json!([5]));
+        assert_eq!(p["scope"], "selected", "{p}");
+        // ids and another way of saying which photos contradict each other
+        for bad in [&["--ids", "5", "--scope", "catalog"][..], &["--ids", "5", "--scope", "folder"], &["--ids", "5", "/photos/trip"]] {
+            let mut a = vec!["--library", "/l"];
+            a.extend(bad);
+            assert!(to_run_args(&s(&a)).is_err(), "{a:?}");
+        }
     }
 
     #[test]
