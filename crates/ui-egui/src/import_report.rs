@@ -57,6 +57,10 @@ pub enum Kind {
     Replacement,
     /// The app's own saved settings in a sidecar that could not be read whole.
     Settings,
+    /// Files the review's import skipped as duplicates.
+    Duplicate,
+    /// Photos it brought back from Recently Deleted.
+    Restored,
 }
 
 impl Report {
@@ -148,7 +152,8 @@ impl Report {
 
     /// Photos with at least one warning.
     pub fn photos(&self) -> usize {
-        self.groups.iter().flat_map(|g| g.photos.iter().map(|(p, _)| p.as_str())).collect::<BTreeSet<_>>().len()
+        let warned = self.groups.iter().filter(|g| !matches!(g.kind, Kind::Duplicate | Kind::Restored));
+        warned.flat_map(|g| g.photos.iter().map(|(p, _)| p.as_str())).collect::<BTreeSet<_>>().len()
     }
 
     /// Photos with a warning of the groups of `kind`.
@@ -161,7 +166,7 @@ impl Report {
         let (xmp, dng, replaced, saved) =
             (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement), self.photos_of(Kind::Settings));
         let mut parts = Vec::new();
-        if xmp > 0 || dng == 0 && replaced == 0 && saved == 0 {
+        if xmp > 0 || self.photos() > 0 && dng == 0 && replaced == 0 && saved == 0 {
             parts.push(format!("{}: {xmp}", tr("Photos with settings that didn't carry over")));
         }
         if saved > 0 {
@@ -192,7 +197,7 @@ impl Report {
         let (xmp, dng, replaced, saved) =
             (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement), self.photos_of(Kind::Settings));
         let mut out = format!("{}: {}", tr("Photos imported"), self.imported_shown());
-        if xmp > 0 || dng == 0 && replaced == 0 && saved == 0 {
+        if xmp > 0 || self.photos() > 0 && dng == 0 && replaced == 0 && saved == 0 {
             out.push_str(&format!(
                 "\n{}: {xmp}\n{}",
                 tr("With settings that didn't carry over"),
@@ -287,6 +292,30 @@ pub fn record(app: &mut LccApp, imported: usize, warnings: &[ImportWarning], sho
     line
 }
 
+/// [`record`] for an import started from the review, which also lists the files it skipped as
+/// duplicates and the photos it restored from Recently Deleted. Opens the window.
+pub fn record_import(
+    app: &mut LccApp,
+    imported: usize,
+    warnings: &[ImportWarning],
+    skipped: &[(String, Option<u64>)],
+    restored: &[(String, Option<u64>)],
+) -> String {
+    let mut report = Report::new(imported, warnings);
+    for (title, kind, photos) in
+        [(tr("Skipped as duplicates"), Kind::Duplicate, skipped), (tr("Restored from Recently Deleted"), Kind::Restored, restored)]
+    {
+        if !photos.is_empty() {
+            report.groups.push(Group { title: title.to_string(), note: String::new(), photos: photos.to_vec(), kind });
+        }
+    }
+    let line = if warnings.is_empty() { String::new() } else { report.summary() };
+    log::info!("import report:\n{}", report.text());
+    report.open = true;
+    app.import_report = Some(report);
+    line
+}
+
 /// A synchronize run finished with `warnings` (what a new file's import, or a sidecar read of a photo already in the
 /// catalog, could not carry over whole). `imported` is the photos the run added. The warnings join the last report
 /// if there is one (an earlier import's is not replaced) and otherwise start one. Returns the toast's line.
@@ -375,7 +404,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     egui::CollapsingHeader::new(RichText::new(header).strong()).id_salt(("import-warning-group", i)).default_open(i == 0).show(
                         ui,
                         |ui| {
-                            ui.add(egui::Label::new(RichText::new(&g.note).color(t.text_dim)).wrap());
+                            if !g.note.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&g.note).color(t.text_dim)).wrap());
+                            }
                             let ids: Vec<u64> = g.photos.iter().filter_map(|(_, id)| *id).collect();
                             let r = ui.add_enabled(!ids.is_empty(), egui::Button::new(tr("Select These Photos")));
                             register(ui.ctx(), format!("button:importWarnings.select.{i}"), r.rect);
