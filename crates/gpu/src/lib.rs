@@ -32,6 +32,7 @@ pub mod cards;
 pub mod clip;
 #[cfg(not(target_arch = "wasm32"))]
 mod ctx;
+pub mod deadline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod demosaic;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1128,6 +1129,9 @@ fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Res
     let (_instance, adapters) = backend::list_adapters("for editing", backends);
     let entries = remember_adapters(&adapters);
     let saved = cards::card();
+    if backend::stuck().intersects(backends) && entries.is_empty() {
+        return Err(backend::CreateFailure::Other("the graphics driver did not answer while its cards were listed".into()));
+    }
     let res = cards::resolve_card(&entries, backend::wanted_adapter().as_deref(), saved.as_ref());
     if let Some(k) = res.missing.as_ref().filter(|k| cards::first_report_of_missing(k)) {
         slot::event(
@@ -1205,22 +1209,37 @@ pub fn adapters_or_list_later() -> Option<Vec<cards::AdapterEntry>> {
     if let Some(listed) = cards::listed() {
         return Some(listed);
     }
+    let done = list_in_background(&STARTED, &DONE, || {
+        if let Some(_work) = exit::enter() {
+            refresh_adapters();
+        }
+    });
     // (a listing that found the GPU switched off remembers nothing)
-    if DONE.load(Ordering::Acquire) {
-        return Some(Vec::new());
+    done.then(Vec::new)
+}
+
+/// Run `list` once on a thread of its own, and say whether it has finished. Never waits for it.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_in_background(started: &'static AtomicBool, done: &'static AtomicBool, list: impl FnOnce() + Send + 'static) -> bool {
+    if done.load(Ordering::Acquire) {
+        return true;
     }
-    if !STARTED.swap(true, Ordering::AcqRel) {
-        let spawned = std::thread::Builder::new().name("lc-gpu-list".into()).spawn(|| {
-            if let Some(_work) = exit::enter() {
-                refresh_adapters();
-                DONE.store(true, Ordering::Release);
-            }
+    if !started.swap(true, Ordering::AcqRel) {
+        let spawned = std::thread::Builder::new().name("lc-gpu-list".into()).spawn(move || {
+            list();
+            done.store(true, Ordering::Release);
         });
         if spawned.is_err() {
-            STARTED.store(false, Ordering::Release);
+            started.store(false, Ordering::Release);
         }
     }
-    None
+    false
+}
+
+/// How long a driver is given to answer at start-up before it is given up on (`<PREFIX>_GPU_INIT_TIMEOUT`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stall_limit() -> std::time::Duration {
+    init::limit()
 }
 
 /// List the graphics cards again (asks the drivers: not on the UI thread).
@@ -2331,5 +2350,22 @@ mod tests {
         assert!(!super::handles(OutputDepth::U16, false, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod list_later_tests {
+    use super::*;
+
+    #[test]
+    fn asking_for_the_cards_never_waits_for_a_stuck_listing() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let before = std::time::Instant::now();
+        for _ in 0..3 {
+            // far longer than any frame: a driver that never answers
+            assert!(!list_in_background(&STARTED, &DONE, || std::thread::sleep(std::time::Duration::from_secs(5))));
+        }
+        assert!(before.elapsed() < std::time::Duration::from_secs(2), "asking waited for the driver");
     }
 }

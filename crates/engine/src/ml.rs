@@ -1286,7 +1286,11 @@ impl Session {
         // answers there leaves it with no window (issue #2503). Otherwise the cards as last listed, maybe none yet.
         #[cfg(not(target_arch = "wasm32"))]
         let nvidia_gpu_detected = {
-            let cards = if probe { lcc_gpu::faces::available_devices() } else { lcc_gpu::adapters() };
+            let cards = match probe {
+                true if self.draws_a_window => lcc_gpu::adapters_or_list_later().unwrap_or_default(),
+                true => lcc_gpu::faces::available_devices(),
+                false => lcc_gpu::adapters(),
+            };
             cards.iter().any(|device| device.key.vendor == 0x10de)
         };
         #[cfg(target_arch = "wasm32")]

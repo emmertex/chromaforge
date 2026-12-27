@@ -6,6 +6,11 @@
 //!   eframe's glow; DX12 first on Windows on ARM, issue #1029) is *probed* before the window opens: a device is created with an error handler
 //!   that logs instead of panicking, and egui's pipeline is built inside error scopes. The first
 //!   that builds cleanly is handed to eframe as an existing device (so its error handler stays).
+//! - **A probe that never returns** (issue #2503): while there is another renderer to go to, a probe gets twice
+//!   [`lcc_engine::gpu::stall_limit`]; then it is recorded in `<config>/window-hung` and the app starts again, so
+//!   the next renderer isn't kept waiting by the thread still inside the driver. The last one left is waited for.
+//!   Renderers that hung or died are tried after the others until the next version, except one the environment
+//!   names. `<PREFIX>_GPU_HANG=<backend>` acts such a driver out.
 //! - **Everywhere:** a marker file names the renderer being started and is emptied once the
 //!   window's renderer is up. Left behind — the start died or panicked — the next launch tries that
 //!   renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
@@ -29,12 +34,14 @@
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lcc_engine::gpu::backend::{self, Backends, WindowRenderer};
+use lcc_engine::gpu::deadline::{self, Waited};
 use lcc_engine::gpu::steps::Step;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain). The
 /// updater reads it too (`lcc_updater` `zipswap::WINDOW_RETRY`): a relaunch carries on the start of
@@ -291,25 +298,40 @@ fn wgpu_backends(renderers: &[WindowRenderer]) -> wgpu::Backends {
 }
 
 /// The renderer for this start: see the module docs. `preferred` is Settings ▸ Performance ▸
-/// Graphics interface (issue #1736): first unless the environment forces another or the last start
+/// Graphics interface (issue #1736): first unless the environment forces another or a start hung or
 /// died in it, and never moved last by a lost device.
 pub fn choose(files: &Files, compose_window: bool, preferred: Option<WindowRenderer>) -> Chosen {
     let forced = backend::forced_window_renderer(lcc_brand::env("GPU_BACKEND").as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
     let failed = files.take_failed();
-    // only Windows probes the window's renderer, and only there does processing have a second backend to go to
-    if cfg!(windows) {
-        backend::avoid_compute_backends(wgpu_backends(&files.hung_renderers(failed)));
-    }
+    // only Windows probes the window's renderer, and only there is there another to go to
+    let mut hung = if cfg!(windows) { files.hung_renderers(failed) } else { Vec::new() };
     // before the remembered renderer is read: a stale lost record deletes it
     let lost = files.lost_renderer();
     let remembered = if cfg!(windows) { Files::read(files.remembered()) } else { None };
     let compiled = wgpu::Instance::enabled_backend_features();
     let os = backend::this_platform();
     let order = backend::window_renderer_order(forced, remembered, failed, os, compiled, true);
-    let order = prefer(demote_lost(order, forced.or(preferred), lost), forced, preferred, failed);
+    let order = demote_hung(prefer(demote_lost(order, forced.or(preferred), lost), forced, preferred, failed), &hung, forced);
     let mut problems = Vec::new();
     let chosen = if cfg!(windows) {
-        pick_probed(files, &order, &mut problems, compose_window)
+        let probing = Probing {
+            forced,
+            // twice what a listing gets: a cold shader compile on DX12 takes half a minute on some machines
+            limit: lcc_engine::gpu::stall_limit().saturating_mul(2),
+            probe: Arc::new(move |b| {
+                backend::simulate_hang(b);
+                probe(b, compose_window)
+            }),
+            // a new process: the thread still in the driver may hold the loader lock, which another driver would wait for
+            give_up: &|| {
+                if relaunch_after_failure(files, Vec::new()) {
+                    // not `exit`: unloading libraries waits for that lock too
+                    std::process::abort();
+                }
+                false
+            },
+        };
+        pick_probed(files, &order, &mut problems, &mut hung, probing)
     } else if forced == Some(WindowRenderer::Glow) || (forced.is_none() && failed.is_some_and(|f| f != WindowRenderer::Glow)) {
         // elsewhere eframe's own wgpu set-up stays the default; glow after a failed start
         Some((WindowRenderer::Glow, None))
@@ -317,6 +339,10 @@ pub fn choose(files: &Files, compose_window: bool, preferred: Option<WindowRende
         Some((WindowRenderer::Wgpu(backend::window_backends()), None))
     };
     let (which, existing) = chosen.unwrap_or((WindowRenderer::Glow, None));
+    if cfg!(windows) {
+        // with the ones given up on in this start, when it went on in this process
+        backend::avoid_compute_backends(wgpu_backends(&hung));
+    }
     let notice = user_notice(failed, forced, &problems, which);
     log::info!("window: renderer {} (order {:?})", which.name(), order.iter().map(|r| r.name()).collect::<Vec<_>>());
     let mut wgpu_options = base_options();
@@ -564,13 +590,26 @@ pub fn base_options() -> WgpuConfiguration {
     c
 }
 
-/// The first renderer of `order` that probes cleanly (glow is taken without a probe).
-fn pick_probed(
+/// How [`pick_probed`] tries the renderers.
+struct Probing<'a, E> {
+    /// The renderer the environment names: waited for however long it takes.
+    forced: Option<WindowRenderer>,
+    /// How long a probe is given while there is another renderer to go to.
+    limit: Duration,
+    probe: Arc<dyn Fn(Backends) -> Result<E, String> + Send + Sync>,
+    /// A probe was given up on: `true` when this process is done with the start (another takes over).
+    give_up: &'a dyn Fn() -> bool,
+}
+
+/// The first renderer of `order` whose probe passes, or glow. `None`: none did, or another process takes over.
+fn pick_probed<E: Send + 'static>(
     files: &Files,
     order: &[WindowRenderer],
     problems: &mut Vec<String>,
-    compose_window: bool,
-) -> Option<(WindowRenderer, Option<WgpuSetupExisting>)> {
+    // those that hung or died in earlier starts; the ones given up on here are added
+    hung: &mut Vec<WindowRenderer>,
+    probing: Probing<'_, E>,
+) -> Option<(WindowRenderer, Option<E>)> {
     for &r in order {
         match r {
             WindowRenderer::Glow => return Some((r, None)),
@@ -579,8 +618,27 @@ fn pick_probed(
                 // creation and egui pipeline compile: if the driver kills the
                 // start, the marker survives so the next launch tries it last
                 files.arm(r);
+                // the last one left is never given up on for time alone: a very slow machine still starts
+                let another = order.iter().any(|o| *o != r && !hung.contains(o));
+                let limit = (probing.forced != Some(r) && another).then_some(probing.limit);
                 let step = Step::begin(format!("probing the {} renderer", r.name()));
-                let probed = std::panic::catch_unwind(|| probe(b, compose_window)).unwrap_or_else(|_| Err("panicked".into()));
+                let probe = Arc::clone(&probing.probe);
+                let probed = match deadline::within(limit, move || probe(b)) {
+                    Waited::Done(probed) => probed,
+                    Waited::Failed => Err("panicked".into()),
+                    Waited::TimedOut => {
+                        step.ended("timed out");
+                        let secs = probing.limit.as_secs();
+                        log::error!("window: the {} renderer did not answer in {secs} s; giving up on it", r.name());
+                        problems.push(format!("The {} renderer did not answer.", r.name()));
+                        hung.push(r);
+                        files.hung_renderers(Some(r));
+                        if (probing.give_up)() {
+                            return None;
+                        }
+                        continue;
+                    }
+                };
                 step.ended(if probed.is_ok() { "passed" } else { "failed" });
                 match probed {
                     Ok(e) => return Some((r, Some(e))),
@@ -593,6 +651,13 @@ fn pick_probed(
         }
     }
     None
+}
+
+/// Renderers that hung or died go after the others, keeping their order, except the one the environment names.
+fn demote_hung(order: Vec<WindowRenderer>, hung: &[WindowRenderer], forced: Option<WindowRenderer>) -> Vec<WindowRenderer> {
+    let (mut first, last): (Vec<_>, Vec<_>) = order.into_iter().partition(|r| forced == Some(*r) || !hung.contains(r));
+    first.extend(last);
+    first
 }
 
 /// Create a device on `backends` and build egui's pipeline on it; any wgpu error is returned.
@@ -830,6 +895,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A stand-in for the drivers: `hangs` never answers, the rest pass.
+    fn stand_in(hangs: Backends) -> Arc<dyn Fn(Backends) -> Result<(), String> + Send + Sync> {
+        Arc::new(move |b| {
+            // (`contains` would take the empty set for every one)
+            if hangs.intersects(b) {
+                // far longer than the limit: a driver that never answers
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Ok(())
+        })
+    }
+
+    fn probing<'a>(hangs: Backends, give_up: &'a dyn Fn() -> bool) -> Probing<'a, ()> {
+        Probing { forced: None, limit: Duration::from_millis(30), probe: stand_in(hangs), give_up }
+    }
+
+    #[test]
+    fn a_probe_that_never_returns_is_given_up_on_and_the_next_renderer_is_used() {
+        let d = dir("probe-hung");
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let files = Files::new(Some(d.clone()));
+        // another process takes over: the marker stays, naming the hung one
+        let mut problems = Vec::new();
+        let got = pick_probed(&files, &[vk, dx, WindowRenderer::Glow], &mut problems, &mut Vec::new(), probing(Backends::VULKAN, &|| true));
+        assert_eq!(got, None);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        files.release_for_relaunch();
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(vk));
+        // none can: this one goes on
+        let mut given_up = Vec::new();
+        let got = pick_probed(&files, &[vk, dx, WindowRenderer::Glow], &mut Vec::new(), &mut given_up, probing(Backends::VULKAN, &|| false));
+        assert_eq!(got, Some((dx, Some(()))));
+        assert_eq!(given_up, [vk], "processing is told, with or without a folder to write it in");
+        assert_eq!(files.hung_renderers(None), [vk], "kept for the next start and for processing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_slow_probe_is_kept_and_the_last_one_left_is_waited_for() {
+        let d = dir("probe-slow");
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let files = Files::new(Some(d.clone()));
+        let slow = |limit: u64, order: &[WindowRenderer], mut hung: Vec<WindowRenderer>, forced| {
+            let probing = Probing {
+                forced,
+                limit: Duration::from_millis(limit),
+                probe: Arc::new(|_| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    Ok(())
+                }),
+                give_up: &|| panic!("gave up"),
+            };
+            pick_probed(&files, order, &mut Vec::new(), &mut hung, probing)
+        };
+        assert_eq!(slow(60_000, &[vk, dx], Vec::new(), None), Some((vk, Some(()))));
+        assert_eq!(files.hung_renderers(None), [], "slow is no failure");
+        // every other one already hung, or the environment's own choice: no limit
+        assert_eq!(slow(1, &[dx, vk], vec![vk], None), Some((dx, Some(()))));
+        assert_eq!(slow(1, &[vk, dx], Vec::new(), Some(vk)), Some((vk, Some(()))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn renderers_that_hung_are_tried_after_the_others_until_one_starts() {
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        let gl = WindowRenderer::Wgpu(Backends::GL);
+        assert_eq!(demote_hung(vec![vk, dx, gl], &[vk, dx], None), [gl, vk, dx]);
+        assert_eq!(demote_hung(vec![vk, dx, gl], &[], None), [vk, dx, gl]);
+        assert_eq!(demote_hung(vec![vk, dx, gl], &[vk], Some(vk)), [vk, dx, gl], "the environment's choice stays first");
+    }
+
     /// Hostile marker contents (empty, blank, garbage, invalid UTF-8, huge) name no failed start and
     /// never panic, nor does a directory where the marker should be; the start still arms normally.
     #[test]
@@ -881,7 +1020,8 @@ mod tests {
         // (a backend with no adapter anywhere: the probe fails without a driver)
         let none = WindowRenderer::Wgpu(Backends::empty());
         let order = [none, WindowRenderer::Glow];
-        let chosen = pick_probed(&Files::new(None), &order, &mut Vec::new(), false);
+        let probing = Probing { forced: None, limit: Duration::from_secs(60), probe: Arc::new(|b| probe(b, false)), give_up: &|| false };
+        let chosen = pick_probed(&Files::new(None), &order, &mut Vec::new(), &mut Vec::new(), probing);
         assert!(matches!(chosen, Some((WindowRenderer::Glow, None))));
         let lines = crate::first_frame::captured::lines_with(&format!("probing the {} renderer", none.name()));
         assert_eq!(lines.len(), 2, "{lines:?}");
