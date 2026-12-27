@@ -496,7 +496,8 @@ fn named_ids_are_never_widened_by_the_scope() {
     assert!(vis.len() >= 3);
     let named = vis[1];
     let folder = std::env::temp_dir().join("lcc-qs-named-ids");
-    for (scope, extra) in [("catalog", json!({})), ("folder", json!({"path": folder.display().to_string()})), ("selected", json!({})), ("view", json!({}))]
+    for (scope, extra) in
+        [("catalog", json!({})), ("folder", json!({"path": folder.display().to_string()})), ("selected", json!({})), ("view", json!({}))]
     {
         let mut p = json!({"ids": [named.0], "scope": scope, "wait": true, "rescan": true});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

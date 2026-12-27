@@ -246,6 +246,105 @@ fn bench_tiers_writes_its_numbers_and_renders() {
     refused(&d, &["bench-tiers", s(&photos), "--out", s(&out), "--files", "x"]);
 }
 
+#[test]
+fn synthetic_frames_are_written_and_merge() {
+    let d = scratch("merge");
+    let (frames, merged) = (d.join("frames"), d.join("merged"));
+    let listed = succeeds(&d, &["synth-merge", "hdr", "-o", s(&frames)]);
+    let files: Vec<&str> = listed.lines().collect();
+    assert_eq!(files.len(), 3, "{listed}");
+    assert!(files.iter().all(|f| Path::new(f).is_file()), "{listed}");
+    std::fs::create_dir_all(&merged).unwrap();
+    let out = succeeds(&d, &["merge", "hdr", files[0], files[1], files[2], "--output-dir", s(&merged)]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let written: Vec<_> = std::fs::read_dir(&merged).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(written.iter().any(|p| p.extension().is_some_and(|x| x == "dng")), "{v}: {written:?}");
+    for args in [
+        vec!["synth-merge"],
+        vec!["synth-merge", "hdr"],
+        vec!["synth-merge", "nothing", "-o", s(&frames)],
+        vec!["synth-merge", "hdr", "-o"],
+        vec!["merge"],
+        vec!["merge", "hdr"],
+        vec!["merge", "nothing"],
+        vec!["merge", "hdr", "no-such.dng"],
+        vec!["merge", "panorama", files[0], files[1], "--boundary-warp", "nan"],
+        vec!["merge", "hdr", files[0], files[1], "--bracket", "x"],
+    ] {
+        refused(&d, &args);
+    }
+    let err = refused(&d, &["merge", "panorama", files[0], files[1], "--boundary-warp", "inf"]);
+    assert!(err.contains("--boundary-warp"), "{err}");
+}
+
+#[test]
+fn cull_analyzes_the_folder_it_is_given_and_badges_only_that() {
+    let d = scratch("cull");
+    // (the shell's working folder is the resolved one, so the photos are imported by that spelling too)
+    let root = d.canonicalize().unwrap();
+    let (one, two, lib) = (root.join("one"), root.join("two"), root.join("lib"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    png(&one.join("a.png"), 10);
+    png(&two.join("b.png"), 200);
+    succeeds(&d, &["run", "--library", s(&lib), "--import", s(&one), "--import", s(&two), "library.info"]);
+    // the folder typed as a relative path, as at a shell
+    let o = cli(&d, &["cull", "--library", s(&lib), "one"]).current_dir(&root).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
+    let line: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!(line["result"]["measured"], 1, "{out}");
+    // a badge goes on the photos named, whatever is selected when the library opens
+    let changed = |args: &[&str]| -> u64 {
+        let out = succeeds(&d, args);
+        let line: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        line["result"]["changed"].as_u64().unwrap_or_else(|| panic!("{out}"))
+    };
+    assert_eq!(changed(&["cull", "--library", s(&lib), s(&one), "--set-badge", "reject"]), 1);
+    assert_eq!(changed(&["cull", "--library", s(&lib), "--scope", "catalog", "--set-badge", "select"]), 2);
+}
+
+#[test]
+fn a_command_that_would_keep_nothing_is_refused() {
+    let d = scratch("nowhere");
+    let photos = d.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    png(&photos.join("a.png"), 10);
+    // without a library the session is in memory: nothing is catalogued to work on, and nothing is kept
+    let link = lcc_engine::link::sync_link(s(&photos));
+    for args in [
+        vec!["cull", s(&photos)],
+        vec!["quality-scan", s(&photos)],
+        vec!["quality-scan"],
+        vec!["sync-folder", s(&photos)],
+        vec!["sync-folder", s(&photos), "--import", s(&photos)],
+        vec!["open-url", &link],
+    ] {
+        let err = refused(&d, &args);
+        assert!(err.contains("--library"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn run_and_mcp_refuse_an_empty_address() {
+    let d = scratch("empty-address");
+    for args in [
+        vec!["run", "--connect", "", "library.info"],
+        vec!["run", "--connect=", "library.info"],
+        vec!["mcp", "--connect", ""],
+        vec!["mcp", "--connect="],
+    ] {
+        let err = refused(&d, &args);
+        assert!(err.contains("address is empty"), "{args:?}: {err}");
+    }
+    // a bare port is that port on this computer (nothing listens on port 1)
+    let err = refused(&d, &["run", "--connect", "1", "library.info"]);
+    assert!(err.contains("127.0.0.1:1"), "{err}");
+}
+
+/// `calibrate --max`: 0 takes every raw, a limit that the folder reaches or passes takes them all too, and a smaller
+/// one takes files spread over the whole list, not the first ones. (The files are not really raws: only which are
+/// taken is looked at.)
 /// A library with a restore that stopped between setting the old file aside and moving the backup's file in.
 fn interrupted_restore(d: &Path) -> std::path::PathBuf {
     use lcc_engine::catalog::restore_journal::{self as rj, Direction, FORMAT, Kind, RestoreJournal, Restored, Target};
@@ -271,3 +370,33 @@ fn interrupted_restore(d: &Path) -> std::path::PathBuf {
     lib
 }
 
+#[test]
+fn restore_refuses_what_it_would_ignore() {
+    let d = scratch("restore-ignored");
+    let lib = interrupted_restore(&d);
+    let l = s(&lib);
+    for args in [
+        vec!["restore", "--library", l, "--finish", "--confirm"],
+        vec!["restore", "--library", l, "--finish", "--connect"],
+        vec!["restore", "--library", l, "--finish", "--connect", "1"],
+        vec!["restore", "--library", l, "--rollback", "--connect=127.0.0.1:1"],
+        vec!["restore", "--library", l, "--rollback", "--backup", "x"],
+        vec!["restore", "--library", l, "--rollback", "--stamp", "x"],
+        vec!["restore", "--library", l, "--finish", "--expect", "ab"],
+        vec!["restore", "--library", l, "--finish", "--caches", "keep"],
+        vec!["restore", "--library", l, "--list", "--confirm"],
+        vec!["restore", "--library", l, "--list", "--caches", "keep"],
+        vec!["restore", "--library", l, "--undo", "--confirm"],
+        vec!["restore", "--library", l, "--undo", "--backup", "x"],
+        vec!["restore", "--library", l, "--list", "--stamp", "x"],
+        vec!["restore", "--library", l, "--stamp", "x"],
+        vec!["restore", "--library", l, "--list", "--no-open"],
+        vec!["restore", "--finish"],
+        vec!["restore", "--library", l, "--finish", "--rollback"],
+        vec!["restore", "--library"],
+        vec!["restore", "--caches", "all"],
+    ] {
+        refused(&d, &args);
+        assert!(!lib.join("people.json").exists(), "{args:?} carried the restore on");
+    }
+}

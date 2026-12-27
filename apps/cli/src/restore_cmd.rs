@@ -23,7 +23,15 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     let (mut list, mut undo, mut finish, mut rollback, mut no_open) = (false, false, false, false, false);
     let mut library: Option<String> = None;
     let mut i = 0;
+    let mut connect = false;
     while let Some(a) = args.get(i) {
+        let start = i;
+        if crate::run_opts::connect_option(args, &mut i)?.is_some() {
+            connect = true;
+            opts.extend_from_slice(args.get(start..=i).unwrap_or_default());
+            i += 1;
+            continue;
+        }
         let value = |i: &mut usize| -> Result<String, String> {
             *i += 1;
             args.get(*i).cloned().ok_or_else(|| format!("{a} needs a value"))
@@ -34,14 +42,6 @@ fn parse(args: &[String]) -> Result<Ask, String> {
                 opts.push(a.clone());
                 opts.push(v.clone());
                 library = Some(v);
-            }
-            "--connect" => {
-                let bare =
-                    args.get(i + 1).is_some_and(|n| !n.is_empty() && !n.contains('=') && (n.contains(':') || n.chars().all(|c| c.is_ascii_digit())));
-                opts.push(a.clone());
-                if bare {
-                    opts.push(value(&mut i)?);
-                }
             }
             "--list" => list = true,
             "--undo" => undo = true,
@@ -74,6 +74,23 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     if usize::from(list) + usize::from(undo) + usize::from(finish) + usize::from(rollback) > 1 {
         return Err(format!("--list, --undo, --finish and --rollback are one thing each\n{USAGE}"));
     }
+    // an option this action has no use for is refused: taken and ignored, it would read as done
+    let (action, takes): (&str, &[&str]) = match (finish, rollback, list, undo) {
+        (true, ..) => ("--finish", &["--no-open"]),
+        (_, true, ..) => ("--rollback", &["--no-open"]),
+        (_, _, true, _) => ("--list", &["--connect"]),
+        (_, _, _, true) => ("--undo", &["--connect", "--stamp"]),
+        _ => ("a restore", &["--connect", "--backup", "--caches", "--confirm", "--expect"]),
+    };
+    let given = [("--connect", connect), ("--no-open", no_open)]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then(|| flag.to_string()))
+        .chain(params.keys().map(|key| format!("--{key}")));
+    for flag in given {
+        if !takes.contains(&flag.as_str()) {
+            return Err(format!("{flag} does nothing with {action}: leave it out\n{USAGE}"));
+        }
+    }
     if finish || rollback {
         let library = library.ok_or("--finish and --rollback need --library DIR: the folder of the library whose restore did not finish")?;
         return Ok(Ask::Recover { library, finish, open: !no_open });
@@ -85,9 +102,7 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     } else {
         "catalog.restore"
     };
-    if !opts.iter().any(|o| o == "--connect")
-        && let Some(library) = library
-    {
+    if !connect && let Some(library) = library {
         return Ok(Ask::Look { library, id, params });
     }
     opts.push(id.into());
@@ -170,5 +185,14 @@ mod tests {
         assert!(parse(&words(&["--caches", "all"])).is_err());
         assert!(parse(&words(&["--bogus"])).is_err());
         assert!(parse(&words(&["--backup"])).is_err(), "a missing value");
+    }
+
+    #[test]
+    fn connect_is_read_as_run_reads_it() {
+        let Ok(Ask::Run(args)) = parse(&words(&["--connect", "7980", "--list"])) else { panic!("run") };
+        assert_eq!(args.get(..3), Some(&words(&["--connect", "7980", "catalog.backups"])[..]));
+        for bad in [&["--connect", "", "--list"][..], &["--connect=", "--list"], &["--connect", "somewhere", "--list"]] {
+            assert!(parse(&words(bad)).is_err(), "{bad:?}");
+        }
     }
 }

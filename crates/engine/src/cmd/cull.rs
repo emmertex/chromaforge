@@ -1540,7 +1540,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let options = CullAnalyzeOptions {
-        reject_below: p.get("rejectBelow").and_then(Value::as_f64).map(|v| v as f32),
+        reject_below: opt_pct(p, "rejectBelow", C)?,
         pick_best: p.get("pickBest").and_then(Value::as_bool).unwrap_or(false),
         apply_ratings: p.get("applyRatings").and_then(Value::as_bool).unwrap_or(false),
         apply_flags: p.get("applyFlags").and_then(Value::as_bool).unwrap_or(false),
@@ -1777,7 +1777,9 @@ fn set_badge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`badge` must be select, reject, clear or auto, not {badge_str:?}")));
     };
 
-    let ids = dedup_ids(s.targets(p)?);
+    // the photos named; else those of a `scope`, as the other culling commands read it; else the selection
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let ids = if given("scope") && !given("ids") && !given("id") { resolve_targets(s, p, C)? } else { dedup_ids(s.targets(p)?) };
     let mut ops = Vec::new();
     for id in ids {
         let Some(photo) = s.catalog.photo(id) else { continue };
@@ -2537,7 +2539,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Assisted Culling Badge",
             [],
             None,
-            "{ids?, badge: select|reject|clear|auto}: manually override the Assisted Culling badge on selected photos (Mark as Select, Mark as Reject, Clear Badge, or restore automatic evaluation); one undo step → {changed, badge}",
+            "{ids?, scope?: selection|view|folder|collection|catalog, path?, subfolders?, collection?, badge: select|reject|clear|auto}: manually override the Assisted Culling badge on `ids`, else the photos of `scope`, else the selected photos (Mark as Select, Mark as Reject, Clear Badge, or restore automatic evaluation); one undo step → {changed, badge}",
             always,
             set_badge
         ),
@@ -2876,5 +2878,51 @@ mod tests {
         };
         assert_eq!(summary["stacks"].as_u64(), Some(1));
         assert_eq!(s.undo.len(), before_commits + 1);
+    }
+
+    /// A badge goes on the photos the caller names, by `ids` or by `scope`; only a call that names neither acts on the
+    /// selection. `photo.analyze` and `cull.apply` read `scope` the same way.
+    #[test]
+    fn a_badge_with_a_scope_goes_on_the_scope_not_the_selection() {
+        let mut s = Session::with_demo();
+        let vis = s.visible_cloned();
+        assert!(vis.len() >= 3);
+        s.execute("photo.clearAnalysis", &json!({"scope": "catalog"})).unwrap();
+        s.execute("library.select", &json!({"ids": [vis[0].0], "active": vis[0].0})).unwrap();
+        let badged = |s: &Session| -> Vec<PhotoId> {
+            s.catalog.photos().filter(|p| p.cull_report.as_deref().is_some_and(|r| r.manual.is_some())).map(|p| p.id).collect()
+        };
+        let folder = std::env::temp_dir().join("lcc-badge-no-such-folder").display().to_string();
+        let r = s.execute("cull.setBadge", &json!({"badge": "reject", "scope": "folder", "path": folder})).unwrap();
+        assert_eq!((r["changed"].as_u64(), badged(&s).len()), (Some(0), 0), "an empty scope badged the selection: {r}");
+        let in_library = s.catalog.photos().filter(|p| p.in_library()).count();
+        let r = s.execute("cull.setBadge", &json!({"badge": "reject", "scope": "catalog"})).unwrap();
+        assert_eq!((r["changed"].as_u64(), badged(&s).len()), (Some(in_library as u64), in_library), "{r}");
+        s.execute("photo.clearAnalysis", &json!({"scope": "catalog"})).unwrap();
+        // named ids are the target whatever the scope says, and no scope is the selection
+        s.execute("cull.setBadge", &json!({"badge": "select", "ids": [vis[1].0], "scope": "catalog"})).unwrap();
+        assert_eq!(badged(&s), [vis[1]]);
+        s.execute("photo.clearAnalysis", &json!({"scope": "catalog"})).unwrap();
+        s.execute("cull.setBadge", &json!({"badge": "select", "id": vis[2].0, "scope": "catalog"})).unwrap();
+        assert_eq!(badged(&s), [vis[2]]);
+        s.execute("photo.clearAnalysis", &json!({"scope": "catalog"})).unwrap();
+        s.execute("cull.setBadge", &json!({"badge": "select"})).unwrap();
+        assert_eq!(badged(&s), [vis[0]]);
+        assert!(s.execute("cull.setBadge", &json!({"badge": "select", "scope": "moon"})).is_err());
+    }
+
+    /// `rejectBelow` is a sharpness from 0 to 100, checked like the thresholds beside it: anything else is refused, never
+    /// read as "no cut" or cut to a number that rejects every photo.
+    #[test]
+    fn reject_below_is_from_0_to_100() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0].0;
+        for bad in [json!(-0.1), json!(100.1), json!(1e12), json!("50"), json!(true)] {
+            let r = s.execute("photo.analyze", &json!({"ids": [id], "wait": true, "rejectBelow": bad}));
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("rejectBelow")), "{bad}: {r:?}");
+        }
+        for good in [json!(0), json!(100), json!(null)] {
+            s.execute("photo.analyze", &json!({"ids": [id], "wait": true, "rejectBelow": good})).unwrap();
+        }
     }
 }
