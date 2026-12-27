@@ -1629,19 +1629,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         let mut c = ImportCandidate { path: f.clone(), name, ..Default::default() };
         match probes.remove(&f) {
             Some(Ok(info)) => {
-                (c.format, c.kind, c.width, c.height, c.file_size, c.captured) =
-                    (info.format.clone(), info.kind, info.width, info.height, info.file_size, info.captured.clone());
-                // as the import will date it (a sidecar's date, when there is one, still wins there)
-                c.captured = c.captured.or_else(|| info.file_modified.clone());
-                c.preview_only = info.preview_only.clone();
-                if info.kind == MediaKind::Raw {
-                    c.camera = if info.meta.camera.trim().is_empty() {
-                        info.meta.camera_model.trim().to_string()
-                    } else {
-                        info.meta.camera.trim().to_string()
-                    };
-                    c.body = crate::profile_bodies::key_from(&info.meta.camera_model, &info.meta.camera, &info.meta.camera_serial, &c.name);
-                }
+                fill_from_probe(&mut c, &info);
                 if let Some(h) = &info.content_hash {
                     match seen_hash.get(h) {
                         Some(existing) => {
@@ -1680,38 +1668,57 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             }
         }
     }
-    // the JPEGs beside raws (companions on, issue #1692): marked with the raw beside them, so the
-    // review shows them attached to their raw instead of as photos of their own. One the library
-    // already has stays a duplicate: it is its own photo there.
     if input.companions {
-        let mut raws: HashMap<(String, String), String> = HashMap::new();
-        for c in &out {
-            if (c.kind == MediaKind::Raw || is_raw_pair_name(&c.path))
-                && let Some(path) = (c.error.is_none() && c.duplicate.is_none()).then(|| c.path.clone())
-            {
-                raws.insert(companion_key(&path), path);
-            }
-        }
-        if !raws.is_empty() {
-            for p in input.library.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
-                let Some(path) = crate::sidecar::file_path(p) else { continue };
-                if is_raw_pair_name(path) || p.kind == MediaKind::Raw {
-                    raws.entry(companion_key(path)).or_insert(path.to_string());
-                }
-            }
-            for c in &mut out {
-                if c.error.is_none()
-                    && c.duplicate.is_none()
-                    && is_jpeg_pair_name(&c.path)
-                    && let Some(raw) = raws.get(&companion_key(&c.path))
-                {
-                    c.companion_of = Some(raw.clone());
-                }
-            }
-        }
+        mark_companions(&input.library, &mut out);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
     ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0 }
+}
+
+/// A candidate's facts from its probe.
+fn fill_from_probe(c: &mut ImportCandidate, info: &ProbeInfo) {
+    (c.format, c.kind, c.width, c.height, c.file_size) = (info.format.clone(), info.kind, info.width, info.height, info.file_size);
+    // as the import will date it (a sidecar's date, when there is one, still wins there)
+    c.captured = info.captured.clone().or_else(|| info.file_modified.clone());
+    c.preview_only = info.preview_only.clone();
+    if info.kind == MediaKind::Raw {
+        c.camera = if info.meta.camera.trim().is_empty() { info.meta.camera_model.trim().to_string() } else { info.meta.camera.trim().to_string() };
+        c.body = crate::profile_bodies::key_from(&info.meta.camera_model, &info.meta.camera, &info.meta.camera_serial, &c.name);
+    }
+}
+
+/// The JPEGs beside raws (companions on, issue #1692): marked with the raw beside them, so the
+/// review shows them attached to their raw instead of as photos of their own. One the library
+/// already has stays a duplicate: it is its own photo there. Marked afresh each time: a raw found
+/// to be a duplicate releases its JPEG.
+pub fn mark_companions(library: &lcc_catalog::Catalog, candidates: &mut [ImportCandidate]) {
+    let mut raws: HashMap<(String, String), String> = HashMap::new();
+    for c in candidates.iter_mut() {
+        c.companion_of = None;
+        if (c.kind == MediaKind::Raw || is_raw_pair_name(&c.path))
+            && let Some(path) = (c.error.is_none() && c.duplicate.is_none()).then(|| c.path.clone())
+        {
+            raws.insert(companion_key(&path), path);
+        }
+    }
+    if raws.is_empty() {
+        return;
+    }
+    for p in library.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
+        let Some(path) = crate::sidecar::file_path(p) else { continue };
+        if is_raw_pair_name(path) || p.kind == MediaKind::Raw {
+            raws.entry(companion_key(path)).or_insert(path.to_string());
+        }
+    }
+    for c in candidates {
+        if c.error.is_none()
+            && c.duplicate.is_none()
+            && is_jpeg_pair_name(&c.path)
+            && let Some(raw) = raws.get(&companion_key(&c.path))
+        {
+            c.companion_of = Some(raw.clone());
+        }
+    }
 }
 
 pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Result<ImportReport> {
@@ -4213,6 +4220,10 @@ impl Session {
     }
 }
 
+/// The import review without the wait ([`check::list_with`], [`check::Checker`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "import/check.rs"]
+pub mod check;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "import/stream.rs"]
 mod stream;
