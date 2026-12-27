@@ -411,6 +411,7 @@
   "{name}: click to open this photo": "{name}: натисніть, щоб відкрити це фото",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "{n} JPEG у {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "Пропущено локальних фото: {n}{0:.0}. У колекціях лише фото з каталогу (спершу імпортуйте їх)",
   "{n} MB": "{n} МБ",
   "{n} Selected as a Roll": "Вибрані ({n}) як плівка",
   "{n} Selected, Each on Its Own": "Вибрані ({n}), кожне окремо",

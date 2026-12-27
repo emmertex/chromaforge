@@ -446,6 +446,7 @@
   "{name}: click to open this photo": "{name}: klicka för att öppna det här fotot",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "{n} JPEG-filer i {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "{n} lokala foto{} hoppades över: samlingar innehåller foton från katalogen (importera dem först)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "{n} markerade som en rulle",
   "{n} Selected, Each on Its Own": "{n} markerade, var för sig",

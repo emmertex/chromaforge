@@ -1960,10 +1960,8 @@ pub struct UiState {
     /// kept for the session (`export.previewMode`).
     #[serde(skip)]
     pub export_preview_hdr: bool,
-    /// The left sidebar's sections: their order, which are hidden and which are folded shut.
-    pub sidebar: crate::sidebar::SidebarLayout,
     /// The folded sidebar sections and side panels (`panel:<key>`) as older settings files listed them.
-    /// [`UiState::sanitized`] moves them to [`UiState::sidebar`] and [`UiState::columns`]; always empty after.
+    /// [`UiState::sanitized`] moves the panels' to [`UiState::columns`]; always empty after.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_sidebar: Vec<String>,
     /// Preset and profile groups the user folded or unfolded (`preset:<group>`, `profile:<group>`,
@@ -2151,9 +2149,6 @@ pub struct UiState {
     /// An album just made: the Albums tree opens the folders down to it, once.
     #[serde(skip)]
     pub reveal_album: Option<u64>,
-    /// A keyword just made from the sidebar: Keywords opens down to it, once.
-    #[serde(skip)]
-    pub reveal_keyword: Option<String>,
     /// A folder Photo ▸ Show in Folders went to (its Folders row's path): the sidebar's Folders
     /// section opens down to it and scrolls to it, once.
     #[serde(skip)]
@@ -2164,9 +2159,6 @@ pub struct UiState {
     /// A Folders row being dragged (its path): dropped on another folder, it moves there on disk.
     #[serde(skip)]
     pub dragging_folder: Option<String>,
-    /// A sidebar section being dragged by its header (dropped between sections to move it there).
-    #[serde(skip)]
-    pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
     /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
@@ -2372,13 +2364,10 @@ pub struct UiState {
     #[serde(skip)]
     pub peek: crate::module::EdgeFlags,
     /// The right group's order and hidden panels for the module on screen.
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub panel_order: Vec<crate::module::PanelId>,
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub hidden_panels: Vec<crate::module::PanelId>,
-    /// Whether these settings know the Develop module's Classic left column. An older file has
-    /// never seen the optional "My Photos" panel that column offers, so [`Self::sanitized`] keeps
-    /// that panel hidden rather than letting it appear beside the column it works with.
-    #[serde(default)]
-    pub develop_classic: bool,
     pub screen_mode: crate::module::ScreenMode,
     #[serde(skip)]
     pub lights_out: crate::module::LightsOut,
@@ -2757,11 +2746,6 @@ pub enum Dialog {
         #[serde(default)]
         texts: std::collections::BTreeMap<String, String>,
     },
-    /// Rename a keyword on every photo (children included).
-    RenameKeyword {
-        from: String,
-        to: String,
-    },
     /// Rename every face of `from` to `to`. `merge` is the user's yes to combining with the person
     /// `to` already names.
     RenamePerson {
@@ -2786,9 +2770,6 @@ pub enum Dialog {
         person: bool,
         /// A new keyword is given to the selected photos.
         add_to_selected: bool,
-        /// Opened from the sidebar's Keywords header: the new keyword is shown there once made.
-        #[serde(default)]
-        reveal: bool,
     },
     /// Edit Keyword Set: a set's name and its nine slots (an empty one is an empty slot). `replaces`:
     /// the set being edited (renamed when the name changes); `None` saves a new set (from Recent
@@ -2816,11 +2797,6 @@ pub enum Dialog {
         keyword: String,
         /// Photos that have it (or one below it).
         count: usize,
-    },
-    /// Merge keywords into another one on every photo.
-    MergeKeywords {
-        from: Vec<String>,
-        into: String,
     },
     /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds, and
     /// which file type goes on top of each stack.
@@ -3504,7 +3480,6 @@ impl Default for UiState {
             draw_faces: false,
             hdr_preview: true,
             export_preview_hdr: false,
-            sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             group_open: Default::default(),
             section_open: Default::default(),
@@ -3566,11 +3541,9 @@ impl Default for UiState {
             quit: false,
             dragging_photos: None,
             reveal_album: None,
-            reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
             dragging_folder: None,
-            dragging_section: None,
             curve_channel: "parametric".into(),
             mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
@@ -3642,11 +3615,7 @@ impl Default for UiState {
             auto_hide: Default::default(),
             peek: Default::default(),
             panel_order: Vec::new(),
-            // Develop's Classic column offers upstream's My Photos sidebar as a panel of its own:
-            // there, but out of the way until it is asked for (the panel header's menu, or
-            // `panel.show {"panel": "sources", "visible": true}`)
-            hidden_panels: vec![crate::module::PanelId::Sources],
-            develop_classic: true,
+            hidden_panels: Vec::new(),
             screen_mode: Default::default(),
             lights_out: Default::default(),
             identity_plate: Default::default(),
@@ -4183,18 +4152,6 @@ impl UiState {
         self.tree_open.insert(key.to_string(), open);
     }
 
-    /// Whether the sidebar section with this id is folded shut (one never folded, or no section: no).
-    #[cfg(test)]
-    pub fn sidebar_section_collapsed(&self, id: &str) -> bool {
-        crate::sidebar::SidebarSection::from_id(id).is_some_and(|s| self.sidebar.is_collapsed(s))
-    }
-    /// Fold or unfold the sidebar section with this id.
-    #[cfg(test)]
-    pub fn toggle_sidebar_section(&mut self, id: &str) {
-        if let Some(s) = crate::sidebar::SidebarSection::from_id(id) {
-            self.sidebar.toggle_collapsed(s);
-        }
-    }
     pub fn flyout_open(&self, id: &str) -> bool {
         self.open_flyouts.iter().any(|s| s == id)
     }
@@ -4269,23 +4226,7 @@ impl UiState {
         }
         self.clamp_ranges();
         self.adopt_open_sections();
-        self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
         self.adopt_panel_folds();
-        // A settings file written before Develop had its Classic column knows nothing of the
-        // "My Photos" panel that column offers (upstream's sidebar, kept for upstream pulls): it
-        // starts hidden there, so the column is what Develop shows, as for a fresh install.
-        if !self.develop_classic {
-            self.develop_classic = true;
-            let hide = |hidden: &mut Vec<crate::module::PanelId>| {
-                if !hidden.contains(&crate::module::PanelId::Sources) {
-                    hidden.push(crate::module::PanelId::Sources);
-                }
-            };
-            hide(&mut self.hidden_panels);
-            for layout in self.layouts.values_mut() {
-                hide(&mut layout.hidden);
-            }
-        }
         // the zoom control's choices: a level of the list, as Lightroom's; a click ratio saved by an older
         // version (1100 %, or any other) becomes the nearest level
         if !ZOOM_LEVELS.iter().any(|l| l.0 == self.zoom_list) {

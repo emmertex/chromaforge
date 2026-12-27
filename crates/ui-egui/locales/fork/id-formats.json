@@ -441,6 +441,7 @@
   "{name}: click to open this photo": "{name}: klik untuk membuka foto ini",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "{n} JPEG di {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "{n} foto Lokal{:.0} dilewati: koleksi hanya dapat berisi foto katalog (impor terlebih dahulu)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "{n} yang dipilih sebagai satu rol",
   "{n} Selected, Each on Its Own": "{n} yang dipilih, masing-masing sendiri",

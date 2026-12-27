@@ -476,6 +476,7 @@
   "{name}: {e}": "{name}: {e}",
   "{n} JPEG files": "{n} tệp JPEG",
   "{n} JPEGs in {dir}": "{n} tệp JPEG trong {dir}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "Đã bỏ qua {n} ảnh cục bộ{0:.0}: bộ sưu tập chỉ chứa ảnh catalog (hãy nhập trước)",
   "{n} MB": "{n} MB",
   "{n} Selected as a Roll": "{n} ảnh đã chọn như một cuộn",
   "{n} Selected, Each on Its Own": "{n} ảnh đã chọn, từng ảnh riêng",

@@ -3604,28 +3604,37 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     // files catalogued where they are (never deleted as temporary replacements)
     let mut in_place: std::collections::HashSet<String> = Default::default();
+    // browsed records by master (a master and its virtual copies share a file, and join together)
+    let mut browsed: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
+    if !opts.local {
+        for p in s.catalog.photos().filter(|p| p.local && !p.deleted) {
+            browsed.entry(p.copy_of.unwrap_or(p.id)).or_default().push(p.id);
+        }
+    }
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, read) => {
-                if s.catalog.photo(id).is_some_and(|p| p.local) {
-                    ops.push(Op::SetLocal { id, local: false });
-                    ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &read));
-                    promote_ops(s, id, opts, &now, &mut ops);
-                }
-                // "Import as new": a trashed photo with the same content is replaced, as for a new file
-                if let Some(old) = s
-                    .catalog
-                    .photo(id)
-                    .and_then(|p| p.content_hash.clone())
-                    .or_else(|| read.content.clone())
-                    .and_then(|h| trash_content.get(crate::sync::base_hash(&h)).map(|(_, id)| id))
-                    && purged.insert(*old)
-                {
-                    purge.push(*old);
-                }
-                report.imported.push(id.0);
-                if s.catalog.photo(id).is_some_and(|p| !p.untouched_local()) {
-                    report.promoted_changed.push(id.0);
+                for id in joining(&s.catalog, &browsed, id) {
+                    if s.catalog.photo(id).is_some_and(|p| p.local) {
+                        ops.push(Op::SetLocal { id, local: false });
+                        ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &read));
+                        promote_ops(s, id, opts, &now, &mut ops);
+                    }
+                    // "Import as new": a trashed photo with the same content is replaced, as for a new file
+                    if let Some(old) = s
+                        .catalog
+                        .photo(id)
+                        .and_then(|p| p.content_hash.clone())
+                        .or_else(|| read.content.clone())
+                        .and_then(|h| trash_content.get(crate::sync::base_hash(&h)).map(|(_, id)| id))
+                        && purged.insert(*old)
+                    {
+                        purge.push(*old);
+                    }
+                    report.imported.push(id.0);
+                    if s.catalog.photo(id).is_some_and(|p| !p.untouched_local()) {
+                        report.promoted_changed.push(id.0);
+                    }
                 }
             }
             PreparedItem::Duplicate { path, existing, reason, hash } => {
@@ -3676,9 +3685,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 // keeping its culling and edits
                 let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
-                let Some(id) = promote else { continue };
+                let Some(found) = promote else { continue };
+                let group = joining(&s.catalog, &browsed, found);
+                let first = group.first().copied().unwrap_or(found);
                 if origins {
-                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                    report.origins.push((first.0, origin_of(&path, companion_from)));
                 }
                 if stored == path {
                     in_place.insert(path.clone());
@@ -3686,18 +3697,20 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 if let Some((src, why)) = companion_failed {
                     report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
                 }
-                report.warnings.extend(dng_warning(&path, id, dng_not_made));
-                report.warnings.extend(fallback_warning(&failed_replacement, &path, id));
+                report.warnings.extend(dng_warning(&path, first, dng_not_made));
+                report.warnings.extend(fallback_warning(&failed_replacement, &path, first));
                 let file_name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| stored.clone());
-                let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
-                ops.push(Op::Relink { id, file_name, source: Source::File { path: stored.clone() }, format });
-                ops.push(Op::SetLocal { id, local: false });
-                // a record browsed without hashes (issue #2522) takes the ones this import's read gave
-                ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &ReadHashes::of(&info)));
-                promote_ops(s, id, opts, &now, &mut ops);
+                for id in group {
+                    let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
+                    ops.push(Op::Relink { id, file_name: file_name.clone(), source: Source::File { path: stored.clone() }, format });
+                    ops.push(Op::SetLocal { id, local: false });
+                    // a record browsed without hashes (issue #2522) takes the ones this import's read gave
+                    ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &ReadHashes::of(&info)));
+                    promote_ops(s, id, opts, &now, &mut ops);
+                    report.imported.push(id.0);
+                }
                 // the raw this import added: a companion skipped beside it is its (source path)
-                stored_of.insert(path, id);
-                report.imported.push(id.0);
+                stored_of.insert(path, first);
             }
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, companion_from, .. } = *r;
@@ -3968,6 +3981,20 @@ fn apply_settings(s: &Session, p: &mut Photo, opts: &ImportOptions, now: &str) {
         p.edited = Some(now.to_string());
         p.history.push(lcc_catalog::HistoryStep { label, settings: d, batch: None });
     }
+}
+
+/// The browsed (Local) records that join the library when the file of `found` is imported:
+/// `found`, its master and the other virtual copies of the same file, master first. Import goes by
+/// file and finds only one of them. `browsed` holds the Local records by master.
+fn joining(library: &lcc_catalog::Catalog, browsed: &HashMap<PhotoId, Vec<PhotoId>>, found: PhotoId) -> Vec<PhotoId> {
+    let Some(photo) = library.photo(found) else { return vec![found] };
+    let same_file = |id: &PhotoId| library.photo(*id).is_some_and(|p| p.source == photo.source);
+    let mut group: Vec<PhotoId> = browsed.get(&photo.copy_of.unwrap_or(found)).into_iter().flatten().copied().filter(same_file).collect();
+    if !group.contains(&found) {
+        group.push(found);
+    }
+    group.sort_by_key(|id| library.photo(*id).is_some_and(|p| p.copy_of.is_some()));
+    group
 }
 
 /// The ops that give a browsed (Local) photo joining the library what the import sets

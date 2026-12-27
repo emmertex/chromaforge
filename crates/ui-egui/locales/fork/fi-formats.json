@@ -442,6 +442,7 @@
   "{name}: click to open this photo": "{name}: avaa tämä kuva napsauttamalla",
   "{name}: {e}": "{name}: {e}",
   "{n} JPEGs in {dir}": "JPEG-kuvia kansiossa {dir}: {n}",
+  "{n} Local photo{} skipped: collections hold catalog photos (import them first)": "Ohitettuja paikallisia kuvia: {n}{:.0}: kokoelmat sisältävät katalogin kuvia (tuo ne ensin)",
   "{n} MB": "{n} Mt",
   "{n} Selected as a Roll": "Valitut ({n}) filmirullana",
   "{n} Selected, Each on Its Own": "Valitut ({n}), kukin erikseen",

@@ -99,13 +99,12 @@ fn drawn(h: &Headless, c: &Column) -> Vec<(PanelId, Painted)> {
     out
 }
 
-/// The panels of a column that must be on screen: shown, and with something to show now. (My Photos, hidden unless it is
-/// asked for, has a title of its own.)
+/// The panels of a column that must be on screen: shown, and with something to show now.
 fn expected(h: &Headless, c: &Column) -> Vec<PanelId> {
     let applies = |p: PanelId| {
         if p.is_edit_section() { crate::panels::edit::section_applies(&h.app, p) } else { crate::module::panel_applies(&h.app, p) }
     };
-    c.panels.iter().copied().filter(|p| *p != PanelId::Sources && !h.app.ui.hidden_panels.contains(p) && applies(*p)).collect()
+    c.panels.iter().copied().filter(|p| !h.app.ui.hidden_panels.contains(p) && applies(*p)).collect()
 }
 
 /// From the column's outer edge, which is the window's, to the middle of the triangle.

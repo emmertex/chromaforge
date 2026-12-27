@@ -1388,11 +1388,10 @@ mod tests {
         let ctx = fonts_ctx(&[]);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         for (locale, letters, ranges) in languages {
             app.ui.dialog = None;
             let text = painted_text(&ctx, &mut app, locale);
-            assert!(text.contains(locale.tr("My Photos")) && text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
+            assert!(text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
             for (command, title) in [("app.about", "About {app}"), ("app.shortcuts", "Keyboard Shortcuts"), ("app.settings", "Settings")] {
                 app.ui.dialog = None;
                 app.run(command, serde_json::json!({})).unwrap();
@@ -1495,14 +1494,6 @@ mod tests {
         set_language(Locale::En);
     }
 
-    /// Upstream's My Photos sidebar is one of Develop's Classic panels now, hidden until it is
-    /// asked for: the tests that look for its labels (Meine Fotos, Мої фото, My Photos) show it
-    /// first, so what they read is on screen. (Develop is entered before: a module's first visit shows its own panels.)
-    fn show_my_photos(app: &mut crate::LccApp) {
-        app.run("module.switch", serde_json::json!({"module": "develop"})).unwrap();
-        app.ui.hidden_panels.retain(|p| *p != crate::module::PanelId::Sources);
-    }
-
     /// The text the whole window paints over a few frames in `language`.
     fn painted_text(ctx: &egui::Context, app: &mut crate::LccApp, language: Locale) -> String {
         fn collect(shape: &egui::epaint::Shape, text: &mut String) {
@@ -1545,15 +1536,13 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         let ids = |app: &crate::LccApp| crate::menus::menu_entries(app).into_iter().map(|entry| entry.id).collect::<Vec<_>>();
         let english_ids = ids(&app);
         for language in Locale::ALL {
             let text = painted_text(&ctx, &mut app, *language);
             // (Classic names the catalog's row All Photographs, as Lightroom Classic)
-            for label in ["My Photos", "All Photographs"] {
-                assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
-            }
+            let label = "All Photographs";
+            assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
             assert_eq!(app.font_language, *language, "the fonts follow the language");
             assert_eq!(ids(&app), english_ids, "{language:?}: command ids are presentation-independent");
         }

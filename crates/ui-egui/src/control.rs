@@ -654,11 +654,9 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             ok(Value::Null)
         }
         "ui.set" => {
-            // an arrangement of the sidebar is checked, not made whole as a settings file's is
-            let sidebar = match p.get("sidebar").map(crate::sidebar::SidebarLayout::parse).transpose() {
-                Ok(s) => s,
-                Err(e) => return err(e),
-            };
+            if let Some(error) = unknown_panel(p) {
+                return err(error);
+            }
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lcc_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
@@ -673,22 +671,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                     }
                     if let Err(error) = crate::docking::set_widths(&mut u, p) {
                         return err(error);
-                    }
-                    if let Some(sidebar) = sidebar {
-                        u.sidebar = sidebar;
-                    }
-                    // `collapsedSidebar`, as scripts from before `sidebar` set it: the folded sections
-                    if let Some(ids) = p.get("collapsedSidebar").and_then(Value::as_array) {
-                        use crate::sidebar::SidebarSection;
-                        if p.get("sidebar").is_some() {
-                            return err("ui.set: give `sidebar` or the older `collapsedSidebar`, not both".to_string());
-                        }
-                        if let Some(unknown) = ids.iter().find(|id| id.as_str().and_then(SidebarSection::from_id).is_none()) {
-                            return err(format!("ui.set: `collapsedSidebar`: unknown section {unknown} ({})", SidebarSection::ids()));
-                        }
-                        for section in SidebarSection::ALL {
-                            u.sidebar.set_collapsed(section, ids.iter().any(|id| id.as_str() == Some(section.id())));
-                        }
                     }
                     // `openSections`, as scripts set it: exactly these Edit sections open, through their panels' folds
                     if let Some(ids) = p.get("openSections").and_then(Value::as_array) {
@@ -711,7 +693,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                             u.set_solo(column.name, false);
                         }
                     }
-                    // the sections' folds live in `sidebar` and the panels' in `columns`, as do older names a script sets
+                    // the panels' folds live in `columns`, as do older names a script sets
                     u.adopt_panel_folds();
                     // a language named by a script is a choice, as one picked in the menu; asking for
                     // System default resolves it now
@@ -1063,6 +1045,17 @@ pub fn save_screenshot(app: &mut LccApp, image: &egui::ColorImage, path: Option<
         },
         None => json!({"ok": false, "error": "no writer configured"}),
     }
+}
+
+/// The first panel list in a `ui.set` that names no panel of this version. A saved settings file drops such names
+/// (`module::lenient_panels`), but a script that mistypes one is told so.
+fn unknown_panel(p: &Value) -> Option<String> {
+    let layouts = p.get("layouts").and_then(Value::as_object).into_iter().flat_map(|m| m.values());
+    let nested = layouts.flat_map(|l| [("layouts.order", l.get("order")), ("layouts.hidden", l.get("hidden"))]);
+    [("panelOrder", p.get("panelOrder")), ("hiddenPanels", p.get("hiddenPanels"))].into_iter().chain(nested).find_map(|(name, list)| {
+        let error = serde_json::from_value::<Vec<crate::module::PanelId>>(list?.clone()).err()?;
+        Some(format!("ui.set: `{name}`: {error}"))
+    })
 }
 
 #[cfg(test)]
