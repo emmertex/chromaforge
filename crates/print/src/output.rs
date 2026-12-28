@@ -349,6 +349,9 @@ pub fn to_jpeg_icc(
     if settings.job.color.bit16 {
         out.warnings.push("JPEG output is 8-bit; 16-bit output needs PDF".into());
     }
+    if settings.page_crop_marks() {
+        out.warnings.push("crop marks are drawn in PDF files only".into());
+    }
     let ppi = settings.job.dpi.round().clamp(1.0, 65_535.0) as u16;
     for (i, p) in doc.pages.iter().enumerate() {
         if !progress(i, n) {

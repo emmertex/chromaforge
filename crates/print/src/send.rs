@@ -10,7 +10,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 use lcc_layout::render::{PhotoSource, RenderOptions, render_page};
-use lcc_layout::{Document, PT_PER_INCH};
+use lcc_layout::{Document, PT_PER_INCH, Size};
 
 use crate::ipp::{self, JobState};
 use crate::output::{PdfOptions, to_jpeg_icc, to_pdf};
@@ -116,11 +116,75 @@ fn spooler_error(printer: &str, e: lcc_winspool::Error) -> PrintError {
     }
 }
 
+/// What the printer says about itself, asked before anything is rendered or sent. A certificate it doesn't trust
+/// stops the job; a printer that can't be asked is sent the job anyway, with a warning.
+fn ask(uri: &str, pins: &[String], warnings: &mut Vec<String>) -> Result<Option<ipp::PrinterInfo>> {
+    match ipp::printer_info_pinned(uri, pins) {
+        Ok(info) => Ok(Some(info)),
+        Err(e @ PrintError::UntrustedCertificate { .. }) => Err(e),
+        Err(e) => {
+            warnings.push(format!("could not ask the printer for its formats and options ({e}); sent as asked"));
+            Ok(None)
+        }
+    }
+}
+
+/// Whether to send the printer `mime`: one that lists no formats is not one that takes none.
+fn takes(info: Option<&ipp::PrinterInfo>, mime: &str) -> bool {
+    info.is_none_or(|i| i.formats.is_empty() || i.accepts(mime))
+}
+
+/// The printer options asked for, less those the printer says it doesn't offer.
+fn offered(info: Option<&ipp::PrinterInfo>, asked: &ipp::DriverOptions, warnings: &mut Vec<String>) -> ipp::DriverOptions {
+    match info {
+        Some(info) => {
+            let (d, w) = asked.supported_by(&info.options);
+            warnings.extend(w);
+            d
+        }
+        None => asked.clone(),
+    }
+}
+
+/// How far (points, about a millimetre) a printer's paper may be from the page and still be that paper.
+const PAPER_SLACK: f32 = 3.0;
+
+/// The printer's paper the size of `page`, as the job names it: hundredths of a millimetre, the short side first
+/// (a landscape page is turned by the printer).
+fn printer_paper(info: &ipp::PrinterInfo, page: Size) -> Option<[i32; 2]> {
+    let sides = |s: Size| (s.w.min(s.h), s.w.max(s.h));
+    let (short, long) = sides(page);
+    let off = |m: &ipp::Media| {
+        let (a, b) = sides(m.size);
+        (a - short).abs().max((b - long).abs())
+    };
+    let paper = info.media.iter().filter(|m| off(m) <= PAPER_SLACK).min_by(|a, b| off(a).total_cmp(&off(b)))?;
+    let (a, b) = sides(paper.size);
+    let hmm = |pt: f32| (pt / PT_PER_INCH * 2540.0).round() as i32;
+    Some([hmm(a), hmm(b)])
+}
+
+/// The job's name: the title, numbered when the print goes as `n` jobs, cut so that the number survives. Also
+/// whether it was cut.
+fn job_name(title: &str, i: usize, n: usize) -> (String, bool) {
+    let number = if n > 1 { format!(" ({}/{n})", i + 1) } else { String::new() };
+    let head = ipp::clip(title, ipp::MAX_NAME.saturating_sub(number.len()));
+    (format!("{head}{number}"), head.len() < title.len())
+}
+
+fn warn_once(warnings: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for w in more {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    }
+}
+
 /// Renders `doc` and prints it on `uri`.
 ///
-/// The printer is asked which formats it takes; when it can't be asked, PDF is sent. A job the
-/// printer aborts or cancels is an error. On Windows a system printer name prints through the
-/// spooler ([`send_to_system_printer`]).
+/// The printer is asked which formats, options and paper it takes; when it can't be asked, PDF is sent. A job the
+/// printer aborts or cancels is an error, whichever of a print's jobs it is. On Windows a system printer name prints
+/// through the spooler ([`send_to_system_printer`]).
 pub fn send_to_printer(
     uri: &str,
     doc: &Document,
@@ -136,53 +200,87 @@ pub fn send_to_printer(
     ipp::IppUri::parse(uri)?;
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let mut warnings = Vec::new();
-    let formats = match ipp::printer_info(uri) {
-        Ok(info) => Some(info),
-        Err(e) => {
-            warnings.push(format!("could not ask the printer for its formats ({e}); sending PDF"));
-            None
-        }
-    };
-    let pdf_ok = formats.as_ref().is_none_or(|i| i.accepts("application/pdf"));
-    let jpeg_ok = formats.as_ref().is_some_and(|i| i.accepts("image/jpeg"));
-    let (format, files, pages) = if pdf_ok {
+    let info = ask(uri, &[], &mut warnings)?;
+    let (format, files, pages) = if takes(info.as_ref(), "application/pdf") {
         let out = to_pdf(doc, settings, photos, text, &opt.pdf, progress)?;
         warnings.extend(out.warnings);
+        if settings.page_crop_marks() || doc.page.bleed > 0.0 {
+            warnings.push("crop marks and bleed make the page larger than the paper, so the printer may scale it down".into());
+        }
         ("application/pdf", out.files, out.pages)
-    } else if jpeg_ok {
+    } else if takes(info.as_ref(), "image/jpeg") {
         let out = to_jpeg_icc(doc, settings, photos, text, opt.pdf.photo_profile.as_deref().map(Vec::as_slice), progress)?;
         warnings.extend(out.warnings);
         ("image/jpeg", out.files, out.pages)
     } else {
-        let list = formats.map(|i| i.formats.join(", ")).unwrap_or_default();
+        let list = info.map(|i| i.formats.join(", ")).unwrap_or_default();
         return Err(PrintError::Ipp(format!("the printer takes neither PDF nor JPEG (it takes: {list})")));
     };
-    // the printer's own options, less those it says it doesn't offer
-    let driver = match &formats {
-        Some(info) => {
-            let (d, w) = settings.job.driver.supported_by(&info.options);
-            warnings.extend(w);
-            d
-        }
-        None => settings.job.driver.clone(),
-    };
-    let mut jobs = Vec::new();
+    let driver = offered(info.as_ref(), &settings.job.driver, &mut warnings);
+    let media = info.as_ref().and_then(|i| printer_paper(i, doc.page.size));
+    if media.is_none() && info.as_ref().is_some_and(|i| !i.media.is_empty()) {
+        warnings.push("the printer lists no paper of the page's size, so it chooses the paper".into());
+    }
     let n = files.len();
-    for (i, bytes) in files.iter().enumerate() {
-        let name = if n > 1 { format!("{} ({}/{n})", opt.title, i + 1) } else { opt.title.clone() };
-        jobs.push(ipp::print_job_with(uri, &opt.user, &name, format, copies, &driver, bytes)?);
+    if n > 1 && copies > 1 {
+        warnings.push("each page is a job of its own, so the copies come out page by page rather than collated".into());
     }
-    let state = match jobs.last() {
-        Some(&id) if id > 0 && !opt.wait.is_zero() => follow(uri, &opt.user, id, opt.wait, opt.poll),
-        _ => None,
-    };
-    if let Some(s) = &state
-        && (s.state == JobState::ABORTED || s.state == JobState::CANCELED)
-    {
-        let why = if s.message.is_empty() { s.reasons.join(", ") } else { s.message.clone() };
-        return Err(PrintError::Ipp(format!("the printer {} the job: {why}", s.label())));
+    let mut jobs: Vec<i32> = Vec::new();
+    for (i, bytes) in files.into_iter().enumerate() {
+        let (name, cut) = job_name(&opt.title, i, n);
+        if cut {
+            warn_once(&mut warnings, [format!("the job name was cut to {} bytes", ipp::MAX_NAME)]);
+        }
+        let ticket = ipp::JobTicket { user: &opt.user, name: &name, format, copies, driver: &driver, media };
+        match ipp::print_job_pinned(uri, &ticket, bytes, &[]) {
+            Ok(a) => {
+                jobs.push(a.job);
+                warn_once(&mut warnings, a.warnings);
+            }
+            Err(e) if i == 0 => return Err(e),
+            // the person has to know what is already printing before trying again
+            Err(e) => {
+                let ids: Vec<String> = jobs.iter().map(i32::to_string).collect();
+                return Err(PrintError::Ipp(format!(
+                    "page {} of {n} was not taken ({e}); the pages before it are with the printer already (jobs {})",
+                    i + 1,
+                    ids.join(", ")
+                )));
+            }
+        }
     }
+    let state = follow_all(uri, &jobs, opt, &mut warnings)?;
     Ok(Sent { format: format.to_string(), jobs, pages, copies, state, warnings })
+}
+
+/// Follows every job of a print, all within `opt.wait`. A job aborted or canceled is an error; otherwise the state
+/// is the first that is not completed, else the last.
+fn follow_all(uri: &str, jobs: &[i32], opt: &SendOptions, warnings: &mut Vec<String>) -> Result<Option<JobState>> {
+    let mut state: Option<JobState> = None;
+    if opt.wait.is_zero() {
+        return Ok(state);
+    }
+    let until = Instant::now() + opt.wait;
+    for (page, &id) in jobs.iter().enumerate() {
+        if id <= 0 {
+            warn_once(warnings, ["the printer gave no job number, so the job's progress isn't known".to_string()]);
+            continue;
+        }
+        let (s, failed) = follow(uri, &opt.user, id, until, opt.poll);
+        if let Some(e) = failed {
+            warnings.push(format!("the printer didn't say how job {id} went: {e}"));
+        }
+        let Some(s) = s else { continue };
+        if s.state == JobState::ABORTED || s.state == JobState::CANCELED {
+            let why = if s.message.is_empty() { s.reasons.join(", ") } else { s.message.clone() };
+            let which = if jobs.len() > 1 { format!(" for page {} of {}", page + 1, jobs.len()) } else { String::new() };
+            return Err(PrintError::Ipp(format!("the printer {} the job{which}: {why}", s.label())));
+        }
+        if state.as_ref().is_none_or(|x| x.state == JobState::COMPLETED) {
+            state = Some(s);
+        }
+    }
+    Ok(state)
 }
 
 /// Prints `doc` on the Windows printer `name` through the spooler: every page rendered at the
@@ -215,6 +313,9 @@ pub fn send_to_system_printer(
         output,
     };
     let mut warnings = Vec::new();
+    if settings.page_crop_marks() {
+        warnings.push("crop marks are drawn in PDF files only".into());
+    }
     if settings.job.color.bit16 {
         warnings.push("the Windows print spooler takes 8-bit pages; 16-bit output needs PDF".into());
     }
@@ -264,29 +365,24 @@ pub fn submit_document(uri: &str, ticket: &ipp::JobTicket<'_>, document: &[u8], 
         return Err(PrintError::Invalid("the document is empty".into()));
     }
     let mut warnings = Vec::new();
-    let driver = match ipp::printer_info_pinned(uri, pins) {
-        Ok(info) => {
-            if !info.formats.is_empty() && !info.accepts(ticket.format) {
-                return Err(PrintError::Ipp(format!("the printer doesn't take {} (it takes: {})", ticket.format, info.formats.join(", "))));
-            }
-            let (d, w) = ticket.driver.supported_by(&info.options);
-            warnings.extend(w);
-            d
-        }
-        Err(e @ PrintError::UntrustedCertificate { .. }) => return Err(e),
-        Err(e) => {
-            warnings.push(format!("could not ask the printer for its formats and options ({e}); sent as asked"));
-            ticket.driver.clone()
-        }
-    };
-    let t = ipp::JobTicket { driver: &driver, copies: lcc_winspool::clamp_copies(ticket.copies), ..*ticket };
-    let job = ipp::print_job_pinned(uri, &t, document, pins)?;
-    Ok(Submitted { job, warnings })
+    let info = ask(uri, pins, &mut warnings)?;
+    if let Some(i) = &info
+        && !takes(Some(i), ticket.format)
+    {
+        return Err(PrintError::Ipp(format!("the printer doesn't take {} (it takes: {})", ticket.format, i.formats.join(", "))));
+    }
+    let driver = offered(info.as_ref(), ticket.driver, &mut warnings);
+    let t = ipp::JobTicket { driver: &driver, ..*ticket };
+    let accepted = ipp::print_job_pinned(uri, &t, document.to_vec(), pins)?;
+    warnings.extend(accepted.warnings);
+    Ok(Submitted { job: accepted.job, warnings })
 }
 
-/// Polls the job state until it is final or `wait` passes; `None` when the printer won't say.
-fn follow(uri: &str, user: &str, id: i32, wait: Duration, poll: Duration) -> Option<JobState> {
-    let until = Instant::now() + wait;
+/// Polls the job state until it is final or `until` passes (it is asked at least once): the last state the printer
+/// gave, and why it stopped saying if it did.
+fn follow(uri: &str, user: &str, id: i32, until: Instant, poll: Duration) -> (Option<JobState>, Option<PrintError>) {
+    // never a busy loop, whatever was asked
+    let poll = poll.max(Duration::from_millis(10));
     let mut last = None;
     loop {
         match ipp::job_state(uri, user, id) {
@@ -294,13 +390,13 @@ fn follow(uri: &str, user: &str, id: i32, wait: Duration, poll: Duration) -> Opt
                 let done = s.is_final();
                 last = Some(s);
                 if done {
-                    return last;
+                    return (last, None);
                 }
             }
-            Err(_) => return last,
+            Err(e) => return (last, Some(e)),
         }
         if Instant::now() >= until {
-            return last;
+            return (last, None);
         }
         std::thread::sleep(poll.min(until.saturating_duration_since(Instant::now())));
     }
@@ -332,6 +428,18 @@ mod unit_tests {
         assert!(e.contains("spooler is stopped"), "{e}");
         let e = merge_printers(down(), no_cups).unwrap_err().to_string();
         assert!(e.contains("spooler is stopped") && e.contains("refused"), "{e}");
+    }
+
+    #[test]
+    fn a_job_number_survives_a_long_title() {
+        assert_eq!(job_name("Sheet", 0, 1), ("Sheet".into(), false));
+        assert_eq!(job_name("Sheet", 1, 2), ("Sheet (2/2)".into(), false));
+        let title = "é".repeat(200);
+        let (name, cut) = job_name(&title, 2, 12);
+        assert!(cut && name.len() <= ipp::MAX_NAME && name.ends_with(" (3/12)"), "{} {name}", name.len());
+        let exact = "t".repeat(ipp::MAX_NAME - " (1/2)".len());
+        assert_eq!(job_name(&exact, 0, 2), (format!("{exact} (1/2)"), false));
+        assert!(job_name(&format!("{exact}t"), 0, 2).1);
     }
 
     #[test]

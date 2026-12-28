@@ -33,15 +33,19 @@ Stores user templates, active print settings/template, chosen printer URI, CUPS 
 ## IPP Discovery, Media & Driver Options
 
 - `printui.media {uri}` queries IPP `Get-Printer-Attributes`:
-  - Paper sizes: `media-col-database`, fallback `media-supported` PWG names; `printui.pageSetup {media}` accepts printer names or self-describing PWG names (e.g. `iso_a5_148x210mm`) and clamps page margins to printer's unprintable margins.
+  - Paper sizes: `media-col-database`, fallback `media-supported` PWG names (`custom_min_`/`custom_max_` limits are not paper); `printui.pageSetup {media}` accepts printer names or self-describing PWG names (e.g. `iso_a5_148x210mm`) and clamps page margins to printer's unprintable margins.
+  - Margins are the bordered ones: of a paper listed both borderless and bordered, the bordered entry; of `media-*-margin-supported`, the smallest above 0 (no job asks to be borderless). A printer that reports none leaves the layout's margins.
   - Options: `media-type-supported`, `media-source-supported`, `media-col-default`, `print-quality-supported`/`-default` (3 Draft, 4 Normal, 5 High), `sides-supported`/`-default`.
 - `printui.driver {mediaType, mediaSource, printQuality, sides}` (`null` = printer default) persists in `settings.job.driver`. Sent as `media-col {media-type, media-source}`, `print-quality`, `sides` (PWG 5100.7). Unsupported options are omitted with warning in `last.warnings`; keywords with spaces or control chars are never sent.
 
 ## Sending Jobs (`lcc_print::send::send_to_printer`)
 
-- `printui.print {destination: "printer"}` queries `Get-Printer-Attributes` for supported formats: sends single PDF or 1 JPEG job per page if JPEG-only (error if neither).
-- Sends `copies` (`settings.job.copies`, 1–999).
-- Polls `Get-Job-Attributes` up to 20 s: aborted/canceled → error; `printui.state` → `last.state` holds `completed`, `pending`, or `processing`.
+- `printui.print {destination: "printer"}` queries `Get-Printer-Attributes` for supported formats: sends single PDF or 1 JPEG job per page if JPEG-only (error if neither). A printer that lists no formats is sent PDF, as is one that can't be asked (with a warning); an untrusted certificate stops the job before anything is rendered. `submit_document` (plug-ins) decides the same way.
+- Sends `copies` (`settings.job.copies`, 1–999) and, when the printer lists a paper within 1 mm of the page, `media-col {media-size}` in hundredths of mm, short side first. Otherwise a warning says the printer chooses the paper. With crop marks or bleed the PDF page is larger than the paper (warned); raster output draws no crop marks (warned).
+- A JPEG print is one job per page, named `title (i/n)` (names are cut to 255 bytes, with a warning); with copies > 1 they are not collated (warned). A page refused part way says which jobs the printer already has.
+- A status of `successful-ok-ignored-or-substituted-attributes` (or an unsupported-attributes group) is a warning naming what was ignored.
+- Polls `Get-Job-Attributes` of every job, up to 20 s in all: any aborted/canceled → error; `printui.state` → `last.state` holds `completed`, `pending`, or `processing`.
+- Both `ipp://` and `ipps://` are `lcc-net` POSTs (30 s without progress ends one; replies are capped at 16 MiB and 200,000 values). A URI without a port means 631, `http://` and `https://` too.
 
 ## Encrypted Printing (`ipps://`, `https://`, RFC 7472)
 

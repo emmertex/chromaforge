@@ -239,9 +239,8 @@ pub fn print(
             };
             // SAFETY: `band` holds `rows` top-down 24-bit rows of `page.width` pixels, each padded
             // to 4 bytes, exactly what `bmi` describes; both live across the call.
-            let r = unsafe {
-                StretchDIBits(g.dc, x, top, w, height, 0, 0, page.width as i32, rows, band.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY)
-            };
+            let r =
+                unsafe { StretchDIBits(g.dc, x, top, w, height, 0, 0, page.width as i32, rows, band.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY) };
             if blit_failed(r) {
                 return Err(last_error("StretchDIBits"));
             }
