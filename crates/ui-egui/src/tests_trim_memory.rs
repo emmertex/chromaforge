@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
-use crate::render::Slot;
+use crate::render::{HIDDEN_THUMBS, Slot};
 use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -47,28 +47,40 @@ fn trimming_drops_the_stage_caches_and_the_view_makes_them_again() {
     assert!(h.step_until(Duration::from_secs(30), again), "the view comes back after a trim");
 }
 
-#[test]
-fn going_to_the_background_cuts_the_grids_thumbnail_textures() {
+/// The photo grid on `photos` photos (the demo library and virtual copies of it), every thumbnail made.
+fn grid(photos: usize) -> Headless {
     let mut session = lcc_engine::Session::with_demo();
-    // the demo library is smaller than HIDDEN_THUMBS: two virtual copies of each photo take the grid past it
     let ids: Vec<u64> = session.catalog.photos().map(|p| p.id.0).collect();
-    for _ in 0..2 {
-        session.execute("photo.virtualCopy", &json!({"ids": ids})).unwrap();
+    while session.catalog.photos().count() < photos {
+        let more = ids.len().min(photos - session.catalog.photos().count());
+        session.execute("photo.virtualCopy", &json!({"ids": &ids[..more]})).unwrap();
     }
     let app = LccApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 4000.0], 1.0);
     let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid"}), T);
     assert_eq!(r["ok"], true, "{r}");
     // thumbnails are made on other threads: wait for them, not for a number of frames
-    let made = |h: &Headless| h.app.renderer.thumb_textures() > crate::render::HIDDEN_THUMBS && h.app.renderer.pending_thumbs() == 0;
-    assert!(h.step_until(Duration::from_secs(60), made), "more thumbnails than are kept: {}", h.app.renderer.thumb_textures());
-    let shown = h.app.renderer.thumb_textures();
-    h.app.trim_memory(false);
-    assert_eq!(h.app.renderer.thumb_textures(), shown, "in front, the thumbnails stay");
-    h.app.renderer.trim_memory(true);
-    let kept = h.app.renderer.thumb_textures();
-    assert!(kept <= crate::render::HIDDEN_THUMBS, "in the background the textures go ({shown} → {kept})");
-    // and the grid asks for them again
-    let again = |h: &Headless| h.app.renderer.thumb_textures() >= shown;
-    assert!(h.step_until(Duration::from_secs(60), again), "back to {shown}: {}", h.app.renderer.thumb_textures());
+    let made = |h: &Headless| h.app.renderer.thumb_textures() == photos && h.app.renderer.pending_thumbs() == 0;
+    assert!(h.step_until(Duration::from_secs(60), made), "{photos} thumbnails: {}", h.app.renderer.thumb_textures());
+    h
+}
+
+#[test]
+fn going_to_the_background_cuts_the_grids_thumbnail_textures() {
+    // up to HIDDEN_THUMBS are kept whole; with one more they go
+    for photos in [HIDDEN_THUMBS, HIDDEN_THUMBS + 1] {
+        let mut h = grid(photos);
+        h.app.trim_memory(false);
+        assert_eq!(h.app.renderer.thumb_textures(), photos, "in front, the thumbnails stay");
+        h.app.trim_memory(true);
+        let kept = h.app.renderer.thumb_textures();
+        if photos > HIDDEN_THUMBS {
+            assert!(kept <= HIDDEN_THUMBS, "in the background the textures go ({photos} → {kept})");
+        } else {
+            assert_eq!(kept, photos, "a few textures are kept whole");
+        }
+        // and the grid asks for them again
+        let again = |h: &Headless| h.app.renderer.thumb_textures() == photos;
+        assert!(h.step_until(Duration::from_secs(60), again), "back to {photos}: {}", h.app.renderer.thumb_textures());
+    }
 }
