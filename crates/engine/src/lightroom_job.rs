@@ -293,10 +293,18 @@ pub struct LightroomJob {
 impl LightroomJob {
     /// Snapshot session state only.  This constructor performs no filesystem work.
     pub fn new(s: &mut crate::Session, path: PathBuf, update_existing: bool) -> crate::Result<Self> {
+        // (the eager importer and the streamed one write the same photos, albums and stacks: one at a time. This is where
+        // `library.importLightroom`, the app's import and the Capture One import all begin)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.refuse_while_importing(crate::import_turn::Refused::SecondImport)?;
+            crate::lightroom_import::refuse_while_unfinished(s, &path)?;
+        }
         // a photo deleted here stays deleted: the catalog's record is matched, not restored
         let opts = ImportOptions {
             mode: ImportMode::Add,
             on_deleted: crate::import::OnDeleted::Skip,
+            import_held_companions: true,
             // a Capture One catalog holds the settings and metadata itself: no sidecar or embedded XMP reaches its photos
             ignore_xmp: crate::capture_one_catalog::is_capture_one(&path),
             ..ImportOptions::default()
@@ -397,6 +405,15 @@ pub fn commit_prepared(s: &mut crate::Session, prepared: PreparedLightroom) -> c
 }
 
 fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom) -> crate::Result<LightroomCompletion> {
+    // (a job made before a streamed import began is not committed beside it)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = s
+        .refuse_while_importing(crate::import_turn::Refused::SecondImport)
+        .and_then(|()| crate::lightroom_import::refuse_while_unfinished(s, Path::new(&prepared.data.source)))
+    {
+        prepared.normal.rollback();
+        return Err(e);
+    }
     if prepared.cancelled {
         prepared.normal.rollback();
         return Err(cancelled());
@@ -525,6 +542,7 @@ mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         }
     }
 
@@ -576,6 +594,7 @@ mod tests {
                 stacks: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                not_media: Vec::new(),
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),

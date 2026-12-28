@@ -27,6 +27,7 @@ pub use settings::*;
 pub use tone_eq::ToneEq;
 pub use vignetting_calibration::{
     DEFAULT_VIGNETTING_CALIBRATION_PERCENT, EmbeddedVignettingMap, EvCodes, VignettingMapId, VignettingMapOrigin, absorb_portable, embed_portable,
+    portable_partial,
 };
 
 use serde_json::Value;

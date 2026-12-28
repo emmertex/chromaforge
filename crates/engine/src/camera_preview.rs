@@ -5080,7 +5080,9 @@ mod tests {
             let (sensor, reference, clipped) = proxies(&raw, &bytes, &transform, PROXY, 0.0, None, None).unwrap();
             let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
             let colour = profile.as_ref().and_then(|p| Some((p.matrix().mul(&transform.matrix.inverse()?), p.hue_sat.clone())));
-            let unsmoothed = fit_look(&sensor, &reference, &clipped, colour).unwrap();
+            // (from process V18 the photo's own matrix is held to the camera model's standard colour)
+            let standard = standard_colour(&raw, &transform);
+            let unsmoothed = fit_look_with(&sensor, &reference, &clipped, colour, standard, false).unwrap();
             let fitted = with_smooth_tone(unsmoothed.clone());
             let fitted = match profile.as_ref().and_then(|p| p.tone) {
                 Some(pooled) => CameraLook { tone: extend_tone(&fitted.tone, &pooled), ..fitted },

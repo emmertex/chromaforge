@@ -4,31 +4,13 @@
 /// Fixed UUID so re-importing replaces rather than duplicates.
 const UUID: &str = "6C0A1B7E2F4D4E0C9A3B5D7F1E2C4A60";
 
+/// Settings beside the sliders the export check reads ([`crate::dataset::baseline_sliders`], all set to 0).
 const SETTINGS: &[(&str, &str)] = &[
     ("WhiteBalance", "As Shot"),
-    ("Exposure2012", "0.00"),
-    ("Contrast2012", "0"),
-    ("Highlights2012", "0"),
-    ("Shadows2012", "0"),
-    ("Whites2012", "0"),
-    ("Blacks2012", "0"),
-    ("Texture", "0"),
-    ("Clarity2012", "0"),
-    ("Dehaze", "0"),
-    ("Vibrance", "0"),
-    ("Saturation", "0"),
-    ("ParametricShadows", "0"),
-    ("ParametricDarks", "0"),
-    ("ParametricLights", "0"),
-    ("ParametricHighlights", "0"),
     ("Sharpness", "0"),
     ("LuminanceSmoothing", "0"),
     ("ColorNoiseReduction", "0"),
-    ("LensProfileEnable", "0"),
     ("AutoLateralCA", "0"),
-    ("VignetteAmount", "0"),
-    ("PostCropVignetteAmount", "0"),
-    ("GrainAmount", "0"),
     ("ConvertToGrayscale", "False"),
     ("HasCrop", "False"),
 ];
@@ -38,10 +20,16 @@ pub fn baseline_xmp() -> String {
     for (k, v) in SETTINGS {
         attrs.push_str(&format!("\n    crs:{k}=\"{v}\""));
     }
+    for k in crate::dataset::baseline_sliders() {
+        let zero = if k == "Exposure2012" { "0.00" } else { "0" };
+        attrs.push_str(&format!("\n    crs:{k}=\"{zero}\""));
+    }
     let curve = |name: &str| {
         format!("   <crs:{name}>\n    <rdf:Seq>\n     <rdf:li>0, 0</rdf:li>\n     <rdf:li>255, 255</rdf:li>\n    </rdf:Seq>\n   </crs:{name}>\n")
     };
     let curves: String = ["ToneCurvePV2012", "ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"].iter().map(|n| curve(n)).collect();
+    // every Point Color slot unused
+    let points = "   <crs:PointColors>\n    <rdf:Seq>\n     <rdf:li>-1.000000, -1.000000, -1.000000, -1.000000, -1.000000, -1.000000, -1.000000, -1.000000</rdf:li>\n    </rdf:Seq>\n   </crs:PointColors>\n";
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -88,7 +76,7 @@ pub fn baseline_xmp() -> String {
      <rdf:li xml:lang="x-default">Neutral baseline for camera colour calibration exports</rdf:li>
     </rdf:Alt>
    </crs:Description>
-{curves}  </rdf:Description>
+{curves}{points}  </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>
 "#
@@ -110,5 +98,15 @@ mod tests {
         assert!(!props.contains_key("crs:CameraProfile"));
         // what the collector checks: the preset itself is at the baseline
         assert!(crate::dataset::baseline_problem(&props).is_none());
+        // and it resets every slider the check refuses, so a photo it was applied to passes
+        let mut edited: std::collections::BTreeMap<String, Vec<String>> =
+            crate::dataset::baseline_sliders().map(|k| (format!("crs:{k}"), vec!["7".into()])).collect();
+        edited.insert("crs:PointColors".into(), vec!["0.5, 0.2, 0.1".into()]);
+        for k in ["crs:HueAdjustmentMagenta", "crs:ColorGradeGlobalLum", "crs:RedHue", "crs:LensManualDistortionAmount", "crs:PointColors"] {
+            assert!(edited.contains_key(k), "{k}");
+        }
+        assert!(crate::dataset::baseline_problem(&edited).is_some());
+        edited.extend(props.clone());
+        assert_eq!(crate::dataset::baseline_problem(&edited), None);
     }
 }

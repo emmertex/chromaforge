@@ -15,6 +15,8 @@ use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
 pub const WINDOW: &str = "app-profile-manager";
+/// The name its size and place are saved under.
+pub const KEPT: &str = "profileManager";
 const KEY: &str = "profileManager";
 const COLS: Columns = Columns { info_w: 230.0 };
 

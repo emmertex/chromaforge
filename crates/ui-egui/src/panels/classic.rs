@@ -57,7 +57,6 @@ pub fn title(p: PanelId) -> &'static str {
         PanelId::Keywording => "Keywording",
         PanelId::KeywordList => "Keyword List",
         PanelId::Metadata => "Metadata",
-        PanelId::Sources => "My Photos",
         PanelId::Presets => "Presets",
         PanelId::Edit => "Edit",
         PanelId::Crop => "Crop",

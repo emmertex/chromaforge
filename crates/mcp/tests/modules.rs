@@ -38,7 +38,8 @@ fn every_module_has_commands_and_runs_one_headless() {
         let mine: Vec<&&str> = ids.iter().filter(|id| prefixes.iter().any(|p| id.starts_with(p))).collect();
         assert!(!mine.is_empty(), "{module}: no commands");
         for id in &mine {
-            assert!(names.contains(&command_tool_name(id)), "{module}: {id} is not an MCP tool");
+            // (what only a person decides is no tool)
+            assert_eq!(names.contains(&command_tool_name(id)), !lcc_mcp::ALWAYS_DENY.contains(*id), "{module}: {id}");
         }
         n += 1;
         let r = rpc(&mut s, n, "tools/call", json!({"name": command_tool_name(call), "arguments": params}));

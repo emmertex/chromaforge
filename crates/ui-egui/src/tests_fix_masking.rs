@@ -443,7 +443,8 @@ fn a_section_title_clicked_in_solo_mode_folds_the_others_in_both_layouts() {
 #[test]
 fn the_section_menu_turns_solo_mode_on_in_both_layouts() {
     for compact in [false, true] {
-        let mut h = masking_panel(compact);
+        // (tall: a build with the AI features has more above the sections)
+        let mut h = masking_panel_of(compact, 2000.0);
         exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
         h.step();
         assert!(!h.app.ui.mask_solo);

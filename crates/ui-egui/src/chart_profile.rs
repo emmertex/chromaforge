@@ -258,8 +258,14 @@ fn adjust_in(state: &mut ChartProfileState, opts: &mut ChartProfileDialog, comma
     let prep = state.shots.get(slot).and_then(|s| s.as_ref()).and_then(|s| s.prepared.clone()).ok_or("the chart photo isn't read yet")?;
     match command {
         "cameraProfile.turn" => {
+            // the next turn the grid's shape allows: A01 moves to another corner the chart can have it in
+            let chart = opts.chart(slot);
+            let corners = opts.corners_at(slot).and_then(|c| cp::corners_from_normalized(&prep.frame, c));
             let t = opts.turns.get_mut(slot).ok_or("no such chart slot")?;
             *t = (*t + 1) % 4;
+            if corners.is_some_and(|c| c.contradicts_turns(chart, *t)) {
+                *t = (*t + 1) % 4;
+            }
         }
         "cameraProfile.find" => {
             let found =
@@ -365,15 +371,8 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
     };
     let apply: Vec<PhotoId> = (0..2).filter_map(|i| shot(i).and_then(|s| s.photo)).collect();
 
-    let bodies: Vec<String> = {
-        let mut b: Vec<String> = Vec::new();
-        for k in apply.iter().filter_map(|id| app.session.catalog.photo(*id).and_then(|p| lcc_engine::profile_bodies::key_of(p))) {
-            if !b.contains(&k) {
-                b.push(k);
-            }
-        }
-        b
-    };
+    // the key each photo's renders use, with the serial number read from the file when the catalog has none
+    let bodies = app.session.body_keys(&apply);
     let fp = fingerprint(app, opts);
     app.chart_profile.error = None;
     crate::tasks::spawn(
@@ -390,9 +389,7 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
             let library =
                 lcc_engine::camera_profiles::dcp_library_dir().ok_or("no camera-profiles folder (no configuration folder on this system)")?;
             let installed = cp::install(&mut app.session, &library, &dcp, &bodies, on_exists, &apply).map_err(|e| e.to_string())?;
-            if let (Some(o), Some(i)) = (report.as_object_mut(), installed.as_object()) {
-                o.extend(i.clone());
-            }
+            cp::merge_installed(&mut report, &installed);
             Ok(report)
         }) {
             Ok(report) => {
@@ -699,7 +696,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let Some(px) = cp::corners_from_normalized(&prep.frame, corners) else { return };
     let chart = opts.chart(slot);
     let turns = opts.turns_at(slot) % 4;
-    let layout = if turns % 2 == 1 { camprof::reference::Layout { columns: chart.layout.rows, rows: chart.layout.columns } } else { chart.layout };
+    let layout = chart.layout.turned(turns);
     let (fw, fh) = (prep.frame.width.max(1) as f64, prep.frame.height.max(1) as f64);
     let extent = px.patch_extent(layout, camprof::SAMPLE_FRACTION);
     let green = egui::Color32::from_rgb(80, 220, 120);
@@ -765,8 +762,14 @@ pub(crate) fn report_warnings(report: &Value) -> Vec<String> {
         )),
     }
     let told = usize::try_from(n).ok().and_then(cp::clipped_warning);
+    let model = report["cameraModel"].as_str().unwrap_or_default();
+    let left_as = report["notApplied"].as_array().map_or(0, Vec::len);
+    if left_as > 0 {
+        lines.push(crate::i18n::tr_format!("Not applied to a chart photo of another camera: the profile is for “{model}”.", model = model));
+    }
+    let said = cp::not_applied_warning(model, left_as);
     let all = report["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    lines.extend(all.filter(|w| told.as_deref() != Some(*w)).map(str::to_string));
+    lines.extend(all.filter(|w| told.as_deref() != Some(*w) && said.as_deref() != Some(*w)).map(str::to_string));
     lines
 }
 

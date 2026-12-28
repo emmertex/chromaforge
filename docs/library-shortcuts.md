@@ -34,6 +34,7 @@ Enter opens the active photo without changing the selection. Text fields, dialog
 - **The photo that stays in place:** under the pointer for the wheel; for the slider and the keys the active photo if on screen, else the middle one. In Square Grid with date headings it keeps its height and moves to its new column. At the top or end of the library it may move.
 - Photos glide to their new places (150 ms; not with **Reduce motion**).
 - `Cmd/Ctrl + =` / `Cmd/Ctrl + -`: Zoom In / Out in loupe; in Grid, `Cmd/Ctrl + =` opens active photo at Fit (`Cmd/Ctrl + -` no-op).
+- **Export module:** `Z`, `Space`, `Cmd/Ctrl + =`, `Cmd/Ctrl + -` and `Cmd/Ctrl + Alt + 0` zoom its preview, not the loupe; `Cmd/Ctrl + 0` fits it (there only).
 
 ## Keyword Sets
 

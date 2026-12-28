@@ -203,23 +203,46 @@ impl ImageSourceData {
     /// Assembles a PSD model from this data plus the parts a TIFF stores natively: the header
     /// (dimensions, depth, colour mode, channel count), the image resources (tag 34377) and the
     /// merged image (the TIFF's pixels).
-    pub fn into_psd(self, header: Header, resources: Vec<ImageResource>, image_data: ImageData) -> PsdFile {
+    ///
+    /// A block kept in little-endian layout ([`TaggedBlock::is_foreign_order`]) cannot go into a
+    /// PSD: it is dropped, and the returned warnings say so. Layers were encoded for
+    /// [`Self::version`], so a header of the other version is an error.
+    pub fn into_psd(mut self, header: Header, resources: Vec<ImageResource>, image_data: ImageData) -> Result<(PsdFile, Vec<String>)> {
+        if self.layer_info.is_some() && header.version != self.version {
+            return Err(PsdError::invalid(format!("the layers are {:?} data and the header says {:?}", self.version, header.version)));
+        }
+        let mut dropped = 0usize;
+        let mut keep = |blocks: &mut Vec<TaggedBlock>| {
+            let before = blocks.len();
+            blocks.retain(|b| !b.is_foreign_order());
+            dropped += before - blocks.len();
+        };
+        keep(&mut self.global_blocks);
+        for layer in self.layer_info.iter_mut().flat_map(|i| &mut i.layers) {
+            keep(&mut layer.blocks);
+        }
+        let warnings = (dropped > 0)
+            .then(|| format!("{dropped} little-endian block(s) of unknown layout dropped: a PSD cannot hold them"))
+            .into_iter()
+            .collect();
         let placement = if matches!(&self.layer_info_key, b"Lr16" | b"Lr32") && self.layer_info.is_some() {
             LayerInfoPlacement::GlobalBlock { index: 0, signature: *b"8BIM", key: self.layer_info_key, padding: None }
         } else {
             LayerInfoPlacement::Section
         };
-        PsdFile {
+        let file = PsdFile {
             header,
             color_mode_data: Vec::new(),
             resources,
             layer_info: self.layer_info,
             layer_info_placement: placement,
+            section_layer_info: None,
             global_layer_mask: self.global_layer_mask,
             global_blocks: self.global_blocks,
             layer_mask_trailing: self.trailing,
             image_data,
-        }
+        };
+        Ok((file, warnings))
     }
 }
 
@@ -1223,8 +1246,8 @@ pub mod transcode {
         }
 
         // The descriptor walk mirrors `descriptor.rs` (`read_descriptor`, `read_value`) step for
-        // step, nesting accounting included: a nested descriptor or list costs one level for the
-        // value and one for the descriptor, and the same inputs are accepted or refused by both
+        // step, nesting accounting included: a nested descriptor costs one level and so does a
+        // list, and the same inputs are accepted or refused by both
         // (`tests_parity`). The depth is a parameter, so an early `?` cannot leave it raised.
         fn descriptor(&mut self, depth: usize) -> Result<()> {
             if depth > MAX_DEPTH {
@@ -1269,7 +1292,7 @@ pub mod transcode {
                         self.reference_item()?;
                     }
                 }
-                b"Objc" | b"GlbO" => self.descriptor(depth + 1)?,
+                b"Objc" | b"GlbO" => self.descriptor(depth)?,
                 b"VlLs" => {
                     let n = self.u32()?;
                     self.r.check_count(u64::from(n), 4)?;
@@ -1311,7 +1334,7 @@ pub mod transcode {
                 }
                 b"ObAr" => {
                     self.u32()?;
-                    self.descriptor(depth + 1)?;
+                    self.descriptor(depth)?;
                 }
                 other => return Err(PsdError::Unsupported(format!("descriptor OSType {:?}", String::from_utf8_lossy(other)))),
             }
@@ -1470,38 +1493,52 @@ pub mod transcode {
             if !(1..=3).contains(&version) {
                 return Err(PsdError::invalid(format!("filter effects version {version}")));
             }
-            self.sized_region(true, |t| {
-                while !t.r.is_empty() {
-                    t.pascal(1)?;
-                    t.u32()?;
-                    t.sized_region(true, |it| {
-                        let top = it.i32()?;
-                        it.i32()?;
-                        let bottom = it.i32()?;
-                        it.i32()?;
-                        let rect_h = height(top, bottom);
-                        it.u32()?;
-                        let max = it.u32()?;
-                        if max > crate::filter_effects::MAX_SLOTS {
-                            return Err(PsdError::LimitExceeded("filter effects: too many channels"));
-                        }
-                        for _ in 0..max.saturating_add(2) {
-                            if it.u32()? != 0 {
-                                it.effects_plane(rect_h)?;
+            // one section per smart object, each padded to 4, as `FilterEffects::parse` reads them
+            loop {
+                let len = self.r.clone().u64()?;
+                self.sized_region(true, |t| {
+                    while !t.r.is_empty() {
+                        t.pascal(1)?;
+                        t.u32()?;
+                        t.sized_region(true, |it| {
+                            let top = it.i32()?;
+                            it.i32()?;
+                            let bottom = it.i32()?;
+                            it.i32()?;
+                            let rect_h = height(top, bottom);
+                            it.u32()?;
+                            let max = it.u32()?;
+                            if max > crate::filter_effects::MAX_SLOTS {
+                                return Err(PsdError::LimitExceeded("filter effects: too many channels"));
                             }
+                            for _ in 0..max.saturating_add(2) {
+                                if it.u32()? != 0 {
+                                    it.effects_plane(rect_h)?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if !t.r.is_empty() && t.u8()? != 0 {
+                            let top = t.i32()?;
+                            t.i32()?;
+                            let bottom = t.i32()?;
+                            t.i32()?;
+                            t.effects_plane(height(top, bottom))?;
                         }
-                        Ok(())
-                    })?;
-                    if !t.r.is_empty() && t.u8()? != 0 {
-                        let top = t.i32()?;
-                        t.i32()?;
-                        let bottom = t.i32()?;
-                        t.i32()?;
-                        t.effects_plane(height(top, bottom))?;
                     }
+                    Ok(())
+                })?;
+                let pad = ((4 - len % 4) % 4).min(self.remaining() as u64);
+                self.raw(pad as usize)?;
+                let rest = self.r.peek_rest();
+                // what is left is the zero padding of the block, copied by the caller
+                if rest.iter().all(|&b| b == 0) && rest.len() <= 3 {
+                    return Ok(());
                 }
-                Ok(())
-            })
+                if rest.len() < 8 {
+                    return Err(PsdError::invalid(format!("filter effects: {} unexpected bytes after the data", rest.len())));
+                }
+            }
         }
 
         fn effects_plane(&mut self, rows: Rows) -> Result<()> {
@@ -1697,6 +1734,7 @@ pub mod transcode {
                 PsdError::Invalid(_) => "invalid",
                 PsdError::Decompress(_) => "decompress",
                 PsdError::Unsupported(_) => "unsupported",
+                PsdError::Cancelled => "cancelled",
             }
         }
 
@@ -1879,16 +1917,16 @@ pub mod transcode {
         }
 
         /// The deepest nesting each reader accepts, found by trying: they must be the same, and
-        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs two
-        /// levels, a list in a list one).
+        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs one
+        /// level, as does a list in a list).
         #[test]
         fn the_nesting_limit_is_the_same_and_pinned() {
             let deepest = |build: &dyn Fn(usize) -> Descriptor, max: usize| {
                 (1..=max).take_while(|&k| descriptor_agrees(&format!("nesting {k}"), &bytes(build(k)))).last().unwrap_or(0)
             };
-            // The descriptor at nesting k sits at depth 2 (k - 1), and an empty one may sit at 64.
+            // The descriptor at nesting k sits at depth k - 1, and an empty one may sit at 64.
             let descriptors = deepest(&nested_descriptors, 80);
-            assert_eq!(descriptors, MAX_DEPTH / 2 + 1);
+            assert_eq!(descriptors, MAX_DEPTH + 1);
             // Past the limit both readers must still agree (and both refuse).
             for k in descriptors + 1..=descriptors + 40 {
                 assert!(!descriptor_agrees(&format!("nesting {k}"), &bytes(nested_descriptors(k))));
@@ -1899,8 +1937,7 @@ pub mod transcode {
             for m in lists + 1..=lists + 40 {
                 assert!(!descriptor_agrees(&format!("lists {m}"), &bytes(nested_lists(m))));
             }
-            // An empty descriptor at the end of `m` lists sits at depth m + 2 (odd depths happen
-            // here), so the descriptor's own check is what refuses the first one past the limit.
+            // An empty descriptor at the end of `m` lists sits at depth m + 1.
             let in_lists = |m: usize| {
                 let mut v = Value::Descriptor(Descriptor::new("innr"));
                 for _ in 0..m {
@@ -1909,8 +1946,8 @@ pub mod transcode {
                 Descriptor::new("null").with("list", v)
             };
             let in_lists_max = deepest(&in_lists, 90);
-            assert_eq!(in_lists_max, MAX_DEPTH - 2);
-            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH - 1))));
+            assert_eq!(in_lists_max, MAX_DEPTH - 1);
+            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH))));
         }
 
         /// The depth is a parameter now: a failed probe cannot leave it raised, so the second
@@ -1919,7 +1956,7 @@ pub mod transcode {
         #[test]
         fn a_failed_first_probe_does_not_spend_the_nesting_budget() {
             let mut data = 3u32.to_be_bytes().to_vec();
-            data.extend(bytes(nested_descriptors(MAX_DEPTH / 2 + 1)));
+            data.extend(bytes(nested_descriptors(MAX_DEPTH + 1)));
             let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little);
             assert!(t.descriptor_shaped(), "the descriptor at the limit must be recognised after the version prefix");
             assert_eq!(t.remaining(), 0);
@@ -2258,7 +2295,7 @@ mod tests {
             let back = roundtrip(&d);
             assert_eq!(back.layer_info_key, d.layer_info_key);
             // The 16/32-bit model goes back into a PSD as a global block, like Photoshop's.
-            let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone());
+            let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone()).unwrap().0;
             assert!(matches!(psd.layer_info_placement, LayerInfoPlacement::GlobalBlock { .. }));
             let again = PsdFile::from_bytes(&psd.to_bytes().unwrap()).unwrap();
             assert_eq!(known(&ImageSourceData::from_psd(&again)).layer_info, known(&d).layer_info);
@@ -2866,6 +2903,27 @@ mod tests {
         assert_eq!(FilterEffects::parse(&back.global_blocks[0].data).unwrap(), fx);
     }
 
+    /// Every smart object's section is converted, not only the first. A round trip alone cannot
+    /// tell: what is left unconverted comes back unchanged.
+    #[test]
+    fn every_filter_effects_section_is_converted() {
+        use crate::filter_effects::{EffectsPlane, FilterEffects, FilterEffectsItem};
+        let plane = EffectsPlane::encode(Compression::Rle, &[1, 2, 3, 4, 5, 6], 3, 2, 8).unwrap();
+        let rect = crate::layer::Rect { top: 0, left: 0, bottom: 2, right: 3 };
+        let item =
+            FilterEffectsItem { id: "x".into(), version: 1, rect, depth: 8, max_channels: 1, slots: vec![Some(plane), None, None], mask: None };
+        // the block's data as it is in a little-endian TIFF: after the header, signature and key
+        let little = |items: usize| {
+            let fx = FilterEffects { version: 1, items: vec![item.clone(); items] };
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"FEid", fx.to_bytes())], ..Default::default() };
+            let (out, _) = d.to_bytes(ByteOrder::Little).unwrap();
+            let len = u32::from_le_bytes(out[44..48].try_into().unwrap()) as usize;
+            out[48..48 + len].to_vec()
+        };
+        let one = little(1);
+        assert_eq!(little(3)[4..], one[4..].repeat(3));
+    }
+
     #[test]
     fn metadata_setting_items() {
         let desc = VersionedDescriptor::new(Descriptor::new("null")).to_bytes();
@@ -3202,13 +3260,31 @@ mod tests {
         let d = ImageSourceData::from_psd(&file);
         let (little, _) = d.to_bytes(ByteOrder::Little).unwrap();
         let (back, _) = ImageSourceData::from_bytes(&little).unwrap();
-        let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone());
+        let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone()).unwrap().0;
         let bytes = psd.to_bytes().unwrap();
         let again = PsdFile::from_bytes(&bytes).unwrap();
         let expected = known(&ImageSourceData::from_psd(&file));
         assert_eq!(known(&ImageSourceData::from_psd(&again)).layer_info, expected.layer_info);
         assert_eq!(again.global_blocks, expected.global_blocks);
         assert_eq!(again.layer_tree().len(), file.layer_tree().len());
+    }
+
+    /// A PSD takes neither a little-endian block nor channel data of the other version.
+    #[test]
+    fn into_psd_drops_what_a_psd_cannot_take() {
+        let file = testgen::layered(Version::Psd, ColorMode::Grayscale, 8, Compression::Rle);
+        let mut d = ImageSourceData::from_psd(&file);
+        let foreign = TaggedBlock { signature: *b"MIB8", key: *b"abcd", data: vec![1, 2, 3, 4], padding: None };
+        d.global_blocks.push(foreign.clone());
+        d.layer_info.as_mut().unwrap().layers[0].blocks.push(foreign);
+        let mut other = file.header.clone();
+        other.version = Version::Psb;
+        assert!(d.clone().into_psd(other, Vec::new(), file.image_data.clone()).is_err(), "PSD layers under a PSB header");
+        let (psd, warnings) = d.into_psd(file.header.clone(), Vec::new(), file.image_data.clone()).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("2 "), "{warnings:?}");
+        assert!(psd.global_blocks.iter().all(|b| !b.is_foreign_order()));
+        assert!(psd.layers().iter().flat_map(|l| &l.blocks).all(|b| !b.is_foreign_order()));
     }
 
     /// Global blocks are padded as they are written, not on a copy: the bytes are those of the

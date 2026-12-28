@@ -341,7 +341,6 @@ fn the_panel_keys_and_items_hide_the_import_tabs_own_columns() {
     let narrow = photos(&h);
     for (name, item, hidden) in [
         ("F7", "panel.left", (false, true)),
-        ("F7", "view.leftPanel", (false, true)),
         ("F8", "panel.right", (true, false)),
         ("F8", "view.rightPanel", (true, false)),
         ("F8", "panel.collapseRight", (true, false)),

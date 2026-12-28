@@ -405,6 +405,16 @@ fn remove_dust_is_disabled_while_a_sensor_job_runs_in_both_looks() {
     }
 }
 
+// a slow frame is reported without emptying the log of what ran in it
+#[test]
+fn a_slow_frame_keeps_what_ran_in_it() {
+    let mut a = app();
+    a.note_ran("spot.findDust");
+    a.perf.update_ms = 10_000.0;
+    a.note_slow_frame(100);
+    assert!(a.frame_log.iter().any(|c| c == "spot.findDust"), "what ran in a slow frame can still be read: {:?}", a.frame_log);
+}
+
 // #97: both looks' Special section does the same: the cable brush, Visualize Spots, Remove Dust and the Threshold slider
 #[test]
 fn the_two_looks_special_sections_do_the_same_things() {
@@ -912,10 +922,11 @@ fn return_on_text_with_no_keyword_keeps_the_field_and_says_why() {
             assert_eq!(r["ok"], true, "{r}");
             let r = h.request("ui.key", json!({"key": "Enter"}), T);
             assert_eq!(r["ok"], true, "{r}");
+            // (looked at before anything waits: on a busy machine `settle` runs long enough for a message to expire)
+            assert!(h.app.ui.toasts.iter().any(|t| t.text.starts_with("Nothing to add")), "compact {compact}: {typed:?}: {:?}", h.app.ui.toasts);
             h.settle(SETTLE);
             let kept = h.view.ctx.data(|d| d.get_temp::<String>(egui::Id::new("kw-input")));
             assert_eq!(kept.as_deref(), Some(typed), "compact {compact}: {typed:?} stays in the field");
-            assert!(h.app.ui.toasts.iter().any(|t| t.text.starts_with("Nothing to add")), "compact {compact}: {typed:?}: {:?}", h.app.ui.toasts);
         }
         let after = h.app.session.catalog.photo(h.app.session.active().expect("active")).expect("photo").meta.keywords.clone();
         assert_eq!(before, after, "compact {compact}: nothing was given");

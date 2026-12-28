@@ -32,6 +32,8 @@ pub(crate) mod roll;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fp;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -957,7 +959,7 @@ fn library_name(dir: &Path) -> String {
 }
 
 fn replica_path(dir: &Path) -> PathBuf {
-    dir.join("sync").join("replica.json")
+    dir.join(lcc_catalog::library_files::DEVICE_SYNC_DIR).join("replica.json")
 }
 
 /// The largest replica file read (about 400 bytes a photo: room for well over a million).

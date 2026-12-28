@@ -13,7 +13,7 @@
 //! - a second tear before the user has seen the first one leaves the library closed;
 //! - the window is told through one value in the session ([`TornEnd`]), which it takes once a frame.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{EngineError, Result, Session};
 
@@ -23,8 +23,8 @@ use crate::{EngineError, Result, Session};
 pub enum TornState {
     /// The library was opened again from what is on disk. Recent changes may be lost, and Undo is cleared.
     Reopened,
-    /// The catalog is not saved, and the library is opened again as soon as the backup that is running has ended. No
-    /// command runs until then.
+    /// The catalog is not saved, and the library is opened again as soon as what is running (a command, a backup, a
+    /// restore) has ended. No command runs until then.
     ReopenPending,
     /// The library is closed: a second tear came before the first was seen, or it could not be opened again.
     LeftClosed,
@@ -84,6 +84,30 @@ impl Torn {
     }
 }
 
+/// The automatic sidecar writes not yet accounted for when a torn library is let go: they are owed to what was saved, and
+/// are settled once that is open again ([`Session::settle_owed_sidecars`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct OwedSidecars {
+    /// Photos whose sidecar is still to be written (queued, or waiting after a failed write), with the original each was
+    /// for. No packet is kept: what was built from the torn catalog is never written.
+    unwritten: Vec<(lcc_catalog::PhotoId, std::path::PathBuf)>,
+    /// Writes that finished and were not yet taken in.
+    finished: Vec<crate::sidecar_writer::Done>,
+}
+
+/// A background sidecar write that had not returned when its library was let go (a share that stopped answering). Its
+/// writer is kept apart until the write ends. Until then no other write of that file's sidecar is made, since the older one
+/// could land over a newer one; file operations and saves on request are refused, as while any write is stuck.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct StuckSidecar {
+    writer: crate::sidecar_writer::Writer,
+    /// The photo's file the write is for.
+    original: std::path::PathBuf,
+    /// The library's folder: what the write did is recorded in that library only.
+    library: std::path::PathBuf,
+}
+
 /// The commands that run while the catalog is suspect: they change nothing of it.
 const RUN_WHILE_TORN: &[&str] = &["catalog.info", "activity.cancel"];
 
@@ -92,6 +116,11 @@ impl Session {
     /// opened again, no command runs.
     pub fn is_torn(&self) -> bool {
         self.catalog.is_suspect()
+    }
+
+    /// A tear the window has not been told of yet: the catalog in memory is half changed, or what the reopen left was not taken.
+    pub fn tear_waits(&self) -> bool {
+        self.is_torn() || self.torn.end.is_some()
     }
 
     /// What the last reopen after a tear left, once: the window calls it each frame, tells the interface that the library
@@ -140,7 +169,7 @@ impl Session {
         Err(self.torn_error(self.pending_state(), &format!("`{id}` was not run")))
     }
 
-    fn pending_state(&self) -> TornState {
+    pub(crate) fn pending_state(&self) -> TornState {
         if self.reopenable() { TornState::ReopenPending } else { TornState::NotReopenable }
     }
 
@@ -159,7 +188,7 @@ impl Session {
                 "the catalog in memory was left half changed by an internal error, so it was not saved. The library was opened again from what is on disk: recent changes may be lost, and Undo was cleared"
             }
             TornState::ReopenPending => {
-                "the catalog in memory was left half changed by an internal error, so it is not saved. The library is opened again from what is on disk as soon as the backup that is running has ended; no command runs until then"
+                "the catalog in memory was left half changed by an internal error, so it is not saved. The library is opened again from what is on disk as soon as what is running has ended; no command runs until then"
             }
             TornState::LeftClosed => {
                 "the catalog in memory was left half changed by an internal error, so it was not saved, and the library was closed. Open it again to go on"
@@ -197,8 +226,9 @@ impl Session {
     ///
     /// Built from the restore's parts (the stores forget what they hold, the lock is handed over, the library opens as it is
     /// in its folder), and not from `close_library`: that writes the queued sidecars and the device-sync replica from
-    /// memory, and a checkpoint of the records. Queued sidecar writes are dropped, and so is the replica in memory (the one on disk is read again). (The ML
-    /// store is still saved: it comes from pixels, keyed by photo id, and is harmless.)
+    /// memory, and a checkpoint of the records. Queued sidecar writes are dropped and made again from the library as
+    /// opened; the replica in memory is dropped (the one on disk is read again). (The ML store is still saved: it comes
+    /// from pixels, keyed by photo id, and is harmless.)
     ///
     /// The window learns of it through [`Session::take_torn_end`]. A second tear before the first has been seen leaves
     /// the library closed instead.
@@ -210,7 +240,7 @@ impl Session {
             }
             let dir = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())?;
             let second = self.torn.unseen;
-            let lock = self.let_the_library_go(dir);
+            let (lock, owed) = self.let_the_library_go(dir);
             let end = if second {
                 // (the lock is let go with the library)
                 drop(lock);
@@ -229,6 +259,7 @@ impl Session {
                 TornEnd::Reopened => {
                     self.torn.library_opened();
                     self.torn.unseen = true;
+                    self.settle_owed_sidecars(owed);
                 }
                 TornEnd::LeftClosed(why) => {
                     // (the session is closed for this folder, as after a restore that did not leave it open)
@@ -244,15 +275,18 @@ impl Session {
     }
 
     /// Everything of the suspect catalog that must not be written is let go: queued sidecar writes, the queued log ops,
-    /// the interaction, and the library's journal and stores. The library's lock is handed back for the reopen.
+    /// the interaction, and the library's journal and stores. The library's lock is handed back for the reopen, with the
+    /// sidecar writes it still owes.
     #[cfg(not(target_arch = "wasm32"))]
-    fn let_the_library_go(&mut self, dir: std::path::PathBuf) -> Option<lcc_catalog::lock::LibraryLock> {
-        self.drop_sidecar_writes();
+    fn let_the_library_go(&mut self, dir: std::path::PathBuf) -> (Option<lcc_catalog::lock::LibraryLock>, OwedSidecars) {
+        let owed = self.drop_sidecar_writes();
         crate::device_sync::drop_replica(self);
         // (the presets are not the catalog's and are sound: a save on its way lands before the file is read again)
         let _ = self.flush_presets();
         self.pending_log.clear();
         self.interaction = None;
+        // (an import that ran in it reads as interrupted at the next open: its run ends here, whether the reopen works or not)
+        self.end_import_run();
         self.forget_library_files();
         let lock = self.take_library_lock();
         // (the journal's drop waits for a snapshot in flight, which holds a whole earlier state)
@@ -260,25 +294,112 @@ impl Session {
         self.restoring = Some(dir);
         self.restore_left_closed = false;
         self.restore_of_closed = false;
-        lock
+        (lock, owed)
     }
 
-    /// Forget the automatic sidecar writes that have not started, wait (briefly) for the one being made, and drop what the
-    /// finished ones report: they are of what the library held before, and the catalog they would be recorded in is gone.
+    /// The sidecar writes the library that was let go still owed, settled against the one just opened: a write that
+    /// finished is recorded, so its file is not taken for another app's, and one not made is made again from the record
+    /// as saved. A photo the saved library does not have at that path is left out.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_sidecar_writes(&mut self) {
-        if let Some(w) = &self.sidecar_writer {
-            w.discard_queued();
-            if !w.wait_idle(self.sidecar_flush_limit) {
-                log::warn!("a sidecar write was still running when the library was let go; it finishes in the background");
-            }
-            w.discard_done();
+    fn settle_owed_sidecars(&mut self, owed: OwedSidecars) {
+        let is_same = |s: &Session, id: lcc_catalog::PhotoId, original: &std::path::Path| {
+            s.catalog
+                .photo(id)
+                .filter(|p| p.copy_of.is_none())
+                .and_then(|p| crate::sidecar::file_path(p))
+                .is_some_and(|f| std::path::Path::new(f) == original)
+        };
+        let finished: Vec<_> = owed.finished.into_iter().filter(|(id, original, _)| is_same(self, *id, original)).collect();
+        self.take_in_sidecar_results(finished);
+        if !self.xmp.auto_write {
+            return;
         }
-        self.unsaved_sidecars.clear();
+        let ids: std::collections::BTreeSet<_> =
+            owed.unwritten.into_iter().filter(|(id, original)| is_same(self, *id, original)).map(|(id, _)| id).collect();
+        self.auto_write_sidecars_of(ids.into_iter().collect());
     }
 
-    /// `close_library` of a suspect catalog: it writes nothing (no sidecars, no replica, no checkpoint) and lets the
-    /// library go. What was appended to the log before the tear is whole and is made durable.
+    /// Take in the stuck writes that have ended since: what each did is recorded, if the library it was made for is open,
+    /// and the photo's sidecar is then written as that library has it now, over what the late write left.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_stuck_sidecars(&mut self) {
+        if self.stuck_sidecars.is_empty() || self.catalog.is_suspect() {
+            return;
+        }
+        let (ended, stuck): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stuck_sidecars).into_iter().partition(|s| s.writer.pending() == 0);
+        self.stuck_sidecars = stuck;
+        for s in ended {
+            if self.library.as_ref().is_none_or(|l| l.dir != s.library) {
+                continue;
+            }
+            let finished = s.writer.take_done();
+            let ids = finished.iter().map(|d| d.0).chain(self.unsaved_sidecars.iter().copied());
+            let unwritten = ids.map(|id| (id, s.original.clone())).collect();
+            self.settle_owed_sidecars(OwedSidecars { unwritten, finished });
+        }
+    }
+
+    /// Whether a stuck write of the sidecar of the file at `original` is still to be taken in.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sidecar_is_stuck(&self, original: &str) -> bool {
+        self.stuck_sidecars.iter().any(|s| s.original == std::path::Path::new(original))
+    }
+
+    /// The photos of `ids` whose sidecar may be written now. One with a stuck write of its file joins the writes waiting
+    /// for a retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_back_stuck_sidecars(&mut self, mut ids: Vec<lcc_catalog::PhotoId>) -> Vec<lcc_catalog::PhotoId> {
+        if self.stuck_sidecars.is_empty() {
+            return ids;
+        }
+        ids.retain(|&id| {
+            let original = self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| crate::sidecar::file_path(p));
+            let held = original.is_some_and(|f| self.sidecar_is_stuck(f));
+            if held {
+                self.unsaved_sidecars.insert(id);
+            }
+            !held
+        });
+        ids
+    }
+
+    /// The folder of a stuck write, for the message that refuses what it would race.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stuck_sidecar_folder(&self) -> Option<std::path::PathBuf> {
+        self.stuck_sidecars.first().and_then(|s| s.original.parent()).map(std::path::Path::to_path_buf)
+    }
+
+    /// Stop the automatic sidecar writes of a library being let go: those that have not started are dropped, the one
+    /// being made is waited for (briefly), and nothing is recorded in the catalog. Returns what is still owed, which a
+    /// reopen settles and a close does not use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_sidecar_writes(&mut self) -> OwedSidecars {
+        let mut owed = OwedSidecars::default();
+        if let Some(w) = &self.sidecar_writer {
+            owed.unwritten = w.take_queued();
+            let stuck = if w.wait_idle(self.sidecar_flush_limit) { None } else { w.writing() };
+            owed.finished = w.take_done();
+            if let (Some(original), Some(library)) = (stuck, self.library.as_ref().map(|l| l.dir.clone())) {
+                log::warn!("a sidecar write was still running when the library was let go; it finishes in the background");
+                // (on a writer of its own, so that the writes of other files go out meanwhile)
+                if let Some(writer) = self.sidecar_writer.take() {
+                    self.stuck_sidecars.push(StuckSidecar { writer, original, library });
+                    self.sidecar_writer = crate::sidecar_writer::Writer::start(self.activity.clone());
+                }
+            }
+        }
+        // (only the path is read of the suspect catalog, to know the photo again in the one opened next)
+        for id in std::mem::take(&mut self.unsaved_sidecars) {
+            if let Some(path) = self.catalog.photo(id).and_then(|p| crate::sidecar::file_path(p)) {
+                owed.unwritten.push((id, std::path::PathBuf::from(path)));
+            }
+        }
+        owed
+    }
+
+    /// `close_library` of a suspect catalog: it writes nothing of the catalog (no sidecars, no replica, no checkpoint) and
+    /// lets the library go. What was appended to the log before the tear is whole and is made durable. What is not the
+    /// catalog's (presets, the machine-learning store, the record of skipped photos) is saved as ever.
     pub(crate) fn close_torn_library(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -303,17 +424,5 @@ impl Session {
         self.renew_library_identity();
         log::warn!("library: closed without saving: the catalog in memory was left half changed by an internal error");
         Ok(())
-    }
-
-    /// `ui.inspect`: where tears stand.
-    pub fn torn_json(&self) -> Value {
-        json!({
-            "suspect": self.catalog.is_suspect(),
-            "noticeUnseen": self.torn.unseen,
-            "closed": self.torn.closed.map(|w| match w {
-                LeftClosedWhy::SecondTear => "secondTear",
-                LeftClosedWhy::ReopenFailed => "reopenFailed",
-            }),
-        })
     }
 }

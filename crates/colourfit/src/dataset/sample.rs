@@ -13,16 +13,15 @@ const EXPORT_BLACK: f32 = 0.0015;
 const MAX_COV: f32 = 0.12;
 const BORDER: f32 = 0.05;
 
+/// Linear value in any channel of the export's colour space at or above which the pixel is clipped (8-bit 253).
+const EXPORT_CHANNEL_CLIP: f32 = 0.98;
 const L_BINS: usize = 5;
 const HUE_BINS: usize = 12;
 const CHROMA_EDGES: [f32; 3] = [8.0, 20.0, 40.0];
 
 /// CIE L*a*b* (D50) of XYZ D50.
 pub fn lab(xyz: [f32; 3]) -> [f32; 3] {
-    const W: [f32; 3] = [0.9642, 1.0, 0.8249];
-    let f = |t: f32| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
-    let (fx, fy, fz) = (f(xyz[0] / W[0]), f(xyz[1] / W[1]), f(xyz[2] / W[2]));
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    lcc_color::lab::xyz_d50_to_lab(xyz.map(f64::from)).map(|v| v as f32)
 }
 
 fn bin_of(xyz: [f32; 3]) -> usize {
@@ -49,8 +48,9 @@ fn cov(vals: &[f32]) -> f32 {
     var.sqrt() / m
 }
 
-/// Sample pairs from 2×2 cells. `cam`/`cam_max`: camera RGB & per-cell max; `xyz`: export at same pixel size; `t`: ours -> export.
-pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, t: &Transform, per_photo: usize) -> Vec<Sample> {
+/// Sample pairs from 2×2 cells. `cam`/`cam_max`: camera RGB & per-cell max; `xyz`/`xyz_max`: export at same pixel
+/// size & its per-cell largest channel; `t`: ours -> export.
+pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, xyz_max: &Grid<f32>, t: &Transform, per_photo: usize) -> Vec<Sample> {
     let (pw, ph) = (cam.w / 2, cam.h / 2);
     let (bx, by) = ((pw as f32 * BORDER).ceil() as usize, (ph as f32 * BORDER).ceil() as usize);
     let ours = (cam.w, cam.h);
@@ -61,6 +61,7 @@ pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, t
             let mut c_acc = [0.0f32; 3];
             let mut e_acc = [0.0f32; 3];
             let mut cmax = 0.0f32;
+            let mut emax = 0.0f32;
             let mut gs = [0.0f32; 16];
             let mut ys = [0.0f32; 16];
             let mut k = 0usize;
@@ -85,6 +86,7 @@ pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, t
                             e_acc[i] += e[i] / 4.0;
                         }
                         cmax = cmax.max(cam_max.at(x, y));
+                        emax = emax.max(bilinear(xyz_max, u, v).unwrap_or(f32::INFINITY));
                     }
                 }
             }
@@ -92,7 +94,8 @@ pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, t
             if !c_acc.iter().chain(&e_acc).all(|v| v.is_finite()) {
                 continue;
             }
-            if cmax >= CAMERA_CLIP || e_acc[1] >= EXPORT_CLIP {
+            // a colour clipped in one channel of the export is not the colour its editor computed
+            if cmax >= CAMERA_CLIP || e_acc[1] >= EXPORT_CLIP || emax >= EXPORT_CHANNEL_CLIP {
                 continue;
             }
             if c_acc.iter().cloned().fold(0.0, f32::max) < CAMERA_BLACK || e_acc[1] < EXPORT_BLACK {
@@ -178,7 +181,7 @@ mod tests {
         }
         let xyz = cam.map(|p| [p[0] * 0.9, p[1], p[2] * 0.8]);
         let t = Transform { scale: 1.0, tx: 0.0, ty: 0.0, score: 1.0 };
-        let s = sample(&cam, &cam_max, &xyz, &t, 50);
+        let s = sample(&cam, &cam_max, &xyz, &xyz.map(|_| 0.5), &t, 50);
         assert!(!s.is_empty() && s.len() <= 50);
         assert!(s.iter().all(|s| s.camera.iter().all(|v| *v < CAMERA_CLIP)));
         assert!(s.iter().all(|s| s.pos.iter().all(|v| (0.0..=1.0).contains(v))));
@@ -186,13 +189,44 @@ mod tests {
         assert!((mean_w - 1.0).abs() < 1e-3);
     }
 
+    /// Samples of a flat scene: camera and export values everywhere, or with `odd` on every other column.
+    fn flat(camera: f32, export_y: f32, channel: f32, odd: Option<f32>) -> usize {
+        let (w, h) = (40usize, 30usize);
+        let value = |v: f32, i: usize| if i % w % 2 == 1 { v * odd.unwrap_or(1.0) } else { v };
+        let cam = Grid { w, h, data: (0..w * h).map(|i| [value(camera, i); 3]).collect() };
+        let cam_max = cam.map(|p| p[0]);
+        let xyz = Grid::filled(w, h, [export_y; 3]);
+        let t = Transform { scale: 1.0, tx: 0.0, ty: 0.0, score: 1.0 };
+        sample(&cam, &cam_max, &xyz, &Grid::filled(w, h, channel), &t, 1000).len()
+    }
+
+    #[test]
+    fn clipped_black_and_textured_cells_are_left_out() {
+        assert!(flat(0.4, 0.4, 0.5, None) > 0);
+        // the export: luminance, then any one channel
+        assert!(flat(0.4, EXPORT_CLIP - 0.01, 0.95, None) > 0);
+        assert_eq!(flat(0.4, EXPORT_CLIP, 0.95, None), 0);
+        assert!(flat(0.4, 0.3, EXPORT_CHANNEL_CLIP - 0.01, None) > 0);
+        assert_eq!(flat(0.4, 0.3, EXPORT_CHANNEL_CLIP, None), 0);
+        // black, on either side
+        assert!(flat(CAMERA_BLACK * 1.01, 0.4, 0.5, None) > 0);
+        assert_eq!(flat(CAMERA_BLACK * 0.99, 0.4, 0.5, None), 0);
+        assert!(flat(0.4, EXPORT_BLACK * 1.01, 0.5, None) > 0);
+        assert_eq!(flat(0.4, EXPORT_BLACK * 0.99, 0.5, None), 0);
+        // texture: columns alternating 1 and `r` have a coefficient of variation of (1 − r) / (1 + r)
+        let ratio = |cov: f32| (1.0 - cov) / (1.0 + cov);
+        assert!(flat(0.4, 0.4, 0.5, Some(ratio(MAX_COV - 0.01))) > 0);
+        assert_eq!(flat(0.4, 0.4, 0.5, Some(ratio(MAX_COV + 0.01))), 0);
+    }
+
     #[test]
     fn empty_and_tiny_inputs_give_nothing() {
         let g = Grid::filled(1, 1, [0.5f32; 3]);
         let m = Grid::filled(1, 1, 0.5f32);
         let t = Transform { scale: 1.0, tx: 0.0, ty: 0.0, score: 1.0 };
-        assert!(sample(&g, &m, &g, &t, 100).is_empty());
+        assert!(sample(&g, &m, &g, &m, &t, 100).is_empty());
         let g = Grid::filled(0, 0, [0.5f32; 3]);
-        assert!(sample(&g, &Grid::filled(0, 0, 0.0), &g, &t, 100).is_empty());
+        let m = Grid::filled(0, 0, 0.0);
+        assert!(sample(&g, &m, &g, &m, &t, 100).is_empty());
     }
 }

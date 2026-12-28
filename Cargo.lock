@@ -4639,6 +4639,7 @@ dependencies = [
  "lcc-sysmem",
  "lcc-testkit",
  "lcc-ui-egui",
+ "lcc-winmonitor",
  "log",
  "midir",
  "muda",
@@ -4646,9 +4647,11 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "serde_json",
+ "sys-locale",
  "wayland-client",
  "wayland-protocols",
  "winit",
@@ -4717,6 +4720,7 @@ name = "lcc-camprof"
 version = "26.52.1"
 dependencies = [
  "lcc-color",
+ "lcc-geom",
  "lcc-raw",
 ]
 
@@ -4724,6 +4728,7 @@ dependencies = [
 name = "lcc-catalog"
 version = "26.52.1"
 dependencies = [
+ "base64",
  "chrono",
  "crc32fast",
  "getrandom 0.3.4",
@@ -4804,6 +4809,7 @@ dependencies = [
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-sysmem",
  "lcc-testkit",
@@ -4847,6 +4853,7 @@ dependencies = [
  "lcc-geom",
  "lcc-heif",
  "lcc-meta",
+ "lcc-psd",
  "lcc-raster",
  "lcc-testkit",
  "lcc-tiff",
@@ -4879,14 +4886,18 @@ version = "26.52.1"
 dependencies = [
  "lcc-brand",
  "lcc-camdb",
+ "lcc-camprof",
+ "lcc-catalog",
  "lcc-codecs",
  "lcc-color",
  "lcc-develop",
  "lcc-engine",
+ "lcc-fidelity",
  "lcc-meta",
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-testkit",
  "rayon",
@@ -5040,6 +5051,7 @@ dependencies = [
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
+ "lcc-plugin-sdk",
  "lcc-plugins",
  "lcc-preview",
  "lcc-print",
@@ -5127,6 +5139,7 @@ dependencies = [
 name = "lcc-filters"
 version = "26.52.1"
 dependencies = [
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-testkit",
  "rayon",
@@ -5510,6 +5523,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcc-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "lcc-pluginkit"
+version = "26.52.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmi",
+ "wat",
+]
+
+[[package]]
 name = "lcc-plugins"
 version = "26.52.1"
 dependencies = [
@@ -5517,6 +5547,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-plugin-sdk",
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
@@ -5540,9 +5572,11 @@ dependencies = [
  "jpeg-encoder",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-sysmem",
  "log",
  "siphasher",
+ "winapi-util",
  "zune-core",
  "zune-jpeg",
 ]
@@ -5676,6 +5710,7 @@ dependencies = [
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",
+ "lcc-zipread",
  "log",
  "rayon",
  "serde",
@@ -5812,6 +5847,7 @@ dependencies = [
  "lcc-updater",
  "lcc-webgallery",
  "log",
+ "miniz_oxide 0.8.9",
  "pollster 1.0.1",
  "resvg",
  "serde",
@@ -5932,6 +5968,13 @@ dependencies = [
 
 [[package]]
 name = "lcc-winjob"
+version = "26.52.1"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lcc-winmonitor"
 version = "26.52.1"
 dependencies = [
  "windows-sys 0.61.2",
@@ -9521,6 +9564,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

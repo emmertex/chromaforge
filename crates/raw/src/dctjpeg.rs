@@ -21,35 +21,82 @@ const ZIGZAG: [usize; 64] = [
     36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// The next marker of a JPEG header from `*i`, which is left just past it. Fill bytes, stuffed zeros and the markers
+/// without a segment (TEM, RSTn, SOI) are skipped. `None` at the end of the data.
+fn next_marker(d: &[u8], i: &mut usize) -> Option<u8> {
+    loop {
+        while *d.get(*i)? != 0xff {
+            *i += 1;
+        }
+        while *d.get(*i)? == 0xff {
+            *i += 1;
+        }
+        let m = *d.get(*i)?;
+        *i += 1;
+        if !matches!(m, 0 | 0x01 | 0xd0..=0xd8) {
+            return Some(m);
+        }
+    }
+}
+
+/// The payload of the marker segment whose length field is at `*i`, which is left just past the segment.
+fn segment<'a>(d: &'a [u8], i: &mut usize) -> Result<&'a [u8], RawError> {
+    let len = d.get(*i..*i + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize).ok_or_else(|| err("truncated header"))?;
+    let seg = (len >= 2).then(|| d.get(*i + 2..*i + len)).flatten().ok_or_else(|| err("truncated segment"))?;
+    *i += len;
+    Ok(seg)
+}
+
+/// What a sequential DCT frame header says.
+struct Sof {
+    precision: u8,
+    width: usize,
+    height: usize,
+    /// (component id, quantisation table)
+    comps: Vec<(u8, usize)>,
+}
+
+/// Parse an SOF0/SOF1 payload: the one place that says which frames the decoder takes.
+fn frame_header(seg: &[u8]) -> Result<Sof, RawError> {
+    let &[precision, h0, h1, w0, w1, n, ref rest @ ..] = seg else { return Err(err("bad SOF")) };
+    if !matches!(precision, 8 | 12) {
+        return Err(RawError::Unsupported(format!("{precision}-bit DCT JPEG")));
+    }
+    let (width, height) = (usize::from(u16::from_be_bytes([w0, w1])), usize::from(u16::from_be_bytes([h0, h1])));
+    let n = usize::from(n);
+    let specs = rest.get(..3 * n).ok_or_else(|| err("bad frame header"))?;
+    if n == 0 || n > 4 || width == 0 || height == 0 {
+        return Err(err("bad frame header"));
+    }
+    let mut comps = Vec::with_capacity(n);
+    for c in specs.as_chunks::<3>().0 {
+        if c[1] != 0x11 {
+            return Err(RawError::Unsupported("subsampled DCT JPEG".into()));
+        }
+        if c[2] > 3 {
+            return Err(err("bad quantisation table number"));
+        }
+        comps.push((c[0], usize::from(c[2])));
+    }
+    Ok(Sof { precision, width, height, comps })
+}
+
 /// The frame type (SOF marker low nibble) of the first frame header in a JPEG stream, if any.
 pub fn sof_kind(d: &[u8]) -> Option<u8> {
     if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 {
         return None;
     }
     let mut i = 2;
-    while i + 4 <= d.len() {
-        if d[i] != 0xff {
-            i += 1;
-            continue;
-        }
-        let m = d[i + 1];
-        if m == 0xff {
-            i += 1;
-            continue;
-        }
-        if m == 0 || m == 0x01 || (0xd0..=0xd8).contains(&m) {
-            i += 2;
-            continue;
-        }
+    loop {
+        let m = next_marker(d, &mut i)?;
         if m == 0xda || m == 0xd9 {
             return None;
         }
         if (0xc0..=0xcf).contains(&m) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
             return Some(m - 0xc0);
         }
-        i += 2 + u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+        segment(d, &mut i).ok()?;
     }
-    None
 }
 
 /// Whether the stream is DCT-coded (SOF0 baseline or SOF1 extended sequential) rather than lossless.
@@ -59,36 +106,25 @@ pub fn is_dct(d: &[u8]) -> bool {
 
 /// Header-only check that [`decode`] accepts this stream's frame: (width, height, components, precision).
 pub fn frame_info(d: &[u8]) -> Result<(usize, usize, usize, u8), RawError> {
+    if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 {
+        return Err(err("missing SOI"));
+    }
     let mut i = 2;
-    while i + 4 <= d.len() {
-        if d[i] != 0xff || matches!(d[i + 1], 0 | 0xff) {
-            i += 1;
-            continue;
+    while let Some(m) = next_marker(d, &mut i) {
+        if matches!(m, 0xd9 | 0xda) {
+            break;
         }
-        let m = d[i + 1];
-        let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+        let seg = segment(d, &mut i)?;
         if matches!(m, 0xc0 | 0xc1) {
-            let seg = d.get(i + 4..i + 2 + len).filter(|s| s.len() >= 6).ok_or_else(|| err("truncated SOF"))?;
-            let n = seg[5] as usize;
-            if !matches!(seg[0], 8 | 12) {
-                return Err(RawError::Unsupported(format!("{}-bit DCT JPEG", seg[0])));
-            }
-            if n == 0 || n > 4 || seg.len() < 6 + 3 * n {
-                return Err(err("bad frame header"));
-            }
-            if (0..n).any(|c| seg[7 + 3 * c] != 0x11) {
-                return Err(RawError::Unsupported("subsampled DCT JPEG".into()));
-            }
-            let (h, w) = (u16::from_be_bytes([seg[1], seg[2]]) as usize, u16::from_be_bytes([seg[3], seg[4]]) as usize);
-            return Ok((w, h, n, seg[0]));
+            let f = frame_header(seg)?;
+            return Ok((f.width, f.height, f.comps.len(), f.precision));
         }
-        i += 2 + len;
     }
     Err(err("no frame header"))
 }
 
 struct Comp {
-    q: usize,
+    q: [u16; 64],
     dc: usize,
     ac: usize,
 }
@@ -136,56 +172,26 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
     if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 {
         return Err(err("missing SOI"));
     }
-    let mut quant = [[0u16; 64]; 4];
+    let mut quant: [Option<[u16; 64]>; 4] = [None; 4];
     let mut dc_tab: [Option<Huffman>; 4] = [None, None, None, None];
     let mut ac_tab: [Option<Huffman>; 4] = [None, None, None, None];
-    let (mut precision, mut width, mut height) = (0u8, 0usize, 0usize);
-    let mut comps: Vec<(u8, usize)> = vec![]; // (component id, quantisation table)
+    let mut frame: Option<Sof> = None;
     let mut restart = 0usize;
     let mut i = 2;
     let scan: Vec<Comp>;
     let data_start;
     loop {
-        while i < d.len() && d[i] != 0xff {
-            i += 1;
-        }
-        while i < d.len() && d[i] == 0xff {
-            i += 1;
-        }
-        let Some(&m) = d.get(i) else { return Err(err("no scan")) };
-        i += 1;
-        if m == 0xd8 || m == 0x01 || (0xd0..=0xd7).contains(&m) {
-            continue;
-        }
+        let Some(m) = next_marker(d, &mut i) else { return Err(err("no scan")) };
         if m == 0xd9 {
             return Err(err("EOI before scan"));
         }
-        let len = d.get(i..i + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize).ok_or_else(|| err("truncated header"))?;
-        if len < 2 || i + len > d.len() {
-            return Err(err("truncated segment"));
-        }
-        let seg = &d[i + 2..i + len];
+        let seg = segment(d, &mut i)?;
         match m {
             0xc0 | 0xc1 => {
-                if !comps.is_empty() || seg.len() < 6 {
+                if frame.is_some() {
                     return Err(err("bad SOF"));
                 }
-                precision = seg[0];
-                height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
-                width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
-                let n = seg[5] as usize;
-                if !matches!(precision, 8 | 12) {
-                    return Err(RawError::Unsupported(format!("{precision}-bit DCT JPEG")));
-                }
-                if n == 0 || n > 4 || seg.len() < 6 + 3 * n || width == 0 || height == 0 {
-                    return Err(err("bad frame header"));
-                }
-                for c in 0..n {
-                    if seg[7 + 3 * c] != 0x11 {
-                        return Err(RawError::Unsupported("subsampled DCT JPEG".into()));
-                    }
-                    comps.push((seg[6 + 3 * c], (seg[8 + 3 * c] & 3) as usize));
-                }
+                frame = Some(frame_header(seg)?);
             }
             0xc2 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
                 return Err(RawError::Unsupported(format!("JPEG process SOF{:X} (not sequential Huffman DCT)", m - 0xc0)));
@@ -197,10 +203,9 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
                     j += 1;
                     let step = if pq == 0 { 1 } else { 2 };
                     let body = seg.get(j..j + 64 * step).ok_or_else(|| err("truncated DQT"))?;
-                    if tq < 4 {
-                        for k in 0..64 {
-                            quant[tq][ZIGZAG[k]] = if pq == 0 { body[k] as u16 } else { u16::from_be_bytes([body[2 * k], body[2 * k + 1]]) };
-                        }
+                    let table = quant.get_mut(tq).ok_or_else(|| err("bad quantisation table number"))?.insert([0; 64]);
+                    for k in 0..64 {
+                        table[ZIGZAG[k]] = if pq == 0 { body[k] as u16 } else { u16::from_be_bytes([body[2 * k], body[2 * k + 1]]) };
                     }
                     j += 64 * step;
                 }
@@ -213,14 +218,12 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
                     counts.copy_from_slice(&seg[j + 1..j + 17]);
                     let n: usize = counts.iter().map(|&c| c as usize).sum();
                     let vals = seg.get(j + 17..j + 17 + n).ok_or_else(|| err("truncated DHT"))?;
-                    if id < 4 {
-                        let t = Some(Huffman::new(&counts, vals)?);
-                        if class == 0 {
-                            dc_tab[id] = t;
-                        } else {
-                            ac_tab[id] = t;
-                        }
-                    }
+                    let tables = match class {
+                        0 => &mut dc_tab,
+                        1 => &mut ac_tab,
+                        _ => return Err(err("bad Huffman table class")),
+                    };
+                    *tables.get_mut(id).ok_or_else(|| err("bad Huffman table number"))? = Some(Huffman::new(&counts, vals)?);
                     j += 17 + n;
                 }
             }
@@ -228,28 +231,31 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
                 restart = seg.get(..2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize).ok_or_else(|| err("short DRI"))?;
             }
             0xda => {
-                if comps.is_empty() {
-                    return Err(err("SOS before SOF"));
-                }
+                let Some(f) = &frame else { return Err(err("SOS before SOF")) };
                 let ns = *seg.first().ok_or_else(|| err("short SOS"))? as usize;
-                if ns != comps.len() || seg.len() < 1 + 2 * ns {
+                if ns != f.comps.len() || seg.len() < 1 + 2 * ns {
                     return Err(RawError::Unsupported("multi-scan DCT JPEG".into()));
                 }
                 let mut v = vec![];
                 for k in 0..ns {
                     let (cid, tabs) = (seg[1 + 2 * k], seg[2 + 2 * k]);
-                    let ci = comps.iter().position(|c| c.0 == cid).ok_or_else(|| err("scan component not in frame"))?;
-                    v.push(Comp { q: comps[ci].1, dc: (tabs >> 4) as usize & 3, ac: (tabs & 15) as usize & 3 });
+                    let &(_, tq) = f.comps.iter().find(|c| c.0 == cid).ok_or_else(|| err("scan component not in frame"))?;
+                    let q = quant.get(tq).copied().flatten().ok_or_else(|| err("missing quantisation table"))?;
+                    let (dc, ac) = (usize::from(tabs >> 4), usize::from(tabs & 15));
+                    if dc > 3 || ac > 3 {
+                        return Err(err("bad Huffman table number"));
+                    }
+                    v.push(Comp { q, dc, ac });
                 }
                 scan = v;
-                data_start = i + len;
+                data_start = i;
                 break;
             }
             _ => {}
         }
-        i += len;
     }
 
+    let Some(Sof { precision, width, height, .. }) = frame else { return Err(err("SOS before SOF")) };
     let nc = scan.len();
     let samples = width.checked_mul(height).and_then(|v| v.checked_mul(nc)).ok_or(RawError::Limit("JPEG too large"))?;
     if samples > max_samples {
@@ -276,7 +282,7 @@ pub fn decode(d: &[u8], max_samples: usize) -> Result<Frame, RawError> {
         for (k, c) in scan.iter().enumerate() {
             let dct = dc_tab[c.dc].as_ref().ok_or_else(|| err("missing DC table"))?;
             let act = ac_tab[c.ac].as_ref().ok_or_else(|| err("missing AC table"))?;
-            let q = &quant[c.q];
+            let q = &c.q;
             let mut coef = [0f32; 64];
             let s = dct.decode(&mut br)?;
             if s > 15 {
@@ -328,7 +334,7 @@ fn dc_coefficient(predictor: &mut i32, difference: i32, quantiser: u16) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct BitWriter {
@@ -367,7 +373,7 @@ mod tests {
     }
 
     /// A minimal conforming encoder: unit quantiser, 4-bit DC codes (categories 0-15), 8-bit AC codes (255 symbols).
-    fn encode(px: &[u16], w: usize, h: usize, precision: u8, sof: u8, restart: usize) -> Vec<u8> {
+    pub(crate) fn encode(px: &[u16], w: usize, h: usize, precision: u8, sof: u8, restart: usize) -> Vec<u8> {
         let mut o = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
         o.extend(std::iter::repeat_n(1u8, 64));
         o.extend([0xff, 0xc0 + sof, 0, 11, precision, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8, 1, 1, 0x11, 0]);
@@ -566,5 +572,73 @@ mod tests {
             jpg.extend([0xff, 0xd9]);
             assert!(matches!(decode(&jpg, 10_000_000), Err(RawError::Corrupt(_))));
         }
+    }
+
+    /// The header probe ([`frame_info`]) takes exactly the frames [`decode`] takes.
+    #[test]
+    fn the_header_probe_takes_exactly_the_frames_decode_takes() {
+        let good = encode(&[2048; 64], 8, 8, 12, 1, 0);
+        // the DQT takes bytes 2..71; then FF C1, length, precision, height, width, n, id, sampling, table
+        const SOF: usize = 71;
+        assert_eq!(good[SOF..SOF + 2], [0xff, 0xc1]);
+        let with = |at: usize, bytes: &[u8]| {
+            let mut j = good.clone();
+            j[at..at + bytes.len()].copy_from_slice(bytes);
+            j
+        };
+        let inserted = |bytes: &[u8]| {
+            let mut j = good.clone();
+            j.splice(2..2, bytes.iter().copied());
+            j
+        };
+        let cases = [
+            ("as built", good.clone(), true),
+            ("a TEM marker among the headers", inserted(&[0xff, 0x01]), true),
+            ("a restart marker among the headers", inserted(&[0xff, 0xd0]), true),
+            ("height 0", with(SOF + 5, &[0, 0]), false),
+            ("width 0", with(SOF + 7, &[0, 0]), false),
+            ("no SOI", with(0, &[0, 0]), false),
+            ("quantisation table 4", with(SOF + 12, &[4]), false),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .flat_map(|(what, jpg, ok)| {
+                let probe = (frame_info(jpg).is_ok() != *ok).then(|| format!("{what}: probe"));
+                let full = (decode(jpg, 1 << 16).is_ok() != *ok).then(|| format!("{what}: decode"));
+                probe.into_iter().chain(full)
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A table that is named and never defined, or a table number outside 0..=3, is corrupt: it used to decode
+    /// with a table of zeros (a mid-grey tile) or with another table.
+    #[test]
+    fn undefined_and_out_of_range_tables_are_corrupt() {
+        let good = encode(&[1000; 64], 8, 8, 12, 1, 0);
+        assert!(decode(&good, 1 << 16).is_ok());
+        let sos = good.windows(2).position(|b| b == [0xff, 0xda]).unwrap();
+        let mut no_dqt = good.clone();
+        no_dqt.drain(2..71);
+        let mut selectors = good.clone();
+        selectors[sos + 6] = 0x44;
+        let mut extra_dqt = vec![0xff, 0xdb, 0, 67, 4];
+        extra_dqt.extend([1; 64]);
+        let mut extra_dht = vec![0xff, 0xc4, 0, 20, 4, 1];
+        extra_dht.extend([0; 15]);
+        extra_dht.push(0);
+        let inserted = |seg: &[u8]| {
+            let mut j = good.clone();
+            j.splice(2..2, seg.iter().copied());
+            j
+        };
+        let cases = [
+            ("no quantisation table", no_dqt),
+            ("scan tables 4", selectors),
+            ("a quantisation table numbered 4", inserted(&extra_dqt)),
+            ("a Huffman table numbered 4", inserted(&extra_dht)),
+        ];
+        let accepted: Vec<&str> = cases.iter().filter(|(_, j)| !matches!(decode(j, 1 << 16), Err(RawError::Corrupt(_)))).map(|c| c.0).collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 }

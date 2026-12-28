@@ -102,16 +102,16 @@ impl Notice {
             ),
             Notice::ModelRefused { model, why, folder } => match model {
                 RefusedModel::Subject => format!(
-                    "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                    "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models."
                 ),
                 RefusedModel::Depth => format!(
-                    "The depth model couldn't be loaded ({why}), so Depth Range masks select nothing and Lens Blur estimates depth from the subject. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                    "The depth model couldn't be loaded ({why}), so Depth Range masks select nothing and Lens Blur estimates depth from the subject. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models."
                 ),
                 RefusedModel::Scene => format!(
-                    "The sky and landscape model couldn't be loaded ({why}), so those masks use the built-in photo analysis. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                    "The sky and landscape model couldn't be loaded ({why}), so those masks use the built-in photo analysis. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models."
                 ),
                 RefusedModel::Search => format!(
-                    "The search model in {folder} couldn't be loaded ({why}), so AI search and the features that use it don't work. To fix it, remove the model in Settings ▸ AI Models and download it again."
+                    "The search model in {folder} couldn't be loaded ({why}), so AI search and the features that use it don't work. If its files are damaged, remove the model in Settings ▸ AI Models and download it again."
                 ),
             },
         }

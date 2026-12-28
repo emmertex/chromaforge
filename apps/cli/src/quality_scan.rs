@@ -10,15 +10,23 @@
 
 use serde_json::{Map, Value, json};
 
-const USAGE: &str = "quality-scan [--demo] [--library DIR] [--import PATH]… [--connect [ADDR]] [--scope selection|view|folder|catalog] [--accepted N] [--rejected N] [--apply-flags|--auto-flag] [--auto-rate] [--overwrite-metadata] [--star-breaks a,b,c,d,e] [--rescan] [--weights a,b,c,d] [--face-aware|--no-face-aware] [--ids 1,2,3] [FOLDER]";
+use crate::run_opts::PassThrough;
+use crate::targets::{Scope, Targets, Which};
+
+const USAGE: &str = "quality-scan [--demo] [--library DIR] [--import PATH]… [--connect [ADDR]] [--keep-going] [--scope selection|view|folder|catalog] [--accepted N] [--rejected N] [--apply-flags|--auto-flag] [--auto-rate] [--overwrite-metadata] [--star-breaks a,b,c,d,e] [--rescan] [--weights a,b,c,d] [--face-aware|--no-face-aware] [--ids 1,2,3] [FOLDER]";
 
 /// The `run` arguments that scan quality with these options.
 pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut opts: Vec<String> = Vec::new();
+    let mut run = PassThrough::default();
     let mut params = Map::new();
-    let mut folder: Option<String> = None;
+    let mut targets = Targets::default();
     let mut i = 0;
     while let Some(a) = args.get(i) {
+        // (the run options `run` itself takes, passed through)
+        if run.take(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         // the value of an option, as the next word
         macro_rules! value {
             () => {{
@@ -27,31 +35,9 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
             }};
         }
         match a.as_str() {
-            // (the run options `run` itself takes, passed through)
-            "--demo" => opts.push(a.clone()),
-            "--library" | "--import" | "--script" => {
-                opts.push(a.clone());
-                opts.push(value!());
-            }
-            "--connect" => {
-                // a bare port is an address; a word is the next option's start
-                let bare =
-                    args.get(i + 1).is_some_and(|n| !n.is_empty() && !n.contains('=') && (n.contains(':') || n.chars().all(|c| c.is_ascii_digit())));
-                opts.push(a.clone());
-                if bare {
-                    opts.push(value!());
-                }
-            }
-            "--scope" => {
-                let v = value!();
-                if !matches!(v.as_str(), "selection" | "view" | "folder" | "catalog") {
-                    return Err(format!("--scope is selection, view, folder or catalog, not {v:?}"));
-                }
-                params.insert("scope".into(), json!(v));
-            }
+            "--scope" => targets.scope(&value!())?,
             "--accepted" | "--rejected" => {
-                let v = value!();
-                let n: f64 = v.parse().map_err(|_| format!("{a} takes a number from 0 to 100, not {v:?}"))?;
+                let n = crate::finite_number(a, &value!())?;
                 params.insert(a.trim_start_matches("--").into(), json!(n));
             }
             "--apply-flags" | "--auto-flag" => {
@@ -69,7 +55,7 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
                 let [a, b, c, d, e] = parts.as_slice() else {
                     return Err(format!("--star-breaks takes five numbers, a,b,c,d,e, not {v:?}"));
                 };
-                let num = |s: &str| -> Result<f64, String> { s.parse::<f64>().map_err(|_| format!("--star-breaks takes numbers, not {s:?}")) };
+                let num = |s: &str| crate::finite_number("--star-breaks", s);
                 params.insert("starBreaks".into(), json!([num(a)?, num(b)?, num(c)?, num(d)?, num(e)?]));
             }
             "--rescan" => {
@@ -88,7 +74,7 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
                 let [blur, noise, exposure, compression] = parts.as_slice() else {
                     return Err(format!("--weights takes four numbers, blur,noise,exposure,compression, not {v:?}"));
                 };
-                let num = |s: &str| -> Result<f64, String> { s.parse::<f64>().map_err(|_| format!("--weights takes numbers, not {s:?}")) };
+                let num = |s: &str| crate::finite_number("--weights", s);
                 params.insert(
                     "weights".into(),
                     json!({
@@ -99,40 +85,44 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
                     }),
                 );
             }
-            "--ids" => {
-                let v = value!();
-                let ids: Vec<u64> = v
-                    .split(',')
-                    .map(|s| s.trim().parse::<u64>().map_err(|_| format!("--ids takes photo ids, not {s:?}")))
-                    .collect::<Result<_, _>>()?;
-                params.insert("ids".into(), json!(ids));
-            }
+            "--ids" => targets.ids(&value!())?,
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`\n{USAGE}")),
-            a => {
-                if folder.is_some() {
-                    return Err(format!("unexpected `{a}` (one folder, at most)\n{USAGE}"));
-                }
-                folder = Some(a.to_string());
-            }
+            a => targets.folder(a)?,
         }
         i += 1;
     }
-    // a folder on the command line is what `--scope folder` scans (a scan of the whole catalog
-    // otherwise, so a bare `quality-scan --library DIR` scores everything)
-    if let Some(folder) = folder {
-        params.insert("scope".into(), json!("folder"));
-        params.insert("path".into(), json!(folder));
-    } else if !params.contains_key("scope") {
-        params.insert("scope".into(), json!("catalog"));
-    }
+    // one way of naming the photos, or none: then the whole catalog, so a bare `quality-scan --library DIR` scores
+    // everything
+    let scope = match targets.which()? {
+        Which::Unsaid => "catalog",
+        // the named photos and nothing else
+        Which::Ids(ids) => {
+            params.insert("ids".into(), json!(ids));
+            "selected"
+        }
+        Which::Folder(dir) => {
+            params.insert("path".into(), json!(dir));
+            "folder"
+        }
+        // the command's own word for the selection is `selected`
+        Which::Scope(Scope::Selection) => "selected",
+        Which::Scope(Scope::View) => "view",
+        Which::Scope(Scope::Folder) => "folder",
+        Which::Scope(Scope::Catalog) => "catalog",
+        Which::Scope(Scope::Collection) | Which::Collection(_) => {
+            return Err(format!("--scope is selection, view, folder or catalog, not collection\n{USAGE}"));
+        }
+    };
+    params.insert("scope".into(), json!(scope));
+    run.need_photos("quality-scan")?;
     // headless, the caller wants the answer; in the app, the activity stack shows it
-    let connect = opts.iter().any(|o| o == "--connect");
-    if !connect {
+    if !run.connect {
         params.insert("wait".into(), json!(true));
     }
-    opts.push("photo.qualityScan".into());
-    opts.push(Value::Object(params).to_string());
-    Ok(opts)
+    let mut line = run.words;
+    line.push("photo.qualityScan".into());
+    line.push(Value::Object(params).to_string());
+    Ok(line)
 }
 
 #[cfg(test)]
@@ -158,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_folder_argument_is_the_folder_scope() {
-        let p = params(&to_run_args(&s(&["/photos/trip", "--rescan"])).unwrap());
+        let p = params(&to_run_args(&s(&["--library", "/l", "/photos/trip", "--rescan"])).unwrap());
         assert_eq!(p["scope"], "folder");
         assert_eq!(p["path"], "/photos/trip");
         assert_eq!(p["rescan"], true);
@@ -166,7 +156,9 @@ mod tests {
 
     #[test]
     fn cutoffs_weights_and_flags_are_the_commands_params() {
-        let p = params(&to_run_args(&s(&["--accepted", "80", "--rejected", "30", "--apply-flags", "--weights", "2,1,1,0.5"])).unwrap());
+        let p = params(
+            &to_run_args(&s(&["--library", "/l", "--accepted", "80", "--rejected", "30", "--apply-flags", "--weights", "2,1,1,0.5"])).unwrap(),
+        );
         assert_eq!(p["accepted"], 80.0);
         assert_eq!(p["rejected"], 30.0);
         assert_eq!(p["applyFlags"], true);
@@ -175,7 +167,9 @@ mod tests {
 
     #[test]
     fn the_auto_assign_options_are_the_commands_params_too() {
-        let p = params(&to_run_args(&s(&["--auto-flag", "--auto-rate", "--overwrite-metadata", "--star-breaks", "10,30,50,70,90"])).unwrap());
+        let p = params(
+            &to_run_args(&s(&["--library", "/l", "--auto-flag", "--auto-rate", "--overwrite-metadata", "--star-breaks", "10,30,50,70,90"])).unwrap(),
+        );
         assert_eq!(p["applyFlags"], true, "--auto-flag is the command's applyFlags");
         assert_eq!(p["autoRate"], true);
         assert_eq!(p["overwriteMetadata"], true);
@@ -192,9 +186,9 @@ mod tests {
         let p = params(&to_run_args(&s(&["--library", "/l"])).unwrap());
         assert!(p.get("faceAware").is_none(), "the default is the engine's (on)");
         // the explicit switches
-        let p = params(&to_run_args(&s(&["--no-face-aware"])).unwrap());
+        let p = params(&to_run_args(&s(&["--library", "/l", "--no-face-aware"])).unwrap());
         assert_eq!(p["faceAware"], false);
-        let p = params(&to_run_args(&s(&["--face-aware"])).unwrap());
+        let p = params(&to_run_args(&s(&["--library", "/l", "--face-aware"])).unwrap());
         assert_eq!(p["faceAware"], true);
     }
 
@@ -205,6 +199,45 @@ mod tests {
         // without an address, the next word is not taken as one
         let r = to_run_args(&s(&["--connect"])).unwrap();
         assert_eq!(&r[..2], &s(&["--connect", "photo.qualityScan"])[..]);
+    }
+
+    #[test]
+    fn named_ids_are_not_turned_into_a_whole_catalog_scan() {
+        let p = params(&to_run_args(&s(&["--library", "/l", "--ids", "5", "--apply-flags"])).unwrap());
+        assert_eq!(p["ids"], json!([5]));
+        assert_eq!(p["scope"], "selected", "{p}");
+        // ids and another way of saying which photos contradict each other
+        for bad in [&["--ids", "5", "--scope", "catalog"][..], &["--ids", "5", "--scope", "folder"], &["--ids", "5", "/photos/trip"]] {
+            let mut a = vec!["--library", "/l"];
+            a.extend(bad);
+            assert!(to_run_args(&s(&a)).is_err(), "{a:?}");
+        }
+    }
+
+    /// The help and the manual say `selection`; the command's word is `selected`.
+    #[test]
+    fn the_selection_scope_is_the_commands_selected() {
+        for spelling in ["selection", "selected"] {
+            let p = params(&to_run_args(&s(&["--library", "/l", "--scope", spelling])).unwrap());
+            assert_eq!(p["scope"], "selected", "{spelling}");
+        }
+    }
+
+    /// `nan` and `inf` become JSON `null`, which the command reads as its default: refused, not scanned with.
+    #[test]
+    fn numbers_that_are_not_numbers_are_refused() {
+        for bad in [
+            &["--accepted", "nan"][..],
+            &["--rejected", "inf"],
+            &["--accepted", "-inf"],
+            &["--weights", "1,nan,1,1"],
+            &["--weights", "inf,1,1,1"],
+            &["--star-breaks", "1,2,3,4,nan"],
+        ] {
+            let mut a = vec!["--library", "/l"];
+            a.extend(bad);
+            assert!(to_run_args(&s(&a)).is_err(), "{a:?}");
+        }
     }
 
     #[test]

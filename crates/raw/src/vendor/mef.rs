@@ -102,7 +102,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     crate::unpack::unpack_msb(src, 12, &mut d);
     let white = super::white_from_data(&d, 12);
     let black = BlackLevel::uniform(0.0);
-    let frame = crate::wb_estimate::Frame { data: &d, width: w, crop, cfa: &cfa, black: &black, white };
+    let frame = crate::wb_estimate::Frame { data: &d, width: w, crop, cfa: &cfa, black: &black, black_origin: (0, 0), white };
     let wb = match preview {
         Some((px, pw, ph)) => crate::wb_estimate::as_shot_rgb(px, pw, ph, &frame),
         None => crate::wb_estimate::as_shot(bytes, &frame),

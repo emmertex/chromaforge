@@ -91,8 +91,30 @@ pub fn landmarks_match_detection(d: &Detection, lm: &[[f32; 2]]) -> bool {
         && mesh_size <= size * 2.0
 }
 
+/// The anchors [`decode_blazeface`] and [`decode_far`] read.
+pub const BLAZEFACE_ANCHORS: usize = 896;
+pub const FAR_ANCHORS: usize = (FAR_INPUT / 4) * (FAR_INPUT / 4);
+/// The values a BlazeFace regressor gives for each anchor: a box and six keypoints.
+const BOX_VALUES: usize = 16;
+
+fn values(shapes: &[Vec<usize>], output: usize) -> Option<usize> {
+    shapes.get(output)?.iter().try_fold(1usize, |a, &d| a.checked_mul(d))
+}
+
+/// Whether a detector with these output shapes gives what is read for `anchors` anchors: the regressors, then a score
+/// for each. The decoding stops at the end of the shorter one, so a model that gives less would report no face where
+/// there should be an error.
+pub fn detector_outputs_fit(shapes: &[Vec<usize>], anchors: usize) -> bool {
+    values(shapes, 0) == anchors.checked_mul(BOX_VALUES) && values(shapes, 1) == Some(anchors)
+}
+
+/// Whether a landmark model with these output shapes gives [`MESH_POINTS`] points of three values and a presence score.
+pub fn mesh_outputs_fit(shapes: &[Vec<usize>]) -> bool {
+    values(shapes, 0) == Some(MESH_POINTS * 3) && values(shapes, 1).is_some_and(|n| n > 0)
+}
+
 pub fn blazeface_anchors() -> Vec<[f32; 2]> {
-    let mut out = Vec::with_capacity(896);
+    let mut out = Vec::with_capacity(BLAZEFACE_ANCHORS);
     for (grid, per) in [(16usize, 2usize), (8, 6)] {
         for y in 0..grid {
             for x in 0..grid {
@@ -134,14 +156,16 @@ fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: 
             continue;
         }
         let (cx, cy, w, h) = (r[0] / s + a[0], r[1] / s + a[1], r[2] / s, r[3] / s);
-        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        let (x0, y0, x1, y1) = (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
+        // only a box with a positive, finite area can be compared with the others (NaN fails every comparison)
+        if !(x1 > x0 && y1 > y0 && ((x1 - x0) * (y1 - y0)).is_finite()) {
             continue;
         }
         let mut keypoints = [[0f32; 2]; 6];
         for (k, kp) in keypoints.iter_mut().enumerate() {
             *kp = [r[4 + 2 * k] / s + a[0], r[5 + 2 * k] / s + a[1]];
         }
-        raw.push(Detection { x0: cx - w / 2.0, y0: cy - h / 2.0, x1: cx + w / 2.0, y1: cy + h / 2.0, score, keypoints });
+        raw.push(Detection { x0, y0, x1, y1, score, keypoints });
     }
     weighted_nms(raw, 0.3)
 }
@@ -149,11 +173,14 @@ fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: 
 fn weighted_nms(mut dets: Vec<Detection>, iou: f32) -> Vec<Detection> {
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut out = Vec::new();
-    while let Some(best) = dets.first().cloned() {
-        let (cluster, rest): (Vec<Detection>, Vec<Detection>) = dets.into_iter().partition(|d| d.iou(&best) > iou);
+    while !dets.is_empty() {
+        // taken out first, so that every round shortens the list whatever its overlap with itself works out to
+        let best = dets.remove(0);
+        let (mut cluster, rest): (Vec<Detection>, Vec<Detection>) = dets.into_iter().partition(|d| d.iou(&best) > iou);
         dets = rest;
+        cluster.insert(0, best.clone());
         let total: f32 = cluster.iter().map(|d| d.score).sum();
-        if cluster.is_empty() || total <= 0.0 {
+        if total <= 0.0 {
             out.push(best);
             continue;
         }
@@ -179,8 +206,11 @@ pub fn merge_windows(mut dets: Vec<Detection>, thr: f32) -> Vec<Detection> {
 }
 
 pub fn face_windows(w: usize, h: usize) -> Vec<(usize, usize, usize)> {
-    let mut out = vec![(0, 0, w.max(h))];
-    let side = (w.min(h) * 45 / 100).max(1);
+    let long = w.max(h);
+    let mut out = vec![(0, 0, long)];
+    // 45 % of the shorter edge, but never under a 24th of the longer one: on a strip (a panorama, a film strip) the
+    // first alone makes thousands of tiles, each of them an input held in memory
+    let side = (w.min(h).saturating_mul(45) / 100).max(long / 24).max(1);
     let step = (side / 2).max(1);
     let starts = |len: usize| {
         let mut v: Vec<usize> = (0..).map(|i| i * step).take_while(|s| s + side < len).collect();
@@ -920,5 +950,165 @@ mod tests {
         let p = selfie_softmax(&[1.0, 2.0, 3.0, 0.0, -1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!((p[..6].iter().sum::<f32>() - 1.0).abs() < 1e-5 && (p[6..].iter().sum::<f32>() - 1.0).abs() < 1e-5);
         assert!(p[5] > p[2]);
+    }
+
+    fn boxed(x0: f32, y0: f32, x1: f32, y1: f32, score: f32) -> Detection {
+        Detection { x0, y0, x1, y1, score, keypoints: [[0.0; 2]; 6] }
+    }
+
+    #[test]
+    fn a_box_with_no_overlap_with_itself_does_not_stop_the_suppression() {
+        let dets = vec![boxed(1.0, 0.0, 1.0, 1.0, 0.9), boxed(0.0, 0.0, 1.0, 1.0, 0.8)];
+        assert_eq!(lcc_testkit::within(2, || weighted_nms(dets, 0.3).len()), Ok(2));
+    }
+
+    #[test]
+    fn a_box_without_a_finite_area_is_not_a_face() {
+        // anchor 100 with a 32 x 32 box, one of its regressors overwritten
+        let decode = |at: usize, v: f32| {
+            let mut reg = vec![0f32; 896 * 16];
+            let mut cls = vec![-10f32; 896];
+            cls[100] = 5.0;
+            reg[100 * 16 + 2] = 32.0;
+            reg[100 * 16 + 3] = 32.0;
+            reg[100 * 16 + at] = v;
+            lcc_testkit::within(2, move || decode_blazeface(&reg, &cls, 0.5).len())
+        };
+        assert_eq!(decode(4, 1.0), Ok(1), "a keypoint offset changes no box");
+        for (at, v, what) in [
+            (0, f32::NAN, "centre x is NaN"),
+            (1, f32::NAN, "centre y is NaN"),
+            (0, f32::INFINITY, "centre x is infinite"),
+            (1, f32::NEG_INFINITY, "centre y is infinite"),
+            (0, 1e30, "the width is lost in the rounding of a far centre"),
+            (2, f32::INFINITY, "width is infinite"),
+            (2, -32.0, "width is negative"),
+            (3, 0.0, "height is zero"),
+        ] {
+            assert_eq!(decode(at, v), Ok(0), "{what}");
+        }
+        let mut huge = vec![0f32; 896 * 16];
+        let mut cls = vec![-10f32; 896];
+        (cls[0], huge[2], huge[3]) = (5.0, 1e27, 1e27);
+        assert!(decode_blazeface(&huge, &cls, 0.5).is_empty(), "an area that overflows");
+    }
+
+    #[test]
+    fn a_strip_is_not_cut_into_thousands_of_windows() {
+        for (w, h) in [(2048, 8), (8, 2048), (60_000, 100), (4000, 1)] {
+            let ws = face_windows(w, h);
+            assert!(ws.len() <= 200, "{w}x{h}: {} windows", ws.len());
+            // the long edge is still covered from end to end, with no gap
+            let along = |t: &(usize, usize, usize)| if w > h { t.0 } else { t.1 };
+            let mut starts: Vec<usize> = ws[1..].iter().map(along).collect();
+            starts.sort_unstable();
+            starts.dedup();
+            let side = ws[1].2;
+            assert_eq!(starts.first(), Some(&0), "{w}x{h}");
+            assert!(starts.windows(2).all(|p| p[1] - p[0] <= side), "{w}x{h}: {starts:?}");
+            assert!(starts.last().unwrap() + side >= w.max(h), "{w}x{h}");
+        }
+        // a photo and a 10:1 panorama keep tiles of 45 % of the shorter edge; past about 11:1 the longer edge decides
+        assert_eq!(face_windows(4000, 3000)[1].2, 1350);
+        assert_eq!(face_windows(2000, 200)[1].2, 90);
+        assert_eq!(face_windows(2160, 200)[1].2, 90);
+        assert_eq!(face_windows(2400, 200)[1].2, 100);
+    }
+
+    /// Anchor 0 and anchor 1 sit at the same place: regressors for the two, with scores, everything else silent.
+    fn two_anchors(first: [f32; 4], second: [f32; 4], logits: [f32; 2]) -> (Vec<f32>, Vec<f32>) {
+        let mut reg = vec![0f32; 896 * 16];
+        let mut cls = vec![-10f32; 896];
+        reg[..4].copy_from_slice(&first);
+        reg[16..20].copy_from_slice(&second);
+        cls[..2].copy_from_slice(&logits);
+        (reg, cls)
+    }
+
+    #[test]
+    fn a_score_at_the_minimum_is_kept() {
+        // a logit of 0 is a score of exactly one half
+        let (reg, cls) = two_anchors([0.0, 0.0, 32.0, 32.0], [0.0; 4], [0.0, -10.0]);
+        assert_eq!(decode_blazeface(&reg, &cls, 0.5).len(), 1);
+        assert_eq!(decode_blazeface(&reg, &cls, 0.5f32.next_down()).len(), 1);
+        assert!(decode_blazeface(&reg, &cls, 0.5f32.next_up()).is_empty());
+    }
+
+    #[test]
+    fn detections_merge_only_above_an_iou_of_three_tenths() {
+        // two boxes 13 wide and 10 high, `shift` apart, in input pixels
+        let faces = |shift: f32| {
+            let (reg, cls) = two_anchors([0.0, 0.0, 13.0, 10.0], [shift, 0.0, 13.0, 10.0], [5.0, 3.0]);
+            decode_blazeface(&reg, &cls, 0.5).len()
+        };
+        assert_eq!(faces(7.0), 2, "an IoU of 6 / 20 is not above 0.3");
+        assert_eq!(faces(7.5), 2);
+        assert_eq!(faces(6.5), 1, "an IoU of a third");
+    }
+
+    #[test]
+    fn windows_merge_only_above_the_threshold() {
+        let kept = |x: f32| merge_windows(vec![boxed(x, 0.0, x + 10.0, 10.0, 0.7), boxed(0.0, 0.0, 10.0, 10.0, 0.9)], 0.3);
+        assert_eq!(kept(7.0).len(), 2, "3 of the 10 columns shared is the threshold itself");
+        assert_eq!(kept(7.5).len(), 2);
+        let one = kept(6.5);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].score, 0.9, "the higher score stays");
+        // the overlap is a share of the smaller box: a small box inside a large one is the same face
+        assert_eq!(merge_windows(vec![boxed(0.0, 0.0, 100.0, 100.0, 0.9), boxed(10.0, 10.0, 20.0, 20.0, 0.8)], 0.3).len(), 1);
+    }
+
+    #[test]
+    fn full_range_anchors_and_decoding() {
+        let a = far_anchors();
+        assert_eq!(a.len(), 2304);
+        assert_eq!((a[0], a[1]), ([0.5 / 48.0, 0.5 / 48.0], [1.5 / 48.0, 0.5 / 48.0]));
+        assert_eq!((a[48], a[2303]), ([0.5 / 48.0, 1.5 / 48.0], [47.5 / 48.0, 47.5 / 48.0]));
+        let mut reg = vec![0f32; 2304 * 16];
+        let mut cls = vec![-10f32; 2304];
+        cls[49] = 5.0;
+        reg[49 * 16..49 * 16 + 5].copy_from_slice(&[19.2, -9.6, 48.0, 96.0, 19.2]);
+        let found = decode_far(&reg, &cls, 0.5);
+        assert_eq!(found.len(), 1);
+        let d = &found[0];
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let at = 1.5 / 48.0;
+        let [cx, cy] = d.center();
+        assert!(close(cx, at + 0.1) && close(cy, at - 0.05) && close(d.width(), 0.25) && close(d.height(), 0.5), "{d:?}");
+        assert!(close(d.keypoints[0][0], at + 0.1) && close(d.keypoints[0][1], at), "{d:?}");
+    }
+
+    #[test]
+    fn box_resizing_averages_and_gives_nothing_for_an_empty_size() {
+        let rgb = [0, 10, 20, 100, 110, 120, 200, 210, 220, 40, 50, 60];
+        assert_eq!(box_resize(&rgb, 4, 1, 2, 1), vec![50, 60, 70, 120, 130, 140]);
+        for (w, h, ow, oh) in [(0, 1, 2, 1), (4, 0, 2, 1), (4, 1, 0, 1), (4, 1, 2, 0)] {
+            assert!(box_resize(&rgb, w, h, ow, oh).is_empty(), "{w}x{h} to {ow}x{oh}");
+        }
+    }
+
+    #[test]
+    fn mesh_size_and_centre_limits_are_inclusive() {
+        let d = boxed(100.0, 100.0, 200.0, 200.0, 0.9);
+        // a face oval with a `w` x `h` bounding box around (cx, cy)
+        let matches = |cx: f32, cy: f32, w: f32, h: f32| {
+            let mut lm = vec![[cx, cy]; MESH_POINTS];
+            for (k, i) in FACE_OVAL.iter().enumerate() {
+                let x = if k % 2 == 0 { -w / 2.0 } else { w / 2.0 };
+                let y = if (k / 2) % 2 == 0 { -h / 2.0 } else { h / 2.0 };
+                lm[*i] = [cx + x, cy + y];
+            }
+            landmarks_match_detection(&d, &lm)
+        };
+        // from 0.4 to 2 times the face box, by the longer side of the mesh
+        assert!(matches(150.0, 150.0, 40.0, 20.0) && matches(150.0, 150.0, 20.0, 40.0));
+        assert!(!matches(150.0, 150.0, 39.9, 20.0));
+        assert!(matches(150.0, 150.0, 200.0, 100.0) && matches(150.0, 150.0, 100.0, 200.0));
+        assert!(!matches(150.0, 150.0, 200.1, 100.0));
+        // the mesh's centre within half a box of the face's centre, on each axis
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            assert!(matches(150.0 + x * 50.0, 150.0 + y * 50.0, 80.0, 80.0), "{x} {y}");
+            assert!(!matches(150.0 + x * 50.1, 150.0 + y * 50.1, 80.0, 80.0), "{x} {y}");
+        }
     }
 }

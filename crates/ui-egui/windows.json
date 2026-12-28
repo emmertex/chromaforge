@@ -62,14 +62,12 @@
         { "name": "labelNames", "content": "form", "width": 440 },
         { "name": "renamePhoto", "content": "form", "width": 380 },
         { "name": "rename", "content": "form", "width": 480 },
-        { "name": "renameKeyword", "content": "form", "width": 380 },
         { "name": "renamePerson", "content": "form", "width": 380 },
         { "name": "keywordTag", "content": "form", "width": 380 },
         { "name": "keywordSet", "content": "form", "width": 380 },
         { "name": "keywordCategories", "content": "content", "width": 380 },
         { "name": "moveKeyword", "content": "form", "width": 380 },
         { "name": "deleteKeyword", "content": "question", "width": 380 },
-        { "name": "mergeKeywords", "content": "content", "width": 380 },
         { "name": "autoStack", "content": "form", "width": 480 },
         { "name": "advancedSearch", "content": "content", "width": 380 },
         { "name": "newSmartAlbum", "content": "form", "width": 380 },
@@ -102,10 +100,12 @@
         { "name": "aiModels", "content": "content", "width": 380 },
         { "name": "lightroomCatalog", "content": "question", "width": 440 },
         { "name": "lightroomDestination", "content": "form", "width": 480 },
+        { "name": "lightroomQuestion", "content": "question", "width": 480 },
+        { "name": "lightroomStopped", "content": "question", "width": 480 },
         { "name": "saveEffect", "content": "form", "width": 380 },
         { "name": "manageEffects", "content": "content", "width": 560 },
-        { "name": "presetsManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across starts" },
-        { "name": "profileManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across starts" },
+        { "name": "presetsManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across restarts" },
+        { "name": "profileManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across restarts" },
         { "name": "deleteEffects", "content": "question", "width": 380 },
         { "name": "genfillConsent", "content": "question", "width": 380 },
         { "name": "stopWaiting", "content": "question", "width": 380 },
@@ -139,11 +139,11 @@
     },
     { "name": "A different signer", "file": "src/panels/marketplace.rs", "function": "signer_ask_ui", "kind": "modal", "id": ["plugin-manager", "signer"], "survey": "the Marketplace's signer question", "content": "question", "width": 420, "scrolls": false },
     {
-      "name": "Histogram (the floating histogram)", "file": "src/panels/edit.rs", "function": "floating_histogram", "kind": "exception", "id": ["histogramWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "width", "least": "220", "opens": "320", "scrolls": false,
+      "name": "Histogram (the floating histogram)", "file": "src/panels/edit.rs", "function": "floating_histogram", "kind": "exception", "id": ["histogramWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "width", "least": "220", "opens": "320", "kept": "across restarts", "scrolls": false,
       "reason": "a scope beside the photo while editing (issue #2097): the photo and the panels stay in use with it up"
     },
     {
-      "name": "Masks (the detached mask list)", "file": "src/panels/masking.rs", "function": "mask_list_window", "kind": "exception", "id": ["maskListWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "both", "least": "220", "opens": "280",
+      "name": "Masks (the detached mask list)", "file": "src/panels/masking.rs", "function": "mask_list_window", "kind": "exception", "id": ["maskListWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "both", "least": "220", "opens": "280", "kept": "across restarts",
       "reason": "a tool palette beside the photo while masking, as Lightroom Classic floats its mask list: the photo and the panel stay in use with it up"
     },
     {
@@ -155,7 +155,7 @@
     { "name": "Plug-in Manager", "file": "src/panels/plugins.rs", "function": "show", "kind": "modal", "id": ["plugin-manager"], "content": "content", "width": 850, "opens": "850 × 640", "least": "650 × 420" },
     { "name": "Allow Permission (a plug-in's permission question)", "file": "src/panels/plugins.rs", "function": "ask_ui", "kind": "modal", "id": ["plugin-manager", "ask"], "survey": "a plug-in's permission question", "content": "question", "width": 420 },
     { "name": "Install Plug-in", "file": "src/panels/plugins.rs", "function": "approval_ui", "kind": "modal", "id": ["plugin-manager", "approve"], "content": "question", "width": 420 },
-    { "name": "A plug-in's own window", "file": "src/panels/plugins.rs", "function": "dialog_ui", "kind": "modal", "id": ["plugin-manager", "dialog"], "content": "form", "width": 420 },
+    { "name": "A plug-in's own window", "file": "src/panels/plugins.rs", "function": "dialog_ui", "kind": "modal", "id": ["plugin-manager", "dialog"], "content": "form", "width": 420, "kept": "as the plug-in names, or until quit" },
     { "name": "Update (a plug-in update's question)", "file": "src/panels/plugins.rs", "function": "update_ask_ui", "kind": "modal", "id": ["plugin-manager", "update-ask"], "survey": "a plug-in update's question", "content": "question", "width": 380, "scrolls": false },
     {
       "name": "Live View", "file": "src/panels/tether_bar.rs", "function": "live_view", "kind": "exception", "id": ["tether-live-window"], "content": "palette", "at": "the top left, beside other palettes", "resizable": "both", "opens": "520", "scrolls": false,
@@ -163,6 +163,6 @@
     },
     { "name": "Tethered Capture Settings", "file": "src/panels/tether_bar.rs", "function": "settings_window", "kind": "modal", "id": ["tether-settings"], "content": "form", "width": 380 },
     { "name": "Identity Plate Editor", "file": "src/plate.rs", "function": "show_setup", "kind": "modal", "id": ["identity-plate-setup"], "content": "form", "width": 560 },
-    { "name": "Settings", "file": "src/settings_screen.rs", "function": "window", "kind": "modal", "id": ["settings-screen"], "content": "form", "opens": "900 × 1340 and its frame, wider for its row of tabs", "least": "620 × 420 and its frame", "kept": "across starts" }
+    { "name": "Settings", "file": "src/settings_screen.rs", "function": "window", "kind": "modal", "id": ["settings-screen"], "content": "form", "opens": "900 × 1340 and its frame, wider for its row of tabs", "least": "620 × 420 and its frame", "kept": "across restarts" }
   ]
 }

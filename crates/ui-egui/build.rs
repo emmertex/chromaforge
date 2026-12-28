@@ -18,13 +18,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     // The directory itself, so a catalog added or removed reruns this script.
     println!("cargo:rerun-if-changed=locales");
+    check_catalogs()?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("tr-formats.rs"), generate()?)?;
     fs::write(out.join("whats-new.md"), whats_new()?)?;
@@ -68,6 +69,28 @@ fn capitalize(part: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
+}
+
+/// The build fails on what would otherwise go unseen until the app shows English: a plain catalog
+/// that isn't a JSON object of strings (the app reads those at run time), or a catalog in a folder
+/// inside `locales/`, which nothing reads.
+fn check_catalogs() -> Result<(), Box<dyn std::error::Error>> {
+    let is_json = |path: &Path| path.extension().is_some_and(|ext| ext == "json");
+    for entry in fs::read_dir("locales")? {
+        let path = entry?.path();
+        if path.is_dir() {
+            for inner in fs::read_dir(&path)? {
+                let inner = inner?.path();
+                if is_json(&inner) {
+                    return Err(format!("{}: nothing reads this; put its messages in locales/<code>.json", inner.display()).into());
+                }
+            }
+        } else if is_json(&path) {
+            let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            serde_json::from_str::<BTreeMap<String, String>>(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn generate() -> Result<String, Box<dyn std::error::Error>> {

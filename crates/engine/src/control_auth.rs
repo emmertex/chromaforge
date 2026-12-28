@@ -32,6 +32,10 @@ pub fn token_env() -> String {
 pub fn env_token() -> Option<String> {
     lcc_brand::env("CONTROL_TOKEN")
 }
+/// Longest request line the app accepts (bytes, without the newline): it refuses a longer one and
+/// closes the connection, so a client checks before sending.
+pub const MAX_REQUEST_LINE: usize = 4 * 1024 * 1024;
+
 /// Hex digits in a token: 32 random bytes.
 pub const TOKEN_HEX_LEN: usize = 64;
 
@@ -73,10 +77,15 @@ fn token_file_in(config_dir: Option<&Path>, port: u16) -> Option<PathBuf> {
     config_dir.map(|dir| dir.join(format!("control-token-{port}")))
 }
 
-/// Store `token` for clients, replacing an older run's. The file is written beside its final
-/// name and renamed into place, so a client never reads a half-written token. On Unix only the
-/// owner may read it.
+/// Store `token` for clients, replacing an older run's (see `write_private`).
 pub fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
+    write_private(path, &format!("{token}\n"))
+}
+
+/// Write a file that holds a secret. It is written beside its final name and renamed into place,
+/// so a reader never sees half of it, and an older file's permissions don't carry over. On Unix
+/// only the owner may read it.
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -92,7 +101,7 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
         options.mode(0o600);
     }
     let written = options.open(&tmp).and_then(|mut file| {
-        writeln!(file, "{token}")?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()
     });
     let result = written.and_then(|()| std::fs::rename(&tmp, path));

@@ -31,6 +31,7 @@ lcc-onnxrt = { path = "crates/onnxrt" }
 lcc-winspool = { path = "crates/winspool" }
 lcc-winmsi = { path = "crates/winmsi" }
 lcc-winjob = { path = "crates/winjob" }
+lcc-winmonitor = { path = "crates/winmonitor" }
 lcc-firstclick = { path = "crates/firstclick" }
 lcc-opendocs = { path = "crates/opendocs" }
 lcc-quitrequest = { path = "crates/quitrequest" }
@@ -68,6 +69,7 @@ lcc-updater = { path = "crates/updater" }
 lcc-credentials = { path = "crates/credentials" }
 lcc-hash = { path = "crates/hash" }
 lcc-filters = { path = "crates/filters" }
+lcc-pluginkit = { path = "crates/pluginkit" }
 lcc-fuzzkit = { path = "crates/fuzzkit" }
 lcc-layout = { path = "crates/layout" }
 lcc-immich = { path = "crates/immich" }
@@ -101,6 +103,7 @@ base64 = "0.22"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 log = "0.4"
+sys-locale = "0.3.2"
 rawler = { version = "0.8", default-features = false }
 getrandom = "0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }

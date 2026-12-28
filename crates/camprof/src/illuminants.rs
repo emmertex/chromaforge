@@ -182,7 +182,7 @@ pub fn known_names() -> Vec<&'static str> {
     ill_data::TABLES.iter().map(|(n, _)| *n).collect()
 }
 
-/// Spectrum for named illuminant or `<temp>K` blackbody, peak-normalized to 1.0.
+/// Spectrum for named illuminant (peak-normalized to 1.0) or `<temp>K` blackbody (normalized at 560 nm).
 pub fn spectrum(name: &str) -> Result<Spectrum, ColorError> {
     if let Some(temp) = parse_temperature(name) {
         return Ok(render_blackbody(temp));

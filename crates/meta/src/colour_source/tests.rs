@@ -224,6 +224,48 @@ fn a_heif_gives_pixi_and_a_colr_profile() {
     assert_eq!(colour(&file).1, ColourModel::Gray);
 }
 
+/// `ipco` holds every item's properties; `ipma` says which are the primary item's.
+#[test]
+fn a_heif_is_described_by_its_primary_items_properties() {
+    let pixi = |d: &[u8]| boxed(b"pixi", &[&[0, 0, 0, 0, d.len() as u8], d].concat());
+    let colr = |name: &str| boxed(b"colr", &[b"prof".to_vec(), icc_v4(name)].concat());
+    // properties 1 and 2 are a grey thumbnail's (item 1), 3 and 4 the photo's (item 2)
+    let ipco = boxed(b"ipco", &[pixi(&[8]), colr("Thumbnail"), pixi(&[10, 10, 10]), colr("Photo")].concat());
+    let ipma = boxed(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 1, 2, 0, 2, 2, 0x83, 4]);
+    let file = |pitm: u8| {
+        let mut meta = vec![0; 4];
+        meta.extend(boxed(b"pitm", &[0, 0, 0, 0, 0, pitm]));
+        meta.extend(boxed(b"iprp", &[ipco.clone(), ipma.clone()].concat()));
+        [boxed(b"ftyp", b"heic\0\0\0\0heic"), boxed(b"meta", &meta)].concat()
+    };
+    assert_eq!(colour(&file(2)), (10, ColourModel::Rgb, "Photo".into()));
+    assert_eq!(colour(&file(1)), (8, ColourModel::Gray, "Thumbnail".into()));
+    // a primary item with nothing associated falls back to the file's first properties
+    assert_eq!(colour(&file(9)), (8, ColourModel::Gray, "Thumbnail".into()));
+    for end in 0..file(2).len() {
+        let _ = read(&file(2)[..end]);
+    }
+}
+
+/// A file cut short keeps what its header said, and luminance/chroma EXR is a colour picture.
+#[test]
+fn a_cut_short_psd_and_a_chroma_exr_are_still_described() {
+    let psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x08\0\0\0\x08\0\x10\0\x04";
+    assert_eq!(colour(psd), (16, ColourModel::Cmyk, String::new()));
+    let mut exr = vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0];
+    let mut list = Vec::new();
+    for name in ["BY", "RY", "Y"] {
+        list.extend(name.bytes());
+        list.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    }
+    list.push(0);
+    exr.extend(b"channels\0chlist\0");
+    exr.extend((list.len() as u32).to_le_bytes());
+    exr.extend(list);
+    exr.push(0);
+    assert_eq!(colour(&exr), (16, ColourModel::Rgb, String::new()));
+}
+
 #[test]
 fn unknown_data_is_none_and_no_prefix_of_any_file_panics() {
     assert_eq!(read(b""), None);

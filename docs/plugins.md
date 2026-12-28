@@ -6,7 +6,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 
 | Contribution | Manifest | Hook request / behaviour |
 |---|---|---|
-| Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
+| Menu commands | `commands: [{id, label, menu?, dialog?, dialogKeeps?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
 | Quick settings bar (gone) | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | The bar this button sat in was removed when the footer toolbar took over the view switches; the field is still accepted and listed by `plugin.commands`, and shows nowhere until the footer takes plug-in buttons |
 | Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
 | Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write; at most 10,000 (the app says how many more there were) |
@@ -23,11 +23,19 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 - **Pictures (feature `pictures`):** Optional `"icon"` (square SVG) and `"header"` (`"<svg…>"` or `{"dark":…,"light":…}`) ≤ 24 KiB each within 64 KiB manifest; untrusted SVG (own shapes only, no linked/embedded images). Invalid SVGs dropped and logged (`plugin.inspectFile` `dropped`; `plugin.list` `icon`/`header` booleans; `plugin.picture {id, picture?, theme?}`).
 - **About (feature `about`):** Optional `"homepage"`, `"repository"`, `"changelog"` (`https://` plain host + optional port, no `@` userinfo, ≤ 2 KiB), `"license"` (SPDX text, ≤ 256 B); no control/invisible chars. GitHub `repository` adds `issues` (`/issues` link, *Report a Problem*). Invalid fields dropped (not install error) and listed in `dropped` / log; returned as `about: {homepage?, repository?, changelog?, license?, issues?}`.
 - **Commands:** Run via `plugin.run {plugin, command, args?, ids?, source?, wait?}`; listed via `plugin.commands`. Dialog field types: `text` (`default`), `number` (`min`, `max`, `default`), `bool` (`default`), `choice` (`options`, `default`). Host validates and clamps numbers.
+- **Names and labels:** the plug-in's `name` and the names and labels of commands, menus, dialog and setting fields, the publish service, export destinations, metadata fields and programs carry no control or invisible characters (zero-width joiners are allowed, for scripts and emoji that need them); a manifest that does is refused.
 
 ## Settings, Remembered Values & Prepare Steps (`settings`)
 
 - **Settings:** App-global (`settings/<id>.json`). Max 32 fields (dialog types + `folder`, `host`, `secret`). `settings.get` returns all keys (defaults for unset/mismatched); `settings.set {key, value}` validates all-or-nothing (`null` resets to default). Engine: `plugin.settings {id}`, `plugin.setSettings {id, values}`. The Settings tab calls `plugin.setSettings` with the one key changed, as it is changed (choice/bool at once, text on focus loss, number when the drag ends); a refused value stays in its field with the reason.
 - **Remembered dialogs:** Command & destination dialog values persist per field on any run with args (`values` in `plugin.commands` / `plugin.exportDestinations`); `"remember": false` resets to default each open.
+- **Dialog window (`dialogKeeps`):** Beside a command's `dialog`, how its window behaves, one of the app's own three ([`dialog-windows.md`](dialog-windows.md#the-three-behaviours)). Name one for every dialog; the plug-in gives no size or place.
+  - `"fixed"`: the app decides both, the window can't be resized, and it opens in the middle. For a short question.
+  - `"untilQuit"`: it keeps the size and place the user gives it until the app quits. For a form.
+  - `"acrossRestarts"`: also after a restart. For a dialog that is used all day.
+  - With none, or a value the app doesn't know, `"untilQuit"` is used, and the plug-in's log says so each time the plug-in is installed or loaded. An older app ignores the field, so don't list the feature in `requires`.
+  - What is kept across restarts belongs to the plug-in and the command, and goes when the plug-in is removed; at most 64 plug-in windows are kept (one more, and another one's is forgotten).
+  - It isn't `"remember"`, which is about the values in the fields. An export destination's fields are part of the Export dialog and have no window of their own. The app's own questions about a plug-in (install, permissions, updates) are always fixed.
 - **Prepare (`prepare: true`):**
   - `command.prepare` → exactly one of `{"dialog": {<key>: {options?, default?}}}`, `{"run": {<key>: value}}`, or `{"message": "…"}` (≤ 4096 chars).
   - `settings.prepare` → `{"fields": {<key>: {options?, default?}}}`.
@@ -196,7 +204,7 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 ## Sandbox Limits & Compatibility
 
 - **Per-call limits:** paths ≤ 32 KiB, fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
-- **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
+- **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `dialogKeeps`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
 - **`version`:** Required semver `MAJOR.MINOR.PATCH[-pre][+build]`. Downgrade requires `allowDowngrade: true`.
 - **Rollback:** Updates w/ changed code save `previous/<id>.wasm` & `previous/<id>.json` (`plugin.rollback {id}`).
 - **Collisions & caps:** Plug-ins and pixel filters cannot share `id`. Loads up to 256 modules (plug-ins+filters) for plug-ins and 1,000 for filters (`skipped` count in `plugin.list`). Unknown manifest fields logged in `unknownFields`.

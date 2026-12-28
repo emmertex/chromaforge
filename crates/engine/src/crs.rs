@@ -229,6 +229,11 @@ fn curve(props: &Props, k: &str) -> Option<Value> {
 /// `crs:HDRMaxValue` above this is read as a linear peak ratio rather than stops.
 const HDR_MAX_STOPS_READ: f64 = 6.0;
 
+/// Whether settings carry the sliders of the 2012 process and later: the older ones are then ignored.
+pub(crate) fn states_2012_sliders<V>(props: &std::collections::BTreeMap<String, V>) -> bool {
+    props.keys().any(|k| k.ends_with("2012"))
+}
+
 pub fn to_partial(props: &Props, target: Target) -> Value {
     let mut out = Value::Object(Map::new());
     let o = &mut out;
@@ -278,7 +283,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
     let has = |o: &Value, path: &str| path.split('.').try_fold(o, |v, k| v.get(k)).is_some();
     // presets written by newer versions keep the old fields at their defaults: ignore them there
-    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
+    let pv2012 = states_2012_sliders(props);
     let old = |o: &mut Value, crs: &str, path: &str, f: &dyn Fn(f64) -> f64| {
         let v = num(props, &format!("crs:{crs}"));
         if !pv2012

@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use lcc_codecs::printer::PrinterTransform;
+pub use lcc_codecs::printer::profile_channels;
 use lcc_layout::render::Rgb16;
 use lcc_raster::Rgba8;
 

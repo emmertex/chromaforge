@@ -1,10 +1,10 @@
 //! Real-pipeline decode (`files::load_bytes_with` + `lcc_pipeline::render` at baseline settings) for before/closed-loop/after validation.
 use super::pipe;
 use crate::{Error, Result};
-use lcc_color::PROPHOTO;
-use lcc_pipeline::{DeepSamples, OutputDepth, OutputSpace, RenderRequest};
+use lcc_pipeline::{OutputDepth, OutputSpace, RenderRequest};
 use rayon::prelude::*;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 /// Long edge of the renders (memory stays small: one decode per worker).
 pub const EDGE: usize = 512;
@@ -15,9 +15,9 @@ const PARALLEL: usize = 4;
 
 /// One render as display XYZ D50 (white Y = 1).
 pub struct Rendered {
-    w: usize,
-    h: usize,
-    data: Vec<[f64; 3]>,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) data: Vec<[f64; 3]>,
 }
 
 impl Rendered {
@@ -44,36 +44,66 @@ impl Rendered {
     }
 }
 
+/// Whether the app applies the raw at `path`'s own lens corrections (`lens`, read from its data) when nobody has
+/// asked: what decides whether a develop to be sampled, and a render to be read back, include them.
+pub(crate) fn lens_on_by_default(path: &Path, lens: Option<&lcc_develop::EmbeddedLens>) -> bool {
+    let format = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    lcc_catalog::model::lens_correction_built_in(format, lens)
+}
+
+/// Whether the app applies a decoded raw's (`bytes`, read from `path`) own lens corrections by default.
+pub(crate) fn lens_applied_by_default(path: &Path, bytes: &[u8], raw: &lcc_raw::RawImage) -> bool {
+    let mut lens = lcc_engine::files::embedded_lens(&raw.info());
+    if let Some(l) = &mut lens {
+        // (a camera's correction does not start on for a frame that may not be its whole image area)
+        l.on_by_default &= !lcc_raw::read_sensor_window(bytes, [raw.active_area.width, raw.active_area.height]).may_be_a_smaller_area();
+    }
+    lens_on_by_default(path, lens.as_ref())
+}
+
+/// The raw in `bytes` (read from `path`) as the app decodes a photo nobody has edited, with camera choice `camera`,
+/// and whether its lens corrections are on for such a photo.
+pub(crate) fn load(path: &Path, bytes: &[u8], edge: usize, camera: &str) -> Result<(lcc_raster::Rgb32f, lcc_pipeline::SourceInfo, bool)> {
+    let options = lcc_engine::media::LoadOptions { camera: camera.to_string(), ..lcc_engine::media::LoadOptions::fresh_raw() };
+    let (img, info) = lcc_engine::files::load_bytes_with(bytes, edge, options).map_err(Error)?;
+    let lens = info.lens_from_file && lens_on_by_default(path, info.lens.as_ref());
+    Ok((img, info, lens))
+}
+
 /// Render the raw at `path` with camera choice `camera` (`lc`, or [`CANDIDATE`] while it is installed).
 pub fn render(path: &Path, camera: &str) -> Result<Rendered> {
     let bytes = crate::dataset::read_file(path).map_err(Error)?;
-    let options = lcc_engine::media::LoadOptions { camera: camera.to_string(), ..Default::default() };
-    let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, options).map_err(Error)?;
+    let (img, info, lens) = load(path, &bytes, EDGE, camera)?;
     drop(bytes);
+    let mut settings = pipe::settings();
+    settings.optics.lens_profile = lens;
     let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::ProPhoto, ..RenderRequest::fit(EDGE, EDGE) };
-    let out = lcc_pipeline::render(&img, &info, &pipe::settings(), &req);
-    let deep = out.deep.ok_or_else(|| Error("render: the pipeline gave no float output".into()))?;
-    let DeepSamples::F32(s) = deep.samples else {
-        return Err(Error("render: the pipeline gave no float samples".into()));
-    };
-    let (w, h) = (deep.width, deep.height);
-    let m = PROPHOTO.to_xyz();
-    let data: Vec<[f64; 3]> = s.as_chunks::<3>().0.iter().map(|c| m.apply([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])])).collect();
-    if w == 0 || h == 0 || data.len() < w.saturating_mul(h) {
-        return Err(Error("render: short output".into()));
-    }
+    let (w, h, data) = pipe::render_to_xyz(&img, &info, &settings, &req)?;
     Ok(Rendered { w, h, data })
 }
 
-/// Run `f` with `dcp` installed as `CANDIDATE`, then restore the imported-profile registry.
+/// Run `f` with `dcp` installed as `CANDIDATE`, and take it out again however `f` ends. One candidate at a time;
+/// profiles others import meanwhile stay.
 pub fn with_candidate<T>(dcp: lcc_raw::dcp::Dcp, f: impl FnOnce() -> T) -> T {
-    let saved = lcc_raw::dcp::library();
-    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> = saved.iter().map(|(id, d)| (id.clone(), (**d).clone())).collect();
-    list.push((CANDIDATE.to_string(), dcp));
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    struct Remove;
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            install(None);
+        }
+    }
+    let _remove = Remove;
+    install(Some(dcp));
+    f()
+}
+
+/// The imported profiles with the candidate replaced by `dcp`.
+fn install(dcp: Option<lcc_raw::dcp::Dcp>) {
+    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> =
+        lcc_raw::dcp::library().iter().filter(|(id, _)| id != CANDIDATE).map(|(id, d)| (id.clone(), (**d).clone())).collect();
+    list.extend(dcp.map(|d| (CANDIDATE.to_string(), d)));
     lcc_raw::dcp::install_library(list);
-    let out = f();
-    lcc_raw::dcp::install_library(saved.iter().map(|(id, d)| (id.clone(), (**d).clone())).collect());
-    out
 }
 
 /// Each listed raw rendered with `camera` and read at the given positions: `out[i][k]` is `paths[i]`'s colour at
@@ -98,6 +128,24 @@ pub fn read_back(jobs: &[(&Path, Vec<[f32; 2]>)], camera: &str) -> Result<Vec<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_candidate_is_gone_afterwards_even_after_a_panic_and_others_are_kept() {
+        let dcp = |name: &str| lcc_raw::dcp::Dcp { model: "X".into(), name: name.into(), copyright: String::new(), color: Default::default() };
+        let ids = || lcc_raw::dcp::library().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let out = std::panic::catch_unwind(|| with_candidate(dcp("boom"), || panic!("a render panicked")));
+        assert!(out.is_err());
+        assert!(!ids().contains(&CANDIDATE.to_string()), "{:?}", ids());
+        // a profile imported while the candidate renders stays
+        with_candidate(dcp("c"), || {
+            let mut list: Vec<_> = lcc_raw::dcp::library().iter().map(|(id, d)| (id.clone(), (**d).clone())).collect();
+            list.push(("dcp:imported".into(), dcp("imported")));
+            lcc_raw::dcp::install_library(list);
+        });
+        assert!(ids().contains(&"dcp:imported".to_string()) && !ids().contains(&CANDIDATE.to_string()), "{:?}", ids());
+        let kept: Vec<_> = lcc_raw::dcp::library().iter().filter(|(id, _)| id != "dcp:imported").map(|(id, d)| (id.clone(), (**d).clone())).collect();
+        lcc_raw::dcp::install_library(kept);
+    }
 
     #[test]
     fn reading_back_is_bounded_and_missing_raws_are_errors() {

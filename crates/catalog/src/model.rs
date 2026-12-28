@@ -161,6 +161,17 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 }
 
 impl Meta {
+    /// The [`Meta::gps_removed`] a record has once its position goes from `was` to `now`, given the mark it had (the one
+    /// rule for it: [`crate::Op::SetMeta`] and the merge of an updated photo both read it here). Setting any position
+    /// forgets the mark; clearing a position remembers it; changing nothing keeps what was.
+    pub fn gps_removed_after(was: Option<(f64, f64)>, now: Option<(f64, f64)>, mark: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        match (was, now) {
+            (_, Some(_)) => None,
+            (Some(was), None) => Some(was),
+            (None, None) => mark,
+        }
+    }
+
     /// Exact `exposure_time` if `shutter` still matches it, else parsed `shutter`.
     pub fn shutter_seconds(&self) -> Option<f64> {
         self.exposure_time
@@ -301,7 +312,8 @@ pub struct Meta {
     /// have none. Catalog format 31.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_notes: Option<Box<lcc_meta::CameraNotes>>,
-    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
+    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs), or the one a Lightroom
+    /// catalog gives, which doesn't say where it is from. Shown and searched
     /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
     /// [`Meta::camera_serial`] and the file name. Catalog format 31.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1278,6 +1290,11 @@ pub fn lens_built_in_format(format: &str) -> bool {
     ["DNG", "RW2", "RWL", "RAF"].iter().any(|f| format.eq_ignore_ascii_case(f))
 }
 
+/// [`Photo::lens_correction_built_in`] of a file of `format` whose data carry `lens`.
+pub fn lens_correction_built_in(format: &str, lens: Option<&lcc_develop::EmbeddedLens>) -> bool {
+    lens.is_some_and(|lens| lens.on_by_default || lens_built_in_format(format))
+}
+
 /// Whether a raw of `format` shot on `camera` (Exif make and model, as [`Meta::camera`] keeps them) is developed
 /// with a white balance relative to its as-shot look (6500 K / 0 means as shot, as for rendered photographs):
 /// a file without colour matrices ([`relative_wb_format`]) whose camera has none measured either, nor
@@ -1503,7 +1520,7 @@ impl Photo {
     /// Profile Corrections" off, as in Lightroom Classic, so browsing and culling never pay for a warp nobody asked
     /// for; the photo's own edit, a preset or the switch in Develop turns it on.
     pub fn lens_correction_built_in(&self) -> bool {
-        self.embedded_lens.as_deref().is_some_and(|lens| lens.on_by_default || lens_built_in_format(&self.format))
+        lens_correction_built_in(&self.format, self.embedded_lens.as_deref())
     }
     /// The file name's extension without the dot, as written (`CR2` for `IMG_0042.CR2`); empty
     /// when the name has none (`README`, a dot file such as `.hidden`).

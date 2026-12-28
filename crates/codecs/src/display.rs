@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::guarded_option as guarded;
 use crate::icc;
 use crate::space::Trc;
 use lcc_color::{D50, D65, Mat3, REC2020, bradford};
@@ -84,11 +85,6 @@ fn hash(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish() | 1
-}
-
-/// Guard moxcms calls that may panic on hostile profiles.
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 impl DisplayProfile {
@@ -258,6 +254,14 @@ mod tests {
     use super::*;
     use crate::space::NamedSpace;
     use lcc_color::{DISPLAY_P3, SRGB};
+
+    /// A colour-management panic is counted like a decoder's, so the no-panic probes see it.
+    #[test]
+    fn a_panic_caught_round_colour_management_is_counted() {
+        let before = crate::caught_panics();
+        assert!(guarded(|| -> Option<()> { panic!("the CMS blew up") }).is_none());
+        assert!(crate::caught_panics() > before);
+    }
 
     fn img(px: &[[u8; 4]]) -> Rgba8 {
         Rgba8 { width: px.len(), height: 1, data: px.to_vec() }

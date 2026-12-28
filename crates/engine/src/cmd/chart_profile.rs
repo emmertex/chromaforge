@@ -88,19 +88,6 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-/// The body keys (`model|body`) of the chart photos in the catalog, for their bodies' defaults.
-fn body_keys(s: &Session, ids: &[lcc_catalog::PhotoId]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for id in ids {
-        if let Some(k) = s.catalog.photo(*id).and_then(|ph| s.body_key(ph, true))
-            && !out.contains(&k)
-        {
-            out.push(k);
-        }
-    }
-    out
-}
-
 fn create_from_chart(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.createFromChart";
     let (id, path) = chart_source(s, p, C)?;
@@ -161,15 +148,11 @@ fn create_from_chart(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let photos: Vec<lcc_catalog::PhotoId> = id.into_iter().chain(second.as_ref().and_then(|((i, _), _)| *i)).collect();
     let apply_to = if p.get("apply").and_then(Value::as_bool).unwrap_or(true) { photos.clone() } else { Vec::new() };
-    let bodies = if p.get("bodyDefault").and_then(Value::as_bool).unwrap_or(true) { body_keys(s, &photos) } else { Vec::new() };
+    let bodies = if p.get("bodyDefault").and_then(Value::as_bool).unwrap_or(true) { s.body_keys(&photos) } else { Vec::new() };
     let installed = cp::install(s, &library, &out.dcp, &bodies, on_exists, &apply_to)?;
     let preps: Vec<&cp::Prepared> = std::iter::once(&prep_a).chain(prep_b.as_ref()).collect();
     let mut report = cp::report_json(&preps, &out);
-    if let (Some(o), Some(i)) = (report.as_object_mut(), installed.as_object()) {
-        for (k, v) in i {
-            o.insert(k.clone(), v.clone());
-        }
-    }
+    cp::merge_installed(&mut report, &installed);
     Ok(report)
 }
 
@@ -189,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Camera Profile from Color Chart",
             [],
             None,
-            "{ids? | path?, corners?: [[x, y] ×4] (0–1, as profile.findChart; found automatically when omitted), turns?: 0–3, refine?: bool, illuminant?: D55 (default; also daylight, flash) | A (also tungsten, StdA) | D50 | D65 | D75, second?: {id? | path?, corners?, turns?, refine?, illuminant?} (a second chart photo under another light: a dual-illuminant profile; the same light twice is refused), rendering?: photographic (default: hue and saturation match the chart, lightness as the camera recorded) | reproduction (lightness too; for artwork and copy work), correctionTable?: bool (default true), evenLight?: bool (default true: divide out the light's falloff across the chart and the glare on its patches, kept only when the grey ramp ends more linear), name? (default: '<camera> <body> · <light(s)> · <Photo|Repro> · <capture date>'), onExists?: fail (default) | replace (write over it, same id: the photos using it follow) | keepBoth (save as '… 2') | ask (save nothing, answer {exists: {id, name, usedBy}, keepBothName}), cameraModel? (default: the file's), apply?: bool (default true: the chart photos develop with the new profile), bodyDefault?: bool (default true: the chart photos' camera bodies start with it)}: fits a DNG camera profile (ColorMatrix, ForwardMatrix, HueSatMap per light) to a color chart (a ColorChecker 24 or a SpyderCHECKR 24) and adds it to the imported camera profiles (dcp: id) → {id, name, cameraModel, file, bodies, applied, replaced, dual, meanDeltaE, maxDeltaE, matrixMeanDeltaE, illuminant, corners, turns, patches, calibrations} (ΔE = CIEDE2000)",
+            "{ids? | path?, corners?: [[x, y] ×4] (0–1, as profile.findChart; found automatically when omitted), turns?: 0–3, refine?: bool, illuminant?: D55 (default; also daylight, flash) | A (also tungsten, StdA) | D50 | D65 | D75, second?: {id? | path?, corners?, turns?, refine?, illuminant?} (a second chart photo under another light: a dual-illuminant profile; the same light twice is refused), rendering?: photographic (default: hue and saturation match the chart, lightness as the camera recorded) | reproduction (lightness too; for artwork and copy work), correctionTable?: bool (default true), evenLight?: bool (default true: divide out the light's falloff across the chart and the glare on its patches, kept only when the grey ramp ends more linear), name? (default: '<camera> <body> · <light(s)> · <Photo|Repro> · <capture date>'), onExists?: fail (default) | replace (write over it, same id: the photos using it follow) | keepBoth (save as '… 2') | ask (save nothing, answer {exists: {id, name, usedBy}, keepBothName}), cameraModel? (default: the file's), apply?: bool (default true: the chart photos develop with the new profile), bodyDefault?: bool (default true: the chart photos' camera bodies start with it)}: fits a DNG camera profile (ColorMatrix, ForwardMatrix, HueSatMap per light) to a color chart (a ColorChecker 24 or a SpyderCHECKR 24) and adds it to the imported camera profiles (dcp: id) → {id, name, cameraModel, file, bodies, applied, notApplied (chart photos of another camera than the profile names), replaced, dual, meanDeltaE, maxDeltaE, matrixMeanDeltaE, illuminant, corners, turns, patches, calibrations} (ΔE = CIEDE2000)",
             always,
             create_from_chart
         ),

@@ -13,7 +13,8 @@ pub fn titles(module: ModuleId) -> &'static [&'static str] {
 }
 
 pub fn strict(module: ModuleId, title: &str) -> bool {
-    !matches!(module, ModuleId::Library | ModuleId::Export) && !matches!(title, "File" | "Edit" | "Window" | "Help" | "Slideshow" | "Web")
+    // Window is the same list in every module: nothing is added to it from the registry
+    title == "Window" || (!matches!(module, ModuleId::Library | ModuleId::Export) && !matches!(title, "File" | "Edit" | "Help" | "Slideshow" | "Web"))
 }
 
 pub fn layout(module: ModuleId, title: &str) -> &'static [&'static str] {
@@ -295,10 +296,16 @@ const WINDOW: &[&str] = &[
     "view.slideshow=Impromptu Slideshow",
     "---",
     "@Panels",
-    "@Second Histogram",
+    "@Left Panels",
+    "@Right Panels",
+    "@Histogram",
+    "---",
     "@Screen Mode",
     "@Lights Out",
     "@Secondary Display",
+    "@Appearance",
+    "view.modernLayout",
+    "view.compactLayout",
     "---",
     "library.sourceBack",
     "library.sourceForward",
@@ -312,14 +319,10 @@ const WINDOW: &[&str] = &[
     "module.web",
     "module.export",
     "module.previous",
+    "view.libraryTab",
+    "view.importTab",
     "---",
-    "@Modules",
-    "@Edit Panels",
-    "@Tools",
-    "@Sidebar Sections",
-    "@Appearance",
-    "@Slideshow",
-    "view.secondWindow",
+    "@Grading Mode",
 ];
 
 const HELP: &[&str] = &[
@@ -530,6 +533,7 @@ const BOOK: &[&str] = &[
 ];
 
 const BOOK_VIEW: &[&str] = &[
+    "panel.toolbar",
     "book.headerBar=Show Header Bar",
     "book.toggleGuides",
     "book.infoOverlay=Show Info Overlay",
@@ -581,7 +585,7 @@ const PRINT: &[&str] = &[
     "dialog.pageSetup=Page Setup…",
 ];
 
-const PRINT_VIEW: &[&str] = &["printui.toggleGuides", "printui.toggleRulers", "printui.infoOverlay=Show Info Overlay"];
+const PRINT_VIEW: &[&str] = &["panel.toolbar", "printui.toggleGuides", "printui.toggleRulers", "printui.infoOverlay=Show Info Overlay"];
 
 const WEB: &[&str] = &[
     r#"ui.prompt{"title":"Create Saved Web Gallery","hint":"Name","command":"web.saveGallery","key":"name"}=Create Saved Web Gallery…"#,
@@ -706,6 +710,40 @@ const SUB: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("Map", "Tracklog", &["map.loadTrack=Load Tracklog…", "map.clearTracks", "---", "map.autoTag=Auto-Tag Selected Photos"]),
+    (
+        "Window",
+        "Panels",
+        &[
+            "panel.top",
+            "panel.left",
+            "panel.right",
+            "panel.bottom",
+            "panel.sides",
+            "panel.all",
+            "---",
+            "panel.solo",
+            "ui.dock.reset",
+            "view.resetWindows",
+        ],
+    ),
+    ("Window", "Screen Mode", &["view.fullScreenPreview", "view.enterFullScreen", "---", "view.screenMode", "view.screenModeNormal"]),
+    (
+        "Window",
+        "Secondary Display",
+        &[
+            "view.secondWindow",
+            "---",
+            "second.grid",
+            "second.loupe",
+            "second.live",
+            "second.locked",
+            "second.compare",
+            "second.survey",
+            "second.slideshow",
+            "second.filmstrip",
+        ],
+    ),
+    ("Window", "Grading Mode", &["view.gradingMode"]),
     (
         "Window",
         "Lights Out",

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::about::{hidden, link_field};
+use crate::about::link_field;
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id, version_order};
 use crate::permissions::Group;
+use lcc_pluginkit::text::hidden;
 
 pub const FORMAT: u64 = 1;
 pub const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;

@@ -29,130 +29,126 @@ pub fn mean_variation(measurement: &ChartMeasurement) -> f64 {
     finite.iter().sum::<f64>() / finite.len() as f64
 }
 
-/// Within-patch spread / inter-patch luma CV (floored at 0.02 so flat regions score poorly).
-fn shape_score(measurement: &ChartMeasurement) -> f64 {
-    let spread = mean_variation(measurement);
-    if !spread.is_finite() {
-        return f64::INFINITY;
-    }
-    let levels: Vec<f64> =
-        measurement.camera_rgb.iter().map(|v| 0.2126 * v.v[0] + 0.7152 * v.v[1] + 0.0722 * v.v[2]).filter(|v| v.is_finite()).collect();
+/// Luma coefficient of variation over the patches: how much the grid's cells differ from each other.
+fn contrast(measurement: &ChartMeasurement) -> f64 {
+    let [wr, wg, wb] = lcc_color::LUMA_709.map(f64::from);
+    let levels: Vec<f64> = measurement.camera_rgb.iter().map(|v| wr * v.v[0] + wg * v.v[1] + wb * v.v[2]).filter(|v| v.is_finite()).collect();
     if levels.len() < 2 {
-        return f64::INFINITY;
+        return 0.0;
     }
     let mean = levels.iter().sum::<f64>() / levels.len() as f64;
     if mean <= 1e-9 {
-        return f64::INFINITY;
+        return 0.0;
     }
-    let contrast = (levels.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / levels.len() as f64).sqrt() / mean;
-    spread / contrast.max(0.02)
+    (levels.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / levels.len() as f64).sqrt() / mean
 }
 
-/// Refine `start` corners (half-res px) via centre/width search at fixed aspect ratio; `None` if `width < 8` or outside frame.
-pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fraction: f64) -> Option<Placement> {
-    let candidates = start.plausible_turns(chart);
-    let (columns, rows) = (chart.layout.columns.max(1) as f64, chart.layout.rows as f64);
-    let aspect = if candidates[0] % 2 == 1 { columns / rows.max(1.0) } else { rows / columns };
-    let centre_of = |c: &ChartCorners| {
-        [
-            (c.top_left[0] + c.top_right[0] + c.bottom_left[0] + c.bottom_right[0]) / 4.0,
-            (c.top_left[1] + c.bottom_left[1] + c.top_right[1] + c.bottom_right[1]) / 4.0,
-        ]
-    };
-    let width_of = |c: &ChartCorners| {
-        let top = ((c.top_right[0] - c.top_left[0]).powi(2) + (c.top_right[1] - c.top_left[1]).powi(2)).sqrt();
-        let bottom = ((c.bottom_right[0] - c.bottom_left[0]).powi(2) + (c.bottom_right[1] - c.bottom_left[1]).powi(2)).sqrt();
-        (top + bottom) / 2.0
-    };
+/// Within-patch spread below this is not told apart: every such grid has its samples inside the patches, and the
+/// search must leave one where it is rather than follow rounding or noise.
+const EVEN_SPREAD: f64 = 0.005;
 
-    let mut centre = centre_of(start);
-    let mut width = width_of(start);
-    if width < 8.0 {
-        return None;
+/// Within-patch spread / inter-patch luma CV (floored at 0.02 so flat regions score poorly).
+fn shape_score(measurement: &ChartMeasurement) -> f64 {
+    if !mean_variation(measurement).is_finite() {
+        return f64::INFINITY;
     }
+    // (floored patch by patch: one patch running onto the card must still count against the grid)
+    let spread = measurement.variation.iter().map(|v| v.max(EVEN_SPREAD)).sum::<f64>() / measurement.variation.len() as f64;
+    spread / contrast(measurement).max(0.02)
+}
+
+/// Least [`contrast`] of a grid that lies on a chart (a chart runs from white to black, so it is far above this;
+/// plain ground and noise are far below).
+const MIN_CONTRAST: f64 = 0.15;
+
+fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+}
+
+fn from_points([top_left, top_right, bottom_right, bottom_left]: [[f64; 2]; 4]) -> ChartCorners {
+    ChartCorners { top_left, top_right, bottom_right, bottom_left }
+}
+
+/// Snap the `start` grid (half-res px) onto the chart: moves, scales and then nudges of single corners, so a tilt or
+/// perspective in `start` is kept. `None` when `start` is unusable or leaves the frame, when a corner would have to go
+/// more than one patch from where it was placed, or when what the grid lands on does not differ like a chart.
+pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fraction: f64) -> Option<Placement> {
+    let turns = start.plausible_turns(chart)[0];
+    let (columns, rows) = (chart.layout.columns.max(1) as f64, chart.layout.rows.max(1) as f64);
+    let (across, down) = if turns % 2 == 1 { (rows, columns) } else { (columns, rows) };
 
     // Reject out-of-frame candidates (sampling nothing yields 0 spread).
     let extent = [frame.width as f64, frame.height as f64];
     let inside = |corners: &ChartCorners| {
         corners.is_usable() && corners.points().iter().all(|p| p[0] >= 0.0 && p[1] >= 0.0 && p[0] <= extent[0] && p[1] <= extent[1])
     };
-
-    let rect = |centre: [f64; 2], width: f64| {
-        let height = width * aspect;
-        ChartCorners::from_rect(centre[0] - width / 2.0, centre[1] - height / 2.0, width, height)
-    };
-
-    let mut turns = candidates[0];
-    let mut best = f64::INFINITY;
-    let mut best_corners = rect(centre, width);
-    for candidate in candidates {
-        let corners = rect(centre, width);
-        if !inside(&corners) {
-            continue;
-        }
-        let measurement = reference::measure_rotated(frame, chart, &corners, sample_fraction, candidate);
-        let variation = shape_score(&measurement);
-        if variation < best {
-            best = variation;
-            best_corners = corners;
-            turns = candidate;
-        }
-    }
-    if !best.is_finite() {
+    if !inside(start) {
         return None;
     }
+    let placed = start.points();
+    // one patch, the shorter way
+    let reach = ((distance(placed[0], placed[1]) + distance(placed[3], placed[2])) / 2.0 / across)
+        .min((distance(placed[0], placed[3]) + distance(placed[1], placed[2])) / 2.0 / down);
+    let width = (distance(placed[0], placed[1]) + distance(placed[3], placed[2])) / 2.0;
+
+    let score = |corners: &ChartCorners| shape_score(&reference::measure_rotated(frame, chart, corners, sample_fraction, turns));
+    let mut best_corners = *start;
+    let mut best = score(start);
+
+    // Takes `candidate` when it is allowed and reads better.
+    let try_grid = |candidate: ChartCorners, best: &mut f64, best_corners: &mut ChartCorners| {
+        if !inside(&candidate) || candidate.points().iter().zip(placed).any(|(p, q)| distance(*p, q) > reach) {
+            return false;
+        }
+        let value = score(&candidate);
+        let better = value < *best * (1.0 - 1e-6);
+        if better {
+            *best = value;
+            *best_corners = candidate;
+        }
+        better
+    };
 
     let mut step = (width * 0.06).max(1.0);
     let mut scale_step = 0.05f64;
-    let mut stalled = 0;
     for _ in 0..60 {
         let mut improved = false;
         for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step), (step, step), (-step, -step)] {
-            let candidate_centre = [centre[0] + dx, centre[1] + dy];
-            let corners = rect(candidate_centre, width);
-            if !inside(&corners) {
-                continue;
-            }
-            let measurement = reference::measure_rotated(frame, chart, &corners, sample_fraction, turns);
-            let variation = shape_score(&measurement);
-            if variation < best {
-                best = variation;
-                best_corners = corners;
-                centre = candidate_centre;
-                improved = true;
-            }
+            let moved = from_points(best_corners.points().map(|p| [p[0] + dx, p[1] + dy]));
+            improved |= try_grid(moved, &mut best, &mut best_corners);
         }
         for factor in [1.0 - scale_step, 1.0 + scale_step] {
-            let candidate_width = width * factor;
-            if candidate_width < 8.0 {
-                continue;
-            }
-            let corners = rect(centre, candidate_width);
-            if !inside(&corners) {
-                continue;
-            }
-            let measurement = reference::measure_rotated(frame, chart, &corners, sample_fraction, turns);
-            let variation = shape_score(&measurement);
-            if variation < best {
-                best = variation;
-                best_corners = corners;
-                width = candidate_width;
-                improved = true;
+            let points = best_corners.points();
+            let centre = [points.iter().map(|p| p[0]).sum::<f64>() / 4.0, points.iter().map(|p| p[1]).sum::<f64>() / 4.0];
+            let scaled = from_points(points.map(|p| [centre[0] + (p[0] - centre[0]) * factor, centre[1] + (p[1] - centre[1]) * factor]));
+            improved |= try_grid(scaled, &mut best, &mut best_corners);
+        }
+        // single corners only once the grid as a whole can't do better at this step (they cost the most)
+        if !improved {
+            for corner in 0..4 {
+                for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step)] {
+                    let mut points = best_corners.points();
+                    if let Some(p) = points.get_mut(corner) {
+                        *p = [p[0] + dx, p[1] + dy];
+                    }
+                    improved |= try_grid(from_points(points), &mut best, &mut best_corners);
+                }
             }
         }
-        if improved {
-            stalled = 0;
-        } else {
-            stalled += 1;
+        if !improved {
             step *= 0.5;
             scale_step *= 0.5;
-            if step < 0.15 || stalled > 24 {
+            if step < 0.15 {
                 break;
             }
         }
     }
 
-    Some(Placement { corners: best_corners, quarter_turns: turns, variation: best })
+    let measurement = reference::measure_rotated(frame, chart, &best_corners, sample_fraction, turns);
+    if !best.is_finite() || contrast(&measurement) < MIN_CONTRAST {
+        return None;
+    }
+    Some(Placement { corners: best_corners, quarter_turns: turns, variation: mean_variation(&measurement) })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,11 +165,15 @@ pub fn resolve_orientation(frame: &RawFrame, chart: &Chart, placement: &Placemen
     let mut errors: [Option<f64>; 4] = [None; 4];
     let mut best_turns = placement.quarter_turns;
     let mut best_error = f64::INFINITY;
-    let options = FitOptions { make_lut: false, ..options.clone() };
+    // The fit needs a named light (a chart measurement carries none). The reference values are D50,
+    // so that is the light when the caller names none.
+    let light = options.illuminant_name.clone().unwrap_or_else(|| "D50".into());
+    let white = crate::illuminants::white_point_by_name(&options.observer_name, &light).unwrap_or(crate::color::D50);
+    let options = FitOptions { make_lut: false, illuminant_name: Some(light), ..options.clone() };
 
     for turns in candidates {
         let measurement = reference::measure_rotated(frame, chart, &placement.corners, sample_fraction, turns);
-        let target = measurement.to_patch_set(crate::color::D50);
+        let target = measurement.to_patch_set(white);
         match profile::fit(&target, &options, &mut |_| {}) {
             Ok((_, report)) => {
                 let error = report.matrix_mean_de;
@@ -298,6 +298,48 @@ mod tests {
         let aspect = height / width;
         let expected = chart.layout.rows as f64 / chart.layout.columns as f64;
         assert!((aspect - expected).abs() < 0.02, "aspect {aspect:.3} should stay near {expected:.3}");
+    }
+
+    /// A grid turned a little and seen at an angle: no upright rectangle fits it.
+    fn leaning() -> ChartCorners {
+        ChartCorners { top_left: [80.0, 40.0], top_right: [316.0, 72.0], bottom_right: [296.0, 240.0], bottom_left: [48.0, 196.0] }
+    }
+
+    fn worst_corner(a: &ChartCorners, b: &ChartCorners) -> f64 {
+        a.points().iter().zip(b.points()).map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_well_placed_leaning_grid_stays_as_it_was_placed() {
+        let chart = &reference::COLORCHECKER_CLASSIC;
+        let truth = leaning();
+        let frame = painted_frame(&truth, chart);
+        let found = align(&frame, chart, &truth, 0.6).expect("on the chart");
+        assert!(worst_corner(&found.corners, &truth) < 3.0, "{:?}", found.corners);
+        // and a nudged one is brought back without losing its shape
+        let nudged = ChartCorners {
+            top_left: [truth.top_left[0] + 11.0, truth.top_left[1] + 8.0],
+            top_right: [truth.top_right[0] + 11.0, truth.top_right[1] + 8.0],
+            bottom_right: [truth.bottom_right[0] + 11.0, truth.bottom_right[1] + 8.0],
+            bottom_left: [truth.bottom_left[0] + 11.0, truth.bottom_left[1] + 8.0],
+        };
+        let found = align(&frame, chart, &nudged, 0.6).expect("close to the chart");
+        assert!(worst_corner(&found.corners, &truth) < 9.0, "{:?}", found.corners);
+        assert!(found.variation < 0.05, "{}", found.variation);
+    }
+
+    #[test]
+    fn a_grid_on_plain_ground_is_not_aligned() {
+        let chart = &reference::COLORCHECKER_CLASSIC;
+        let flat = RawFrame::from_rgb(400, 300, vec![[0.2; 3]; 120_000]).unwrap();
+        assert!(align(&flat, chart, &ChartCorners::from_rect(60.0, 40.0, 240.0, 160.0), 0.6).is_none());
+        // the chart is elsewhere in the picture, out of reach
+        let mut data = painted_frame(&ChartCorners::from_rect(20.0, 20.0, 120.0, 80.0), chart).pixels().to_vec();
+        let (width, height) = (180usize, 140usize);
+        assert_eq!(data.len(), width * height);
+        data.resize(width * 600, [0.06; 3]);
+        let tall = RawFrame::from_rgb(width, 600, data).unwrap();
+        assert!(align(&tall, chart, &ChartCorners::from_rect(30.0, 400.0, 120.0, 80.0), 0.6).is_none());
     }
 
     #[test]

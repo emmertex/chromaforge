@@ -28,7 +28,7 @@ fn ordering_one_group_leaves_the_modules_other_groups_as_they_were() {
     assert_eq!(&edit[..2], ["effects", "light"], "{edit:?}");
 
     // and the other way round: the left column moves, the Edit sections stay
-    exec(&mut h, "panel.order", json!({"order": ["sources", "history"], "group": "develop.left"}));
+    exec(&mut h, "panel.order", json!({"order": ["collections", "history"], "group": "develop.left"}));
     assert_eq!(keys(&ordered_all(&h.app, DEVELOP_EDIT)), edit, "the Edit sections are untouched");
 }
 
@@ -40,7 +40,7 @@ fn ordering_a_group_in_one_module_leaves_the_other_modules_alone() {
     exec(&mut h, "panel.order", json!({"order": ["local", "catalog"], "group": "library.left"}));
     let (right, left) = (keys(&ordered_all(&h.app, LIBRARY_RIGHT)), keys(&ordered_all(&h.app, LIBRARY_LEFT)));
     exec(&mut h, "module.develop", json!({}));
-    exec(&mut h, "panel.order", json!({"order": ["sources", "navigator"], "group": "develop.left"}));
+    exec(&mut h, "panel.order", json!({"order": ["collections", "navigator"], "group": "develop.left"}));
     exec(&mut h, "module.library", json!({}));
     assert_eq!(keys(&ordered_all(&h.app, LIBRARY_RIGHT)), right, "Library's right column keeps its order");
     assert_eq!(keys(&ordered_all(&h.app, LIBRARY_LEFT)), left, "Library's left column keeps its order");

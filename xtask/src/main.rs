@@ -21,6 +21,7 @@ mod package_size;
 mod parity;
 mod quarantine;
 mod rename;
+mod sdk;
 mod skip_gate;
 mod stats;
 mod threads;
@@ -73,7 +74,7 @@ commands:
                   historical (provenance only); --release gathers the changelog entries into
                   docs/changelog/<version>.md and deletes them
   i18n --check | --sort
-                  the message catalogs (crates/ui-egui/locales/*.json): --check (in ci) fails when
+                  the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
                   once; --sort rewrites them in order (docs/localization.md)
   onnxruntime fetch --dest DIR [--platform P]
@@ -131,7 +132,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), sdk-test (cargo test in each workspace under sdk/), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -140,7 +141,7 @@ commands:
                   --hardware also runs the GPU tests on every backend with a hardware adapter; --summary-md prints
                   the Markdown summary.
                   --quick: only what the changes since the merge base with origin/staging (or REF) can
-                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp when they apply
+                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp / sdk-test when they apply
                   (stamp's fmt always, its clippy only when sdk/stamp or a root config file it reads changed).
                   One ci runs at a time per machine; others wait (<PREFIX>_CI_SLOTS=N for N at once,
                   <PREFIX>_CI_LOCK=off to skip the lock)
@@ -206,7 +207,7 @@ fn main() -> ExitCode {
         Some("fuzz") => fuzz::run(&root(), &rest),
         Some("bench-catalog") => cmd_bench_catalog(&rest),
         Some("bench-keywords") => cmd_bench_keywords(&rest),
-        Some("parity") => parity::run(&root(), rest.contains(&"--write")),
+        Some("parity") => parity::run(&root(), rest.contains(&"--write"), None),
         Some("wasm") => cmd_wasm(),
         Some("android") => android::run(&rest),
         Some("web") => web::run(&rest),
@@ -406,8 +407,14 @@ fn doctests() -> (Command, String) {
 /// compile in an agent's own target dir, at the cost of per-selection feature resolution, so the
 /// artifacts differ from a workspace build. Without it (`affected-tests` on CI) every workspace test
 /// target is built, sharing the artifacts of CI's workspace clippy/build. Doc tests are left to the
-/// full `ci`.
-fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, skip_log: &Path, narrow: bool) -> Result<(), String> {
+/// full `ci`. Returns the library test binary of lcc-engine or lcc-ui-egui when one was among them
+/// (parity runs it to list the command ids).
+fn test_selected(
+    root: &Path,
+    packages: &std::collections::BTreeSet<String>,
+    skip_log: &Path,
+    narrow: bool,
+) -> Result<Option<parity::IdsBinary>, String> {
     let manifests: std::collections::BTreeMap<String, String> = metadata()?["packages"]
         .as_array()
         .into_iter()
@@ -451,6 +458,7 @@ fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, ski
         stdout.push('\n');
     }
     let mut binaries = Vec::new();
+    let mut ids_binary = None;
     for line in stdout.lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
@@ -458,12 +466,17 @@ fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, ski
         }
         let (Some(exe), Some(manifest)) = (msg["executable"].as_str(), msg["manifest_path"].as_str()) else { continue };
         if let Some(name) = manifests.get(manifest) {
+            let lib = msg["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "lib"));
+            if lib && ["lcc_engine", "lcc_ui_egui"].iter().any(|t| msg["target"]["name"] == *t) {
+                let package = Path::new(manifest).parent().unwrap_or(root).to_owned();
+                ids_binary = Some(parity::IdsBinary { exe: PathBuf::from(exe), package });
+            }
             binaries.push((name.clone(), manifest.to_owned(), exe.to_owned()));
         }
     }
     if binaries.is_empty() {
         println!("no test binaries in {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
-        return Ok(());
+        return Ok(None);
     }
     let mut failed = Vec::new();
     for (name, manifest, exe) in &binaries {
@@ -479,7 +492,7 @@ fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, ski
             failed.push(format!("{name} ({file})"));
         }
     }
-    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+    if failed.is_empty() { Ok(ids_binary) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
 /// The test that prints the messages each language lacks (shown in English); it always passes.
@@ -698,7 +711,7 @@ fn cmd_affected_tests(args: &[&str]) -> Result<(), String> {
     if let Some(dir) = skip_log.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    test_selected(&root, &packages, &skip_log, false)
+    test_selected(&root, &packages, &skip_log, false).map(drop)
 }
 
 /// `cargo xtask affected-clippy [--base REF]`: `clippy --all-targets -D warnings` on the packages changed
@@ -807,6 +820,8 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         run(c, &what)
     };
     let gpu = std::cell::RefCell::new(serde_json::Value::Null);
+    // a test binary a `--quick` test step built that parity can list the command ids with
+    let ids_binary = std::cell::RefCell::new(None::<parity::IdsBinary>);
     let hardware_runs = std::cell::RefCell::new(Vec::new());
     // What this machine offers the GPU tests, once, after the workspace tests (whose build the
     // probe reuses). Never fails the run: the report says what went wrong.
@@ -829,6 +844,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         Some(p) => match step {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
+            "sdk-test" => p.sdk,
             "parity" => p.parity,
             "toasts" | "threads" => p.toasts,
             _ => true,
@@ -901,11 +917,14 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
                 run(c, "cargo clippy --all-targets --locked -- -D warnings (in sdk/stamp)")
             }),
         ),
+        // the workspaces under `sdk/` are excluded from the root one, so `test` never reaches them
+        ("sdk-test", Box::new(|| sdk::test(&root))),
         (
             "test",
             Box::new(|| {
                 if let Some(p) = plan.as_ref().filter(|p| !p.workspace_wide) {
-                    return test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test"), true);
+                    *ids_binary.borrow_mut() = test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test"), true)?;
+                    return Ok(());
                 }
                 // on CI (`CI=true`): cargo-nextest with retries and the quarantine (ci/quarantine.toml);
                 // locally: strict `cargo test` unless `XTASK_NEXTEST=1` asks for the CI run
@@ -917,7 +936,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             }),
         ),
     ];
-    steps.retain(|(name, _)| wants(name) && !(fast && *name == "test"));
+    steps.retain(|(name, _)| wants(name) && !(fast && matches!(*name, "test" | "sdk-test")));
     if hardware {
         steps.push((
             "gpu-backends",
@@ -951,7 +970,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ));
     }
     if wants("parity") {
-        steps.push(("parity", Box::new(|| parity::run(&root, false))));
+        steps.push(("parity", Box::new(|| parity::run(&root, false, ids_binary.borrow().as_ref()))));
     }
     // (shared-check is no longer a ci step: the fork doesn't merge upstream, so a change to a shared
     // path needn't go upstream first; `cargo xtask shared-check` still lists them)

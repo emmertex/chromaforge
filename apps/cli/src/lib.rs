@@ -6,7 +6,7 @@
 //! <cli> open-url [--library DIR | --connect [ADDR]] URL
 //! <cli> mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
 //! <cli> render <in> -o <out> [--set control=value]… [--settings FILE.json|PRESET-FILE] [--preset ID] [--size N] [--quality Q] [--trim IN,OUT]
-//! <cli> snapshot [--library DIR | --demo] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
+//! <cli> snapshot [--library DIR | --demo] [--example-machine] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! <cli> merge hdr|panorama|hdr-panorama|hdr-batch|focus|pixel-shift [OPTIONS] FILES…
 //! <cli> synth-merge hdr|panorama|focus -o DIR
 //! <cli> denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
@@ -17,7 +17,7 @@
 //! <cli> calibrate-lightroom preset|fit|add|list|verify …
 //! <cli> calibrate-chart --shot RAW --corners "x,y x,y x,y x,y" [--light L] [--shot …]… [--chart 2014|2005] [--dcp OUT] [--preview DIR]
 //! <cli> compare REFERENCE TEST [--size N] [--no-align] [--diff OUT.png] [--json]
-//! <cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw [--force]] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
+//! <cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw] [--force] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
 //! <cli> camdb extract [--contributor NAME] NATIVE.dng…
 //! <cli> camdb show MAKE MODEL
 //! <cli> bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
@@ -39,10 +39,13 @@ mod calibrate_lightroom;
 mod catalog_migrate;
 mod compare;
 mod cull;
+mod outputs;
 mod quality_scan;
 mod restore_cmd;
 mod run_action;
+mod run_opts;
 mod sync_folder;
+mod targets;
 mod vignetting_calibration;
 
 use std::io::Write;
@@ -50,8 +53,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use lcc_engine::Session;
-use lcc_mcp::{Backend, BackendError, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
+use lcc_mcp::{Backend, BackendError, Headless, Remote, Server, expand_paths};
 use serde_json::{Value, json};
+
+use run_opts::RunOption;
 
 /// `--help` text; `{cli}`, `{bin}`, `{app}` and `{P}` are filled by [`usage`].
 const USAGE: &str = "\
@@ -80,7 +85,8 @@ USAGE:
       Play a saved action (actions.list) on the selection, or on `ids`; OPTIONS as for `run`.
   {cli} sync-folder [OPTIONS] FOLDER
       Synchronize a folder of the library now (folder.synchronize: import its new files, relink
-      moved ones): in the running app with --connect, else headless with --library DIR.
+      moved ones): in the running app with --connect, else headless with --library DIR (one of the
+      two is needed, or nothing would be kept). A relative FOLDER is under the current one.
   {cli} open-url [OPTIONS] URL
       Follow one of {app}'s links, e.g. {scheme}://sync?path=/Photos/Trip (synchronize that
       folder); OPTIONS as for `run`.
@@ -124,10 +130,13 @@ USAGE:
       Options:
         --demo            the procedural demo library (default unless --library or FILES)
         --library DIR     open (or create) a {app} library
+        --example-machine show a made-up computer (addresses, memory, graphics card, folders)
+                          instead of this one, for pictures that get published
         --script FILE     JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
-                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
+                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?, frames?}` waits for renders
+                          (after running `frames` frames, 60 to a second).
                           A failed request (\"ok\": false) does not stop the script, but the exit
                           status is non-zero when any request failed. `--script -` reads
                           stdin and answers each line as it arrives (until EOF).
@@ -150,8 +159,8 @@ USAGE:
       Write synthetic merge inputs (procedural scene; bracketed DNGs, overlapping PNG views or a
       focus bracket as PNGs).
   {cli} genfill-mock [--port N] [--key KEY] [--fill patchmatch|mean]
-      A local stand-in for the generative fill providers (OpenAI, Stability AI, Black Forest Labs,
-      fal.ai request shapes) on 127.0.0.1, for testing without an account: start {app} with
+      A local stand-in for the generative fill providers (OpenAI, Black Forest Labs and fal.ai
+      request shapes) on 127.0.0.1, for testing without an account: start {app} with
       {P}_GENFILL_MOCK=http://127.0.0.1:PORT and any key. It fills holes with {app}'s own
       content-aware fill (or a flat mean); nothing leaves this computer. Default port 18510.
   {cli} denoise-serve [OPTIONS]
@@ -188,7 +197,7 @@ USAGE:
   {cli} calibrate-lightroom add FILE [--repo DIR] [--contributor NAME] [--lens MODEL] [--replace]
       Developers: validate a contributed calibration, write it to crates/camdb/data/calibrations/ and add its
       assets/ATTRIBUTION.md row (DIR: the repository root, default .). A calibration already there for the
-      same camera, lens and editor is kept unless --replace.
+      same camera, lens and editor is kept unless --replace, as is a file there that does not read as one.
   {cli} calibrate-lightroom list
       The calibrations built into this binary, with their looks and held-out colour error.
   {cli} calibrate-lightroom verify --raws DIR… --exports DIR… [--report DIR] [--json] [--size N] [--max N]
@@ -200,13 +209,14 @@ USAGE:
       …, read through their embedded colour profiles). Lines them up, then prints CIEDE2000 (mean, median, p95,
       p99) overall, by tone band and by hue, with the lightness, saturation and hue bias. --size: long edge
       compared (default 512); --no-align: compare pixel for pixel; --diff: write a false-colour ΔE00 map.
-  {cli} vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw [--force]] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
+  {cli} vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw] [--force] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
       Measure a flat-field reference (a raw shot through a diffuser): its light fall-off in EV at the corners and
       along the radius, its optical centre, and the lens database's vignetting for the same lens, focal length and
       aperture. --check applies the map to a second reference of the same camera, lens, focal length and aperture
       (--force: of another) and reports the fall-off left; --save writes the map as JSON; --save-settings writes
-      it as partial develop settings (render --settings, develop.merge) that apply it at amount 100. --grid: cells
-      along the long side (default 96); --smooth: smoothing in cells (default 1).
+      it as partial develop settings (render --settings, develop.merge) that apply it at amount 100. Neither is
+      written for a photo that is not a flat field (--force keeps a borderline one). --grid: cells along the long
+      side (default 96); --smooth: smoothing in cells (default 1).
   {cli} calibrate-lightroom probe -o DIR (--like RAW | --make MAKE --model MODEL) [--unique-model NAME] [--base-only]
       Write synthetic probe DNGs for a camera: colour patches spread through camera RGB, and one copy per
       slider-sweep step with that Lightroom setting embedded (applied when Lightroom imports it). Export them all
@@ -231,7 +241,9 @@ USAGE:
       eyes, misfires, under/overexposure, documents/receipts, and burst similarity; cache reports in the
       catalog, re-evaluate thresholds (--reevaluate), stack bursts (--stack-only / --stack-bursts),
       override badges (--set-badge select|reject|clear|auto), inspect (--report), or batch-apply Pick
-      Flags, Star Ratings, Color Labels, and collections (--apply-only).
+      Flags, Star Ratings, Color Labels, and collections (--apply-only). Name the photos one way:
+      FOLDER, --scope, --collection or --ids (default: all of them; for a badge, the selected ones).
+      Needs photos to look at: --library DIR, --connect [ADDR], --import PATH or --demo.
   {cli} restore [--library DIR] [--list] [--backup PATH] [--caches auto|setAside|keep] [--confirm] [--expect DIGEST]
   {cli} restore --undo [--library DIR] [--stamp S]
   {cli} restore --finish|--rollback --library DIR [--no-open]
@@ -241,7 +253,8 @@ USAGE:
       <time>/ (nothing is deleted), the backup's files go in, and the caches tied to photo ids are cut down to what the backup's
       catalog backs (--caches setAside sets them aside whole). --list shows the backups; --backup defaults to the newest.
       --undo undoes the newest restore, if the library has not changed since. A restore that stopped (the library will not
-      open: it holds a restore.journal) is carried on with --finish or put back with --rollback.
+      open: it holds a restore.journal) is carried on with --finish or put back with --rollback. An option that does nothing
+      with what was asked (--confirm with --list, --connect with --finish) is refused.
   {cli} quality-scan [OPTIONS] [FOLDER]
       Score the library's photos for technical quality (sharpness, noise, exposure, JPEG
       artifacts), store each score on the photo, map it to star ratings and Pick / Reject flags.
@@ -251,6 +264,7 @@ USAGE:
         --import PATH     headless: import a file or folder first (repeatable)
         --connect [ADDR]  scan in the running app instead (`{bin} --control 7980`)
         --scope S         selection | view | folder | catalog (default: the whole catalog)
+        --ids 1,2,3       only these photos (not with --scope or FOLDER)
         --accepted N      the score at or above which a photo is a pick (default 70)
         --rejected N      the score at or below which a photo is a reject (default 25)
         --apply-flags     write the flags the scores ask for (photos you flagged are left alone)
@@ -458,11 +472,17 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
 /// parents made the old recursive walk re-read the same folders exponentially often before its depth limit cut it
 /// off (upstream #3643).
 fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let is_raw = |p: &Path| {
+    let by_extension = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| lcc_engine::camera_profiles::CALIBRATION_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
+    raws_under("calibrate", path, by_extension, out);
+}
+
+/// `path` if it is a raw, else the raws below it: the walk of both calibration commands (`is_raw` says what each
+/// takes as one).
+fn raws_under(command: &str, path: &Path, is_raw: impl Fn(&Path) -> bool, out: &mut Vec<std::path::PathBuf>) {
     if path.is_file() {
         if is_raw(path) {
             out.push(path.to_path_buf());
@@ -476,11 +496,11 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         path,
         None,
         lcc_engine::walk::Limits::default(),
-        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| !nas_metadata(p) && p.is_file() && is_raw(p),
         |p| !nas_metadata(p),
     );
     if walked.truncated {
-        eprintln!("calibrate: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
+        eprintln!("{command}: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
     }
     out.extend(walked.files);
 }
@@ -629,22 +649,13 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        // `--connect [ADDR]`, read as `run` reads it (#1178)
+        if let Some(addr) = run_opts::connect_option(args, &mut i)? {
+            connect = Some(addr);
+            i += 1;
+            continue;
+        }
         match args.get(i).map_or("", String::as_str) {
-            "--connect" => {
-                // Optional address argument. A bare port (all digits) is taken as a port on the
-                // loopback default — matches the help's `--connect [ADDR]` hint alongside the
-                // `--control 7980` example. A non-numeric, non-`--`-prefixed token (e.g. a
-                // command id like `ui.inspect`) leaves the address at its default so the
-                // command is still consumed next. (#1178)
-                match args.get(i + 1).filter(|a| a.contains(':') || a.chars().all(|c| c.is_ascii_digit())) {
-                    Some(a) => {
-                        connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                        i += 1;
-                    }
-                    None => connect = Some(DEFAULT_ADDR.to_string()),
-                }
-            }
-            a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--headless" => connect = None,
             "--demo" => demo = true,
             "--compact" => compact = true,
@@ -733,7 +744,7 @@ fn merge(args: &[String]) -> Result<(), String> {
                 p.insert("projection".into(), json!(take_value(args, &mut i, "--projection")?));
             }
             "--boundary-warp" => {
-                p.insert("boundaryWarp".into(), json!(take_value(args, &mut i, "--boundary-warp")?.parse::<f64>().map_err(|e| e.to_string())?));
+                p.insert("boundaryWarp".into(), json!(finite_number("--boundary-warp", take_value(args, &mut i, "--boundary-warp")?)?));
             }
             "--auto-crop" => {
                 p.insert("autoCrop".into(), json!(true));
@@ -886,26 +897,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut shared_settings = false;
     let mut i = 0;
     while i < args.len() && args.get(i).is_some_and(|a| a.starts_with("--")) {
-        match args.get(i).map_or("", String::as_str) {
-            "--" => {
-                i += 1;
-                break;
-            }
-            "--connect" => match args.get(i + 1).filter(|a| !a.contains('=') && (a.contains(':') || a.chars().all(|c| c.is_ascii_digit()))) {
-                Some(a) => {
-                    connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                    i += 1;
-                }
-                None => connect = Some(DEFAULT_ADDR.to_string()),
-            },
-            a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
-            "--demo" => demo = true,
-            "--library" => library = Some(library_arg(take_value(args, &mut i, "--library")?)?),
-            "--import" => imports.push(take_value(args, &mut i, "--import")?.to_string()),
-            "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
-            "--keep-going" => keep_going = true,
-            "--shared-settings" => shared_settings = true,
-            a => return Err(format!("unknown option `{a}`")),
+        let word = args.get(i).map_or("", String::as_str);
+        if word == "--" {
+            i += 1;
+            break;
+        }
+        match run_opts::run_option(args, &mut i)? {
+            Some(RunOption::Connect(addr)) => connect = Some(addr),
+            Some(RunOption::Demo) => demo = true,
+            Some(RunOption::Library(dir)) => library = Some(library_arg(&dir)?),
+            Some(RunOption::Import(path)) => imports.push(path),
+            Some(RunOption::Script(path)) => script = Some(path),
+            Some(RunOption::KeepGoing) => keep_going = true,
+            Some(RunOption::SharedSettings) => shared_settings = true,
+            None => return Err(format!("unknown option `{word}`")),
         }
         i += 1;
     }
@@ -1025,6 +1030,12 @@ pub(crate) fn set_key(value: &mut Value, key: impl Into<String>, field: Value) {
     if let Some(o) = value.as_object_mut() {
         o.insert(key.into(), field);
     }
+}
+
+/// `v` as a finite number. `nan` and `inf` read as numbers, but in a command's JSON params they become `null`, which
+/// means "the default": the run would go ahead with a value nobody gave.
+pub(crate) fn finite_number(flag: &str, v: &str) -> Result<f64, String> {
+    v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| format!("{flag}: `{v}` is not a number"))
 }
 
 fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -1299,11 +1310,13 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let mut output: Option<String> = None;
     let mut size = [1600.0f32, 1000.0];
     let mut scale = 1.0f32;
+    let mut example_machine = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args.get(i).map_or("", String::as_str) {
             "--demo" => {}
+            "--example-machine" => example_machine = true,
             "--library" => library = Some(library_arg(take_value(args, &mut i, "--library")?)?),
             "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
             "-o" | "--output" => output = Some(take_value(args, &mut i, "-o")?.to_string()),
@@ -1383,6 +1396,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // before the first frame can start background adapter discovery.
     // This UI state is session-local: the CLI neither loads nor saves desktop ui.json.
     app.ui.settings.gpu = false;
+    app.example_machine = example_machine;
     // as the desktop app opens it: an empty library on the grid, where Import is offered
     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
     let mut h = Headless::new(app, size, scale);
@@ -1430,6 +1444,10 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             let mut reply = match method.as_str() {
                 "ui.settle" => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
+                    // `frames`: run this many first (60 a second), so timed things on screen have run out
+                    for _ in 0..params.get("frames").and_then(Value::as_u64).unwrap_or(0).min(36_000) {
+                        h.step();
+                    }
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
                 "ui.screenshot" => {
@@ -1828,6 +1846,9 @@ mod raw_formats_tests {
 mod raw_files_tests {
     use super::raw_files;
 
+    /// Both calibration commands' walks.
+    type Walk = fn(&std::path::Path, &mut Vec<std::path::PathBuf>);
+
     /// Links back to their own folders are entered once, not once per path that reaches them: a
     /// handful of such links made the old walk list the same folders exponentially often.
     #[test]
@@ -1842,11 +1863,13 @@ mod raw_files_tests {
         for i in 0..8 {
             std::os::unix::fs::symlink(&dir, a.join(format!("up{i}"))).unwrap();
         }
-        let started = std::time::Instant::now();
-        let mut files = Vec::new();
-        raw_files(&dir, &mut files);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "walk took {:?}", started.elapsed());
-        assert_eq!(files, vec![a.join("one.NEF")]);
+        for (name, walk) in [("calibrate", raw_files as Walk), ("calibrate-lightroom", crate::calibrate_lightroom::raws_in)] {
+            let started = std::time::Instant::now();
+            let mut files = Vec::new();
+            walk(&dir, &mut files);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{name}: walk took {:?}", started.elapsed());
+            assert_eq!(files, vec![a.join("one.NEF")], "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

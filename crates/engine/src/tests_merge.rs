@@ -98,7 +98,13 @@ fn panorama_memory_estimate_allows_projected_canvas_larger_than_source_area() {
         .into_iter()
         .map(|image| Frame::from_linear_rec2020(image, None))
         .collect();
-    let bounded = lcc_merge::pano::stitch_with_output_pixel_limit(bounded_frames, &options, source_pixels, &|_, _| true).unwrap();
+    let bounded = lcc_merge::pano::stitch_within_limits(
+        bounded_frames,
+        &options,
+        lcc_merge::pano::OutputLimits { pixels: source_pixels, ..lcc_merge::pano::OutputLimits::NONE },
+        &|_, _| true,
+    )
+    .unwrap();
     let bounded_pixels = bounded.image.width.checked_mul(bounded.image.height).unwrap();
     assert!(bounded_pixels <= source_pixels, "bounded canvas uses {bounded_pixels} pixels above its {source_pixels}-pixel limit");
     assert!(bounded_pixels < output_pixels, "the native canvas should be scaled down to fit the pixel limit");
@@ -375,6 +381,79 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The merge preview shows the picture as the library will: a DNG's lens corrections are on, so a preview of frames
+/// with a vignette correction has brighter corners than one of the same frames without.
+#[test]
+fn a_merge_preview_applies_the_lens_corrections_the_library_will() {
+    use lcc_raw::Opcode;
+    let preview = |corrected: bool| {
+        let dir = temp_dir(&format!("preview-lens-{corrected}"));
+        let mut paths = Vec::new();
+        for (i, b) in lcc_merge::synth::bracket_dngs(320, 224, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+            let mut raw = lcc_raw::decode(&b).unwrap();
+            if corrected {
+                raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [0.9, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
+            }
+            let p = dir.join(format!("IMG_{i}.dng"));
+            std::fs::write(&p, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut s = Session::new().with_fs();
+        let ids = import(&mut s, paths);
+        let png = dir.join("preview.png");
+        s.execute("merge.hdr", &json!({"ids": ids, "preview": true, "autoSettings": false, "previewPath": png})).unwrap();
+        let (img, _) = crate::files::load_bytes(&std::fs::read(&png).unwrap(), 4096).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        img
+    };
+    // the mean of a 16 px square with its top left corner at (x, y)
+    let mean = |img: &lcc_raster::Rgb32f, x: usize, y: usize| -> f32 {
+        (y..y + 16).flat_map(|j| (x..x + 16).map(move |i| (i, j))).map(|(i, j)| img.get(i, j)[1]).sum::<f32>() / 256.0
+    };
+    let (with, without) = (preview(true), preview(false));
+    assert_eq!((with.width, with.height), (without.width, without.height));
+    let corners = |img: &lcc_raster::Rgb32f| {
+        [(0, 0), (img.width - 16, 0), (0, img.height - 16), (img.width - 16, img.height - 16)].map(|(x, y)| mean(img, x, y)).iter().sum::<f32>()
+    };
+    let middle = |img: &lcc_raster::Rgb32f| mean(img, img.width / 2 - 8, img.height / 2 - 8);
+    assert!((middle(&with) / middle(&without) - 1.0).abs() < 0.05, "the middle is as it was: {} vs {}", middle(&with), middle(&without));
+    assert!(corners(&with) > 1.2 * corners(&without), "corners {} vs {}", corners(&with), corners(&without));
+}
+
+/// An HDR panorama whose positions were metered differently: each merged bracket keeps its reference frame's exposure,
+/// so the stitch starts from the gains that bring the positions together instead of meeting in the middle.
+#[test]
+fn an_hdr_panorama_starts_from_the_brackets_exposures() {
+    let dir = temp_dir("hdr-pano-exposure");
+    let views = lcc_merge::synth::pano_views(480, 360, 420.0, &[-18.0, 18.0]).unwrap();
+    let color = lcc_merge::FrameColor::Linear { to_xyz_d50: lcc_color::bradford(lcc_color::D65, lcc_color::D50).mul(&lcc_color::SRGB.to_xyz()) };
+    let mut paths = Vec::new();
+    // the second position was metered one stop brighter: twice the time, twice the values
+    for (p, (view, metered)) in views.iter().zip([0.0f64, 1.0]).enumerate() {
+        for (i, ev) in [-2.0f64, 0.0].into_iter().enumerate() {
+            let k = 2f32.powf((ev + metered) as f32);
+            let img = view.map(|v| v.map(|v| (v * k).min(1.0)));
+            let meta = lcc_meta::Metadata {
+                exposure_time: Some(2f64.powf(ev + metered) / 125.0),
+                f_number: Some(8.0),
+                iso: Some(100),
+                ..Default::default()
+            };
+            let dng =
+                lcc_merge::write_linear_dng(&img, &color, lcc_geom::Orientation::Normal, &meta, 0.0, lcc_merge::DngSamples::U16, &[], 0).unwrap();
+            let path = dir.join(format!("P{p}_{i}.dng"));
+            std::fs::write(&path, dng).unwrap();
+            paths.push(path.to_string_lossy().to_string());
+        }
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let r = s.execute("merge.hdrPanorama", &json!({"ids": ids, "bracket": 2, "projection": "cylindrical", "autoSettings": false})).unwrap();
+    let gains: Vec<f64> = r["gains"].as_array().unwrap().iter().map(|g| g.as_f64().unwrap()).collect();
+    assert!((gains[0] - 1.0).abs() < 0.1 && (gains[1] - 0.5).abs() < 0.05, "{gains:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The same for a `WarpRectilinear2` (DNG 1.6, opcode 14) reference frame, whose valid radii end at 1: re-expressed for
@@ -1309,6 +1388,29 @@ fn the_first_16_frames_of_a_32_shot_series_are_not_taken_for_a_16_shot_series() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pixel-shift figures the merge uses (the placement table, the noise level, the camera-filled rows) are the Z 8's:
+/// a complete series of another body is refused by name, and nothing is written.
+#[test]
+fn a_series_from_a_body_that_has_not_been_measured_is_refused_by_name() {
+    let dir = std::env::temp_dir().join(format!("lcc-ps-body-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new().with_fs();
+    let other = mode_series(&mut s, &dir, "z9", 16, 16);
+    for (_, path) in &other {
+        let mut bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(9).position(|w| w == b"NIKON Z 8").unwrap();
+        bytes[at..at + 9].copy_from_slice(b"NIKON Z 9");
+        std::fs::write(path, bytes).unwrap();
+    }
+    let refused = s.plan_pixel_shift_checked(&other).unwrap_err();
+    assert!(matches!(&refused, crate::merge::PixelShiftRefusal::UnsupportedCamera { camera } if camera.contains("Z 9")), "{refused:?}");
+    let ids: Vec<u64> = other.iter().map(|(id, _)| id.0).collect();
+    let err = s.execute("merge.pixelShift", &json!({"ids": ids})).unwrap_err().to_string();
+    assert!(err.contains("NIKON Z 9"), "{err}");
+    assert!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|e| e.file_name().to_string_lossy().ends_with(".nef")), "no file written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merged DNG whose XMP says how it was made.
 fn merged_dng_made(registration: Option<lcc_raw::merge_provenance::Registration>) -> Vec<u8> {
     use lcc_geom::Orientation;
@@ -2215,4 +2317,18 @@ fn hdr_panorama_orders_its_photos_and_explains_an_unknown_bracket() {
     let e = s.execute("merge.hdrPanorama", &json!({"ids": ids, "preview": true})).unwrap_err().to_string();
     assert!(e.contains(crate::merge::BRACKET_NOT_DETECTED), "{e}");
     assert!(e.contains("Photos per bracket"), "{e}");
+}
+
+/// A focus stack reads its small versions [`lcc_merge::focus::PARALLEL_LOADS`] at a time, each perhaps a whole
+/// decode: the memory estimate holds that many decoders, for a full-size merge and a preview.
+#[test]
+fn the_focus_stack_estimate_holds_its_parallel_decodes() {
+    use crate::merge::{DECODE_WORKING_BYTES_PER_PIXEL, MergeKind, PREVIEW_EDGE, estimate_merge_working_bytes};
+    let kind = MergeKind::FocusStack { focus: lcc_merge::FocusOptions::default() };
+    let photo = (6000u32, 4000u32);
+    let decodes = lcc_merge::focus::PARALLEL_LOADS * DECODE_WORKING_BYTES_PER_PIXEL * (6000 * 4000);
+    assert!(estimate_merge_working_bytes(&kind, &[photo; 12], None).unwrap() >= decodes);
+    let threads = lcc_merge::focus::PARALLEL_LOADS.min(rayon::current_num_threads());
+    let decodes = threads * DECODE_WORKING_BYTES_PER_PIXEL * (6000 * 4000);
+    assert!(estimate_merge_working_bytes(&kind, &[photo; 12], Some(PREVIEW_EDGE)).unwrap() >= decodes);
 }

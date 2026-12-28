@@ -765,16 +765,8 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         row(ui, t, crate::i18n::tr("Language"), |ui| {
             // a list, not a row of buttons: there are too many languages for one line
-            let current = language_label(ui.ctx(), app.ui.language);
-            let combo =
-                egui::ComboBox::from_id_salt("settingsLanguage").selected_text(current).width(combo_w(ui, 220.0)).height(420.0).show_ui(ui, |ui| {
-                    // English first, then by each language's own name (as Edit ▸ Language lists them)
-                    for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-                        let r = ui.pick_value(&mut app.ui.language, language, language_label(ui.ctx(), language));
-                        register(ui.ctx(), format!("button:settingsLanguage-{i}"), r.rect);
-                    }
-                });
-            register(ui.ctx(), "combo:settingsLanguage", combo.response.rect);
+            let combo = language_combo(ui, app, "settingsLanguage", combo_w(ui, 220.0), 420.0);
+            register(ui.ctx(), "combo:settingsLanguage", combo.rect);
             crate::i18n::set_language(app.ui.language);
         });
     });
@@ -885,6 +877,33 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         check(ui, "settings.closeWindowQuits", &mut app.ui.settings.close_window_quits, "Closing the window quits the app");
     });
     cards.end(ui);
+}
+
+/// The language list of Settings and the setup wizard: System default, then English and the rest by
+/// their own names (as Edit ▸ Language lists them). Its rows are `button:<name>-system` and
+/// `button:<name>-<index>`. A choice is applied at once.
+pub(crate) fn language_combo(ui: &mut egui::Ui, app: &mut LccApp, name: &str, width: f32, height: f32) -> egui::Response {
+    let mut choice = (!app.ui.language_system).then_some(app.ui.language);
+    let before = choice;
+    let system = crate::i18n::tr("System default");
+    let current = match choice {
+        Some(language) => language_label(ui.ctx(), language),
+        None => system.to_string(),
+    };
+    let combo = egui::ComboBox::from_id_salt(name).selected_text(current).width(width).height(height).show_ui(ui, |ui| {
+        let r = ui.pick_value(&mut choice, None, system);
+        register(ui.ctx(), format!("button:{name}-system"), r.rect);
+        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
+            let label = language_label(ui.ctx(), language);
+            let r = ui.pick_value(&mut choice, Some(language), label);
+            register(ui.ctx(), format!("button:{name}-{i}"), r.rect);
+        }
+    });
+    if choice != before {
+        app.ui.choose_language(choice);
+    }
+    crate::i18n::set_language(app.ui.language);
+    combo.response
 }
 
 /// A language's name as the picker shows it: its own name (`Deutsch`), or, when no loaded font
@@ -2215,11 +2234,17 @@ let name = match &current {
 Some(d) => d.profile.description.clone(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
-ui.label(RichText::new(name).color(t.text));
-if screen {
-hint(ui, t, crate::i18n::tr("this screen's profile"));
-}
+let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
+register(ui.ctx(), "label:settingsDisplayProfile", r.rect);
 });
+// under the name, not beside it: a long name left the hint a sliver, a letter or two a line. A row
+// of its own with no label, so it starts where the name starts
+if screen {
+row(ui, t, "", |ui| {
+let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).response;
+register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
+});
+}
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2814,6 +2839,8 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
+    // (closing the catalog is not refused while an import runs, and would stop it)
+    app.session.library_change_refusal().map_err(|e| e.to_string())?;
     // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
     // is not held back by it: the switch stops the backup and writes nothing of that catalog)
     if app.session.backup_running() && !app.session.is_torn() {
@@ -2900,11 +2927,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     app.session.close_library().map_err(|e| e.to_string())?;
     let new_catalog = crate::catalog_ui::is_new_catalog(&dir);
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
-    app.lightroom_last = None;
-    app.lightroom_result = None;
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
-        app.ui.dialog = None;
-    }
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
@@ -3071,8 +3094,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             Err(r) => format!("{why}; reopening the old catalog failed too: {r}"),
         });
     }
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;
@@ -3207,6 +3229,7 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
+        app.screen_monitor = None;
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }
