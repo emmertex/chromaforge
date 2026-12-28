@@ -641,6 +641,8 @@ mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
 #[cfg(test)]
+mod tests_settings_display;
+#[cfg(test)]
 mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
