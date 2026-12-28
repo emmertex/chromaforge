@@ -211,6 +211,9 @@ impl PhotoSource for PreparedPhotos {
     fn image16(&self, photo: &str) -> Option<lcc_layout::render::Rgb16> {
         self.deep.get(photo).cloned()
     }
+    fn image16_size(&self, photo: &str) -> Option<(usize, usize)> {
+        self.deep.get(photo).filter(|d| d.is_valid()).map(|d| (d.width, d.height))
+    }
 }
 
 /// The longest side each photo `doc` places is rendered at: the largest a cell needs at `dpi`.

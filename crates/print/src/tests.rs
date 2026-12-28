@@ -799,3 +799,175 @@ fn a_page_the_pdf_cannot_hold_is_refused_with_its_size() {
         }
     }
 }
+
+fn one_cell(cell: lcc_layout::Cell) -> lcc_layout::Document {
+    use lcc_layout::{CreationKind, Document, Page, PageLayout, Size};
+    let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 100.0, h: 100.0 }));
+    doc.pages.push(PageLayout { cells: vec![cell], guides: Vec::new() });
+    doc
+}
+
+fn photo_cell() -> lcc_layout::Cell {
+    let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(10.0, 10.0, 80.0, 80.0));
+    if let Some(p) = cell.as_photo_mut() {
+        p.photo = Some("x".into());
+    }
+    cell
+}
+
+fn pdf_bytes(doc: &lcc_layout::Document, s: &PrintSettings, photos: &dyn PhotoSource) -> (Vec<u8>, Vec<String>) {
+    let out = to_pdf(doc, s, photos, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+    (out.files.into_iter().next().unwrap(), out.warnings)
+}
+
+#[test]
+fn a_16_bit_print_says_which_photos_are_8_bit() {
+    let mut s = PrintSettings::default();
+    let doc = one_cell(photo_cell());
+    let said = |s: &PrintSettings, p: &dyn PhotoSource| pdf_bytes(&doc, s, p).1.iter().any(|w| w.contains("8-bit"));
+    assert!(!said(&s, &Gradient), "an 8-bit job says nothing");
+    s.job.color.bit16 = true;
+    assert!(said(&s, &Gradient));
+    assert!(!said(&s, &Deep));
+    assert_eq!(Deep.image16_size("x"), Some((6, 4)));
+    assert_eq!(Gradient.image16_size("x"), None);
+}
+
+#[test]
+fn photos_in_a_pdf_are_encoded_at_80_or_better() {
+    let doc = one_cell(photo_cell());
+    let at = |q: u8| {
+        let mut s = PrintSettings::default();
+        s.job.jpeg_quality = q;
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(&doc, &s, &Gradient).0).unwrap();
+        let images: Vec<Vec<u8>> =
+            pdf.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| s.dict.has(b"Width")).map(|s| s.content.clone()).collect();
+        assert_eq!(images.len(), 1);
+        images.into_iter().next().unwrap()
+    };
+    assert_eq!(at(10), at(80));
+    assert_eq!(at(79), at(80));
+    assert_ne!(at(81), at(80));
+}
+
+/// The fill and stroke opacities set anywhere in `o` (graphics states are written inside a page's resources).
+fn opacities(o: &lopdf::Object, out: &mut Vec<f32>) {
+    let dict = match o {
+        lopdf::Object::Dictionary(d) => d,
+        lopdf::Object::Stream(s) => &s.dict,
+        lopdf::Object::Array(a) => return a.iter().for_each(|o| opacities(o, out)),
+        _ => return,
+    };
+    for (k, v) in dict.iter() {
+        match (k.as_slice(), v.as_float()) {
+            (b"ca" | b"CA", Ok(a)) => out.push(a),
+            _ => opacities(v, out),
+        }
+    }
+}
+
+/// What is translucent in the preview is translucent in the PDF.
+#[test]
+fn translucent_colours_stay_translucent_in_a_pdf() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape, Stroke};
+    let graphic = |alpha: u8, stroke: bool| {
+        let colour = [200, 0, 0, alpha];
+        one_cell(Cell::graphic(
+            Rect::new(10.0, 10.0, 50.0, 50.0),
+            GraphicCell { shape: Shape::Rect, fill: (!stroke).then_some(colour), stroke: stroke.then_some(Stroke { width: 4.0, color: colour }) },
+        ))
+    };
+    let alphas = |doc: &lcc_layout::Document| {
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let mut found = Vec::new();
+        pdf.objects.values().for_each(|o| opacities(o, &mut found));
+        found
+    };
+    for stroke in [false, true] {
+        assert!(alphas(&graphic(255, stroke)).is_empty(), "stroke {stroke}");
+        assert!(alphas(&graphic(51, stroke)).iter().any(|a| (a - 0.2).abs() < 0.01), "stroke {stroke}");
+    }
+    let mut background = one_cell(photo_cell());
+    background.page.background = [0, 0, 0, 51];
+    assert!(alphas(&background).iter().any(|a| (a - 0.2).abs() < 0.01));
+}
+
+#[test]
+fn bleed_has_its_box_and_the_background_fills_it() {
+    let mut doc = one_cell(photo_cell());
+    doc.page.background = [0, 0, 0, 255];
+    for bleed in [0.0f32, 9.0] {
+        doc.page.bleed = bleed;
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(&doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let page = pdf.get_object(*pdf.get_pages().get(&1).unwrap()).unwrap().as_dict().unwrap().clone();
+        let rect = |k: &[u8]| page.get(k).ok().map(|v| v.as_array().unwrap().iter().map(number).collect::<Vec<f64>>());
+        let side = 100.0 + 2.0 * f64::from(bleed);
+        assert_eq!(rect(b"MediaBox"), Some(vec![0.0, 0.0, side, side]));
+        assert_eq!(rect(b"BleedBox"), (bleed > 0.0).then(|| vec![0.0, 0.0, side, side]), "bleed {bleed}");
+        assert!(filled_rects(&pdf, 1).iter().any(|&(w, h)| (w - side).abs() < 0.01 && (h - side).abs() < 0.01), "bleed {bleed}");
+    }
+}
+
+#[test]
+fn a_16_bit_photo_is_scaled_by_averaging() {
+    use crate::output::downscale16;
+    use lcc_layout::render::Rgb16;
+    // 4 × 2, each pixel's red its index times 10, green that plus 1, blue 65535
+    let px = |i: u16| [i * 10, i * 10 + 1, 65_535];
+    let src = Rgb16 { width: 4, height: 2, data: (0..8).flat_map(px).collect() };
+    let small = downscale16(&src, 2);
+    assert_eq!((small.width, small.height), (2, 1));
+    // pixels 0, 1, 4, 5 then 2, 3, 6, 7; a half rounds up
+    assert_eq!(small.data, [25, 26, 65_535, 45, 46, 65_535]);
+    let halves = Rgb16 { width: 2, height: 1, data: vec![0, 1, 2, 1, 2, 4] };
+    assert_eq!(downscale16(&halves, 1).data, [1, 2, 3]);
+    assert_eq!(downscale16(&src, 4), src, "at its own size");
+    assert_eq!(downscale16(&src, 5), src);
+    assert_eq!(downscale16(&src, 3).width, 3);
+}
+
+#[test]
+fn jpeg_pages_say_their_resolution_and_lie_on_white() {
+    let mut s = PrintSettings::default();
+    s.job.dpi = 150.0;
+    let doc = one_cell(photo_cell());
+    let out = to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap();
+    let jfif = out.files[0].windows(5).position(|w| w == b"JFIF\0").unwrap();
+    // version (2), units (1: per inch), x and y density
+    assert_eq!(&out.files[0][jfif + 7..jfif + 12], [1, 0, 150, 0, 150]);
+    let see_through = Rgba8::filled(1, 1, [0, 0, 0, 0]);
+    assert_eq!(crate::output::rgb_over_white(&see_through), [255, 255, 255]);
+    assert_eq!(crate::output::rgb_over_white(&Rgba8::filled(1, 1, [0, 100, 255, 128])), [127, 177, 255]);
+}
+
+/// A JPEG page is tagged with the printer profile as a whole, so what is around the photos is converted too.
+#[test]
+fn jpeg_page_colours_are_put_in_the_printer_profile() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape};
+    let colour = [0, 200, 0, 255];
+    let mut doc = one_cell(Cell::graphic(Rect::new(0.0, 0.0, 50.0, 100.0), GraphicCell { shape: Shape::Rect, fill: Some(colour), stroke: None }));
+    doc.page.background = colour;
+    let s = PrintSettings::default();
+    let icc = lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::AdobeRgb);
+    let converted = {
+        let job = crate::color::ColorJob::new(&s.job.color, Some(icc.clone())).unwrap();
+        let mut one = Rgba8::filled(1, 1, colour);
+        job.apply8(&mut one);
+        one.data[0]
+    };
+    assert!(converted[0] > 60, "the profile moves this colour: {converted:?}");
+    // the picture itself, past the headers (which differ by the embedded profile)
+    let scan = |doc: &lcc_layout::Document, icc: Option<&[u8]>| {
+        let out = crate::output::to_jpeg_icc(doc, &s, &Gradient, &ShapedText::new(), icc, &mut |_, _| true).unwrap();
+        let sos = out.files[0].windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        out.files[0][sos..].to_vec()
+    };
+    let mut by_hand = doc.clone();
+    by_hand.page.background = converted;
+    by_hand.pages[0] =
+        one_cell(Cell::graphic(Rect::new(0.0, 0.0, 50.0, 100.0), GraphicCell { shape: Shape::Rect, fill: Some(converted), stroke: None }))
+            .pages
+            .remove(0);
+    assert_ne!(scan(&doc, None), scan(&by_hand, None));
+    assert_eq!(scan(&doc, Some(&icc)), scan(&by_hand, None));
+}

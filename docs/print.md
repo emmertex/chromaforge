@@ -64,7 +64,8 @@ Uses `lcc-net` (pure-Rust `rustls`). Certificate trusted iff:
 - **Profile:** *Managed by Printer* (default, sends sRGB) or RGB/grey ICC profile via `printui.profile {path}` (`null` resets; `{}` opens dialog; soft-proof profile offered). CMYK profiles refused (soft-proof only). 33³ LUT via `moxcms` (`lcc_codecs::printer`); PDF tags images (`ICCBased`) + `OutputIntent`; JPEG embeds profile.
 - **Intent:** Perceptual or Relative Colorimetric (with **Black Point Compensation**, on by default).
 - **Print Adjustment:** Brightness & Contrast (−100..100), print-only (power curve / S-curve blend keeping black/white fixed), applied after print sharpening and before ICC profile.
-- **16 Bit Output:** 16-bit Flate images in PDF/PDF-IPP jobs; JPEG/JPEG-only printers fall back to 8-bit with warning.
+- **What is converted:** photos; on JPEG pages (tagged with the profile as a whole) also the page colour, borders, shapes and text. PDF draws those as untagged DeviceRGB.
+- **16 Bit Output:** 16-bit Flate images in PDF/PDF-IPP jobs; JPEG/JPEG-only printers fall back to 8-bit with warning, as does a photo with no 16-bit render in a PDF. Photos inside a PDF are JPEG (quality 80 or better) otherwise.
 
 ## Windows Print Spooler (`lcc-winspool`)
 

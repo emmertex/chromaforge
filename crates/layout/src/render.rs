@@ -112,6 +112,11 @@ pub trait PhotoSource {
     fn image16(&self, _photo: &str) -> Option<Rgb16> {
         None
     }
+    /// The width and height of [`Self::image16`], without the pixels: a source that holds them says so without a
+    /// copy.
+    fn image16_size(&self, photo: &str) -> Option<(usize, usize)> {
+        self.image16(photo).filter(Rgb16::is_valid).map(|d| (d.width, d.height))
+    }
     /// Why the whole output must stop: the source lost something it was given (a scratch file), so a slot left
     /// grey with a warning would be wrong. Outputs ask after each page and write nothing once it is set.
     fn failure(&self) -> Option<String> {

@@ -229,7 +229,7 @@ struct GlyphOp {
 enum Op {
     Image { id: ImageId, rect: Rect },
     Fill { path: Path, paint: Paint, even_odd: bool, alpha: u8 },
-    Stroke { path: Path, stroke: Stroke },
+    Stroke { path: Path, stroke: Stroke, alpha: u8 },
     Glyph(Box<GlyphOp>),
     Save,
     Restore,
@@ -292,7 +292,12 @@ impl Page {
     }
 
     pub fn stroke(&mut self, path: Path, stroke: Stroke) {
-        self.ops.push(Op::Stroke { path, stroke });
+        self.ops.push(Op::Stroke { path, stroke, alpha: 255 });
+    }
+
+    /// Strokes `path` at `opacity` (0 clear to 1 opaque; NaN counts as opaque).
+    pub fn stroke_alpha(&mut self, path: Path, stroke: Stroke, opacity: f32) {
+        self.ops.push(Op::Stroke { path, stroke, alpha: alpha_u8(opacity) });
     }
 
     /// Saves the graphics state (pair with [`Page::restore`]).
@@ -447,20 +452,20 @@ fn alpha_u8(opacity: f32) -> u8 {
     if opacity.is_finite() { (opacity.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 255 }
 }
 
-/// The opacities (below opaque) a page's fills and glyphs use, for its `/ExtGState` resources.
+/// The opacities (below opaque) a page's fills, strokes and glyphs use, for its `/ExtGState` resources.
 fn page_alphas(p: &Page) -> Vec<u8> {
     let mut v: Vec<u8> = p
         .ops
         .iter()
         .filter_map(|op| match op {
-            Op::Fill { alpha, .. } => Some(*alpha),
+            Op::Fill { alpha, .. } | Op::Stroke { alpha, .. } => Some(*alpha),
             Op::Glyph(g) => Some(g.alpha),
             _ => None,
         })
         .filter(|&a| a < 255)
         .collect();
     if !v.is_empty() {
-        // Images and strokes go back to opaque.
+        // Images and other drawing go back to opaque.
         v.push(255);
     }
     v.sort_unstable();
@@ -1057,8 +1062,8 @@ fn page_content(p: &Page, fonts: &HashMap<FaceKey, (Ref, font::Embedded)>, uses:
                     c.fill_nonzero();
                 }
             }
-            Op::Stroke { path, stroke } => {
-                set_alpha(&mut c, &mut alpha, 255);
+            Op::Stroke { path, stroke, alpha: a } => {
+                set_alpha(&mut c, &mut alpha, *a);
                 stroke.paint.set_stroke(&mut c);
                 c.set_line_width(finite(stroke.width.max(0.0)));
                 // dashes and gaps that are all nothing are not a dash pattern a reader may be given
