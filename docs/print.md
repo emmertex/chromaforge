@@ -41,9 +41,14 @@ Nothing in the file is lost by a version that can't read it:
 
 `printui.set {settings}` merges a partial settings object (`PrintSettings::patched`) and refuses a key the settings don't have, `page.background` set to something other than `options.background` (which replaces it), and a JPEG quality outside 1–100. Saved files are read leniently (`from_json`), as before.
 
+## Command arguments and templates
+
+- An argument of the wrong type is refused (`landscape`, `on`, `page`, `delta`, `paper`, `media`, `uri`, `fingerprint`, `server`, `printer`, `path`, `remove`): none falls back to the current value or printer. `pageSetup` takes `paper` or `media`, not both, and a refused paper changes nothing. `cell {remove: true}` needs `index`. `page` and `delta` stop at the first and last page.
+- A new template name is 1–80 characters without control characters and not a built-in's; at most 500 user templates are added. Names are matched ignoring case: saving over `Mine` as `mine` replaces it.
+
 ## IPP Discovery, Media & Driver Options
 
-- `printui.media {uri}` queries IPP `Get-Printer-Attributes`:
+- `printui.media {uri}` drops the paper sizes and options of the printer before, then (not for a Windows printer name, which the spooler handles) queries IPP `Get-Printer-Attributes`:
   - Paper sizes: `media-col-database`, fallback `media-supported` PWG names (`custom_min_`/`custom_max_` limits are not paper); `printui.pageSetup {media}` accepts printer names or self-describing PWG names (e.g. `iso_a5_148x210mm`) and clamps page margins to printer's unprintable margins.
   - Margins are the bordered ones: of a paper listed both borderless and bordered, the bordered entry; of `media-*-margin-supported`, the smallest above 0 (no job asks to be borderless). A printer that reports none leaves the layout's margins.
   - Options: `media-type-supported`, `media-source-supported`, `media-col-default`, `print-quality-supported`/`-default` (3 Draft, 4 Normal, 5 High), `sides-supported`/`-default`.
