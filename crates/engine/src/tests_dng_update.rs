@@ -484,3 +484,39 @@ fn turning_a_merge_in_the_app_never_changes_what_merge_it_is() {
         assert_eq!(linear_source(&rewritten), source, "stored {stored:?}, after the rewrite");
     }
 }
+
+/// The readers look at 1 MiB of XMP: an update that would push a merged DNG's packet past it would lose what merge the
+/// file is (and its source frames), so it is refused and the file left as it was.
+#[test]
+fn an_update_that_would_lose_what_merge_a_dng_is_is_refused() {
+    use lcc_raw::linear_source::{LinearSource, linear_source};
+    use lcc_raw::merge_provenance::{MAX_PACKET_BYTES, Provenance};
+    let block = Provenance { engine: 1, shot_count: 4, reference: 1, scale: 1, window: None, frames: vec![], registration: None };
+    let packet = |filler: usize| {
+        block.add_to_packet(&format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:foo="http://example.com/foo/" foo:Big="{}"/></rdf:RDF></x:xmpmeta>"#,
+            "a".repeat(filler)
+        ))
+    };
+    let merged = |filler: usize| {
+        let rgb: Vec<f32> = (0..64 * 48 * 3).map(|i| (i % 97) as f32 / 200.0).collect();
+        let opts = lcc_raw::DngWriteOptions { xmp: Some(packet(filler)), ..Default::default() };
+        lcc_raw::write_rendered_dng_with(64, 48, &rgb, &lcc_color::SRGB, &Default::default(), opts, false).unwrap()
+    };
+    // the premise: a packet just under the limit is a merge to the readers
+    let full = merged(MAX_PACKET_BYTES - packet(0).len() - 16);
+    assert_eq!(linear_source(&full), Some(LinearSource::PixelShift));
+    let (mut s, _dir, file) = with_dng("dng-update-merge-limit", &full);
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let e = s.execute("photo.updateDngPreview", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("merge"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), full, "the DNG is left byte for byte");
+    // a packet with room takes the update and stays the merge it was
+    let small = merged(100);
+    let (mut s, _dir, file) = with_dng("dng-update-merge-room", &small);
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    let after = std::fs::read(&file).unwrap();
+    assert_ne!(after, small);
+    assert_eq!(linear_source(&after), Some(LinearSource::PixelShift));
+}

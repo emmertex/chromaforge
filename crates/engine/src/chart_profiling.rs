@@ -517,15 +517,10 @@ pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>
     Ok(Outcome { dcp, warnings, calibrations })
 }
 
-/// The fit sees the file's samples, which hold its `AnalogBalance` already, while a DNG's `ColorMatrix` is defined
-/// before it and the renderer puts it in front again (DNG 1.7 §6.3): take it out of matrix `slot`. (The
-/// `ForwardMatrix` path divides it out of the white, so it stays.)
+/// Take the file's `AnalogBalance` out of fitted matrix `slot` ([`lcc_raw::color::without_analog_balance`]).
 fn without_analog_balance(dcp: &mut lcc_raw::dcp::Dcp, slot: usize, color: &lcc_raw::ColorData) -> Result<(), String> {
-    let Some(ab) = color.analog_balance.filter(|ab| ab.iter().all(|v| v.is_finite() && *v > 0.0)) else { return Ok(()) };
     if let Some(Some(matrix)) = dcp.color.color_matrix.get_mut(slot) {
-        for (row, gain) in matrix.0.iter_mut().zip(ab) {
-            *row = row.map(|v| v / gain);
-        }
+        *matrix = lcc_raw::color::without_analog_balance(*matrix, color.analog_balance);
     }
     if !lcc_raw::dcp::matrices_in_range(&dcp.color) {
         return Err("the fitted colour matrices are out of range".into());

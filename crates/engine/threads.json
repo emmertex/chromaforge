@@ -96,7 +96,7 @@
     },
     {
       "file": "apps/cli/src/bench_cull.rs",
-      "thread": "fn run",
+      "thread": "fn load_in_parallel",
       "sort": "infra",
       "reason": "CLI process, no activity stack"
     },
@@ -259,6 +259,12 @@
       "file": "crates/engine/src/cmd/face_detect.rs",
       "thread": "faces-detect",
       "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "lc-face-gpu-status",
+      "sort": "infra",
+      "reason": "asks once where face recognition would run and keeps the answer; writes nothing, safe to drop"
     },
     {
       "file": "crates/engine/src/cmd/geocode.rs",
@@ -579,6 +585,12 @@
       "sort": "row"
     },
     {
+      "file": "crates/engine/src/lightroom_stream.rs",
+      "thread": "lightroom-free",
+      "sort": "infra",
+      "reason": "frees the memory of a catalog that was read; nobody waits for it"
+    },
+    {
       "file": "crates/engine/src/media.rs",
       "thread": "full-preview-load",
       "sort": "infra",
@@ -777,6 +789,18 @@
     {
       "file": "crates/gpu/src/init.rs",
       "thread": "lc-gpu-device",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/deadline.rs",
+      "thread": "lc-gpu-bounded",
+      "sort": "infra",
+      "reason": "one driver call waited for with a limit; left behind in the driver when it passes, writes nothing"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-list",
       "sort": "infra",
       "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
     },
@@ -1051,6 +1075,16 @@
       "thread": "lc-lightroom-publish-progress",
       "sort": "caller",
       "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_streamed.rs",
+      "thread": "lc-lightroom-read",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_streamed.rs",
+      "thread": "lc-lightroom-count",
+      "sort": "row"
     },
     {
       "file": "crates/ui-egui/src/machine_test.rs",

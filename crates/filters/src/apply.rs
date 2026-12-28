@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicBool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runtime::{Deadline, Filter};
+use crate::manifest::ENCODING_PARAM;
+use crate::runtime::{Deadline, Filter, Limits, guarded_run};
 use crate::{Error, Result};
 
 const CH: usize = 3;
@@ -129,16 +130,47 @@ fn read_padded(img: &[f32], w: usize, h: usize, b: Band, ov: usize) -> Vec<f32> 
     out
 }
 
+/// The most pixels a band may ever hold: half the memory cap (the module needs room of its own).
+fn band_max_px(limits: &Limits) -> usize {
+    limits.max_memory_bytes / 2 / (CH * 4)
+}
+
+/// How many pixels one padded band may hold: [`Limits::band_bytes`], raised for a wide overlap `ov` to a
+/// square whose own pixels are twice the overlap on a side (less would leave nearly all the work in the
+/// margins), and never more than half the memory cap (the module needs room of its own).
+fn band_budget_px(limits: &Limits, ov: usize) -> usize {
+    let room = limits.max_memory_bytes / 2;
+    let side = ov.saturating_mul(4);
+    let wide = side.saturating_mul(side).saturating_mul(CH * 4);
+    limits.band_bytes.max(wide).min(room) / (CH * 4)
+}
+
 /// Splits `w × h` into bands whose padded input fits `budget_px` pixels: full-width rows, or with
 /// `tiles` (and an overlap) near-square tiles, evened out so none is a sliver.
-fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, tiles: bool) -> Result<Vec<Band>> {
+///
+/// A rows filter may rely on seeing whole rows, so it gets them wherever one padded row band fits the
+/// budget. Such a band is made tall enough to keep twice the overlap of its own, up to `max_px`: that
+/// is under twice the budget, and without it nearly all the work is in the margins. Where even one row
+/// band does not fit (a very wide image or overlap), the image is cut across too.
+fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, max_px: usize, tiles: bool) -> Result<Vec<Band>> {
     let too_big = || Error::Limit("memory budget (a band does not fit in the filter's memory)".into());
     let tall = 1 + 2 * ov;
-    let mut bw = if (w + 2 * ov).saturating_mul(tall) <= budget_px { w } else { (budget_px / tall).saturating_sub(2 * ov).clamp(1, w) };
+    // the widest square band that fits
+    let side = budget_px.isqrt().saturating_sub(2 * ov);
+    // the height of its own a band should keep
+    let own = (2 * ov).min(h).max(1);
+    let want = own + 2 * ov;
+    let rows = !(tiles && ov > 0);
+    if rows && (w + 2 * ov).saturating_mul(tall) <= budget_px {
+        let fits = (budget_px / (w + 2 * ov)).saturating_sub(2 * ov);
+        let taller = if (w + 2 * ov).saturating_mul(want) <= max_px { own } else { 1 };
+        let bh = fits.max(taller).clamp(1, h);
+        return Ok((0..h).step_by(bh).map(|y0| Band { x0: 0, y0, x1: w, y1: (y0 + bh).min(h) }).collect());
+    }
+    let mut bw = if (w + 2 * ov).saturating_mul(want) <= budget_px { w } else { (budget_px / want).saturating_sub(2 * ov).max(side).clamp(1, w) };
     if tiles && ov > 0 {
         // widest square tile that fits, then the fewest columns, shared evenly
-        let side = budget_px.isqrt().saturating_sub(2 * ov).max(1);
-        let cols = w.div_ceil(side.min(w));
+        let cols = w.div_ceil(side.clamp(1, w));
         bw = bw.min(w.div_ceil(cols));
     }
     if (bw + 2 * ov).saturating_mul(tall) > budget_px {
@@ -181,11 +213,9 @@ impl Filter {
             return Ok(());
         }
         let ov = self.manifest().overlap as usize;
-        // Half the memory cap is for the band (the module needs room of its own).
-        let room = self.limits().max_memory_bytes / 2;
-        let budget_px = self.limits().band_bytes.min(room) / (CH * 4);
+        let budget_px = band_budget_px(self.limits(), ov);
         let tiles = self.manifest().bands == crate::Bands::Tiles;
-        let bands = plan_bands(w, h, ov, budget_px, tiles)?;
+        let bands = plan_bands(w, h, ov, budget_px, band_max_px(self.limits()), tiles)?;
         let deadline = Deadline::new(self.limits(), cancel);
         let base = Value::Object(resolved);
         let src: &[f32] = img;
@@ -226,7 +256,7 @@ impl Filter {
         let mut resolved = self.manifest().resolve_params(params)?;
         if let Value::Object(given) = params {
             for (k, v) in given {
-                if (k == "encoding" || k.starts_with('_')) && k != "_image" {
+                if (k == ENCODING_PARAM || k.starts_with('_')) && k != "_image" {
                     resolved.insert(k.clone(), v.clone());
                 }
             }
@@ -263,10 +293,7 @@ impl Filter {
         let pbytes = serde_json::to_vec(&Value::Object(base)).map_err(|e| Error::Params(e.to_string()))?;
         let cancels = [cancel];
         let deadline = Deadline::new(self.limits(), &cancels);
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.analyze_buffer(img, width, height, CH as u32, FORMAT_RGB32, &pbytes, &deadline)
-        }));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))?
+        guarded_run(|| self.analyze_buffer(img, width, height, CH as u32, FORMAT_RGB32, &pbytes, &deadline))
     }
 
     /// Runs the module's optional `pc_merge` on `analyses` (what its `pc_analyze` measured on several
@@ -286,8 +313,7 @@ impl Filter {
         let cancels = [cancel];
         let deadline = Deadline::new(self.limits(), &cancels);
         let count = u32::try_from(analyses.len()).map_err(|_| Error::Params("too many measurements".into()))?;
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.merge_buffer(&text, count, &pbytes, &deadline)));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))?
+        guarded_run(|| self.merge_buffer(&text, count, &pbytes, &deadline))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,10 +344,7 @@ impl Filter {
         let (Ok(iw32), Ok(ih32)) = (iw32, ih32) else {
             return Err(Error::Limit("band size".into()));
         };
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.filter_buffer(&mut data, iw32, ih32, CH as u32, FORMAT_RGB32, &pbytes, deadline)
-        }));
-        run.map_err(|_| Error::Trap("the runtime panicked".into()))??;
+        guarded_run(|| self.filter_buffer(&mut data, iw32, ih32, CH as u32, FORMAT_RGB32, &pbytes, deadline))?;
         // Keep the band (drop the overlap margins); non-finite samples keep the original.
         let bw = b.x1 - b.x0;
         let mut out = Vec::with_capacity(bw * (b.y1 - b.y0) * CH);
@@ -343,12 +366,22 @@ mod tests {
 
     #[test]
     fn bands_cover_the_image_exactly_once() {
-        let cases = [(100, 80, 0, 1000), (7, 300, 3, 200), (1, 1, 0, 10), (5000, 3, 2, 600), (2624, 3936, 16, 349_525), (601, 37, 5, 900)];
+        let cases = [
+            (100, 80, 0, 1000),
+            (7, 300, 3, 200),
+            (1, 1, 0, 10),
+            (5000, 3, 2, 600),
+            (2624, 3936, 16, 349_525),
+            (601, 37, 5, 900),
+            (6000, 90, 28, 349_525),
+            (900, 700, 64, 65_536),
+            (50, 3, 40, 9000),
+        ];
         for ((w, h, ov, budget), tiles) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
-            let bands = plan_bands(w, h, ov, budget, tiles).unwrap();
+            let bands = plan_bands(w, h, ov, budget, 2 * budget, tiles).unwrap();
             let mut seen = vec![0u8; w * h];
             for b in &bands {
-                assert!((b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= budget);
+                assert!((b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= 2 * budget);
                 for y in b.y0..b.y1 {
                     for x in b.x0..b.x1 {
                         seen[y * w + x] += 1;
@@ -357,22 +390,72 @@ mod tests {
             }
             assert!(seen.iter().all(|c| *c == 1));
         }
-        assert!(plan_bands(10, 10, 50, 100, false).is_err());
-        assert!(plan_bands(10, 10, 50, 100, true).is_err());
+        assert!(plan_bands(10, 10, 50, 100, 200, false).is_err());
+        assert!(plan_bands(10, 10, 50, 100, 200, true).is_err());
+    }
+
+    /// The pixels the filter is given (overlap margins included) for each pixel of the image it keeps.
+    fn work_ratio(w: usize, h: usize, ov: usize, tiles: bool) -> f64 {
+        let limits = Limits::default();
+        let bands = plan_bands(w, h, ov, band_budget_px(&limits, ov), band_max_px(&limits), tiles).unwrap();
+        let padded: usize = bands.iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum();
+        padded as f64 / (w * h) as f64
+    }
+
+    #[test]
+    fn a_wide_overlap_raises_the_band_only_within_the_memory_cap() {
+        let limits = Limits::default();
+        let base = limits.band_bytes / 12;
+        for ov in [0, 1, 16, 64, 147] {
+            assert_eq!(band_budget_px(&limits, ov), base, "overlap {ov} fits the usual band");
+        }
+        assert_eq!(band_budget_px(&limits, 256), 1024 * 1024);
+        let small = Limits { max_memory_bytes: 1 << 20, ..Limits::default() };
+        assert_eq!(band_budget_px(&small, 256), (1 << 19) / 12, "half the memory cap");
+        assert_eq!(band_budget_px(&small, usize::MAX), (1 << 19) / 12);
+    }
+
+    #[test]
+    fn a_wide_overlap_does_not_multiply_the_work() {
+        // full-width rows left 1 px of each 57 px band to keep at overlap 28 on a 6000 px wide photo
+        for ov in [28, 64, 128, 256] {
+            for (w, h) in [(6000, 4000), (4000, 6000), (8256, 5504), (100_000, 600)] {
+                for tiles in [false, true] {
+                    let r = work_ratio(w, h, ov, tiles);
+                    assert!(r <= 6.0, "{w}x{h} overlap {ov} tiles {tiles}: {r:.1}x the image");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rows_filter_is_given_whole_rows_at_usual_photo_sizes() {
+        let limits = Limits::default();
+        let (budget, max) = (band_budget_px(&limits, 0), band_max_px(&limits));
+        for (w, h, ov) in [(6000, 4000, 16), (6000, 4000, 28), (8256, 5504, 16), (4000, 6000, 28)] {
+            let bands = plan_bands(w, h, ov, band_budget_px(&limits, ov), max, false).unwrap();
+            assert!(bands.iter().all(|b| b.x0 == 0 && b.x1 == w), "{w}x{h} overlap {ov} is cut across");
+            assert!(bands.iter().all(|b| (w + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= 2 * budget));
+            assert!(work_ratio(w, h, ov, false) <= 3.0, "{w}x{h} overlap {ov}");
+        }
+        // a taller band never goes past the memory cap: thin whole rows instead
+        let tight = plan_bands(6000, 4000, 28, budget, budget, false).unwrap();
+        assert!(tight.iter().all(|b| b.x1 == 6000 && 6056 * (b.y1 - b.y0 + 56) <= budget));
     }
 
     #[test]
     fn tiles_repeat_less_of_the_image_than_rows() {
         // a 35 mm scan at 4000 dpi, in a 4 MiB band, with a 16 px overlap
         let (w, h, ov, budget) = (3936, 2624, 16, 349_525);
-        let padded =
-            |tiles| plan_bands(w, h, ov, budget, tiles).unwrap().iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum::<usize>();
+        let padded = |tiles| {
+            plan_bands(w, h, ov, budget, 2 * budget, tiles).unwrap().iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum::<usize>()
+        };
         let (rows, tiles) = (padded(false), padded(true));
         assert!(tiles * 10 < rows * 9, "tiles {tiles} vs rows {rows}");
-        let shape = plan_bands(w, h, ov, budget, true).unwrap();
+        let shape = plan_bands(w, h, ov, budget, 2 * budget, true).unwrap();
         assert!(shape.iter().all(|b| (b.x1 - b.x0).abs_diff(b.y1 - b.y0) * 4 < b.x1 - b.x0), "near-square tiles");
         // without an overlap there is nothing to save: rows as before
-        let flat = |tiles| plan_bands(w, h, 0, budget, tiles).unwrap().iter().map(|b| (b.x0, b.y0, b.x1, b.y1)).collect::<Vec<_>>();
+        let flat = |tiles| plan_bands(w, h, 0, budget, 2 * budget, tiles).unwrap().iter().map(|b| (b.x0, b.y0, b.x1, b.y1)).collect::<Vec<_>>();
         assert_eq!(flat(true), flat(false));
     }
 }

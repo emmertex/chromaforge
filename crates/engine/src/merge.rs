@@ -323,7 +323,7 @@ pub struct MergeOutput {
     /// Statistics for the caller (exposures, alignment, projection, …).
     pub info: Value,
     /// The layered PSD/PSB when [`MergeFinish::layers`] asked for one (full-size runs only).
-    pub layers: Option<Vec<u8>>,
+    pub(crate) layers: Option<crate::cmd::edit_in::LayeredDocument>,
 }
 
 pub type ProgressFn<'a> = dyn Fn(f32, &str) -> bool + Sync + 'a;
@@ -1604,7 +1604,7 @@ impl Session {
             }
         };
         let layered = match (&out.layers, &job.finish.layers) {
-            (Some(bytes), Some(lo)) => Some(self.add_merge_layers(first, bytes, lo.format.extension())?),
+            (Some(doc), Some(_)) => Some(self.add_merge_layers(first, &doc.bytes, doc.extension)?),
             _ => None,
         };
         let mut under: Vec<PhotoId> = Vec::new();
@@ -1678,7 +1678,7 @@ impl Session {
         // a repeated identical merge gives the verified result it already made (no new file, edits kept)
         info["reused"] = json!(reused);
         if let Some((lid, lpath)) = layered {
-            info["layers"] = json!({"id": lid.0, "path": lpath, "bytes": out.layers.as_ref().map(Vec::len)});
+            info["layers"] = json!({"id": lid.0, "path": lpath, "bytes": out.layers.as_ref().map(|d| d.bytes.len())});
         }
         Ok(info)
     }

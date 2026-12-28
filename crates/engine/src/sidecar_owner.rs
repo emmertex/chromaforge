@@ -29,7 +29,7 @@ pub(crate) fn fold(name: &str) -> String {
 /// so those are one too. The one way any code in the engine decides that two paths are one path: the export placer's
 /// taken names ([`crate::export::TakenNames`]), the rename planner's claims and its same-file tests all compare through
 /// it, so a spelling difference (`ß`/`SS`, composed/decomposed, `/` and a backslash) cannot be one name in one place and two in another.
-pub(crate) fn path_key(path: &str) -> String {
+pub fn path_key(path: &str) -> String {
     fold(&if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() })
 }
 

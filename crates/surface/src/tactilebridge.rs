@@ -340,8 +340,15 @@ fn label_of(tag: &str) -> Option<&'static str> {
     })
 }
 
+/// The count of a `<n>Star` / `<n>Stars` key name's end (1 to 5).
+fn stars(rest: &str) -> Option<u32> {
+    let mut chars = rest.chars();
+    let n = chars.next()?.to_digit(10).filter(|n| (1..=5).contains(n))?;
+    matches!(chars.as_str(), "Star" | "Stars").then_some(n)
+}
+
 pub fn map_key(key: &str) -> Mapped {
-    if let Some(n) = key.strip_prefix("Rate").and_then(|r| r.chars().next()).and_then(|d| d.to_digit(10)) {
+    if let Some(n) = key.strip_prefix("Rate").and_then(stars) {
         return cp("photo.rate", json!({"rating": n}));
     }
     if let Some(tag) = key.strip_prefix("ColorTag") {
@@ -354,13 +361,13 @@ pub fn map_key(key: &str) -> Mapped {
     if let Some(tag) = key.strip_prefix("SelectTag") {
         return label_of(tag).map_or(Mapped::Dropped(NO_LABEL), |l| cp("library.selectBy", json!({"label": l})));
     }
-    if let Some(r) = key.strip_prefix("FilterRating") {
-        return match r.chars().next().and_then(|d| d.to_digit(10)) {
-            Some(n) => cp("library.filter", json!({"rating": n, "ratingOp": "atLeast"})),
-            None => cpn("library.filter", json!({"rating": 0, "ratingOp": "exactly"}), "shows unrated photos"),
-        };
+    if key == "FilterRatingNone" {
+        return cpn("library.filter", json!({"rating": 0, "ratingOp": "exactly"}), "shows unrated photos");
     }
-    if let Some(n) = key.strip_prefix("Select").and_then(|r| r.chars().next()).and_then(|d| d.to_digit(10)) {
+    if let Some(n) = key.strip_prefix("FilterRating").and_then(stars) {
+        return cp("library.filter", json!({"rating": n, "ratingOp": "atLeast"}));
+    }
+    if let Some(n) = key.strip_prefix("Select").and_then(stars) {
         return cp("library.selectBy", json!({"rating": n, "ratingOp": "eq"}));
     }
     if let Some(m) = map_mixer(key) {
@@ -490,7 +497,7 @@ pub fn map_key(key: &str) -> Mapped {
         "PickHighlightLevel" | "PickShadowLevel" | "PickCurvePoint" | "PickLumaCurve" | "PickColorCorrection" => {
             Mapped::Dropped("{app}'s targeted adjustment works on the photo with the pointer")
         }
-        "DirectColorEditor" => cn("section.color", "the Color section (Point Color is there)"),
+        "DirectColorEditor" => cn("view.colorMixer", "the Color Mixer (Point Color is a tab there)"),
         "FocusMeterTool" | "PickFocusPoint" => Mapped::Dropped(C1_ONLY),
         "LoupeTool" => cn("view.zoomToggle", "zooms to 100 % and back"),
         "KeystoneTool" => cn("tool.guidedUpright", "Guided Upright"),
@@ -571,7 +578,7 @@ pub fn context_of(tool: &str) -> Option<&'static str> {
         "Crop" => "crop",
         "Draw Mask" | "Erase Mask" => "masking.mask.brush",
         "Draw Healing Mask" => "remove",
-        "Direct Color Editor" => "develop.color",
+        "Direct Color Editor" => "develop.mixer",
         "Import" => "dialog.import",
         "Export" | "Process" => "dialog.export",
         _ => return None,
@@ -606,14 +613,18 @@ impl Report {
     }
 }
 
+// every name is looked up as `camelCase`, else `PascalCase` (see `field`)
 fn num(v: &Value, k: &str) -> Option<f64> {
-    v.get(k).and_then(Value::as_f64).filter(|f| f.is_finite())
+    field(v, k).and_then(Value::as_f64).filter(|f| f.is_finite())
 }
 fn int(v: &Value, k: &str) -> Option<u32> {
-    v.get(k).and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.min(f64::from(u32::MAX)) as u32)
+    num(v, k).filter(|f| *f >= 0.0).map(|f| f.min(f64::from(u32::MAX)) as u32)
 }
 fn boolean(v: &Value, k: &str) -> Option<bool> {
-    v.get(k).and_then(Value::as_bool)
+    field(v, k).and_then(Value::as_bool)
+}
+fn string<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    field(v, k).and_then(Value::as_str)
 }
 fn field<'a>(v: &'a Value, camel: &str) -> Option<&'a Value> {
     v.get(camel).or_else(|| {
@@ -645,10 +656,16 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
         }
         if let Some(x) = boolean(c, "enableEchoSuppression") {
             s.transport.echo_suppression = x;
+            line(&mut r, "Echo suppression", "Editing ▸ Keep the surface's readout steady while turning", "");
         }
         if let Some(x) = int(c, "echoSuppressionMs") {
+            // kept in the file; nothing reads it
             s.transport.echo_suppression_ms = x;
-            line(&mut r, "Echo suppression", "Editing ▸ Keep the surface's readout steady while turning", "");
+            r.dropped.push(ReportLine {
+                from: "Echo suppression time".into(),
+                to: String::new(),
+                note: "{app} holds the readout until the movement is applied; it has no set time".into(),
+            });
         }
         if let Some(Value::Object(profiles)) = field(c, "adjustmentProfiles") {
             for (key, t) in profiles {
@@ -665,6 +682,17 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
                 }
                 .sanitized();
                 if tuning == Tuning::default() {
+                    // the file says the normal feel: a shipped override of the value (Temp's) goes
+                    let says =
+                        ["speedMultiplier", "accelerationMultiplier", "accelerationMin", "accelerationMax"].iter().any(|k| num(t, k).is_some())
+                            || ["fastThresholdMs", "slowThresholdMs"].iter().any(|k| int(t, k).is_some())
+                            || boolean(t, "invertDirection").is_some();
+                    if says
+                        && let Some(Binding::Value { target }) = binding_of(key)
+                        && s.tuning.remove(&target).is_some()
+                    {
+                        r.mapped.push(ReportLine { from, to: format!("Tuning: {target}"), note: "the normal dial feel".into() });
+                    }
                     continue;
                 }
                 let Some(Binding::Value { target }) = binding_of(key) else {
@@ -682,7 +710,7 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
             line(&mut r, "Flush interval", "Editing ▸ Apply movement every", "");
         }
         for k in ["idleReconcileDelayMs", "stateRetentionMs", "periodicValuePollMs", "enableCoalescingDiagnostics"] {
-            if b.get(k).is_some() {
+            if field(b, k).is_some() {
                 r.dropped.push(ReportLine {
                     from: format!("Bridge: {k}"),
                     to: String::new(),
@@ -702,18 +730,23 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
     }
     if let Some(o) = field(&root, "osd") {
         if let Some(x) = boolean(o, "enabled") {
-            s.osd.set_mode(if x { s.osd.mode } else { crate::settings::OsdMode::Off });
+            use crate::settings::OsdMode;
+            if !x {
+                s.osd.set_mode(OsdMode::Off);
+            } else if s.osd.mode == OsdMode::Off {
+                s.osd.set_mode(OsdMode::default());
+            }
         }
         if let Some(x) = num(o, "opacity") {
             s.osd.opacity = x;
         }
-        if let Some(x) = o.get("backgroundColor").and_then(Value::as_str) {
+        if let Some(x) = string(o, "backgroundColor") {
             s.osd.background = hex_color(x, "#202020");
         }
         if let Some(x) = int(o, "displayTimeMs") {
             s.osd.display_ms = x;
         }
-        if let Some(p) = o.get("position").and_then(Value::as_str) {
+        if let Some(p) = string(o, "position") {
             s.osd.position = match p {
                 "DownLow" => OsdPosition::BottomEdge,
                 "Up" => OsdPosition::Top,
@@ -724,10 +757,10 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
         line(&mut r, "On-screen display", "On-Screen Readout", "drawn inside the {app} window");
     }
     if let Some(c) = field(&root, "pluginColors") {
-        if let Some(x) = c.get("backgroundColor").and_then(Value::as_str) {
+        if let Some(x) = string(c, "backgroundColor") {
             s.look.background = hex_color(x, "#000000");
         }
-        if let Some(x) = c.get("foregroundColor").and_then(Value::as_str) {
+        if let Some(x) = string(c, "foregroundColor") {
             s.look.foreground = hex_color(x, "#FFFFFF");
         }
         line(&mut r, "Plugin colours", "Surface ▸ Key background, Key text", "");
@@ -744,7 +777,7 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
             s.transport.gesture_end_ms = x;
         }
         line(&mut r, "Auto Sync", "Editing ▸ Dials change every selected photo", "one undo step per dial gesture");
-        if a.get("copyApplyDelayMs").is_some() {
+        if field(a, "copyApplyDelayMs").is_some() {
             r.dropped.push(ReportLine {
                 from: "Auto Sync: copy-apply delay".into(),
                 to: String::new(),
@@ -763,17 +796,20 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
                 continue;
             };
             let mut bindings = BTreeMap::new();
-            let buttons = field(m, "buttons").and_then(Value::as_array).cloned().unwrap_or_default();
-            for (i, k) in buttons.iter().filter_map(Value::as_str).take(9).enumerate() {
-                if let Some(b) = r.note(format!("{tool}: key {} ({k})", i + 1), k) {
-                    bindings.insert(format!("key.{}", i + 1), b);
-                }
-            }
-            let encoders = field(m, "encoders").and_then(Value::as_array).cloned().unwrap_or_default();
-            let slots = ["roller", "dial", "knob.3", "knob.4"];
-            for (slot, k) in slots.iter().zip(encoders.iter().filter_map(Value::as_str)) {
-                if let Some(b) = r.note(format!("{tool}: {slot} ({k})"), k) {
-                    bindings.insert((*slot).to_string(), b);
+            // a slot's place in the list says which key or dial it is: an empty one keeps its place
+            let list = |name: &str| field(m, name).and_then(Value::as_array).cloned().unwrap_or_default();
+            let buttons = list("buttons").into_iter().enumerate().map(|(i, k)| (format!("key.{}", i.saturating_add(1)), k));
+            let encoders = list("encoders").into_iter().enumerate().map(|(i, k)| {
+                let slot = ["roller", "dial"].get(i).map_or_else(|| format!("dial {}", i.saturating_add(1)), |s| (*s).to_string());
+                (slot, k)
+            });
+            for (slot, k) in buttons.chain(encoders) {
+                let Some(k) = k.as_str() else { continue };
+                let from = format!("{tool}: {slot} ({k})");
+                if crate::devices::find_control(&slot).is_none() {
+                    r.dropped.push(ReportLine { from, to: String::new(), note: "the console has no such control".into() });
+                } else if let Some(b) = r.note(from, k) {
+                    bindings.insert(slot, b);
                 }
             }
             let name = if tool == "default" { "Tool: Default".to_string() } else { format!("Tool: {tool}") };
@@ -803,14 +839,18 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
 }
 
 fn unique_name(s: &SurfaceSettings, base: &str) -> String {
-    let mut name = base.to_string();
-    let mut n = 2;
-    while s.profiles.iter().any(|p| p.name == name) {
-        name = format!("{base} {n}");
-        n += 1;
+    let mut names = crate::profile::UniqueNames::default();
+    for p in &s.profiles {
+        names.claim(&p.name);
     }
-    name
+    names.claim(base)
 }
+
+/// How much of an `.lp5`'s lists is read (a file with more says so in the report).
+const MAX_LP5_MODES: usize = 16;
+const MAX_LP5_WORKSPACES: usize = 16;
+const MAX_LP5_PAGES: usize = 64;
+const MAX_LP5_CONTROLS: usize = 64;
 
 pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
     let info = crate::zip::read_member(bytes, "ProfileInfo.json")?;
@@ -821,28 +861,50 @@ pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
     let mut profile = Profile { name: if name.is_empty() { "Imported".into() } else { name.to_string() }, ..Default::default() };
     let mut report = Report::default();
     let workspaces = root.pointer("/layout/layoutModes").and_then(Value::as_array).cloned().unwrap_or_default();
-    for mode in workspaces.iter().take(16) {
-        for ws in mode.get("workspaces").and_then(Value::as_array).into_iter().flatten().take(16) {
+    // how much is read of each list, and whether any was longer
+    let (mut modes_cut, mut spaces_cut, mut pages_cut, mut controls_cut) = (false, false, false, false);
+    fn first<'a>(list: Option<&'a Vec<Value>>, max: usize, cut: &mut bool) -> impl Iterator<Item = &'a Value> {
+        *cut |= list.is_some_and(|l| l.len() > max);
+        list.into_iter().flatten().take(max)
+    }
+    for mode in first(Some(&workspaces), MAX_LP5_MODES, &mut modes_cut) {
+        for ws in first(mode.get("workspaces").and_then(Value::as_array), MAX_LP5_WORKSPACES, &mut spaces_cut) {
             for (pages_key, rotate) in [("pressPages", false), ("rotatePages", true)] {
-                for page in ws.get(pages_key).and_then(Value::as_array).into_iter().flatten().take(64) {
+                for page in first(ws.get(pages_key).and_then(Value::as_array), MAX_LP5_PAGES, &mut pages_cut) {
                     let pname = page.get("displayName").and_then(Value::as_str).unwrap_or("Page").to_string();
+                    let is_pads = !rotate && device == "Loupedeck71";
                     let mut bindings = BTreeMap::new();
-                    for ctl in page.get("controls").and_then(Value::as_array).into_iter().flatten().take(64) {
-                        let Some(id) = ctl.get("controlId").and_then(Value::as_u64) else { continue };
+                    for ctl in first(page.get("controls").and_then(Value::as_array), MAX_LP5_CONTROLS, &mut controls_cut) {
                         let action = ctl.get(if rotate { "rotateAction" } else { "pressAction" }).and_then(Value::as_str).unwrap_or("");
-                        let Some(key) = action.rsplit("___").next().filter(|k| !k.is_empty() && *k != action) else { continue };
+                        if action.is_empty() {
+                            continue;
+                        }
+                        let dropped = |report: &mut Report, what: String, note: &str| {
+                            report.dropped.push(ReportLine { from: what, to: String::new(), note: note.to_string() });
+                        };
+                        let (Some(id), Some(key)) =
+                            (ctl.get("controlId").and_then(Value::as_u64), action.rsplit("___").next().filter(|k| !k.is_empty() && *k != action))
+                        else {
+                            dropped(&mut report, format!("{pname}: {action}"), "not an action that can be brought over");
+                            continue;
+                        };
+                        let number = id.saturating_add(1);
                         let slot = match (rotate, device, id) {
                             (true, _, 0) => "roller".to_string(),
                             (true, _, 1) => "dial".to_string(),
-                            (true, _, n) => format!("knob.{}", n + 1),
-                            (false, "Loupedeck71", n) => format!("pad.{}", n + 1),
-                            (false, _, n) => format!("key.{}", n + 1),
+                            (true, _, _) => format!("dial {number}"),
+                            (false, "Loupedeck71", _) => format!("pad.{number}"),
+                            (false, _, _) => format!("key.{number}"),
                         };
-                        if let Some(b) = report.note(format!("{pname}: {slot} ({key})"), key) {
+                        let from = format!("{pname}: {slot} ({key})");
+                        if crate::devices::find_control(&slot).is_none() {
+                            dropped(&mut report, from, "the console has no such control");
+                        } else if bindings.contains_key(&slot) || (is_pads && profile.base.contains_key(&slot)) {
+                            dropped(&mut report, from, "an earlier one already uses this button or dial");
+                        } else if let Some(b) = report.note(from, key) {
                             bindings.insert(slot, b);
                         }
                     }
-                    let is_pads = !rotate && device == "Loupedeck71";
                     if is_pads {
                         profile.base.extend(bindings);
                     } else {
@@ -851,6 +913,16 @@ pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
                     }
                 }
             }
+        }
+    }
+    for (cut, what, max) in [
+        (modes_cut, "Layout modes", MAX_LP5_MODES),
+        (spaces_cut, "Workspaces", MAX_LP5_WORKSPACES),
+        (pages_cut, "Pages", MAX_LP5_PAGES),
+        (controls_cut, "Controls on a page", MAX_LP5_CONTROLS),
+    ] {
+        if cut {
+            report.dropped.push(ReportLine { from: what.into(), to: String::new(), note: format!("only the first {max} are read") });
         }
     }
     if profile.pages.is_empty() && profile.base.is_empty() {
@@ -995,5 +1067,131 @@ mod tests {
         );
         assert!(import_lp5(b"not a zip").is_err());
         assert!(import_lp5(&make_zip(&[("ProfileInfo.json", b"{\"layout\": 5}", false)])).is_err());
+    }
+
+    #[test]
+    fn a_pascal_case_settings_file_is_read_all_the_way_down() {
+        let tb = r##"{
+          "Bridge": {"FlushIntervalMs": 20},
+          "Controls": {"GlobalSpeedMultiplier": 1.5, "InvertDirection": true,
+            "AdjustmentProfiles": {"Exposure": {"SpeedMultiplier": 0.5, "FastThresholdMs": 30}}},
+          "Hardware": {"EnableLedIndicator": false},
+          "Osd": {"Opacity": 0.6, "Position": "Up", "DisplayTimeMs": 1800, "BackgroundColor": "#303030"},
+          "PluginColors": {"ForegroundColor": "ff7800"},
+          "ToolSwitching": {"Enabled": false},
+          "AutoSync": {"Enabled": true, "IdleTimeoutMs": 1500}
+        }"##;
+        let mut s = SurfaceSettings::default();
+        import_settings(&mut s, tb).unwrap();
+        assert_eq!((s.transport.flush_ms, s.motion.speed, s.motion.invert), (20, 1.5, true));
+        assert_eq!((s.tuning["light.exposure"].speed, s.tuning["light.exposure"].fast_ms), (0.5, 30));
+        assert!(!s.look.show_values);
+        assert_eq!((s.osd.opacity, s.osd.position, s.osd.display_ms, s.osd.background.as_str()), (0.6, OsdPosition::Top, 1800, "#303030"));
+        assert_eq!(s.look.foreground, "#FF7800");
+        assert!(!s.follow_context && s.apply_to_selected);
+        assert_eq!(s.transport.gesture_end_ms, 1500);
+    }
+
+    fn contexts(default: Value) -> (SurfaceSettings, Report) {
+        let mut s = SurfaceSettings::default();
+        let r = import_settings(&mut s, &json!({"toolContext": {"contexts": {"default": default}}}).to_string()).unwrap();
+        (s, r)
+    }
+
+    #[test]
+    fn an_empty_slot_keeps_the_later_keys_and_dials_in_place() {
+        let (s, _) = contexts(json!({"buttons": [null, "Undo", 7, "Redo"], "encoders": [null, "Kelvin"]}));
+        let page = s.active_profile().unwrap().page("Tool: Default").unwrap();
+        assert_eq!(page.bindings.keys().collect::<Vec<_>>(), ["dial", "key.2", "key.4"]);
+    }
+
+    #[test]
+    fn controls_the_console_does_not_have_are_reported_not_mapped() {
+        let (s, r) = contexts(json!({"encoders": ["Exposure", "Kelvin", "Tint", "Contrast"]}));
+        let page = s.active_profile().unwrap().page("Tool: Default").unwrap();
+        assert_eq!(page.bindings.keys().collect::<Vec<_>>(), ["dial", "roller"]);
+        assert_eq!((r.mapped.len(), r.dropped.len()), (2, 2), "{r:?}");
+        // the same from a profile file, also with a control number at the end of the range
+        let control = |id: u64| json!({"controlId": id, "pressAction": "a___Undo", "rotateAction": "a___Exposure"});
+        let ids = json!([control(2), control(u64::MAX), control(9)]);
+        for device in ["Loupedeck70", "Loupedeck71"] {
+            let file = lp5(device, json!([{"displayName": "P", "controls": ids}]), json!([{"displayName": "R", "controls": ids}]));
+            let (p, r) = import_lp5(&file).unwrap();
+            for c in p.base.keys().chain(p.pages.iter().flat_map(|pg| pg.bindings.keys())) {
+                assert!(crate::devices::find_control(c).is_some(), "{device}: {c}");
+            }
+            assert!(r.dropped.len() >= 3, "{device}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_profile_file_leaves_out_is_reported() {
+        let page = |name: &str, action: &str| json!({"displayName": name, "controls": [{"controlId": 0, "pressAction": action}]});
+        // an action that names no key
+        let (_, r) = import_lp5(&lp5("Loupedeck70", json!([page("A", "a___Undo"), page("B", "SomethingElse")]), json!([]))).unwrap();
+        assert_eq!(r.dropped.len(), 1, "{r:?}");
+        // more pages than are read
+        let many: Vec<Value> = (0..70).map(|i| page(&format!("P{i}"), "a___Undo")).collect();
+        let (p, r) = import_lp5(&lp5("Loupedeck70", json!(many), json!([]))).unwrap();
+        assert_eq!(p.pages.len(), 64);
+        assert!(r.dropped.iter().any(|l| l.note.contains("64")), "{r:?}");
+        // two pages of pad buttons: the first keeps them, and the second is not said to be mapped
+        let (p, r) = import_lp5(&lp5("Loupedeck71", json!([page("A", "a___Undo"), page("B", "a___Redo")]), json!([]))).unwrap();
+        assert_eq!(p.base["pad.1"], Binding::command("edit.undo"));
+        assert_eq!((r.mapped.len(), r.dropped.len()), (1, 1), "{r:?}");
+    }
+
+    #[test]
+    fn rating_keys_are_read_whole() {
+        for bad in ["Rate9Stars", "Rate3Banana", "Rate0Stars", "Select7Stars", "Select2Things", "FilterRatingBanana", "FilterRating3x"] {
+            assert!(matches!(map_key(bad), Mapped::Dropped(_)), "{bad} -> {:?}", map_key(bad));
+        }
+        for good in ["Rate1Star", "Rate5Stars", "Select1Star", "FilterRatingNone", "FilterRating2Stars"] {
+            assert!(matches!(map_key(good), Mapped::To(..)), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_default_feel_in_the_file_replaces_the_shipped_override() {
+        let mut s = SurfaceSettings::default();
+        assert!(s.tuning.contains_key("wb.temp"), "shipped with its own feel");
+        let r = import_settings(&mut s, r#"{"controls": {"adjustmentProfiles": {"Kelvin": {"speedMultiplier": 1}}}}"#).unwrap();
+        assert_eq!(s.tuning_of("wb.temp"), Tuning::default());
+        assert_eq!(r.mapped.len(), 1, "{r:?}");
+    }
+
+    #[test]
+    fn an_on_screen_display_turned_on_shows() {
+        let mut s = SurfaceSettings::default();
+        s.osd.set_mode(crate::settings::OsdMode::Off);
+        import_settings(&mut s, r#"{"osd": {"enabled": true}}"#).unwrap();
+        assert_ne!(s.osd.mode, crate::settings::OsdMode::Off);
+    }
+
+    #[test]
+    fn a_setting_nothing_uses_is_not_reported_as_brought_over() {
+        let mut s = SurfaceSettings::default();
+        let r = import_settings(&mut s, r#"{"controls": {"enableEchoSuppression": false, "echoSuppressionMs": 150}}"#).unwrap();
+        assert!(!s.transport.echo_suppression);
+        assert_eq!(r.mapped.len(), 1, "{r:?}");
+        assert!(r.dropped.iter().any(|l| l.from.contains("Echo")), "{r:?}");
+    }
+
+    #[test]
+    fn the_colour_editor_keys_open_the_colour_mixer() {
+        // not `section.color`, which folds Basic away when it is open
+        assert_eq!(binding_of("DirectColorEditor"), Some(Binding::command("view.colorMixer")));
+        assert_eq!(context_of("Direct Color Editor"), Some("develop.mixer"));
+        for p in crate::defaults::profiles() {
+            for b in p.pages.iter().flat_map(|pg| pg.bindings.values()).chain(p.base.values()) {
+                assert_ne!(b, &Binding::command("section.color"), "{}", p.name);
+            }
+        }
+        // keys saved before keep their label and icon
+        for command in ["view.colorMixer", "section.color"] {
+            let b = Binding::command(command);
+            assert_eq!(crate::icons::command_label(command, &Value::Null), "Color", "{command}");
+            assert!(crate::icons::icon_for(&b).is_some(), "{command}");
+        }
     }
 }

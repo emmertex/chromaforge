@@ -13,6 +13,8 @@ fn raw(s: &mut Session, name: &str, serial: &str) -> PhotoId {
     p.meta.camera = "Sony ILCE-9".into();
     p.meta.camera_model = "ILCE-9".into();
     p.meta.camera_serial = serial.into();
+    // (its file was read: without a serial number its name says which body it is)
+    p.content_hash = serial.is_empty().then(|| format!("hash {}", id.0));
     s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
     id
 }

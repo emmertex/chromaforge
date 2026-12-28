@@ -26,7 +26,11 @@ Fixes #
 
 <!-- What you ran and saw, including the test that failed without this change. -->
 
-Manual: <!-- the pages updated, or "none, no user-visible change" -->
+User Manual: <!-- the pages updated, or "none, no user-visible change" -->
+
+Second reader: <!-- what docs/review-prompt.md found and what you did, or "skipped: translation / one-line fix" -->
+
+Release note: <!-- the entry added in docs/changelog/unreleased/, or "none, no user-visible change" -->
 
 ## Screenshots
 

@@ -236,7 +236,7 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
     (3.0 * DIALOG_W).min(room).max(1.0)
 }
 
-/// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
+/// Help ▸ What's New: the entries not released yet and the newest releases' changelogs, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
@@ -253,6 +253,8 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::ConfirmDeleteSources { .. }
         | Dialog::SamModel { .. }
         | Dialog::LightroomCatalog { .. }
+        | Dialog::LightroomQuestion { .. }
+        | Dialog::LightroomStopped { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::GenfillConsent { .. }
         | Dialog::StopWaiting { .. }
@@ -414,6 +416,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::Import { .. } => "Import Photos",
         Dialog::LightroomResult { capture_one: true, .. } => "Capture One Catalog Import",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
+        Dialog::LightroomQuestion { question, .. } => crate::lightroom_ask::title(question),
+        Dialog::LightroomStopped { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
         Dialog::RenamePerson { .. } => "Rename Person",
@@ -553,7 +557,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::WhatsNew => whats_new_width(screen.width()),
             Dialog::FaceModel { .. } => 460.0,
             Dialog::LightroomCatalog { .. } => 440.0,
-            Dialog::LightroomDestination { .. } => 480.0,
+            Dialog::LightroomDestination { .. } | Dialog::LightroomQuestion { .. } | Dialog::LightroomStopped { .. } => 480.0,
             Dialog::ManageEffects { .. } => 560.0,
             Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => crate::panels::presets_manager::DEFAULT_W,
             // (the preset column beside a form: its label column, then the controls)
@@ -1434,6 +1438,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                     }
                 }
+                d @ Dialog::LightroomQuestion { .. } => {
+                    if let Some(answered) = crate::lightroom_ask::body(app, ui, d) {
+                        if let Err(e) = answered {
+                            app.toast_error(ui.ctx(), e);
+                        }
+                        close = true;
+                    }
+                }
+                Dialog::LightroomStopped { summary, details, .. } => crate::lightroom_ask::stopped_body(ui, summary, details),
                 Dialog::DngValidation { summary, damaged, unverifiable } => {
                     ui.label(summary.as_str());
                     // (in a window whose height is the user's, the dialog scrolls instead)
@@ -2556,7 +2569,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 // a model file the app cannot use has nothing to confirm, nor has a dialog that
                 // only shows something (one Close, no Cancel / OK)
                 let unusable_model = matches!(&dlg, Dialog::DenoiseModel { info, .. } | Dialog::FaceModel { info, .. } if info["kind"] == "unsupported");
-                let informational = unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. }) || only_shows(&dlg);
+                let informational = unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. } | Dialog::LightroomStopped { goes_on: None, .. }) || only_shows(&dlg);
                 let sam = &app.session.segmenter;
                 let (sam_installed, sam_running, sam_failed) = (sam.installed(), sam.download_status().running, sam.download_status().error.is_some());
                 // no download location in this build: nothing to offer but the manual install
@@ -2566,7 +2579,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none() => "Close",
-                    Dialog::LightroomResult { .. } => "Close",
+                    Dialog::LightroomResult { .. } | Dialog::LightroomStopped { .. } => "Close",
+                    Dialog::LightroomQuestion { question, .. } => crate::lightroom_ask::cancel_label(question),
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
                     _ => "Cancel",
@@ -2585,6 +2599,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         // (the dialog it opens takes this one's place)
                         return;
                     }
+                }
+                if matches!(&dlg, Dialog::LightroomStopped { goes_on: Some(_), rejected: Some(_), .. })
+                    && crate::button::Button::new("Leave Out All Such Records").widget("button:lightroomLeaveOutAll").show(ui).clicked()
+                {
+                    if let Err(e) = crate::lightroom_ask::go_on(app, &dlg, true) {
+                        app.toast_error(ui.ctx(), e);
+                    }
+                    close = true;
                 }
                 let add_label;
                 let ok = match &dlg {
@@ -2606,6 +2628,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         add_label.as_str()
                     }
                     Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
+                    Dialog::LightroomQuestion { question, command, .. } => crate::lightroom_ask::ok_label(question, command),
+                    Dialog::LightroomStopped { goes_on: Some(_), rejected: Some(_), .. } => "Leave It Out and Continue",
+                    Dialog::LightroomStopped { goes_on: Some(_), .. } => "Continue",
                     Dialog::ContactSheet { .. } => "Choose PDF…",
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
@@ -2720,6 +2745,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             &dlg,
                             Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
                         )
+                            && !matches!(&dlg, Dialog::LightroomQuestion { question, counting, .. } if !crate::lightroom_ask::can_confirm(question, *counting))
                             // smart-album rules that can't mean anything wait to be fixed
                             && !matches!(&dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).is_empty())
                             // a camera profile waits for its chart photos and their corners
@@ -2856,7 +2882,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if confirm {
         match confirm_dialog(app, &dlg) {
             // a job that fails after the yes says why (the question itself is answered)
-            Err(e) if matches!(dlg, Dialog::PrintReview { .. } | Dialog::JobRefusal { .. }) => {
+            Err(e)
+                if matches!(
+                    dlg,
+                    Dialog::PrintReview { .. } | Dialog::JobRefusal { .. } | Dialog::LightroomQuestion { .. } | Dialog::LightroomStopped { .. }
+                ) =>
+            {
                 app.toast_error(ctx, e);
                 close = true;
             }
@@ -3812,6 +3843,8 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             app.run(&command, params)
         }
+        d @ Dialog::LightroomQuestion { .. } => crate::lightroom_ask::confirm(app, d),
+        d @ Dialog::LightroomStopped { .. } => crate::lightroom_ask::go_on(app, d, false),
         Dialog::PrintReview { review } => {
             let Some((command, mut params)) = app.pending_job.take() else { return Ok(serde_json::Value::Null) };
             if let Some(o) = params.as_object_mut() {
@@ -6508,6 +6541,10 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         | Dialog::StopWaiting { .. }
         | Dialog::VignettingCreateAnyway { .. }
         | Dialog::VignettingReplace { .. } => ConfirmStyle::Plain,
+        // (taking an import back removes photos)
+        Dialog::LightroomQuestion { question, .. } if matches!(**question, lcc_engine::import_question::ImportQuestion::Discard { .. }) => {
+            ConfirmStyle::Plain
+        }
         Dialog::FaceMaintenance { mode, .. } if mode == "reset" => ConfirmStyle::Plain,
         _ if only_shows(dlg) => ConfirmStyle::Plain,
         _ => ConfirmStyle::Primary,

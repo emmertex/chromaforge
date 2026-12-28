@@ -210,6 +210,8 @@ a window whose size is kept *across restarts* keeps its place as long.
 | `dialogs.rs`: aiModels | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: lightroomCatalog | question | no | 440 | – | – | the middle | while open | yes |
 | `dialogs.rs`: lightroomDestination | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
+| `dialogs.rs`: lightroomQuestion | question | no | 480 | – | – | the middle | while open | yes |
+| `dialogs.rs`: lightroomStopped | question | no | 480 | – | – | the middle | while open | yes |
 | `dialogs.rs`: saveEffect | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: manageEffects | content | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |

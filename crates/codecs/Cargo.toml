@@ -32,9 +32,10 @@ image-webp = { workspace = true }
 exr = { workspace = true }
 moxcms = { workspace = true }
 jxl-oxide = { workspace = true, optional = true }
+# ICC profile names are tidied on every target, the web included
+lcc-meta = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-lcc-meta = { workspace = true }
 # AVIF decode: clean-room pure-Rust AV1 decoder (no unsafe), the same pin as lcc-video. Native
 # only: it indexes its buffers directly, and on wasm32 (panic = abort) a malformed file could
 # take the page down instead of becoming an error, so the web build refuses AVIF.

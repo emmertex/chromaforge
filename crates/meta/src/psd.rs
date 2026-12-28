@@ -30,11 +30,18 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// What can be read: a packet that isn't UTF-8 is left out on its own.
 pub(crate) fn embedded(bytes: &[u8]) -> Embedded {
-    parse(bytes).unwrap_or_default()
+    read(bytes).map(|(embedded, _)| embedded).unwrap_or_default()
 }
 
+/// The blocks only if all of them could be read, for callers that must not miss one.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
+    read(bytes).filter(|&(_, whole)| whole).map(|(embedded, _)| embedded)
+}
+
+/// The blocks, and whether every one present is among them.
+fn read(bytes: &[u8]) -> Option<(Embedded, bool)> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.take(4)? != b"8BPS" || !matches!(reader.u16()?, 1 | 2) {
         return None;
@@ -48,7 +55,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
     parse_resources(resources)
 }
 
-fn parse_resources(bytes: &[u8]) -> Option<Embedded> {
+fn parse_resources(bytes: &[u8]) -> Option<(Embedded, bool)> {
     let mut reader = Reader { bytes, offset: 0 };
     let (mut exif, mut xmp) = (None, None);
     while reader.offset < bytes.len() {
@@ -69,16 +76,18 @@ fn parse_resources(bytes: &[u8]) -> Option<Embedded> {
             1058 if exif.is_some() => return None,
             1058 => exif = Some(data),
             1060 if xmp.is_some() => return None,
-            1060 => xmp = Some(std::str::from_utf8(data).ok()?),
+            1060 => xmp = Some(std::str::from_utf8(data)),
             _ => {}
         }
     }
 
-    Some(Embedded {
+    let whole = !matches!(xmp, Some(Err(_)));
+    let embedded = Embedded {
         exif: exif.map(crate::strip_exif_header).map(<[u8]>::to_vec),
-        xmp: xmp.map(|text| text.trim_end_matches('\0').to_string()),
+        xmp: xmp.and_then(Result::ok).map(|text| text.trim_end_matches('\0').to_string()),
         ..Default::default()
-    })
+    };
+    Some((embedded, whole))
 }
 
 #[cfg(test)]
@@ -227,6 +236,23 @@ mod tests {
             assert!(matches!(crate::try_extract(&file), Err(crate::ExtractError::MalformedPsd)));
             assert_eq!(embedded(&file), Embedded::default());
             assert_eq!(crate::extract(&file), Metadata::default());
+        }
+    }
+
+    /// A packet that isn't UTF-8 costs only itself: best-effort reading keeps the EXIF block beside it,
+    /// and `try_extract` still says the file can't be read whole.
+    #[test]
+    fn invalid_utf8_psd_xmp_does_not_discard_the_exif_resource() {
+        let exif = crate::write_exif(&dated_metadata()).unwrap();
+        for resources in [
+            [resource(1058, b"", &exif), resource(1060, b"", &[0xff, 0xfe])].concat(),
+            [resource(1060, b"", &[0xff, 0xfe]), resource(1058, b"", &exif)].concat(),
+        ] {
+            let file = image(1, &[], &resources);
+            assert_eq!(embedded(&file).xmp, None);
+            assert_eq!(crate::extract(&file).capture_time, dated_metadata().capture_time);
+            assert_eq!(crate::extract(&file).gps, dated_metadata().gps);
+            assert!(matches!(crate::try_extract(&file), Err(crate::ExtractError::MalformedPsd)));
         }
     }
 

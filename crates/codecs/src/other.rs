@@ -17,9 +17,7 @@ pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
         Format::Bmp => image::codecs::bmp::BmpDecoder::new(cursor).map_err(err)?.dimensions(),
         _ => return Err(Error::Unsupported(format, "not handled by this decoder")),
     };
-    if w == 0 || h == 0 {
-        return Err(Error::Malformed(format, "zero dimension".into()));
-    }
+    check_size(format, w.into(), h.into(), &DecodeOptions::default())?;
     check_fillable(format, bytes, w, h)?;
     if u64::from(w).saturating_mul(u64::from(h)) <= HEADER_DECODE_MAX_PIXELS {
         let d = decode(bytes, format, &DecodeOptions::fit(64, 64))?;
@@ -374,6 +372,24 @@ mod tests {
             let r = crate::decode(&bytes, DecodeOptions::default());
             assert!(matches!(r, Err(Error::Malformed(..)) | Err(Error::TooLarge(..))), "{r:?}");
         }
+    }
+
+    /// A canvas over the pixel limit is refused by the probe as it is by the decode, however well its data fills it.
+    #[test]
+    fn the_header_probe_holds_the_pixel_limit() {
+        let (w, h) = (30_000u32, 20_000u32);
+        let mut bmp = b"BM".to_vec();
+        bmp.extend([0; 8]);
+        bmp.extend(62u32.to_le_bytes());
+        bmp.extend(40u32.to_le_bytes());
+        bmp.extend(w.to_le_bytes());
+        bmp.extend(h.to_le_bytes());
+        bmp.extend([1, 0, 1, 0]);
+        bmp.extend([0; 24]);
+        bmp.extend([0, 0, 0, 0, 255, 255, 255, 0]);
+        bmp.resize(62 + 3752 * h as usize, 0);
+        assert!(matches!(crate::decode(&bmp, DecodeOptions::default()), Err(Error::TooLarge(..))));
+        assert!(matches!(crate::read_header(&bmp), Err(Error::TooLarge(..))));
     }
 
     /// A GIF whose blocks can't be walked to a first frame (here a comment that runs to the end of the

@@ -61,6 +61,16 @@ enum Located {
     Unreadable,
 }
 
+/// Where a Fujifilm RAF's header says its embedded JPEG is: `(offset, length)`, the big-endian u32s at byte 84. `None`
+/// when the header is cut short or names no JPEG. The length may run past the file's end: readers take what is there.
+pub(crate) fn raf_jpeg_window(head: &[u8]) -> Option<(u64, u64)> {
+    let be = |at: usize| {
+        let word = head.get(at..at.checked_add(4)?)?;
+        Some(u64::from(u32::from_be_bytes(<[u8; 4]>::try_from(word).ok()?)))
+    };
+    Some((be(84)?, be(88)?)).filter(|&(offset, _)| offset > 0)
+}
+
 /// The one container sniff: which file type `bytes` is, and its blocks. [`embedded`] and [`try_positions_embedded`] both
 /// read it, so a file type is recognised in one place and what a reader gives up on is said once.
 fn locate(bytes: &[u8]) -> Located {
@@ -68,13 +78,14 @@ fn locate(bytes: &[u8]) -> Located {
         return Located::NoExif;
     }
     if bytes.starts_with(b"FUJIFILMCCD-RAW") {
-        // Fujifilm RAF: metadata lives in the embedded JPEG whose (offset, length) are big-endian u32s at byte 84
-        let be = |i: usize| bytes.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize);
-        return match (be(84), be(88)) {
-            (Some(o), Some(l)) if o > 0 => match bytes.get(o..o.saturating_add(l).min(bytes.len())) {
-                Some(jpeg) if jpeg.starts_with(&[0xff, 0xd8]) => Located::Found(jpeg_segments(jpeg)),
-                _ => Located::Unreadable,
-            },
+        // Fujifilm RAF: metadata lives in the embedded JPEG
+        let jpeg = raf_jpeg_window(bytes).and_then(|(offset, length)| {
+            let offset = usize::try_from(offset).ok()?;
+            let end = offset.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)).min(bytes.len());
+            bytes.get(offset..end)
+        });
+        return match jpeg {
+            Some(jpeg) if jpeg.starts_with(&[0xff, 0xd8]) => Located::Found(jpeg_segments(jpeg)),
             _ => Located::Unreadable,
         };
     }

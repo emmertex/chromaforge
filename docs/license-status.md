@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-12-16 (post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
+Snapshot: 2026-12-26 (translation catalogs merged; post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
 
 ## Rules
 
@@ -22,7 +22,7 @@ All workspace crates are `GPL-3.0-or-later` unless listed in the dual-licence ta
 
 - **Apps (GPL-only):** `lcc-android`, `lcc-app`, `lcc-cli`, `lcc-cli-launcher`, `lcc-web`
 - **Tooling (GPL-only):** `xtask`
-- **Core crates (package-level GPL-only):** `lcc-actions`, `lcc-android-host`, `lcc-audio-out`, `lcc-book`, `lcc-brand`, `lcc-camdb`, `lcc-catalog`, `lcc-classic-slideshow`, `lcc-codecs`, `lcc-color`, `lcc-colourfit`, `lcc-credentials`, `lcc-denoise`, `lcc-denoise-core`, `lcc-develop`, `lcc-diag`, `lcc-engine`, `lcc-faces`, `lcc-fidelity`, `lcc-filters`, `lcc-firstclick`, `lcc-fuzzkit`, `lcc-genfill`, `lcc-geo`, `lcc-geom`, `lcc-gpu`, `lcc-gpumem`, `lcc-hash`, `lcc-hdrmeta`, `lcc-heif`, `lcc-immich`, `lcc-inpaint`, `lcc-layout`, `lcc-lensdb`, `lcc-mcp`, `lcc-merge`, `lcc-meta`, `lcc-ml`, `lcc-net`, `lcc-notes`, `lcc-onnxrt`, `lcc-opendocs`, `lcc-pdf`, `lcc-peer`, `lcc-pipeline`, `lcc-plugins`, `lcc-preview`, `lcc-print`, `lcc-psd`, `lcc-publish`, `lcc-raster`, `lcc-raw`, `lcc-readcap`, `lcc-scenes`, `lcc-surface`, `lcc-sync`, `lcc-sysmem`, `lcc-testkit`, `lcc-tether`, `lcc-text`, `lcc-tiff`, `lcc-ui-egui`, `lcc-updater`, `lcc-video`, `lcc-video-export`, `lcc-watch`, `lcc-webgallery`, `lcc-winjob`, `lcc-winmsi`, `lcc-winspool`, `lcc-zipread`
+- **Core crates (package-level GPL-only):** `lcc-actions`, `lcc-android-host`, `lcc-audio-out`, `lcc-book`, `lcc-brand`, `lcc-camdb`, `lcc-catalog`, `lcc-classic-slideshow`, `lcc-codecs`, `lcc-color`, `lcc-colourfit`, `lcc-credentials`, `lcc-denoise`, `lcc-denoise-core`, `lcc-develop`, `lcc-diag`, `lcc-engine`, `lcc-faces`, `lcc-fidelity`, `lcc-filters`, `lcc-firstclick`, `lcc-fuzzkit`, `lcc-genfill`, `lcc-geo`, `lcc-geom`, `lcc-gpu`, `lcc-gpumem`, `lcc-hash`, `lcc-hdrmeta`, `lcc-heif`, `lcc-immich`, `lcc-inpaint`, `lcc-layout`, `lcc-lensdb`, `lcc-mcp`, `lcc-merge`, `lcc-meta`, `lcc-ml`, `lcc-net`, `lcc-notes`, `lcc-onnxrt`, `lcc-opendocs`, `lcc-pdf`, `lcc-peer`, `lcc-pipeline`, `lcc-pluginkit`, `lcc-plugins`, `lcc-preview`, `lcc-print`, `lcc-psd`, `lcc-publish`, `lcc-raster`, `lcc-raw`, `lcc-readcap`, `lcc-scenes`, `lcc-surface`, `lcc-sync`, `lcc-sysmem`, `lcc-testkit`, `lcc-tether`, `lcc-text`, `lcc-tiff`, `lcc-ui-egui`, `lcc-updater`, `lcc-video`, `lcc-video-export`, `lcc-watch`, `lcc-webgallery`, `lcc-winjob`, `lcc-winmsi`, `lcc-winspool`, `lcc-zipread`
 
 ### Crates with adopted licence options
 
@@ -52,7 +52,7 @@ All workspace crates are `GPL-3.0-or-later` unless listed in the dual-licence ta
 | `crates/raw/src/highlight/opposed.rs`, `laplacian.rs` | GPL-3.0-or-later (darktable) | `lcc-raw` GPL-only | Compatible |
 | `crates/raw/src/demosaic/rcd.rs` | GPL-3.0-or-later (RawTherapee) | `lcc-raw` GPL-only | Compatible |
 | `crates/pipeline/src/tone_eq.rs` | GPL-3.0-or-later (darktable) | `lcc-pipeline` GPL-only | Compatible |
-| `crates/ui-egui/locales/*` | MIT or Apache-2.0 (contributor translations) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch, in `assets/ATTRIBUTION.md` |
+| `crates/ui-egui/locales/*` | Mixed: original translations MIT or Apache-2.0; messages merged from `locales/fork/` as contributed (MIT or GPL-3.0-or-later, by date); new ones GPL-3.0-or-later; each file as a whole GPL-3.0-or-later | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch, in `assets/ATTRIBUTION.md` |
 | `crates/ui-egui/src/icons.rs` (Lucide subset) | ISC (Lucide; portions Feather/MIT) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/ui-egui/src/eyedropper.rs` | MIT (OneSlips) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/pipeline/src/mask_space.rs` | Unstated (OneSlips' MIT fork design; see `NOTICE`) | `lcc-pipeline` GPL-only | **Ambiguous:** no file licence; maintainer decision needed (project vs MIT port) |

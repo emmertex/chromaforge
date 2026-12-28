@@ -2008,6 +2008,13 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
     Ok((packets.with_gps.clone(), false, Some(b)))
 }
 
+/// What refuses an operation while a sidecar write to `folder` has not returned.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_writing(folder: Option<PathBuf>) -> EngineError {
+    let folder = folder.map_or_else(|| "the photos' folder".to_string(), |f| f.display().to_string());
+    EngineError::Other(format!("XMP writes to {folder} are still running; try again in a moment"))
+}
+
 /// Make a background sidecar write ([`crate::sidecar_writer`]): the packet merged into an existing one and written
 /// atomically. `own` is the sidecar this writer's last write for the photo left. A sidecar another app changed since
 /// the library was last in step with it ([`crate::sidecar_writer::Job::expect`]) is left as it is (issue #1589).
@@ -2163,6 +2170,12 @@ fn held_until_read(p: &Photo) -> bool {
     !p.local && p.xmp.is_none() && crate::cmd::read_originals::is_unread(p)
 }
 
+/// Whether automatic writing writes a sidecar for `p`: a master with a file, in the library (`browsed_too`: or only
+/// browsed), and not waiting for its original to be read. The one rule for both ways of writing.
+fn auto_writable(p: &Photo, browsed_too: bool) -> bool {
+    file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local) && !held_until_read(p)
+}
+
 pub(crate) fn file_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
@@ -2257,7 +2270,10 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
 /// original. Reads files: call it off the thread that owns the library.
 pub(crate) fn read_beside(original: &str, naming: SidecarNaming, info: &crate::media::ProbeInfo) -> Option<(SidecarStat, Option<SidecarData>)> {
     let found = find_sidecar(original, naming)?;
-    let stat = stat_file(&found)?;
+    let Some(stat) = stat_file(&found) else {
+        log::warn!("read originals: {}: the sidecar could not be looked at; it is not compared", found.display());
+        return None;
+    };
     let data = match read_packet_at(original, info.kind, Some(found.clone())) {
         Some((packet, from)) => {
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
@@ -3031,6 +3047,9 @@ impl Session {
 
     /// [`Session::auto_write_sidecars`] for photos changed outside ops (plug-in fields).
     pub(crate) fn auto_write_sidecars_of(&mut self, ids: Vec<PhotoId>) {
+        // (a file with a stuck write gets no other until that one has ended)
+        #[cfg(not(target_arch = "wasm32"))]
+        let ids = self.hold_back_stuck_sidecars(ids);
         if ids.is_empty() {
             return;
         }
@@ -3041,12 +3060,9 @@ impl Session {
         if self.sidecar_writer.is_some() && self.no_sidecar_repairs() {
             let stamp = (self.clock)();
             for id in ids {
-                let Some(p) = self.catalog.photo(id).filter(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) else {
+                let Some(p) = self.catalog.photo(id).filter(|p| auto_writable(p, browsed_too)) else {
                     continue;
                 };
-                if held_until_read(p) {
-                    continue;
-                }
                 // a conflict already marked waits for the person to settle it (Read or Save Metadata)
                 if p.xmp.is_some_and(|x| x.disagrees) {
                     log::warn!("auto-write XMP: photo {} has a metadata conflict; its sidecar is left as it is", id.0);
@@ -3091,11 +3107,7 @@ impl Session {
             return;
         }
         for id in ids {
-            if self
-                .catalog
-                .photo(id)
-                .is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local) && !held_until_read(p))
-            {
+            if self.catalog.photo(id).is_some_and(|p| auto_writable(p, browsed_too)) {
                 // a failure is kept for a retry once the file is reachable: a network share that dropped out mustn't
                 // leave the sidecar silently behind the edit
                 if let Err(e) = self.auto_save_sidecar(id, &owners) {
@@ -3239,12 +3251,21 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(w) = &self.sidecar_writer else { return 0 };
-            let done = w.take_done();
-            self.take_in_sidecar_results(done)
+            self.release_stuck_sidecars();
+            self.take_in_finished_sidecars()
         }
         #[cfg(target_arch = "wasm32")]
         0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_in_finished_sidecars(&mut self) -> usize {
+        if self.catalog.is_suspect() {
+            return 0;
+        }
+        let Some(w) = &self.sidecar_writer else { return 0 };
+        let done = w.take_done();
+        self.take_in_sidecar_results(done)
     }
 
     /// What finished background writes mean for the library ([`Self::poll_sidecar_writes`]). Returns how many were
@@ -3292,16 +3313,30 @@ impl Session {
 
     /// [`Self::flush_sidecar_writes`] for a file operation the queued writes could race (a photo's file moving, a
     /// sidecar read or saved on request, a change of the sidecar preferences): a write still stuck after the wait (a
-    /// network share that stopped answering) fails it, so nothing lands at an old path.
+    /// network share that stopped answering), or set aside at a tear and not ended, fails it, so nothing lands at an old
+    /// path or under an older write.
     pub(crate) fn settle_sidecar_writes(&mut self) -> Result<()> {
+        self.settle_queued_sidecar_writes()?;
+        // (a write set aside at a tear is waited for no longer: it has had its wait)
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.stuck_sidecars.is_empty() {
+            return Err(still_writing(self.stuck_sidecar_folder()));
+        }
+        Ok(())
+    }
+
+    /// [`Self::settle_sidecar_writes`] for opening a library: only the queued writes are of the open one. A write set
+    /// aside at a tear records in its own library or nowhere, so it doesn't keep another, or a reopen, from being opened.
+    pub(crate) fn settle_queued_sidecar_writes(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // (first: it queues writes, which the wait below is then for)
+            self.release_stuck_sidecars();
             let limit = self.sidecar_flush_limit;
             let stuck = self.sidecar_writer.as_ref().filter(|w| w.pending() > 0 && !w.wait_idle(limit)).map(|w| w.stuck_folder());
-            self.poll_sidecar_writes();
+            self.take_in_finished_sidecars();
             if let Some(folder) = stuck {
-                let folder = folder.map_or_else(|| "the photos' folder".to_string(), |f| f.display().to_string());
-                return Err(EngineError::Other(format!("XMP writes to {folder} are still running; try again in a moment")));
+                return Err(still_writing(folder));
             }
         }
         Ok(())
@@ -3341,6 +3376,8 @@ impl Session {
                 Some(_) => {}
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let ready = self.hold_back_stuck_sidecars(ready);
         if ready.is_empty() {
             return 0;
         }
