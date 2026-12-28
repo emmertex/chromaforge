@@ -3,7 +3,7 @@
 //! correlation of the coarse start is held to a much coarser tolerance in its own tests (`fft`).
 
 use super::coarse::nominal_positions;
-use super::measure::{CONVERGED, EarlyStop, Kernel, measure_tile};
+use super::measure::{EarlyStop, Kernel, measure_tile};
 use super::positions::{Options, Start, measure_series, quick_nominal_check};
 use super::series::GreenSeries;
 use super::synth::{Spec, series};
@@ -117,7 +117,7 @@ fn a_tile_that_does_not_settle_is_given_up_early_and_a_settled_one_is_not_touche
     // heavy noise: nothing to settle on
     let noisy = series(&Spec { aw: SIZE, ah: SIZE, frames: 16, contrast: 0.02, level: 300.0, positions: Some(pos), ..Spec::default() }).unwrap();
     let n = measure_tile(&noisy, &tile(401, 400), &nominal_positions(), 7, &Kernel::normal(16), Some(EarlyStop::default()));
-    assert!(!n.converged() || n.last_update <= CONVERGED);
+    assert!(!n.converged(), "{n:?}");
 }
 
 #[test]

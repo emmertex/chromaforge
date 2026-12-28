@@ -1,7 +1,32 @@
 # Dialog windows
 
-How the app's dialogs get their size and their place, and why. The code is `crates/ui-egui/src/dialog_window.rs`; the list of windows
-is `crates/ui-egui/windows.json`.
+How the app's dialogs get their size and their place, and why. The code is `crates/ui-egui/src/dialog_window.rs`, with
+what the app remembers of its windows in `window_memory.rs`; the list of windows is `crates/ui-egui/windows.json`.
+
+## The three behaviours
+
+**Each window has one of three behaviours, `window_memory::Keeps`. It covers the window's size and its place together.**
+
+| `Keeps` | Size | Place |
+|---|---|---|
+| `Fixed` | the app's; no side can be dragged | opens in the middle; it can be moved while it is open, and that is forgotten |
+| `UntilQuit` | the app's until the user drags a side, then the user's until the app quits | the same |
+| `AcrossRestarts` | as `UntilQuit`, and saved in the settings (`keptWindows` in `ui.json`) | the same |
+
+What a window holds gives the usual one: a question is `Fixed`, any other window `UntilQuit`. A window that is to have
+another names it where it is declared, with the name it is saved under, which must never change:
+
+```rust
+window.held(Kind::Content, id, width).keeps(Keeps::AcrossRestarts, "presetsManager")
+```
+
+A question stays `Fixed` whatever it names. Settings, the Presets Manager, the Profile Manager, the floating Histogram and
+the detached Masks list are `AcrossRestarts`. A plug-in's dialog has the one its manifest names
+([`plugins.md`](plugins.md): `dialogKeeps`), or `UntilQuit`. No window remembers a size or a place with code of its own.
+
+What is remembered is what the user gave, as they left it; it is fitted to the screen each time it is used. A saved value
+that is no size or no place is as if it weren't there. **Window ▸ Panels ▸ Reset Window Sizes and Positions**
+(`view.resetWindows`) forgets it all, for every window.
 
 ## The problem
 
@@ -89,8 +114,8 @@ palette.
 What the user gives a window by dragging a side:
 
 - It is theirs. No change of text size, language or content moves it.
-- It is kept while the app runs, for each dialog by itself: a dialog opened again has the size it was given. A few are
-  written to the settings (*across starts* in the table).
+- It is kept for each dialog by itself, as long as [its behaviour](#the-three-behaviours) says: a dialog opened again has
+  the size it was given.
 - Each time it is used it is held to the screen, less its margins, and to the window's smallest size, but what is kept
   is what the user gave. So a smaller screen shows the window smaller, and it has its size back on the larger one.
 - Dragged in one direction only, a window keeps the size it had in the other.
@@ -103,7 +128,8 @@ number is a width: the height follows the content. A dialog of `Dialog` has the 
 in `state.rs`; two of those aren't there: `import` is a screen over the whole window, and `settings` is the Settings row.
 
 Every window in the table can be moved while it is open; only a phone's sheet can't. *Opens where* is for a window the user
-hasn't moved, and *Place kept* is how long it stays where they moved it ([Where a window opens](#where-a-window-opens)).
+hasn't moved, and *Place kept* is how long it stays where they moved it ([Where a window opens](#where-a-window-opens));
+a window whose size is kept *across restarts* keeps its place as long.
 
 <!-- windows:start, made by `cargo xtask windows --write` -->
 
@@ -146,14 +172,12 @@ hasn't moved, and *Place kept* is how long it stays where they moved it ([Where 
 | `dialogs.rs`: labelNames | form | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: renamePhoto | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: rename | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
-| `dialogs.rs`: renameKeyword | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: renamePerson | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordTag | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordSet | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordCategories | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: moveKeyword | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: deleteKeyword | question | no | 380 | – | – | the middle | while open | yes |
-| `dialogs.rs`: mergeKeywords | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: autoStack | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: advancedSearch | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: newSmartAlbum | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
@@ -186,10 +210,12 @@ hasn't moved, and *Place kept* is how long it stays where they moved it ([Where 
 | `dialogs.rs`: aiModels | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: lightroomCatalog | question | no | 440 | – | – | the middle | while open | yes |
 | `dialogs.rs`: lightroomDestination | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
+| `dialogs.rs`: lightroomQuestion | question | no | 480 | – | – | the middle | while open | yes |
+| `dialogs.rs`: lightroomStopped | question | no | 480 | – | – | the middle | while open | yes |
 | `dialogs.rs`: saveEffect | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: manageEffects | content | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
-| `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across starts | the middle | until quit | yes |
-| `dialogs.rs`: profileManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across starts | the middle | until quit | yes |
+| `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
+| `dialogs.rs`: profileManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
 | `dialogs.rs`: deleteEffects | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: genfillConsent | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: stopWaiting | question | no | 380 | – | – | the middle | while open | yes |
@@ -214,20 +240,20 @@ hasn't moved, and *Place kept* is how long it stays where they moved it ([Where 
 | A catalog that couldn't be opened | question | no | 500 | – | – | the middle | while open | yes |
 | Open a Catalog (the catalog chooser) | content | both | 536 | 280 × 160 | until quit | the middle | until quit | yes |
 | A different signer | question | no | 420 | – | – | the middle | while open | no |
-| Histogram (the floating histogram) | palette | width | 320 | 220 | until quit | the photo's top right, beside the right panel | until quit | no |
-| Masks (the detached mask list) | palette | both | 280 | 220 | until quit | the photo's top right, beside the right panel | until quit | yes |
+| Histogram (the floating histogram) | palette | width | 320 | 220 | across restarts | the photo's top right, beside the right panel | until quit | no |
+| Masks (the detached mask list) | palette | both | 280 | 220 | across restarts | the photo's top right, beside the right panel | until quit | yes |
 | Roles | palette | no | 320 | – | – | the top left, beside other palettes | until quit | no |
 | The quit questions and the settings-file notice | question | no | 456 | – | – | the middle | while open | yes |
 | Share the New Collection? | question | no | 420 | – | – | the middle | while open | no |
 | Plug-in Manager | content | both | 850 × 640 | 650 × 420 | until quit | the middle | until quit | yes |
 | Allow Permission (a plug-in's permission question) | question | no | 420 | – | – | the middle | while open | yes |
 | Install Plug-in | question | no | 420 | – | – | the middle | while open | yes |
-| A plug-in's own window | form | both | 420 | 280 × 160 | until quit | the middle | until quit | yes |
+| A plug-in's own window | form | both | 420 | 280 × 160 | as the plug-in names, or until quit | the middle | until quit | yes |
 | Update (a plug-in update's question) | question | no | 380 | – | – | the middle | while open | no |
 | Live View | palette | both | 520 | – | until quit | the top left, beside other palettes | until quit | no |
 | Tethered Capture Settings | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | Identity Plate Editor | form | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
-| Settings | form | both | 900 × 1340 and its frame, wider for its row of tabs | 620 × 420 and its frame | across starts | the middle | until quit | yes |
+| Settings | form | both | 900 × 1340 and its frame, wider for its row of tabs | 620 × 420 and its frame | across restarts | the middle | until quit | yes |
 
 <!-- windows:end -->
 
@@ -247,9 +273,8 @@ A window whose every answer is kept (Allow Permission: Deny is saved for the plu
 
 ## Where a window opens
 
-**A window opens in the middle of the screen. A form or content the user has moved opens where they left it, until the
-app quits; a question always opens in the middle.** So a place depends on what the window holds, as its sides do, and
-no window but a palette says where it goes: `cargo xtask windows` refuses `anchor`, `default_pos`, `pivot` and the like
+**A window opens in the middle of the screen. One the user has moved opens where they left it, for as long as its
+[behaviour](#the-three-behaviours) says; a question always opens in the middle.** No window but a palette says where it goes: `cargo xtask windows` refuses `anchor`, `default_pos`, `pivot` and the like
 on any other. `held(…)` does it, in `place` and `note_place` of `dialog_window.rs`:
 
 - Every dialog can be moved while it is open, by its title or an empty part of it. (The text in it can be selected, so
@@ -259,15 +284,17 @@ on any other. `held(…)` does it, in `place` and `note_place` of `dialog_window
   corner stays where it is.
 - A question that follows another in the same window (another `.page(…)`) is in the middle again.
 - Each dialog has a place of its own, as it has a size, also where several share one window.
-- What is kept is where the user left it, in memory only: nothing about a place is written to disk. Each time it is
+- What is kept is where the user left it. Each time it is
   drawn the window is brought inside the usable part of the screen (below). So on a smaller screen, or after a display
   is gone, a window left outside it is at its edge, and it is back in its place on the larger one.
 - A palette opens where its tool needs it (*Opens where* in the table; its own function, in the file `windows.json`
-  names, says so, or egui does), and egui keeps the place it was moved to until the app quits.
+  names, says so, or egui does). Once the user has moved it, its place is kept as any other window's. egui sizes it;
+  one that names what it can be with `.between(widths, heights)` has its size kept too.
 - A phone's sheet (the app under 600 points wide) is fixed to the bottom of the screen and can't be moved
   (`HeldWindow::sheet`).
 
-A plug-in's own window is a form, and its permission and install windows are questions, so they follow the same rule.
+A plug-in's own window is a form unless its manifest names it `fixed`, which opens in the middle each time. Its permission
+and install windows are questions, so they follow the same rule.
 
 ## Where a window may be
 
@@ -341,6 +368,7 @@ written as a number. The survey of every window (`tests_all_windows.rs`) checks 
 opens. A new `Dialog` goes in `kind()` in `panels/dialogs.rs` and
 in the `shows` of its entry. Lay a form or content out with `dialog_frame::ModalLayout`, so its body takes the room the
 user gives it. A window that shows several dialogs gives each a size of its own with `.size_of(…)`; one that opens at a
-height as well as a width names both with `.sized(opens, least)`. A window that shows one question or another names the
+height as well as a width names both with `.sized(opens, least)`. One whose size and place aren't kept as is usual for its
+kind names its [behaviour](#the-three-behaviours) with `.keeps(…)`, and has it as `kept` in `windows.json`. A window that shows one question or another names the
 one shown with `.page(…)`. One whose lists share the height the window has left adds
 `.with_lists()`; a list of its own height sets both `max_height` and `min_scrolled_height`.

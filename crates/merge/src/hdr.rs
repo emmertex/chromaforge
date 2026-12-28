@@ -97,6 +97,8 @@ pub struct HdrResult {
     pub orientation: lcc_geom::Orientation,
     pub metadata: lcc_meta::Metadata,
     pub baseline_exposure: f64,
+    /// The reference frame's exposure ([`Frame::exposure`]), whose units `radiance` is in.
+    pub exposure: Option<f64>,
     /// The reference frame's lens corrections, for `radiance` ([`Frame::lens`]).
     pub lens: Vec<lcc_raw::Opcode>,
     /// The reference frame's unread opcodes ([`Frame::unread_opcodes`]): the DNG written from `radiance` refuses them.
@@ -118,6 +120,17 @@ pub const MAX_PIXELS: usize = 1 << 29;
 /// share no pixels; a larger figure comes from damaged EXIF and, chained through `exp()`, would overflow a frame's
 /// exposure factor to infinity or zero and fill the radiance with NaN.
 const MAX_EXPOSURE_SPAN_EV: f64 = 60.0;
+
+/// The refusal of a merge whose frames' exposures (EV) run from `lo` to `hi`, when that is more than
+/// [`MAX_EXPOSURE_SPAN_EV`] or cannot be measured.
+pub(crate) fn require_exposure_span(lo: f64, hi: f64) -> Result<()> {
+    if lo.is_finite() && hi.is_finite() && hi - lo <= MAX_EXPOSURE_SPAN_EV {
+        return Ok(());
+    }
+    Err(MergeError::Mismatch(format!(
+        "the photos' exposures differ by more than {MAX_EXPOSURE_SPAN_EV} EV, or by an amount that cannot be measured: the exposure data in the files looks damaged"
+    )))
+}
 
 /// Long edge (at most) of the frames the deghost test compares: small moving things (a star at 200 mm) still span a few
 /// pixels there.
@@ -351,11 +364,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
         ln_k[order[p]] = ln_k[order[p - 1]] + step_ln[p - 1];
     }
     let (lo, hi) = ln_k.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-    if !(lo.is_finite() && hi.is_finite()) || hi - lo > MAX_EXPOSURE_SPAN_EV * std::f64::consts::LN_2 {
-        return Err(MergeError::Mismatch(format!(
-            "the photos' exposures differ by more than {MAX_EXPOSURE_SPAN_EV} EV, or by an amount that cannot be measured: the exposure data in the files looks damaged"
-        )));
-    }
+    require_exposure_span(lo / std::f64::consts::LN_2, hi / std::f64::consts::LN_2)?;
     let k: Vec<f32> = ln_k.iter().map(|v| v.exp() as f32).collect();
     let ev: Vec<f64> = ln_k.iter().map(|v| v / std::f64::consts::LN_2).collect();
     let ev_exif = exif.as_ref().map(|e| e.iter().map(|v| v - e[reference]).collect());
@@ -477,6 +486,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
         orientation: rf.orientation,
         metadata: rf.metadata.clone(),
         baseline_exposure: rf.baseline_exposure,
+        exposure: rf.exposure.filter(|e| e.is_finite()),
         lens: rf.lens.clone(),
         unread_opcodes: rf.unread_opcodes,
         wb_multipliers,

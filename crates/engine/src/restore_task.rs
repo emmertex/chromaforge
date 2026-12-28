@@ -108,7 +108,7 @@ impl RestoreTask {
                 result
             });
             let lock = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            (lock, worked.unwrap_or_else(|why| Err(RestoreError::Incomplete { journal: dir.join(lcc_catalog::restore_journal::JOURNAL_FILE), why })))
+            (lock, worked.unwrap_or_else(|why| Err(after_a_panic(sh.phase(), &dir, why))))
         });
         match spawned {
             Ok(thread) => Ok(RestoreTask { dir: folder, cancel, shared, thread: Some(thread), guard }),
@@ -177,6 +177,16 @@ impl Drop for RestoreTask {
     }
 }
 
+/// What a restore that panicked left: before the first file moves the library is as it was (and opens again); from there it
+/// may be half moved, and the record in its folder says how to finish it or roll it back.
+fn after_a_panic(phase: RestorePhase, dir: &std::path::Path, why: String) -> RestoreError {
+    if phase == RestorePhase::Moving {
+        RestoreError::Incomplete { journal: dir.join(lcc_catalog::restore_journal::JOURNAL_FILE), why }
+    } else {
+        RestoreError::Refused(format!("{why}. No file of the catalog was moved."))
+    }
+}
+
 /// The restore, on its thread: stage, rework the caches, move. The lock goes in and, unless the restore stopped half way, comes back.
 fn work(
     dir: &std::path::Path,
@@ -226,5 +236,20 @@ fn work(
         }
         Err(e @ RestoreError::Incomplete { .. }) => (None, Err(e)),
         Err(e) => (plan.take_lock(), Err(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a restore that was moving files can have left the library half restored.
+    #[test]
+    fn a_panic_before_the_moves_leaves_the_library_to_be_opened_again() {
+        let dir = std::path::Path::new("/lib");
+        for phase in [RestorePhase::Staging, RestorePhase::Reworking] {
+            assert!(matches!(after_a_panic(phase, dir, "boom".into()), RestoreError::Refused(why) if why.contains("boom")), "{phase:?}");
+        }
+        assert!(matches!(after_a_panic(RestorePhase::Moving, dir, "boom".into()), RestoreError::Incomplete { .. }));
     }
 }

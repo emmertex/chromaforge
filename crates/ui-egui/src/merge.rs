@@ -268,6 +268,9 @@ fn refusal_text(r: &lcc_engine::merge::PixelShiftRefusal) -> String {
             }
         },
         R::Unsupported(n) => crate::i18n::tr_format!("{n}-shot pixel-shift series are not supported yet", n = n),
+        R::UnsupportedCamera { camera } => {
+            crate::i18n::tr_format!("Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured", camera = camera)
+        }
         R::Series(e) => match e {
             S::Empty => crate::i18n::tr("Select the frames of a pixel-shift series").to_string(),
             S::NoIndex(n) => crate::i18n::tr_format!("Photo {n} has no valid pixel-shift frame number", n = n),
@@ -814,6 +817,7 @@ mod tests {
             }
         };
         says(&frame(H::NotPixelShift), &["A.NEF", "pixel-shift"], &["damaged", "could not be read"]);
+        says(&text(R::UnsupportedCamera { camera: "NIKON Z 9".into() }), &["NIKON Z 9", "Z 8"], &["damaged"]);
         for damaged in [H::Malformed, H::NoExifIfd, H::MakerNoteUnreadable, H::IncompletePixelShiftTags] {
             let t = frame(damaged.clone());
             says(&t, &["A.NEF", "damaged"], &["is not a pixel-shift frame"]);

@@ -3,7 +3,7 @@
 //! from raw shots of a ColorChecker Classic (`lcc_colourfit::chart`). Prints the camera database entry (TOML, for
 //! `crates/camdb/data/cameras/<maker>.toml`) and the per-patch colour error before and after.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lcc_colourfit::chart::{self, Edition, Light, Shot};
 
@@ -49,15 +49,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if let Some(s) = shots.iter().find(|s| s.corners.iter().flatten().any(|v| v.is_nan())) {
         return Err(format!("{}: give its --corners (the centres of the chart's four corner patches)", s.path.display()));
     }
+    let previews = preview.as_ref().map(|dir| chart::preview_paths(dir, &shots)).unwrap_or_default();
+    let mut written: Vec<(&str, &Path)> = previews.iter().map(|p| ("--preview", p.as_path())).collect();
+    written.extend(dcp.as_deref().map(|p| ("--dcp", p)));
+    written.extend(report.as_deref().map(|p| ("--report", p)));
+    let read: Vec<&Path> = shots.iter().map(|s| s.path.as_path()).collect();
+    crate::outputs::check(&written, &read)?;
     let (entry, rep, sampled) = chart::calibrate(&shots, edition, contributor.as_deref()).map_err(|e| e.to_string())?;
     if let Some(dir) = &preview {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for (shot, d) in shots.iter().zip(&sampled) {
+        for (path, d) in chart::preview_paths(dir, &shots).into_iter().zip(&sampled) {
             let (w, h, px) = chart::preview(d);
             let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else { continue };
             let img = lcc_codecs::EncodeImage::new(w, h, 3, lcc_codecs::Samples::U8(&px));
             let png = lcc_codecs::encode_png(&img, &lcc_codecs::EncodeMeta::default()).map_err(|e| e.to_string())?;
-            let path = chart::preview_path(dir, shot);
             std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
             eprintln!("calibrate-chart: preview {}", path.display());
         }

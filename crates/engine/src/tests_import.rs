@@ -664,7 +664,8 @@ fn browsing_a_folder_lists_its_photos_without_adding_them() {
     assert_eq!((r["photos"].as_u64(), r["new"].as_u64()), (Some(3), Some(1)));
     // add one to the library
     let first = s.visible_cloned()[0];
-    s.execute("photo.addToLibrary", &serde_json::json!({"ids": [first.0]})).unwrap();
+    let lcc_catalog::Source::File { path } = s.catalog.photo(first).unwrap().source.clone() else { panic!("a file") };
+    s.execute("library.import", &serde_json::json!({"paths": [path]})).unwrap();
     // importing the folder for real brings in the rest (no duplicates of the browsed ones)
     let r = s.execute("library.import", &serde_json::json!({"paths": [dir.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");

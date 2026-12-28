@@ -481,3 +481,12 @@ fn oversized_or_garbage_entry_file_is_refused() {
     std::fs::write(&entry, b"\xff\x00not json").unwrap();
     assert!(matches!(library::resolve(&entry), Err(CatalogError::Corrupt(_))));
 }
+
+#[test]
+fn a_full_drive_and_a_used_up_quota_are_both_a_full_drive() {
+    use std::io::ErrorKind as K;
+    assert!(crate::is_drive_full(K::StorageFull) && crate::is_drive_full(K::QuotaExceeded));
+    for other in [K::PermissionDenied, K::WriteZero, K::Other, K::NotFound] {
+        assert!(!crate::is_drive_full(other), "{other:?}");
+    }
+}

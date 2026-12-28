@@ -706,3 +706,19 @@ fn the_installed_tab_doesnt_grow_by_itself_with_large_interface_text() {
         "the window stays about {OPENS_HIGH} high (large text adds a few pixels), not growing frame by frame: {size:?}"
     );
 }
+
+/// A published picture of the Plug-in Manager names a made-up folder, never one of the computer it is taken on.
+#[test]
+fn the_plugin_manager_shows_a_made_up_folder_only_for_a_picture() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _counting) = served_app();
+    for example in [true, false] {
+        h.app.example_machine = example;
+        open(&mut h, true, None);
+        exec(&mut h, "plugins.manager", json!({"open": true}));
+        finish(&mut h);
+        assert_eq!(shown(&h, crate::example_machine::PLUGINS_DIR), example, "{:?}", h.painted_text());
+        open(&mut h, false, None);
+    }
+}

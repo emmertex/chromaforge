@@ -32,6 +32,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("zipread", Class::Layer(0)),
     // reading a file a user or a program named, up to a cap that holds (plain files only)
     ("readcap", Class::Layer(0)),
+    ("pluginkit", Class::Layer(0)),
     ("diag", Class::Layer(0)),
     ("hdrmeta", Class::Layer(0)),
     ("gpumem", Class::Layer(0)),
@@ -40,6 +41,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("winspool", Class::Layer(0)),
     ("winmsi", Class::Layer(0)),
     ("winjob", Class::Layer(0)),
+    ("winmonitor", Class::Layer(0)),
     ("firstclick", Class::Layer(0)),
     ("opendocs", Class::Layer(0)),
     ("quitrequest", Class::Layer(0)),

@@ -63,9 +63,7 @@ macro_rules! language_table {
                             .iter()
                             .map(|language| {
                                 let catalog = match *language { $(Self::$variant => Some($catalog),)* _ => None };
-                                let mut messages = parse(catalog);
-                                messages.extend(parse(crate::i18n_fork::overlay(language.code())));
-                                (*language, messages)
+                                (*language, parse(catalog))
                             })
                             .collect()
                     })
@@ -289,6 +287,8 @@ pub(crate) const CONTEXTUAL: &[(&str, &str)] = &[
     // Glow's composite modes: not the Add button, nor the slideshow's Screen aspect
     ("glow composite", "Screen"),
     ("glow composite", "Add"),
+    // the section of a release's most important changes: not the tone slider
+    ("release notes", "Highlights"),
 ];
 
 /// `"<context>|<English>"` split into its context and English message, when it is one of
@@ -710,8 +710,28 @@ pub fn rules_label(rules: &lcc_catalog::RuleSet, catalog: &lcc_catalog::Catalog)
     if language() == Locale::En { rules.describe_with(catalog) } else { describe(rules, catalog, 0) }
 }
 
+/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
+pub(crate) fn file_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} B"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Each unit begins at its own size, not a byte before.
+    #[test]
+    fn a_size_changes_unit_at_the_boundary() {
+        use super::file_size;
+        assert_eq!([0, 1023, 1024, 2047].map(file_size), ["0 B", "1023 B", "1 KB", "1 KB"]);
+        assert_eq!([(1 << 20) - 1, 1 << 20].map(file_size), ["1023 KB", "1.0 MB"]);
+        // (a size just under the next unit rounds up in its own)
+        assert_eq!([(1 << 30) - 1, 1 << 30, 3 << 29].map(file_size), ["1024.0 MB", "1.0 GB", "1.5 GB"]);
+    }
+
     /// The fast-scroll handle's label: day, month and year forms, and nothing for a key that is no date.
     #[test]
     fn the_scroll_label_is_a_short_date_for_each_grouping() {
@@ -1137,9 +1157,7 @@ mod tests {
     #[test]
     fn translated_catalogs_do_not_use_missing_menu_triangles() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-        // upstream's catalogs and the fork's rows the build merges over them (`locales/fork/`)
-        let entries = std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(dir.join("fork")).unwrap());
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -1388,11 +1406,10 @@ mod tests {
         let ctx = fonts_ctx(&[]);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         for (locale, letters, ranges) in languages {
             app.ui.dialog = None;
             let text = painted_text(&ctx, &mut app, locale);
-            assert!(text.contains(locale.tr("My Photos")) && text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
+            assert!(text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
             for (command, title) in [("app.about", "About {app}"), ("app.shortcuts", "Keyboard Shortcuts"), ("app.settings", "Settings")] {
                 app.ui.dialog = None;
                 app.run(command, serde_json::json!({})).unwrap();
@@ -1495,14 +1512,6 @@ mod tests {
         set_language(Locale::En);
     }
 
-    /// Upstream's My Photos sidebar is one of Develop's Classic panels now, hidden until it is
-    /// asked for: the tests that look for its labels (Meine Fotos, Мої фото, My Photos) show it
-    /// first, so what they read is on screen. (Develop is entered before: a module's first visit shows its own panels.)
-    fn show_my_photos(app: &mut crate::LccApp) {
-        app.run("module.switch", serde_json::json!({"module": "develop"})).unwrap();
-        app.ui.hidden_panels.retain(|p| *p != crate::module::PanelId::Sources);
-    }
-
     /// The text the whole window paints over a few frames in `language`.
     fn painted_text(ctx: &egui::Context, app: &mut crate::LccApp, language: Locale) -> String {
         fn collect(shape: &egui::epaint::Shape, text: &mut String) {
@@ -1545,15 +1554,13 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         let ids = |app: &crate::LccApp| crate::menus::menu_entries(app).into_iter().map(|entry| entry.id).collect::<Vec<_>>();
         let english_ids = ids(&app);
         for language in Locale::ALL {
             let text = painted_text(&ctx, &mut app, *language);
             // (Classic names the catalog's row All Photographs, as Lightroom Classic)
-            for label in ["My Photos", "All Photographs"] {
-                assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
-            }
+            let label = "All Photographs";
+            assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
             assert_eq!(app.font_language, *language, "the fonts follow the language");
             assert_eq!(ids(&app), english_ids, "{language:?}: command ids are presentation-independent");
         }
@@ -1818,7 +1825,7 @@ mod tests {
     }
 
     /// No language lacks any of the messages and formats the gaps report knows (Help ▸ What's New's
-    /// lines aside, upstream's release notes): a gap would show English text.
+    /// lines aside, the release notes): a gap would show English text.
     #[test]
     fn no_language_has_translation_gaps() {
         let notes = whats_new_lines();
@@ -1872,6 +1879,8 @@ mod tests {
             "Imported Photos",
         ]);
         labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+        // the sections of the release notes
+        labels.extend(lcc_notes::SECTIONS.iter().filter(|section| !lcc_notes::NOT_IN_APP.contains(section)));
         // and every literal the source hands to `tr` or a helper that translates (`tr_format!`
         // messages are the formats' list); a place that asks with a context needs the plain message
         let formats = format_messages();
@@ -1889,25 +1898,25 @@ mod tests {
             .collect()
     }
 
-    /// Help ▸ What's New, line by line as the dialog looks each one up.
+    /// Help ▸ What's New's own text, line by line as the dialog looks each one up. Its headings aren't in it: the
+    /// sections' names are messages like any other.
     fn whats_new_lines() -> Vec<&'static str> {
         crate::panels::dialogs::WHATS_NEW
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("# "))
-            .map(|line| line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.strip_prefix("- ").unwrap_or(line))
             .collect()
     }
 
-    /// `locales/<code>-formats.json` with the fork's rows (`locales/fork/`) over it, as `build.rs`
-    /// compiles them into `tr_format!`, without empty translations.
+    /// `locales/<code>-formats.json` as `build.rs`
+    /// compiles it into `tr_format!`, without empty translations.
     fn formats_catalog(code: &str) -> BTreeMap<String, String> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
             std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
         };
         let mut messages = read(dir.join(format!("{code}-formats.json")));
-        messages.extend(read(dir.join("fork").join(format!("{code}-formats.json"))));
         messages.retain(|_, text| !text.is_empty());
         messages
     }

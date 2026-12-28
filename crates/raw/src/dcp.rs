@@ -74,8 +74,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
     }
     color.raw_baseline_exposure = baseline_tag(ifd, RAW_BASELINE_EXPOSURE).unwrap_or(0.0);
     color.dng_baseline_exposure = baseline_tag(ifd, DNG_BASELINE_EXPOSURE);
-    let finite = |m: &Option<crate::Mat3>| m.as_ref().is_none_or(|m| m.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 64.0));
-    if !color.color_matrix.iter().all(finite) || !color.forward_matrix.iter().all(finite) {
+    if !matrices_in_range(&color) {
         return Err("the profile's colour matrices are out of range".into());
     }
     Ok(Dcp {
@@ -84,6 +83,12 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
         copyright: ifd.string(PROFILE_COPYRIGHT).map(|s| s.trim().to_string()).unwrap_or_default(),
         color,
     })
+}
+
+/// Whether every entry of a profile's colour and forward matrices is one a `.dcp` may hold: finite and below 64
+/// either way. [`parse`] refuses a file that isn't, and [`write`] doesn't write one.
+pub fn matrices_in_range(color: &ColorData) -> bool {
+    color.color_matrix.iter().chain(&color.forward_matrix).flatten().all(|m| m.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 64.0))
 }
 
 /// `ProfileCopyright` (DNG 1.2).
@@ -160,6 +165,11 @@ impl Dcp {
 /// Upper-cased words, so `NIKON Z 50`, `Nikon  Z 50` and `NIKON_Z_50` compare equal.
 fn key(s: &str) -> String {
     s.split(|c: char| c.is_whitespace() || c == '_').filter(|w| !w.is_empty()).map(str::to_uppercase).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether two camera names are one camera to the profiles: case, spacing and underscores aside.
+pub fn same_camera(a: &str, b: &str) -> bool {
+    key(a) == key(b)
 }
 
 /// Whether a profile for `profile_model` (a `UniqueCameraModel`) is for the camera an image
@@ -567,6 +577,9 @@ pub fn resolve_camera_lens_file(choice: &str, camera: &str, lens: Option<&str>, 
 /// it back. Sources: DNG specification 1.7 chapter 6 (camera profile tags).
 pub fn write(dcp: &Dcp) -> Result<Vec<u8>, String> {
     let (model, name, copyright, color) = (dcp.model.as_str(), dcp.name.as_str(), dcp.copyright.as_str(), &dcp.color);
+    if !matrices_in_range(color) {
+        return Err("the profile's colour matrices are out of range".into());
+    }
     enum V {
         Ascii(String),
         Short(u16),

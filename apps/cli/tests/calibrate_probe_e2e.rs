@@ -68,6 +68,23 @@ fn probe_check_measures_how_lightroom_sliders_map() {
 
     let text = run(Command::new(BIN).args(["calibrate-lightroom", "probe-check", "--probes", s(&probes), "--exports", s(&exports)]));
     assert!(text.contains("light.exposure") && text.contains("default render"), "{text}");
+
+    // the report is never written over a probe or an export; an earlier report may be replaced
+    let export = exports.join("probe_base.tif");
+    for read in [&base, &export] {
+        let before = std::fs::read(read).unwrap();
+        let o = Command::new(BIN)
+            .args(["calibrate-lightroom", "probe-check", "--probes", s(&probes), "--exports", s(&exports), "-o", s(read)])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("would replace"), "{read:?}: {err}");
+        assert_eq!(std::fs::read(read).unwrap(), before, "{read:?}");
+    }
+    let report = exports.join("report.json");
+    for _ in 0..2 {
+        run(Command::new(BIN).args(["calibrate-lightroom", "probe-check", "--probes", s(&probes), "--exports", s(&exports), "-o", s(&report)]));
+    }
 }
 
 #[test]

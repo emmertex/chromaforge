@@ -1,6 +1,6 @@
 //! Local: browse a folder on disk without adding it to the library (Lightroom's Local tab).
 //! The folder's photos are probed in place as `local` photos — only folder views list them —
-//! and edits go to the files' XMP sidecars like any photo added in place. "Add to My Photos"
+//! and edits go to the files' XMP sidecars like any photo added in place. Importing them
 //! makes them ordinary library photos.
 //!
 //! Each browse records when the folders it listed were browsed. Untouched records of folders
@@ -269,37 +269,6 @@ pub(crate) fn originals_to_read(s: &Session, ids: &[PhotoId]) -> usize {
     ids.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local && crate::cmd::read_originals::is_unread(p))).count()
 }
 
-/// The browsed photos among `ids` (default: the selection) become library photos.
-fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
-    if ids.is_empty() {
-        return Ok(json!({"added": 0}));
-    }
-    let n = ids.len();
-    let added = ids.clone();
-    let mut ops: Vec<Op> = Vec::new();
-    for id in ids {
-        ops.push(Op::SetLocal { id, local: false });
-        let Some(ph) = s.catalog.photo(id) else { continue };
-        // the Import panel's camera profile (else its body's) and the serial its file states, as an
-        // import gives them
-        if let Some(serial) = s.missing_serial(ph, true) {
-            let mut meta = ph.meta.clone();
-            meta.camera_serial = serial;
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
-        }
-        if let Some(camera) = s.import_profile_for(ph, &s.import_profile_choice, true) {
-            let mut d = (*ph.develop).clone();
-            d.profile.camera = camera;
-            ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Camera Profile".into(), edited: ph.edited.clone() });
-        }
-    }
-    s.commit("Add to My Photos", Op::Batch { ops })?;
-    // nothing is read here: a photo a browse left without hashes (issue #2522) is read by the
-    // background originals reader, which the app wakes for this
-    Ok(json!({"added": n, "originalsToRead": originals_to_read(s, &added)}))
-}
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -373,15 +342,6 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dryRun?: bool, days?: n (default: the library preference, 0 = never)}: remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
             always,
             forget_local
-        ),
-        cmd!(
-            "photo.addToLibrary",
-            "Add to My Photos",
-            ["Photo", "File"],
-            None,
-            "{ids?} → {added, originalsToRead}: browsed (Local) photos join the library, unread (originalsToRead: those still without hashes, which the background originals reader reads)",
-            always,
-            add_to_library
         ),
     ]
 }

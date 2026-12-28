@@ -26,16 +26,16 @@ const SLOW_MS: u64 = 4000;
 /// stand-in job reading a picture that is in memory or on disk.
 const AT_ONCE: Duration = Duration::from_millis(800);
 
-/// How the browsed raws get a camera profile other than the camera's default.
+/// What camera profile the browsed raws have of their own.
 #[derive(Clone, Copy, Debug)]
 enum Profile {
-    /// One picked for all raws in the Import panel (for the import; the browse view ignores it).
-    ImportPanel,
+    /// None: the camera's default.
+    NoDefault,
     /// Their body's default, set in the app.
     BodyDefault,
 }
 
-/// A headless app with `n` browsed raws (not imported) of one Canon body with a camera profile as
+/// A headless app with `n` browsed raws (not imported) of one Canon body, their camera profile as
 /// `profile` says: their camera JPEGs read at once, a raw decode taking `delay` ms.
 fn browsed(n: u64, delay: Arc<AtomicU64>, profile: Profile) -> Headless {
     browsed_of(n, delay, profile, (600, 400))
@@ -71,7 +71,7 @@ fn browsed_of(n: u64, delay: Arc<AtomicU64>, profile: Profile, size: (usize, usi
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     match profile {
-        Profile::ImportPanel => s.import_profile_choice = lcc_engine::profile_bodies::ImportProfile::All("lc".into()),
+        Profile::NoDefault => {}
         Profile::BodyDefault => {
             s.body_profiles.insert("Canon EOS R5 C|653499300171".into(), "lc".into());
         }
@@ -147,8 +147,7 @@ fn at_once(seen: &[(Duration, &'static str, bool)], ok: impl Fn(&str) -> bool) -
 /// render and thumbnail cache keys, and the same look asked for.
 #[test]
 fn a_browsed_raw_renders_the_same_whatever_the_import_panel_has_set() {
-    let mut h = browsed(2, Arc::new(AtomicU64::new(0)), Profile::ImportPanel);
-    h.app.session.import_profile_choice = Default::default();
+    let mut h = browsed(2, Arc::new(AtomicU64::new(0)), Profile::NoDefault);
     let seen = |h: &mut Headless| {
         let s = &mut h.app.session;
         let render = s.render_job(PhotoId(1), 640, 640, false, true).unwrap();
@@ -165,9 +164,8 @@ fn a_browsed_raw_renders_the_same_whatever_the_import_panel_has_set() {
     for _ in 0..5 {
         h.step();
     }
-    // (the panel was on screen and handed its choice on, so the comparison means something)
-    let choice = &h.app.session.import_profile_choice;
-    assert!(matches!(choice, lcc_engine::profile_bodies::ImportProfile::All(id) if id == "lc"), "{choice:?}");
+    // (the panel was on screen with that choice, so the comparison means something)
+    assert!(h.app.widgets.iter().any(|(w, _)| w.contains("importCameraProfile")), "the panel shows its camera profile");
     assert_eq!(seen(&mut h), before);
 }
 
@@ -176,7 +174,7 @@ fn a_browsed_raw_renders_the_same_whatever_the_import_panel_has_set() {
 #[test]
 fn going_back_to_a_visited_browsed_photo_shows_its_render_at_once() {
     let failed: Vec<_> =
-        [Profile::ImportPanel, Profile::BodyDefault].into_iter().filter(|p| std::panic::catch_unwind(|| back_at_once(*p)).is_err()).collect();
+        [Profile::NoDefault, Profile::BodyDefault].into_iter().filter(|p| std::panic::catch_unwind(|| back_at_once(*p)).is_err()).collect();
     assert!(failed.is_empty(), "failed for {failed:?}");
 }
 
@@ -201,7 +199,7 @@ fn back_at_once(profile: Profile) {
 #[test]
 fn after_the_preview_build_every_browsed_photo_shows_its_preview_at_once() {
     let failed: Vec<_> =
-        [Profile::ImportPanel, Profile::BodyDefault].into_iter().filter(|p| std::panic::catch_unwind(|| built_at_once(*p)).is_err()).collect();
+        [Profile::NoDefault, Profile::BodyDefault].into_iter().filter(|p| std::panic::catch_unwind(|| built_at_once(*p)).is_err()).collect();
     assert!(failed.is_empty(), "failed for {failed:?}");
 }
 

@@ -81,6 +81,8 @@ struct Dialog {
     plugin: String,
     command: String,
     label: String,
+    /// The behaviour the plug-in names for the window.
+    keeps: crate::window_memory::Keeps,
     /// The fields (with the options the plug-in gave) and their values.
     fields: Vec<Value>,
     values: Value,
@@ -274,7 +276,15 @@ pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
     let s = match which {
         "approve" => State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() },
         "dialog" => {
-            let d = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+            let d = Dialog {
+                plugin: "p".into(),
+                command: "c".into(),
+                label: "C".into(),
+                keeps: crate::window_memory::Keeps::UntilQuit,
+                fields: Vec::new(),
+                values: json!({}),
+                error: None,
+            };
             State { dialog: Some(d), ..State::default() }
         }
         _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
@@ -581,6 +591,16 @@ fn begin_install(app: &mut LccApp, s: &mut State, path: &str) -> Result<Value, S
     Ok(json!({"pending": path}))
 }
 
+/// The behaviour a command's `dialogKeeps` names; one that names none keeps its window until the app quits.
+fn keeps_of(named: &Value) -> crate::window_memory::Keeps {
+    use crate::window_memory::Keeps;
+    match named.as_str() {
+        Some("fixed") => Keeps::Fixed,
+        Some("acrossRestarts") => Keeps::AcrossRestarts,
+        _ => Keeps::UntilQuit,
+    }
+}
+
 /// Runs a command right away, or opens its dialog. `Value::Null` when the dialog opened. A command
 /// with a `prepare` step is asked first (`plugin.prepare`): it may run at once, explain why it
 /// can't (`{message}`, shown, nothing runs) or give the dialog its own options; the dialog opens
@@ -612,6 +632,7 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
         plugin: plugin.to_string(),
         command: command.to_string(),
         label: decl.field("label").as_str().unwrap_or(command).to_string(),
+        keeps: keeps_of(decl.field("dialogKeeps")),
         fields,
         values: Value::Object(values),
         error: prepared.field("error").as_str().map(str::to_string),
@@ -1347,7 +1368,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.separator();
                 let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
-                if let Some(dir) = list.field("dir").as_str() {
+                let dir = if app.example_machine { Some(crate::example_machine::PLUGINS_DIR) } else { list.field("dir").as_str() };
+                if let Some(dir) = dir {
                     // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new("Show Folder").small().widget("button:pluginShowFolder").show(ui).clicked() {
@@ -2014,6 +2036,7 @@ fn dialog_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, actions: &mut
         .held(crate::dialog_window::Kind::Form, window_id, 420.0)
         .size_of((&d.plugin, &d.command))
         .page((&d.plugin, &d.command))
+        .keeps(d.keeps, crate::window_memory::plugin_window(&d.plugin, &d.command))
         .show(ctx, |ui| {
             // the plug-in's own header picture above the command's title
             if let Some(tex) = header_of(ctx, &d.plugin) {
@@ -3548,7 +3571,15 @@ mod tests {
         let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services::default());
         set_state(&ctx, State::default());
         assert!(!modal_open(&app), "nothing is up");
-        let dialog = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+        let dialog = Dialog {
+            plugin: "p".into(),
+            command: "c".into(),
+            label: "C".into(),
+            keeps: crate::window_memory::Keeps::UntilQuit,
+            fields: Vec::new(),
+            values: json!({}),
+            error: None,
+        };
         let ask = || lcc_engine::cmd::plugins::PluginAsk {
             plugin: "p".into(),
             plugin_name: "P".into(),

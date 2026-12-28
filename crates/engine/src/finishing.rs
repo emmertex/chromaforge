@@ -17,7 +17,7 @@ use crate::Session;
 use crate::cmd::previews::PreviewBuild;
 
 /// The library file that keeps an unfinished plan across restarts.
-pub const FILE: &str = "import-finishing.json";
+pub const FILE: &str = lcc_catalog::library_files::IMPORT_FINISHING_FILE;
 
 /// What an import asked to be finished.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

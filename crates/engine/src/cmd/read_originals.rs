@@ -56,6 +56,13 @@ pub fn is_unread(p: &Photo) -> bool {
     p.copy_of.is_none() && p.content_hash.is_none() && p.kind != MediaKind::Video && p.preview_only.is_none()
 }
 
+/// Whether library photo `p` (a virtual copy too) has only what a catalog it was imported from says of its file: the
+/// original was never read. Its camera can be known, but not what only the file states: which body it is, its focus point,
+/// the exact exposure.
+pub(crate) fn never_read(p: &Photo) -> bool {
+    p.content_hash.is_none() && !p.local && p.kind != MediaKind::Video && matches!(p.source, lcc_catalog::Source::File { .. })
+}
+
 /// Up to `limit` library photos whose originals are still to be read, leaving out `skip` (those
 /// already tried this session), in id order (the order an import added them). No file-system calls.
 pub fn unread(cat: &Catalog, skip: &HashSet<PhotoId>, limit: usize) -> Vec<Unread> {
@@ -379,6 +386,9 @@ pub struct ReadOriginals {
     pub duplicates: Vec<(PhotoId, PhotoId)>,
     /// Photos whose XMP sidecar says something other than the catalog (marked as a metadata conflict).
     pub sidecars_disagree: usize,
+    /// What those sidecars say that could not be carried over whole, typed and naming the photo, as every reader of
+    /// sidecars reports ([`crate::sidecar::SidecarData::read_warnings`]).
+    pub warnings: Vec<crate::import::ImportWarning>,
 }
 
 /// Apply the probes: each photo gets the ops Reload would give it, all in one batch that is
@@ -386,6 +396,10 @@ pub struct ReadOriginals {
 /// another run, removed) is skipped. Then the sidecars read with them ([`read_sidecars`]) are compared with the
 /// photos as they are now, those of photos that have no XMP stamp yet.
 pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInfo, String>)>, sidecars: Vec<SidecarSeen>) -> Result<ReadOriginals> {
+    // (here too, whoever calls: a photo filled in while an import is not over would count as changed by the user)
+    if s.photos_wait_for_import() {
+        return Err(crate::EngineError::Other("an import of this library is running or not finished; its originals are read when it is over".into()));
+    }
     let (mut ops, mut hashed) = (Vec::new(), Vec::new());
     let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut out = ReadOriginals::default();
@@ -420,11 +434,18 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
         s.apply_system(Op::Batch { ops })?;
     }
     // (after the ops above: the comparison is with the photo as it is now, its file facts read)
-    let compare = sidecars
-        .into_iter()
-        .filter(|c| taken.contains(&c.id) && s.catalog.photo(c.id).is_some_and(|p| p.xmp.is_none()))
-        .map(|c| (c.id, c.stat, c.data))
-        .collect();
+    let mut compare = Vec::new();
+    for c in sidecars {
+        let Some(p) = s.catalog.photo(c.id).filter(|p| taken.contains(&c.id) && p.xmp.is_none()) else { continue };
+        if let (Some(data), Some(original)) = (&c.data, crate::cmd::missing::checked_path(p)) {
+            out.warnings.extend(data.read_warnings(c.id, original, || format!("read originals: the sidecar of {original}")));
+        }
+        compare.push((c.id, c.stat, c.data));
+    }
+    // (the automatic reading has no report of its own: the log has them too)
+    for w in &out.warnings {
+        log::warn!("read originals: {}: a sidecar setting was not carried over: {:?} {:?}", w.path, w.code, w.fields);
+    }
     out.sidecars_disagree = s.stamp_compared(compare);
     crate::cmd::convert::queue_link_check(s, &hashed);
     for id in &out.updated {
@@ -496,6 +517,14 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.readOriginals";
     // without file access every probe "succeeds" with nothing known
     let fp = file_probe(s).ok_or_else(|| bad(C, "this session has no file access"))?;
+    // (each photo read would count as changed since the import, and keep its version when the import is taken back)
+    if s.photos_wait_for_import() {
+        return Err(bad(
+            C,
+            "an import of this library is running or not finished; continue it (library.importLightroom with `onInterrupted`: \"continue\"), take it back \
+             (library.startOverImport) or keep what it brought in (library.forgetImport), then read the originals",
+        ));
+    }
     // what reading fills in is no edit of the person's: with automatic writing on it must not put the catalog's values
     // over the sidecars the catalog was made from (as the import that added the photos leaves them alone)
     if s.depth > 0 {
@@ -507,35 +536,45 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut tried = HashSet::new();
     let (mut updated, mut unreadable, mut checked, mut duplicates, mut disagree) = (Vec::new(), 0usize, 0usize, Vec::new(), 0usize);
+    let mut warnings = Vec::new();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // the next batches' files are read while one is applied (and across their volumes)
     let mut reader = OriginalsReader::new(fp);
-    while checked < limit {
-        let (batch, next) = next_batch(&s.catalog, &tried, BATCH, limit.saturating_sub(checked));
+    // (files that aren't there don't count towards `limit`: enough of them would else keep every call from the rest)
+    let mut towards_limit = 0usize;
+    while towards_limit < limit {
+        let (batch, next) = next_batch(&s.catalog, &tried, BATCH, limit.saturating_sub(towards_limit));
         if batch.is_empty() {
             break;
         }
-        checked = checked.saturating_add(batch.len());
+        let listed = batch.len();
+        checked = checked.saturating_add(listed);
         tried.extend(batch.iter().map(|u| u.id));
         let plan = sidecar_plan(s, &batch);
         let mut results = reader.read(batch, &next, &cancel, &|_| {});
         let sidecars = read_sidecars(&mut results, &plan, &cancel);
         let gone = away(&results);
+        towards_limit = towards_limit.saturating_add(listed.saturating_sub(gone.len()));
         remember_away(s, &gone);
         let r = apply(s, results, sidecars)?;
         disagree = disagree.saturating_add(r.sidecars_disagree);
         updated.extend(r.updated);
         unreadable = unreadable.saturating_add(r.unreadable);
         duplicates.extend(r.duplicates);
+        warnings.extend(r.warnings);
     }
-    Ok(json!({
+    let mut result = json!({
         "checked": checked,
         "updated": updated.iter().map(|i| i.0).collect::<Vec<_>>(),
         "unreadable": unreadable,
         "sidecarsDisagree": disagree,
         "duplicates": duplicates.iter().map(|(a, b)| json!({"id": a.0, "sameAs": b.0})).collect::<Vec<_>>(),
         "remaining": count_unread(&s.catalog),
-    }))
+    });
+    if !warnings.is_empty() {
+        result["warnings"] = serde_json::to_value(&warnings).unwrap_or_default();
+    }
+    Ok(result)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -544,7 +583,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Read Originals Not Yet Read",
         [],
         None,
-        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
+        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024, not counting files that aren't there; call again while `remaining` > 0 and `updated` isn't empty), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; refused while an import of the library is running or not finished; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates`; what a sidecar says that could not be carried over is in `warnings` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining, warnings?: [{path, code, photo, fields?}]}",
         always,
         read_originals
     )]
@@ -637,6 +676,27 @@ mod tests {
         let r = s.execute("library.readOriginals", &json!({})).unwrap();
         assert_eq!(r["checked"], DEFAULT_LIMIT, "{}", r["checked"]);
         assert_eq!(r["remaining"], 3);
+    }
+
+    /// A script loops on `limit`: files that aren't there must not use it up, or the ones after them are never read.
+    #[test]
+    fn files_that_are_not_there_do_not_count_towards_the_limit() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let photos = vec![
+            unread_photo(1, "/offline/a.NEF"),
+            unread_photo(2, "/offline/b.NEF"),
+            unread_photo(3, "/x/c.NEF"),
+            unread_photo(4, "/x/d.NEF"),
+            unread_photo(5, "/x/e.NEF"),
+        ];
+        let mut s = session_with(photos, probe_hashing(calls));
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!((&r["updated"], &r["checked"], &r["remaining"]), (&json!([3, 4]), &json!(4), &json!(3)), "{r}");
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!(r["updated"], json!([5]), "{r}");
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!((&r["updated"], &r["remaining"]), (&json!([]), &json!(2)), "the loop ends here: {r}");
+        assert_eq!(s.execute("library.readOriginals", &json!({"limit": 0})).unwrap()["checked"], 0);
     }
 
     #[test]

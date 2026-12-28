@@ -13,7 +13,7 @@ Synced with PhotoCraft 8d2e615 (2026-10-18).
 | Property | How |
 |---|---|
 | `PsdFile::from_bytes(b)?.to_bytes()? == b` for unmodified files | Channel data keeps its original encoding. Unknown blocks and resources are stored raw. Exact padding is recorded wherever it can vary: tagged blocks, layer info, section trailers. |
-| `from_bytes(to_bytes(f)) == f` for any model `f` | Canonical defaults: `padding: None` means "zero-pad to even", and the parser yields `None` whenever the file used that default. |
+| `from_bytes(to_bytes(f)) == f` for a model in canonical form | Canonical defaults: `padding: None` means zero-pad to even (to 4 for global blocks), and the parser yields `None` whenever the file used that default. A model the format cannot express reads back normalized: global blocks with no global layer mask gain an empty one. |
 | Lazy decoding | The parser only copies encoded bytes. Channels are decoded when asked (`ChannelData::decode`, `ImageData::decode`). |
 | No compositing | `PsdBuilder` takes the merged image from the caller. Without one, it writes a white placeholder and sets `has_real_merged_data = false` in resource 1057. |
 
@@ -140,20 +140,16 @@ padding-specific size limit.
 * Builder → `rgba8` correctness.
 * Unknown blend modes and unknown blocks pass through unchanged.
 
-`tests/corpus.rs` walks `corpus/psd/**/*.{psd,psb}` at the workspace root when that directory exists. For each file it asserts that parsing succeeds and the file round-trips byte for byte, and it prints a result per file. Without the directory it skips silently.
-
-The `cargo-fuzz` skeleton stays in PhotoCraft (`crates/psd/fuzz/`).
-
 ## Spec ambiguities and decisions
 
 * **Tagged block padding.** The spec says lengths are "rounded up to an even byte count". In practice writers either include the padding in the length or append it after the data, and pad to 2 or 4. The parser detects the padding that actually follows each block: the smallest k ≤ 3 after which the next signature or the end of the region appears. It stores that padding unless it matches the default.
 * **Layer info padding** (2 vs 4) is recorded the same way.
-* **16/32-bit layers** are read from global `Lr16` / `Lr32` blocks when the main layer info is empty. The block data is a layer-info body with no inner length field.
-* **Mask record layout.** The order is: rect, default color, flags, parameters (when flag bit 4 is set), then the real flags, background and rect whenever at least 18 bytes remain. Anything left over (for example the 2 padding bytes of the 20-byte form) is kept in `trailing`.
+* **16/32-bit layers** are read from the depth's global `Lr16` / `Lr32` block, or from a `Layr` block when there is no such block and the layer section holds no layers. A section that has layers of its own beside the block keeps them (`section_layer_info`), and a block that cannot be read leaves the section's layers. The block data is a layer-info body with no inner length field. An 8-bit file whose section holds no layers takes the first of the three blocks.
+* **Mask record layout.** The order is: rect, default color, flags, then (as Photoshop writes it, when flag bit 4 is set and both are there) the real flags, background and rect before the parameters; a file in the spec's order, parameters first, is recognised and kept that way. Anything left over (for example the 2 padding bytes of the 20-byte form) is kept in `trailing`.
 * **Mask channel rects.** Channel -2 uses the mask rect. Channel -3 uses the real mask rect.
 * **Merged ZIP data** is a single zlib stream over all planes. Prediction is applied per row across all planes.
 * **ZIP prediction at depth 1** is treated as byte-wise delta.
 * **`ObAr`** is read as a u32 prefix followed by a descriptor-shaped body, following ag-psd's reading. The spec does not document it.
 * **Descriptor `bool`** bytes other than 0/1 are normalized to 1 on write.
-* **Pascal names** have their pad bytes written as zeros. A layer & mask section that contains only a zero layer-info length is normalized to an empty section. These are the only known non-byte-exact cases, and both are pathological.
+* **Pascal names** have their pad bytes written as zeros. Image resource pad bytes are written as zeros. A layer & mask section that contains only a zero layer-info length is normalized to an empty section. These are the known non-byte-exact cases, and all are pathological.
 * **Header limits.** The parser accepts up to 300 000 × 300 000 for both versions. `PsdFile::validate()` enforces the spec's 30 000 limit for PSD.

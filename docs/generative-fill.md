@@ -46,7 +46,7 @@ else the interpreter; both give ORT's pixels on the test picture (`cargo test -p
   click **Remove** or **Generate**. The button decides what is asked, never the box's words:
   - **Remove**, box empty: erases the selection, continues the background (the service's erase model where it has one).
   - **Remove**, with text: instruction edit ("remove the red cup") inside the selection only. Services with no
-    instruction edit (Stability, fal.ai) refuse in plain words; the text is never sent to an inpainting model (6 Dec: a
+    instruction edit (fal.ai) refuse in plain words; the text is never sent to an inpainting model (6 Dec: a
     removal with text went to FLUX.1 Fill and painted a red blob).
   - **Generate** (Generative Fill): invents what the text says ("add a tree", "add a shadow", "add a sunflare") inside
     the selection; needs text. Only pixels inside the selection are kept.
@@ -82,10 +82,10 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 | Provider | Model (Generate / Remove with text / Remove empty) | Mask | Native crop | About | Uploads used for training |
 |---|---|---|---|---|---|
 | **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.05 / image at medium quality (1.5 MP crop, measured 9 Dec: 1,616 input + 1,132 output tokens at $8 / $30 per million) | no (API); 30-day abuse retention |
-| Stability AI | Inpaint / none (refuses text) / Erase | yes | up to 3072 px a side | $0.05 | **yes, unless you switch it off** in your account |
 | Black Forest Labs | FLUX.2 [pro] / FLUX.2 [pro] / FLUX Erase | none for FLUX.2: the crop is sent with the selection painted solid green | up to 2048 px | $0.03 first MP + $0.015 each further MP, for the output and again for the input picture: $0.075 for a 1.5 MP crop (measured 9 Dec) | **terms allow it**; no images of anyone under 18 |
 | fal.ai | FLUX Fill / object removal | yes | up to 2048 px | $0.05 / MP | not stated; Chromaforge asks fal not to store the request |
 
+- **Retired:** Stability AI was offered until it retired the image endpoints the app called (10 December 2026). Asking for the provider `stability` says so. Edits made with it keep their patches and look the same. A Stability key saved earlier stays, unused, in `genfill-keys.json`; delete that entry or revoke the key in your Stability account.
 - **Omissions:** Adobe Firefly (clean-room policy + enterprise API), Gemini image models (no pixel mask), Replicate (256 KB inline cap).
 - **Provenance marks:** App extracts RGB pixels only (discards C2PA metadata in returned PNGs); pixel-embedded watermarks (e.g., SynthID) may survive in the patch, attenuated by colour matching and grain. Writing XMP AI-fill provenance is a follow-up.
 
@@ -108,8 +108,6 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 - **OpenAI (GPT Image)**: best at following a written prompt and understanding the whole scene;
   redraws the whole crop (details can drift), at most 1536 px per request, 30–60 s per request,
   about $0.20. Does not train on API uploads.
-- **Stability AI (Erase / Inpaint)**: best at removing without a prompt and at large areas (3072
-  px); follows prompts less well; trains on uploads unless switched off in the account. About $0.05.
 - **Black Forest Labs (FLUX.2 [pro] / Erase)**: photographic realism, textures, adding objects that fit the light (2048 px);
   its terms allow training on uploads with no opt-out; not for photos of children. About $0.08 for a 1.5 MP crop.
 - **fal.ai**: FLUX Fill and object removal in one pay-as-you-go account (2048 px); does not say

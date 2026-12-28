@@ -224,3 +224,15 @@ fn copy_and_paste_carry_the_reference_and_its_amount() {
     let m = b.merged(&vig).unwrap();
     assert_eq!((m.optics.vignetting_calibration, m.optics.vignetting_calibration_amount), (b.optics.vignetting_calibration.clone(), 40.0));
 }
+
+/// What `vignetting-calibration --save-settings` writes: taken back, it names the map, carries it whole and applies
+/// it at the default amount.
+#[test]
+fn a_portable_partial_reads_back_as_the_map_at_the_default_amount() {
+    let m = map(1.5, None);
+    let mut v = portable_partial(&m);
+    let applied = DevelopSettings::default().merged(&v).unwrap();
+    assert_eq!(applied.optics.vignetting_calibration, Some(VignettingMapId::of(&m)));
+    assert_eq!(applied.optics.vignetting_calibration_amount, DEFAULT_VIGNETTING_CALIBRATION_PERCENT);
+    assert_eq!(absorb_portable(&mut v), Some((VignettingMapId::of(&m), m)));
+}

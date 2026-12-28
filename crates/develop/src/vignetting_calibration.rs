@@ -212,6 +212,15 @@ pub fn embed_portable(v: &mut Value, lookup: impl FnOnce(&VignettingMapId) -> Op
     }
 }
 
+/// Partial settings that apply `map`, in the portable form ([`embed_portable`]) with the default amount: what
+/// `render --settings`, `develop.merge` and a preset take.
+pub fn portable_partial(map: &EmbeddedVignettingMap) -> Value {
+    let id = VignettingMapId::of(map);
+    let mut v = serde_json::json!({"optics": {"vignetting_calibration": id.as_str()}});
+    embed_portable(&mut v, |_| Some(map.clone()));
+    complete_partial(&v).into_owned()
+}
+
 /// Take the map out of portable settings `v` ([`embed_portable`]): `v` keeps only the id, the map is returned for the
 /// catalog. The map's own id wins (a disagreeing hand-edited id is corrected); a map that doesn't read back whole is
 /// dropped and the id stays.

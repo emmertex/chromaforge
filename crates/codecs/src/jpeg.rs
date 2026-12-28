@@ -56,7 +56,8 @@ pub(crate) fn parse_markers(b: &[u8]) -> Option<Markers> {
             p += 1;
             continue;
         }
-        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+        // (`FF 00` is a stuffed byte, not a marker: it carries no length either)
+        if marker == 0x00 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             p += 2;
             continue;
         }
@@ -169,8 +170,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 
 const MAX_APP1: u32 = 128;
 
+/// Lossless (SOF3) files and sequential scans that don't interleave the components: zune-jpeg can't
+/// decode them.
+fn needs_jpeg_decoder(m: &Markers) -> bool {
+    m.sof == 0xC3 || (matches!(m.sof, 0xC0 | 0xC1) && m.first_scan_components < m.components)
+}
+
 /// Dimensions and EXIF orientation from markers (no scan decode). Rejects missing frame header,
-/// unsupported SOF/components, or missing EOI (truncated).
+/// unsupported SOF/precision/components, too many APP1 markers, or missing EOI (truncated): what
+/// [`decode`] refuses from the markers alone.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let bytes = &*without_sef_trailer(bytes);
     let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
@@ -180,6 +188,12 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     check_size(F, m.width as u64, m.height as u64, &DecodeOptions::default())?;
     if !matches!(m.sof, 0xC0..=0xC3) {
         return Err(Error::Unsupported(F, "arithmetic-coded or hierarchical JPEG"));
+    }
+    if m.precision != 8 && m.sof != 0xC3 {
+        return Err(Error::Unsupported(F, "JPEG with more than 8 bits per sample and lossy compression"));
+    }
+    if m.app1 > MAX_APP1 {
+        return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
     if !matches!(m.components, 1 | 3 | 4) {
         return Err(Error::Malformed(F, format!("{} colour components", m.components)));
@@ -263,7 +277,14 @@ fn sef_image_end(b: &[u8]) -> Option<usize> {
     Some(start)
 }
 
-pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback: Option<crate::NamedSpace>) -> Result<Decoded> {
+/// The colour an enclosing file declares for a JPEG inside it, for one that declares none itself.
+#[derive(Default)]
+pub(crate) struct Inherited {
+    pub icc: Option<Vec<u8>>,
+    pub space: Option<crate::NamedSpace>,
+}
+
+pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback: Option<Inherited>) -> Result<Decoded> {
     let bytes = &*without_sef_trailer(bytes);
     let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
     if m.components == 0 {
@@ -279,19 +300,17 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
     // zune-jpeg handles the common cases fastest; jpeg-decoder covers DCT scaling, CMYK/YCCK,
     // 12-bit, non-interleaved sequential scans (which zune-jpeg 0.5 mis-decodes with subsampling)
     // and every lossless (SOF3) file, which zune-jpeg refuses outright.
-    let lossless = m.sof == 0xC3;
-    let non_interleaved = matches!(m.sof, 0xC0 | 0xC1) && m.first_scan_components < m.components;
-    let raw = if m.components == 4 || scale_to.is_some() || m.precision > 8 || non_interleaved || lossless {
+    let raw = if m.components == 4 || scale_to.is_some() || m.precision > 8 || needs_jpeg_decoder(&m) {
         decode_jpeg_decoder(bytes, &m, scale_to, opts)?
     } else {
         decode_zune(bytes, &m, opts)?
     };
-    // A raw container may carry the colour declaration of an otherwise untagged preview.
-    // Apply it before linearization/resizing; existing JPEG metadata always wins.
-    let hint = fallback
-        .filter(|_| m.icc.is_none() && !m.icc_invalid && m.exif.is_none())
-        .map(|space| crate::SourceSpace::named(space, crate::SpaceOrigin::Container));
-    let meta = Meta { icc: m.icc, icc_invalid: m.icc_invalid, exif: m.exif, xmp: m.xmp, hint, ..Default::default() };
+    // A raw container or a main image may carry the colour declaration of an otherwise untagged
+    // preview. Apply it before linearization/resizing; existing JPEG metadata always wins.
+    let inherited = fallback.filter(|_| m.icc.is_none() && !m.icc_invalid && m.exif.is_none()).unwrap_or_default();
+    let hint = inherited.space.map(|space| crate::SourceSpace::named(space, crate::SpaceOrigin::Container));
+    let icc = m.icc.or(inherited.icc);
+    let meta = Meta { icc, icc_invalid: m.icc_invalid, exif: m.exif, xmp: m.xmp, hint, ..Default::default() };
     finish(F, raw, meta, (m.width, m.height), opts)
 }
 
@@ -340,16 +359,14 @@ fn decode_jpeg_decoder(bytes: &[u8], m: &Markers, scale_to: Option<(u32, u32)>, 
     let px = d.decode().map_err(|e| Error::Malformed(F, e.to_string()))?;
     let info = d.info().ok_or_else(|| Error::Malformed(F, "no info".into()))?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let (model, buf, depth) = match info.pixel_format {
-        PixelFormat::L8 => (Model::Gray, Buf::U8(px), 8),
-        PixelFormat::L16 => (Model::Gray, Buf::U16(lossless_samples(&px, m.precision)), 16),
-        // A lossless frame over 8 bits per sample still reports `RGB24` (or `CMYK32`), but its
-        // buffer holds two native-endian bytes per sample like L16.
-        PixelFormat::RGB24 if m.precision > 8 => (Model::Rgb, Buf::U16(lossless_samples(&px, m.precision)), 16),
-        PixelFormat::RGB24 => (Model::Rgb, Buf::U8(px), 8),
-        PixelFormat::CMYK32 if m.precision > 8 => (Model::Cmyk, Buf::U16(lossless_samples(&px, m.precision)), 16),
-        PixelFormat::CMYK32 => (Model::Cmyk, Buf::U8(px), 8),
+    let model = match info.pixel_format {
+        PixelFormat::L8 | PixelFormat::L16 => Model::Gray,
+        PixelFormat::RGB24 => Model::Rgb,
+        PixelFormat::CMYK32 => Model::Cmyk,
     };
+    // A lossless frame of other than 8 bits per sample holds two native-endian bytes per sample,
+    // whatever the pixel format says (it reports `L8` under 8 bits, `RGB24` or `CMYK32` over).
+    let (buf, depth) = if m.precision == 8 { (Buf::U8(px), 8) } else { (Buf::U16(lossless_samples(&px, m.precision)), 16) };
     Ok(Raw { width: w, height: h, model, alpha: false, premultiplied: false, buf, bit_depth: depth })
 }
 
@@ -381,7 +398,8 @@ fn scaled_request(w: u32, h: u32, mw: u32, mh: u32) -> (u16, u16) {
     (tw as u16, th as u16)
 }
 
-/// Fast path: embedded JPEG preview (EXIF IFD1 or largest MPF) with long edge ≥ `max_edge`.
+/// Fast path: an embedded JPEG preview (EXIF IFD1 or MPF) with the main image's aspect: the smallest with a long edge
+/// ≥ `max_edge`, else the largest ≥ `min_edge` (the two are equal unless a caller accepts a smaller preview).
 pub(crate) fn embedded_thumbnail(bytes: &[u8], max_edge: u32, min_edge: u32) -> Option<Thumbnail> {
     let m = parse_markers(bytes)?;
     let summary = m.exif.as_deref().map(exif::summarize).unwrap_or_default();
@@ -423,7 +441,9 @@ pub(crate) fn embedded_thumbnail(bytes: &[u8], max_edge: u32, min_edge: u32) -> 
         }
     }
     let (_, data, source) = best?;
-    let d = decode(data, &DecodeOptions::fit(max_edge, max_edge)).ok()?;
+    // a preview is in the main image's colour space, usually without saying so
+    let inherited = Inherited { icc: m.icc.clone(), space: summary.adobe_rgb_hint.then_some(crate::NamedSpace::AdobeRgb) };
+    let d = decode_with_fallback(data, &DecodeOptions::fit(max_edge, max_edge), Some(inherited)).ok()?;
     Some(Thumbnail { image: d.to_srgb8(), orientation, source, source_width: m.width, source_height: m.height })
 }
 
@@ -478,8 +498,7 @@ pub(crate) fn decode_codes8(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<u8
     if !matches!(m.components, 1 | 3) || m.precision != 8 {
         return Err(Error::Malformed(F, "expected an 8-bit greyscale or RGB image".into()));
     }
-    let non_interleaved = matches!(m.sof, 0xC0 | 0xC1) && m.first_scan_components < m.components;
-    let raw = if non_interleaved {
+    let raw = if needs_jpeg_decoder(&m) {
         decode_jpeg_decoder(bytes, &m, None, &DecodeOptions::default())?
     } else {
         decode_zune(bytes, &m, &DecodeOptions::default())?
@@ -758,6 +777,61 @@ mod tests {
         let d = crate::decode(&bytes, DecodeOptions::default()).unwrap();
         assert_eq!((d.width, d.height), (8, 1));
         assert_eq!(d.bit_depth, 8);
+    }
+
+    /// jpeg-decoder gives two bytes a sample for every lossless precision but 8, below as well as above.
+    #[test]
+    fn lossless_samples_under_8_bits_are_two_bytes_each() {
+        for (components, model) in [(1, Model::Gray), (3, Model::Rgb), (4, Model::Cmyk)] {
+            let bytes = lossless_jpeg(components, 2, 4);
+            let m = parse_markers(&bytes).unwrap();
+            let raw = decode_jpeg_decoder(&bytes, &m, None, &DecodeOptions::default()).unwrap();
+            let Buf::U16(v) = &raw.buf else { panic!("expected 16-bit samples for {components} components") };
+            assert_eq!(v, &vec![8u16 << 12; 2 * components as usize]);
+            assert_eq!(raw.model, model);
+        }
+    }
+
+    #[test]
+    fn eight_bit_lossless_sample_codes_decode() {
+        let (w, h, ch, v) = decode_codes8(&lossless_jpeg(1, 8, 8)).unwrap();
+        assert_eq!((w, h, ch, v), (8, 1, 1, vec![128; 8]));
+    }
+
+    fn plain_jpeg() -> Vec<u8> {
+        use crate::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+        encode_jpeg(&EncodeImage::new(16, 8, 1, Samples::U8(&[90; 128])), 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap()
+    }
+
+    /// What `decode` refuses outright, `header` refuses too: a file must not be listed and then never open.
+    #[test]
+    fn the_header_probe_refuses_what_decode_refuses() {
+        let good = plain_jpeg();
+        let mut many = good[..2].to_vec();
+        for _ in 0..=MAX_APP1 {
+            many.extend([0xFF, 0xE1, 0, 4, 1, 2]);
+        }
+        many.extend_from_slice(&good[2..]);
+        // 12-bit DCT: jpeg-decoder reads only 8-bit DCT and lossless
+        let mut deep = good.clone();
+        let sof = deep.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        deep[sof + 1] = 0xC1;
+        deep[sof + 4] = 12;
+        for bytes in [many, deep] {
+            assert!(crate::decode(&bytes, DecodeOptions::default()).is_err());
+            assert!(header(&bytes).is_err());
+        }
+        assert!(header(&good).is_ok() && header(&lossless_jpeg(1, 8, 12)).is_ok());
+    }
+
+    /// `FF 00` carries no length: between segments it is two stray bytes, not a segment to jump by.
+    #[test]
+    fn a_stuffed_zero_between_segments_is_not_a_segment() {
+        let good = plain_jpeg();
+        let bytes = [&good[..2], &[0xFF, 0x00], &good[2..]].concat();
+        let m = parse_markers(&bytes).unwrap();
+        assert_eq!((m.width, m.height, m.components), (16, 8, 1));
+        assert!(header(&bytes).is_ok());
     }
 
     /// Rewrites an encoded file's frame-header dimensions: same tables and scan, a hostile

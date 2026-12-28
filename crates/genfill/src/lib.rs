@@ -28,5 +28,25 @@ pub mod cloud;
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
 pub mod local;
 
+/// An online service the app offered once. Saved edits and choices keep its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retired {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// What a caller who names it is told.
+    pub why: &'static str,
+}
+
+const RETIRED: [Retired; 1] = [Retired {
+    id: "stability",
+    name: "Stability AI",
+    why: "Stability AI is no longer offered: it retired the image endpoints the app used (10 December 2026). Choose another service; photos filled with it are unchanged.",
+}];
+
+/// The retired service called `id`, if there was one.
+pub fn retired(id: &str) -> Option<Retired> {
+    RETIRED.into_iter().find(|r| r.id == id)
+}
+
 pub use encode::Neutral;
 pub use patch::{PatchError, PatchInfo, PatchLayer};

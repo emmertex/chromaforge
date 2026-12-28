@@ -10,7 +10,7 @@ const MANIFEST: &str = r#"{
   "author": "the app's authors",
   "permissions": {"catalog": true},
   "commands": [
-    {"id": "count", "label": "Count Photos", "menu": "Examples",
+    {"id": "count", "label": "Count Photos", "menu": "Examples", "dialogKeeps": "fixed",
      "dialog": [{"key": "label", "label": "Label", "type": "text", "default": "Photos"}]},
     {"id": "mark", "label": "Mark Selected", "menu": "Examples"}
   ],

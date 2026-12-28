@@ -142,9 +142,10 @@ impl Spectrum {
     /// Trapezoid integral over `[start, end]` (negative bound = spectrum endpoint); `0.0` if disjoint/empty.
     pub fn integrate(&self, start: f64, end: f64) -> f64 {
         let n = self.bands.len();
-        let start = if start < 0.0 { self.bands[0] } else { start };
-        let end = if end < 0.0 { self.bands[n - 1] } else { end };
-        if start >= end || end <= self.bands[0] || start >= self.bands[n - 1] {
+        let (Some(&first), Some(&last)) = (self.bands.first(), self.bands.last()) else { return 0.0 };
+        let start = if start < 0.0 { first } else { start };
+        let end = if end < 0.0 { last } else { end };
+        if start >= end || end <= first || start >= last {
             return 0.0;
         }
 
@@ -257,6 +258,12 @@ impl Spectrum {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integrating_nothing_gives_nothing() {
+        let empty = super::Spectrum::from_pairs(&[], &[]);
+        assert_eq!((empty.integrate(-1.0, -1.0), empty.integrate(1.0, 2.0)), (0.0, 0.0));
+    }
+
     use super::*;
 
     fn flat(n: usize, value: f64) -> Spectrum {

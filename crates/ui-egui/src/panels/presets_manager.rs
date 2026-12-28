@@ -37,6 +37,8 @@ pub(crate) mod dense;
 
 /// The manager's window id (its size lives under it).
 pub const WINDOW: &str = "app-presets-manager";
+/// The name its size and place are saved under.
+pub const KEPT: &str = "presetsManager";
 /// The list's key (its group headers' widgets, and its drag and drop).
 const KEY: &str = "presetsManager";
 /// The width the window opens at the first time (capped to the screen).

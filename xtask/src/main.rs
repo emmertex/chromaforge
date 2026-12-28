@@ -22,6 +22,7 @@ mod package_size;
 mod parity;
 mod quarantine;
 mod rename;
+mod sdk;
 mod skip_gate;
 mod stats;
 mod threads;
@@ -132,7 +133,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), sdk-test (cargo test in each workspace under sdk/), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -141,7 +142,7 @@ commands:
                   --hardware also runs the GPU tests on every backend with a hardware adapter; --summary-md prints
                   the Markdown summary.
                   --quick: only what the changes since the merge base with origin/staging (or REF) can
-                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp when they apply
+                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp / sdk-test when they apply
                   (stamp's fmt always, its clippy only when sdk/stamp or a root config file it reads changed).
                   One ci runs at a time per machine; others wait (<PREFIX>_CI_SLOTS=N for N at once,
                   <PREFIX>_CI_LOCK=off to skip the lock)
@@ -851,6 +852,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         Some(p) => match step {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
+            "sdk-test" => p.sdk,
             "parity" => p.parity,
             "toasts" | "threads" => p.toasts,
             _ => true,
@@ -924,6 +926,8 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
                 run(c, "cargo clippy --all-targets --locked -- -D warnings (in sdk/stamp)")
             }),
         ),
+        // the workspaces under `sdk/` are excluded from the root one, so `test` never reaches them
+        ("sdk-test", Box::new(|| sdk::test(&root))),
         (
             "test",
             Box::new(|| {
@@ -941,7 +945,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             }),
         ),
     ];
-    steps.retain(|(name, _)| wants(name) && !(fast && *name == "test"));
+    steps.retain(|(name, _)| wants(name) && !(fast && matches!(*name, "test" | "sdk-test")));
     if hardware {
         steps.push((
             "gpu-backends",

@@ -204,3 +204,23 @@ fn a_folder_scan_and_a_lightroom_task_at_a_reopen_are_stopped() {
     let stopped = h.app.torn_notice.as_ref().map(|n| n.stopped.clone()).unwrap_or_default();
     assert!(stopped.contains(&StoppedTask::FolderScan) && stopped.contains(&StoppedTask::LightroomImport), "{stopped:?}");
 }
+
+/// What the window held open about the library that was torn (dialogs, the reference and compare views) is gone when it
+/// is opened again.
+#[test]
+fn a_reopen_drops_what_the_window_held_of_the_old_library() {
+    let dir = lcc_testkit::TempDir::new("lcc-ui-torn-reset");
+    let mut h = app_with_photos(&dir, 3);
+    h.app.lightroom_last = Some(json!({"imported": 1}));
+    h.app.ui.reference = Some(1);
+    h.app.ui.compare = Some((1, 2));
+    h.app.ui.dialog = Some(crate::state::Dialog::About);
+    h.app.catalog_ui.dialog = Some(crate::catalog_ui::CatalogDialog::NewCatalog { parent: "/p".into(), name: "n".into() });
+    assert_eq!(state(&tear(&mut h)), TornState::Reopened);
+    h.step();
+    h.step();
+    assert!(h.app.torn_notice.is_some());
+    assert!(h.app.ui.dialog.is_none() && h.app.catalog_ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+    assert_eq!((h.app.ui.reference, h.app.ui.compare), (None, None));
+    assert_eq!(h.app.lightroom_last, None);
+}

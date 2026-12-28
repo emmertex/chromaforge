@@ -20,6 +20,8 @@ use std::path::Path;
 
 /// Bytes kept at the start of each image block.
 pub const BLOCK_HEAD: u64 = 64 * 1024;
+/// The compression code of an Epson ERF's raw strip.
+const ERF_COMPRESSED: u16 = 32769;
 
 /// Directories followed at most (a loop or a damaged file stops the walk).
 const MAX_IFDS: usize = 256;
@@ -217,6 +219,7 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
     // the camera's maker (IFD0 comes first): a Nikon compressed raw keeps more of its image ([`NIKON_HEAD_ROWS`]); a
     // Samsung one is an SRW for [`lcc_raw::sparse::header_probe_decodes_image`]
     let mut nikon = false;
+    let mut epson = false;
     while let Some(off) = todo.pop() {
         if off == 0 {
             continue;
@@ -230,10 +233,16 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
             if e.tag == 271 {
                 let make = ascii(f, order, e, len)?.map(|m| m.trim_start().to_ascii_uppercase()).unwrap_or_default();
                 nikon |= make.starts_with("NIKON");
-                // (the format probe sees only the head, where an SRW's raw directory may not be: it then says a plain
-                // TIFF, or nothing. Samsung's raw IFDs use private compressions, so the Make says enough)
-                if matches!(format, None | Some(lcc_raw::RawFormat::OtherTiff)) && make.starts_with("SAMSUNG") {
-                    format = Some(lcc_raw::RawFormat::Srw);
+                // (the format probe sees only the head, where an SRW's raw directory may not be, and an ERF's or MEF's
+                // strip doesn't fit: it then says a plain TIFF, or nothing. The Make says enough)
+                if matches!(format, None | Some(lcc_raw::RawFormat::OtherTiff)) {
+                    if make.starts_with("SAMSUNG") {
+                        format = Some(lcc_raw::RawFormat::Srw);
+                    } else if make.starts_with("MAMIYA") {
+                        format = Some(lcc_raw::RawFormat::Mef);
+                    }
+                    // (Epson also makes scanners: only its raw coding, below, says ERF)
+                    epson = make.contains("EPSON");
                 }
             }
             if SUB_IFD_TAGS.contains(&e.tag) {
@@ -262,6 +271,9 @@ fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> 
                 }
             };
             let compression = scalar(259, f, &mut budget)?.and_then(|c| u16::try_from(c).ok());
+            if epson && compression == Some(ERF_COMPRESSED) {
+                format = Some(lcc_raw::RawFormat::Erf);
+            }
             if compression.is_some_and(|c| lcc_raw::sparse::header_probe_decodes_image(format, Some(c)).is_some()) {
                 return Ok(None);
             }
@@ -584,6 +596,20 @@ mod tests {
         }
         std::fs::write(&path, maker_tiff(10 * mb, b"SAMSUNG\0", 32769, 4096, &strip)).unwrap();
         assert!(read(&path, u64::MAX).unwrap().is_some_and(|s| s.read < 3 * mb as u64), "an uncompressed Samsung strip");
+    }
+
+    /// ERF and MEF probes measure their white balance over the whole strip, so a browse reads them whole. Their raw
+    /// directory lies beyond what the format probe of the head accepts, so the Make says which they are.
+    #[test]
+    fn an_erf_or_mef_is_left_to_a_whole_read() {
+        let dir = lcc_testkit::TempDir::new("lc-sparse-read-erf-mef");
+        let path = dir.path().join("x.raw");
+        let mb = 1024 * 1024;
+        let strip = [(mb as u32, 8 * mb as u32)];
+        for (make, compression) in [(&b"SEIKO EPSON CORP.\0"[..], 32769), (&b"Mamiya-OP Co.,Ltd.\0"[..], 1)] {
+            std::fs::write(&path, maker_tiff(10 * mb, make, compression, 4096, &strip)).unwrap();
+            assert!(read(&path, u64::MAX).unwrap().is_none(), "{}", String::from_utf8_lossy(make));
+        }
     }
 
     /// A Samsung raw whose raw directory lies past the head (an NX3000's, NX500's, NX mini's layout), where the format

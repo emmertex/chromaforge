@@ -15,7 +15,7 @@ const MANIFEST: &str = r#"{
     {"key": "order", "label": "Order", "type": "choice", "options": ["Most used", "A to Z"], "default": "Most used"}
   ],
   "commands": [
-    {"id": "apply", "label": "Apply Keyword…", "prepare": true,
+    {"id": "apply", "label": "Apply Keyword…", "prepare": true, "dialogKeeps": "untilQuit",
      "dialog": [
        {"key": "keyword", "label": "Keyword", "type": "choice", "options": []},
        {"key": "remove", "label": "Remove it instead", "type": "bool", "remember": false}

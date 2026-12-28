@@ -7,7 +7,7 @@ use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
 use serde_json::json;
 
 use crate::Session;
-use crate::profile_bodies::{ImportProfile, body_from, file_body};
+use crate::profile_bodies::{body_from, file_body};
 
 const BODY: &str = "Canon EOS R5 C|653499300171";
 
@@ -108,45 +108,6 @@ fn a_browsed_photo_given_its_own_profile_keeps_it() {
     s.set_develop(id, d, "Profile").unwrap();
     assert!(s.catalog.photo(id).unwrap().edited.is_some());
     assert_eq!(rendered_camera(&mut s, id), "");
-}
-
-/// The Import panel's camera profile is for the import: a browsed raw renders, and is prepared and
-/// cached, with its body's own profile whatever the panel says (as in OneSlips), so a change
-/// there neither changes nor invalidates what the browse view shows.
-#[test]
-fn the_import_panel_choice_never_changes_how_a_browsed_photo_renders() {
-    let mut s = Session::new();
-    s.body_profiles.insert(BODY.into(), "lc".into());
-    let id = browsed(&mut s, "/nonexistent/IMG_0005.CR3", "653499300171");
-    let plain = browsed(&mut s, "/nonexistent/IMG_0006.CR3", "653499300174");
-    let seen = |s: &mut Session| {
-        let (r, t) = (s.render_job(id, 64, 64, false, true).unwrap(), s.thumb_job(id, 256).unwrap());
-        let (q, pl) = (s.quick_view_job(id, 64, true).unwrap(), s.placement_of(id, true).unwrap());
-        (r.settings.profile.camera.clone(), r.key, t.key, q.key, pl, s.render_job(plain, 64, 64, false, true).unwrap().key)
-    };
-    let before = seen(&mut s);
-    assert_eq!(before.0, "lc", "the body's own profile");
-    for choice in [
-        ImportProfile::PerBody([(BODY.to_string(), String::new())].into()),
-        ImportProfile::All(String::new()),
-        ImportProfile::All("lc".into()),
-        ImportProfile::PerBody(Default::default()),
-        ImportProfile::Auto,
-    ] {
-        s.import_profile_choice = choice.clone();
-        assert_eq!(seen(&mut s), before, "{choice:?}: the same picture, the same cache keys");
-    }
-    s.import_profile_choice = ImportProfile::All("lc".into());
-    assert_eq!(rendered_camera(&mut s, plain), "", "a body with no default: the camera's, whatever the panel says");
-    // the import applies the panel's choice: added to the library, the record holds it
-    s.execute("photo.addToLibrary", &json!({"ids": [id.0, plain.0]})).unwrap();
-    for i in [id, plain] {
-        let p = s.catalog.photo(i).unwrap();
-        assert!(!p.local);
-        assert_eq!(p.develop.profile.camera, "lc");
-        assert_eq!(rendered_camera(&mut s, i), "lc");
-    }
-    s.import_profile_choice = ImportProfile::Auto;
 }
 
 #[test]
@@ -263,4 +224,79 @@ fn a_browsed_raws_decode_does_not_change_the_look_its_pictures_have() {
     assert!(before.close_to(&after), "{before:?} vs {after:?}");
     // a raw with no profile of its body's decodes with its record's own colour: what the decode reads is recorded
     assert_eq!(s.catalog.photo(plain).unwrap().as_shot_wb, Some((5063.0, 15.0)));
+}
+
+/// A file is asked for its serial number only when a body of its camera has a default profile. The check in front of it
+/// may let too many through, never too few.
+#[test]
+fn a_file_is_read_for_its_serial_only_when_a_default_could_apply() {
+    let asked = |defaults: &[&str], model: &str, camera: &str| {
+        let mut s = Session::new();
+        for k in defaults {
+            s.body_profiles.insert((*k).into(), "lc".into());
+        }
+        let id = browsed(&mut s, "/gone/_SA94454.ARW", "");
+        let mut p = (**s.catalog.photo(id).unwrap()).clone();
+        (p.meta.camera_model, p.meta.camera) = (model.into(), camera.into());
+        // the adding above may have asked already, for the camera it had
+        let before = s.file_serials.asked();
+        let found = s.body_default(&p).is_some();
+        (s.file_serials.asked() - before, found)
+    };
+    let sony = |defaults: &[&str]| asked(defaults, "ILCE-9", "Sony ILCE-9");
+    assert_eq!(sony(&[]), (0, false), "no defaults at all");
+    assert_eq!(sony(&["ILCE-9M2|55"]), (0, false), "another model whose name begins the same");
+    assert_eq!(sony(&["ILCE|55"]), (0, false), "a name that is only the beginning of this one");
+    assert_eq!(sony(&["Canon EOS R5 C|55", "|55", "ILCE-9"]), (0, false), "another camera, no camera, no body");
+    assert_eq!(sony(&["ILCE-9|55"]), (1, false), "a body of this model: which one took it?");
+    assert_eq!(sony(&["Sony ILCE-9|55"]), (1, false), "the same under the camera's whole name");
+    assert_eq!(sony(&["ILCE-9|file:SA"]), (1, true), "a body known by its file names");
+    assert_eq!(asked(&["Sony ILCE-9|55"], "", "Sony ILCE-9"), (1, false), "no model: the camera's name is it");
+    assert_eq!(asked(&["ILCE-9|55"], "ILCE-9", ""), (1, false), "no camera name");
+    assert_eq!(asked(&["ILCE-9|55"], "", ""), (0, false), "nothing known of the camera");
+}
+
+/// The list of camera bodies asks a file for its serial number only where that can say which body it is: not without a
+/// camera model, and not where the maker note's number is known.
+#[test]
+fn a_file_is_not_read_for_a_serial_that_can_name_no_body() {
+    let asked = |model: &str, maker_serial: &str| {
+        let mut s = Session::new();
+        let id = browsed(&mut s, "/gone/_SA94454.ARW", "");
+        let mut p = (**s.catalog.photo(id).unwrap()).clone();
+        (p.meta.camera_model, p.meta.camera, p.meta.maker_serial) = (model.into(), model.into(), maker_serial.into());
+        let key = s.body_key(&p, false);
+        (s.file_serials.asked(), key)
+    };
+    let by_name = Some("NIKON D500|file:SA".to_string());
+    assert_eq!(asked("NIKON D500", ""), (1, by_name.clone()));
+    assert_eq!(asked("NIKON D500", " "), (1, by_name.clone()), "a blank one is none");
+    assert_eq!(asked("NIKON D500", "2000123"), (0, by_name), "it still tells no bodies apart");
+    assert_eq!(asked("", ""), (0, None));
+    assert_eq!(asked("", "2000123"), (0, None));
+}
+
+/// [`crate::profile_bodies::any_body_profile`] is true wherever [`crate::profile_bodies::body_profile`] finds one.
+#[test]
+fn no_default_is_lost_to_the_check_in_front_of_it() {
+    use crate::profile_bodies::{any_body_profile, body_profile, key};
+    let models = ["ILCE-9", "ILCE-9M2", "Sony ILCE-9", "SONY ILCE-9", " ILCE-9 ", "NIKON Z 9", "Nikon NIKON Z 9", "a|b", "ILCE", ""];
+    let bodies = ["55", "file:SA", "x|y", ""];
+    let mut found = 0;
+    for kept in models {
+        for kept_body in bodies {
+            let map = std::collections::BTreeMap::from([(key(kept, kept_body), "lc".to_string())]);
+            for model in models {
+                for camera in models {
+                    for body in bodies {
+                        if body_profile(&map, &key(model, body), camera).is_some() {
+                            found += 1;
+                            assert!(any_body_profile(&map, model, camera), "{map:?} {model:?} {camera:?} {body:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 400, "{found}: the grid must have finds in it");
 }

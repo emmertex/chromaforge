@@ -21,8 +21,8 @@ const MODEL: &str = "SX-1";
 const LOOK: &str = "Synth Vivid";
 const PHOTOS: usize = 12;
 
-fn scratch() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("lcc-cli-lrcal-e2e-{}", std::process::id()));
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lcc-cli-lrcal-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -175,13 +175,46 @@ fn run(cmd: &mut Command) -> String {
     format!("{out}{err}")
 }
 
+/// The XMP a Lightroom export at the baseline preset carries, as far as the fit reads it.
+const LIGHTROOM_SETTINGS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="15.4" crs:HasSettings="True" crs:Exposure2012="0.00" crs:WhiteBalance="As Shot"/></rdf:RDF></x:xmpmeta>"#;
+
+/// Give a little-endian TIFF `xmp` as its XMP packet (tag 700): a new first IFD appended at the end.
+fn set_xmp(path: &Path, xmp: &str) {
+    let mut b = std::fs::read(path).unwrap();
+    assert_eq!(&b[..4], b"II*\0", "a little-endian TIFF");
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = u32_at(&b, 4);
+    let n = u16::from_le_bytes(b[ifd..ifd + 2].try_into().unwrap()) as usize;
+    let mut entries: Vec<[u8; 12]> = (0..n).map(|i| b[ifd + 2 + i * 12..ifd + 14 + i * 12].try_into().unwrap()).collect();
+    let next = u32_at(&b, ifd + 2 + n * 12) as u32;
+    entries.retain(|e| u16::from_le_bytes([e[0], e[1]]) != 700);
+    let at = b.len() as u32;
+    b.extend_from_slice(xmp.as_bytes());
+    if b.len() % 2 == 1 {
+        b.push(0);
+    }
+    let mut e = [0u8; 12];
+    e[..2].copy_from_slice(&700u16.to_le_bytes());
+    e[2..4].copy_from_slice(&1u16.to_le_bytes()); // BYTE
+    e[4..8].copy_from_slice(&(xmp.len() as u32).to_le_bytes());
+    e[8..].copy_from_slice(&at.to_le_bytes());
+    entries.push(e);
+    entries.sort_by_key(|e| u16::from_le_bytes([e[0], e[1]]));
+    let new_ifd = b.len() as u32;
+    b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    entries.iter().for_each(|e| b.extend_from_slice(e));
+    b.extend_from_slice(&next.to_le_bytes());
+    b[4..8].copy_from_slice(&new_ifd.to_le_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
 fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
 #[test]
 fn fit_recovers_a_hidden_profile_and_add_files_it() {
-    let root = scratch();
+    let root = scratch("fit");
     let (raws, exports, hidden, out) = (root.join("raws"), root.join(LOOK), root.join("hidden"), root.join("out"));
     for d in [&raws, &exports, &hidden] {
         std::fs::create_dir_all(d).unwrap();
@@ -206,6 +239,7 @@ fn fit_recovers_a_hidden_profile_and_add_files_it() {
             "--opt",
             "colorSpace=proPhoto",
         ]));
+        set_xmp(&tif, LIGHTROOM_SETTINGS);
     }
 
     let log = run(Command::new(BIN).env_remove(&env_var).args([
@@ -278,5 +312,78 @@ fn fit_recovers_a_hidden_profile_and_add_files_it() {
     let bad =
         Command::new(BIN).args(["calibrate-lightroom", "fit", "--editor", "paint", "--raws", s(&raws), "--exports", s(&exports)]).output().unwrap();
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("capture-one"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two raws and their "exports": enough for the checks `fit` makes before the slow part.
+#[test]
+fn hold_out_must_leave_something_on_both_sides_and_a_dry_run_writes_nothing() {
+    let root = scratch("hold-out");
+    let (raws, exports, out) = (root.join("raws"), root.join(LOOK), root.join("out"));
+    for d in [&raws, &exports] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for k in 0..2 {
+        let dng = raws.join(format!("SX1_{k:04}.dng"));
+        std::fs::write(&dng, lcc_raw::write_dng(&photo(k, neutral(k as f64)), &DngWriteOptions::default()).unwrap()).unwrap();
+        let tif = exports.join(format!("SX1_{k:04}.tif"));
+        run(Command::new(BIN).args(["render", s(&dng), "-o", s(&tif), "--opt", "bitDepth=16", "--opt", "colorSpace=proPhoto"]));
+        set_xmp(&tif, LIGHTROOM_SETTINGS);
+    }
+    let fit = |extra: &[&str]| {
+        let mut args = vec!["calibrate-lightroom", "fit", "--raws", s(&raws), "--exports", s(&exports), "-o", s(&out), "--dry-run"];
+        args.extend(extra);
+        let o = Command::new(BIN).args(&args).output().unwrap();
+        let log = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!log.contains("panicked"), "{log}");
+        assert!(!out.exists(), "{extra:?}: a dry run, or a refused one, makes nothing: {log}");
+        (o.status.success(), log)
+    };
+
+    let (ok, log) = fit(&[]);
+    assert!(ok && log.contains("dry run, nothing fitted or written"), "{log}");
+    assert!(log.contains("2 pair(s) usable"), "{log}");
+
+    let (ok, log) = fit(&["--hold-out", "sx1_0001"]);
+    assert!(ok && log.contains("1 of 2 pair(s) held out by name"), "{log}");
+
+    // none held out, all held out
+    for (names, held) in [("nothing-like-it", "0 of 2"), ("SX1", "2 of 2")] {
+        let (ok, log) = fit(&["--hold-out", names]);
+        assert!(!ok && log.contains(held) && log.contains("not none or all"), "{names}: {log}");
+    }
+    for empty in ["", " , "] {
+        let (ok, log) = fit(&["--hold-out", empty]);
+        assert!(!ok && log.contains("--hold-out needs names"), "{empty:?}: {log}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What `add` cannot read as a calibration is still a file somebody keeps: it is replaced only when asked to.
+#[test]
+fn add_does_not_replace_a_file_it_cannot_read_unless_asked() {
+    let root = scratch("add-unread");
+    let repo = root.join("repo");
+    let dir = repo.join("crates/camdb/data/calibrations");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+    std::fs::write(repo.join("assets/ATTRIBUTION.md"), "| Path | Asset |\n|---|---|\n| `other` | x |\n").unwrap();
+    let cal = hidden_calibration();
+    let file = root.join("contributed.json");
+    std::fs::write(&file, cal.to_json().unwrap()).unwrap();
+    let dest = dir.join(cal.file_name());
+    let newer = cal.to_json().unwrap().replacen(&format!("\"version\": {}", calibration::VERSION), "\"version\": 99", 1);
+    assert!(Calibration::parse(&newer).is_err(), "a version this build does not read");
+    let too_big = vec![b' '; calibration::MAX_FILE + 1];
+
+    for existing in [newer.as_bytes(), &too_big, b"not json"] {
+        std::fs::write(&dest, existing).unwrap();
+        let o = Command::new(BIN).args(["calibrate-lightroom", "add", s(&file), "--repo", s(&repo)]).output().unwrap();
+        let log = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && log.contains("--replace") && !log.contains("panicked"), "{log}");
+        assert_eq!(std::fs::read(&dest).unwrap(), existing, "kept as it was");
+    }
+    run(Command::new(BIN).args(["calibrate-lightroom", "add", s(&file), "--repo", s(&repo), "--replace"]));
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), cal.to_json().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }

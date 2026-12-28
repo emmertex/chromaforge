@@ -30,6 +30,7 @@ pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,12 +75,14 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_detail;
 mod export_fit;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
+mod export_zoom;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
@@ -92,7 +95,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;
@@ -101,10 +103,13 @@ pub mod import_tab;
 pub mod keyboard;
 pub mod legacy;
 pub mod libtools;
+mod lightroom_ask;
 pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+#[cfg(not(target_arch = "wasm32"))]
+mod lightroom_streamed;
 pub mod links;
 pub mod look;
 pub mod loupe_timing;
@@ -162,7 +167,6 @@ mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
@@ -194,6 +198,7 @@ pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
 pub mod window_config;
+pub mod window_memory;
 pub mod window_place;
 
 #[cfg(test)]
@@ -269,7 +274,6 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
-#[cfg(test)]
 mod tests_context_menus;
 #[cfg(test)]
 mod tests_context_targets;
@@ -322,6 +326,8 @@ mod tests_dialog_width;
 #[cfg(test)]
 mod tests_dialogs;
 #[cfg(test)]
+mod tests_display_switch;
+#[cfg(test)]
 mod tests_drop_import;
 #[cfg(test)]
 mod tests_dropdown_keys;
@@ -343,6 +349,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_example_machine;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
@@ -374,9 +382,13 @@ mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
 #[cfg(test)]
+mod tests_follow_window;
+#[cfg(test)]
 mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
+#[cfg(test)]
+mod tests_genfill_retired;
 #[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
@@ -440,8 +452,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -449,6 +459,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -463,6 +475,8 @@ mod tests_libtools;
 mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
+#[cfg(test)]
+mod tests_lightroom_streamed;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
@@ -628,6 +642,8 @@ mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
 #[cfg(test)]
+mod tests_settings_display;
+#[cfg(test)]
 mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
@@ -661,6 +677,8 @@ mod tests_space_hold;
 mod tests_speed_edit;
 #[cfg(test)]
 mod tests_stand_in_crop;
+#[cfg(test)]
+mod tests_startup_graphics;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
@@ -794,6 +812,12 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// The ICC profile of the screen showing the window, as the system colour-manages it (`None`:
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
+/// Which screen shows the window, as a value that changes when the window moves to another (`None`: not
+/// known). Cheap: asked every frame.
+pub type ScreenMonitorFn = Box<dyn FnMut() -> Option<u64>>;
+/// How long the window and its monitor must have been unchanged before previews take the new monitor's
+/// profile (seconds), so that dragging the window doesn't render the views again and again.
+const MONITOR_SETTLE_S: f64 = 0.3;
 /// Sets whether a click in a background window also acts (`true`) or only brings the window
 /// forward; an error says why it can't.
 pub type BackgroundClicksFn = Box<dyn FnMut(bool) -> Result<(), String>>;
@@ -865,11 +889,6 @@ pub trait HdrOutput {
     fn gpu_memory(&mut self) -> Option<u64> {
         None
     }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
-    }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.
     /// `None` (the default): views come back with their floats, for [`Self::upload`].
@@ -918,6 +937,8 @@ pub struct Services {
     /// The profile of the screen showing the window, used while none is chosen in Settings ▸
     /// Display (macOS, whose windows aren't colour-managed: issue #787).
     pub screen_profile: Option<ScreenProfileFn>,
+    /// With it, `screen_profile` is read for a new screen only once the window rests there.
+    pub screen_monitor: Option<ScreenMonitorFn>,
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
@@ -1249,6 +1270,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1335,6 +1358,8 @@ pub struct LccApp {
     pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// True while rendering a headless (CPU) screenshot: don't use GPU-only textures.
     headless_screenshotting: bool,
+    /// The plug-ins as they were when [`window_memory`] last looked for removed ones.
+    plugins_seen: Option<u64>,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
@@ -1557,6 +1582,10 @@ pub struct LccApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Why it did not come to its end, typed, for a command that waits for it.
+    pub(crate) lightroom_error: Option<CommandError>,
+    /// The library (its generation) whose unfinished import was asked about when it opened, or found to be none.
+    pub(crate) unfinished_offered: Option<u64>,
     /// Catalog dialogs and the Open Recent list (`catalog_ui`).
     pub catalog_ui: catalog_ui::CatalogUi,
     /// Getting Started, the guide after a first start (`onboarding`).
@@ -1639,6 +1668,8 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
+    /// Its zoom and pan ([`export_zoom`]).
+    pub(crate) export_zoom: export_zoom::Zoom,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1661,6 +1692,10 @@ pub struct LccApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// The screen ([`Services::screen_monitor`]) whose profile is in use.
+    pub(crate) screen_monitor: Option<u64>,
+    /// A screen the window is on its way to: (screen, where the window is, since when).
+    screen_monitor_moving: Option<(u64, Option<egui::Rect>, f64)>,
     /// The background-click choice last passed to `services.background_clicks`.
     pub(crate) background_clicks_applied: Option<bool>,
     /// The choice that failed to reach the host, and when (egui time, s) it first failed and last did (see `apply_background_clicks`).
@@ -1900,6 +1935,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -1945,6 +1981,7 @@ impl LccApp {
             missing_count_test_delay: None,
             shadow: None,
             headless_screenshotting: false,
+            plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
             user_events: vec![],
@@ -2042,6 +2079,8 @@ impl LccApp {
             handoff: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_error: None,
+            unfinished_offered: None,
             catalog_ui: Default::default(),
             onboarding: Default::default(),
             lightroom_result: None,
@@ -2080,6 +2119,7 @@ impl LccApp {
             hdr_display_sdr: false,
             export_preview_hdr: None,
             export_picture: Default::default(),
+            export_zoom: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -2091,6 +2131,8 @@ impl LccApp {
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            screen_monitor: None,
+            screen_monitor_moving: None,
             background_clicks_applied: None,
             background_clicks_failed: None,
             library_problem: None,
@@ -2191,9 +2233,19 @@ impl LccApp {
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
 
-    /// What a yes to a large job's question runs again (kept only where it would).
+    /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
     fn asked_again(id: &str, params: &Value) -> Option<Value> {
-        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+        let asks = |id| {
+            matches!(
+                id,
+                "export.contactSheet"
+                    | "print.render"
+                    | lcc_engine::lightroom_import::IMPORT
+                    | lcc_engine::lightroom_import::START_OVER
+                    | lcc_engine::lightroom_import::FORGET
+            )
+        };
+        (menubar::is_print_job(id) || asks(id)).then(|| params.clone())
     }
 
     /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
@@ -2244,13 +2296,22 @@ impl LccApp {
     /// button drops it. Every other error is its message.
     fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
         if e.kind == ErrorKind::NeedsConfirmation
-            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
             && let Some(mut params) = again.clone()
         {
-            self.pin_photos(id, &mut params);
-            self.pending_job = Some((id.to_string(), params));
-            self.ui.dialog = Some(state::Dialog::PrintReview { review });
-            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+            use lcc_engine::import_question::Question;
+            match e.data.as_ref().and_then(Question::from_wire) {
+                Some(Question::Print(review)) => {
+                    self.pin_photos(id, &mut params);
+                    self.pending_job = Some((id.to_string(), params));
+                    self.ui.dialog = Some(state::Dialog::PrintReview { review });
+                    return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+                }
+                Some(Question::Import(question)) => {
+                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
+                }
+                None => {}
+            }
         }
         if e.kind == ErrorKind::ResourceLimit
             && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
@@ -2322,6 +2383,15 @@ impl LccApp {
                 slideshow_ui::job_command(self, id, &params)
             }
             "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            // (what it asks keeps its figures, as theirs do)
+            "library.inspectLightroom"
+            | lcc_engine::lightroom_import::IMPORT
+            | lcc_engine::lightroom_import::START_OVER
+            | lcc_engine::lightroom_import::FORGET => {
+                // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
+                let ctx = self.tasks.repaint.clone().unwrap_or_default();
+                Some(lightroom_import::command(self, id, &params, &ctx))
+            }
             "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
             _ => print_ui::job_command(self, id, &params),
         };
@@ -2373,7 +2443,7 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
-            // a command that brought photos in without reading them (Add to My Photos, Import
+            // a command that brought photos in without reading them (Import
             // Alternatives): the background reader reads their originals now, not at the next launch
             if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
                 read_originals::wake(self);
@@ -2533,7 +2603,8 @@ impl LccApp {
                     && id == "catalog.backup"
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
@@ -3450,6 +3521,7 @@ impl LccApp {
         // the Export tab's picture goes with the tab
         if self.ui.module != module::ModuleId::Export {
             self.export_picture.forget();
+            self.export_zoom.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
@@ -3575,6 +3647,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.syncFolders");
         import::tick(self, ctx);
         lightroom_import::tick(self, ctx);
+        lightroom_ask::offer_unfinished(self);
         self.lap(&mut lap, "logic.import");
         recheck::tick(self);
         read_originals::tick(self);
@@ -3892,6 +3965,8 @@ impl LccApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        // (each time: opening another library can bring another session)
+        self.session.draws_a_window = true;
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4016,6 +4091,7 @@ impl LccApp {
             // none chosen again: the screen's profile is read afresh
             self.screen_profile = None;
             self.screen_profile_read = None;
+            self.screen_monitor = None;
         }
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
@@ -4053,11 +4129,51 @@ impl LccApp {
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.services.screen_profile.is_none() || self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+        if self.services.screen_profile.is_none() || !self.screen_monitor_rests(ctx, now) {
+            return;
+        }
+        if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
             return;
         }
         self.screen_profile_read = Some(now);
         self.apply_screen_profile();
+    }
+
+    /// Whether the screen's profile may be read now: not while the window is minimised, or on its way to another
+    /// screen. It has arrived once the screen and the window's place have been unchanged for [`MONITOR_SETTLE_S`];
+    /// one repaint is asked for to see that, since a window let go gets no further input. At the start, and after
+    /// the setting changes, the screen is taken at once.
+    fn screen_monitor_rests(&mut self, ctx: &egui::Context, now: f64) -> bool {
+        let Some(monitor) = self.services.screen_monitor.as_mut() else { return true };
+        let (minimized, place) = ctx.input(|i| (i.viewport().minimized == Some(true), i.viewport().outer_rect));
+        if minimized {
+            return false;
+        }
+        let Some(monitor) = monitor() else { return true };
+        match (self.screen_monitor, self.screen_monitor_moving) {
+            (Some(used), _) if used == monitor => {
+                self.screen_monitor_moving = None;
+                return true;
+            }
+            (None, _) => {}
+            (Some(_), Some((to, at, since))) if to == monitor && at == place => {
+                let left = MONITOR_SETTLE_S - (now - since);
+                if left > 0.0 {
+                    // (egui wakes a predicted frame early)
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.02));
+                    return false;
+                }
+            }
+            (Some(_), _) => {
+                self.screen_monitor_moving = Some((monitor, place, now));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(MONITOR_SETTLE_S + 0.02));
+                return false;
+            }
+        }
+        self.screen_monitor = Some(monitor);
+        self.screen_monitor_moving = None;
+        self.screen_profile_read = None;
+        true
     }
 
     /// Passes Settings ▸ Interface ▸ Click through to the host when it changes
@@ -4103,6 +4219,10 @@ impl LccApp {
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
+        // a chosen profile is never replaced
+        if !self.ui.settings.display_profile.is_empty() {
+            return;
+        }
         let Some(read) = self.services.screen_profile.as_mut() else { return };
         let icc = read();
         if icc == self.screen_profile {
@@ -4294,7 +4414,8 @@ impl LccApp {
             "slow_frame",
             &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
         );
-        let ran = std::mem::take(&mut self.frame_log);
+        // (the frame's log stays as it is for whoever reads it after the frame)
+        let ran = self.frame_log.clone();
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
             self.perf.update_ms,
@@ -4428,6 +4549,9 @@ impl LccApp {
             ctx.request_repaint();
             return;
         }
+        window_memory::take_over(&ctx, &mut self.ui);
+        window_memory::forget_removed_plugins(&mut self.ui.kept_windows, &mut self.plugins_seen);
+        window_memory::sync(&ctx, &mut self.ui.kept_windows);
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
@@ -4554,7 +4678,6 @@ impl LccApp {
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);
