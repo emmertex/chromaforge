@@ -130,6 +130,11 @@ fn read_padded(img: &[f32], w: usize, h: usize, b: Band, ov: usize) -> Vec<f32> 
     out
 }
 
+/// The most pixels a band may ever hold: half the memory cap (the module needs room of its own).
+fn band_max_px(limits: &Limits) -> usize {
+    limits.max_memory_bytes / 2 / (CH * 4)
+}
+
 /// How many pixels one padded band may hold: [`Limits::band_bytes`], raised for a wide overlap `ov` to a
 /// square whose own pixels are twice the overlap on a side (less would leave nearly all the work in the
 /// margins), and never more than half the memory cap (the module needs room of its own).
@@ -141,15 +146,27 @@ fn band_budget_px(limits: &Limits, ov: usize) -> usize {
 }
 
 /// Splits `w × h` into bands whose padded input fits `budget_px` pixels: full-width rows, or with
-/// `tiles` (and an overlap) near-square tiles, evened out so none is a sliver. Rows that could not keep
-/// twice the overlap of their own between their margins are cut across too.
-fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, tiles: bool) -> Result<Vec<Band>> {
+/// `tiles` (and an overlap) near-square tiles, evened out so none is a sliver.
+///
+/// A rows filter may rely on seeing whole rows, so it gets them wherever one padded row band fits the
+/// budget. Such a band is made tall enough to keep twice the overlap of its own, up to `max_px`: that
+/// is under twice the budget, and without it nearly all the work is in the margins. Where even one row
+/// band does not fit (a very wide image or overlap), the image is cut across too.
+fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, max_px: usize, tiles: bool) -> Result<Vec<Band>> {
     let too_big = || Error::Limit("memory budget (a band does not fit in the filter's memory)".into());
     let tall = 1 + 2 * ov;
     // the widest square band that fits
     let side = budget_px.isqrt().saturating_sub(2 * ov);
     // the height of its own a band should keep
-    let want = (2 * ov).min(h).max(1) + 2 * ov;
+    let own = (2 * ov).min(h).max(1);
+    let want = own + 2 * ov;
+    let rows = !(tiles && ov > 0);
+    if rows && (w + 2 * ov).saturating_mul(tall) <= budget_px {
+        let fits = (budget_px / (w + 2 * ov)).saturating_sub(2 * ov);
+        let taller = if (w + 2 * ov).saturating_mul(want) <= max_px { own } else { 1 };
+        let bh = fits.max(taller).clamp(1, h);
+        return Ok((0..h).step_by(bh).map(|y0| Band { x0: 0, y0, x1: w, y1: (y0 + bh).min(h) }).collect());
+    }
     let mut bw = if (w + 2 * ov).saturating_mul(want) <= budget_px { w } else { (budget_px / want).saturating_sub(2 * ov).max(side).clamp(1, w) };
     if tiles && ov > 0 {
         // widest square tile that fits, then the fewest columns, shared evenly
@@ -198,7 +215,7 @@ impl Filter {
         let ov = self.manifest().overlap as usize;
         let budget_px = band_budget_px(self.limits(), ov);
         let tiles = self.manifest().bands == crate::Bands::Tiles;
-        let bands = plan_bands(w, h, ov, budget_px, tiles)?;
+        let bands = plan_bands(w, h, ov, budget_px, band_max_px(self.limits()), tiles)?;
         let deadline = Deadline::new(self.limits(), cancel);
         let base = Value::Object(resolved);
         let src: &[f32] = img;
@@ -361,10 +378,10 @@ mod tests {
             (50, 3, 40, 9000),
         ];
         for ((w, h, ov, budget), tiles) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
-            let bands = plan_bands(w, h, ov, budget, tiles).unwrap();
+            let bands = plan_bands(w, h, ov, budget, 2 * budget, tiles).unwrap();
             let mut seen = vec![0u8; w * h];
             for b in &bands {
-                assert!((b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= budget);
+                assert!((b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= 2 * budget);
                 for y in b.y0..b.y1 {
                     for x in b.x0..b.x1 {
                         seen[y * w + x] += 1;
@@ -373,13 +390,14 @@ mod tests {
             }
             assert!(seen.iter().all(|c| *c == 1));
         }
-        assert!(plan_bands(10, 10, 50, 100, false).is_err());
-        assert!(plan_bands(10, 10, 50, 100, true).is_err());
+        assert!(plan_bands(10, 10, 50, 100, 200, false).is_err());
+        assert!(plan_bands(10, 10, 50, 100, 200, true).is_err());
     }
 
     /// The pixels the filter is given (overlap margins included) for each pixel of the image it keeps.
     fn work_ratio(w: usize, h: usize, ov: usize, tiles: bool) -> f64 {
-        let bands = plan_bands(w, h, ov, band_budget_px(&Limits::default(), ov), tiles).unwrap();
+        let limits = Limits::default();
+        let bands = plan_bands(w, h, ov, band_budget_px(&limits, ov), band_max_px(&limits), tiles).unwrap();
         let padded: usize = bands.iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum();
         padded as f64 / (w * h) as f64
     }
@@ -411,17 +429,33 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_filter_is_given_whole_rows_at_usual_photo_sizes() {
+        let limits = Limits::default();
+        let (budget, max) = (band_budget_px(&limits, 0), band_max_px(&limits));
+        for (w, h, ov) in [(6000, 4000, 16), (6000, 4000, 28), (8256, 5504, 16), (4000, 6000, 28)] {
+            let bands = plan_bands(w, h, ov, band_budget_px(&limits, ov), max, false).unwrap();
+            assert!(bands.iter().all(|b| b.x0 == 0 && b.x1 == w), "{w}x{h} overlap {ov} is cut across");
+            assert!(bands.iter().all(|b| (w + 2 * ov) * (b.y1 - b.y0 + 2 * ov) <= 2 * budget));
+            assert!(work_ratio(w, h, ov, false) <= 3.0, "{w}x{h} overlap {ov}");
+        }
+        // a taller band never goes past the memory cap: thin whole rows instead
+        let tight = plan_bands(6000, 4000, 28, budget, budget, false).unwrap();
+        assert!(tight.iter().all(|b| b.x1 == 6000 && 6056 * (b.y1 - b.y0 + 56) <= budget));
+    }
+
+    #[test]
     fn tiles_repeat_less_of_the_image_than_rows() {
         // a 35 mm scan at 4000 dpi, in a 4 MiB band, with a 16 px overlap
         let (w, h, ov, budget) = (3936, 2624, 16, 349_525);
-        let padded =
-            |tiles| plan_bands(w, h, ov, budget, tiles).unwrap().iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum::<usize>();
+        let padded = |tiles| {
+            plan_bands(w, h, ov, budget, 2 * budget, tiles).unwrap().iter().map(|b| (b.x1 - b.x0 + 2 * ov) * (b.y1 - b.y0 + 2 * ov)).sum::<usize>()
+        };
         let (rows, tiles) = (padded(false), padded(true));
         assert!(tiles * 10 < rows * 9, "tiles {tiles} vs rows {rows}");
-        let shape = plan_bands(w, h, ov, budget, true).unwrap();
+        let shape = plan_bands(w, h, ov, budget, 2 * budget, true).unwrap();
         assert!(shape.iter().all(|b| (b.x1 - b.x0).abs_diff(b.y1 - b.y0) * 4 < b.x1 - b.x0), "near-square tiles");
         // without an overlap there is nothing to save: rows as before
-        let flat = |tiles| plan_bands(w, h, 0, budget, tiles).unwrap().iter().map(|b| (b.x0, b.y0, b.x1, b.y1)).collect::<Vec<_>>();
+        let flat = |tiles| plan_bands(w, h, 0, budget, 2 * budget, tiles).unwrap().iter().map(|b| (b.x0, b.y0, b.x1, b.y1)).collect::<Vec<_>>();
         assert_eq!(flat(true), flat(false));
     }
 }
