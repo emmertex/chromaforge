@@ -5123,6 +5123,7 @@ version = "26.52.1"
 dependencies = [
  "lcc-brand",
  "lcc-net",
+ "lcc-sysmem",
  "log",
  "sha2 0.10.9",
 ]
