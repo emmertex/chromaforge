@@ -256,6 +256,7 @@
   "Place at {name}": "放到 {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "增效模組只收到了前 {given} 個轉存檔案；另有 {left} 個未傳遞。",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "預設：{name}。已略過此版本無法計算的 AI 遮色片：{masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "無法讀取列印設定，因此對設定的變更不會儲存：{e}",
   "Print settings not saved: {e}": "列印設定未儲存：{e}",
   "Printed {n} page(s) to file": "已列印 {n} 頁到檔案",
   "Prototype: {faces} faces": "原型：{faces} 張人臉",

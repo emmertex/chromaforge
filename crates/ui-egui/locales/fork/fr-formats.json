@@ -252,6 +252,7 @@
   "Place at {name}": "Placer à {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Les modules externes n’ont reçu que les {given} premiers fichiers exportés ; {left} n’ont pas été transmis.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Paramètre prédéfini : {name}. Masques IA ignorés, que cette version ne peut pas calculer : {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Les réglages d’impression n’ont pas pu être lus ; leurs modifications ne seront pas enregistrées : {e}",
   "Print settings not saved: {e}": "Réglages d'impression non enregistrés : {e}",
   "Printed {n} page(s) to file": "{n} page(s) imprimée(s) dans un fichier",
   "Prototype: {faces} faces": "Prototype : {faces} visages",

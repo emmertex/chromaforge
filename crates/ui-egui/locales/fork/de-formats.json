@@ -256,6 +256,7 @@
   "Place at {name}": "Nach {name} setzen",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Die Zusatzmodule haben nur die ersten {given} exportierten Dateien erhalten; {left} wurden nicht übergeben.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Vorgabe: {name}. Übersprungene KI-Masken, die dieser Build nicht berechnen kann: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Die Druckeinstellungen konnten nicht gelesen werden, daher werden Änderungen daran nicht gespeichert: {e}",
   "Print settings not saved: {e}": "Druckeinstellungen nicht gespeichert: {e}",
   "Printed {n} page(s) to file": "{n} Seite(n) in Datei gedruckt",
   "Prototype: {faces} faces": "Prototyp: {faces} Gesichter",

@@ -271,6 +271,7 @@
   "Place at {name}": "Placera vid {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Tilläggen fick bara de första {given} exporterade filerna; {left} lämnades inte över.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Förinställning: {name}. Hoppade över AI-masker som den här versionen inte kan beräkna: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Utskriftsinställningarna kunde inte läsas, så ändringar av dem sparas inte: {e}",
   "Print settings not saved: {e}": "Utskriftsinställningarna sparades inte: {e}",
   "Printed {n} page(s) to file": "Skrev ut sidor till fil: {n}",
   "Prototype: {faces} faces": "Prototyp: {faces} ansikten",

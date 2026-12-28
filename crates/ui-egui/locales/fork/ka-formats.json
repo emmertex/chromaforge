@@ -292,6 +292,7 @@
   "Plug-ins were given only the first {given} exported files; {left} were not.": "დანამატებს გადაეცა მხოლოდ პირველი {given} ექსპორტირებული ფაილი; {left} არ გადაცემულა.",
   "Plugin {version} installed": "დანამატი {version} დაყენებულია",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "პრესეტი: {name}. გამოტოვებული AI ნიღბები, რომლებსაც ეს ვერსია ვერ ითვლის: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "ბეჭდვის პარამეტრები ვერ წაიკითხა, ამიტომ მათი ცვლილებები არ შეინახება: {e}",
   "Print settings not saved: {e}": "ბეჭდვის პარამეტრები არ შეინახა: {e}",
   "Printed {n} page(s) to file": "ფაილში დაიბეჭდა {n} გვერდი",
   "Profile {name}": "პროფილი: {name}",

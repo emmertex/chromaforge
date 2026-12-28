@@ -287,6 +287,7 @@
   "Place at {name}": "Đặt tại {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Các plugin chỉ nhận được {given} tệp đã xuất đầu tiên; {left} tệp không được chuyển.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Thiết lập sẵn: {name}. Đã bỏ qua mặt nạ AI mà bản dựng này không tính được: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Không đọc được thiết lập in nên các thay đổi sẽ không được lưu: {e}",
   "Print settings not saved: {e}": "Không lưu được cài đặt in: {e}",
   "Printed {n} page(s) to file": "Đã in {n} trang ra tệp",
   "Prototype: {faces} faces": "Nguyên mẫu: {faces} khuôn mặt",

@@ -267,6 +267,7 @@
   "Place at {name}": "Sijoita kohteeseen {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Laajennuksille annettiin vain {given} ensimmäistä vietyä tiedostoa; {left} jäi antamatta.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Esiasetus: {name}. Ohitetut tekoälymaskit, joita tämä versio ei osaa laskea: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Tulostusasetuksia ei voitu lukea, joten niiden muutoksia ei tallenneta: {e}",
   "Print settings not saved: {e}": "Tulostusasetuksia ei tallennettu: {e}",
   "Printed {n} page(s) to file": "Tiedostoon tulostettuja sivuja: {n}",
   "Prototype: {faces} faces": "Prototyyppi: {faces} kasvoa",

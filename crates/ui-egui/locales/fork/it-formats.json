@@ -262,6 +262,7 @@
   "Place at {name}": "Colloca in {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "I plug-in hanno ricevuto solo i primi {given} file esportati; {left} non sono stati passati.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Predefinito: {name}. Maschere IA saltate che questa versione non può calcolare: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Non è stato possibile leggere le impostazioni di stampa, quindi le loro modifiche non verranno salvate: {e}",
   "Print settings not saved: {e}": "Impostazioni di stampa non salvate: {e}",
   "Printed {n} page(s) to file": "{n} pagine stampate su file",
   "Prototype: {faces} faces": "Prototipo: {faces} volti",

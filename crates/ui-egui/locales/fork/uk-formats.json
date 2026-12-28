@@ -252,6 +252,7 @@
   "Place at {name}": "Розмістити в {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Плагінам передано лише перші {given} експортованих файлів; не передано: {left}.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Набір налаштувань: {name}. Пропущено маски ШІ, які ця збірка не вміє обчислювати: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Параметри друку не вдалося прочитати, тому їхні зміни не буде збережено: {e}",
   "Print settings not saved: {e}": "Параметри друку не збережено: {e}",
   "Printed {n} page(s) to file": "Надруковано сторінок у файл: {n}",
   "Prototype: {faces} faces": "Прототип: облич: {faces}",

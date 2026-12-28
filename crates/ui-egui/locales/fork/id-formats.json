@@ -266,6 +266,7 @@
   "Place at {name}": "Tempatkan di {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Plug-in hanya menerima {given} file pertama yang diekspor; {left} tidak diberikan.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Preset: {name}. Mask AI yang dilewati karena build ini tidak dapat menghitungnya: {masks}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Pengaturan cetak tidak dapat dibaca, sehingga perubahannya tidak akan disimpan: {e}",
   "Print settings not saved: {e}": "Pengaturan cetak tidak tersimpan: {e}",
   "Printed {n} page(s) to file": "{n} halaman dicetak ke file",
   "Prototype: {faces} faces": "Prototipe: {faces} wajah",

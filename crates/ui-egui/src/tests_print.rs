@@ -366,3 +366,182 @@ fn custom_package_edits_go_to_the_page_shown() {
     click_in_view(&mut h, "print:clearLayout");
     assert_eq!((cells(&h, 0), cells(&h, 1).len()), (first, 0));
 }
+
+/// A photo's border, an ellipse and a wrapped caption are drawn as they come out, at the preview's zoom.
+#[test]
+fn print_preview_scales_borders_draws_ellipses_and_wraps_text() {
+    use egui::Color32;
+    use egui::epaint::Shape;
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    let caption = "a caption far too long for one line of a narrow cell, so that it has to wrap";
+    let settings = |h: &Headless, width: f32| {
+        let mut s = serde_json::to_value(&h.app.print.settings).unwrap();
+        s["image"]["stroke"] = json!({"width": width, "color": [1, 2, 3, 255]});
+        s["layout"] = json!({"style": "customPackage", "pages": [{"cells": [
+            {"rect": {"x": 36.0, "y": 36.0, "w": 288.0, "h": 216.0}, "type": "photo"},
+            {"rect": {"x": 100.0, "y": 300.0, "w": 200.0, "h": 100.0}, "type": "graphic", "shape": "ellipse",
+             "fill": [10, 20, 30, 255], "stroke": {"width": 6.0, "color": [40, 50, 60, 255]}},
+            {"rect": {"x": 100.0, "y": 450.0, "w": 120.0, "h": 200.0}, "type": "text", "text": caption,
+             "style": {"size": 14.0, "align": "center"}},
+        ]}]});
+        s
+    };
+    let s = settings(&h, 8.0);
+    cmd(&mut h, "printui.set", json!({ "settings": s }));
+    let k = rect(&h, "print:page").width() / h.app.print.settings.page.size.w;
+    let border = |h: &Headless| {
+        let shapes = h.view.painted_shapes();
+        let found = shapes.iter().find_map(|s| match s {
+            Shape::Rect(r) if r.stroke.color == Color32::from_rgb(1, 2, 3) => Some(r.stroke.width),
+            _ => None,
+        });
+        found.expect("the photo's border")
+    };
+    assert!((border(&h) - 8.0 * k).abs() < 0.01, "{} at zoom {k}", border(&h));
+
+    let shapes = h.view.painted_shapes();
+    let ellipses: Vec<_> = shapes.iter().filter_map(|s| if let Shape::Ellipse(e) = s { Some(*e) } else { None }).collect();
+    let fill = ellipses.iter().find(|e| e.fill == Color32::from_rgb(10, 20, 30)).expect("the filled ellipse");
+    assert!((fill.radius.x - 100.0 * k).abs() < 0.01 && (fill.radius.y - 50.0 * k).abs() < 0.01, "{fill:?} at {k}");
+    let edge = ellipses.iter().find(|e| e.stroke.color == Color32::from_rgb(40, 50, 60)).expect("its outline");
+    assert!((edge.stroke.width - 6.0 * k).abs() < 0.01 && (edge.radius.x - 97.0 * k).abs() < 0.01, "{edge:?} at {k}");
+
+    let text = shapes.iter().find_map(|s| match s {
+        Shape::Text(t) if t.galley.job.text == caption => Some(t.clone()),
+        _ => None,
+    });
+    let text = text.expect("the caption");
+    assert!(text.galley.rows.len() > 2, "{} rows", text.galley.rows.len());
+    assert!(text.galley.size().x <= 120.0 * k + 1.0);
+    let middle = rect(&h, "print:page").left() + 160.0 * k;
+    assert!((text.visual_bounding_rect().center().x - middle).abs() < 2.0, "centred in its cell: {:?} {middle}", text.visual_bounding_rect());
+}
+
+/// A saved PDF's crop marks are drawn clear of the rulers, the page shrinking to keep them in view, and
+/// a ruler in points counts points.
+#[test]
+fn print_preview_keeps_crop_marks_in_view_and_labels_point_rulers() {
+    use egui::epaint::Shape;
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    cmd(&mut h, "printui.set", json!({"settings": {"destination": "pdf"}}));
+    if !h.app.print.rulers {
+        cmd(&mut h, "printui.toggleRulers", json!({}));
+    }
+    let plain = rect(&h, "print:page");
+    assert!(!h.painted_text().iter().any(|t| t == "144"), "inches are not points");
+    cmd(&mut h, "printui.guides", json!({"units": "pt"}));
+    for label in ["72", "144", "216"] {
+        assert!(h.painted_text().iter().any(|t| t == label), "{label}: {:?}", h.painted_text());
+    }
+
+    cmd(&mut h, "printui.set", json!({"settings": {"options": {"cropMarks": true}}}));
+    let sheet = rect(&h, "print:page");
+    assert!(sheet.height() < plain.height(), "{sheet:?} {plain:?}");
+    let k = sheet.width() / h.app.print.settings.page.size.w;
+    let shapes = h.view.painted_shapes();
+    let top = sheet.top() - 27.0 * k;
+    let mark = shapes.iter().any(|s| {
+        matches!(s, Shape::LineSegment { points: [a, b], .. }
+            if (a.x - sheet.left()).abs() < 0.5 && (a.y - (sheet.top() - 9.0 * k)).abs() < 0.5 && (b.y - top).abs() < 0.5)
+    });
+    assert!(mark, "a mark above the top left corner, 9 to 27 pt out");
+    // the top ruler's bar stands clear of the marks
+    let bar = shapes.iter().any(|s| {
+        matches!(s, Shape::Rect(r) if (r.rect.left() - sheet.left()).abs() < 0.5 && (r.rect.width() - sheet.width()).abs() < 0.5
+            && r.rect.height() < 30.0 && r.rect.bottom() < top)
+    });
+    assert!(bar, "a ruler above the marks");
+}
+
+/// Showing the panels rewrites nothing: a value beyond a slider's range stays.
+#[test]
+fn print_panels_keep_values_outside_their_sliders() {
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    cmd(
+        &mut h,
+        "printui.set",
+        json!({"settings": {
+            "destination": "jpeg",
+            "layout": {"style": "singleImage", "grid": {"rows": 20, "cols": 18, "gutter_x": 0.5, "gutter_y": 0.5}},
+            "image": {"stroke": {"width": 100.0, "color": [0, 0, 0, 255]}},
+            "page": {"margins": {"left": 250.0, "right": 30.0, "top": 260.0, "bottom": 30.0}},
+            "options": {"fontSize": 60.0, "identityPlate": {"text": "x", "size": 200.0}},
+            "job": {"dpi": 36.0, "jpegQuality": 5, "sharpening": "off"},
+        }}),
+    );
+    let set = h.app.print.settings.clone();
+    assert_eq!((set.job.dpi, set.options.font_size, set.page.margins.left), (36.0, 60.0, 250.0));
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(h.app.print.settings, set);
+}
+
+/// A length box that is focused and left keeps the exact length, not the rounded one it shows.
+#[test]
+fn a_length_box_left_untouched_changes_nothing() {
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    cmd(&mut h, "printui.template", json!({"name": "(2) 5×7"}));
+    let width = |h: &Headless| match &h.app.print.settings.layout {
+        lcc_print::LayoutStyle::PicturePackage(spec) => spec.cells[0].w,
+        _ => panic!("not a picture package"),
+    };
+    let mut s = serde_json::to_value(&h.app.print.settings).unwrap();
+    s["layout"]["cells"][0]["w"] = json!(100.123);
+    cmd(&mut h, "printui.set", json!({ "settings": s }));
+    let exact = width(&h);
+    click_in_view(&mut h, "print:cellW:0");
+    click(&mut h, "print:page");
+    assert_eq!(width(&h), exact);
+    click_in_view(&mut h, "print:cellW:0");
+    for (request, params) in [("ui.text", json!({"text": "3"})), ("ui.key", json!({"key": "Enter"}))] {
+        let r = h.request(request, params, T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+    }
+    assert_eq!(width(&h), 216.0);
+}
+
+/// The module's text boxes are the app's: Esc puts the text back, and a typed printer address drops the
+/// paper sizes read from the one before.
+#[test]
+fn print_text_boxes_restore_on_escape_and_save_what_is_typed() {
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    let send = |h: &mut Headless, request: &str, params: Value| {
+        let r = h.request(request, params, T);
+        assert_eq!(r["ok"], true, "{request}: {r}");
+        h.settle(T);
+    };
+    let plate = |h: &Headless| h.app.print.settings.options.identity_plate.as_ref().map(|p| p.text.clone()).expect("a plate");
+    click_in_view(&mut h, "print:identityPlate");
+    let before = plate(&h);
+    click_in_view(&mut h, "print:identityText");
+    send(&mut h, "ui.text", json!({"text": "zz"}));
+    assert_ne!(plate(&h), before);
+    send(&mut h, "ui.key", json!({"key": "Escape"}));
+    assert_eq!(plate(&h), before);
+
+    click_in_view(&mut h, "print:dest:Printer");
+    h.app.print.media = vec![lcc_print::ipp::Media { name: "iso_a4_210x297mm".into(), size: lcc_layout::Size::new(595.0, 842.0), margins: [0.0; 4] }];
+    click_in_view(&mut h, "print:printerUri");
+    send(&mut h, "ui.text", json!({"text": "x"}));
+    assert!(h.app.print.printer_uri.contains('x') && h.app.print.media.is_empty(), "{}", h.app.print.printer_uri);
+
+    // the template and Saved Print boxes are in the left column
+    send(&mut h, "ui.set", json!({"leftPanel": true}));
+    click_in_view(&mut h, "print:templateName");
+    send(&mut h, "ui.text", json!({"text": "Typed"}));
+    click_in_view(&mut h, "print:saveTemplate");
+    assert_eq!(h.app.print.user_templates.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Typed"]);
+
+    click_in_view(&mut h, "print:savedName");
+    send(&mut h, "ui.text", json!({"text": "Kept"}));
+    click_in_view(&mut h, "print:saveCreation");
+    let saved = lcc_engine::creations::creations_of(&h.app.session, Some(lcc_layout::CreationKind::Print));
+    assert_eq!(saved.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+}
