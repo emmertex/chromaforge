@@ -159,8 +159,8 @@ USAGE:
       Write synthetic merge inputs (procedural scene; bracketed DNGs, overlapping PNG views or a
       focus bracket as PNGs).
   {cli} genfill-mock [--port N] [--key KEY] [--fill patchmatch|mean]
-      A local stand-in for the generative fill providers (OpenAI, Stability AI, Black Forest Labs,
-      fal.ai request shapes) on 127.0.0.1, for testing without an account: start {app} with
+      A local stand-in for the generative fill providers (OpenAI, Black Forest Labs and fal.ai
+      request shapes) on 127.0.0.1, for testing without an account: start {app} with
       {P}_GENFILL_MOCK=http://127.0.0.1:PORT and any key. It fills holes with {app}'s own
       content-aware fill (or a flat mean); nothing leaves this computer. Default port 18510.
   {cli} denoise-serve [OPTIONS]

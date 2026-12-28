@@ -27,7 +27,7 @@ mod tools;
 pub use backend::{Backend, BackendError, ProgressHook, REQUEST_TOO_LARGE, Remote};
 pub use headless::{Headless, encode_image, expand_paths, write_image};
 pub use lcc_engine::base64::{decode as base64_decode, encode as base64_encode};
-pub use policy::{Policy, SAFE_DENY, SAFE_DENY_TOOLS};
+pub use policy::{ALWAYS_DENY, Policy, SAFE_DENY, SAFE_DENY_TOOLS};
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 

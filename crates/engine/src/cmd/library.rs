@@ -2840,12 +2840,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = album_param(p, "id", "album.delete")?;
                 let folder = s.catalog.album(id).ok_or_else(|| bad("album.delete", "no such collection"))?.folder;
-                let mut children = std::collections::BTreeMap::<AlbumId, Vec<AlbumId>>::new();
-                for album in s.catalog.albums() {
-                    if let Some(parent) = album.parent {
-                        children.entry(parent).or_default().push(album.id);
-                    }
-                }
+                let mut children = s.catalog.album_children_by_parent();
                 // Iterative traversal: even a malformed cycle is rejected before any change.
                 // Reverse parent-first order removes children first; the batch inverse restores
                 // parents first, including memberships, smart rules, covers and manual ordering.
@@ -2857,8 +2852,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad("album.delete", "cycle in collection folders"));
                     }
                     order.push(next);
-                    if let Some(nested) = children.remove(&next) {
-                        pending.extend(nested);
+                    if let Some(nested) = children.remove(&Some(next)) {
+                        pending.extend(nested.iter().map(|a| a.id));
                     }
                 }
                 // the smart collections that stay and test what goes (directly or through another smart collection): their
@@ -3465,17 +3460,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, updateExisting?: false, readOriginalsLater?: false}; direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. readOriginalsLater=true commits the photos from the catalog without reading their originals first (report originalsToRead); library.readOriginals reads them afterwards.",
+            "{path: .lrcat, updateExisting?: false, onInterrupted?: ask | continue | startOver, onRejected?: stop | skip, skipRecord?: {phase: masters | copies | albums | stacks, sourceId}, confirmImport?, confirmDiscard?, confirmSourceChanged?, confirmNotLive?, readOriginalsLater?} → {import: id, source, status: complete, added, updated, unchanged, skipped, albums, albumFolders, smartAlbums, stacks, firstPhoto, missingCount, originalsToRead, warnings, settingsWarnings, exceptionsFile?, exceptions, thisRun}: import paths, ratings, flags, metadata, keywords, collections, stacks, virtual copies, history, snapshots & mapped edits; the source catalog is read-only and no sidecar is written. With updateExisting off, a photo already in the library keeps what it has (edits, rating, flag, label, keywords, caption and the rest of its description) and the catalog fills in only what is empty; true replaces it. The photos come from the catalog alone: originalsToRead says how many originals are still to be read, with library.readOriginals. It is saved as it goes and is not an undo step. One that stops (cancelled, a full drive, a record the library refuses) is an error of the kind importStopped with the result so far in errorData; what it brought in stays, and until it is continued (onInterrupted: continue), taken back (library.startOverImport) or forgotten (library.forgetImport) no other can begin. onInterrupted=startOver takes back an unfinished import of the same catalog, then begins again. onRejected=skip leaves out records the library refuses; skipRecord leaves out the one errorData.rejected names. It asks (needsConfirmation, errorData.question) when an import is unfinished, the catalog has changed since (confirmSourceChanged), one is to be taken back (confirmDiscard), updateExisting is on or the drive looks too small (confirmImport), or the library can't be locked (confirmNotLive). A Capture One catalog is imported in one step instead ({path, updateExisting?, readOriginalsLater?: false}), with a report of its own: {photos, imported, collections, missing, mapping, …}",
             always,
-            |s, p| {
-                let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;
-                crate::lightroom_catalog::import_with(
-                    s,
-                    std::path::Path::new(path),
-                    bool_or(p, "updateExisting", false),
-                    bool_or(p, "readOriginalsLater", false),
-                )
-            }
+            |s, p| crate::lightroom_import::import(s, p)
+        ),
+        cmd!(
+            "library.startOverImport",
+            "Take Back Unfinished Import",
+            [],
+            None,
+            "{import: id, confirmDiscard?, confirmNotLive?} → {import, source, status: complete, thisRun, result}: take an unfinished catalog import back out of the library: the photos, albums and stacks it added are removed, the photos it updated go back to what they were unless they have changed since. Asks first (needsConfirmation, question discard) with what it would remove; goes on with one that was interrupted without asking again. The ids are in the question that a new import asks",
+            always,
+            |s, p| crate::lightroom_import::start_over(s, p)
+        ),
+        cmd!(
+            "library.forgetImport",
+            "Keep Unfinished Import As It Is",
+            [],
+            None,
+            "{import: id, confirmNotLive?} → {import, source, exceptionsFile?, startOverLeft?}: give up an unfinished catalog import and keep what it brought in; it can't be continued or taken back afterwards. A later import of the same catalog adds what is not there yet",
+            always,
+            |s, p| crate::lightroom_import::forget(s, p)
         ),
         cmd!(
             query "library.importPreview",

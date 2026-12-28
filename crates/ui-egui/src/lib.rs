@@ -104,10 +104,13 @@ pub mod import_tab;
 pub mod keyboard;
 pub mod legacy;
 pub mod libtools;
+mod lightroom_ask;
 pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+#[cfg(not(target_arch = "wasm32"))]
+mod lightroom_streamed;
 pub mod links;
 pub mod look;
 pub mod loupe_timing;
@@ -386,6 +389,8 @@ mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
+mod tests_genfill_retired;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;
@@ -471,6 +476,8 @@ mod tests_libtools;
 mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
+#[cfg(test)]
+mod tests_lightroom_streamed;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
@@ -635,6 +642,8 @@ mod tests_section_keys;
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
+#[cfg(test)]
+mod tests_settings_display;
 #[cfg(test)]
 mod tests_settings_look;
 #[cfg(test)]
@@ -878,11 +887,6 @@ pub trait HdrOutput {
     /// whether a zoomed view may keep its recent HDR windows ([`render::hdr_cache_fit`]).
     fn gpu_memory(&mut self) -> Option<u64> {
         None
-    }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
     }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.
@@ -1577,6 +1581,10 @@ pub struct LccApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Why it did not come to its end, typed, for a command that waits for it.
+    pub(crate) lightroom_error: Option<CommandError>,
+    /// The library (its generation) whose unfinished import was asked about when it opened, or found to be none.
+    pub(crate) unfinished_offered: Option<u64>,
     /// Catalog dialogs and the Open Recent list (`catalog_ui`).
     pub catalog_ui: catalog_ui::CatalogUi,
     /// Getting Started, the guide after a first start (`onboarding`).
@@ -2070,6 +2078,8 @@ impl LccApp {
             handoff: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_error: None,
+            unfinished_offered: None,
             catalog_ui: Default::default(),
             onboarding: Default::default(),
             lightroom_result: None,
@@ -2222,9 +2232,19 @@ impl LccApp {
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
 
-    /// What a yes to a large job's question runs again (kept only where it would).
+    /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
     fn asked_again(id: &str, params: &Value) -> Option<Value> {
-        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+        let asks = |id| {
+            matches!(
+                id,
+                "export.contactSheet"
+                    | "print.render"
+                    | lcc_engine::lightroom_import::IMPORT
+                    | lcc_engine::lightroom_import::START_OVER
+                    | lcc_engine::lightroom_import::FORGET
+            )
+        };
+        (menubar::is_print_job(id) || asks(id)).then(|| params.clone())
     }
 
     /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
@@ -2275,13 +2295,22 @@ impl LccApp {
     /// button drops it. Every other error is its message.
     fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
         if e.kind == ErrorKind::NeedsConfirmation
-            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
             && let Some(mut params) = again.clone()
         {
-            self.pin_photos(id, &mut params);
-            self.pending_job = Some((id.to_string(), params));
-            self.ui.dialog = Some(state::Dialog::PrintReview { review });
-            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+            use lcc_engine::import_question::Question;
+            match e.data.as_ref().and_then(Question::from_wire) {
+                Some(Question::Print(review)) => {
+                    self.pin_photos(id, &mut params);
+                    self.pending_job = Some((id.to_string(), params));
+                    self.ui.dialog = Some(state::Dialog::PrintReview { review });
+                    return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+                }
+                Some(Question::Import(question)) => {
+                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
+                }
+                None => {}
+            }
         }
         if e.kind == ErrorKind::ResourceLimit
             && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
@@ -2353,6 +2382,15 @@ impl LccApp {
                 slideshow_ui::job_command(self, id, &params)
             }
             "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            // (what it asks keeps its figures, as theirs do)
+            "library.inspectLightroom"
+            | lcc_engine::lightroom_import::IMPORT
+            | lcc_engine::lightroom_import::START_OVER
+            | lcc_engine::lightroom_import::FORGET => {
+                // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
+                let ctx = self.tasks.repaint.clone().unwrap_or_default();
+                Some(lightroom_import::command(self, id, &params, &ctx))
+            }
             "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
             _ => print_ui::job_command(self, id, &params),
         };
@@ -3608,6 +3646,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.syncFolders");
         import::tick(self, ctx);
         lightroom_import::tick(self, ctx);
+        lightroom_ask::offer_unfinished(self);
         self.lap(&mut lap, "logic.import");
         recheck::tick(self);
         read_originals::tick(self);

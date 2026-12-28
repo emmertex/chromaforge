@@ -40,11 +40,7 @@ const BUILTINS: &[Builtin] = &[
 fn find_builtin(make: Option<&str>, model: &str) -> Option<&'static Builtin> {
     let model = model.trim();
     BUILTINS.iter().find(|b| {
-        let n = b.make.len();
-        let bare = match (model.get(..n), model.get(n..)) {
-            (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case(b.make) => rest.trim_start(),
-            _ => model,
-        };
+        let bare = crate::kelvin_presets::strip_brand(model, b.make).unwrap_or(model);
         make.is_none_or(|m| m.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(b.make))) && bare.eq_ignore_ascii_case(b.model)
     })
 }

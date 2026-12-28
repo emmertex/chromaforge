@@ -53,6 +53,8 @@ resvg = { workspace = true }
 [dev-dependencies]
 lcc-catalog = { workspace = true, features = ["test-support"] }
 image = { workspace = true }
+# the synthetic Lightroom catalogs of the import tests
+miniz_oxide = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
 # the pixel-shift tests write frame headers

@@ -66,7 +66,7 @@ fn tools_list_has_helpers_and_every_command() {
     for c in hl.session.commands() {
         assert!(!c.id.contains('_'), "command ids must not contain `_` ({})", c.id);
         let n = command_tool_name(c.id);
-        assert!(names.contains(&n.as_str()), "{n}");
+        assert_eq!(names.contains(&n.as_str()), !crate::ALWAYS_DENY.contains(&c.id), "{n}");
         assert!(n.len() <= 64 && n.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'), "{n}");
     }
     assert!(names.contains(&"cmd_app_export"));

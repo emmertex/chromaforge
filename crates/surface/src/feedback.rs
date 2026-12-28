@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::midi::{CcMode, nrpn_message, parse_id};
+use crate::midi::{CcMode, MAX_CONTROLS, nrpn_message, parse_id};
 
 /// What a control should show.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,8 +51,6 @@ pub fn message(control: &str, mode: CcMode, show: Show) -> Option<Vec<u8>> {
 
 /// A control moved within this long (ms) is under the hand: it is sent nothing.
 pub const HELD_MS: f64 = 300.0;
-/// The most controls remembered.
-const MAX_CONTROLS: usize = 512;
 
 /// What was sent to each control, and when each was last moved.
 #[derive(Clone, Debug, Default)]
