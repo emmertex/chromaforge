@@ -17,7 +17,7 @@ fn failing_batch(id: PhotoId, rating: u8) -> Op {
 
 /// A command that tears the catalog: its batch fails and the rollback of the first op fails too (a fault point), and it
 /// says nothing of it.
-fn tearing(s: &mut Session) -> crate::Result<Value> {
+pub(crate) fn tearing(s: &mut Session) -> crate::Result<Value> {
     let id = s.selection.active.expect("an active photo");
     fault::arm(Fault::RollbackFails);
     let r = s.catalog.apply(failing_batch(id, 5));
