@@ -585,7 +585,7 @@ fn post(u: &IppUri, msg: &Message, document: Vec<u8>, extra: &[String]) -> Resul
     let len = (head.len() as u64).saturating_add(document.len() as u64);
     let body = Box::new(Cursor::new(head).chain(Cursor::new(document)));
     let url = format!("{}://{key}{}", if u.tls { "https" } else { "http" }, u.path);
-    let resp = client.post(&url).identity_encoding().body_reader("application/ipp", body, len).send().map_err(failed)?;
+    let resp = client.post_local(&url).identity_encoding().body_reader("application/ipp", body, len).send().map_err(failed)?;
     if resp.status != 200 {
         return Err(http_refusal(resp.status));
     }
