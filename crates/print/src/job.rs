@@ -1,7 +1,7 @@
 //! Print job settings and layout builder (`Single Image/Contact Sheet`, `Picture Package`, `Custom Package`).
 
 use lcc_layout::grid::Grid;
-use lcc_layout::render::{PhotoSource, photo_placement, quarter_turns};
+use lcc_layout::render::{photo_placement, quarter_turns};
 use lcc_layout::{
     Align, Cell, CellKind, Color, CreationKind, Document, Fit, Insets, Page, PageLayout, PhotoCell, Rect, Size, Stroke, TextCell, TextStyle,
 };
@@ -706,7 +706,9 @@ impl PrintSettings {
     /// What a printer is sent: a page the size of the paper. A larger one would be shrunk to fit, so crop marks are
     /// drawn on the page at each picture's corners and the bleed is left off. A PDF file keeps both outside the page
     /// ([`crate::output::to_pdf`]). Returns the settings and pages to output, and what to warn about.
-    pub fn for_paper(&self, doc: &Document, photos: &dyn PhotoSource) -> (PrintSettings, Document, Vec<String>) {
+    ///
+    /// `size_of` gives a photo's width and height, or `None` when it can't be read.
+    pub fn for_paper(&self, doc: &Document, size_of: &mut dyn FnMut(&str) -> Option<(usize, usize)>) -> (PrintSettings, Document, Vec<String>) {
         let (mut settings, mut doc, mut warnings) = (self.clone(), doc.clone(), Vec::new());
         let marks = self.page_crop_marks();
         settings.options.crop_marks = false;
@@ -725,9 +727,7 @@ impl PrintSettings {
                 let Some(p) = c.as_photo() else { continue };
                 let Some(id) = p.photo.as_deref() else { continue };
                 // only a fitted picture can stop short of its cell
-                let size = (p.fit == Fit::Fit)
-                    .then(|| *sizes.entry(id.to_string()).or_insert_with(|| photos.image(id, 64).ok().map(|i| (i.width, i.height))))
-                    .flatten();
+                let size = (p.fit == Fit::Fit).then(|| *sizes.entry(id.to_string()).or_insert_with(|| size_of(id))).flatten();
                 let r = picture_rect(c.rect, p, size);
                 cut_off |= r.x < need || r.y < need || w - r.right() < need || h - r.bottom() < need;
                 pictures.push(r);
@@ -751,25 +751,30 @@ impl PrintSettings {
     /// A warning when a Photo Info line has no room: it runs into another photo, into the page's footer or off the
     /// paper. Nothing is moved (the Gap and margins are the person's to set). Names the first such page.
     pub fn caption_warning(&self, doc: &Document) -> Option<String> {
-        self.options.photo_info.as_deref().filter(|t| !t.trim().is_empty())?;
-        let footer = (self.options.page_info || self.options.page_numbers).then(|| {
-            let content = self.page.content();
-            Rect::new(content.x, self.footer_y(), content.w, self.options.font_size * 1.6)
-        });
-        let page = doc.pages.iter().position(|p| {
-            let photos: Vec<Rect> = p.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
-            photos.iter().enumerate().any(|(i, r)| {
-                let line = caption_rect(*r, self.options.font_size);
-                line.bottom() > doc.page.size.h + FIT_SLACK_PT
-                    || footer.is_some_and(|f| overlap(line, f))
-                    || photos.iter().enumerate().any(|(j, other)| i != j && overlap(line, *other))
-            })
-        })?;
+        let page = doc.pages.iter().position(|p| self.captions_crowded(p, doc.page.size))?;
         Some(format!(
             "page {}: Photo Info has no room under some photos, so it runs into a photo, the footer or off the paper; \
              allow more space (Gap or margins) or use a smaller Font Size",
             page + 1
         ))
+    }
+
+    /// Whether some Photo Info line of `page`, on paper of size `paper`, has no room ([`Self::caption_warning`]).
+    pub fn captions_crowded(&self, page: &PageLayout, paper: Size) -> bool {
+        if self.options.photo_info.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return false;
+        }
+        let footer = (self.options.page_info || self.options.page_numbers).then(|| {
+            let content = self.page.content();
+            Rect::new(content.x, self.footer_y(), content.w, self.options.font_size * 1.6)
+        });
+        let photos: Vec<Rect> = page.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
+        photos.iter().enumerate().any(|(i, r)| {
+            let line = caption_rect(*r, self.options.font_size);
+            line.bottom() > paper.h + FIT_SLACK_PT
+                || footer.is_some_and(|f| overlap(line, f))
+                || photos.iter().enumerate().any(|(j, other)| i != j && overlap(line, *other))
+        })
     }
 
     /// The top of the footer line: centred in the bottom margin when there is room, else just inside the content.
@@ -1589,14 +1594,6 @@ mod tests {
         }
     }
 
-    /// Pictures 3 wide by 2 high, whatever size is asked for.
-    struct ThreeByTwo;
-    impl PhotoSource for ThreeByTwo {
-        fn image(&self, _: &str, _: usize) -> std::result::Result<lcc_raster::Rgba8, String> {
-            Ok(lcc_raster::Rgba8::new(30, 20))
-        }
-    }
-
     /// Two 400 × 300 pt pictures, one under the other with `gap` between them, each with its Photo Info line.
     fn stacked_package(gap: f32) -> PrintSettings {
         let mut s = PrintSettings {
@@ -1672,7 +1669,7 @@ mod tests {
         let mut s = with_marks(36.0, false);
         s.page.bleed = 9.0;
         let doc = s.build(&["1".to_string()]).unwrap();
-        let (settings, sent, warnings) = s.for_paper(&doc, &ThreeByTwo);
+        let (settings, sent, warnings) = s.for_paper(&doc, &mut |_| Some((30, 20)));
         assert_eq!(sent.page.size, s.page.size);
         assert_eq!((sent.page.bleed, settings.page.bleed, settings.page_crop_marks()), (0.0, 0.0, false));
         assert_eq!(warnings, Vec::<String>::new());
@@ -1684,7 +1681,7 @@ mod tests {
         assert!(m.iter().any(|r| *r == Rect::new(36.0 - 0.25, top - 11.0, 0.5, 9.0)), "{m:?}");
         // filled, the picture is the cell
         let s = with_marks(36.0, true);
-        let (_, sent, _) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &ThreeByTwo);
+        let (_, sent, _) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &mut |_| Some((30, 20)));
         assert!(marks(&sent).contains(&Rect::new(25.0, 35.75, 9.0, 0.5)), "{:?}", marks(&sent));
     }
 
@@ -1692,7 +1689,7 @@ mod tests {
     fn marks_that_do_not_fit_on_the_paper_are_warned_about() {
         let said = |margin: f32| {
             let s = with_marks(margin, true);
-            let (_, sent, warnings) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &ThreeByTwo);
+            let (_, sent, warnings) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &mut |_| Some((30, 20)));
             (marks(&sent).len(), warnings.iter().any(|w| w.contains("cut off")))
         };
         assert_eq!(said(11.0), (8, false));
@@ -1705,7 +1702,7 @@ mod tests {
     fn a_page_without_crop_marks_is_sent_as_it_is() {
         let s = PrintSettings::default();
         let doc = s.build(&["1".to_string()]).unwrap();
-        let (settings, sent, warnings) = s.for_paper(&doc, &ThreeByTwo);
+        let (settings, sent, warnings) = s.for_paper(&doc, &mut |_| Some((30, 20)));
         assert_eq!((settings, sent, warnings), (s, doc, Vec::new()));
     }
 }

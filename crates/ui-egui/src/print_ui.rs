@@ -2154,6 +2154,9 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         }
     };
     app.print.page = shown;
+    let (output, doc) = as_output(&app.print.settings, doc, &mut |id| {
+        id.parse::<u64>().ok().and_then(|n| app.renderer.thumb(PhotoId(n))).map(|t| (t.size[0], t.size[1]))
+    });
     let Some(layout) = doc.pages.first() else { return };
     let page = &doc.page;
     let rulers = app.print.rulers;
@@ -2264,8 +2267,13 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         }
         let _ = i;
     }
-    for seg in crop_mark_segments(&app.print.settings, sheet) {
+    for seg in crop_mark_segments(&output, sheet) {
         p.line_segment(seg, Stroke::new(1.0, Color32::from_gray(200).gamma_multiply(0.8)));
+    }
+    if app.print.settings.captions_crowded(layout, page.size) {
+        let text = crate::i18n::tr("Photo Info has no room under some photos on this page").to_string();
+        let g = p.layout(text, t.font(12.0), t.caution, area.width() - 24.0);
+        p.galley(pos2(area.center().x - g.size().x / 2.0, area.bottom() - g.size().y - 4.0), g, t.caution);
     }
     // the snap grid, while cells can be dragged onto it
     if app.print.show && app.print.snap == Snap::Grid && matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
@@ -2377,6 +2385,16 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
         p.rect_stroke(vis, 0.0, Stroke::new(st.width.max(0.5), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])), StrokeKind::Inside);
     }
     let _ = Fit::Fit;
+}
+
+/// The page and settings as they come out: a printer is sent a page the size of the paper, with any crop marks on
+/// it at each picture's corners ([`PrintSettings::for_paper`]), so none are drawn around the sheet.
+fn as_output(settings: &PrintSettings, doc: Document, size_of: &mut dyn FnMut(&str) -> Option<(usize, usize)>) -> (PrintSettings, Document) {
+    if settings.destination != Destination::Printer {
+        return (settings.clone(), doc);
+    }
+    let (settings, doc, _) = settings.for_paper(&doc, size_of);
+    (settings, doc)
 }
 
 /// Whether the page has crop (trim) marks at all, so whether the Page panel offers the Crop Marks
@@ -2877,6 +2895,24 @@ mod tests {
         let mut custom = package.clone();
         custom.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() }] };
         assert!(crop_mark_segments(&custom, sheet).is_empty());
+    }
+
+    #[test]
+    fn the_preview_of_a_printer_job_has_its_crop_marks_on_the_page() {
+        let sheet = Rect::from_min_max(pos2(0.0, 0.0), pos2(612.0, 792.0));
+        let mut s = PrintSettings::default();
+        s.options.crop_marks = true;
+        let drawn = |destination: Destination| {
+            let mut s = s.clone();
+            s.destination = destination;
+            let doc = s.build(&["1".to_string()]).unwrap();
+            let (output, doc) = as_output(&s, doc, &mut |_| Some((3, 2)));
+            let on_page = doc.pages[0].cells.iter().filter(|c| matches!(c.kind, CellKind::Graphic(_))).count();
+            (crop_mark_segments(&output, sheet).len(), on_page)
+        };
+        assert_eq!(drawn(Destination::Printer), (0, 8));
+        assert_eq!(drawn(Destination::Pdf), (8, 0));
+        assert_eq!(drawn(Destination::Jpeg), (8, 0));
     }
 
     #[test]

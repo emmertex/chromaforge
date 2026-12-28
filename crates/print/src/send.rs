@@ -199,7 +199,7 @@ pub fn send_to_printer(
     }
     ipp::IppUri::parse(uri)?;
     doc.validate()?;
-    let (settings, doc, mut warnings) = settings.for_paper(doc, photos);
+    let (settings, doc, mut warnings) = settings.for_paper(doc, &mut |id| photos.image(id, 64).ok().map(|i| (i.width, i.height)));
     let (settings, doc) = (&settings, &doc);
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let info = ask(uri, &[], &mut warnings)?;
@@ -300,7 +300,7 @@ pub fn send_to_system_printer(
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Sent> {
     doc.validate()?;
-    let (settings, doc, mut warnings) = settings.for_paper(doc, photos);
+    let (settings, doc, mut warnings) = settings.for_paper(doc, &mut |id| photos.image(id, 64).ok().map(|i| (i.width, i.height)));
     let (settings, doc) = (&settings, &doc);
     warnings.extend(settings.caption_warning(doc));
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
