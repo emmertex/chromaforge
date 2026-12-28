@@ -2509,9 +2509,15 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let Some(layout) = doc.pages.first() else { return };
     let page = &doc.page;
     let rulers = app.print.rulers;
+    let warning = app.print.settings.captions_crowded(layout, page.size).then(|| {
+        let text = crate::i18n::tr("Photo Info has no room under some photos on this page").to_string();
+        p.layout(text, t.font(12.0), t.caution, area.width() - 24.0)
+    });
+    // the warning has its own lines under the page number
+    let below = 24.0 + warning.as_ref().map_or(0.0, |g| g.size().y + 4.0);
     let inner = Rect::from_min_max(
         pos2(area.left() + 24.0 + if rulers { RULER } else { 0.0 }, bar.bottom() + 12.0 + if rulers { RULER } else { 0.0 }),
-        area.max - vec2(24.0, 24.0),
+        area.max - vec2(24.0, below),
     );
     if inner.width() < 20.0 || inner.height() < 20.0 {
         return;
@@ -2604,11 +2610,6 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     for seg in crop_mark_segments(&output, sheet, k) {
         p.line_segment(seg, Stroke::new(1.0, Color32::from_gray(200).gamma_multiply(0.8)));
     }
-    if app.print.settings.captions_crowded(layout, page.size) {
-        let text = crate::i18n::tr("Photo Info has no room under some photos on this page").to_string();
-        let g = p.layout(text, t.font(12.0), t.caution, area.width() - 24.0);
-        p.galley(pos2(area.center().x - g.size().x / 2.0, area.bottom() - g.size().y - 4.0), g, t.caution);
-    }
     // the snap grid, while cells can be dragged onto it
     if app.print.show && app.print.snap == Snap::Grid && matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
         let g = lcc_layout::snap::SnapTargets::grid(page, app.print.grid_size);
@@ -2647,6 +2648,9 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         t.font(11.0),
         t.text_dim,
     );
+    if let Some(g) = warning {
+        p.galley(pos2(area.center().x - g.size().x / 2.0, sheet.bottom() + 22.0 + reach * k), g, t.caution);
+    }
     if app.print.info_overlay {
         let rows = info_rows(&app.print, page.size, pi, n);
         if let Some(r) = crate::overlay::paint(&ui.painter_at(area), &t, area, crate::overlay::Corner::BottomLeft, vec2(0.0, 0.0), &rows) {
