@@ -623,6 +623,21 @@ mod tests {
     }
 
     #[test]
+    fn the_question_of_a_take_back_says_what_else_is_lost_only_when_there_is_something() {
+        let lines = |counts: StartOverCounts| discard_lines(&counts).join("\n");
+        let none = lines(StartOverCounts::default());
+        for words in ["linked to a publish service", "stacks that lose photos", "names and rules"] {
+            assert!(!none.contains(words), "{words}: {none}");
+        }
+        let linked = lines(StartOverCounts { photos_to_remove_linked: 3, ..Default::default() });
+        assert!(linked.contains("nothing is removed there: 3."), "{linked}");
+        let stacks = lines(StartOverCounts { other_stacks_holding_removed: 4, ..Default::default() });
+        assert!(stacks.contains("Your own stacks that lose photos: 4."), "{stacks}");
+        let albums = lines(StartOverCounts { albums_to_remove: 1, ..Default::default() });
+        assert!(albums.contains("changes to their names and rules"), "{albums}");
+    }
+
+    #[test]
     fn a_stop_offers_to_go_on_only_when_something_is_in() {
         let params = json!({"path": "a", "updateExisting": true, "onRejected": "skip", "confirmNotLive": true, "confirmImport": true});
         for (failure, recorded, words) in [
