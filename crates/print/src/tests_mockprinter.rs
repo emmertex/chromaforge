@@ -372,6 +372,21 @@ fn following_a_job_ends_with_the_wait() {
     assert!(sent.warnings.iter().any(|w| w.contains("didn't say how job 1 went")), "{:?}", sent.warnings);
 }
 
+/// A printer that stops answering is not asked about every job left, each of which could wait as long again.
+#[test]
+fn a_printer_that_stops_answering_is_not_asked_about_the_other_jobs() {
+    let printer = Scripted::start(|m, before| match m.code {
+        PRINT_JOB => took(before as i32 + 1),
+        GET_JOB => http("500 Internal Server Error", b""),
+        _ => attributes(&["image/jpeg"]),
+    });
+    let (s, doc) = two_pages();
+    let sent = send(&printer.uri, &s, &doc, &send_opts()).unwrap();
+    assert_eq!(printer.asked(GET_JOB).len(), 1);
+    assert!(sent.warnings.iter().any(|w| w.contains("didn't say how job 1 went")), "{:?}", sent.warnings);
+    assert!(sent.warnings.iter().any(|w| w.contains("weren't asked about: 1")), "{:?}", sent.warnings);
+}
+
 /// The paper chosen in Page Setup goes with the job, when the printer lists it.
 #[test]
 fn the_page_size_is_sent_as_the_printers_paper() {

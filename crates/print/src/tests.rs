@@ -985,6 +985,31 @@ fn jpeg_page_colours_are_put_in_the_printer_profile() {
     assert_eq!(scan(&doc, Some(&icc)), scan(&by_hand, None));
 }
 
+/// The same in a PDF: page colours are written as values of the printer profile, like the photos' samples.
+#[test]
+fn pdf_page_colours_are_put_in_the_printer_profile() {
+    let s = PrintSettings::default();
+    let icc = lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::AdobeRgb);
+    let colour = [0, 200, 0, 255];
+    let converted = {
+        let job = crate::color::ColorJob::new(&s.job.color, Some(icc.clone())).unwrap();
+        let mut one = Rgba8::filled(1, 1, colour);
+        job.apply8(&mut one);
+        one.data[0]
+    };
+    let mut doc = one_cell(photo_cell());
+    doc.page.background = colour;
+    let mut by_hand = doc.clone();
+    by_hand.page.background = converted;
+    let drawn = |doc: &lcc_layout::Document, profile: Option<&[u8]>| {
+        let opt = crate::output::PdfOptions { photo_profile: profile.map(|p| std::sync::Arc::new(p.to_vec())), ..Default::default() };
+        let out = crate::output::to_pdf(doc, &s, &Gradient, &ShapedText::new(), &opt, &mut |_, _| true).unwrap();
+        page_content(&lopdf::Document::load_mem(&out.files[0]).unwrap()).0
+    };
+    assert_ne!(drawn(&doc, None), drawn(&by_hand, None));
+    assert_eq!(drawn(&doc, Some(&icc)), drawn(&by_hand, None));
+}
+
 #[test]
 fn papers_are_found_by_key_in_any_case_and_named_in_the_info_line() {
     use crate::job::paper;

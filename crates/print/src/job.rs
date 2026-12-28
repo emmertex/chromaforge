@@ -770,9 +770,11 @@ impl PrintSettings {
         if self.options.photo_info.as_deref().is_none_or(|t| t.trim().is_empty()) {
             return false;
         }
+        // where the footer has text: a page number alone takes only the right end of its line
         let footer = (self.options.page_info || self.options.page_numbers).then(|| {
             let content = self.page.content();
-            Rect::new(content.x, self.footer_y(), content.w, self.options.font_size * 1.6)
+            let w = if self.options.page_info { content.w } else { self.number_width() };
+            Rect::new(content.right() - w, self.footer_y(), w, self.options.font_size * 1.6)
         });
         let photos: Vec<Rect> = page.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
         photos.iter().enumerate().any(|(i, r)| {
@@ -781,6 +783,11 @@ impl PrintSettings {
                 || footer.is_some_and(|f| overlap(line, f))
                 || photos.iter().enumerate().any(|(j, other)| i != j && overlap(line, *other))
         })
+    }
+
+    /// How much of the right end of the footer the page number's text takes.
+    fn number_width(&self) -> f32 {
+        (self.options.font_size * 12.0).min(self.page.content().w / 2.0)
     }
 
     /// The top of the footer line: centred in the bottom margin when there is room, else just inside the content.
@@ -809,7 +816,7 @@ impl PrintSettings {
         let m = self.page.margins;
         let fy = self.footer_y();
         // page numbers have the right end of the footer to themselves when the page info shares it
-        let numbers = if o.page_info && o.page_numbers { (o.font_size * 12.0).min(content.w / 2.0) } else { content.w };
+        let numbers = if o.page_info && o.page_numbers { self.number_width() } else { content.w };
         if o.page_info {
             let info = format!("{} · page {{Page}}", self.info_line());
             let w = if o.page_numbers { content.w - numbers } else { content.w };
@@ -965,14 +972,17 @@ fn unknown_key(patch: &Value, kept: &Value, at: &str) -> Option<String> {
             let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
             match k.get(key) {
                 Some(kv) => unknown_key(v, kv, &path),
-                // a setting left out when it says nothing is no unknown one
-                None => (!says_nothing(v)).then_some(path),
+                None => (!(LEFT_OUT_WHEN_EMPTY.contains(&key.as_str()) && says_nothing(v))).then_some(path),
             }
         }),
         (Value::Array(p), Value::Array(k)) => p.iter().zip(k).enumerate().find_map(|(i, (v, kv))| unknown_key(v, kv, &format!("{at}[{i}]"))),
         _ => None,
     }
 }
+
+/// The settings that writing leaves out when they hold nothing: given empty, they are no unknown ones.
+const LEFT_OUT_WHEN_EMPTY: [&str; 11] =
+    ["driver", "mediaType", "mediaSource", "printQuality", "sides", "photo", "stroke", "family", "source", "fill", "guides"];
 
 /// A value that a setting left out stands for.
 fn says_nothing(v: &Value) -> bool {
@@ -1515,6 +1525,22 @@ mod tests {
     }
 
     /// A command that sets print settings says what it can't set; a saved file with the same keys still loads.
+    /// A page number alone is a warning only where it is: at the right end of the footer.
+    #[test]
+    fn only_the_text_of_the_footer_can_be_run_into() {
+        let mut s = PrintSettings::default();
+        s.options.photo_info = Some("{Filename}".into());
+        s.options.page_numbers = true;
+        let paper = s.page.size;
+        let under = s.footer_y() - s.options.font_size * 0.2;
+        let at = |x: f32| PageLayout { cells: vec![Cell::photo(Rect::new(x, under - 40.0, 60.0, 40.0))], guides: Vec::new() };
+        let right = s.page.content().right() - 60.0;
+        assert!(!s.captions_crowded(&at(s.page.margins.left), paper), "nothing is at the left");
+        assert!(s.captions_crowded(&at(right), paper), "the page number is");
+        s.options.page_info = true;
+        assert!(s.captions_crowded(&at(s.page.margins.left), paper), "the page info is");
+    }
+
     #[test]
     fn a_patch_with_a_setting_that_does_not_exist_is_refused() {
         use serde_json::json;
@@ -1524,6 +1550,8 @@ mod tests {
         for (patch, key) in [
             (json!({"job": {"ppi": 300}}), "job.ppi"),
             (json!({"copys": 2}), "copys"),
+            (json!({"options": {"cropMark": false}}), "options.cropMark"),
+            (json!({"options": {"photoInfoo": null}}), "options.photoInfoo"),
             (json!({"job": {"color": {"sixteenBit": true}}}), "job.color.sixteenBit"),
             (json!({"layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}), "layout.singleImage"),
         ] {
@@ -1633,7 +1661,8 @@ mod tests {
     fn a_caption_under_the_last_picture_is_warned_about_only_when_it_hits_the_footer_or_leaves_the_paper() {
         let custom = |bottom: f32| {
             let mut s = PrintSettings::default();
-            let cell = Rect::new(36.0, 100.0, 200.0, bottom - 100.0);
+            // as wide as the content, so the footer's right end is under it
+            let cell = Rect::new(36.0, 100.0, 540.0, bottom - 100.0);
             s.layout = LayoutStyle::CustomPackage { pages: vec![PageLayout { cells: vec![Cell::photo(cell)], guides: Vec::new() }] };
             s.options.photo_info = Some("{Filename}".into());
             s

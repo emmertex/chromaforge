@@ -2,6 +2,7 @@
 //! All network-read lengths are bounded and checked.
 //! Sources: RFC 8010, RFC 8011, RFC 7472, PWG 5100.7/5100.13/5101.1, CUPS-Get-Printers; own design.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use lcc_layout::Size;
@@ -39,6 +40,7 @@ pub(crate) const V_MIME: u8 = 0x49;
 pub(crate) const V_MEMBER_NAME: u8 = 0x4A;
 
 /// Largest IPP response accepted (attributes only; printers answer in kilobytes).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// Deepest collection nesting accepted.
 const MAX_DEPTH: usize = 8;

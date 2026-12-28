@@ -142,6 +142,9 @@ pub fn to_pdf(
         let components = profile_channels(&profile);
         ColorSpace::Icc { profile, components }
     });
+    let converted = opt.photo_profile.as_deref().map(|icc| in_printer_space(doc, icc, &settings.job.color)).transpose()?;
+    let doc = converted.as_ref().unwrap_or(doc);
+    let page = &doc.page;
     let n = doc.pages.len();
     for (pi, layout) in doc.pages.iter().enumerate() {
         if !progress(pi, n) {
@@ -357,9 +360,9 @@ pub fn to_jpeg(doc: &Document, settings: &PrintSettings, photos: &dyn PhotoSourc
     to_jpeg_icc(doc, settings, photos, text, None, progress)
 }
 
-/// `doc` with what is drawn around the photos converted as they were: a JPEG page is tagged with the printer
-/// profile as a whole.
-fn in_printer_space(doc: &Document, icc: &[u8], color: &PrintColor) -> Result<Document> {
+/// `doc` with what is drawn around the photos converted as they were: the whole page is read as being in the
+/// printer profile (a tagged JPEG page, a PDF's output intent, a spooler's bitmap).
+pub(crate) fn in_printer_space(doc: &Document, icc: &[u8], color: &PrintColor) -> Result<Document> {
     let convert = ColorJob::new(&PrintColor { adjust: false, ..color.clone() }, Some(icc.to_vec()))?;
     let to = |c: &mut Color| {
         let mut one = Rgba8::filled(1, 1, *c);

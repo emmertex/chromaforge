@@ -266,10 +266,21 @@ fn follow_all(uri: &str, jobs: &[i32], opt: &SendOptions, warnings: &mut Vec<Str
             continue;
         }
         let (s, failed) = follow(uri, &opt.user, id, until, opt.poll);
+        // a printer that stopped answering would keep each of the jobs left waiting as long again
+        let stop = failed.is_some();
         if let Some(e) = failed {
             warnings.push(format!("the printer didn't say how job {id} went: {e}"));
+            let left = jobs.len() - page - 1;
+            if left > 0 {
+                warnings.push(format!("jobs sent after it weren't asked about: {left}"));
+            }
         }
-        let Some(s) = s else { continue };
+        let Some(s) = s else {
+            if stop {
+                break;
+            }
+            continue;
+        };
         if s.state == JobState::ABORTED || s.state == JobState::CANCELED {
             let why = if s.message.is_empty() { s.reasons.join(", ") } else { s.message.clone() };
             let which = if jobs.len() > 1 { format!(" for page {} of {}", page + 1, jobs.len()) } else { String::new() };
@@ -277,6 +288,9 @@ fn follow_all(uri: &str, jobs: &[i32], opt: &SendOptions, warnings: &mut Vec<Str
         }
         if state.as_ref().is_none_or(|x| x.state == JobState::COMPLETED) {
             state = Some(s);
+        }
+        if stop {
+            break;
         }
     }
     Ok(state)
@@ -303,6 +317,9 @@ pub fn send_to_system_printer(
     let (settings, doc, mut warnings) = settings.for_paper(doc, &mut |id| photos.image(id, 64).ok().map(|i| (i.width, i.height)));
     let (settings, doc) = (&settings, &doc);
     warnings.extend(settings.caption_warning(doc));
+    // the photos come converted into the printer profile, so what is drawn around them has to be too
+    let converted = opt.pdf.photo_profile.as_deref().map(|icc| crate::output::in_printer_space(doc, icc, &settings.job.color)).transpose()?;
+    let doc = converted.as_ref().unwrap_or(doc);
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let pages = doc.pages.len();
     let mm = 25.4 / PT_PER_INCH;
