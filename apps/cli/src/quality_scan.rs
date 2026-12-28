@@ -148,9 +148,11 @@ mod tests {
 
     #[test]
     fn a_folder_argument_is_the_folder_scope() {
-        let p = params(&to_run_args(&s(&["--library", "/l", "/photos/trip", "--rescan"])).unwrap());
+        // absolute on every platform: a bare `/photos/trip` gains a drive letter on Windows
+        let trip = std::env::temp_dir().join("photos").join("trip");
+        let p = params(&to_run_args(&s(&["--library", "/l", &trip.to_string_lossy(), "--rescan"])).unwrap());
         assert_eq!(p["scope"], "folder");
-        assert_eq!(p["path"], "/photos/trip");
+        assert_eq!(p["path"].as_str().map(std::path::Path::new), Some(trip.as_path()));
         assert_eq!(p["rescan"], true);
     }
 
