@@ -501,7 +501,12 @@ fn test_selected(
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let id = run_alone::Id { package: name, binary: target.as_deref() };
         let what = format!("{name}: {file}");
-        let mut program = run_alone::Exe { command: &command, log: skip_log.with_file_name(format!("libtest-{file}.log")), what: &what, threads };
+        let mut program = run_alone::Exe {
+            command: &command,
+            log: skip_log.with_file_name(format!("libtest-{}-{file}.log", std::process::id())),
+            what: &what,
+            threads,
+        };
         let why = match run_alone::run(&mut program, &id.listed(&listed)) {
             Ok(outcome) => {
                 for test in &outcome.unknown {

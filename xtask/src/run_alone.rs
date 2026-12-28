@@ -4,7 +4,8 @@
 //! failing there is a failure.
 //!
 //! Which tests failed comes from libtest's `--logfile`. Only its `ok <name>` lines are used, matched whole against the
-//! names `--list` gave: a failure's message can run over several lines in that file, so no `failed` line is read.
+//! names `--list` gave: a failure's message can run over several lines in that file, so no `failed` line is read. A run
+//! that reports success must also have logged every test it was given. This needs libtest's own harness.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -167,11 +168,11 @@ pub fn run(program: &mut dyn Program, listed: &[&str]) -> Result<Outcome, String
         args.extend(["--skip", t]);
     }
     let together = program.run(&args)?;
+    let failed: Vec<&str> =
+        known.iter().map(String::as_str).filter(|t| !ignored.contains(*t) && !alone.contains(t) && !together.passed.contains(*t)).collect();
     match together.code {
-        Some(0) => {}
+        Some(0) => failures.extend(never_passed(&failed)),
         Some(TESTS_FAILED) => {
-            let failed: Vec<&str> =
-                known.iter().map(String::as_str).filter(|t| !ignored.contains(*t) && !alone.contains(t) && !together.passed.contains(*t)).collect();
             if failed.is_empty() {
                 failures.push("it failed, but its log names no failing test".to_owned());
             } else if failed.len() > MOST_RERUNS {
@@ -195,12 +196,21 @@ pub fn run(program: &mut dyn Program, listed: &[&str]) -> Result<Outcome, String
         let mut args = vec!["--exact"];
         args.extend(&alone);
         args.push("--test-threads=1");
-        if program.run(&args)?.code != Some(0) {
+        let ran = program.run(&args)?;
+        if ran.code == Some(0) {
+            let missing: Vec<&str> = alone.iter().copied().filter(|t| !ran.passed.contains(*t)).collect();
+            failures.extend(never_passed(&missing));
+        } else {
             failures.push(format!("a test listed in {FILE} failed on its own"));
         }
     }
     out.failure = (!failures.is_empty()).then(|| failures.join("; "));
     Ok(out)
+}
+
+/// Why a run that exited successfully still fails: a test that ends the program with 0 leaves the rest unrun.
+fn never_passed(missing: &[&str]) -> Option<String> {
+    missing.first().map(|first| format!("it reported success, but {} test(s) never logged as passed (first: {first})", missing.len()))
 }
 
 fn ending(code: Option<i32>) -> String {
@@ -246,6 +256,8 @@ impl Program for Exe<'_> {
         eprintln!("$ {} {}", self.what, args.join(" "));
         let status = c.status().map_err(|e| format!("{}: failed to spawn: {e}", self.what))?;
         let log = std::fs::read(&self.log).map_err(|e| format!("{}: no test log ({}): {e}", self.what, self.log.display()))?;
+        // tidying only: the next run removes a leftover before it starts
+        let _ = std::fs::remove_file(&self.log);
         let passed = String::from_utf8_lossy(&log).lines().filter_map(|l| l.strip_prefix("ok ")).map(str::to_owned).collect();
         Ok(Ran { code: status.code(), passed })
     }
@@ -286,6 +298,8 @@ mod tests {
         fails: Vec<&'static str>,
         broken: Vec<&'static str>,
         crashes: bool,
+        /// Never logged, whatever the exit code says.
+        silent: Vec<&'static str>,
         /// What each run was given.
         runs: Vec<String>,
     }
@@ -305,7 +319,7 @@ mod tests {
                 self.tests.iter().copied().filter(|t| args.contains(t)).collect()
             };
             let fails = |t: &str| self.broken.contains(&t) || (together && self.fails.contains(&t));
-            let passed = picked.iter().filter(|t| !fails(t)).map(|t| (*t).to_owned()).collect();
+            let passed = picked.iter().filter(|t| !fails(t) && !self.silent.contains(t)).map(|t| (*t).to_owned()).collect();
             let failed = picked.iter().any(|t| fails(t));
             let code = if self.crashes && together { None } else { Some(if failed { TESTS_FAILED } else { 0 }) };
             Ok(Ran { code, passed })
@@ -376,15 +390,32 @@ mod tests {
         assert!(out.flaky.is_empty());
     }
 
-    /// Fails on request, for the test below.
     #[test]
+    fn success_without_every_test_logged_as_passed_is_a_failure() {
+        for listed in [&[][..], &["b"][..]] {
+            let mut p = Script { tests: vec!["a", "b"], silent: vec!["b"], ..Script::default() };
+            let why = run(&mut p, listed).unwrap().failure.unwrap();
+            assert!(why.contains("1 test(s) never logged as passed (first: b)"), "{listed:?}: {why}");
+        }
+        // nor is a rerun that exits successfully without it
+        let mut p = Script { tests: vec!["a"], fails: vec!["a"], silent: vec!["a"], ..Script::default() };
+        let out = run(&mut p, &[]).unwrap();
+        assert!(out.flaky.is_empty());
+        assert_eq!(out.failure.as_deref(), Some("a failed again on its own"));
+    }
+
+    const PROBE: &str = "run_alone::tests::probe_fails_when_asked";
+
+    /// Fails on request, for the test below, with a failure libtest writes over several lines of the log.
+    #[test]
+    #[should_panic(expected = "as expected")]
     fn probe_fails_when_asked() {
-        assert!(std::env::var_os("RUN_ALONE_PROBE_FAIL").is_none(), "asked to fail\nok over two lines");
+        assert!(std::env::var_os("RUN_ALONE_PROBE_FAIL").is_none(), "something else\nok {PROBE}");
+        panic!("as expected");
     }
 
     #[test]
     fn a_real_test_programs_list_log_and_exit_code_are_read() {
-        const PROBE: &str = "run_alone::tests::probe_fails_when_asked";
         let dir = std::env::temp_dir().join(format!("xtask-run-alone-{}-exe", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let me = std::env::current_exe().unwrap();
