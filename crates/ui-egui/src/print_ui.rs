@@ -923,7 +923,26 @@ fn check_side(key: &str, pt: f32, unit: Unit) -> Result<f32, String> {
     }
 }
 
-fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, String> {
+/// Which of a Custom Package's pages the preview's page `shown` is, and so the one its cells are edited on:
+/// the job repeats the pages in turn.
+fn package_page(pages: usize, shown: usize) -> usize {
+    shown % pages.max(1)
+}
+
+/// The preview's page, within the job.
+fn shown_page(app: &mut LccApp) -> usize {
+    job_size(app).map_or(app.print.page, |(pages, _)| app.print.page.min(pages.saturating_sub(1)))
+}
+
+/// Holds cell rectangle `r` to a page of `size`.
+fn place_on_page(r: &mut lcc_layout::Rect, size: lcc_layout::Size) {
+    r.w = r.w.min(size.w);
+    r.h = r.h.min(size.h);
+    r.x = r.x.clamp(0.0, (size.w - r.w).max(0.0));
+    r.y = r.y.clamp(0.0, (size.h - r.h).max(0.0));
+}
+
+fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit, shown: usize) -> Result<Value, String> {
     let index = match p.get("index") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or("index must be a cell number from 0")? as usize),
@@ -973,14 +992,8 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
             if pages.is_empty() {
                 pages.push(lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() });
             }
-            let Some(pg) = pages.first_mut() else { return Err("no page".into()) };
-
-            let place = |r: &mut lcc_layout::Rect| {
-                r.w = r.w.min(size.w);
-                r.h = r.h.min(size.h);
-                r.x = r.x.clamp(0.0, (size.w - r.w).max(0.0));
-                r.y = r.y.clamp(0.0, (size.h - r.h).max(0.0));
-            };
+            let at = package_page(pages.len(), shown);
+            let Some(pg) = pages.get_mut(at) else { return Err("no page".into()) };
             let i = match (index, remove) {
                 (None, _) => {
                     if pg.cells.len() >= MAX_CELLS {
@@ -988,7 +1001,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                     }
                     let (w, h) = w.zip(h).ok_or("a new cell needs w and h")?;
                     let mut r = lcc_layout::Rect::new(x.unwrap_or(content.x), y.unwrap_or(content.y), w, h);
-                    place(&mut r);
+                    place_on_page(&mut r, size);
                     pg.cells.push(lcc_layout::Cell::photo(r));
                     pg.cells.len() - 1
                 }
@@ -1006,7 +1019,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                     r.h = h.unwrap_or(r.h);
                     r.x = x.unwrap_or(r.x);
                     r.y = y.unwrap_or(r.y);
-                    place(r);
+                    place_on_page(r, size);
                     i
                 }
             };
@@ -1199,7 +1212,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 Some(u) => serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?,
                 None => app.print.units,
             };
-            let out = edit_cell(&mut app.print.settings, p, unit)?;
+            let shown = shown_page(app);
+            let out = edit_cell(&mut app.print.settings, p, unit, shown)?;
             if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
                 app.print.selected = out.get("index").and_then(Value::as_u64).map(|i| i as usize);
             }
@@ -1928,6 +1942,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
     let unit = app.print.units;
     let mut selected = app.print.selected;
     let mut new_cell = app.print.new_cell;
+    let shown = shown_page(app);
     // (Layout or Cells: the one that doesn't apply to the layout style isn't drawn)
     crate::panels::classic::stack(app, ui, crate::module::PRINT_RIGHT, "print-settings", crate::module::panel_applies, |app, ui, p| match p {
         PanelId::PrintStyle => {
@@ -2027,12 +2042,14 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                     ui.add(egui::Slider::new(&mut spec.gap, 0.0..=36.0).text(crate::i18n::tr("Gap (pt)")));
                 }
                 LayoutStyle::CustomPackage { pages } => {
+                    let at = package_page(pages.len(), shown);
                     ui.label(crate::i18n::tr("Drag cells on the page to move them."));
                     ui.label(crate::i18n::tr("Click a cell, then drag its corner to resize it."));
                     ui.horizontal_wrapped(|ui| {
                         for (w, h) in [(2.5, 3.5), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
                             if ui.button(format!("{w}×{h}")).clicked()
-                                && let Some(pg) = pages.first_mut()
+                                && let Some(pg) = pages.get_mut(at)
+                                && pg.cells.len() < MAX_CELLS
                             {
                                 let c = s.page.content();
                                 let sz = lcc_layout::Size::inches(w, h);
@@ -2041,7 +2058,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         }
                     });
                     if new_cell_row(ui, &ctx, &mut new_cell, unit)
-                        && let Some(pg) = pages.first_mut()
+                        && let Some(pg) = pages.get_mut(at)
                         && pg.cells.len() < MAX_CELLS
                     {
                         let c = s.page.content();
@@ -2049,7 +2066,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         selected = Some(pg.cells.len() - 1);
                     }
                     let size = s.page.size;
-                    if let Some(pg) = pages.first_mut()
+                    if let Some(pg) = pages.get_mut(at)
                         && let Some(i) = selected.filter(|i| *i < pg.cells.len())
                     {
                         ui.label(crate::i18n::tr_format!("Selected cell {n}", n = i + 1));
@@ -2086,8 +2103,10 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                             selected = None;
                         }
                     }
-                    if ui.button(crate::i18n::tr("Clear Layout")).clicked()
-                        && let Some(pg) = pages.first_mut()
+                    let b = ui.button(crate::i18n::tr("Clear Layout"));
+                    register(&ctx, "print:clearLayout", b.rect);
+                    if b.clicked()
+                        && let Some(pg) = pages.get_mut(at)
                     {
                         pg.cells.clear();
                         selected = None;
@@ -2623,7 +2642,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         draw_rulers(&p, &t, sheet, k, page.size, app.print.units);
     }
     if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
-        custom_drag(ui, app, sheet, k);
+        custom_drag(ui, app, sheet, k, shown);
     }
 
     p.text(
@@ -2802,12 +2821,13 @@ pub fn snap_targets(snap: Snap, grid: f32, page: &lcc_layout::Page, layout: &lcc
     }
 }
 
-fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
+fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32, shown: usize) {
     let page = app.print.settings.page.clone();
     let (snap, grid) = (app.print.snap, app.print.grid_size);
     let mut selected = app.print.selected;
     let LayoutStyle::CustomPackage { pages } = &mut app.print.settings.layout else { return };
-    let Some(pg) = pages.first_mut() else { return };
+    let at = package_page(pages.len(), shown);
+    let Some(pg) = pages.get_mut(at) else { return };
     let n = pg.cells.len();
     if selected.is_some_and(|i| i >= n) {
         selected = None;
@@ -2836,6 +2856,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             if let Some(c) = pg.cells.get_mut(i) {
                 let moved = lcc_layout::Rect::new(raw[0], raw[1], c.rect.w, c.rect.h);
                 c.rect = lcc_layout::snap::snap_move(moved, &targets, tol).0;
+                place_on_page(&mut c.rect, page.size);
             }
         }
         if resp.hovered() {

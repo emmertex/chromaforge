@@ -326,3 +326,43 @@ fn contact_sheet_paper_box_shows_the_label() {
         assert!(!text.iter().any(|t| t == paper), "{paper} shown raw");
     }
 }
+
+/// On page 2 of a two-page Custom Package the handles, `printui.cell` and Clear Layout act on page 2,
+/// and a cell dragged past the edge stays on the sheet.
+#[test]
+fn custom_package_edits_go_to_the_page_shown() {
+    let mut h = demo(Services::default());
+    cmd(&mut h, "module.print", json!({}));
+    let page = |x: f32| json!({"cells": [{"rect": {"x": x, "y": 72.0, "w": 144.0, "h": 144.0}, "type": "photo"}]});
+    let mut settings = serde_json::to_value(&h.app.print.settings).unwrap();
+    settings["layout"] = json!({"style": "customPackage", "pages": [page(72.0), page(288.0)]});
+    cmd(&mut h, "printui.set", json!({ "settings": settings }));
+    cmd(&mut h, "printui.guides", json!({"snap": "off"}));
+    let cells = |h: &Headless, i: usize| match &h.app.print.settings.layout {
+        lcc_print::LayoutStyle::CustomPackage { pages } => pages[i].cells.iter().map(|c| c.rect).collect::<Vec<_>>(),
+        _ => panic!("not a custom package"),
+    };
+    let ids: Vec<u64> = h.app.session.catalog.photos().take(4).map(|p| p.id.0).collect();
+    cmd(&mut h, "library.select", json!({"ids": ids, "active": ids[0]}));
+    let first = cells(&h, 0);
+    assert_eq!(cmd(&mut h, "printui.page", json!({"page": 2}))["page"], 2);
+
+    cmd(&mut h, "printui.cell", json!({"index": 0, "x": 4, "unit": "in"}));
+    assert_eq!((cells(&h, 0), cells(&h, 1)[0].x), (first.clone(), 288.0));
+    cmd(&mut h, "printui.cell", json!({"index": 0, "x": 3, "unit": "in"}));
+    assert_eq!((cells(&h, 0), cells(&h, 1)[0].x), (first.clone(), 216.0));
+
+    // the handle is where page 2 draws the cell, and moves that one
+    let sheet = rect(&h, "print:page");
+    let k = sheet.width() / h.app.print.settings.page.size.w;
+    assert!((rect(&h, "print:cell:0").left() - sheet.left() - 216.0 * k).abs() < 1.0);
+    let size = h.app.print.settings.page.size;
+    drag(&mut h, "print:cell:0", 2000.0, 0.0);
+    let moved = cells(&h, 1)[0];
+    assert_eq!((cells(&h, 0), moved.x), (first.clone(), size.w - 144.0), "held to the sheet");
+    drag(&mut h, "print:cell:0", -2000.0, -2000.0);
+    assert_eq!((cells(&h, 1)[0].x, cells(&h, 1)[0].y), (0.0, 0.0));
+
+    click_in_view(&mut h, "print:clearLayout");
+    assert_eq!((cells(&h, 0), cells(&h, 1).len()), (first, 0));
+}
