@@ -15,11 +15,15 @@ Rules: [`AGENTS.md`](AGENTS.md). Discord: [server](https://discord.gg/c3dfYATzsQ
 - **Permanent branches:** `staging`, `main` and `release` are never your PR's head; the one exception is the maintainers' `staging` → `main` batch PR. Deleting and force-pushing: [`AGENTS.md`](AGENTS.md).
 - **Pre-push checks:** `cargo xtask ci --quick` (+ `cargo xtask sil` if pipeline/develop changed); don't run the full suite locally. Features and code fixes need a test that fails without the change: run it without the change, see it fail, and say so in the PR; crash fixes need a hostile-input no-panic test. PRs to `staging` run no tests in CI, so your local run is the only one before the batch PR. CI is maintainer-run and may lag hours.
 - **Commits:** one task id per commit (`M2.3: local Laplacian highlights/shadows`), or `Area: summary` when there is none; green states only; end with the environment's attribution line. Release notes, manual, parity rows and asset attribution go in the same commit ([`AGENTS.md`](AGENTS.md)).
+- **Second reader:** before opening, run the [review prompt](docs/review-prompt.md) with a reader that didn't write the change, and say in "How it was checked" what it found and what you did about it. A translation or one-line fix may skip it.
 - **Opening:** once, when ready (unfinished work is a draft). One change per PR: unrelated fixes and clean-ups go in their own.
 - **Title:** `<task/checklist-id>: …` (e.g. `LR-IMP-FORMATS: …`), `Issue #<n>: …`, or with neither `Area: summary`.
 - **Body:** fill the [template](.github/PULL_REQUEST_TEMPLATE.md) (licence conversion: [`licence-conversion.md`](.github/PULL_REQUEST_TEMPLATE/licence-conversion.md)), with `Fixes #<n>` or `Part of #<n>`; a translation or one-line fix needs only Problem, Change and How it was checked.
 - **Sources:** algorithm PRs include `Sources:` (paper, spec, or `"own design"`).
 - **Licence:** core contributions are `GPL-3.0-or-later` ([`LICENSE`](LICENSE)). Adopted code keeps its licence + `NOTICE` entry. Pre-2026-11-30 own code conversion: [`docs/licence-conversion.md`](docs/licence-conversion.md).
+
+## Reviewing
+Reviewing or merging someone's pull request: [`docs/reviewing.md`](docs/reviewing.md).
 
 ## Agents
 Agents follow [`AGENTS.md`](AGENTS.md) and this file. The human submitter is responsible for reviewing the PR and answering review comments.
