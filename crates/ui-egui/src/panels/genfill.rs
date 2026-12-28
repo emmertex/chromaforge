@@ -159,6 +159,16 @@ fn current(app: &LccApp, configured: &[Value]) -> Option<Value> {
     configured.iter().find(|p| p["id"] == app.ui.genfill_provider.as_str()).or_else(|| configured.first()).cloned()
 }
 
+/// What to say where no service is set up and the one last used is no longer offered: that, rather than only that
+/// there is none. (With another one set up, Fill Edges names the one it would use instead.)
+fn retired_notice(app: &LccApp, configured: &[Value]) -> Option<String> {
+    let gone = lcc_engine::genfill::retired(&app.ui.genfill_provider).filter(|_| configured.is_empty())?;
+    Some(crate::i18n::tr_format!(
+        "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.",
+        retired = gone.name
+    ))
+}
+
 fn last_error(app: &LccApp) -> Option<String> {
     match &app.session.genfill.last {
         Some(Err(e)) if e != "cancelled" => Some(e.clone()),
@@ -193,13 +203,10 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         ui.label(RichText::new(crate::i18n::tr("Generative Fill")).font(t.semibold(12.5)).color(t.text));
     }
     let Some(current) = current(app, &configured) else {
-        ui.label(
-            RichText::new(crate::i18n::tr(
-                "Replaces the painted area using an online image service, with your own account. No service is set up yet.",
-            ))
-            .size(11.0)
-            .color(t.text_dim),
-        );
+        let notice = retired_notice(app, &configured).unwrap_or_else(|| {
+            crate::i18n::tr("Replaces the painted area using an online image service, with your own account. No service is set up yet.").to_string()
+        });
+        ui.label(RichText::new(notice).size(11.0).color(t.text_dim));
         if text_button(ui, "genfillSetUp", crate::i18n::tr("Set Up a Service…"), false).clicked() {
             app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "genfill".into() });
         }
@@ -720,8 +727,14 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = providers(app);
+    let configured: Vec<Value> = list.iter().filter(|p| p.field("configured") == true).cloned().collect();
+    // (Remove ▸ Generative and Fill Edges bring a person here with nothing set up)
+    let notice = retired_notice(app, &configured);
     let mut cards = super::settings_cards::Cards::begin(ui);
     cards.card_help(ui, "Generative Fill", "genfill", |ui| {
+        if let Some(notice) = &notice {
+            super::settings::hint(ui, t, notice);
+        }
         super::settings::hint(
             ui,
             t,
@@ -834,7 +847,9 @@ pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
     let list = providers(app);
     let configured: Vec<Value> = list.into_iter().filter(|p| p.field("configured") == true).collect();
     let Some(provider) = current(app, &configured) else {
-        app.toast(ctx, crate::i18n::tr("Add a generative fill service and your API key in Settings → Generative Fill first."));
+        let notice = retired_notice(app, &configured)
+            .unwrap_or_else(|| crate::i18n::tr("Add a generative fill service and your API key in Settings → Generative Fill first.").to_string());
+        app.toast(ctx, notice);
         app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "genfill".into() });
         return;
     };

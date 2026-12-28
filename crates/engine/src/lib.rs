@@ -185,6 +185,7 @@ pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
 mod sidecar_owner;
+pub use sidecar_owner::path_key;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
 mod skip_record;
@@ -633,6 +634,9 @@ pub struct Session {
     pub(crate) filter_analyses: cmd::plugin_filters::Analyses,
     /// Where the host keeps face models (one folder each); `None` where there is no file system (the web).
     pub face_models_dir: Option<std::path::PathBuf>,
+    /// Commands run on a thread that draws a window: a status of the graphics cards answers with what is known and has
+    /// them listed in the background, instead of waiting for a driver that may never answer.
+    pub draws_a_window: bool,
     /// Where the host keeps shared AI / ML models (CLIP embeddings, scoring/culling/orientation heads); `None` on the web.
     pub ml_models_dir: Option<std::path::PathBuf>,
     /// Face model downloads started this session (the staged files wait in `<face_models_dir>/.downloads`).
@@ -1180,6 +1184,7 @@ impl Session {
             ml: Default::default(),
             filter_analyses: Default::default(),
             face_models_dir: None,
+            draws_a_window: false,
             ml_models_dir: None,
             face_downloads: Default::default(),
             lens_db: Default::default(),
