@@ -209,7 +209,7 @@ pub fn model(tensors: Vec<Tensor>, inputs: &[i32], outputs: &[i32], ops: Vec<Ope
             Some((tag, table)) => (Some(V::U8(tag)), Some(V::T(table))),
             None => (None, None),
         };
-        let ins = o.shared_ins.map_or_else(|| V::Ints(o.ins), V::Shared);
+        let ins = o.shared_ins.map_or(V::Ints(o.ins), V::Shared);
         operators.push(vec![Some(V::U32(at as u32)), Some(ins), Some(V::Ints(o.outs)), tag, table]);
     }
     let graph = vec![Some(V::Ts(tables)), Some(V::Ints(inputs.to_vec())), Some(V::Ints(outputs.to_vec())), Some(V::Ts(operators))];
