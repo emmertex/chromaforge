@@ -244,7 +244,7 @@ fn reading_the_original_keeps_the_serial_number_of_the_catalog_beside_exif_s() {
     }
     import(&mut l.s, &lr, json!({})).unwrap();
     l.s.media.file_probe = Some(std::sync::Arc::new(|path: &str| {
-        let (exif, maker) = match path.rsplit('/').next() {
+        let (exif, maker) = match std::path::Path::new(path).file_name().and_then(|n| n.to_str()) {
             Some("1.ARW") => ("77", "2000123"),
             Some("2.ARW") => ("", "2000123"),
             Some("3.ARW") => ("", ""),

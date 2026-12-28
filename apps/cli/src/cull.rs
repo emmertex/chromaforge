@@ -302,11 +302,13 @@ mod tests {
 
     #[test]
     fn modes_and_folder_and_collection_map_cleanly() {
-        let r = to_run_args(&s(&["--library", "/cat", "/pics/wedding", "--reevaluate", "--select-min", "72"])).unwrap();
+        // absolute on every platform: a bare `/pics/wedding` gains a drive letter on Windows
+        let wedding = std::env::temp_dir().join("pics").join("wedding");
+        let r = to_run_args(&s(&["--library", "/cat", &wedding.to_string_lossy(), "--reevaluate", "--select-min", "72"])).unwrap();
         assert_eq!(r[2], "cull.reevaluate");
         let p = params(&r);
         assert_eq!(p["scope"], "folder");
-        assert_eq!(p["path"], "/pics/wedding");
+        assert_eq!(p["path"].as_str().map(std::path::Path::new), Some(wedding.as_path()));
         assert_eq!(p["selectMin"], 72.0);
         // a folder typed relative to the current one is the photos under it
         let p = params(&to_run_args(&s(&["--library", "/cat", "wedding"])).unwrap());
