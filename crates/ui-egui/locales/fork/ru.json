@@ -3279,6 +3279,7 @@
   "Remove this face box (undo with Edit ▸ Undo)": "Удалить эту рамку лица (отмена: Правка → Отменить)",
   "Remove, and move the files to the system trash": "Удалить и переместить файлы в системную корзину",
   "Remove: what to take out (empty: erase). Generate: what to add": "Удалить: что убрать (пусто: стереть). Создать: что добавить",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Вместе с удаляемыми коллекциями пропадают более поздние изменения их названий и правил; эти изменения не подсчитываются.",
   "Removes what it brought into this catalog.": "Удаляет всё, что было добавлено в этот каталог.",
   "Remove…": "Удалить…",
   "Rename Catalog": "Переименовать каталог",

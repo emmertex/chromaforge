@@ -3467,6 +3467,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "არჩეული ნიღბით დაფარულის (დაწკაპუნებით მონიშნული ობიექტის, ფუნჯით დახატული არის) მოშორება შიგთავსის გათვალისწინებით შევსებით",
   "Remove, and move the files to the system trash": "ამოშლა და ფაილების სისტემურ ურნაში გადატანა",
   "Remove: what to take out (empty: erase). Generate: what to add": "მოშორება: რა უნდა ამოიღოთ (ცარიელი: წაშლა). გენერირება: რა დაემატოს",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "ამოღებულ კოლექციებთან ერთად იკარგება მათ სახელებსა და წესებში მოგვიანებით შეტანილი ცვლილებები; ეს ცვლილებები არ ითვლება.",
   "Removes what it brought into this catalog.": "შლის ყველაფერს, რაც ამ კატალოგში შემოიტანა.",
   "Remove…": "წაშლა…",
   "Removing dust": "მტვრის მოცილება",

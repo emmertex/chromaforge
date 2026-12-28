@@ -3385,6 +3385,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "Ta bort det som den markerade masken täcker (en objektmarkering gjord med ett klick, ett penselmålat område) med en innehållsmedveten fyllning",
   "Remove, and move the files to the system trash": "Ta bort och flytta filerna till systemets papperskorg",
   "Remove: what to take out (empty: erase). Generate: what to add": "Ta bort: vad som ska bort (tomt: radera). Generera: vad som ska läggas till",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Borttagna samlingar tar med sig senare ändringar av namn och regler; de ändringarna räknas inte.",
   "Removes what it brought into this catalog.": "Tar bort det den förde in i den här katalogen.",
   "Remove…": "Ta bort…",
   "Removing dust": "Tar bort damm",

@@ -3195,6 +3195,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "Odstranit to, co pokrývá vybraná maska (výběr objektu kliknutím, namalovanou oblast), výplní podle obsahu",
   "Remove, and move the files to the system trash": "Odebrat a přesunout soubory do systémového koše",
   "Remove: what to take out (empty: erase). Generate: what to add": "Odebrat: co vyjmout (prázdné: vymazat). Generovat: co přidat",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "S odstraněnými kolekcemi zmizí i pozdější změny jejich názvů a pravidel; tyto změny se nezapočítávají.",
   "Removes what it brought into this catalog.": "Odstraní vše, co přinesl do tohoto katalogu.",
   "Remove…": "Odebrat…",
   "Removing dust": "Odstraňování prachu",

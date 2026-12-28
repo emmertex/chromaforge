@@ -3372,6 +3372,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "Usuń to, co obejmuje zaznaczona maska (obiekt zaznaczony kliknięciem, obszar pomalowany pędzlem), wypełnieniem uwzględniającym zawartość",
   "Remove, and move the files to the system trash": "Usuń i przenieś pliki do kosza systemowego",
   "Remove: what to take out (empty: erase). Generate: what to add": "Usuń: co wyciąć (puste: wymaż). Generuj: co dodać",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Wraz z usuniętymi kolekcjami przepadają późniejsze zmiany ich nazw i reguł; te zmiany nie są liczone.",
   "Removes what it brought into this catalog.": "Usuwa wszystko, co wprowadził do tego katalogu.",
   "Remove…": "Usuń…",
   "Removing dust": "Usuwanie kurzu",

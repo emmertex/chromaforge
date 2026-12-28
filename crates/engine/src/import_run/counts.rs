@@ -18,6 +18,9 @@
 //! "changed since", never "edited by you". A photo whose `fp` cannot be worked out counts as changed (the safe direction: an
 //! updated photo is kept as it is). A photo that goes counts as changed for a culling badge too, which is lost with it.
 //!
+//! **Not counted:** what was changed about a collection that goes (its name, its rules): the journal holds no `fp` of a
+//! collection to compare with. The confirmation says so in words.
+//!
 //! **Gone.** A photo, an album or a stack that is not in the library any more is counted apart in every group (the user
 //! deleted it, or an earlier try of the start over removed it); it is never an error and is passed over by the run.
 
@@ -133,6 +136,9 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
             if loses_changes(live, newest.get(&id).copied()) {
                 c.photos_to_remove_changed_since = c.photos_to_remove_changed_since.saturating_add(1);
             }
+            if cat.remote_of(id).next().is_some() {
+                c.photos_to_remove_linked = c.photos_to_remove_linked.saturating_add(1);
+            }
             going.insert(id);
         }
     }
@@ -197,6 +203,15 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
             };
             if loses_extra || any_in(&a.photos, &going, t)? {
                 c.other_albums_holding_removed = c.other_albums_holding_removed.saturating_add(1);
+            }
+        }
+        let import_stacks: HashSet<_> = stacks.live.iter().copied().collect();
+        for stack in cat.stacks() {
+            if t.tick() {
+                return None;
+            }
+            if !import_stacks.contains(&stack.id) && any_in(&stack.photos, &going, t)? {
+                c.other_stacks_holding_removed = c.other_stacks_holding_removed.saturating_add(1);
             }
         }
         for p in cat.photos() {

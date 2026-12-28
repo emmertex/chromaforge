@@ -3272,6 +3272,7 @@
   "Remove this device? It also stops syncing this catalog with it.": "このデバイスを削除しますか？このカタログとの同期も停止します。",
   "Remove, and move the files to the system trash": "削除し、ファイルをシステムのゴミ箱に移動",
   "Remove: what to take out (empty: erase). Generate: what to add": "除去: 取り除くもの（空欄: 消去）。生成: 追加するもの",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "削除されるコレクションの名前やルールに後から加えた変更も失われます。これらの変更は件数に含まれません。",
   "Removes what it brought into this catalog.": "このカタログに取り込んだ内容を削除します。",
   "Remove…": "削除…",
   "Rename Catalog": "カタログ名を変更",

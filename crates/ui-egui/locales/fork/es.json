@@ -3269,6 +3269,7 @@
   "Remove this device? It also stops syncing this catalog with it.": "¿Quitar este dispositivo? También deja de sincronizar este catálogo con él.",
   "Remove, and move the files to the system trash": "Quitar y mover los archivos a la papelera del sistema",
   "Remove: what to take out (empty: erase). Generate: what to add": "Quitar: qué sacar (vacío: borrar). Generar: qué añadir",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Las colecciones quitadas se llevan los cambios posteriores de sus nombres y reglas; esos cambios no se cuentan.",
   "Removes what it brought into this catalog.": "Quita lo que trajo a este catálogo.",
   "Remove…": "Quitar…",
   "Rename Catalog": "Cambiar nombre del catálogo",

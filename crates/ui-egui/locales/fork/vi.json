@@ -3500,6 +3500,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "Xóa phần mặt nạ đang chọn bao phủ (vùng đối tượng chọn bằng một cú nhấp, vùng đã tô cọ) bằng cách lấp đầy theo nội dung",
   "Remove, and move the files to the system trash": "Gỡ và chuyển tệp vào thùng rác của hệ thống",
   "Remove: what to take out (empty: erase). Generate: what to add": "Xóa: bỏ gì (để trống: xóa sạch). Tạo: thêm gì",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Bộ sưu tập bị gỡ sẽ mang theo cả những thay đổi sau này về tên và quy tắc; các thay đổi đó không được tính.",
   "Removes what it brought into this catalog.": "Gỡ bỏ những gì lần nhập đã đưa vào Catalog này.",
   "Remove…": "Xóa…",
   "Removing dust": "Đang xóa bụi",

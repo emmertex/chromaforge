@@ -3270,6 +3270,7 @@
   "Remove this device? It also stops syncing this catalog with it.": "移除此裝置？這也會停止此目錄與它的同步。",
   "Remove, and move the files to the system trash": "移除，並將檔案移至系統垃圾桶",
   "Remove: what to take out (empty: erase). Generate: what to add": "移除：要去掉的內容（留空：擦除）。生成：要新增的內容",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "移除的收藏集會連同之後對其名稱和規則所做的變更一起遺失；這些變更未計入。",
   "Removes what it brought into this catalog.": "移除它帶入此目錄的內容。",
   "Remove…": "移除…",
   "Rename Catalog": "重新命名目錄",

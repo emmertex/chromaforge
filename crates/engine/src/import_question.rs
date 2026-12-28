@@ -82,6 +82,9 @@ pub struct StartOverCounts {
     pub photos_to_remove_changed_since: u64,
     /// Photos the import added that are not in the library any more.
     pub photos_to_remove_gone: u64,
+    /// Of the photos to remove, the ones linked to a publish service or a server: those links are dropped with them
+    /// (nothing is removed on the other side).
+    pub photos_to_remove_linked: u64,
     /// Updated photos that are in the library and have not changed since: their version from before the import is put back.
     pub photos_to_restore: u64,
     /// Updated photos that have changed since: they keep their current version.
@@ -105,6 +108,8 @@ pub struct StartOverCounts {
     pub other_albums_holding_removed: u64,
     /// Virtual copies that the import did not add, made from photos that go.
     pub other_copies_of_removed: u64,
+    /// Stacks that the import did not add that lose photos.
+    pub other_stacks_holding_removed: u64,
 }
 
 /// Bytes an import may add to the library for a photo that could be an update of one that is there (its record from before
@@ -244,8 +249,10 @@ impl ImportQuestion {
             Self::Discard { import, source, counts: c } => format!(
                 "this takes back import {import} of {source}: {} photos are removed, of which {} have changed since the import and \
                  those changes are lost; {} photos go back to what they were, {} that have changed since keep their current \
-                 version; {} albums and {} stacks are removed, {} of the albums with photos that stay; {} other albums lose photos, and \
-                 {} other virtual copies come from photos that go. Run it again with `confirmDiscard`: true to go on",
+                 version; {} albums and {} stacks are removed, {} of the albums with photos that stay; {} other albums and {} other \
+                 stacks lose photos, and {} other virtual copies come from photos that go; {} of the removed photos lose their \
+                 links to a publish service or server. Albums that are removed take later changes to their names and rules with \
+                 them, which are not counted. Run it again with `confirmDiscard`: true to go on",
                 c.photos_to_remove,
                 c.photos_to_remove_changed_since,
                 c.photos_to_restore,
@@ -254,7 +261,9 @@ impl ImportQuestion {
                 c.stacks_to_remove,
                 c.albums_to_remove_with_other_photos,
                 c.other_albums_holding_removed,
+                c.other_stacks_holding_removed,
                 c.other_copies_of_removed,
+                c.photos_to_remove_linked,
             ),
             Self::Import { source, update_existing, source_photos, library_photos, space } => {
                 let need = megabytes(space.needed_bytes);

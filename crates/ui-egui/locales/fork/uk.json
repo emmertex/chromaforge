@@ -3159,6 +3159,7 @@
   "Remove this device? It also stops syncing this catalog with it.": "Видалити цей пристрій? Синхронізація цього каталогу з ним теж припиниться.",
   "Remove, and move the files to the system trash": "Вилучити й перемістити файли до системного кошика",
   "Remove: what to take out (empty: erase). Generate: what to add": "Видалити: що прибрати (порожньо: стерти). Створити: що додати",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Разом із вилученими колекціями зникають пізніші зміни їхніх назв і правил; ці зміни не підраховуються.",
   "Removes what it brought into this catalog.": "Видаляє все, що було додано до цього каталогу.",
   "Remove…": "Видалити…",
   "Rename Catalog": "Перейменувати каталог",

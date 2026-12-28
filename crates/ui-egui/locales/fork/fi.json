@@ -3318,6 +3318,7 @@
   "Remove what the selected mask covers (an Object selection made with a click, a brushed area) with a content-aware fill": "Poista valitun maskin peittämä alue (napsautuksella tehty kohdevalinta tai siveltimellä maalattu alue) sisältötietoisella täytöllä",
   "Remove, and move the files to the system trash": "Poista ja siirrä tiedostot järjestelmän roskakoriin",
   "Remove: what to take out (empty: erase). Generate: what to add": "Poista: mitä otetaan pois (tyhjä: pyyhi). Luo: mitä lisätään",
+  "Removed collections take later changes to their names and rules with them; those changes are not counted.": "Poistettujen kokoelmien mukana häviävät niiden nimiin ja sääntöihin myöhemmin tehdyt muutokset; niitä ei lasketa mukaan.",
   "Removes what it brought into this catalog.": "Poistaa kaiken, minkä se toi tähän katalogiin.",
   "Remove…": "Poista…",
   "Removing dust": "Poistetaan pölyä",

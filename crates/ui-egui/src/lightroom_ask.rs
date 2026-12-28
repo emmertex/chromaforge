@@ -343,6 +343,8 @@ fn discard_lines(c: &StartOverCounts) -> Vec<String> {
     };
     let n = c.photos_to_remove_changed_since;
     say(n, tr_format!("Of those, changed since the import, and those changes are lost: {count}.", count = n));
+    let n = c.photos_to_remove_linked;
+    say(n, tr_format!("Of those, linked to a publish service or server; the links are lost, and nothing is removed there: {count}.", count = n));
     let n = c.photos_to_restore;
     say(n, tr_format!("Photos that go back to what they were before the import: {count}.", count = n));
     let n = c.photos_kept_changed_since;
@@ -351,12 +353,18 @@ fn discard_lines(c: &StartOverCounts) -> Vec<String> {
     say(n, tr_format!("Collections and collection sets removed: {count}.", count = n));
     let n = c.albums_to_remove_with_other_photos;
     say(n, tr_format!("Of those, collections that also hold other photos (the photos stay): {count}.", count = n));
+    say(
+        c.albums_to_remove,
+        tr("Removed collections take later changes to their names and rules with them; those changes are not counted.").to_string(),
+    );
     let n = c.albums_kept;
     say(n, tr_format!("Collections and collection sets kept, because something inside them stays: {count}.", count = n));
     let n = c.stacks_to_remove;
     say(n, tr_format!("Stacks removed: {count}.", count = n));
     let n = c.other_albums_holding_removed;
     say(n, tr_format!("Your own collections that lose photos: {count}.", count = n));
+    let n = c.other_stacks_holding_removed;
+    say(n, tr_format!("Your own stacks that lose photos: {count}.", count = n));
     let n = c.other_copies_of_removed;
     say(n, tr_format!("Your own virtual copies of photos that are removed: {count}.", count = n));
     lines

@@ -378,6 +378,40 @@ fn a_users_virtual_copy_of_a_photo_that_goes_stays_as_it_does_when_the_app_delet
     assert!(i.s.catalog.photo(m).is_none());
 }
 
+#[test]
+fn the_counts_name_the_links_and_the_users_stacks_that_lose_photos() {
+    let mut src = Src::masters(6, 0);
+    src.stacks = vec![SrcStack { id: 1, members: vec![50, 60], poison: false }];
+    let mut i = imported("links-and-stacks", &src, &Before::default(), false, 50);
+    let counts = |s: &Session| start_over_counts(&s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
+    let c = counts(&i.s);
+    // the import's own stack is one to remove, not one of the user's
+    assert_eq!((c.photos_to_remove_linked, c.other_stacks_holding_removed, c.stacks_to_remove), (0, 0, 1));
+    let [a, b, d] = [10, 20, 30].map(|m| master(&i.s, &src, m));
+    let link = |photo, service: &str, remote: &str| {
+        lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+            photo_id: photo,
+            service: service.into(),
+            account_id: "me".into(),
+            remote_id: remote.into(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: None,
+            sync_state: Default::default(),
+        })
+    };
+    // one photo linked twice counts once
+    for op in [link(a, "publish", "r1"), link(a, "immich", "r2"), link(b, "immich", "r3")] {
+        i.s.commit("user link", op).unwrap();
+    }
+    // a stack of theirs with a photo that goes, and one with none
+    let mine = mine_photo(&i.s);
+    let id = i.s.catalog.alloc_stack_id();
+    i.s.commit("user stack", Op::AddStack { stack: lcc_catalog::Stack { id, photos: vec![d, mine], collapsed: false } }).unwrap();
+    let c = start_over_counts(&i.s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
+    assert_eq!((c.photos_to_remove_linked, c.other_stacks_holding_removed, c.stacks_to_remove), (2, 1, 1));
+}
+
 // ---- albums and stacks at the edges of the turn size, and what is left alone
 
 /// A source of `n` collections that hold nothing, and a stack for each pair of its masters.
