@@ -2595,7 +2595,8 @@ mod tests {
         assert_eq!(h.app.run("book.export", json!({})).unwrap()["dialog"], "jobRefusal");
         assert_eq!(names.load(std::sync::atomic::Ordering::SeqCst), 0);
         h.app.ui.dialog = None;
-        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+        // the 600 dpi export below is estimated at more than the 8 GiB a 16 GB computer grants a render
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 16})).unwrap();
         // the warning of an export started from the save window is said
         let largest = h.app.ui.book.book.clone();
         run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
