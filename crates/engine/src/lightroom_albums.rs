@@ -235,7 +235,9 @@ impl Collection {
     /// The layout of a saved print whose photos are `members`, or why it can't be used. `photo`: the photo an image became.
     pub fn saved_print(&self, photo: &dyn Fn(i64) -> Option<PhotoId>, members: &[PhotoId]) -> Result<SavedPrint, String> {
         let content = self.layout.as_deref().ok_or("the catalog has no layout for it")?;
-        crate::lightroom_print::saved_print(content, photo, members)
+        let mut print = crate::lightroom_print::saved_print(content, photo, members)?;
+        print.document = crate::creations::stored_print(&print.document)?;
+        Ok(print)
     }
 
     /// The images that the cells of a saved print's layout name.

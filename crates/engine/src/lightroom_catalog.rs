@@ -3941,15 +3941,16 @@ pub(crate) mod tests {
         assert_eq!(creation.kind, "print");
         // what Print ▸ Saved Prints opens: the cells where Lightroom put them, each with its photo
         let doc = lcc_layout::Document::from_json(&creation.document).unwrap();
-        let cells: Vec<_> = doc.pages[0].cells.iter().filter_map(|c| Some((c.rect, c.as_photo()?.photo.clone()))).collect();
+        assert!(doc.pages.is_empty(), "a saved print is its settings");
+        let settings = lcc_print::PrintSettings::from_json(&doc.settings.unwrap().to_string()).unwrap();
+        let lcc_print::LayoutStyle::CustomPackage { pages } = &settings.layout else { panic!("a custom package") };
+        let cells: Vec<_> = pages[0].cells.iter().filter_map(|c| Some((c.rect, c.as_photo()?.photo.clone()))).collect();
         let photo_of = |source: i64| r["mapping"][source.to_string()].as_u64().map(|id| id.to_string());
         assert_eq!(cells.len(), 3);
         assert_eq!(cells[0].1, photo_of(2));
         assert_eq!(cells[1].1, photo_of(1));
         assert!((cells[1].0.x - 250.0).abs() < 1e-3 && (cells[1].0.h - 642.0).abs() < 1e-3);
         assert_eq!(cells[2].1, None, "a cell whose image isn't imported stays empty");
-        let settings = lcc_print::PrintSettings::from_json(&doc.settings.unwrap().to_string()).unwrap();
-        assert!(matches!(settings.layout, lcc_print::LayoutStyle::CustomPackage { .. }));
         assert_eq!(settings.destination, lcc_print::Destination::Jpeg);
         let w = warnings_naming(&r, "Collage");
         assert!(w.len() == 1 && w[0].contains("wasn't imported"), "{w:?}");

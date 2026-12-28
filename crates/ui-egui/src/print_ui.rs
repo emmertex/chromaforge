@@ -377,15 +377,25 @@ fn user_template_at(list: &[UserTemplate], name: &str) -> Option<usize> {
 /// Longest name a new saved template takes, in characters.
 const MAX_TEMPLATE_NAME: usize = 80;
 
-/// Saves the module's settings as the template `name`: over the one of that name (keeping its spelling,
-/// and its folder unless `folder` moves it), else as a new one.
-fn save_template(pu: &mut PrintUi, name: &str, folder: Option<Option<String>>) -> Result<(), String> {
+/// Saves the module's settings as the template `name`: a new one, or, only with `replace`, over the one of that name
+/// (any case; its spelling stays, and its folder unless `folder` moves it). The rule of the slideshow's templates: a
+/// name typed in the box never overwrites another template's settings.
+fn save_template(pu: &mut PrintUi, name: &str, folder: Option<Option<String>>, replace: bool) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("missing name".into());
     }
     let settings = pu.settings.clone();
-    let stored = match user_template_at(&pu.user_templates, name).and_then(|i| pu.user_templates.get_mut(i)) {
+    let named = |v: &Value| v.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(name));
+    let at = user_template_at(&pu.user_templates, name);
+    // (an entry this version couldn't read is a template of the person's too)
+    if !replace && (at.is_some() || pu.store.templates.iter().any(named)) {
+        return Err(crate::i18n::tr_format!(
+            "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)",
+            name = name
+        ));
+    }
+    let stored = match at.and_then(|i| pu.user_templates.get_mut(i)) {
         Some(t) => {
             t.settings = settings;
             if let Some(f) = folder {
@@ -1260,7 +1270,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "printui.saveTemplate" => {
             let name = p.get("name").and_then(Value::as_str).ok_or("missing name")?;
             let folder = crate::template_browser::folder_param(&app.print.template_folders, p)?;
-            save_template(&mut app.print, name, folder)?;
+            let replace = match p.get("replace") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().ok_or_else(|| format!("`replace` must be true or false, not {v}"))?,
+            };
+            save_template(&mut app.print, name, folder, replace)?;
         }
         "printui.createTemplateFolder" | "printui.renameTemplateFolder" | "printui.deleteTemplateFolder" | "printui.moveTemplate" => {
             let op = match id {
@@ -1442,12 +1456,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let count = job_count(app, false);
             check_job_count(count, "a saved print", MAX_SAVED_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
-            let (mut doc, ids) = document(app)?;
+            let (_, ids) = document(app)?;
             if ids.is_empty() {
                 return Err("no photos to save in the print".into());
             }
-            doc.settings = Some(serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?);
-            let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+            let settings = serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?;
 
             let same = app.print.creation.filter(|c| {
                 app.session
@@ -1457,11 +1470,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             });
             let cid = match same {
                 Some(c) => {
-                    app.run("creation.update", json!({"id": c, "document": document}))?;
+                    app.run("creation.update", json!({"id": c, "settings": settings, "ids": ids}))?;
                     c
                 }
                 None => app
-                    .run("creation.save", json!({"kind": "print", "name": name, "document": document}))?
+                    .run("creation.save", json!({"kind": "print", "name": name, "settings": settings, "ids": ids}))?
                     .get("id")
                     .and_then(Value::as_u64)
                     .ok_or("the print was not saved")?,
@@ -1905,8 +1918,15 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                     let b = ui.button("+");
                     register(&ctx, "print:saveTemplate", b.rect);
                     if b.clicked() && !name.trim().is_empty() {
-                        cmd(app, &ctx, "printui.saveTemplate", json!({"name": name}));
-                        ui.data_mut(|d| d.insert_temp(id, String::new()));
+                        // only the applied template is saved over; any other name that is taken is refused
+                        let at = |n: &str| user_template_at(&app.print.user_templates, n.trim());
+                        let replace = at(&name).is_some() && app.print.template.as_deref().and_then(at) == at(&name);
+                        let saved = app.run("printui.saveTemplate", json!({"name": name, "replace": replace}));
+                        // a refused name stays in the box to be changed
+                        if saved.is_ok() {
+                            ui.data_mut(|d| d.insert_temp(id, String::new()));
+                        }
+                        app.report(&ctx, saved);
                     }
                 });
             }
@@ -3022,7 +3042,7 @@ mod tests {
         app.run("printui.saveTemplate", json!({"name": "Sheet", "folder": "weddings"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Plain"})).unwrap();
 
-        app.run("printui.saveTemplate", json!({"name": "Sheet"})).unwrap();
+        app.run("printui.saveTemplate", json!({"name": "Sheet", "replace": true})).unwrap();
         assert_eq!(app.print.user_templates.iter().find(|t| t.name == "Sheet").and_then(|t| t.folder.clone()).as_deref(), Some("Weddings"));
         let r = app.run("printui.moveTemplate", json!({"name": "Plain", "folder": "Proofs"})).unwrap();
         assert_eq!(r["moved"], true);
@@ -3697,7 +3717,13 @@ mod tests {
         save(&mut app, &"é".repeat(MAX_TEMPLATE_NAME)).unwrap();
         save(&mut app, "Mine").unwrap();
         app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
-        save(&mut app, " mine ").unwrap();
+        // a taken name, in any case, is saved over only when asked to
+        let replace = |app: &mut LccApp, name: &str| app.run("printui.saveTemplate", json!({"name": name, "replace": true})).map(|_| ());
+        let refused = save(&mut app, " mine ").unwrap_err();
+        assert!(refused.contains("already exists") && refused.contains("replace"), "{refused}");
+        assert_ne!(app.print.user_templates[1].settings.job.dpi, 200.0);
+        assert!(app.run("printui.saveTemplate", json!({"name": "Mine", "replace": "yes"})).is_err());
+        replace(&mut app, " mine ").unwrap();
         let names: Vec<&str> = app.print.user_templates.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
         assert_eq!((names[1], app.print.user_templates[1].settings.job.dpi), ("Mine", 200.0));
@@ -3714,7 +3740,7 @@ mod tests {
         save(&mut app, "Last").unwrap();
         assert_eq!(app.print.user_templates.len(), MAX_USER_TEMPLATES);
         assert!(save(&mut app, "Too many").is_err());
-        save(&mut app, "t0").unwrap();
+        replace(&mut app, "t0").unwrap();
         assert_eq!(app.print.user_templates.len(), MAX_USER_TEMPLATES);
     }
 
