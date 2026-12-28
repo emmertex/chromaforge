@@ -93,6 +93,12 @@ fn samples() -> Vec<Value> {
             "question": {"question": "unfinished", "source": format!("{folder}/Main.lrcat"), "imports": [
                 {"import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"), "kind": "import", "state": "failed", "failure": "diskFull"},
                 {"import": "00000000000000000000000000000002", "source": format!("{folder}/Weddings.lrcat"), "kind": "startOver", "state": "interrupted"}]}}),
+        json!({"kind": "lightroomQuestion", "counting": false, "command": "library.importLightroom", "params": {},
+            "question": {"question": "discard", "import": "00000000000000000000000000000001", "source": format!("{folder}/Main.lrcat"),
+                "counts": {"photosToRemove": 680000, "photosToRemoveChangedSince": 12000, "photosToRemoveGone": 3, "photosToRemoveLinked": 4000,
+                    "photosToRestore": 5000, "photosKeptChangedSince": 600, "photosToRestoreGone": 2, "albumsToRemove": 120,
+                    "albumsToRemoveWithOtherPhotos": 8, "albumsKept": 4, "albumsGone": 1, "stacksToRemove": 900, "stacksGone": 1,
+                    "otherAlbumsHoldingRemoved": 14, "otherCopiesOfRemoved": 30, "otherStacksHoldingRemoved": 25}}}),
         json!({"kind": "lightroomStopped", "summary": "The import stopped: the drive is full.",
             "details": ["12,000 of 680,000 photos are imported.", "Free some room on the drive, then continue."],
             "goes_on": ["library.continueImport", {}], "rejected": null}),

@@ -290,7 +290,7 @@ fn unfinished_body(
         tr("An import into this catalog is not finished. Until it is, no other can begin, and the originals of the imported photos are not read."),
     );
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("lightroom_unfinished").max_height(320.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("lightroom_unfinished").max_height(280.0).show(ui, |ui| {
         for (n, import) in imports.iter().enumerate() {
             ui.add_space(6.0);
             ui.add(egui::Label::new(egui::RichText::new(file_name(&import.source)).strong()).wrap());
