@@ -11,10 +11,10 @@
 //! language has no arm for it, and a message no catalog has formats the English source through the
 //! macro's last arm. `i18n::tests::translation_gaps_report` lists the gaps per language.
 //!
-//! And it joins What's New (`$OUT_DIR/whats-new.md`, read by `panels::dialogs::WHATS_NEW`): upstream's entries in
-//! `docs/whats-new.md` plus ours, one file each in `docs/whats-new/` (`lcc_notes::join_whats_new`). The joined
-//! text is never committed, so pull requests that each add an entry never touch the same file. A malformed entry
-//! fails the build with its file name and what's wrong (`cargo xtask notes --check` says the same).
+//! And it writes What's New (`$OUT_DIR/whats-new.md`, read by `panels::dialogs::WHATS_NEW`): the entries in
+//! `docs/changelog/unreleased/`, then the newest releases of `docs/changelog/`, as the app shows them
+//! (`lcc_notes::whats_new`). The text is never committed. A malformed entry fails the build with its file name and
+//! what's wrong (`cargo xtask notes --check` says the same).
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -36,20 +36,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn whats_new() -> Result<String, Box<dyn std::error::Error>> {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let docs = manifest.parent().and_then(|crates| crates.parent()).ok_or("no workspace above the crate")?.join("docs");
-    let (upstream, ours) = (docs.join("whats-new.md"), docs.join("whats-new"));
-    // the folder itself too, so an entry added or removed reruns this script
-    println!("cargo:rerun-if-changed={}", upstream.display());
-    println!("cargo:rerun-if-changed={}", ours.display());
-    let text = fs::read_to_string(&upstream).map_err(|e| format!("{}: {e}", upstream.display()))?;
-    let entries = lcc_notes::read_entries(lcc_notes::Kind::WhatsNew, &ours).map_err(|errors| {
+    let changelogs = docs.join("changelog");
+    let unreleased = changelogs.join("unreleased");
+    // the folders themselves too, so an entry added or removed reruns this script
+    println!("cargo:rerun-if-changed={}", changelogs.display());
+    println!("cargo:rerun-if-changed={}", unreleased.display());
+    let entries = lcc_notes::read_unreleased(&unreleased).map_err(|errors| {
         // one per line on stderr, which cargo shows when the build fails (the returned error prints escaped)
-        eprintln!("What's New entries to fix (docs/whats-new/README.md):");
+        eprintln!("release-note entries to fix (docs/changelog/unreleased/README.md):");
         for e in &errors {
             eprintln!("  {e}");
         }
-        format!("{} malformed What's New entr{} (listed above)", errors.len(), if errors.len() == 1 { "y" } else { "ies" })
+        format!("{} malformed release-note entr{} (listed above)", errors.len(), if errors.len() == 1 { "y" } else { "ies" })
     })?;
-    Ok(lcc_notes::join_whats_new(&text, &entries))
+    Ok(lcc_notes::whats_new(&entries, &lcc_notes::read_releases(&changelogs)?))
 }
 
 /// `ja` → `Ja`, `zh-hans` → `ZhHans`: the `Locale` variant the `language_table!` entry declares.
