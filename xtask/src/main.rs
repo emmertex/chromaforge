@@ -19,6 +19,7 @@ mod notes;
 mod onnxruntime;
 mod package_size;
 mod parity;
+mod process_versions;
 mod quarantine;
 mod rename;
 mod skip_gate;
@@ -115,6 +116,9 @@ commands:
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
+  process-versions [--check]
+                  the process versions in crates/develop/src/settings.rs are V1 to Vn in order, `Process::ALL` and
+                  `LATEST` agree, and each has its row, in order, in docs/process-versions.md (in ci)
   quarantine check|filter|test [--platform linux|macos|windows]
                   known-flaky tests (ci/quarantine.toml): validate, print the nextest filter, run the CI tests
   skips check|write [--report FILE] [--allow FILE]
@@ -131,7 +135,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, process-versions, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -185,6 +189,7 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("process-versions") => process_versions::run(&root(), &rest),
         Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
@@ -865,6 +870,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),
+        ("process-versions", Box::new(|| process_versions::check(&root))),
         (
             "clippy",
             Box::new(|| {
