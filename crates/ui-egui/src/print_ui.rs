@@ -1354,7 +1354,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                 Some(_) => return Err("path must be an ICC profile file or null".into()),
                 None => {
-                    let req = crate::pick::PickRequest::file(crate::i18n::tr("Choose Printer Profile"), crate::i18n::tr("ICC profile"), &["icc", "icm"]);
+                    let req =
+                        crate::pick::PickRequest::file(crate::i18n::tr("Choose Printer Profile"), crate::i18n::tr("ICC profile"), &["icc", "icm"]);
                     match crate::pick::ask(app, id, p, "path", req, |_| None) {
                         crate::pick::Picked::Now(paths) => Some(paths.into_iter().next().ok_or("cancelled")?),
                         crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
@@ -1523,26 +1524,24 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     lcc_engine::creations::confirmed(p, review)?;
     let path = match settings.destination {
         Destination::Printer => String::new(),
-        Destination::Pdf | Destination::Jpeg => {
-            match given_path {
-                Some(path) => path,
-                None => {
-                    let (ext, filter): (&'static [&'static str], &str) =
-                        if settings.destination == Destination::Pdf { (&["pdf"], "PDF") } else { (&["jpg", "jpeg"], "JPEG") };
-                    let name = if settings.destination == Destination::Pdf { "Print.pdf" } else { "Print.jpg" };
-                    let req = crate::pick::PickRequest::save(crate::i18n::tr("Print to File"), filter, ext, name);
-                    let mut params = p.clone();
-                    if let Some(o) = params.as_object_mut() {
-                        o.insert("destination".into(), serde_json::to_value(&settings.destination).unwrap_or(Value::Null));
-                    }
-                    match crate::pick::ask(app, id, &params, "path", req, |_| None) {
-                        crate::pick::Picked::Now(paths) => paths.into_iter().next().ok_or("cancelled")?,
-                        crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
-                        crate::pick::Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
-                    }
+        Destination::Pdf | Destination::Jpeg => match given_path {
+            Some(path) => path,
+            None => {
+                let (ext, filter): (&'static [&'static str], &str) =
+                    if settings.destination == Destination::Pdf { (&["pdf"], "PDF") } else { (&["jpg", "jpeg"], "JPEG") };
+                let name = if settings.destination == Destination::Pdf { "Print.pdf" } else { "Print.jpg" };
+                let req = crate::pick::PickRequest::save(crate::i18n::tr("Print to File"), filter, ext, name);
+                let mut params = p.clone();
+                if let Some(o) = params.as_object_mut() {
+                    o.insert("destination".into(), serde_json::to_value(&settings.destination).unwrap_or(Value::Null));
+                }
+                match crate::pick::ask(app, id, &params, "path", req, |_| None) {
+                    crate::pick::Picked::Now(paths) => paths.into_iter().next().ok_or("cancelled")?,
+                    crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
+                    crate::pick::Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
                 }
             }
-        }
+        },
     };
     // every file this print writes, not only the one the user named: a JPEG print of several
     // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
@@ -1886,7 +1885,8 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                 ui.horizontal(|ui| {
                     let id = egui::Id::new("print-new-creation");
                     let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-                    let r = crate::text_field::TextField::singleline("print:savedName", &mut name).hint(crate::i18n::tr("Name")).width(120.0).show(ui);
+                    let r =
+                        crate::text_field::TextField::singleline("print:savedName", &mut name).hint(crate::i18n::tr("Name")).width(120.0).show(ui);
                     app.text_focus |= r.response.has_focus();
                     ui.data_mut(|d| d.insert_temp(id, name.clone()));
                     let b = ui.button(crate::i18n::tr("Create Saved Print"));
@@ -2010,7 +2010,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         for (w, h) in [(2.0, 2.5), (2.5, 3.5), (3.0, 7.0), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
                             let r = ui.button(format!("{w}×{h}"));
                             register(&ctx, format!("print:addCell:{w}x{h}"), r.rect);
-                            if r.clicked() && spec.cells.len() < 64 {
+                            if r.clicked() && spec.cells.len() < MAX_CELLS {
                                 spec.cells.push(lcc_layout::Size::inches(w, h));
                             }
                         }
@@ -2143,7 +2143,8 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 o.identity_plate = plate.then(|| lcc_print::job::IdentityPlate { text: lcc_brand::DISPLAY_NAME.to_string(), ..Default::default() });
             }
             if let Some(pl) = &mut o.identity_plate {
-                let r = crate::text_field::TextField::singleline("print:identityText", &mut pl.text).label(crate::i18n::tr("Identity Plate")).show(ui);
+                let r =
+                    crate::text_field::TextField::singleline("print:identityText", &mut pl.text).label(crate::i18n::tr("Identity Plate")).show(ui);
                 app.text_focus |= r.response.has_focus();
                 ui.add(slider(&mut pl.opacity, 0.0..=1.0).text(crate::i18n::tr("Opacity")));
                 ui.add(slider(&mut pl.size, 6.0..=96.0).text(crate::i18n::tr("Size")));
