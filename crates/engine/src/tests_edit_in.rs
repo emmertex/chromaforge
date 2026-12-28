@@ -758,3 +758,50 @@ fn every_export_command_puts_the_renders_warnings_in_its_result() {
     said("the web gallery", &s.execute("web.export", &site).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A document past a PSD's 30,000 px a side is a PSB, and is named as one.
+#[test]
+fn a_document_too_wide_for_a_psd_is_named_psb() {
+    let dir = temp_dir("psb-name");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 1, 30_001, 2);
+    write_png(&b, 200, 30_001, 2);
+    let mut s = session(&dir);
+    let ia = import(&mut s, &a);
+    let ib = import(&mut s, &b);
+    let psb = |r: &serde_json::Value| {
+        let path = r["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with(".psb"), "{path}");
+        let f = lcc_psd::PsdFile::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!((f.header.version, f.header.width), (lcc_psd::Version::Psb, 30_001));
+    };
+    psb(&s.execute("photo.openAsLayers", &json!({"ids": [ia.0, ib.0], "bitDepth": 8})).unwrap());
+    psb(&s.execute("photo.editIn", &json!({"id": ia.0, "preset": "PhotoCraft"})).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What no layer covers is transparent in the merged image and white underneath, so a reader that
+/// takes only the colour planes does not show black there.
+#[test]
+fn open_as_layers_leaves_white_under_the_transparency() {
+    let dir = temp_dir("layers-white");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 1, 30, 20);
+    write_png(&b, 200, 20, 30);
+    let mut s = session(&dir);
+    let ia = import(&mut s, &a);
+    let ib = import(&mut s, &b);
+    for depth in [8u64, 16] {
+        let r = s.execute("photo.openAsLayers", &json!({"ids": [ia.0, ib.0], "bitDepth": depth})).unwrap();
+        let f = lcc_psd::PsdFile::from_bytes(&std::fs::read(r["path"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(f.header.channels, 4);
+        let planes = f.decode_merged().unwrap();
+        let bytes = (depth / 8) as usize;
+        // the corner pixel of each of the four planes: white, and transparent
+        for (plane, want) in [0xff, 0xff, 0xff, 0].into_iter().enumerate() {
+            let at = plane * 30 * 30 * bytes;
+            assert!(planes[at..at + bytes].iter().all(|&v| v == want), "{depth}-bit plane {plane}: {:?}", &planes[at..at + bytes]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
