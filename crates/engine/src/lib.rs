@@ -185,6 +185,7 @@ pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
 mod sidecar_owner;
+pub use sidecar_owner::path_key;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
 mod skip_record;

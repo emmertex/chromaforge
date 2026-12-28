@@ -532,6 +532,7 @@
   "{plugin} asks to: {permission}": "{plugin} prosi o: {permission}",
   "{p} photos, {f} files": "Zdjęcia: {p}, pliki: {f}",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Usługa {retired} nie jest już oferowana, więc nic nie zostało wysłane. Naciśnij ponownie, aby wypełnić krawędzie za pomocą {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "Usługa {retired} nie jest już oferowana. Aby kontynuować, skonfiguruj inną usługę; wypełnione nią zdjęcia pozostają bez zmian.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Zaznaczone: {sel}",
   "{sent} sent, {got} received, {files} files": "Wysłano: {sent}, odebrano: {got}, pliki: {files}",

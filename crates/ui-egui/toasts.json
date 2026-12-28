@@ -1566,7 +1566,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Add a generative fill service and your API key in Settings → Generative Fill first.",
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
    "class": "guidance"
   },
   {

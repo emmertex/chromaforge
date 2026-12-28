@@ -552,6 +552,7 @@
   "{plugin} asks to: {permission}": "{plugin} vill: {permission}",
   "{p} photos, {f} files": "{p} foton, {f} filer",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} erbjuds inte längre, så inget skickades. Tryck igen för att fylla kanterna med {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} erbjuds inte längre. Ställ in en annan tjänst för att fortsätta; foton som fyllts med den är oförändrade.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "{sel} markerade",
   "{sent} sent, {got} received, {files} files": "{sent} skickade, {got} mottagna, {files} filer",

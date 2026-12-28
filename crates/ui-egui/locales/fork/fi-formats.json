@@ -547,6 +547,7 @@
   "{plugin} asks to: {permission}": "{plugin} pyytää: {permission}",
   "{p} photos, {f} files": "Kuvia {p}, tiedostoja {f}",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} ei ole enää tarjolla, joten mitään ei lähetetty. Täytä reunat palvelulla {name} painamalla uudelleen.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} ei ole enää tarjolla. Jatka ottamalla käyttöön toinen palvelu; sillä täytetyt kuvat eivät muutu.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Valittu: {sel}",
   "{sent} sent, {got} received, {files} files": "{sent} lähetetty, {got} vastaanotettu, {files} tiedostoa",

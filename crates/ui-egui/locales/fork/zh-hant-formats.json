@@ -524,6 +524,7 @@
   "{plugin} asks to: {permission}": "{plugin} 要求：{permission}",
   "{p} photos, {f} files": "{p} 張相片，{f} 個檔案",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} 已停止提供，因此未傳送任何內容。再按一次即可使用 {name} 填補邊緣。",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} 已不再提供。請設定其他服務後繼續；用它填滿過的照片維持不變。",
   "{reveal}: {collection}": "{reveal}：{collection}",
   "{sel} selected": "已選取 {sel} 張",
   "{sent} sent, {got} received, {files} files": "已傳送 {sent}，已接收 {got}，{files} 個檔案",
