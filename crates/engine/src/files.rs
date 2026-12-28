@@ -34,6 +34,9 @@ fn finite_f32(v: f64) -> Option<f32> {
     f.is_finite().then_some(f)
 }
 
+/// What Lightroom writes for a lens the camera knew nothing of: one without electrical contacts, like a manual-focus
+/// Nikon AI or AI-S lens. Such a lens has no name here, as when its file is read (`lcc_meta::lens_spec_name`).
+const LIGHTROOM_UNKNOWN_LENS: &str = "0.0 mm f/0.0";
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -49,7 +52,7 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         maker_serial: serial_of(&m.maker_note_serial),
         lens_make: m.lens_make.clone().unwrap_or_default(),
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_name().unwrap_or_default(),
+        lens: m.lens_name().filter(|n| n.trim() != LIGHTROOM_UNKNOWN_LENS).unwrap_or_default(),
         maker_lens: maker_lens_of(m),
         focal_mm: m.focal_length.and_then(finite_f32),
         aperture: m.f_number.and_then(finite_f32),
@@ -91,6 +94,44 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
+}
+
+/// The longest camera, lens or maker name taken from a catalog's packet, in characters.
+const MAX_PACKET_NAME: usize = 256;
+
+/// Give a new record the camera, lens and exposure that the packet a Lightroom catalog keeps for its photo states, as a
+/// probe of the file would put them; what the packet doesn't state stays. The times and ISO in it can be rounded, and a lens
+/// can be named by its range alone: reading the original puts that right ([`crate::cmd::convert::fill_missing_meta`]).
+/// The serial number comes from the catalog's own table ([`crate::lightroom_catalog::EXIF_CAMERA_SERIAL`]).
+pub(crate) fn camera_from_packet(m: &mut Meta, packet: &lcc_meta::Metadata) {
+    let (read, _) = meta_of(packet);
+    let name = |s: &str| s.trim().chars().take(MAX_PACKET_NAME).collect::<String>();
+    let positive = |v: Option<f32>| v.filter(|v| v.is_finite() && *v > 0.0);
+    let (make, model) = (name(&read.camera_make), name(&read.camera_model));
+    if !make.is_empty() || !model.is_empty() {
+        if !make.is_empty() {
+            m.camera_make = make;
+        }
+        if !model.is_empty() {
+            m.camera_model = model;
+        }
+        m.camera = lcc_catalog::camera_label(&m.camera_make, &m.camera_model);
+    }
+    let lens = name(&read.lens);
+    if !lens.is_empty() {
+        m.lens = lens;
+    }
+    if !read.lens_make.trim().is_empty() {
+        m.lens_make = name(&read.lens_make);
+    }
+    if !read.shutter.is_empty() {
+        (m.shutter, m.exposure_time) = (read.shutter, read.exposure_time);
+    }
+    m.aperture = positive(read.aperture).or(m.aperture);
+    m.focal_mm = positive(read.focal_mm).or(m.focal_mm);
+    m.iso = read.iso.or(m.iso);
+    m.flash = read.flash.or(m.flash);
+    m.exposure_bias = read.exposure_bias.or(m.exposure_bias);
 }
 
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
@@ -7450,5 +7491,26 @@ pub(crate) mod tests {
         assert!(read_prefix_at(&mut file, &p, 15, 20).is_err(), "said to be 20 bytes, is 10");
         assert!(read_prefix_at(&mut file, &p, 10, 20).is_ok());
         assert!(read_prefix_at(&mut file, &p, 10, 10).is_ok(), "and again, the offset is rewound");
+    }
+
+    #[test]
+    fn a_file_that_names_its_lens_as_unknown_is_given_no_lens_name() {
+        let lens = |name: &str| meta_of(&lcc_meta::Metadata { lens_model: Some(name.into()), ..Default::default() }).0.lens;
+        assert_eq!(lens("0.0 mm f/0.0"), "");
+        assert_eq!(lens(" 0.0 mm f/0.0 "), "");
+        assert_eq!(lens("50.0 mm f/1.8"), "50.0 mm f/1.8");
+    }
+
+    #[test]
+    fn a_packet_that_states_only_make_or_model_leaves_the_other() {
+        let read = |make: Option<&str>, model: Option<&str>| {
+            let mut m = Meta { camera_make: "Canon".into(), camera_model: "EOS R5".into(), camera: "Canon EOS R5".into(), ..Default::default() };
+            let packet = lcc_meta::Metadata { make: make.map(Into::into), model: model.map(Into::into), ..Default::default() };
+            camera_from_packet(&mut m, &packet);
+            (m.camera_make, m.camera_model)
+        };
+        assert_eq!(read(None, Some("EOS R6")), ("Canon".into(), "EOS R6".into()));
+        assert_eq!(read(Some("Canon Inc."), None), ("Canon Inc.".into(), "EOS R5".into()));
+        assert_eq!(read(None, None), ("Canon".into(), "EOS R5".into()));
     }
 }

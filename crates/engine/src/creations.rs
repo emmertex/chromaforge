@@ -673,7 +673,7 @@ pub fn confirmed(p: &Value, review: Option<Review>) -> Result<()> {
         "this job is large and waits for a yes: {} photos on {} pages, {} sheets{area}; run it again with `confirmReview` set to the review (errorData)",
         review.photos, review.pages, review.sheets
     );
-    Err(EngineError::NeedsConfirmation { review, msg })
+    Err(EngineError::NeedsConfirmation { question: crate::import_question::Question::Print(review), msg })
 }
 
 /// Render jobs for every photo `doc` places, each at the largest size a cell needs at `dpi`, once the memory the job

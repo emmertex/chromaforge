@@ -280,3 +280,30 @@ fn a_browsed_photo_without_a_hash_is_written_at_once() {
         assert!(written.contains("<xmp:Rating>2</xmp:Rating>"), "background = {background}: {written}");
     }
 }
+
+/// What a sidecar says that cannot be carried over whole is said when it is compared, as by every reader of sidecars.
+#[test]
+fn a_later_read_reports_what_a_sidecar_could_not_carry_over() {
+    let mut f = Later::new("later-warnings", false);
+    let meta = lcc_meta::Metadata { rating: Some(CATALOG_RATING as i8), ..Default::default() };
+    std::fs::write(f.sidecar(f.agree), lcc_meta::write_xmp(&meta, Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#))).unwrap();
+    let r = f.read();
+    let w = r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {r}"));
+    assert_eq!(w.len(), 1, "{r}");
+    assert_eq!((w[0]["code"].clone(), w[0]["photo"].clone()), (json!("settingsUnreadable"), json!(f.agree.0)), "{r}");
+    // (and no key where there is nothing to say)
+    assert!(Later::new("later-no-warnings", false).read().get("warnings").is_none());
+}
+
+/// Whoever applies what was read: nothing is filled in while an import is not over.
+#[test]
+fn what_was_read_is_not_applied_while_an_import_is_not_finished() {
+    let mut f = Later::new("later-unfinished", false);
+    let listed = crate::cmd::read_originals::unread(&f.s.catalog, &Default::default(), 10);
+    let probe = f.s.media.file_probe.clone().unwrap();
+    let results: Vec<_> = listed.into_iter().map(|u| (u.clone(), probe(&u.path))).collect();
+    f.s.catalog.apply(crate::tests_import_ops::chunk()).unwrap();
+    let was = f.s.catalog.photo(f.agree).unwrap().clone();
+    assert!(crate::cmd::read_originals::apply(&mut f.s, results, Vec::new()).is_err());
+    assert_eq!(f.s.catalog.photo(f.agree).unwrap(), &was);
+}

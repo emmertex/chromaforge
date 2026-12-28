@@ -147,6 +147,9 @@ fn a_log_with_a_record_that_fails_on_replay_still_opens_whole() {
     fault::disarm();
     assert_eq!(report.failed, 1, "{report:?}");
     assert!(!opened.is_suspect(), "what replay tolerated is what the library now is");
+    // the change that was refused is not thrown away with the log: a copy is kept, and named
+    let kept = report.damaged.clone().expect("a copy of the log");
+    assert!(m.files.lock().unwrap().contains_key(&kept), "{kept}");
     // and it saves
     let (_, add) = photo(&mut opened);
     opened.apply(add.clone()).unwrap();
@@ -218,4 +221,22 @@ fn a_log_write_that_failed_on_a_full_drive_is_a_storage_full_error() {
     assert!(matches!(e, CatalogError::StorageFull(_)), "{e:?}");
     assert!(j.lost() > 0);
     assert!(d.0.join(LOG).exists());
+}
+
+/// The same on a drive, where a snapshot in the background writes the store on a thread of its own.
+#[test]
+fn a_background_snapshot_refuses_a_suspect_catalog_on_a_drive_too() {
+    let dir = Dir::new("background");
+    let open = || Journal::open(Box::new(crate::FsStore::open(&dir.0).unwrap())).unwrap();
+    let (mut j, mut c, _) = open();
+    let (id, op) = photo(&mut c);
+    c.apply(op.clone()).unwrap();
+    j.append(&c, &[op]).unwrap();
+    j.snapshot(&c).unwrap();
+    let was = c.photo(id).unwrap().rating;
+    tear(&mut c, id);
+    assert_refused("snapshot_in_background", j.snapshot_in_background(&c));
+    drop(j);
+    let (_j, back, _) = open();
+    assert_eq!(back.photo(id).unwrap().rating, was);
 }
