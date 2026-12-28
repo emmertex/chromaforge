@@ -91,6 +91,17 @@ fn hostile_ipp_answers_never_panic() {
     });
 }
 
+/// Plain IPP takes a zone and a non-ASCII name; a certificate names neither, so `ipps://` refuses them and says what
+/// to give instead, before anything is connected to.
+#[test]
+fn a_zone_or_non_ascii_name_is_for_plain_ipp_only() {
+    for host in ["[fe80::1%en0]", "büro-drucker.local"] {
+        assert!(IppUri::parse(&format!("ipp://{host}/ipp/print")).is_ok(), "{host}");
+        let e = IppUri::parse(&format!("ipps://{host}/ipp/print")).unwrap_err().to_string();
+        assert!(e.contains("punycode") && e.contains("ipp://"), "{e}");
+    }
+}
+
 #[test]
 fn hostile_printer_uris_and_media_names_never_panic() {
     lcc_fuzzkit::run_str(

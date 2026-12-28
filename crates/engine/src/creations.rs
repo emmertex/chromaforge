@@ -1087,7 +1087,15 @@ fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) ->
         && doc.pages.is_empty()
         && let Some(settings) = &doc.settings
     {
-        return print_document(c, settings, &s.targets(p)?);
+        if p.get("ids").is_some_and(|v| !v.is_null()) {
+            return print_document(c, settings, &s.targets(p)?);
+        }
+        // never the selection in their place: only a Custom Package with every cell filled needs none
+        let built = print_document(c, settings, &[])?;
+        if built.pages.iter().flat_map(|page| page.photo_cells()).any(|cell| cell.photo.is_none()) {
+            return Err(bad(c, "this saved print's document names no photos: give `ids` (`creation.get` returns them as `photos`)"));
+        }
+        return Ok(built);
     }
     Ok(doc)
 }
@@ -1340,6 +1348,10 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 /// The pages the Print module's `settings` make of `ids`, with those settings.
 fn print_document(c: &str, settings: &Value, ids: &[PhotoId]) -> Result<Document> {
     let parsed = lcc_print::PrintSettings::from_json(&settings.to_string()).map_err(|e| bad(c, e.to_string()))?;
+    // (read leniently from a file, but a caller's misspelling must not become a default that replaces a layout)
+    if let Some(key) = parsed.dropped_key(settings) {
+        return Err(bad(c, format!("there is no print setting {key}")));
+    }
     let ids: Vec<String> = ids.iter().map(|id| id.0.to_string()).collect();
     let mut doc = parsed.build(&ids).map_err(|e| bad(c, e.to_string()))?;
     doc.settings = Some(serde_json::to_value(&parsed).map_err(|e| bad(c, e.to_string()))?);
@@ -1363,9 +1375,9 @@ pub(crate) fn stored_print(document: &str) -> std::result::Result<String, String
 
 /// Refuses a print `document` that brings both copies, so that an edit to the pages is never silently lost.
 fn refuse_both_copies(c: &str, p: &Value, kind: CreationKind) -> Result<()> {
-    let both = p.get("document").is_some_and(|d| {
-        d.get("settings").is_some_and(|v| !v.is_null()) && d.get("pages").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
-    });
+    let both = p
+        .get("document")
+        .is_some_and(|d| d.get("settings").is_some_and(|v| !v.is_null()) && d.get("pages").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
     if kind == CreationKind::Print && both {
         return Err(bad(c, "a saved print with `settings` is built from them: leave `pages` out, or leave `settings` out to save a layout"));
     }
@@ -1431,15 +1443,27 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     if kind == CreationKind::Print {
         refuse_both_copies(c, p, kind)?;
         let settings = match p.get("document") {
-            Some(d) => d.get("settings").filter(|v| !v.is_null()),
-            None => p.get("settings"),
+            Some(d) => {
+                let doc = Document::from_json(&d.to_string()).map_err(|e| bad(c, e.to_string()))?;
+                if doc.kind != kind {
+                    return Err(bad(c, "the document's kind differs from the creation's"));
+                }
+                doc.settings
+            }
+            None => p.get("settings").filter(|v| !v.is_null()).cloned(),
         };
         if let Some(settings) = settings {
-            return update_print(s, c, id, settings, p);
+            // they replace the stored ones, so a part of them would put the rest back to the defaults
+            if settings.get("layout").is_none() || settings.get("page").is_none() {
+                return Err(bad(c, "give the whole `settings`, as `creation.get` returns them"));
+            }
+            return update_print(s, c, id, &settings, p);
         }
-        let has_settings = s.catalog.album(id).and_then(|a| a.creation.as_ref()).is_some_and(|cr| {
-            serde_json::from_str::<Value>(&cr.document).is_ok_and(|d| d.get("settings").is_some_and(|v| !v.is_null()))
-        });
+        let has_settings = s
+            .catalog
+            .album(id)
+            .and_then(|a| a.creation.as_ref())
+            .is_some_and(|cr| serde_json::from_str::<Value>(&cr.document).is_ok_and(|d| d.get("settings").is_some_and(|v| !v.is_null())));
         if has_settings {
             return Err(bad(c, "this saved print is built from its settings: give `settings` (its pages can't be edited)"));
         }
@@ -1885,7 +1909,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
         cmd!(query "print.render", "Render Print Pages", [], None,
-            "{path (.jpg, .png or .pdf; no extension is JPEG, any other extension is refused; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
+            "{path (.jpg, .png or .pdf; no extension is JPEG, any other extension is refused; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON; a saved print's, which holds settings only, needs ids), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
             always, |s, p| render_cmd(s, p, "print.render", CreationKind::Print)),
         cmd!(query "book.render", "Render Book Pages", [], None,
             "as print.render, for book layouts: a saved book's pages as its export places them, without photo captions, page text and page numbers (the reply's warnings say so; book.export draws them)",
@@ -2140,6 +2164,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("app-one-copy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("saved.jpg");
+        // without `ids` it names no photos, and the selection is never used in their place
+        let e = s.execute("print.render", &json!({"document": doc, "path": out.to_string_lossy(), "dpi": 36})).unwrap_err().to_string();
+        assert!(e.contains("give `ids`") && !out.exists(), "{e}");
+        assert!(s.execute("creation.save", &json!({"kind": "print", "name": "Copy", "document": doc})).is_err());
+        s.execute("creation.save", &json!({"kind": "print", "name": "Copy", "document": doc, "ids": ids})).unwrap();
+
+        // settings that would reset the rest, or that belong to something else, change nothing
+        let slideshow = json!({"kind": "slideshow", "page": {"size": {"w": 960, "h": 540}}, "settings": settings});
+        let mut misspelt = settings.clone();
+        misspelt["jobb"] = json!({"dpi": 90});
+        let before = stored(&s, id);
+        for (p, said) in [
+            (json!({"id": id, "settings": {"job": {"dpi": 90}}}), "whole"),
+            (json!({"id": id, "settings": {}}), "whole"),
+            (json!({"id": id, "settings": misspelt}), "jobb"),
+            (json!({"id": id, "document": slideshow}), "kind"),
+        ] {
+            let e = s.execute("creation.update", &p).unwrap_err().to_string();
+            assert!(e.contains(said), "{p}: {e}");
+            assert_eq!(stored(&s, id), before, "{p}");
+        }
+
         let r = s.execute("print.render", &json!({"document": doc, "ids": ids[..1], "path": out.to_string_lossy(), "dpi": 36})).unwrap();
         assert_eq!(r["pages"].as_array().map(Vec::len), Some(1), "{r}");
         std::fs::remove_dir_all(&dir).unwrap();

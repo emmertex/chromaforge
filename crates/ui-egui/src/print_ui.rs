@@ -391,7 +391,7 @@ fn save_template(pu: &mut PrintUi, name: &str, folder: Option<Option<String>>, r
     // (an entry this version couldn't read is a template of the person's too)
     if !replace && (at.is_some() || pu.store.templates.iter().any(named)) {
         return Err(crate::i18n::tr_format!(
-            "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)",
+            "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name",
             name = name
         ));
     }

@@ -29,8 +29,8 @@ impl Url {
 
     /// [`Url::parse`] for the address of a device on the local network that the person typed or picked, such as a
     /// printer: the host may also be a name with non-ASCII letters, or an IPv6 address with its zone
-    /// (`[fe80::1%en0]`). Both are resolved by the system; the zone is left out of the `Host` header (RFC 6874).
-    /// Never for an address that came from a server.
+    /// (`[fe80::1%en0]`, or `%25en0` as RFC 6874 writes it). Both are resolved by the system; the zone is left out of
+    /// the `Host` header. Only for a printer's address, never for a redirect or another service's link.
     pub fn parse_local(s: &str) -> Result<Url, NetError> {
         Url::parse_as(s, true)
     }
@@ -72,7 +72,7 @@ impl Url {
                 None => return Err(bad("text after the IPv6 address")),
             };
             let (host, z) = match host.split_once('%') {
-                Some((h, z)) if local => (h, Some(z)),
+                Some((h, z)) if local => (h, Some(z.strip_prefix("25").filter(|rest| !rest.is_empty()).unwrap_or(z))),
                 _ => (host, None),
             };
             if z.is_some_and(|z| z.is_empty() || !z.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))) {
@@ -89,7 +89,13 @@ impl Url {
         if host.is_empty() {
             return Err(bad("no host"));
         }
-        let letter = |c: char| if local { c.is_alphanumeric() } else { c.is_ascii_alphanumeric() };
+        // (beyond ASCII, a local name may hold anything that shows: an accent can be a mark of its own)
+        let unseen = |c: char| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        };
+        let letter = |c: char| c.is_ascii_alphanumeric() || (local && !c.is_ascii() && !unseen(c));
         if !host.chars().all(|c| letter(c) || matches!(c, '.' | '-' | '_' | ':')) {
             return Err(bad("host has unsupported characters (use the punycode form)"));
         }
@@ -231,10 +237,22 @@ mod tests {
             assert_eq!(z.host_header(), "[fe80::1]:631");
             assert_eq!(Url::parse_local("http://büro-drucker.local:631/").unwrap().host, "büro-drucker.local");
             assert_eq!(Url::parse_local("http://プリンタ.local/").unwrap().host, "プリンタ.local");
+            assert_eq!(Url::parse_local("http://bu\u{308}ro.local/").unwrap().host, "bu\u{308}ro.local");
+            assert_eq!(Url::parse_local("http://[fe80::1%25en0]/").unwrap().host, "fe80::1%en0");
+            assert_eq!(Url::parse_local("http://[fe80::1%25]/").unwrap().host, "fe80::1%25", "a zone that is the number 25");
             for s in ["http://[fe80::1%en0]/", "http://büro-drucker.local/"] {
                 assert!(Url::parse(s).is_err(), "{s}");
             }
-            for s in ["http://[fe80::1%]/", "http://[fe80::1%a b]/", "http://[fe80::1%a/b]/", "http://[fe80::1%a%b]/", "http://a%b/", "http://é@h/", "http://h\r\n/", "http://a\u{202e}b/"] {
+            for s in [
+                "http://[fe80::1%]/",
+                "http://[fe80::1%a b]/",
+                "http://[fe80::1%a/b]/",
+                "http://[fe80::1%a%b]/",
+                "http://a%b/",
+                "http://é@h/",
+                "http://h\r\n/",
+                "http://a\u{202e}b/",
+            ] {
                 assert!(Url::parse_local(s).is_err(), "{s}");
             }
         }

@@ -52,6 +52,7 @@
   "A profile “{name}” is already there.": "Profil „{name}” już istnieje.",
   "A saved location named “{name}” already exists": "Zapisana lokalizacja o nazwie „{name}” już istnieje",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Szablon o nazwie {name} już istnieje: wybierz inną nazwę (skrypt może go nadpisać za pomocą `replace: true`)",
+  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Szablon o nazwie {name} już istnieje: aby go nadpisać, najpierw go zastosuj (skrypt może podać `replace: true`) lub wybierz inną nazwę",
   "A test information message. It stays {secs} s.": "Testowy komunikat informacyjny. Pozostaje {secs} s.",
   "A test message with a button. It stays {secs} s.": "Testowy komunikat z przyciskiem. Pozostaje {secs} s.",
   "A test warning. It stays {secs} s.": "Testowe ostrzeżenie. Pozostaje {secs} s.",

@@ -449,6 +449,12 @@ impl IppUri {
         if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(PrintError::Ipp(format!("bad printer URI: {uri}")));
         }
+        // a certificate names neither
+        if tls && (host.contains('%') || !host.is_ascii()) {
+            return Err(PrintError::Ipp(format!(
+                "{uri}: over ipps:// give the printer's punycode name or its address without a zone, or use ipp://"
+            )));
+        }
         Ok(IppUri { host, port, path: path.to_string(), tls })
     }
 

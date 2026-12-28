@@ -211,7 +211,9 @@ fn a_saved_prints_settings_cells_are_mapped_to_this_librarys_photos() {
     }
     let mut here = here();
     let plan = import(&mut here, &other);
-    for (name, places) in [("Trip", &["/settings/layout/pages/0/cells"][..]), ("Earlier print", &["/pages/0/cells", "/settings/layout/pages/0/cells"])] {
+    for (name, places) in
+        [("Trip", &["/settings/layout/pages/0/cells"][..]), ("Earlier print", &["/pages/0/cells", "/settings/layout/pages/0/cells"])]
+    {
         let doc: serde_json::Value = serde_json::from_str(&named(&here, name).creation.unwrap().document).unwrap();
         for place in places {
             let cell = |i: usize| doc.pointer(&format!("{place}/{i}/photo")).and_then(serde_json::Value::as_str);
