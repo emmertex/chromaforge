@@ -49,27 +49,26 @@ fn trimming_drops_the_stage_caches_and_the_view_makes_them_again() {
 
 #[test]
 fn going_to_the_background_cuts_the_grids_thumbnail_textures() {
-    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut session = lcc_engine::Session::with_demo();
+    // the demo library is smaller than HIDDEN_THUMBS: two virtual copies of each photo take the grid past it
+    let ids: Vec<u64> = session.catalog.photos().map(|p| p.id.0).collect();
+    for _ in 0..2 {
+        session.execute("photo.virtualCopy", &json!({"ids": ids})).unwrap();
+    }
+    let app = LccApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 4000.0], 1.0);
     let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    for _ in 0..60 {
-        h.step();
-    }
+    // thumbnails are made on other threads: wait for them, not for a number of frames
+    let made = |h: &Headless| h.app.renderer.thumb_textures() > crate::render::HIDDEN_THUMBS && h.app.renderer.pending_thumbs() == 0;
+    assert!(h.step_until(Duration::from_secs(60), made), "more thumbnails than are kept: {}", h.app.renderer.thumb_textures());
     let shown = h.app.renderer.thumb_textures();
-    assert!(shown > 0, "the grid has thumbnails");
     h.app.trim_memory(false);
     assert_eq!(h.app.renderer.thumb_textures(), shown, "in front, the thumbnails stay");
     h.app.renderer.trim_memory(true);
     let kept = h.app.renderer.thumb_textures();
-    if shown > crate::render::HIDDEN_THUMBS {
-        assert!(kept < shown, "in the background the textures off screen go ({shown} → {kept})");
-    } else {
-        assert_eq!(kept, shown, "a few textures are kept whole");
-    }
+    assert!(kept <= crate::render::HIDDEN_THUMBS, "in the background the textures go ({shown} → {kept})");
     // and the grid asks for them again
-    for _ in 0..60 {
-        h.step();
-    }
-    assert!(h.app.renderer.thumb_textures() > 0);
+    let again = |h: &Headless| h.app.renderer.thumb_textures() >= shown;
+    assert!(h.step_until(Duration::from_secs(60), again), "back to {shown}: {}", h.app.renderer.thumb_textures());
 }
