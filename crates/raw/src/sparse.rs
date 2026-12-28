@@ -13,7 +13,7 @@
 //! tracks (keeping the raw track's coding headers and quantization maps, and the timed-metadata
 //! track where Canon puts the as-shot white balance), a RAF's CFA strip (keeping its compression
 //! header) and a Panasonic RW2's raw data. Formats whose header probe reads samples (NEF: masked
-//! columns; ORF: bit depth and CFA phase; PEF: dark borders; ARW6, for its header plan only: the
+//! columns, for its header plan only; ORF: bit depth and CFA phase; PEF: dark borders; ARW6, for its header plan only: the
 //! start of every tile) and anything else get [`HeaderPlan::Whole`] (which formats read samples is one table, `header_probe_of`), as
 //! does a structure that is incomplete, inconsistent (a directory the reader cannot read, a child pointer it drops) or keeps
 //! metadata inside its sample data: the plan never guesses. The directories it walks are the ones `lcc_tiff`'s reader reads, by
@@ -299,7 +299,7 @@ fn plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     } else if bytes.starts_with(b"FUJIFILMCCD-RAW") {
         // (its preview, the embedded JPEG, is read anyway: its metadata are there)
         raf_plan(bytes, loaded)
-    } else if let Some(why) = header_probe_reads_samples(crate::probe(bytes), None) {
+    } else if let Some(why) = plan_reads_whole(crate::probe(bytes), preview) {
         HeaderPlan::Whole(why)
     } else if Tiff::sniff(bytes).is_some() {
         tiff_plan(bytes, loaded, preview)
@@ -331,6 +331,16 @@ fn header_probe_of(format: RawFormat) -> HeaderProbe {
             HeaderProbe::NotPlannedHere
         }
     }
+}
+
+/// Why a plan of a file of `format` asks for the whole file before looking at its images, if it does. A header plan does
+/// for every format whose header probe reads sample data. So does a preview plan, except for a NEF: what its probe reads
+/// (the masked columns) is nothing an embedded preview shows.
+fn plan_reads_whole(format: Option<RawFormat>, preview: bool) -> Option<&'static str> {
+    if preview && format == Some(RawFormat::Nef) {
+        return None;
+    }
+    header_probe_reads_samples(format, None)
 }
 
 /// Why a header probe of a file of `format` whose raw image is coded `compression` (when known) reads sample data, if it
@@ -425,7 +435,7 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     }
     // (the Make is usually in the first kilobytes: a NEF, PEF or ORF is known before the rest is read)
     let format = crate::probe(bytes);
-    if let Some(why) = header_probe_reads_samples(format, None) {
+    if let Some(why) = plan_reads_whole(format, preview) {
         return HeaderPlan::Whole(why);
     }
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
@@ -490,6 +500,7 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     // (the format was probed above, from these bytes: a probe that reads samples has returned already)
     let plan = finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
         Some(HeaderProbe::Headers) => HeaderPlan::Ready,
+        Some(HeaderProbe::Samples) if preview && format == Some(RawFormat::Nef) => HeaderPlan::Ready,
         Some(HeaderProbe::Samples) => HeaderPlan::Whole("its header probe reads samples"),
         Some(HeaderProbe::NotPlannedHere) | None => HeaderPlan::Whole("not a supported raw"),
     });
