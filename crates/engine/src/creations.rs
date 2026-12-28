@@ -1091,8 +1091,7 @@ enum PageFile {
 /// The [`PageFile`] `path` names: `.pdf`, `.png`, `.jpg` / `.jpeg` / `.jpe` (in any case) or no extension, which is
 /// JPEG. Any other extension is refused: JPEG bytes under a `.tif` name are a file nothing reads as what it says.
 fn page_file(path: &str) -> std::result::Result<PageFile, String> {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let ext = crate::export::split_file_name(path).2.map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("pdf") => Ok(PageFile::Pdf),
         Some("png") => Ok(PageFile::Png),

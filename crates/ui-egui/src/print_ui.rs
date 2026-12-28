@@ -274,19 +274,24 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.cell", "Print Cell Size", None, ""),
 ];
 
-/// Adds the certificates of `print.json` to the process's trust list; returns how many couldn't be.
-fn apply_trust(pu: &PrintUi) -> usize {
-    let mut refused = 0;
-    for (printer, fingerprint) in &pu.trusted_certs {
-        if let Err(e) = lcc_print::ipp::trust_certificate(printer, fingerprint) {
-            log::warn!("a saved trusted certificate for {printer} was not used: {e}");
-            refused += 1;
-        }
-    }
+/// Adds the certificates of `print.json` to the process's trust list; returns how many couldn't be. Those are
+/// kept in [`PrintUi::store`], so that they stay in the file.
+fn apply_trust(pu: &mut PrintUi) -> usize {
+    let mut refused = Vec::new();
+    pu.trusted_certs.retain(|(printer, fingerprint)| {
+        lcc_print::ipp::trust_certificate(printer, fingerprint)
+            .inspect_err(|e| {
+                log::warn!("a saved trusted certificate for {printer} was not used: {e}");
+                refused.push(json!({"printer": printer, "fingerprint": fingerprint}));
+            })
+            .is_ok()
+    });
+    let count = refused.len();
+    pu.store.certificates.extend(refused);
     if pu.trust_on_first_use {
         lcc_print::ipp::set_trust_on_first_use(true);
     }
-    refused
+    count
 }
 
 fn sync_trust(pu: &mut PrintUi) {
@@ -507,7 +512,16 @@ fn guide_flags(pu: &mut PrintUi) -> [(&'static str, &'static str, &mut bool); 6]
 }
 
 fn guides_json(pu: &PrintUi) -> serde_json::Map<String, Value> {
-    let mut copy = pu.clone();
+    // only the switches are copied: this runs on every frame, and `pu` can hold a whole unread settings file
+    let mut copy = PrintUi {
+        show: pu.show,
+        rulers: pu.rulers,
+        margins: pu.margins,
+        cells: pu.cells,
+        bleed: pu.bleed,
+        dimensions: pu.dimensions,
+        ..PrintUi::default()
+    };
     guide_flags(&mut copy).into_iter().map(|(k, _, v)| (k.to_string(), Value::Bool(*v))).collect()
 }
 
@@ -561,19 +575,31 @@ fn free_name(name: String, taken: &[String]) -> String {
     }
 }
 
-/// Reads `print.json`'s contents into `pu`. Returns what it couldn't use: the file must be copied before it
-/// is written again when this isn't empty. Templates and certificates that can't be read, and keys this
-/// version doesn't know, are also kept in [`PrintUi::store`] and written back.
-fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
+/// What [`apply_stored`] couldn't use of a `print.json`.
+#[derive(Default)]
+struct Unread {
+    /// Writing the settings would change or drop these: the file is copied first.
+    lost: Vec<String>,
+    /// Templates and certificates that are written back as they were.
+    kept: Vec<String>,
+}
+
+/// Reads `print.json`'s contents into `pu`. Templates and certificates that can't be read, and keys of the
+/// file or of a template entry that this version doesn't know, are kept in [`PrintUi::store`] and written back.
+fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
     let mut problems = Vec::new();
+    let mut kept = Vec::new();
     let Some(root) = v.as_object() else {
-        return vec!["it does not hold a JSON object".into()];
+        return Unread { lost: vec!["it does not hold a JSON object".into()], kept };
     };
     let known = stored_json(&PrintUi::default());
     pu.store.keys = root.iter().filter(|(k, _)| known.get(k.as_str()).is_none()).map(|(k, v)| (k.clone(), v.clone())).collect();
 
-    fn settings(x: &Value) -> Result<PrintSettings, String> {
-        PrintSettings::from_json(&x.to_string()).map_err(|e| e.to_string())
+    /// The settings `x` holds, and a key of it that they would drop.
+    fn settings(x: &Value) -> Result<(PrintSettings, Option<String>), String> {
+        let s = PrintSettings::from_json(&x.to_string()).map_err(|e| e.to_string())?;
+        let dropped = s.dropped_key(x);
+        Ok((s, dropped))
     }
     fn typed<T>(root: &serde_json::Map<String, Value>, key: &str, problems: &mut Vec<String>, read: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
         let v = root.get(key)?;
@@ -594,7 +620,10 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
     }
     if let Some(x) = root.get("settings") {
         match settings(x) {
-            Ok(s) => pu.settings = s,
+            Ok((s, dropped)) => {
+                pu.settings = s;
+                problems.extend(dropped.map(|k| format!("settings.{k} is unknown")));
+            }
             Err(e) => problems.push(format!("settings: {e}")),
         }
     }
@@ -612,12 +641,13 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
                     None | Some(Value::Null) => None,
                     Some(f) => Some(f.as_str().ok_or("folder is not a name")?.to_string()),
                 };
-                let s = settings(o.get("settings").ok_or("no settings")?)?;
+                let (s, dropped) = settings(o.get("settings").ok_or("no settings")?)?;
                 let extra = o.iter().filter(|(k, _)| !matches!(k.as_str(), "name" | "folder" | "settings"));
-                Ok((name.to_string(), folder, s, extra.map(|(k, v)| (k.clone(), v.clone())).collect()))
+                Ok((name.to_string(), folder, s, extra.map(|(k, v)| (k.clone(), v.clone())).collect(), dropped))
             });
             match read {
-                Ok((name, folder, settings, extra)) => {
+                Ok((name, folder, settings, extra, dropped)) => {
+                    problems.extend(dropped.map(|k| format!("a saved template: {k} is unknown")));
                     // a name two templates share, or a built-in's, would leave one that can't be applied
                     let free = free_name(name.clone(), &names);
                     if free != name {
@@ -627,7 +657,7 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
                     pu.user_templates.push(UserTemplate { name: free, folder, settings, extra });
                 }
                 Err(e) => {
-                    problems.push(format!("a saved template: {e}"));
+                    kept.push(format!("a saved template: {e}"));
                     pu.store.templates.push(entry);
                 }
             }
@@ -660,11 +690,11 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
             match pair.filter(|(_, f)| lcc_print::ipp::is_fingerprint(f)) {
                 Some((h, f)) if pu.trusted_certs.len() < MAX_CERTIFICATES => pu.trusted_certs.push((h.to_string(), f.to_string())),
                 Some(_) => {
-                    problems.push(format!("more than {MAX_CERTIFICATES} trusted certificates"));
+                    kept.push(format!("more than {MAX_CERTIFICATES} trusted certificates"));
                     pu.store.certificates.push(entry);
                 }
                 None => {
-                    problems.push("a trusted certificate can't be read".into());
+                    kept.push("a trusted certificate can't be read".into());
                     pu.store.certificates.push(entry);
                 }
             }
@@ -693,7 +723,7 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Vec<String> {
     if let Some(on) = typed(root, "infoOverlay", &mut problems, flag) {
         pu.info_overlay = on;
     }
-    problems
+    Unread { lost: problems, kept }
 }
 
 pub fn ensure_loaded(app: &mut LccApp) {
@@ -704,24 +734,30 @@ pub fn ensure_loaded(app: &mut LccApp) {
     app.print.loaded = true;
     let Some(path) = store_path(app) else { return };
     let pu = &mut app.print;
-    let mut problems = Vec::new();
     match lcc_engine::bounded_read::read_bounded(&path, MAX_STORE_BYTES) {
         Ok(bytes) => {
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(v) => problems = apply_stored(pu, &v),
-                Err(e) => problems.push(e.to_string()),
-            }
+            let mut unread = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => apply_stored(pu, &v),
+                Err(e) => Unread { lost: vec![e.to_string()], ..Unread::default() },
+            };
             let refused = apply_trust(pu);
             if refused > 0 {
-                problems.push(format!("{refused} trusted certificate(s) can't be used"));
+                unread.kept.push(format!("{refused} trusted certificate(s) can't be used"));
             }
-            if !problems.is_empty() {
-                log::warn!("{}: {}; a copy is kept before it is rewritten", path.display(), problems.join("; "));
+            // a copy only when something would be lost: one made for entries that stay in the file would be made
+            // again every session, until no more could be and nothing was saved
+            let message = if !unread.lost.is_empty() {
+                log::warn!("{}: {}; a copy is kept before it is rewritten", path.display(), [unread.lost, unread.kept].concat().join("; "));
                 pu.store.hold = Hold::CopyFirst(bytes);
-                pu.store.problem = Some(
-                    crate::i18n::tr("Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.")
-                        .to_string(),
-                );
+                Some(crate::i18n::tr("Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed."))
+            } else if !unread.kept.is_empty() {
+                log::warn!("{}: {}; left in the file", path.display(), unread.kept.join("; "));
+                Some(crate::i18n::tr("Some saved print settings could not be read. They are left in print.json, unused."))
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                pu.store.problem = Some(message.to_string());
                 pu.store.unshown = true;
             }
         }
@@ -1039,6 +1075,7 @@ fn forget_printer(pu: &mut PrintUi) {
 
 /// Whether `printer`'s paper sizes and options are asked for over IPP: not for a Windows printer name,
 /// which goes to the system's spooler.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the web build asks no printer
 fn asks_over_ipp(printer: &str, windows: bool) -> bool {
     !(windows && lcc_print::send::is_system_printer(printer))
 }
@@ -3411,6 +3448,37 @@ mod tests {
         assert_eq!(now["trustedCertificates"], file["trustedCertificates"]);
         app.run("printui.set", json!({"settings": {"job": {"dpi": 201}}})).unwrap();
         assert!(!dir.join("print-unread-2.json").exists(), "one copy a damaged file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Entries that stay in the file are no reason to copy it: a copy made for them would be made again every
+    /// session, until no more could be and nothing was saved. A setting that would be dropped is.
+    #[test]
+    fn print_json_is_copied_only_when_writing_it_would_lose_something() {
+        let dir = store_dir("lcc-print-kept-only");
+        let newer = json!({"name": "Newer", "settings": {"destination": "hologram"}});
+        let refused = json!({"printer": "ipp://[", "fingerprint": "0".repeat(64)});
+        std::fs::write(dir.join("print.json"), json!({"userTemplates": [newer], "trustedCertificates": [refused]}).to_string()).unwrap();
+        for dpi in [200, 201] {
+            let mut app = app_in(&dir);
+            let st = app.run("printui.state", json!({})).unwrap();
+            assert!(st["storeWarning"].as_str().is_some_and(|w| w.contains("print.json")), "{st}");
+            app.run("printui.set", json!({"settings": {"job": {"dpi": dpi}}})).unwrap();
+            let now = read_json(&dir.join("print.json"));
+            assert_eq!(now["userTemplates"], json!([newer]));
+            assert_eq!(now["trustedCertificates"], json!([refused]));
+        }
+        assert!(!dir.join("print-unread.json").exists());
+
+        let mut later = serde_json::to_value(PrintSettings::default()).unwrap();
+        later["job"]["foil"] = json!("gold");
+        for file in [json!({"settings": later}), json!({"userTemplates": [{"name": "Foil", "settings": later}]})] {
+            let _ = std::fs::remove_file(dir.join("print-unread.json"));
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(dir.join("print.json"), &bytes).unwrap();
+            app_in(&dir).run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+            assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), bytes, "{file}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -5865,6 +5865,7 @@
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "No se pudieron descargar algunos archivos de nombres de lugares, así que pueden faltar los estados y los nombres de países. Actualiza los nombres de lugares para volver a intentarlo.",
   "Some rules need fixing (Edit Smart Collection…):": "Hay reglas que corregir (Editar colección inteligente…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "No se han podido leer algunos ajustes de impresión guardados. Antes de modificar print.json se conserva una copia a su lado.",
+  "Some saved print settings could not be read. They are left in print.json, unused.": "No se han podido leer algunos ajustes de impresión guardados. Se conservan en print.json, sin usarse.",
   "Some text on this page could not be drawn (it is too large, or its font could not be used).": "No se pudo dibujar parte del texto de esta página (es demasiado grande o no se pudo usar su fuente).",
   "Sort": "Ordenar",
   "Sort Albums A–Z": "Ordenar álbumes A–Z",

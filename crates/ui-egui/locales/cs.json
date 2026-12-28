@@ -5865,6 +5865,7 @@
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Některé soubory s názvy míst se nepodařilo stáhnout, takže mohou chybět názvy států a zemí. Aktualizujte názvy míst a zkuste to znovu.",
   "Some rules need fixing (Edit Smart Collection…):": "Některá pravidla je třeba opravit (Upravit chytrou kolekci…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Některá uložená nastavení tisku se nepodařilo načíst. Než se soubor print.json změní, uloží se vedle něj jeho kopie.",
+  "Some saved print settings could not be read. They are left in print.json, unused.": "Některá uložená nastavení tisku se nepodařilo přečíst. Zůstávají v print.json a nepoužívají se.",
   "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Část textu na této stránce nešlo vykreslit (je příliš velký, nebo nešlo použít jeho písmo).",
   "Sort": "Seřadit",
   "Sort Albums A–Z": "Seřadit alba A–Z",

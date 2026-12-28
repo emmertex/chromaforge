@@ -34,8 +34,8 @@ Stores a format `version` (1), user templates, active print settings/template, c
 Nothing in the file is lost by a version that can't read it:
 
 - Top-level keys and keys of a template entry it doesn't know are written back.
-- Template and certificate entries it can't read are written back as they were. Certificates past 500 are kept in the file and not used.
-- When any part can't be read (damaged JSON, an unknown value, a later `version`), the file as it was is copied to `print-unread.json` (`print-unread-2.json`…) before it is first rewritten; if no copy can be made it isn't rewritten. The window shows a warning and `printui.state` reports `storeWarning`.
+- Template and certificate entries it can't read are written back as they were. Certificates past 500, and those that can't be used, are kept in the file and not used. The window warns; no copy is made, as nothing is lost.
+- When writing would lose something (damaged JSON, an unknown value or an unknown key inside `settings`, a later `version`), the file as it was is copied to `print-unread.json` (`print-unread-2.json`…) before it is first rewritten; if no copy can be made it isn't rewritten. The window shows a warning and `printui.state` reports `storeWarning`.
 - A file that can't be read at all (not a plain file, over 64 MiB, a read error) is never written over; changes aren't saved (`saveError`).
 - Every template in the file is loaded. A name shared with another template (ignoring case) or with a built-in gets a number, so each can be applied.
 

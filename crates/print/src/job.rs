@@ -460,6 +460,12 @@ impl PrintSettings {
         Ok(p)
     }
 
+    /// The first key of `saved`, which these settings were read from, that they don't hold: one a later version
+    /// wrote, which writing them back would drop.
+    pub fn dropped_key(&self, saved: &Value) -> Option<String> {
+        unknown_key(saved, &serde_json::to_value(self).ok()?, "")
+    }
+
     /// These settings with `patch` (part of a settings object) merged in, validated: what a command that sets
     /// some of them does. Unlike [`Self::from_json`], which reads saved files leniently, a key the settings don't
     /// have is an error, and so is a change that would have no effect.
