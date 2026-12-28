@@ -220,18 +220,33 @@ enum Piece<'a> {
     Token(&'a str),
 }
 
-/// A template's pieces, in order: the one reading of the braces, for [`expand`] and [`uses_token`].
-fn pieces(template: &str) -> impl Iterator<Item = Piece<'_>> {
-    let mut rest = template;
-    std::iter::from_fn(move || {
+/// A template's pieces, in order: the one reading of the braces, for [`expand`], [`expand_pieces`] and [`uses_token`].
+fn pieces(template: &str) -> Pieces<'_> {
+    Pieces(template)
+}
+
+/// The iterator of [`pieces`]: what of the template is still to be read.
+struct Pieces<'a>(&'a str);
+
+impl<'a> Pieces<'a> {
+    fn rest(&self) -> &'a str {
+        self.0
+    }
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        let rest = self.0;
         if rest.is_empty() {
             return None;
         }
         if let Some(r) = rest.strip_prefix("{{") {
-            rest = r;
+            self.0 = r;
             Some(Piece::Lit('{'))
         } else if let Some(r) = rest.strip_prefix("}}") {
-            rest = r;
+            self.0 = r;
             Some(Piece::Lit('}'))
         } else if let Some(r) = rest.strip_prefix('{')
             // the next brace of either kind: looking past a second `{` for a `}` would make a long run of them
@@ -240,34 +255,55 @@ fn pieces(template: &str) -> impl Iterator<Item = Piece<'_>> {
             && r.get(end..).is_some_and(|t| t.starts_with('}'))
             && let Some(tok) = r.get(..end)
         {
-            rest = r.get(end + 1..).unwrap_or("");
+            self.0 = r.get(end + 1..).unwrap_or("");
             Some(Piece::Token(tok))
         } else {
             let mut it = rest.chars();
             let c = it.next()?;
-            rest = it.as_str();
+            self.0 = it.as_str();
             Some(Piece::Lit(c))
         }
-    })
+    }
 }
 
 /// Expands every token of `template` against `p`.
 pub fn expand(template: &str, p: &PhotoInfo) -> String {
     let mut out = String::with_capacity(template.len());
     for piece in pieces(template) {
-        match piece {
-            Piece::Lit(c) => out.push(c),
-            Piece::Token(tok) => match value(tok, p) {
-                Some(v) => out.push_str(&v),
-                None => {
-                    out.push('{');
-                    out.push_str(tok);
-                    out.push('}');
-                }
-            },
-        }
+        push_piece(&mut out, &piece, p);
     }
     out
+}
+
+/// Appends what `piece` stands for: a literal character, a known token's value, or an unknown token as written.
+fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo) {
+    match *piece {
+        Piece::Lit(c) => out.push(c),
+        Piece::Token(tok) => match value(tok, p) {
+            Some(v) => out.push_str(&v),
+            None => {
+                out.push('{');
+                out.push_str(tok);
+                out.push('}');
+            }
+        },
+    }
+}
+
+/// [`expand`] piece by piece, for a caller that places something (manual kerning) by where it stands in the template:
+/// for each character or `{token}`, how many characters of the template it takes and what it expands to. Joined in
+/// order, the texts are [`expand`]'s.
+pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo) -> impl Iterator<Item = (usize, String)> + 'a {
+    let mut rest = pieces(template);
+    std::iter::from_fn(move || {
+        let before = rest.rest();
+        let piece = rest.next()?;
+        let taken = before.len() - rest.rest().len();
+        let chars = before.get(..taken).map_or(0, |t| t.chars().count());
+        let mut out = String::new();
+        push_piece(&mut out, &piece, p);
+        Some((chars, out))
+    })
 }
 
 /// Whether `template` has the token `name` (`seq` for `{Seq}` and `{seq:2}`; not for the literal `{{seq}}`): how a
@@ -609,5 +645,18 @@ mod tests {
             let p = PhotoInfo { filename: file.into(), ..PhotoInfo::default() };
             assert_eq!(expand("{Name}|{Ext}|{Filename}", &p), format!("{name}|{ext}|{file}"), "{file:?}");
         }
+    }
+
+    /// The pieces joined are the expansion, and between them take every character of the template.
+    #[test]
+    fn the_pieces_of_a_template_are_its_expansion_and_cover_it() {
+        let p = PhotoInfo { title: "Tïtle".into(), ..PhotoInfo::default() };
+        for template in ["", "a{Title}b", "{{Title}}", "{Nope}é{", "}{}", "{Title", "{{{Title}}}", "ü{Title}{Title}"] {
+            let pieces: Vec<(usize, String)> = expand_pieces(template, &p).collect();
+            assert_eq!(pieces.iter().map(|(_, t)| t.as_str()).collect::<String>(), expand(template, &p), "{template:?}");
+            assert_eq!(pieces.iter().map(|(n, _)| n).sum::<usize>(), template.chars().count(), "{template:?}");
+        }
+        let pieces: Vec<(usize, String)> = expand_pieces("é{{{Title}", &p).collect();
+        assert_eq!(pieces, [(1, "é".to_string()), (2, "{".to_string()), (7, "Tïtle".to_string())]);
     }
 }
