@@ -1179,7 +1179,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     };
     let root = app.session.scratch_dir.clone();
     let asked = lcc_engine::creations::spill_asked(p).map_err(|e| e.to_string())?;
-    let spill = lcc_engine::creations::precheck_print(&doc, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
+    let shapes = lcc_engine::creations::photo_shapes(&app.session, &doc);
+    let spill = lcc_engine::creations::precheck_print(&doc, &shapes, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
     let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
     lcc_engine::creations::confirmed(p, review)?;
     let path = match settings.destination {
