@@ -110,23 +110,23 @@ fn generate_needs_consent_and_a_key_and_never_shows_the_key() {
 fn a_generated_patch_renders_under_later_white_balance_and_exposure() {
     let dir = temp("render");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "stability", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "stability", "accept": true})).unwrap();
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     let before = pixel(&mut s, 0.5, 0.5);
-    let plan = s.execute("genfill.plan", &json!({"provider": "stability", "variations": 2})).unwrap();
+    let plan = s.execute("genfill.plan", &json!({"provider": "bfl", "variations": 2})).unwrap();
     assert_eq!((plan["requests"].as_u64(), plan["soft"].as_bool()), (Some(2), Some(false)), "{plan}");
     // two paid requests are confirmed first
-    let e = s.execute("spot.generate", &json!({"provider": "stability", "variations": 2})).unwrap_err().to_string();
+    let e = s.execute("spot.generate", &json!({"provider": "bfl", "variations": 2})).unwrap_err().to_string();
     assert!(e.contains("paid requests"), "{e}");
-    let r = s.execute("spot.generate", &json!({"provider": "stability", "variations": 2, "confirm": true})).unwrap();
+    let r = s.execute("spot.generate", &json!({"provider": "bfl", "variations": 2, "confirm": true})).unwrap();
     assert_eq!(r["generated"]["variants"], 2, "{r}");
     let id = s.active().unwrap();
     let sp = s.develop_of(id).unwrap().spots[0].clone();
     let g = sp.shown_gen().expect("the spot shows its patch").clone();
     assert!(s.genfill_dir(id).join(g.file_name(0)).is_file() && s.genfill_dir(id).join(g.file_name(1)).is_file());
     // the crop sent was the native-size context crop, not the whole photo
-    let sent = mock.seen().into_iter().find(|x| x.path.starts_with("/v2beta/")).unwrap();
+    let sent = mock.seen().into_iter().find(|x| x.method == "POST" && x.path.starts_with("/v1/")).unwrap();
     let (pw, ph) = (s.catalog.photo(id).unwrap().width as usize, s.catalog.photo(id).unwrap().height as usize);
     let (cw, chh) = sent.image.unwrap();
     assert!(cw < pw || chh < ph, "a crop, not the photo ({cw}×{chh} of {pw}×{ph})");
@@ -273,7 +273,7 @@ fn posts(mock: &MockServer) -> usize {
 /// - Generate Again keeps the earlier paid result: both are offered as variations, either can be shown.
 #[test]
 fn a_paid_generation_is_never_lost() {
-    let (mut s, _mock, dir) = generated("keep", "stability");
+    let (mut s, _mock, dir) = generated("keep", "bfl");
     let id = s.active().unwrap();
     let g = shown(&s, 0).expect("generated");
     let blue_px = pixel(&mut s, 0.5, 0.5);
@@ -307,7 +307,7 @@ fn a_paid_generation_is_never_lost() {
     let list = s.execute("genfill.results", &json!({})).unwrap();
     // (the demo library is not on disk: its fills share a temporary folder with other tests)
     let one = list["results"].as_array().unwrap().iter().find(|r| r["id"] == g.as_str()).expect("listed");
-    assert_eq!((one["spot"].is_null(), one["provider"].as_str()), (true, Some("stability")), "{one}");
+    assert_eq!((one["spot"].is_null(), one["provider"].as_str()), (true, Some("bfl")), "{one}");
     let r = s.execute("spot.restoreGenerated", &json!({"id": g})).unwrap();
     assert_eq!(shown(&s, r["index"].as_u64().unwrap() as usize), Some(g.clone()));
     assert_eq!(pixel(&mut s, 0.5, 0.5), blue_px, "restored from its record");
@@ -321,7 +321,7 @@ fn a_paid_generation_is_never_lost() {
 
     // Generate Again keeps the earlier result
     s.set_develop(id, made, "Edit Spot").unwrap();
-    s.execute("spot.generate", &json!({"provider": "stability"})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
     let second = shown(&s, 0).unwrap();
     assert_ne!(g, second);
     let r = s.execute("spot.variation", &json!({"delta": -1})).unwrap();
@@ -336,7 +336,7 @@ fn a_paid_generation_is_never_lost() {
 /// for again, and Put Back shows the fill where it was made.
 #[test]
 fn a_generated_spot_moved_on_purpose_shows_its_fill_as_stale_and_pays_nothing() {
-    let (mut s, mock, dir) = generated("stale", "stability");
+    let (mut s, mock, dir) = generated("stale", "bfl");
     let id0 = shown(&s, 0).expect("generated");
     let paid = posts(&mock);
     s.execute("spot.update", &json!({"index": 0, "move": [0.1, 0.0]})).unwrap();
@@ -362,8 +362,8 @@ fn a_finished_generation_lands_whatever_happened_to_its_spot() {
     });
     let (mut s, _mock) = session(&dir, slow);
     s.genfill.background = true;
-    s.execute("genfill.setKey", &json!({"provider": "stability", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "stability", "accept": true})).unwrap();
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
     let wait = |s: &mut Session| {
         let t0 = std::time::Instant::now();
         loop {
@@ -376,14 +376,14 @@ fn a_finished_generation_lands_whatever_happened_to_its_spot() {
     };
     // moved while generating
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "stability"})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
     s.execute("spot.update", &json!({"index": 0, "move": [0.05, 0.0]})).unwrap();
     let r = wait(&mut s).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("back where the fill was made")), "{:?}", r.warnings);
     assert_eq!(shown(&s, 0).as_deref(), Some(r.fill.id.as_str()));
     // deleted while generating
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.2, 0.3]], "size": 0.03})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "stability", "index": 1})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl", "index": 1})).unwrap();
     s.execute("spot.delete", &json!({"index": 1})).unwrap();
     let r = wait(&mut s).unwrap();
     assert_eq!(shown(&s, 1).as_deref(), Some(r.fill.id.as_str()), "the spot came back with its fill");
@@ -448,24 +448,24 @@ fn the_question_names_the_mask_and_its_share() {
 fn every_selected_area_is_generated_not_only_the_first() {
     let dir = temp("two-areas");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "stability", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "stability", "accept": true})).unwrap();
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.25, 0.3]], "size": 0.03})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.75, 0.7]], "size": 0.03})).unwrap();
     let id = s.active().unwrap();
-    let plan = s.execute("genfill.plan", &json!({"provider": "stability", "index": 0})).unwrap();
+    let plan = s.execute("genfill.plan", &json!({"provider": "bfl", "index": 0})).unwrap();
     assert_eq!(plan["areas"], 2, "the estimate counts both areas: {plan}");
     // two areas mean two sets of paid requests: confirmed first
-    let e = s.execute("spot.generate", &json!({"provider": "stability", "index": 0, "all": true})).unwrap_err().to_string();
+    let e = s.execute("spot.generate", &json!({"provider": "bfl", "index": 0, "all": true})).unwrap_err().to_string();
     assert!(e.contains("paid requests"), "two areas are confirmed first: {e}");
-    s.execute("spot.generate", &json!({"provider": "stability", "index": 0, "all": true, "confirm": true})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl", "index": 0, "all": true, "confirm": true})).unwrap();
     let d = s.develop_of(id).unwrap();
     assert!(
         d.spots.iter().all(|sp| sp.shown_gen().is_some()),
         "both areas should show a generated fill: {:?}",
         d.spots.iter().map(|sp| sp.generated.is_some()).collect::<Vec<_>>()
     );
-    let sent = mock.seen().into_iter().filter(|x| x.path.starts_with("/v2beta/")).count();
+    let sent = mock.seen().into_iter().filter(|x| x.method == "POST" && x.path.starts_with("/v1/")).count();
     assert!(sent >= 2, "one request per area, saw {sent}");
 }
 
@@ -493,10 +493,10 @@ fn remove_and_generate_route_by_mode_never_by_the_words() {
     assert!(paths.iter().any(|p| p.contains("erase")), "{paths:?}");
     // a service with no instruction edit says so before anything is sent
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "stability", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "stability", "accept": true})).unwrap();
+    s.execute("genfill.setKey", &json!({"provider": "fal", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "fal", "accept": true})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    assert!(s.execute("spot.generate", &json!({"provider": "stability", "prompt": words})).is_err());
+    assert!(s.execute("spot.generate", &json!({"provider": "fal", "prompt": words})).is_err());
     assert!(mock.seen().is_empty(), "nothing sent");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -574,5 +574,93 @@ fn a_model_openai_will_not_give_falls_back_to_the_next_and_says_so() {
     let note = r["warnings"].to_string();
     assert!(note.contains(first) && note.contains(second), "the user is told which model made it: {note}");
     assert!(s.develop_of(s.active().unwrap()).unwrap().spots[0].shown_gen().is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Stability AI retired the endpoints the app called (10 December 2026): it is not offered, and asking for it by
+/// name says so.
+#[test]
+fn stability_is_retired_and_says_so() {
+    let dir = temp("retired");
+    let (mut s, mock) = session(&dir, blue());
+    let list = s.execute("genfill.providers", &json!({})).unwrap();
+    let ids: Vec<&str> = list["providers"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+    assert_eq!(ids, ["local", "openai", "bfl", "fal"]);
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    for (cmd, params) in [
+        ("genfill.setKey", json!({"provider": "stability", "key": KEY})),
+        ("genfill.consent", json!({"provider": "stability", "accept": true})),
+        ("genfill.plan", json!({"provider": "stability"})),
+        ("spot.generate", json!({"provider": "stability"})),
+    ] {
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(e.contains("retired"), "{cmd}: {e}");
+    }
+    let id = s.active().unwrap();
+    let e = s.genfill_preview_by_id(id, 0, "stability").unwrap_err();
+    assert!(e.contains("retired"), "{e}");
+    s.execute("crop.extend", &json!({"on": true})).unwrap();
+    s.execute("crop.drag", &json!({"handle": "left", "from": [0.0, 0.5], "to": [-0.3, 0.5]})).unwrap();
+    let e = s.execute("crop.fillEdges", &json!({"mode": "generative", "provider": "stability"})).unwrap_err().to_string();
+    assert!(e.contains("retired"), "{e}");
+    // an unknown name is still unknown, not retired
+    let e = s.execute("genfill.plan", &json!({"provider": "nobody"})).unwrap_err().to_string();
+    assert!(e.contains("unknown provider"), "{e}");
+    assert!(mock.seen().is_empty(), "nothing was sent");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A key and a consent saved for the retired service stay where they are: no error, and the other services' entries
+/// still read and write.
+#[test]
+fn a_stored_stability_key_and_consent_are_ignored() {
+    let dir = temp("retired-stored");
+    std::fs::write(dir.join("genfill-keys.json"), format!(r#"{{"stability":"sk-old-key-123456","openai":"{KEY}"}}"#)).unwrap();
+    std::fs::write(dir.join("genfill-consent.json"), r#"{"accepted":{"stability":"2026-10-15","openai":"2026-10-15"}}"#).unwrap();
+    let (mut s, _mock) = session(&dir, blue());
+    s.genfill.consent_path = Some(dir.join("genfill-consent.json"));
+    let list = s.execute("genfill.providers", &json!({})).unwrap();
+    let openai = list["providers"].as_array().unwrap().iter().find(|p| p["id"] == "openai").unwrap().clone();
+    assert_eq!((openai["configured"].as_bool(), openai["consented"].as_bool()), (Some(true), Some(true)), "{openai}");
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "openai"})).unwrap();
+    assert!(shown(&s, 0).is_some());
+    for (file, has) in [("genfill-keys.json", ["openai", "bfl"]), ("genfill-consent.json", ["openai", "bfl"])] {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+        let map = v.get("accepted").unwrap_or(&v);
+        assert!(has.iter().all(|k| map.get(*k).is_some()), "{file}: {map}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An edit generated with the retired service opens and renders as before: its name is only a label on the patch.
+#[test]
+fn an_edit_made_with_stability_looks_the_same() {
+    let (mut s, mock, dir) = generated("retired-edit", "bfl");
+    let id = s.active().unwrap();
+    let g = shown(&s, 0).expect("generated");
+    let before = pixel(&mut s, 0.5, 0.5);
+    let sent = posts(&mock);
+    // as an older version left it: the spot and the record of the generation name Stability
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots[0].generated.as_mut().unwrap().provider = "stability".into();
+    s.set_develop(id, d, "Edit Spot").unwrap();
+    let saved = serde_json::to_string(&*s.develop_of(id).unwrap()).unwrap();
+    let back: lcc_develop::DevelopSettings = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back.spots[0].generated.as_ref().unwrap().provider, "stability");
+    assert_eq!(pixel(&mut s, 0.5, 0.5), before);
+    let record = s.genfill_dir(id).join(format!("{g}.json"));
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert!(text.contains("\"bfl\""), "{text}");
+    std::fs::write(&record, text.replace("\"bfl\"", "\"stability\"")).unwrap();
+    s.execute("spot.delete", &json!({"index": 0})).unwrap();
+    let list = s.execute("genfill.results", &json!({})).unwrap();
+    let one = list["results"].as_array().unwrap().iter().find(|r| r["id"] == g.as_str()).expect("listed");
+    assert_eq!(one["provider"].as_str(), Some("stability"), "{one}");
+    s.execute("spot.restoreGenerated", &json!({"id": g})).unwrap();
+    assert_eq!(pixel(&mut s, 0.5, 0.5), before);
+    assert_eq!(posts(&mock), sent, "nothing was sent again");
     let _ = std::fs::remove_dir_all(dir);
 }

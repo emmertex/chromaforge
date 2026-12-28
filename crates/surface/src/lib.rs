@@ -23,7 +23,6 @@ pub mod targets;
 pub mod zip;
 
 pub use binding::{Binding, Modifier};
-pub use context::Context;
 pub use devices::{ControlDef, ControlKind, DeviceDef, PageGroup};
 pub use profile::{Page, Profile};
 pub use runtime::{Effect, Input, Runtime};

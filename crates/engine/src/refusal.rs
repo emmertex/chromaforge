@@ -96,7 +96,7 @@ pub fn test_error(params: &serde_json::Value) -> crate::EngineError {
             msg: msg("too large for this computer"),
         },
         Some("needsConfirmation") => EngineError::NeedsConfirmation {
-            review: lcc_print::review::Review {
+            question: crate::import_question::Question::Print(lcc_print::review::Review {
                 destination: lcc_print::job::Destination::Printer,
                 photos: 120,
                 pages: 120,
@@ -105,7 +105,7 @@ pub fn test_error(params: &serde_json::Value) -> crate::EngineError {
                 whole_library: false,
                 reduced: 0,
                 triggers: vec![lcc_print::review::Trigger::Sheets, lcc_print::review::Trigger::Photos],
-            },
+            }),
             msg: msg("confirm this print"),
         },
         Some("modelMissing") => EngineError::ModelMissing { model: crate::AiModel::Sam3, msg: msg("no model") },

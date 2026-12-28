@@ -94,7 +94,7 @@ fn a_lightroom_import_leaves_its_steps_a_clean_end_and_nothing_in_flight() {
     let entries = entries(&diag_dir);
     let outcome = |op: &str| entries.iter().find(|e| e["op"] == op).map(|e| e["outcome"].clone());
     assert_eq!(outcome("start"), Some(Value::Null), "the recorder's start event: {entries:?}");
-    for op in ["lightroom_commit", "import_commit", "apply_photos", "apply_collections", "index_json", "persist"] {
+    for op in ["lightroom_commit", "import_turn", "persist"] {
         assert_eq!(outcome(op), Some(Value::from("ok")), "{op}: {entries:?}");
     }
     // the catalog's read (issue #1363's reader spans): the whole read, and each table as a step naming it
@@ -105,11 +105,8 @@ fn a_lightroom_import_leaves_its_steps_a_clean_end_and_nothing_in_flight() {
     }
     let images = entries.iter().find(|e| e["op"] == "read_table" && field(e, "table") == "Adobe_images").unwrap();
     assert_eq!(field(images, "rows"), Value::from(1), "the step counts the table's rows: {images}");
-    let photos = entries.iter().find(|e| e["op"] == "apply_photos").unwrap();
-    assert_eq!(field(photos, "done"), field(photos, "photos"), "the finished stage says every photo was done: {photos}");
-    let stats = only(&diag_dir, "stats");
-    let row = stats["stats"].as_array().unwrap().iter().find(|r| r["op"] == "apply_photo").cloned().unwrap();
-    assert_eq!((row["count"].clone(), row["failed"].clone()), (Value::from(1), Value::from(0)), "one photo, timed as a leaf: {stats}");
+    let turns: u64 = entries.iter().filter(|e| e["op"] == "import_turn").filter_map(|e| field(e, "photos").as_u64()).sum();
+    assert_eq!(turns, 1, "each photo is in one turn: {entries:?}");
 }
 
 #[test]

@@ -5,6 +5,8 @@ use crate::io::{Reader, WriteExt};
 
 /// Maximum width/height accepted by the parser (PSB limit).
 pub const MAX_DIMENSION: u32 = 300_000;
+/// Maximum width/height of a version 1 (PSD) file; anything larger is a PSB.
+pub const PSD_MAX_SIDE: u32 = 30_000;
 /// Maximum number of channels accepted (spec: 1..=56).
 pub const MAX_CHANNELS: u16 = 56;
 

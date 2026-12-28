@@ -466,7 +466,12 @@ impl Op {
             | Op::SetFolderRecord { .. }
             | Op::SetSavedLocation { .. }
             | Op::AddVignettingMap { .. }
-            | Op::SetVignettingMapState { .. } => {}
+            | Op::SetVignettingMapState { .. }
+            // (the import journal names photos in its rows, which an undo step never holds)
+            | Op::ImportChunk { .. }
+            | Op::ImportUnchunk { .. }
+            | Op::ImportStatus { .. }
+            | Op::ImportDrop { .. } => {}
         }
     }
 }

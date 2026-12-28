@@ -1,18 +1,14 @@
 //! `.grd`, `.ase` and `.aco` hostile-input handling.
 //!
 //! These three parsers are standalone entry points that `PsdFile::from_bytes` never reaches
-//! (nothing in `file.rs` calls them), so the `parse.rs` fuzz target cannot exercise them. They are
-//! also user-reachable: `grd::parse` backs the gradient-preset import in
-//! `engine::preset_import_cmds`, and `ase`/`aco` back swatch import and export. Each module has its
-//! own `hostile_input` unit test, but those assert `let _ = parse(...)` on mutations: a panic would
+//! (nothing in `file.rs` calls them). Each module has its own `hostile_input` unit test, but those assert `let _ = parse(...)` on mutations: a panic would
 //! abort the test without saying which parser and which byte caused it.
 //!
 //! What this file adds:
 //!   1. every single-bit flip in a valid file, each wrapped in `catch_unwind` so a panic is
 //!      reported with the exact byte and parser rather than as an opaque abort (§0.8: "parsers and
 //!      decoders get mutation-fuzz tests run under `catch_unwind`");
-//!   2. the round-trip and cap invariants the fuzz targets assert, checked deterministically so CI
-//!      covers them even though the `fuzz` job is workflow-dispatch only;
+//!   2. round-trip and cap invariants, checked deterministically;
 //!   3. inputs sized to *exceed* each advertised cap, because a cap asserted only against a file
 //!      that fits under it is a tautology — it cannot fail, so it proves nothing.
 //!

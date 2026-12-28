@@ -3,7 +3,7 @@ name = "lcc-notes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Release notes (standalone): What's New and changelog entries, one file per change, joined at build and release time. No dependencies."
+description = "Release notes (standalone): one entry file per change, gathered into changelogs at release time and into What's New at build time. No dependencies."
 
 [dependencies]
 

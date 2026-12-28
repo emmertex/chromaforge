@@ -556,6 +556,10 @@ fn write_dng_named(raw: &RawImage, opts: &DngWriteOptions, anonymous: bool) -> R
         ifd.set(t::AS_SHOT_NEUTRAL, rat_vec(&m.map(|v| 1.0 / v as f64)));
     }
     ifd.set(t::BASELINE_EXPOSURE, Value::SRational(vec![srational(c.baseline_exposure)]));
+    // no DNG tag says that part of the baseline is a raised white level, which the look fit needs to know
+    if let Some(v) = crate::dng::white_extension_value(c.white_extension_ev) {
+        ifd.set(crate::dng::WHITE_EXTENSION_TAG, v);
+    }
     if let Some(v) = c.baseline_sharpness {
         ifd.set(t::BASELINE_SHARPNESS, rat_vec(&[v]));
     }

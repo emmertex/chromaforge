@@ -110,21 +110,10 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     let healthy = root.join("healthy.png");
                     png(&healthy);
                     let healthy_id = PhotoId(999);
-                    s.commit(
-                        "Healthy Photo",
-                        Op::AddPhoto {
-                            photo: Box::new(Photo::new(
-                                healthy_id,
-                                Source::File { path: healthy.to_string_lossy().into_owned() },
-                                "healthy.png",
-                                "PNG",
-                                4,
-                                3,
-                                "",
-                            )),
-                        },
-                    )
-                    .unwrap();
+                    let mut photo =
+                        Photo::new(healthy_id, Source::File { path: healthy.to_string_lossy().into_owned() }, "healthy.png", "PNG", 4, 3, "");
+                    photo.content_hash = Some("read".into());
+                    s.commit("Healthy Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
                     s.execute("photo.setMeta", &json!({"ids": [healthy_id.0], "title": "Healthy save"})).unwrap();
                     let packet = std::fs::read_to_string(sidecar_path(&healthy.to_string_lossy(), save_naming)).unwrap();
                     assert_eq!(parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().title.as_deref(), Some("Healthy save"));
@@ -136,6 +125,10 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     let collision = String::from_utf8(FOREIGN.to_vec()).unwrap().replace("Rating=\"2\"", "Rating=\"5\"").into_bytes();
                     let collision_path = if upper { preferred.clone() } else { destination.clone() };
                     std::fs::write(&collision_path, &collision).unwrap();
+                    // the collision has the original's size: give it the original's time too, or whether the write after it
+                    // calls it another app's change (and leaves a conflict) depends on a second having passed
+                    let written = std::fs::metadata(&old).unwrap().modified().unwrap();
+                    std::fs::File::options().write(true).open(&collision_path).unwrap().set_modified(written).unwrap();
                     s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Fresh title", "addKeywords": ["café"]})).unwrap();
                     assert_eq!(std::fs::read(&old).unwrap(), FOREIGN);
                     assert_eq!(std::fs::read(&collision_path).unwrap(), collision);

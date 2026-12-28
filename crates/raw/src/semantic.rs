@@ -18,6 +18,9 @@ pub const MAX_MASKS: usize = 16;
 /// Masks with more samples than this are skipped (a mask is a low-resolution matte; this is
 /// 8192 × 4096).
 pub const MAX_MASK_SAMPLES: usize = 1 << 25;
+/// The most samples all the masks of one file may hold together (256 MiB of them); a mask that would pass this is
+/// skipped. Without it a few kilobytes of compressed data could ask for [`MAX_MASKS`] masks of the largest size.
+pub const MAX_TOTAL_MASK_SAMPLES: usize = 1 << 27;
 
 /// Where a cropped mask sits in the uncropped mask (DNG `MaskSubArea`). The uncropped mask
 /// (`full_width × full_height`) spans the main image's active area.
@@ -46,20 +49,31 @@ pub struct SemanticMask {
 /// [`MAX_MASKS`] mask IFDs are looked at, malformed ones included, so a file full of mask IFDs
 /// costs at most that many decodes.
 pub fn semantic_masks(bytes: &[u8]) -> Vec<SemanticMask> {
+    masks_within(bytes, MAX_TOTAL_MASK_SAMPLES)
+}
+
+/// [`semantic_masks`] holding at most `budget` samples altogether.
+fn masks_within(bytes: &[u8], budget: usize) -> Vec<SemanticMask> {
+    let mut left = budget;
     let Ok(tiff) = Tiff::parse(bytes) else { return Vec::new() };
     tiff.all_ifds()
         .into_iter()
         .filter(|i| i.u16(t::PHOTOMETRIC) == Some(photometric::MASK) || i.u32(t::NEW_SUBFILE_TYPE) == Some(t::SUBFILE_SEMANTIC_MASK))
         .take(MAX_MASKS)
-        .filter_map(|ifd| read_mask(bytes, &tiff, ifd).ok().flatten())
+        .filter_map(|ifd| {
+            let mask = read_mask(bytes, &tiff, ifd, left.min(MAX_MASK_SAMPLES)).ok().flatten()?;
+            left = left.saturating_sub(mask.data.len());
+            Some(mask)
+        })
         .collect()
 }
 
-fn read_mask(bytes: &[u8], tiff: &Tiff, ifd: &lcc_tiff::Ifd) -> Result<Option<SemanticMask>> {
+fn read_mask(bytes: &[u8], tiff: &Tiff, ifd: &lcc_tiff::Ifd, limit: usize) -> Result<Option<SemanticMask>> {
     let Some(name) = ifd.string(t::SEMANTIC_NAME).filter(|n| !n.is_empty()) else { return Ok(None) };
     let info = ifd.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    if info.samples_per_pixel != 1 || w.checked_mul(h).is_none_or(|n| n > MAX_MASK_SAMPLES) {
+    // (refused before it is decoded: `limit` is what one mask may hold, or what is left for the file)
+    if info.samples_per_pixel != 1 || w.checked_mul(h).is_none_or(|n| n > limit) {
         return Ok(None);
     }
     let bits = info.bits() as u32;
@@ -133,5 +147,42 @@ impl SemanticMask {
             }
         });
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
+
+    /// A file of 8-bit masks of the given sizes (width × 1).
+    fn file(widths: &[usize]) -> Vec<u8> {
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::DNG_VERSION, Value::Byte(vec![1, 6, 0, 0]));
+        for (i, &w) in widths.iter().enumerate() {
+            let mut m = IfdBuilder::new();
+            m.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![t::SUBFILE_SEMANTIC_MASK]));
+            m.set(t::IMAGE_WIDTH, Value::Long(vec![w as u32]));
+            m.set(t::IMAGE_LENGTH, Value::Long(vec![1]));
+            m.set(t::BITS_PER_SAMPLE, Value::Short(vec![8]));
+            m.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+            m.set(t::PHOTOMETRIC, Value::Short(vec![photometric::MASK]));
+            m.set(t::COMPRESSION, Value::Short(vec![1]));
+            m.set(t::SEMANTIC_NAME, Value::Ascii(format!("mask {i}")));
+            m.set_image(ImageData::Strips { rows_per_strip: 1, strips: vec![vec![200; w]] });
+            ifd0.add_sub_ifd(m);
+        }
+        TiffWriter { order: ByteOrder::Little, ..Default::default() }.write(&[ifd0]).unwrap_or_default()
+    }
+
+    /// The masks of one file are bounded together, not only each and in number: one that would pass the total is
+    /// skipped, and a smaller one after it is still read.
+    #[test]
+    fn the_masks_of_one_file_share_one_budget() {
+        let bytes = file(&[40, 40, 40, 20]);
+        let names = |budget| masks_within(&bytes, budget).into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(names(140), ["mask 0", "mask 1", "mask 2", "mask 3"]);
+        assert_eq!(names(100), ["mask 0", "mask 1", "mask 3"]);
+        assert_eq!(names(0), Vec::<String>::new());
     }
 }

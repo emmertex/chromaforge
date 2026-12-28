@@ -45,11 +45,12 @@ pub fn reason_message(code: &str) -> &'static str {
 
 fn verdict_text(report: &Report) -> Option<String> {
     use lcc_merge::pixelshift_registered::gate::GateVerdict as V;
+    use lcc_raw::merge_provenance::{VERDICT_BETTER, VERDICT_EQUAL, VERDICT_WORSE};
     report.gate.as_ref().map(|g| {
         match g.verdict {
-            V::Better => "better",
-            V::Equal => "equal",
-            V::Worse => "worse",
+            V::Better => VERDICT_BETTER,
+            V::Equal => VERDICT_EQUAL,
+            V::Worse => VERDICT_WORSE,
         }
         .to_string()
     })

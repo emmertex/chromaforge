@@ -89,8 +89,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let on = crate::module::edge_shown(app, crate::module::Edge::Left);
-                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), on, true, crate::i18n::tr("Show/hide My Photos panel")).clicked() {
-                    let _ = app.run("view.leftPanel", json!({}));
+                let mut tip = crate::i18n::tr("Show/hide left panel").to_string();
+                if let Some(key) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "panel.left") {
+                    tip = format!("{tip} ({})", crate::menubar::shortcut_text(key, cfg!(target_os = "macos")));
+                }
+                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), on, true, &tip).clicked() {
+                    let _ = app.run("panel.left", json!({}));
                 }
                 if !app.native_menu {
                     ui.add_space(10.0);

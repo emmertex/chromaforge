@@ -1,3 +1,3 @@
-## Develop and masking
+## Develop
 
-- **Crop: draw a new crop with Alt + drag:** hold Alt (Option on a Mac) and drag anywhere on the photo, also inside the box or on a handle. A locked ratio is kept, and the way you pull decides between landscape and portrait.
+- **Draw a new crop with Alt + drag** (Option on a Mac), from anywhere on the photo. A locked ratio is kept.

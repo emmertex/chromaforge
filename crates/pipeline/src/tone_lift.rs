@@ -44,7 +44,8 @@ mod whites;
 /// Long edge of the render the histogram is taken from.
 pub const EDGE: usize = 384;
 
-/// The curves' knots: `E − P` (or `E`) from `KNOT_LO` EV in steps of `KNOT_STEP`.
+/// The curves' knots: `E − P` (or `E`) from `KNOT_LO` EV in steps of `KNOT_STEP`. The generated tables ([`tables`],
+/// [`raw`]) were fitted on these knots: changing either constant needs them generated again.
 const KNOT_LO: f32 = -20.0;
 const KNOT_STEP: f32 = 0.5;
 const KN: usize = 57;
@@ -262,7 +263,8 @@ impl Lift {
         let td = shown.as_ref().unwrap_or(t);
         let mut cs = curve(&tables::SHADOWS_UP, td);
         let mut ch = curve(&tables::HIGHLIGHTS_DOWN, td);
-        // a raw: the curve fitted on pictures plus the correction fitted on raws ([`raw`])
+        // a raw: the curve fitted on pictures plus the correction fitted on raws ([`raw`]). Its Highlights half was
+        // fitted at −100, where a raw now takes the pull instead (below): it acts on Highlights +, mirrored
         if display.is_some() {
             cs.0.extend(curve(&raw::SHADOWS_UP_RAW, td).0);
             ch.0.extend(curve(&raw::HIGHLIGHTS_DOWN_RAW, td).0);
@@ -631,6 +633,12 @@ mod tests {
         let d = |e: f32| e;
         let s = Lift::new(&picture(), 1.0, 0.0, Some(&d));
         let h = Lift::new(&picture(), 0.0, -1.0, Some(&d));
+        // (Highlights +100 mirrors the reference's −100 column, raw correction included)
+        let up = Lift::new(&picture(), 0.0, 1.0, Some(&d));
+        for (e, _, want_h) in GOLDEN_RAW {
+            let want = -HIGHLIGHTS_UP_SCALE * want_h;
+            assert!((up.at(e) - want).abs() < 3e-3, "highlights +100 at {e}: {} vs {want}", up.at(e));
+        }
         // (a raw's Highlights − is Lightroom's pull of the scene tone instead, [`highlights`], read per pixel by
         // [`crate::hl_edge`] from [`pull_table`]: this table leaves it out)
         for (e, want_s, _) in GOLDEN_RAW {

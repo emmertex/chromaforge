@@ -936,6 +936,17 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     assert_eq!(read(s.path(), "catalog.redb"), b"store");
     assert!(restore::probe_rename(&s.path().join("missing")).is_err());
 
+    // a file that has the probe's name is not replaced, and nothing moves when every name is taken
+    write(s.path(), "catalog.redb.probe.tmp", b"old");
+    restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
+    assert_eq!(read(s.path(), "catalog.redb"), b"store");
+    assert_eq!(read(s.path(), "catalog.redb.probe.tmp"), b"old");
+    for number in 2..=9 {
+        write(s.path(), &format!("catalog.redb.probe{number}.tmp"), b"old");
+    }
+    assert!(restore::probe_rename(&s.path().join("catalog.redb")).is_err());
+    assert_eq!(read(s.path(), "catalog.redb"), b"store");
+
     // a probe that was stopped between its two renames is put right by the next restore
     let w = world("rs-probe-stranded");
     let store = read(&w.lib, "catalog.redb");
@@ -945,10 +956,14 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     std::fs::rename(w.lib.join("Interop/lightroom-index.json"), w.lib.join("Interop/lightroom-index.json.probe.tmp")).unwrap();
     // (one whose name is taken again is left alone)
     write(&w.lib, "people.json.probe.tmp", b"old");
+    // (of two stopped probes of one name, the numbered one is the newer)
+    write(&w.lib, "Immich/link/twice.json.probe.tmp", b"older");
+    write(&w.lib, "Immich/link/twice.json.probe2.tmp", b"newer");
     let p = plan(&w);
     assert_eq!(read(&w.lib, "catalog.redb"), store);
     assert_eq!(read(&w.lib, "Immich/link/stranded.json"), b"stranded");
     assert_eq!(read(&w.lib, "Interop/lightroom-index.json"), b"index after the backup");
+    assert_eq!(read(&w.lib, "Immich/link/twice.json"), b"newer");
     assert_eq!(read(&w.lib, "people.json.probe.tmp"), b"old");
     assert_eq!(read(&w.lib, "people.json"), b"people after the backup");
     assert!(p.targets().iter().any(|t| t.path == "catalog.redb" && t.original));

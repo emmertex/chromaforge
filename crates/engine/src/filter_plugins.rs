@@ -8,15 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lcc_filters::{Filter, Limits, Registry};
+use lcc_filters::{Filter, Limits, MAX_FOLDER_ENTRIES, MAX_MODULES, Registry};
 use serde_json::{Value, json};
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
-
-/// Most filter modules loaded from the folder.
-const MAX_FILTERS: usize = 1000;
-/// Most entries of the folder that are looked at (the `.wasm` files among them are then limited to [`MAX_FILTERS`]).
-const MAX_FOLDER_ENTRIES: usize = 100_000;
 
 /// Filter modules in the folder that didn't load because an earlier one (by file name) has their
 /// id: file → (id, why).
@@ -77,9 +72,9 @@ pub(crate) fn load_dir(r: &Registry, dir: &Path) {
     let mut files: Vec<PathBuf> =
         listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
     files.sort();
-    if files.len() > MAX_FILTERS {
-        log::warn!("filter plug-ins: {} holds {} modules; only the first {MAX_FILTERS} by file name are loaded", dir.display(), files.len());
-        files.truncate(MAX_FILTERS);
+    if files.len() > MAX_MODULES {
+        log::warn!("filter plug-ins: {} holds {} modules; only the first {MAX_MODULES} by file name are loaded", dir.display(), files.len());
+        files.truncate(MAX_MODULES);
     }
     for f in files {
         let bytes = match read_limited(&f) {
@@ -268,14 +263,29 @@ pub fn install_loaded(filter: Filter, bytes: &[u8]) -> Result<Arc<Filter>, Strin
 
 /// Writes `filter`'s module (`bytes`) to `<dir>/<id>.wasm`, replacing `installed`, the filter with
 /// its id now installed: when that one was copied in under another name, its file goes too, or it
-/// would load first (by file name) in place of this one at the next start.
+/// would load first (by file name) in place of this one at the next start. Refuses when
+/// `<id>.wasm` holds a module with another id.
 pub(crate) fn write_into(dir: &Path, filter: Filter, bytes: &[u8], installed: Option<&Filter>) -> Result<Filter, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dest = dir.join(format!("{}.wasm", filter.id()));
+    check_file_free(&dest, filter.id())?;
+    let mut old = installed.and_then(|f| f.source().map(PathBuf::from)).filter(|p| *p != dest);
+    // a name that differs only in case is `<id>.wasm` itself on a case-insensitive disk, where removing it
+    // afterwards would remove what was just written: it is renamed instead
+    if let Some(o) = &old
+        && o.parent() == dest.parent()
+        && o.file_name().zip(dest.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        match std::fs::rename(o, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", o.display())),
+        }
+        old = None;
+    }
     let tmp = dir.join(format!(".{}.wasm.tmp", filter.id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let old = installed.and_then(|f| f.source().map(PathBuf::from)).filter(|p| *p != dest);
     if let Some(old) = old {
         match std::fs::remove_file(&old) {
             Ok(()) => {}
@@ -288,6 +298,37 @@ pub(crate) fn write_into(dir: &Path, filter: Filter, bytes: &[u8], installed: Op
         }
     }
     Ok(filter.with_source(dest.display().to_string()))
+}
+
+/// `path` is where filter `id` is about to be written (as `lcc_plugins::Manager` checks for a plug-in): refuses when a
+/// module with another id, a filter or a plug-in, is there. On a case-insensitive disk that includes a module whose
+/// name differs only in case. A file that can't be read as a module is no one's, and is replaced.
+fn check_file_free(path: &Path, id: &str) -> Result<(), String> {
+    let Ok(bytes) = read_limited(path) else { return Ok(()) };
+    let other = if lcc_filters::is_filter_module(&bytes) {
+        Filter::load(&bytes, Limits::default()).ok().map(|f| f.id().to_string())
+    } else {
+        plugin_id(&bytes)
+    };
+    match other {
+        Some(other) if other != id => Err(format!(
+            "{} holds the module {other:?}, not {id:?}; installing would replace it. Remove that module first (plugin.uninstall {{file}}) or rename it",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The id of the plug-in module `bytes`, when it is one.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_id(bytes: &[u8]) -> Option<String> {
+    lcc_plugins::Plugin::inspect(bytes, lcc_plugins::Limits::default(), false).ok().map(|i| i.manifest.id)
+}
+
+/// (the web build hosts no plug-ins)
+#[cfg(target_arch = "wasm32")]
+fn plugin_id(_bytes: &[u8]) -> Option<String> {
+    None
 }
 
 /// Tests only: installs a filter module from `bytes` into the registry, with no file in the

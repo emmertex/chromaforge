@@ -292,6 +292,8 @@ fn recover(s: &mut Session, p: &Value, id: &str, finish: bool) -> Result<Value> 
     if s.restore_running() {
         return Err(bad(id, "a restore is being made; wait for it to finish"));
     }
+    // (it closes the open library and opens another: refused before it closes anything)
+    s.refuse_while_importing(crate::import_turn::Refused::Restore)?;
     if s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir)) {
         return Err(bad(id, "that library is open: a restore that did not finish is in a library that can't be"));
     }
@@ -440,6 +442,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         out["imported"] = json!(false);
         return Ok(out);
     }
+    // (a second import beside one that runs, which stops at its own pace: the preview above reads and changes nothing)
+    s.refuse_while_importing(crate::import_turn::Refused::SecondImport)?;
+    // (nor beside one that is not finished: the photos it changes could not be taken back with that one any more)
+    crate::lightroom_import::refuse_while_unfinished(s, Path::new(path))?;
     let op = plan.ops(&mut s.catalog, &other, rule);
     s.commit("Import from Catalog", op)?;
     out["imported"] = json!(true);

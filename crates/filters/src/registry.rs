@@ -81,10 +81,15 @@ impl Registry {
     /// Installs every `*.wasm` directly in `dir` (not recursive), in file-name order. A bad module
     /// is reported and skipped; the others still load.
     pub fn load_folder(&self, dir: &std::path::Path) -> Result<FolderReport> {
-        let listing = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+        self.load_folder_up_to(dir, MAX_FOLDER_ENTRIES)
+    }
+
+    /// [`Self::load_folder`] looking at no more than `max_entries` entries.
+    fn load_folder_up_to(&self, dir: &std::path::Path, max_entries: usize) -> Result<FolderReport> {
+        let listing = lcc_readcap::list_dir_capped(dir, max_entries).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut report = FolderReport::default();
         if listing.truncated {
-            report.failed.push((dir.display().to_string(), format!("more than {MAX_FOLDER_ENTRIES} entries: the rest were not looked at")));
+            report.failed.push((dir.display().to_string(), format!("more than {max_entries} entries: the rest were not looked at")));
         }
         let mut files: Vec<std::path::PathBuf> =
             listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
@@ -106,9 +111,9 @@ impl Registry {
 }
 
 /// Most entries of a modules folder that are looked at (the `.wasm` files among them are then limited to [`MAX_MODULES`]).
-const MAX_FOLDER_ENTRIES: usize = 100_000;
+pub const MAX_FOLDER_ENTRIES: usize = 100_000;
 /// Most modules loaded from a folder.
-const MAX_MODULES: usize = 1000;
+pub const MAX_MODULES: usize = 1000;
 
 fn load_file(path: &std::path::Path, limits: &Limits) -> Result<Filter> {
     // (a FIFO or a device named `.wasm` is not opened, and a file that grew past the limit is refused, not cut)
@@ -118,6 +123,49 @@ fn load_file(path: &std::path::Path, limits: &Limits) -> Result<Filter> {
         lcc_readcap::ReadError::Io(e) => Error::Io(format!("{}: {e}", path.display())),
     })?;
     Ok(Filter::load(&bytes, limits.clone())?.with_source(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests_folder_limits {
+    use super::*;
+
+    /// Writes `n` files that are no modules, each a `.wasm` under `case`.
+    fn garbage(dir: &std::path::Path, n: usize, case: &str) {
+        for i in 0..n {
+            std::fs::write(dir.join(format!("m{i:05}.{case}")), b"no").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_thousand_modules_load_and_the_next_one_is_reported() {
+        let dir = lcc_testkit::TempDir::new("lc-filters-many");
+        garbage(&dir, 999, "wasm");
+        std::fs::write(dir.join("m00999.WaSm"), b"no").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"no").unwrap();
+        let load = || Registry::new(Limits::default()).load_folder(&dir).unwrap();
+        let at = load();
+        assert_eq!(MAX_MODULES, 1000);
+        assert_eq!(at.failed.len(), 1000, "each file was tried, whatever the case of its extension");
+        assert!(at.failed.iter().all(|(file, why)| file.to_lowercase().ends_with(".wasm") && !why.contains("only the first")));
+        std::fs::write(dir.join("m01000.wasm"), b"no").unwrap();
+        let over = load();
+        assert_eq!(over.failed.len(), 1001);
+        let (at_dir, why) = &over.failed[0];
+        assert!(at_dir == &dir.display().to_string() && why.contains("1001 modules") && why.contains("first 1000"), "{why}");
+        assert!(!over.failed.iter().any(|(file, _)| file.ends_with("m01000.wasm")), "the last by name is left out");
+    }
+
+    #[test]
+    fn a_folder_with_more_entries_than_are_looked_at_says_so() {
+        assert_eq!(MAX_FOLDER_ENTRIES, 100_000);
+        let dir = lcc_testkit::TempDir::new("lc-filters-entries");
+        garbage(&dir, 3, "wasm");
+        let load = |max| Registry::new(Limits::default()).load_folder_up_to(&dir, max).unwrap().failed;
+        let all = load(3);
+        assert!(all.len() == 3 && !all.iter().any(|(_, why)| why.contains("entries")), "{all:?}");
+        let cut = load(2);
+        assert!(cut.len() == 3 && cut[0].1.contains("more than 2 entries"), "{cut:?}");
+    }
 }
 
 #[cfg(test)]

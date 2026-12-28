@@ -1899,3 +1899,49 @@ fn merging_adds_a_face_to_what_a_person_was_trained_on() {
     assert!(s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": 1})).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The faces found on a photo are a change of it: while an import is not over nothing is searched, and what was being searched when
+/// it began is dropped and searched again when it is over.
+#[test]
+fn the_face_scan_waits_for_an_import_that_is_not_over() {
+    use lcc_catalog::imports::{ChunkRows, Cursor, ImportBegin, ImportChunk, ImportId, ImportKind, ImportStatus, Packed, SourceStamp};
+    let d = temp("import-holds");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.3, None)]);
+    s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    assert!(!s.faces.in_flight.is_empty(), "photos are being searched");
+    let import = ImportId(0xFACE);
+    let begin = ImportBegin {
+        source: "/lr/cat.lrcat".into(),
+        source_stamp: SourceStamp { len: 10, head: Packed(vec![1; 10]), wal: None },
+        update_existing: true,
+        started: "2026-12-22T10:00:00".into(),
+    };
+    let chunk = ImportChunk {
+        import,
+        begin: Some(begin),
+        kind: ImportKind::Import,
+        cursor: Cursor::Masters { after: Some(1) },
+        rows: ChunkRows::default(),
+        before: Default::default(),
+        exceptions: Default::default(),
+    };
+    s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
+    let photos: Vec<_> = s.catalog.photos().cloned().collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !s.faces.in_flight.is_empty() && std::time::Instant::now() < deadline {
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..5 {
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    }
+    assert_eq!((s.faces.index.len(), s.faces.in_flight.len(), s.faces.queue.len()), (0, 0, 0));
+    assert!(s.catalog.photos().eq(photos.iter()), "no photo changed");
+    s.catalog.apply(Op::ImportStatus { import, status: ImportStatus::Forgotten }).unwrap();
+    pump_until(&mut s, 3);
+    assert_eq!(s.faces.index.len(), 3, "searched once the import is over");
+    let _ = std::fs::remove_dir_all(&d);
+}

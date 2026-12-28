@@ -127,9 +127,9 @@ fn png_claiming(w: u32, h: u32) -> Vec<u8> {
     v
 }
 
-/// Stability answers `/v2beta/...` with JSON `{"image": <b64>}`; the reply under test goes there.
-fn stability_image(bytes: Vec<u8>) -> Answer {
-    http("200 OK", "application/json", json!({"image": b64_encode(&bytes), "finish_reason": "SUCCESS"}).to_string().as_bytes())
+/// OpenAI answers `/v1/images/edits` with JSON `{"data": [{"b64_json": <b64>}]}`; the reply under test goes there.
+fn openai_image(bytes: Vec<u8>) -> Answer {
+    http("200 OK", "application/json", json!({"data": [{"b64_json": b64_encode(&bytes)}]}).to_string().as_bytes())
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn error_statuses_map_to_what_the_user_can_do() {
     for (status, body, want) in cases {
         let (st, b) = (status.to_string(), body.clone());
         let base = serve(move |_, _, _| http(&st, "application/json", &b));
-        let e = run(Provider::Stability, &base).unwrap_err();
+        let e = run(Provider::OpenAi, &base).unwrap_err();
         assert!(want(&e), "{status}: {e:?}");
         assert!(!e.to_string().is_empty());
     }
@@ -172,27 +172,27 @@ fn a_key_echoed_in_an_error_is_redacted() {
 fn replies_that_are_not_png_are_named() {
     let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0".to_vec();
     let cases: Vec<(Answer, &str)> = vec![
-        (stability_image(jpeg), "JPEG"),
-        (stability_image(b"GIF89a....".to_vec()), "not a PNG"),
-        (stability_image(Vec::new()), "not a PNG"),
-        (http("200 OK", "application/json", br#"{"image": "***not base64***"}"#), "unreadable image data"),
-        (http("200 OK", "application/json", br#"{"artifacts": []}"#), "no image"),
+        (openai_image(jpeg), "JPEG"),
+        (openai_image(b"GIF89a....".to_vec()), "not a PNG"),
+        (openai_image(Vec::new()), "not a PNG"),
+        (http("200 OK", "application/json", br#"{"data": [{"b64_json": "***not base64***"}]}"#), "unreadable image data"),
+        (http("200 OK", "application/json", br#"{"artifacts": []}"#), "no images"),
         (http("200 OK", "text/html", b"<html>maintenance</html>"), "unreadable reply"),
-        (stability_image(png_claiming(100_000, 100_000)), "100000"),
-        (stability_image(png_claiming(0, 7)), "PNG"),
-        (stability_image(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR garbage".to_vec()), "PNG"),
+        (openai_image(png_claiming(100_000, 100_000)), "100000"),
+        (openai_image(png_claiming(0, 7)), "PNG"),
+        (openai_image(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR garbage".to_vec()), "PNG"),
     ];
     for (i, (a, want)) in cases.into_iter().enumerate() {
         let a = std::sync::Mutex::new(Some(a));
         let base = serve(move |_, _, _| a.lock().unwrap().take().unwrap_or_else(|| http("500 Gone", "text/plain", b"once")));
-        let e = run(Provider::Stability, &base).unwrap_err();
+        let e = run(Provider::OpenAi, &base).unwrap_err();
         assert!(matches!(&e, GenError::Provider(m) if m.contains(want)), "case {i}: want {want:?}, got {e:?}");
     }
     // truncated real PNG
     let png = png_encode(8, 8, 3, &[90; 8 * 8 * 3]).unwrap();
     let cut = png[..png.len() / 2].to_vec();
-    let base = serve(move |_, _, _| stability_image(cut.clone()));
-    assert!(matches!(run(Provider::Stability, &base), Err(GenError::Provider(_))));
+    let base = serve(move |_, _, _| openai_image(cut.clone()));
+    assert!(matches!(run(Provider::OpenAi, &base), Err(GenError::Provider(_))));
 }
 
 /// BFL downloads its result from an address it hands back: the raw bytes there are checked too.
@@ -231,18 +231,18 @@ fn an_oversized_reply_is_refused() {
         head: format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n").into_bytes(),
         n,
     });
-    let e = run(Provider::Stability, &base).unwrap_err();
+    let e = run(Provider::OpenAi, &base).unwrap_err();
     assert!(matches!(&e, GenError::Network(m) if m.contains("MB")), "{e:?}");
     // same without a length (read to close)
     let base =
         serve(move |_, _, _| Answer::Stream { head: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".to_vec(), n });
-    assert!(matches!(run(Provider::Stability, &base), Err(GenError::Network(m)) if m.contains("MB")));
+    assert!(matches!(run(Provider::OpenAi, &base), Err(GenError::Network(m)) if m.contains("MB")));
 }
 
 #[test]
 fn a_truncated_or_silent_reply_is_a_network_error() {
-    let base = serve(|_, _, _| Answer::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{\"image\":".to_vec()));
-    assert!(matches!(run(Provider::Stability, &base), Err(GenError::Network(_))));
+    let base = serve(|_, _, _| Answer::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{\"id\":".to_vec()));
+    assert!(matches!(run(Provider::Bfl, &base), Err(GenError::Network(_))));
     // connection closes without a word
     let base = serve(|_, _, _| Answer::Raw(Vec::new()));
     assert!(matches!(run(Provider::OpenAi, &base), Err(GenError::Network(_))));

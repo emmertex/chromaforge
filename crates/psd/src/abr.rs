@@ -759,6 +759,7 @@ pub fn write_v6_folders(
     }
     let list = Value::List(presets.iter().cloned().map(Value::Descriptor).collect());
     let desc = VersionedDescriptor::new(Descriptor::new("null").with("Brsh", list));
+    desc.descriptor.check()?;
     section(&mut o, b"desc", &desc.to_bytes())?;
     if folders.iter().any(|f| !f.is_empty()) {
         section(&mut o, b"phry", &VersionedDescriptor::new(hierarchy_descriptor(folders)?).to_bytes())?;

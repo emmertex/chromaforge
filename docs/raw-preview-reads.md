@@ -9,13 +9,14 @@ Unedited raw thumbnails and loupe stand-ins read only the embedded JPEG bytes in
 3. **Sparse plan route (`lcc_raw::sparse::preview_plan`):** Used for formats with pointers outside the header (CR3 JPEG track, TIFF/IFD raws: CR2, ARW, DNG, RW2, 3FR).
    - Allocates file-length buffer, fills only planned byte ranges (other pages stay zero/untouched; memory gate still counts file size).
    - Reads `PreviewRead::adobe_rgb` for containers declaring Adobe RGB (#1440, e.g. Sony α1 8 MB JPEG in 70 MB ARW).
-   - Falls back to whole-file read (`preview_window` returns `None`) if: format unplannable (NEF/ORF/PEF probe samples; CRW/MRW/X3F scan), plan exceeds **60%** of file, EXIF orientation requires full file when JPEG lacks orientation, truncated/lying pointers, or JPEG decode fails.
+   - Falls back to whole-file read (`preview_window` returns `None`) if: format unplannable (NRW/ORF/PEF/ERF/MEF probe samples; CRW/MRW/X3F scan), plan exceeds **60%** of file, EXIF orientation requires full file when JPEG lacks orientation, truncated/lying pointers, or JPEG decode fails.
+   - **NEF:** its *header* probe reads sensor samples (masked columns), so a header plan reads it whole; a preview plan does not run that probe and reads everything but the sensor strip. On 300 Z 8 NEFs (lossless and High Efficiency): 3.9 MB read on average instead of 32–53 MB, pixels identical to the whole-file path at 192, 512, 2560 px and full size.
 4. **Smallest covering JPEG (`lcc_raw::embedded_preview_covering`):** Loupe stand-in and grid thumbnail (`embedded_preview_srgb`) pick smallest embedded JPEG with long edge ≥ requested size (fallback: largest), matching largest JPEG's aspect ratio within 1% and same component count (excludes letterboxed thumbs and ProRAW grey masks). Editing sources (`load_embedded_preview`) and camera-look fit always use largest JPEG.
 
 **Corpus benchmark (`cargo test -p lcc-raw --release --test sparse_corpus -- --nocapture`, 111 CC0 raws):**
 - 52 files take `plan` (median **7.8%**, range 0.9–27.7%: RW2 3.3%, RWL 4.1%, ARW 7.5%, CR3 8.4%, DNG 9.7%, CR2 14.3%).
 - 21 RAFs take `header` (median 4.5%).
-- 38 read whole (NEF/NRW/ORF/PEF/SRW, or plan > 60%; Adobe RGB files now take `plan` since #1440).
+- 38 read whole (NEF/NRW/ORF/PEF/SRW, or plan > 60%; Adobe RGB files now take `plan` since #1440). Measured before NEF previews took `plan`.
 - Every corpus file asserts byte-identical preview vs whole-file when skipped bytes are filled with `0x00` and `0xFF`.
 
 ## Final Grid Thumbnails from Embedded JPEG

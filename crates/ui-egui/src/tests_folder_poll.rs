@@ -9,6 +9,9 @@ use crate::state::Dialog;
 use crate::{LccApp, Services};
 
 const SETTLE: Duration = Duration::from_secs(120);
+/// How long a change notification gets to arrive once the watch runs. Where the OS sends none for the temp folder the
+/// test skips, so a long wait is a stall.
+const NOTIFY: Duration = Duration::from_secs(20);
 
 struct Scratch(std::path::PathBuf);
 
@@ -113,7 +116,7 @@ fn a_change_notification_starts_a_poll() {
         lcc_testkit::skip!(System, "the OS watches no folder here");
     }
     write_png(&dir.path("trip/b.png"), 2);
-    let found = h.step_until(SETTLE, |h| lcc_engine::folder_watch::new_in(&h.app.session, &dir.path("trip")) == Some(1));
+    let found = h.step_until(NOTIFY, |h| lcc_engine::folder_watch::new_in(&h.app.session, &dir.path("trip")) == Some(1));
     if !found {
         lcc_testkit::skip!(System, "no change notification for the temp folder here");
     }

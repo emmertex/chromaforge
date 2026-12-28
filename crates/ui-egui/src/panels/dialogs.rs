@@ -236,7 +236,7 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
     (3.0 * DIALOG_W).min(room).max(1.0)
 }
 
-/// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
+/// Help ▸ What's New: the entries not released yet and the newest releases' changelogs, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
@@ -253,6 +253,8 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::ConfirmDeleteSources { .. }
         | Dialog::SamModel { .. }
         | Dialog::LightroomCatalog { .. }
+        | Dialog::LightroomQuestion { .. }
+        | Dialog::LightroomStopped { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::GenfillConsent { .. }
         | Dialog::StopWaiting { .. }
@@ -281,7 +283,6 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::LabelNames { .. }
         | Dialog::RenamePhoto { .. }
         | Dialog::Rename { .. }
-        | Dialog::RenameKeyword { .. }
         | Dialog::RenamePerson { .. }
         | Dialog::KeywordTag { .. }
         | Dialog::KeywordSet { .. }
@@ -314,7 +315,6 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         Dialog::Import { .. }
         | Dialog::LightroomResult { .. }
         | Dialog::KeywordCategories { .. }
-        | Dialog::MergeKeywords { .. }
         | Dialog::AdvancedSearch { .. }
         | Dialog::WhatsNew
         | Dialog::SystemInfo { .. }
@@ -416,9 +416,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::Import { .. } => "Import Photos",
         Dialog::LightroomResult { capture_one: true, .. } => "Capture One Catalog Import",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
+        Dialog::LightroomQuestion { question, .. } => crate::lightroom_ask::title(question),
+        Dialog::LightroomStopped { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
-        Dialog::RenameKeyword { .. } => "Rename Keyword",
         Dialog::RenamePerson { .. } => "Rename Person",
         Dialog::KeywordTag { editing: None, .. } => "Create Keyword Tag",
         Dialog::KeywordTag { .. } => "Edit Keyword Tag",
@@ -426,7 +427,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::MoveKeyword { .. } => "Merge Keywords",
         Dialog::KeywordSet { .. } => "Edit Keyword Set",
         Dialog::KeywordCategories { .. } => "Review Keyword Categories",
-        Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
         Dialog::AllMetadata { .. } => "All Metadata",
         Dialog::SystemInfo { .. } => "System Info",
@@ -534,10 +534,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     };
     // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
-    // The two managers' lists fill the window and never widen it; each keeps the size it is given, across starts.
-    let profiles_manager = matches!(dlg, Dialog::ProfileManager { .. });
-    let presets = matches!(dlg, Dialog::PresetsManager { .. }) || profiles_manager;
-    let mut kept = if profiles_manager { app.ui.profile_manager_size } else { app.ui.presets_manager_size };
+    // The two managers' lists fill the window and never widen it; each keeps its size and place across restarts.
+    let manager = match dlg {
+        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
+        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
+        _ => None,
+    };
     let window_id = window_id(&dlg);
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
@@ -555,7 +557,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::WhatsNew => whats_new_width(screen.width()),
             Dialog::FaceModel { .. } => 460.0,
             Dialog::LightroomCatalog { .. } => 440.0,
-            Dialog::LightroomDestination { .. } => 480.0,
+            Dialog::LightroomDestination { .. } | Dialog::LightroomQuestion { .. } | Dialog::LightroomStopped { .. } => 480.0,
             Dialog::ManageEffects { .. } => 560.0,
             Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => crate::panels::presets_manager::DEFAULT_W,
             // (the preset column beside a form: its label column, then the controls)
@@ -583,9 +585,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let aside = (insets.left - insets.right) / 2.0;
     let window = if sheet {
         window.held(kind, window_id, None).sheet(width, egui::vec2(aside, -insets.bottom))
-    } else if presets {
+    } else if let Some(name) = manager {
         let opens = egui::vec2(width, (screen.height() * 0.8).min(900.0));
-        window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into()).kept(&mut kept)
+        let window = window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into());
+        window.keeps(crate::window_memory::Keeps::AcrossRestarts, name)
     } else {
         window.held(kind, window_id, width)
     };
@@ -1435,6 +1438,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                     }
                 }
+                d @ Dialog::LightroomQuestion { .. } => {
+                    if let Some(answered) = crate::lightroom_ask::body(app, ui, d) {
+                        if let Err(e) = answered {
+                            app.toast_error(ui.ctx(), e);
+                        }
+                        close = true;
+                    }
+                }
+                Dialog::LightroomStopped { summary, details, .. } => crate::lightroom_ask::stopped_body(ui, summary, details),
                 Dialog::DngValidation { summary, damaged, unverifiable } => {
                     ui.label(summary.as_str());
                     // (in a window whose height is the user's, the dialog scrolls instead)
@@ -1806,39 +1818,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let r = crate::dialog_frame::checkbox(ui, merge, crate::i18n::tr("Combine with the existing person"));
                         crate::widgets::register(ui.ctx(), "check:personMerge", r.rect);
                     }
-                }
-                Dialog::RenameKeyword { from, to } => {
-                    let n = app.caches.dialog_count(&app.session.catalog, ("renameKeyword", from.as_str()), || {
-                        app.session.catalog.photos().filter(|p| p.meta.keywords.iter().any(|k| lcc_catalog::keywords::is_under(k, from))).count()
-                    });
-                    if dialog_field(ui, "field:keywordName", to, "New name") {
-                        confirm = true;
-                    }
-                    crate::dialog_frame::note(ui,
-                        egui::RichText::new(crate::i18n::tr_format!("Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.",
-                            if n == 1 { "" } else { "s" }, from = from, n = n))
-                        .color(t.text_dim),
-                    );
-                }
-                Dialog::MergeKeywords { from, into } => {
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Replace {} with:", from.iter().map(|f| format!("“{f}”")).collect::<Vec<_>>().join(", "))).color(t.text_label));
-                    if dialog_field(ui, "field:keywordInto", into, "Keyword") {
-                        confirm = true;
-                    }
-                    let options: Vec<String> = app
-                        .caches
-                        .suggestions(&app.session.catalog, from, into, 12)
-                        .iter()
-                        .filter(|k| !from.iter().any(|f| lcc_catalog::keywords::is_under(k, f)))
-                        .cloned()
-                        .collect();
-                    ui.horizontal_wrapped(|ui| {
-                        for k in options {
-                            if ui.add(egui::Button::new(egui::RichText::new(&k).color(t.text_label)).corner_radius(10.0)).clicked() {
-                                *into = k;
-                            }
-                        }
-                    });
                 }
                 Dialog::TextPrompt { value, hint, .. } => {
                     if dialog_field(ui, "field:prompt", value, hint) {
@@ -2558,7 +2537,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             };
             // (these scroll by themselves)
-            if export || presets {
+            if export || manager.is_some() {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2590,7 +2569,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 // a model file the app cannot use has nothing to confirm, nor has a dialog that
                 // only shows something (one Close, no Cancel / OK)
                 let unusable_model = matches!(&dlg, Dialog::DenoiseModel { info, .. } | Dialog::FaceModel { info, .. } if info["kind"] == "unsupported");
-                let informational = unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. }) || only_shows(&dlg);
+                let informational = unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. } | Dialog::LightroomStopped { goes_on: None, .. }) || only_shows(&dlg);
                 let sam = &app.session.segmenter;
                 let (sam_installed, sam_running, sam_failed) = (sam.installed(), sam.download_status().running, sam.download_status().error.is_some());
                 // no download location in this build: nothing to offer but the manual install
@@ -2600,7 +2579,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none() => "Close",
-                    Dialog::LightroomResult { .. } => "Close",
+                    Dialog::LightroomResult { .. } | Dialog::LightroomStopped { .. } => "Close",
+                    Dialog::LightroomQuestion { question, .. } => crate::lightroom_ask::cancel_label(question),
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
                     _ => "Cancel",
@@ -2619,6 +2599,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         // (the dialog it opens takes this one's place)
                         return;
                     }
+                }
+                if matches!(&dlg, Dialog::LightroomStopped { goes_on: Some(_), rejected: Some(_), .. })
+                    && crate::button::Button::new("Leave Out All Such Records").widget("button:lightroomLeaveOutAll").show(ui).clicked()
+                {
+                    if let Err(e) = crate::lightroom_ask::go_on(app, &dlg, true) {
+                        app.toast_error(ui.ctx(), e);
+                    }
+                    close = true;
                 }
                 let add_label;
                 let ok = match &dlg {
@@ -2640,6 +2628,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         add_label.as_str()
                     }
                     Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
+                    Dialog::LightroomQuestion { question, command, .. } => crate::lightroom_ask::ok_label(question, command),
+                    Dialog::LightroomStopped { goes_on: Some(_), rejected: Some(_), .. } => "Leave It Out and Continue",
+                    Dialog::LightroomStopped { goes_on: Some(_), .. } => "Continue",
                     Dialog::ContactSheet { .. } => "Choose PDF…",
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
@@ -2709,9 +2700,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::PublishService { form, .. } => crate::panels::publish::dialog_ok(form),
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Republish All",
-                    Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lcc_catalog::keywords::same(from, to) => "Merge Keywords",
-                    Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
-                    Dialog::MergeKeywords { .. } => "Merge Keywords",
+                    Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenamePerson { .. } => "Rename",
                     Dialog::AutoStack { .. } => "Create Stacks",
                     Dialog::AdvancedSearch { .. } => "Search",
                     Dialog::CaptureTime { .. } => "Change Time",
@@ -2756,6 +2745,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             &dlg,
                             Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
                         )
+                            && !matches!(&dlg, Dialog::LightroomQuestion { question, counting, .. } if !crate::lightroom_ask::can_confirm(question, *counting))
                             // smart-album rules that can't mean anything wait to be fixed
                             && !matches!(&dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).is_empty())
                             // a camera profile waits for its chart photos and their corners
@@ -2872,11 +2862,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    if profiles_manager {
-        app.ui.profile_manager_size = kept;
-    } else if presets {
-        app.ui.presets_manager_size = kept;
-    }
     if let Some(w) = &shown
         && app.ui.settings.close_dialogs_outside
         && clicked_backdrop(ctx, w.response.rect, popup_was_open)
@@ -2897,7 +2882,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if confirm {
         match confirm_dialog(app, &dlg) {
             // a job that fails after the yes says why (the question itself is answered)
-            Err(e) if matches!(dlg, Dialog::PrintReview { .. } | Dialog::JobRefusal { .. }) => {
+            Err(e)
+                if matches!(
+                    dlg,
+                    Dialog::PrintReview { .. } | Dialog::JobRefusal { .. } | Dialog::LightroomQuestion { .. } | Dialog::LightroomStopped { .. }
+                ) =>
+            {
                 app.toast_error(ctx, e);
                 close = true;
             }
@@ -3734,7 +3724,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.run("photo.rename", json!({"ids": [*id], "template": template}))
         }
         Dialog::Rename { template, start, texts } => app.run("photo.rename", json!({"template": template, "start": start, "texts": texts})),
-        Dialog::RenameKeyword { from, to } => app.run("keyword.rename", json!({"from": from, "to": to})),
         Dialog::RenamePerson { from, to, merge } => app.run("faces.renamePerson", json!({"from": from, "to": to.trim(), "merge": merge})),
         Dialog::KeywordTag {
             editing,
@@ -3747,7 +3736,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             export_synonyms,
             person,
             add_to_selected,
-            reveal,
         } => {
             let mut params = json!({
                 "synonyms": synonyms.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
@@ -3774,11 +3762,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                     *params.field_mut("name") = json!(name);
                     *params.field_mut("parent") = if *inside { json!(parent) } else { serde_json::Value::Null };
                     *params.field_mut("addToSelected") = json!(add_to_selected);
-                    let r = app.run("keyword.create", params);
-                    if *reveal && let Ok(made) = &r {
-                        app.ui.reveal_keyword = made["keyword"].as_str().map(str::to_string);
-                    }
-                    r
+                    app.run("keyword.create", params)
                 }
             }
         }
@@ -3840,7 +3824,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             r
         }
-        Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
         Dialog::AutoStack { gap, top } => app.run("stack.auto", json!({"gap": gap, "top": top})),
         Dialog::AdvancedSearch { search } => {
             // a half-typed number or an unsupported condition keeps the panel open on the problem
@@ -3860,6 +3843,8 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             app.run(&command, params)
         }
+        d @ Dialog::LightroomQuestion { .. } => crate::lightroom_ask::confirm(app, d),
+        d @ Dialog::LightroomStopped { .. } => crate::lightroom_ask::go_on(app, d, false),
         Dialog::PrintReview { review } => {
             let Some((command, mut params)) = app.pending_job.take() else { return Ok(serde_json::Value::Null) };
             if let Some(o) = params.as_object_mut() {
@@ -6556,6 +6541,10 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         | Dialog::StopWaiting { .. }
         | Dialog::VignettingCreateAnyway { .. }
         | Dialog::VignettingReplace { .. } => ConfirmStyle::Plain,
+        // (taking an import back removes photos)
+        Dialog::LightroomQuestion { question, .. } if matches!(**question, lcc_engine::import_question::ImportQuestion::Discard { .. }) => {
+            ConfirmStyle::Plain
+        }
         Dialog::FaceMaintenance { mode, .. } if mode == "reset" => ConfirmStyle::Plain,
         _ if only_shows(dlg) => ConfirmStyle::Plain,
         _ => ConfirmStyle::Primary,
