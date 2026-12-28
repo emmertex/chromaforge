@@ -133,7 +133,7 @@ pub fn to_pdf(
     let mut pdf = lcc_pdf::Document::new();
     pdf.metadata = opt.metadata.clone();
     pdf.output_intent = opt.output_intent.clone();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = settings.caption_warning(doc).into_iter().collect();
     let mut images: HashMap<(String, usize, u8), (lcc_pdf::ImageId, usize, usize)> = HashMap::new();
     let mut deep_sizes: HashMap<String, Option<usize>> = HashMap::new();
     let mut shallow: HashSet<String> = HashSet::new();
@@ -398,6 +398,7 @@ pub fn to_jpeg_icc(
     let doc = converted.as_ref().unwrap_or(doc);
     let n = doc.pages.len();
     let mut out = Output { pages: n, ..Output::default() };
+    out.warnings.extend(settings.caption_warning(doc));
     if settings.job.color.bit16 {
         out.warnings.push("JPEG output is 8-bit; 16-bit output needs PDF".into());
     }

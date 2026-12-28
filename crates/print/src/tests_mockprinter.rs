@@ -398,19 +398,34 @@ fn the_page_size_is_sent_as_the_printers_paper() {
 }
 
 #[test]
-fn crop_marks_are_warned_about_where_they_cannot_print_at_size() {
+fn a_printer_is_sent_crop_marks_and_a_file_in_jpeg_says_it_has_none() {
     let (mut s, _) = two_pages();
     s.options.crop_marks = true;
     let doc = s.build(&["a".to_string()]).unwrap();
-    let warned = |formats: &'static [&'static str], what: &str| {
+    for formats in [&["application/pdf"][..], &["image/jpeg"][..]] {
+        let formats: &'static [&'static str] = if formats[0] == "application/pdf" { &["application/pdf"] } else { &["image/jpeg"] };
         let sent = send(&plain(formats).uri, &s, &doc, &send_opts()).unwrap();
-        sent.warnings.iter().any(|w| w.contains(what))
-    };
-    assert!(warned(&["application/pdf"], "scale it down"));
-    assert!(warned(&["image/jpeg"], "PDF files only"));
+        assert!(!sent.warnings.iter().any(|w| w.contains("crop marks")), "{formats:?}: {:?}", sent.warnings);
+    }
     let out = crate::output::to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap();
     assert!(out.warnings.iter().any(|w| w.contains("crop marks")), "{:?}", out.warnings);
     s.options.crop_marks = false;
     let out = crate::output::to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// The page a printer gets with Crop Marks on is the paper's size, so nothing shrinks it to fit.
+#[test]
+fn a_printer_gets_a_paper_sized_page_with_crop_marks_on() {
+    use crate::testprinter::{TestPrinter, TestPrinterConfig};
+    let printer = TestPrinter::start(TestPrinterConfig::default()).unwrap();
+    let mut s = crate::PrintSettings::default();
+    s.options.crop_marks = true;
+    let doc = s.build(&["a".to_string()]).unwrap();
+    send(printer.uri(), &s, &doc, &send_opts()).unwrap();
+    let pdf = lopdf::Document::load_mem(&printer.jobs().last().unwrap().document).unwrap();
+    let page = *pdf.get_pages().get(&1).unwrap();
+    let page = pdf.get_object(page).unwrap().as_dict().unwrap();
+    let media: Vec<f32> = page.get(b"MediaBox").unwrap().as_array().unwrap().iter().map(|v| v.as_float().unwrap()).collect();
+    assert_eq!(media, [0.0, 0.0, 612.0, 792.0]);
 }

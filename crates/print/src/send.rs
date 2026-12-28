@@ -198,15 +198,14 @@ pub fn send_to_printer(
         return send_to_system_printer(uri, doc, settings, photos, text, opt, None, progress);
     }
     ipp::IppUri::parse(uri)?;
+    doc.validate()?;
+    let (settings, doc, mut warnings) = settings.for_paper(doc, photos);
+    let (settings, doc) = (&settings, &doc);
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
-    let mut warnings = Vec::new();
     let info = ask(uri, &[], &mut warnings)?;
     let (format, files, pages) = if takes(info.as_ref(), "application/pdf") {
         let out = to_pdf(doc, settings, photos, text, &opt.pdf, progress)?;
         warnings.extend(out.warnings);
-        if settings.page_crop_marks() || doc.page.bleed > 0.0 {
-            warnings.push("crop marks and bleed make the page larger than the paper, so the printer may scale it down".into());
-        }
         ("application/pdf", out.files, out.pages)
     } else if takes(info.as_ref(), "image/jpeg") {
         let out = to_jpeg_icc(doc, settings, photos, text, opt.pdf.photo_profile.as_deref().map(Vec::as_slice), progress)?;
@@ -301,6 +300,9 @@ pub fn send_to_system_printer(
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Sent> {
     doc.validate()?;
+    let (settings, doc, mut warnings) = settings.for_paper(doc, photos);
+    let (settings, doc) = (&settings, &doc);
+    warnings.extend(settings.caption_warning(doc));
     let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let pages = doc.pages.len();
     let mm = 25.4 / PT_PER_INCH;
@@ -312,10 +314,6 @@ pub fn send_to_system_printer(
         paper_mm: [doc.page.size.w * mm, doc.page.size.h * mm],
         output,
     };
-    let mut warnings = Vec::new();
-    if settings.page_crop_marks() {
-        warnings.push("crop marks are drawn in PDF files only".into());
-    }
     if settings.job.color.bit16 {
         warnings.push("the Windows print spooler takes 8-bit pages; 16-bit output needs PDF".into());
     }
