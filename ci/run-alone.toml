@@ -14,7 +14,7 @@ review = "2027-03-28"
 
 [[test]]
 name = "lcc-ui-egui::tests_fix_right::the_two_looks_special_sections_do_the_same_things"
-reason = "failed in full runs, passed alone: the new layout's Find Dust click runs no command"
+reason = "fails now and then in full runs, on plain staging too: the new layout's Find Dust click runs no command"
 review = "2027-03-28"
 
 [[test]]
