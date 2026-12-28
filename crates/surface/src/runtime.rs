@@ -154,16 +154,27 @@ pub const HOLD_TO_RUN: &[&str] = &[
     "photo.deletePermanently",
     "photo.deleteFromDisk",
     "photo.removeFromCatalog",
+    "library.removeFolder",
+    "library.startOverImport",
     "library.deleteRejected",
     "library.emptyRecentlyDeleted",
     "history.clear",
     "mask.deleteAll",
     "develop.reset",
+    "album.delete",
+    "keyword.delete",
     "version.delete",
     "preset.delete",
     "preset.deleteMany",
     "preset.deleteGroup",
 ];
+
+/// Whether the key bound to `command` with `params` has to be held: the [`HOLD_TO_RUN`] commands, and a folder
+/// synchronize asked to take the missing photos out of the library.
+fn needs_hold(command: &str, params: &Value) -> bool {
+    HOLD_TO_RUN.contains(&command)
+        || (command == "folder.synchronize" && !matches!(params.get("removeMissing"), None | Some(Value::Null | Value::Bool(false))))
+}
 
 /// How long a destructive key must be held (ms).
 pub const HOLD_MS: f64 = 700.0;
@@ -667,7 +678,7 @@ impl Runtime {
         match b {
             Binding::Modifier { .. } => Vec::new(),
             Binding::Command { command, .. } if MOMENTARY.contains(&command.as_str()) => Vec::new(),
-            Binding::Command { command, .. } if HOLD_TO_RUN.contains(&command.as_str()) => {
+            Binding::Command { command, params } if needs_hold(command, params) => {
                 let notice = Notice::HoldKey(b.clone());
                 let text = notice.text();
                 self.show(Shown::Notice(notice), now_ms);
@@ -794,7 +805,7 @@ impl Runtime {
                 out.push(Effect::Changed { notice: None });
                 out
             }
-            Binding::Command { command, .. } if HOLD_TO_RUN.contains(&command.as_str()) && control != "command" => {
+            Binding::Command { command, params } if needs_hold(command, params) && control != "command" => {
                 // destructive: armed now, run by flush once held long enough
                 self.armed = Some((control.to_string(), b.clone(), now_ms));
                 Vec::new()
@@ -1561,6 +1572,10 @@ mod tests {
         for command in [
             "photo.removeFromCatalog",
             "photo.deleteFromDisk",
+            "library.removeFolder",
+            "library.startOverImport",
+            "album.delete",
+            "keyword.delete",
             "library.deleteRejected",
             "library.emptyRecentlyDeleted",
             "preset.deleteMany",
@@ -1571,6 +1586,25 @@ mod tests {
             let mut r = Runtime::new(s);
             assert!(r.input(press("key.8"), 0.0).is_empty(), "{command} ran on a plain press");
             assert!(r.arming(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_folder_synchronize_needs_the_key_held_only_when_it_removes_photos() {
+        use serde_json::json;
+        let run = |params: serde_json::Value| {
+            let mut s = settings();
+            s.profiles[0].base.insert("key.8".into(), Binding::command_with("folder.synchronize", params));
+            let mut r = Runtime::new(s);
+            let effects = r.input(press("key.8"), 0.0);
+            (effects.iter().any(|e| matches!(e, Effect::Command { .. })), r.arming())
+        };
+        // (a value that isn't a flag is held too: nothing destructive is ever one press away)
+        for params in [json!({"path": "/p", "removeMissing": true}), json!({"path": "/p", "removeMissing": "true"})] {
+            assert_eq!(run(params.clone()), (false, true), "{params}");
+        }
+        for params in [json!({"path": "/p"}), json!({"path": "/p", "removeMissing": false}), json!({"path": "/p", "removeMissing": null})] {
+            assert_eq!(run(params.clone()), (true, false), "{params}");
         }
     }
 
