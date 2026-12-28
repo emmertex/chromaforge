@@ -23,11 +23,7 @@ impl Entry {
         self.name.split_once("::").map_or("", |(_, t)| t)
     }
     pub fn filter(&self) -> String {
-        let bin = match &self.binary {
-            Some(b) => format!("{}::{b}", self.package()),
-            None => self.package().to_string(),
-        };
-        format!("(binary_id(={bin}) & test(={}))", self.test_path())
+        nextest_filter(self.package(), self.binary.as_deref(), self.test_path())
     }
     pub fn issue_link(&self) -> String {
         match (self.issue.strip_prefix('#'), std::env::var("GITHUB_REPOSITORY")) {
@@ -151,6 +147,28 @@ pub fn gating_filter(active: &[&Entry]) -> Option<String> {
     Some(format!("not ({})", any.join(" | ")))
 }
 
+/// The nextest filter for one test of `package`; `binary` is its integration test's target.
+pub(crate) fn nextest_filter(package: &str, binary: Option<&str>, test: &str) -> String {
+    let bin = binary.map_or_else(|| package.to_owned(), |b| format!("{package}::{b}"));
+    format!("(binary_id(={bin}) & test(={test}))")
+}
+
+/// The nextest filters of a run under the quarantine and the run-alone list: the tests that run together (`None`:
+/// all of them), then those that run one at a time (`None`: there are none).
+pub(crate) fn lanes(active: &[&Entry], alone: &[String]) -> (Option<String>, Option<String>) {
+    let quarantined: Vec<String> = active.iter().map(|e| e.filter()).collect();
+    let apart: Vec<&str> = quarantined.iter().chain(alone).map(String::as_str).collect();
+    let together = (!apart.is_empty()).then(|| format!("not ({})", apart.join(" | ")));
+    let one_at_a_time = (!alone.is_empty()).then(|| {
+        let listed = format!("({})", alone.join(" | "));
+        match gating_filter(active) {
+            Some(not_quarantined) => format!("{listed} & {not_quarantined}"),
+            None => listed,
+        }
+    });
+    (together, one_at_a_time)
+}
+
 pub(crate) fn civil(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -200,10 +218,11 @@ pub fn nextest_installed() -> bool {
 pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
     let entries = load(root)?;
     if !nextest_installed() {
-        eprintln!("quarantine: cargo-nextest is not installed; running plain `cargo test --workspace` (no retries, nothing excluded)");
+        eprintln!("quarantine: cargo-nextest is not installed; running the test programs and doctests (no retries, nothing excluded)");
+        crate::test_workspace(root, &crate::ci_report::skip_log(root, "test"))?;
         let mut c = crate::cargo();
-        c.args(["test", "--workspace"]);
-        return crate::run(c, "cargo test --workspace");
+        c.args(["test", "--workspace", "--doc"]);
+        return crate::run(c, "cargo test --workspace --doc");
     }
     let today = today();
     let (active, expired) = split(&entries, platform, &today);
@@ -213,17 +232,24 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
             &format!("{} expired on {} and gates CI again; fix it or renew the entry ({})", e.name, e.until, e.issue_link()),
         );
     }
+    let listed: Vec<String> = crate::run_alone::load(root)?.iter().map(crate::run_alone::Entry::filter).collect();
+    let (together, alone) = lanes(&active, &listed);
     let mut c = crate::cargo();
     c.args(["nextest", "run", "--workspace", "--profile", "ci"]);
-    let filter = gating_filter(&active);
-    if let Some(f) = &filter {
+    if let Some(f) = &together {
         c.args(["-E", f]);
     }
-    let what = match &filter {
+    let what = match &together {
         Some(f) => format!("cargo nextest run --workspace --profile ci -E '{f}'"),
         None => "cargo nextest run --workspace --profile ci".to_string(),
     };
     let gating = crate::run(c, &what);
+    // the run-alone list (ci/run-alone.toml): one test at a time, and still gating
+    let gating_alone = alone.map_or(Ok(()), |f| {
+        let mut c = crate::cargo();
+        c.args(["nextest", "run", "--workspace", "--profile", "ci", "--test-threads", "1", "--no-tests", "warn", "-E", &f]);
+        crate::run(c, &format!("cargo nextest run --workspace --profile ci --test-threads 1 -E '{f}'"))
+    });
     let mut c = crate::cargo();
     c.args(["test", "--workspace", "--doc"]);
     let doc = crate::run(c, "cargo test --workspace --doc");
@@ -238,6 +264,7 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
         }
     }
     gating?;
+    gating_alone?;
     doc
 }
 

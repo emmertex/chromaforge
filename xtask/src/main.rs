@@ -270,34 +270,37 @@ pub fn cargo() -> Command {
     // tests run. Scope these overridable defaults to CI, including parity/WASM
     // subprocesses, without changing ordinary developer builds or GPU coverage.
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
-        static JOBS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
-        let (build, threads) = JOBS.get_or_init(|| {
+        static JOBS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let jobs = JOBS.get_or_init(|| {
             let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            let jobs = ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get()));
-            // More test threads barely shorten CI (a few heavy tests dominate) but make the
-            // wall-clock frame-budget tests flaky on a loaded machine.
-            (jobs.to_string(), jobs.min(4).to_string())
+            ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())).to_string()
         });
+        // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
+        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-            ("CARGO_BUILD_JOBS", build.as_str()),
-            ("RUST_TEST_THREADS", threads.as_str()),
-            ("NEXTEST_TEST_THREADS", threads.as_str()),
+            ("CARGO_BUILD_JOBS", jobs.as_str()),
+            ("RUST_TEST_THREADS", jobs.as_str()),
+            ("NEXTEST_TEST_THREADS", jobs.as_str()),
         ] {
             if std::env::var_os(key).is_none() {
                 c.env(key, value);
             }
         }
     }
-    // Test runs keep generated demo scenes on disk (crates/engine/src/scene_disk.rs), so
-    // integration tests and the CLI processes they start reuse them too, not only unit tests.
+    keep_demo_scenes(&mut c);
+    c
+}
+
+/// Test runs keep generated demo scenes on disk (crates/engine/src/scene_disk.rs), so
+/// integration tests and the CLI processes they start reuse them too, not only unit tests.
+fn keep_demo_scenes(c: &mut Command) {
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine" | "sil")) {
         let key = env_name("DEMO_SCENE_CACHE");
         if std::env::var_os(&key).is_none() {
             c.env(key, dist::target_dir(&root()).join("tmp").join("demo-scenes"));
         }
     }
-    c
 }
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -496,6 +499,7 @@ fn test_selected(
         let command = || {
             let mut c = Command::new(exe);
             c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
+            keep_demo_scenes(&mut c);
             c
         };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -523,6 +527,12 @@ fn test_selected(
     }
     report_flaky(root, skip_log, &today, &flaky);
     if failed.is_empty() { Ok(ids_binary) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+}
+
+/// Every test program of the workspace, through the run-alone lane (doctests are apart).
+pub(crate) fn test_workspace(root: &Path, skip_log: &Path) -> Result<(), String> {
+    let packages = ci_quick::workspace_deps(&metadata()?).into_iter().map(|(name, _)| name).collect();
+    test_selected(root, &packages, skip_log, false).map(drop)
 }
 
 /// Say which tests passed only when run alone, count a strike against each, and keep their names for the report.
@@ -982,11 +992,11 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
                     return Ok(());
                 }
                 // on CI (`CI=true`): cargo-nextest with retries and the quarantine (ci/quarantine.toml);
-                // locally: strict `cargo test` unless `XTASK_NEXTEST=1` asks for the CI run
+                // locally: every test program, strict, unless `XTASK_NEXTEST=1` asks for the CI run
                 if std::env::var("CI").is_ok_and(|v| v == "true") || std::env::var_os("XTASK_NEXTEST").is_some() {
                     return quarantine::ci_test(&root, quarantine::host_platform());
                 }
-                test(tests(&with_test_targets(&["--workspace"])), "test")?;
+                test_workspace(&root, &ci_report::skip_log(&root, "test"))?;
                 test(doctests(), "test")
             }),
         ),

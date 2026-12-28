@@ -1,6 +1,7 @@
-# Run alone: tests the local gate (`cargo xtask ci --quick`, `affected-tests`) keeps out of the many-threaded run and
-# runs one at a time afterwards, each in its own process (docs/ci.md → Run alone). They still gate: failing alone fails the step.
-# The gate says when a test has earned an entry: it failed with the others and passed alone, twice.
+# Run alone, the flake queue: tests the gate, local and CI, keeps out of the many-threaded run and runs one at a time
+# afterwards, each in its own process (docs/ci.md → Run alone). They still gate: failing alone fails the step.
+# A test that turns flaky under load belongs here (or wants fixing); the thread count is not lowered for it.
+# The local gate says when a test has earned an entry: it failed with the others and passed alone, twice.
 #
 # name    = "<package>::<test path>"  (unit tests of the library)
 # binary  = "<test target>"           (integration tests only)
