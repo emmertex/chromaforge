@@ -307,7 +307,7 @@ fn keep_demo_scenes(c: &mut Command) {
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
 /// about 1.5 GB, so this leaves about half the available RAM to spare. Counting available rather
 /// than installed RAM keeps a busy machine (browsers, VMs, editors) from being overcommitted.
-/// Test threads are this, capped at 4.
+/// Test threads are this too.
 fn ci_jobs(available_mb: Option<u64>, cpus: usize) -> usize {
     available_mb.map_or(4, |mb| usize::try_from(mb / 1536).unwrap_or(usize::MAX)).clamp(1, cpus.max(1))
 }

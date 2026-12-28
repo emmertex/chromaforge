@@ -491,7 +491,7 @@ mod tests {
         )
         .unwrap();
         let listed: Vec<String> = entries.iter().map(Entry::filter).collect();
-        assert_eq!(listed, ["(binary_id(=lcc-a) & test(=m::t))", "(binary_id(=lcc-a::it) & test(=u))"]);
+        assert_eq!(listed, ["(binary_id(=lcc-a) & test(=m::t))", r"(binary_id(/^lcc-a::((bin|example|bench)\/)?it$/) & test(=u))"]);
         assert_eq!(crate::quarantine::lanes(&[], &[]), (None, None));
         let (together, alone) = crate::quarantine::lanes(&[], &listed);
         assert_eq!(together.unwrap(), format!("not ({} | {})", listed[0], listed[1]));

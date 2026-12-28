@@ -147,10 +147,11 @@ pub fn gating_filter(active: &[&Entry]) -> Option<String> {
     Some(format!("not ({})", any.join(" | ")))
 }
 
-/// The nextest filter for one test of `package`; `binary` is its integration test's target.
+/// The nextest filter for one test of `package`; `binary` is its target when that isn't the library.
 pub(crate) fn nextest_filter(package: &str, binary: Option<&str>, test: &str) -> String {
-    let bin = binary.map_or_else(|| package.to_owned(), |b| format!("{package}::{b}"));
-    format!("(binary_id(={bin}) & test(={test}))")
+    // nextest calls an integration test `package::name`, and a bin, example or bench `package::kind/name`
+    let id = binary.map_or_else(|| format!("={package}"), |b| format!("/^{package}::((bin|example|bench)\\/)?{b}$/"));
+    format!("(binary_id({id}) & test(={test}))")
 }
 
 /// The nextest filters of a run under the quarantine and the run-alone list: the tests that run together (`None`:
@@ -312,7 +313,10 @@ reason = "timing"
         let e = parse(GOOD).unwrap();
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].filter(), "(binary_id(=lcc-ui-egui) & test(=tests_dialog_fit::export_dialog_is_unchanged_in_a_tall_window))");
-        assert_eq!(e[1].filter(), "(binary_id(=lcc-ui-egui::plugin_worker) & test(=export_hooks_run_off_the_ui_thread_with_an_activity_row))");
+        assert_eq!(
+            e[1].filter(),
+            r"(binary_id(/^lcc-ui-egui::((bin|example|bench)\/)?plugin_worker$/) & test(=export_hooks_run_off_the_ui_thread_with_an_activity_row))"
+        );
     }
 
     #[test]
