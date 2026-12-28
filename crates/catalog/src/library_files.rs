@@ -428,6 +428,7 @@ pub const APP_FILES: &[LibraryFile] = &[
     left("immich", Class::Bulky, true, "the Immich accounts' cache"),
     left("logs", Class::Transient, true, "the log files"),
     left("window-init.marker", Class::Transient, false, "a marker that a window opened, to notice a graphics failure"),
+    left("window-hung", Class::Transient, false, "which graphics backends hung or died while a window was starting"),
     left("window-lost", Class::Transient, false, "which graphics backend a window lost its device with"),
     left("window-renderer-2", Class::Transient, false, "the graphics backend chosen for the window"),
     left("gpu-init.marker", Class::Transient, false, "a marker that the graphics card was being set up, to notice a failure"),
