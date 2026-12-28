@@ -30,6 +30,8 @@ Not carried over from the old dialog: Auto Layout (Picture Package packing cover
 
 Stores user templates, active print settings/template, chosen printer URI, CUPS server, `trustedCertificates`, `trustOnFirstUse`. Updated on `printui.*` commands or panel slider/control release. Damaged file is logged and ignored (resets to default template).
 
+`printui.set {settings}` merges a partial settings object (`PrintSettings::patched`) and refuses a key the settings don't have, `page.background` set to something other than `options.background` (which replaces it), and a JPEG quality outside 1–100. Saved files are read leniently (`from_json`), as before.
+
 ## IPP Discovery, Media & Driver Options
 
 - `printui.media {uri}` queries IPP `Get-Printer-Attributes`:

@@ -3,6 +3,7 @@
 use lcc_layout::grid::Grid;
 use lcc_layout::{Align, Cell, CellKind, Color, CreationKind, Document, Fit, Insets, Page, PageLayout, Rect, Size, Stroke, TextCell, TextStyle};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{PrintError, Result};
 
@@ -409,6 +410,28 @@ impl PrintSettings {
         Ok(p)
     }
 
+    /// These settings with `patch` (part of a settings object) merged in, validated: what a command that sets
+    /// some of them does. Unlike [`Self::from_json`], which reads saved files leniently, a key the settings don't
+    /// have is an error, and so is a change that would have no effect.
+    pub fn patched(&self, patch: &Value) -> Result<PrintSettings> {
+        let invalid = |e: serde_json::Error| PrintError::Invalid(e.to_string());
+        let mut merged = serde_json::to_value(self).map_err(invalid)?;
+        merge(&mut merged, patch);
+        let next = PrintSettings::from_json(&merged.to_string())?;
+        if let Some(key) = unknown_key(patch, &serde_json::to_value(&next).map_err(invalid)?, "") {
+            return Err(PrintError::Invalid(format!("there is no print setting {key}")));
+        }
+        // the page's own colour is replaced by the option's when the pages are built
+        if next.page.background != self.page.background && next.page.background != next.options.background {
+            return Err(PrintError::Invalid("the page colour is set with options.background, not page.background".into()));
+        }
+        let quality = next.job.jpeg_quality;
+        if quality != self.job.jpeg_quality && !(1..=100).contains(&quality) {
+            return Err(PrintError::Invalid("JPEG quality must be 1–100".into()));
+        }
+        Ok(next)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.page.validate()?;
         let j = &self.job;
@@ -589,21 +612,9 @@ impl PrintSettings {
         self.page_count(photos.len())?;
         let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
         let templates = self.templates()?;
-        let mut pages: Vec<PageLayout> = match &self.layout {
-            LayoutStyle::PicturePackage(_) if !photos.is_empty() => {
-                let mut pages = Vec::new();
-                for photo in photos {
-                    for p in &templates {
-                        let mut p = p.clone();
-                        p.cells.iter_mut().filter_map(Cell::as_photo_mut).for_each(|c| c.photo = Some(photo.clone()));
-                        pages.push(p);
-                    }
-                }
-                pages
-            }
-            LayoutStyle::PicturePackage(_) => templates,
-            _ => fill(&templates, photos, self.image.repeat_one)?,
-        };
+        // a picture package is pages of one photo each
+        let repeat_one = self.image.repeat_one || matches!(self.layout, LayoutStyle::PicturePackage(_));
+        let mut pages = fill(&templates, photos, repeat_one)?;
         for p in &mut pages {
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut) {
                 if !matches!(self.layout, LayoutStyle::CustomPackage { .. }) {
@@ -667,13 +678,16 @@ impl PrintSettings {
         let m = self.page.margins;
         // footer: inside the bottom margin when there is room, else just inside the content
         let fy = if m.bottom >= line { self.page.size.h - m.bottom + (m.bottom - line) / 2.0 } else { content.bottom() - line };
+        // page numbers have the right end of the footer to themselves when the page info shares it
+        let numbers = if o.page_info && o.page_numbers { (o.font_size * 12.0).min(content.w / 2.0) } else { content.w };
         if o.page_info {
             let info = format!("{} · page {{Page}}", self.info_line());
-            p.cells.push(Cell::text(Rect::new(content.x, fy, content.w, line), info, style.clone()));
+            let w = if o.page_numbers { content.w - numbers } else { content.w };
+            p.cells.push(Cell::text(Rect::new(content.x, fy, w, line), info, style.clone()));
         }
         if o.page_numbers {
             p.cells.push(Cell::text(
-                Rect::new(content.x, fy, content.w, line),
+                Rect::new(content.x + content.w - numbers, fy, numbers, line),
                 "Page {Page} of {Pages}",
                 TextStyle { align: Align::Right, ..style.clone() },
             ));
@@ -795,6 +809,49 @@ pub fn builtin_templates() -> Vec<(String, PrintSettings)> {
 
 fn package_cells(inches: &[(f32, f32)]) -> Vec<Size> {
     inches.iter().map(|&(w, h)| inch(w, h)).collect()
+}
+
+/// `b` over `a`: objects key by key, anything else replaced.
+fn merge(a: &mut Value, b: &Value) {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                match a.get_mut(k) {
+                    Some(x) if x.is_object() && v.is_object() => merge(x, v),
+                    _ => {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+/// The first key of `patch` that the settings read from it (`kept`) don't have.
+fn unknown_key(patch: &Value, kept: &Value, at: &str) -> Option<String> {
+    match (patch, kept) {
+        (Value::Object(p), Value::Object(k)) => p.iter().find_map(|(key, v)| {
+            let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
+            match k.get(key) {
+                Some(kv) => unknown_key(v, kv, &path),
+                // a setting left out when it says nothing is no unknown one
+                None => (!says_nothing(v)).then_some(path),
+            }
+        }),
+        (Value::Array(p), Value::Array(k)) => p.iter().zip(k).enumerate().find_map(|(i, (v, kv))| unknown_key(v, kv, &format!("{at}[{i}]"))),
+        _ => None,
+    }
+}
+
+/// A value that a setting left out stands for.
+fn says_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(says_nothing),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1325,5 +1382,91 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused up front: {:?}", start.elapsed());
         // 40 × 50 is the limit too: a page of them still repeats a photo per page
         assert_eq!(grid(40, 50, true).build(&ids(3)).unwrap().pages.len(), 3);
+    }
+
+    /// A command that sets print settings says what it can't set; a saved file with the same keys still loads.
+    #[test]
+    fn a_patch_with_a_setting_that_does_not_exist_is_refused() {
+        use serde_json::json;
+        let base = PrintSettings::default();
+        let dpi = base.patched(&json!({"job": {"dpi": 300}, "page": {"size": {"w": 500}}})).unwrap();
+        assert_eq!((dpi.job.dpi, dpi.page.size.w, dpi.page.size.h), (300.0, 500.0, base.page.size.h), "merged key by key");
+        for (patch, key) in [
+            (json!({"job": {"ppi": 300}}), "job.ppi"),
+            (json!({"copys": 2}), "copys"),
+            (json!({"job": {"color": {"sixteenBit": true}}}), "job.color.sixteenBit"),
+            (json!({"layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}), "layout.singleImage"),
+        ] {
+            let e = base.patched(&patch).unwrap_err().to_string();
+            assert!(e.contains(key), "{patch}: {e}");
+        }
+        // a whole settings object, and a value that stands for "left out", are fine
+        let whole = serde_json::to_value(&dpi).unwrap();
+        assert_eq!(base.patched(&whole).unwrap(), dpi);
+        assert!(base.patched(&json!({"job": {"driver": {"mediaType": null}}})).is_ok());
+        let grid = base.patched(&json!({"layout": {"style": "singleImage", "grid": {"rows": 2, "cols": 3}}})).unwrap();
+        assert!(matches!(grid.layout, LayoutStyle::SingleImage { ref grid } if grid.cols == 3));
+        assert!(PrintSettings::from_json(r#"{"job":{"ppi":300},"copys":2}"#).is_ok(), "saved files load as before");
+    }
+
+    #[test]
+    fn a_patch_that_would_do_nothing_is_refused() {
+        use serde_json::json;
+        let base = PrintSettings::default();
+        let e = base.patched(&json!({"page": {"background": [0, 0, 0, 255]}})).unwrap_err().to_string();
+        assert!(e.contains("options.background"), "{e}");
+        assert!(base.patched(&json!({"page": {"background": [0, 0, 0, 255]}, "options": {"background": [0, 0, 0, 255]}})).is_ok());
+        // settings that already hold two colours (an import) can be given back as they are
+        let mut imported = base.clone();
+        imported.options.background = [10, 10, 10, 255];
+        assert_eq!(imported.patched(&serde_json::to_value(&imported).unwrap()).unwrap(), imported);
+        for (quality, ok) in [(0, false), (1, true), (100, true), (101, false), (255, false)] {
+            assert_eq!(base.patched(&json!({"job": {"jpegQuality": quality}})).is_ok(), ok, "{quality}");
+        }
+    }
+
+    /// The printer's margins are for paper fed portrait, so a landscape page turns them.
+    #[test]
+    fn printer_margins_turn_with_the_page_and_never_shrink_a_margin() {
+        let fitted = |size: Size, printer: [f32; 4]| {
+            let mut s = PrintSettings::default();
+            s.page.size = size;
+            s.page.margins = Insets::all(0.0);
+            s.fit_printer_margins(printer);
+            let m = s.page.margins;
+            [m.top, m.right, m.bottom, m.left]
+        };
+        let printer = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(fitted(Size::new(400.0, 600.0), printer), [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(fitted(Size::new(600.0, 400.0), printer), [20.0, 30.0, 40.0, 10.0]);
+        assert_eq!(fitted(Size::new(500.0, 500.0), printer), printer, "a square page is portrait");
+        // at most a quarter of the short side; nothing that isn't a positive number
+        assert_eq!(fitted(Size::new(100.0, 600.0), [24.9, 25.0, 25.1, 900.0]), [24.9, 25.0, 25.0, 25.0]);
+        assert_eq!(fitted(Size::new(400.0, 600.0), [-5.0, f32::NAN, f32::INFINITY, 0.0]), [0.0; 4]);
+        let mut s = PrintSettings::default();
+        s.fit_printer_margins([10.0, 50.0, 36.0, 0.0]);
+        let m = s.page.margins;
+        assert_eq!([m.top, m.right, m.bottom, m.left], [36.0, 50.0, 36.0, 36.0]);
+    }
+
+    #[test]
+    fn a_long_page_info_keeps_off_the_page_number() {
+        let footer = |info: bool, numbers: bool| {
+            let mut s = PrintSettings::default();
+            s.options.page_info = info;
+            s.options.page_numbers = numbers;
+            let doc = s.build(&["a".to_string()]).unwrap();
+            let content = s.page.content();
+            let rects: Vec<Rect> = doc.pages[0].cells.iter().filter(|c| matches!(c.kind, CellKind::Text(_))).map(|c| c.rect).collect();
+            (content, rects)
+        };
+        let (content, both) = footer(true, true);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].x, content.x);
+        assert!((both[0].x + both[0].w - both[1].x).abs() < 0.01 && both[1].w > 0.0 && both[0].w > 0.0, "{both:?}");
+        assert!((both[1].x + both[1].w - content.right()).abs() < 0.01);
+        for (content, alone) in [footer(true, false), footer(false, true)] {
+            assert_eq!((alone.len(), alone[0].x, alone[0].w), (1, content.x, content.w));
+        }
     }
 }

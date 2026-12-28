@@ -347,22 +347,6 @@ fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
     Ok((doc, ids))
 }
 
-fn merge(a: &mut Value, b: &Value) {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (k, v) in b {
-                match a.get_mut(k) {
-                    Some(x) if x.is_object() && v.is_object() => merge(x, v),
-                    _ => {
-                        a.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (a, b) => *a = b.clone(),
-    }
-}
-
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -807,10 +791,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "printui.set" => {
             let patch = p.get("settings").unwrap_or(p);
-            let mut cur = serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?;
-            merge(&mut cur, patch);
-            let s = PrintSettings::from_json(&cur.to_string()).map_err(|e| e.to_string())?;
-            app.print.settings = s;
+            app.print.settings = app.print.settings.patched(patch).map_err(|e| e.to_string())?;
         }
         "printui.pageSetup" => {
             let cur = app.print.settings.page.size;
@@ -982,7 +963,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     None => Ok(None),
                     Some(Value::Null) => Ok(Some(None)),
                     Some(Value::String(v)) if v.trim().is_empty() => Ok(Some(None)),
-                    Some(Value::String(v)) if v.len() <= 255 && v.chars().all(|c| c.is_ascii_graphic()) => Ok(Some(Some(v.clone()))),
+                    Some(Value::String(v)) if lcc_print::ipp::is_keyword(v) => Ok(Some(Some(v.clone()))),
                     Some(_) => Err(format!("{k} must be a printer keyword (no spaces) or null")),
                 }
             };
@@ -1007,7 +988,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                             Some("high") => Some(5),
                             _ => None,
                         })
-                        .filter(|q| (3..=5).contains(q))
+                        .filter(|&q| i32::try_from(q).is_ok_and(|q| lcc_print::ipp::QUALITIES.contains(&q)))
                         .ok_or("printQuality must be 3 (draft), 4 (normal), 5 (high), their names, or null")?;
                     d.print_quality = Some(q as i32);
                 }
@@ -1910,7 +1891,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 ui.add(egui::Slider::new(&mut s.job.jpeg_quality, 10..=100).text(crate::i18n::tr("JPEG Quality")));
             }
             if s.destination == Destination::Printer {
-                ui.add(egui::Slider::new(&mut s.job.copies, 1..=99).text(crate::i18n::tr("Copies")));
+                ui.add(egui::Slider::new(&mut s.job.copies, 1..=lcc_print::job::MAX_COPIES).logarithmic(true).text(crate::i18n::tr("Copies")));
                 ui.horizontal(|ui| {
                     let r = ui.add(egui::TextEdit::singleline(&mut app.print.printer_uri).hint_text("ipp://host/printers/name").desired_width(190.0));
                     crate::access::label(&r, "Printer address");
@@ -2574,13 +2555,6 @@ mod tests {
             assert_eq!(parse_len(bad, Unit::Inches), None, "{bad}");
         }
         assert_eq!(fmt_len(72.0 * 5.0 / 2.54, Unit::Centimeters), "5 cm");
-    }
-
-    #[test]
-    fn merge_patches_nested_settings() {
-        let mut a = json!({"page": {"size": {"w": 1, "h": 2}}, "job": {"dpi": 240}});
-        merge(&mut a, &json!({"job": {"dpi": 300}, "page": {"size": {"w": 5}}}));
-        assert_eq!(a, json!({"page": {"size": {"w": 5, "h": 2}}, "job": {"dpi": 300}}));
     }
 
     #[test]
