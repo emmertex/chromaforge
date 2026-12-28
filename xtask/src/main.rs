@@ -68,11 +68,10 @@ commands:
   bench-keywords [--listed N] [--photos N]
                   Keywording panel latency with a big nested keyword list: suggestions per selection
                   change, offers per keystroke, the first ask after an edit (default 2000 listed, 20000 photos)
-  notes --check | --upstream | --release <version> [--dry-run]
-                  release notes, one file per change: --check (in ci) checks docs/whats-new/ and
-                  docs/changelog/unreleased/ entries and that docs/whats-new.md is frozen; --upstream is
-                  historical (provenance only); --release gathers the changelog entries into
-                  docs/changelog/<version>.md and deletes them
+  notes --check | --release <version> [--date <YYYY-MM-DD>] [--dry-run]
+                  release notes, one file per change: --check (in ci) checks the entries in
+                  docs/changelog/unreleased/; --release gathers them into docs/changelog/<version>.md, dated today
+                  or --date, and deletes them
   i18n --check | --sort
                   the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
@@ -805,6 +804,12 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         eprintln!("  packages: {}", if packages.is_empty() { "none".to_owned() } else { packages.join(", ") });
         if plan.workspace_wide {
             eprintln!("  a workspace-wide file changed: testing every package");
+        }
+        if ci_quick::entry_missing(&files) {
+            eprintln!(
+                "warning: a manual page changed and docs/changelog/unreleased/ has no new entry; a change people see \
+                 needs one (docs/changelog/unreleased/README.md)"
+            );
         }
         Some(plan)
     } else {
