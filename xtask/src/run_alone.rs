@@ -25,11 +25,37 @@ const REVIEW_DAYS: i64 = 90;
 /// libtest's exit code when tests failed. Anything else (a signal, an abort) is the program failing, not a test.
 const TESTS_FAILED: i32 = 101;
 
+/// Why a listed test can't run with the others: a closed set, so that the list can be counted and worked down. A test
+/// that also fails alone is broken rather than flaky: it is fixed, and has no kind here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Passes alone; fails more the more runs beside it.
+    Load,
+    /// Fails after another test in the same process.
+    Order,
+    /// Fails with the others and passes alone, and which of the two it is hasn't been found out.
+    Unexplained,
+}
+
+impl Kind {
+    const ALL: [Kind; 3] = [Kind::Load, Kind::Order, Kind::Unexplained];
+
+    /// As written in the list.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Load => "load",
+            Kind::Order => "order",
+            Kind::Unexplained => "unexplained",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub name: String,
     /// The integration test's (or binary's) target; `None` for the library's unit tests.
     pub binary: Option<String>,
+    pub kind: Kind,
     pub reason: String,
     pub review: String,
 }
@@ -53,7 +79,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
             errors.push(format!("{at}: not a table"));
             continue;
         };
-        for key in t.keys().filter(|k| !["name", "binary", "reason", "review"].contains(&k.as_str())) {
+        for key in t.keys().filter(|k| !["name", "binary", "kind", "reason", "review"].contains(&k.as_str())) {
             errors.push(format!("{at}: unknown key `{key}`"));
         }
         let s = |k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_string);
@@ -64,6 +90,11 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         let binary = s("binary");
         if t.contains_key("binary") && !binary.as_deref().is_some_and(ident_ok) {
             errors.push(format!("{at}: `binary` must be a test target's name"));
+        }
+        let kind = Kind::ALL.into_iter().find(|k| s("kind").as_deref() == Some(k.word()));
+        if kind.is_none() {
+            let words: Vec<&str> = Kind::ALL.iter().map(|k| k.word()).collect();
+            errors.push(format!("{at}: `kind` must be one of {}", words.join(", ")));
         }
         let reason = s("reason").unwrap_or_default();
         if reason.trim().is_empty() {
@@ -76,7 +107,8 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if entries.iter().any(|o| o.name == name && o.binary == binary) {
             errors.push(format!("duplicate entry `{name}`"));
         }
-        entries.push(Entry { name, binary, reason, review });
+        // (an entry without a kind is an error above, and no list with errors is returned)
+        entries.push(Entry { name, binary, kind: kind.unwrap_or(Kind::Unexplained), reason, review });
     }
     if errors.is_empty() { Ok(entries) } else { Err(format!("{FILE}:\n  {}", errors.join("\n  "))) }
 }
@@ -118,8 +150,9 @@ impl Id<'_> {
     pub fn entry_text(&self, test: &str, review: &str) -> String {
         let binary = self.binary.map(|b| format!("binary = \"{b}\"\n")).unwrap_or_default();
         format!(
-            "[[test]]\nname = \"{}::{test}\"\n{binary}reason = \"failed with the other tests and passed alone, {STRIKES_TO_LIST} times\"\nreview = \"{review}\"\n",
-            self.package
+            "[[test]]\nname = \"{}::{test}\"\n{binary}kind = \"{}\"\nreason = \"failed with the other tests and passed alone, {STRIKES_TO_LIST} times\"\nreview = \"{review}\"\n",
+            self.package,
+            Kind::Unexplained.word()
         )
     }
 }
@@ -438,10 +471,11 @@ mod tests {
     #[test]
     fn entries_are_matched_by_package_and_target() {
         let entries = parse(
-            "[[test]]\nname = \"lcc-a::m::t\"\nreason = \"r\"\nreview = \"2027-01-02\"\n\
-             [[test]]\nname = \"lcc-a::m::t\"\nbinary = \"it\"\nreason = \"r\"\nreview = \"2027-01-02\"\n",
+            "[[test]]\nname = \"lcc-a::m::t\"\nkind = \"load\"\nreason = \"r\"\nreview = \"2027-01-02\"\n\
+             [[test]]\nname = \"lcc-a::m::t\"\nbinary = \"it\"\nkind = \"order\"\nreason = \"r\"\nreview = \"2027-01-02\"\n",
         )
         .unwrap();
+        assert_eq!(entries.iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::Load, Kind::Order]);
         let lib = Id { package: "lcc-a", binary: None };
         assert_eq!(lib.listed(&entries), ["m::t"]);
         assert_eq!(Id { binary: Some("it"), ..lib }.listed(&entries), ["m::t"]);
@@ -451,12 +485,17 @@ mod tests {
         let id = Id { binary: Some("it"), ..lib };
         let made = parse(&id.entry_text("m::u", &review_date(0))).unwrap();
         assert_eq!(id.listed(&made), ["m::u"]);
-        assert!(made.iter().all(|e| e.review == "1970-04-01"));
+        assert!(made.iter().all(|e| e.review == "1970-04-01" && e.kind == Kind::Unexplained));
+    }
+
+    #[test]
+    fn the_list_in_the_repository_reads() {
+        assert!(!load(&crate::root()).unwrap().is_empty());
     }
 
     #[test]
     fn bad_entries_are_errors_naming_what_is_wrong() {
-        let good = "[[test]]\nname = \"p::t\"\nreason = \"r\"\nreview = \"2027-01-02\"\n";
+        let good = "[[test]]\nname = \"p::t\"\nkind = \"load\"\nreason = \"r\"\nreview = \"2027-01-02\"\n";
         assert_eq!(parse("").unwrap(), []);
         for (text, says) in [
             ("test = 1".to_owned(), "array of tables"),
@@ -464,6 +503,10 @@ mod tests {
             (good.replace("p::t", "t"), "`name` must be"),
             (good.replace("p::t", "p::"), "`name` must be"),
             (good.replace("\"r\"", "\" \""), "`reason` is required"),
+            (good.replace("kind = \"load\"\n", ""), "`kind` must be one of load, order, unexplained"),
+            (good.replace("\"load\"", "\"Load\""), "`kind` must be"),
+            (good.replace("\"load\"", "\"broken\""), "`kind` must be"),
+            (good.replace("\"load\"", "1"), "`kind` must be"),
             (good.replace("2027-01-02", "soon"), "`review` must be"),
             (format!("{good}until = \"x\"\n"), "unknown key `until`"),
             (format!("{good}binary = \"a b\"\n"), "`binary` must be"),
