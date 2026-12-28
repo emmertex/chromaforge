@@ -18,14 +18,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     // The directory itself, so a catalog added or removed reruns this script.
     println!("cargo:rerun-if-changed=locales");
-    println!("cargo:rerun-if-changed=locales/fork");
+    check_catalogs()?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("tr-formats.rs"), generate()?)?;
     fs::write(out.join("whats-new.md"), whats_new()?)?;
@@ -71,6 +71,28 @@ fn capitalize(part: &str) -> String {
     }
 }
 
+/// The build fails on what would otherwise go unseen until the app shows English: a plain catalog
+/// that isn't a JSON object of strings (the app reads those at run time), or a catalog in a folder
+/// inside `locales/`, which nothing reads.
+fn check_catalogs() -> Result<(), Box<dyn std::error::Error>> {
+    let is_json = |path: &Path| path.extension().is_some_and(|ext| ext == "json");
+    for entry in fs::read_dir("locales")? {
+        let path = entry?.path();
+        if path.is_dir() {
+            for inner in fs::read_dir(&path)? {
+                let inner = inner?.path();
+                if is_json(&inner) {
+                    return Err(format!("{}: nothing reads this; put its messages in locales/<code>.json", inner.display()).into());
+                }
+            }
+        } else if is_json(&path) {
+            let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            serde_json::from_str::<BTreeMap<String, String>>(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn generate() -> Result<String, Box<dyn std::error::Error>> {
     let mut catalogs: Vec<(String, String, BTreeMap<String, String>)> = Vec::new();
     for entry in fs::read_dir("locales")? {
@@ -82,7 +104,6 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
         let variant = variant_for(code)?;
         let mut messages: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/{name}: {error}"))?;
-        messages.extend(fork_overlay(&name)?);
         messages.retain(|_, translated| !translated.is_empty());
         catalogs.push((code.to_string(), variant, messages));
     }
@@ -125,14 +146,4 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
 fn brand_fill(text: &str) -> String {
     let esc = |s: &str| s.replace('{', "{{").replace('}', "}}");
     text.replace("{app}", &esc(lcc_brand::DISPLAY_NAME)).replace("{cli}", &esc(lcc_brand::CLI_BINARY)).replace("{env}", &esc(lcc_brand::ENV_PREFIX))
-}
-
-/// The fork's own messages for a catalog (`locales/fork/<name>`, fork-owned), over upstream's.
-fn fork_overlay(name: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
-    let path = PathBuf::from("locales/fork").join(name);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    println!("cargo:rerun-if-changed=locales/fork/{name}");
-    Ok(serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/fork/{name}: {error}"))?)
 }

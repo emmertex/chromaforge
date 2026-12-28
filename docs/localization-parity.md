@@ -9,7 +9,7 @@ Gap to `full` per interface language. Maintenance: [localization.md](localizatio
   ```sh
   cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report --nocapture
   ```
-- **Interface messages:** `5,297` plain + `551` format keys (all catalogs + `locales/fork/` overlays excl. contextual keys like `focus|Tracking`, table labels, `tr_format!`, and source literals scanned by `crates/ui-egui/src/i18n_scan.rs`). Enforced non-missing by CI tests since `2026-11-09`.
+- **Interface messages:** `5,297` plain + `551` format keys (all catalogs excl. contextual keys like `focus|Tracking`, table labels, `tr_format!`, and source literals scanned by `crates/ui-egui/src/i18n_scan.rs`). Enforced non-missing by CI tests since `2026-11-09`.
 - **Help ▸ What's New:** `3,622` lines counted separately; not test-enforced.
 - **Counted as translated:** any non-empty value (incl. English loanwords like `ISO`, `OK`, `Log`). Lower-crate errors and un-toured runtime strings (`tests_i18n_sweep`) are excluded from counts.
 - **Script support:** `language_table!` in `crates/ui-egui/src/i18n.rs` lists `Latn`, `Cyrl`, `Hans`, `Hant`, `Jpan` only. `egui` lacks RTL layout and complex-script shaping (Arabic/Devanagari).
