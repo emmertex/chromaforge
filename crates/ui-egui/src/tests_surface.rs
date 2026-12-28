@@ -1388,11 +1388,38 @@ fn held_and_guarded_commands_exist() {
 fn every_command_named_for_removing_something_is_held_or_runs_on_press_on_purpose() {
     use lcc_surface::runtime::{HOLD_TO_RUN, RUNS_ON_PRESS};
     let h = demo();
+    const VERBS: &[&str] = &[
+        "delete",
+        "remove",
+        "clear",
+        "forget",
+        "purge",
+        "empty",
+        "uninstall",
+        "discard",
+        "trash",
+        "erase",
+        "evict",
+        "wipe",
+        "reset",
+        "unpair",
+        "unlink",
+        "disconnect",
+        "revoke",
+    ];
+    // (whole words of the last part of the id: `applyPreset` is not a reset)
     let named = |id: &str| {
-        let id = id.to_ascii_lowercase();
-        ["delete", "remove", "clear", "forget", "purge", "empty", "uninstall", "discard", "trash", "erase", "evict", "wipe"]
-            .iter()
-            .any(|verb| id.rsplit('.').next().is_some_and(|last| last.contains(verb)))
+        let last = id.rsplit('.').next().unwrap_or(id);
+        let mut words = vec![String::new()];
+        for c in last.chars() {
+            if c.is_uppercase() {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut() {
+                word.push(c.to_ascii_lowercase());
+            }
+        }
+        words.iter().any(|w| VERBS.contains(&w.as_str()))
     };
     let all = h.app.session.commands().into_iter().map(|c| c.id.to_string()).chain(crate::menus::ui_commands().map(|c| c.0.to_string()));
     let unclassified: std::collections::BTreeSet<String> = all

@@ -183,6 +183,7 @@ pub const HOLD_TO_RUN: &[&str] = &[
     "preset.delete",
     "preset.deleteMany",
     "preset.deleteGroup",
+    "mask.deleteEffect",
     "metadata.deletePreset",
     "import.deletePreset",
     "export.deletePreset",
@@ -237,13 +238,21 @@ pub const HOLD_TO_RUN: &[&str] = &[
     "surface.uninstallPlugin",
     "vignettingCalibration.remove",
     "web.deleteServer",
+    "app.resetShortcuts",
+    "slideshow.reset",
+    "faces.reset",
+    "immich.disconnect",
+    "immich.unlink",
+    "sync.unpair",
+    "plugin.revoke",
+    // replaces the library with a backup
+    "catalog.restore",
 ];
 
 /// Commands named for removing something that run on a plain press, on purpose.
 pub const RUNS_ON_PRESS: &[&str] = &[
     // one step of the edit in hand, which Undo takes back
     "mask.delete",
-    "mask.deleteEffect",
     "mask.deleteEmpty",
     "mask.pathClear",
     "mask.pathRemovePoint",
@@ -253,7 +262,6 @@ pub const RUNS_ON_PRESS: &[&str] = &[
     "spot.selection.clear",
     "redeye.delete",
     "crop.clearFill",
-    "denoise.clear",
     "develop.pluginFilter.remove",
     "photo.removeRegion",
     "photo.clearLabel",
@@ -261,6 +269,14 @@ pub const RUNS_ON_PRESS: &[&str] = &[
     "face.removeRegion",
     "cameraProfile.removeSecond",
     "book.removePage",
+    "crop.reset",
+    "curve.reset",
+    "develop.resetControl",
+    "develop.resetSection",
+    "levels.reset",
+    "lensBlur.brushReset",
+    "video.resetTrim",
+    "photo.resetExportStatus",
     // takes something out of a list, a group or the view: the thing itself stays
     "album.removePhotos",
     "album.clearQuick",
@@ -269,12 +285,17 @@ pub const RUNS_ON_PRESS: &[&str] = &[
     "library.clearFilter",
     "slideshow.clearMusic",
     "app.clearRecentLibraries",
+    "beforeAfter.resetBefore",
+    "ui.dock.reset",
+    "view.resetWindows",
+    "tether.disconnect",
     // opens the Remove tool: removes nothing
     "panel.remove",
     // made again when wanted
     "library.clearPreviews",
     "library.discardPreviews",
     "update.discard",
+    "denoise.clear",
 ];
 
 /// Whether the key bound to `command` with `params` has to be held: the [`HOLD_TO_RUN`] commands (by their other
@@ -289,7 +310,14 @@ fn needs_hold(command: &str, params: &Value) -> bool {
         || match command.as_ref() {
             // (a value of the wrong kind is held too: nothing destructive is ever one press away)
             "folder.synchronize" => param("removeMissing").is_some_and(|v| v != &Value::Bool(false)),
-            "library.importLightroom" => param("onInterrupted").is_some_and(|v| !matches!(v.as_str(), Some("ask" | "continue"))),
+            // (updating the photos already there overwrites their edits)
+            "library.importLightroom" => {
+                param("onInterrupted").is_some_and(|v| !matches!(v.as_str(), Some("ask" | "continue")))
+                    || param("updateExisting").is_some_and(|v| v != &Value::Bool(false))
+            }
+            "surface.midiControl" => param("forget").is_some_and(|v| v != &Value::Bool(false)),
+            // (with `settings` it replaces every profile and binding; without, it only reads them)
+            "surface.settings" => param("settings").is_some(),
             "immich.resolveDeletion" => param("action").is_none_or(|v| v.as_str() != Some("keep")),
             _ => false,
         }
@@ -1739,6 +1767,10 @@ mod tests {
         for p in [json!({}), json!({"onInterrupted": "continue"}), json!({"onInterrupted": "ask"}), json!({"onInterrupted": null})] {
             assert!(!held("library.importLightroom", p.clone()), "{p}");
         }
+        assert!(held("library.importLightroom", json!({"updateExisting": true})));
+        assert!(!held("library.importLightroom", json!({"updateExisting": false})));
+        assert!(held("surface.midiControl", json!({"forget": true})) && !held("surface.midiControl", json!({"name": "a"})));
+        assert!(held("surface.settings", json!({"settings": {}})) && !held("surface.settings", json!({})));
         assert!(held("immich.resolveDeletion", json!({"action": "apply"})) && held("immich.resolveDeletion", json!({})));
         assert!(!held("immich.resolveDeletion", json!({"action": "keep"})));
         for command in HOLD_TO_RUN {
