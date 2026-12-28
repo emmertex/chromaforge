@@ -68,7 +68,7 @@ fn hostile_names_and_texts_are_errors_not_panics() {
         }
         let _ = app_view(text);
         let _ = release_date(text);
-        let _ = release_changelog(Some(text), "", "", &[]);
+        let _ = release_changelog(Some(text), "", &[]);
         let _ = whats_new(&[], &[release(text, text)]);
     }
     let _ = version_key("99999999999999999999.é.-");
@@ -214,8 +214,8 @@ fn a_new_release_file_lists_sections_in_the_usual_order() {
         entry("2026-10-18-c.md", "## Library\n- **Grid**\n"),
         entry("2026-10-18-d.md", "## Highlights\n- **Big**\n"),
     ];
-    let out = release_changelog(None, "0.9.1", "2026-10-19", &entries);
-    let want = "# 0.9.1 (2026-10-19)\n\n## Highlights\n\n- **Big**\n\n## Library\n\n- **Grid**\n\n## Fixes\n\n- **Earlier fix**\n  - Its detail\n- **Later fix**\n\n## Unlisted\n\n- **Odd one**\n";
+    let out = release_changelog(None, "0.9.1", &entries);
+    let want = "# 0.9.1\n\n## Highlights\n\n- **Big**\n\n## Library\n\n- **Grid**\n\n## Fixes\n\n- **Earlier fix**\n  - Its detail\n- **Later fix**\n\n## Unlisted\n\n- **Odd one**\n";
     assert_eq!(out, want);
 }
 
@@ -223,16 +223,14 @@ fn a_new_release_file_lists_sections_in_the_usual_order() {
 fn a_started_release_file_keeps_its_text_and_gains_the_entries() {
     let started = "# 0.9.1\n\nIntro written by hand.\n\n## Fixes\n\n- **By hand**\n\n## Notes\n\nKept as is.\n";
     let entries = [entry("2026-10-16-a.md", "## Fixes\n- **Gathered**\n"), entry("2026-10-16-b.md", "## Library\n- **New section**\n")];
-    let out = release_changelog(Some(started), "0.9.1", "2026-10-19", &entries);
-    let want = "# 0.9.1 (2026-10-19)\n\nIntro written by hand.\n\n## Fixes\n\n- **By hand**\n- **Gathered**\n\n## Notes\n\nKept as is.\n\n## Library\n\n- **New section**\n";
+    let out = release_changelog(Some(started), "0.9.1", &entries);
+    let want = "# 0.9.1\n\nIntro written by hand.\n\n## Fixes\n\n- **By hand**\n- **Gathered**\n\n## Notes\n\nKept as is.\n\n## Library\n\n- **New section**\n";
     assert_eq!(out, want);
-    let paragraph = release_changelog(Some("# 0.9.1 (2026-10-01)\n\n## Fixes\n\nA paragraph.\n"), "0.9.1", "2026-10-19", &entries[..1]);
+    let paragraph = release_changelog(Some("# 0.9.1 (2026-10-01)\n\n## Fixes\n\nA paragraph.\n"), "0.9.1", &entries[..1]);
     assert_eq!(
-        paragraph, "# 0.9.1 (2026-10-19)\n\n## Fixes\n\nA paragraph.\n\n- **Gathered**\n",
-        "the date is this run's; a paragraph and a list stay apart"
+        paragraph, "# 0.9.1 (2026-10-01)\n\n## Fixes\n\nA paragraph.\n\n- **Gathered**\n",
+        "a date given by hand stays; a paragraph and a list stay apart"
     );
-    let untitled = release_changelog(Some("Intro.\n"), "0.9.1", "2026-10-19", &[]);
-    assert_eq!(untitled, "# 0.9.1 (2026-10-19)\n\nIntro.\n");
 }
 
 struct Dir(std::path::PathBuf);
@@ -266,17 +264,28 @@ fn reading_a_folder_reports_every_bad_file_and_skips_finder_files() {
             ("2026-10-16-bad.md", "- no heading\n"),
         ],
     );
-    let errors = read_entries(&d.0).err().unwrap_or_default();
+    let errors = read_unreleased(&d.0).err().unwrap_or_default();
     let files: Vec<String> = errors.iter().map(|e| Path::new(&e.file).file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
     assert_eq!(files, ["2026-10-16-bad.md", "notes.txt", "sub"], "each bad file is named once: {errors:?}");
     for name in ["notes.txt", "2026-10-16-bad.md"] {
         std::fs::remove_file(d.0.join(name)).unwrap();
     }
     std::fs::remove_dir(d.0.join("sub")).unwrap();
-    let entries = read_entries(&d.0).unwrap();
+    let entries = read_unreleased(&d.0).unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["2026-10-15-a.md", "2026-10-16-b.md"], "oldest first; README and .DS_Store skipped");
-    assert_eq!(read_entries(&d.0.join("missing")), Ok(Vec::new()), "no folder, no entries");
+    assert_eq!(read_unreleased(&d.0.join("missing")), Ok(Vec::new()), "no folder, no entries");
+}
+
+#[test]
+fn a_former_whats_new_entry_is_still_checked() {
+    let d = folder("former", &[("2026-10-16-a.md", "### A\n- a\n"), ("README.md", "x"), (UPSTREAM_STAMP, "x")]);
+    std::fs::remove_dir(d.0.join("sub")).unwrap();
+    assert_eq!(read_entries(Kind::WhatsNew, &d.0).unwrap().len(), 1, "the README and the hash are not entries");
+    for text in ["", "## A\n- a\n", "### A\n", "### A\n- a\n### B\n- b\n", "### A\n## B\n"] {
+        std::fs::write(d.0.join("2026-10-17-bad.md"), text).unwrap();
+        assert_eq!(read_entries(Kind::WhatsNew, &d.0).err().map(|e| e.len()), Some(1), "{text:?}");
+    }
 }
 
 #[test]

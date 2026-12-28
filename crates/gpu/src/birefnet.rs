@@ -145,7 +145,7 @@ pub fn adapter_on(card: Card) -> Result<String, String> {
 }
 
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let Some(backends) = crate::backend::compute_backends() else { return Err(crate::backend::off_reason()) };
     crate::init::create(backends, move || make_device(backends, card))
 }
 

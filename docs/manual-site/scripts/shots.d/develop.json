@@ -50,6 +50,7 @@
  },
  {
   "name": "crop-angle",
+  "base": "crop-tool",
   "steps": [
    {
     "method": "engine.execute",
@@ -99,6 +100,7 @@
  },
  {
   "name": "redeye",
+  "base": "heal",
   "steps": [
    {
     "method": "engine.execute",
@@ -155,6 +157,7 @@
  },
  {
   "name": "transform",
+  "base": "lens-corrections",
   "steps": [
    {
     "method": "engine.execute",
@@ -194,26 +197,6 @@
      "classic",
      "compact"
     ]
-   },
-   {
-    "method": "ui.scroll",
-    "params": {
-     "dx": 0,
-     "dy": 330
-    },
-    "only": [
-     "classic"
-    ]
-   },
-   {
-    "method": "ui.scroll",
-    "params": {
-     "dx": 0,
-     "dy": 390
-    },
-    "only": [
-     "compact"
-    ]
    }
   ],
   "layouts": [
@@ -223,6 +206,7 @@
  },
  {
   "name": "detail-section",
+  "base": "lens-corrections",
   "steps": [
    {
     "method": "engine.execute",
@@ -271,6 +255,7 @@
  },
  {
   "name": "effects-section",
+  "base": "detail-section",
   "steps": [
    {
     "method": "engine.execute",
@@ -313,6 +298,7 @@
  },
  {
   "name": "glow-section",
+  "base": "effects-section",
   "steps": [
    {
     "method": "ui.move",
@@ -379,6 +365,7 @@
  },
  {
   "name": "calibration-section",
+  "base": "effects-section",
   "steps": [
    {
     "method": "engine.execute",
@@ -422,7 +409,7 @@
     "params": {
      "command": "develop.hdr",
      "params": {
-      "on": true
+      "enabled": true
      }
     }
    }
@@ -440,7 +427,7 @@
     "params": {
      "command": "develop.hdr",
      "params": {
-      "on": false
+      "enabled": false
      }
     }
    },
@@ -466,6 +453,7 @@
  },
  {
   "name": "before-after-side",
+  "base": "before-after",
   "steps": [
    {
     "method": "engine.execute",
@@ -487,6 +475,7 @@
  },
  {
   "name": "scopes",
+  "base": "before-after-side",
   "steps": [
    {
     "method": "engine.execute",

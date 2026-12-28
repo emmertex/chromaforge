@@ -91,6 +91,8 @@ pub fn icon_for(b: &Binding) -> Option<&'static str> {
                     "photo.reject" => "filter-rejected".into(),
                     "tool.done" => "pick-variant".into(),
                     "tool.brush" => "draw-mask-tool".into(),
+                    // keys saved while the Color Editor's import bound this
+                    "section.color" => "direct-color-editor".into(),
                     "crop.autoStraighten" => "straighten-tool".into(),
                     "crop.reset" => "reset-adjustments".into(),
                     "view.cropOverlayOrientation" => "switch-crop-orientation".into(),
@@ -230,6 +232,7 @@ pub fn command_label(command: &str, params: &Value) -> String {
             _ => command.to_string(),
         },
         "tool.guidedUpright" => "Guided Upright".into(),
+        "section.color" => "Color".into(),
         "develop.resetControl" if params.get("control").and_then(Value::as_str) == Some("crop.angle") => "Reset Straighten".into(),
         "mask.select" if params.get("id").is_some_and(Value::is_null) => "No Mask".into(),
         "geometry.upright" => match params.get("mode").and_then(Value::as_str) {

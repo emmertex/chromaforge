@@ -4,6 +4,7 @@
 //! "Plug-in Filters" group. Rendering the stack is the pipeline's business, not this module's.
 
 use lcc_develop::{DevelopSettings, FilterStage, MAX_PLUGIN_FILTERS, PluginFilter};
+use lcc_filters::MAX_ANALYSIS_BYTES;
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_active};
@@ -11,7 +12,7 @@ use crate::catalog::PhotoId;
 use crate::{Result, Session};
 
 /// Longest plug-in id, module hash, display name or parameter key accepted.
-const MAX_TEXT: usize = 256;
+const MAX_TEXT: usize = lcc_filters::MAX_OPTION_BYTES;
 /// Most parameters one entry holds.
 const MAX_PARAMS: usize = 64;
 
@@ -94,7 +95,7 @@ pub(crate) fn from_xmp(e: &lcc_meta::XmpPluginFilter, uid: u32) -> Option<Plugin
     let analysis = if e.analysis.is_empty() {
         None
     } else {
-        if e.analysis.len() > MAX_ANALYSIS {
+        if e.analysis.len() > MAX_ANALYSIS_BYTES {
             return None;
         }
         Some(serde_json::from_str::<Value>(&e.analysis).ok()?)
@@ -303,8 +304,15 @@ fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Largest analysis JSON accepted (serialized bytes).
-const MAX_ANALYSIS: usize = 64 * 1024;
+/// An entry keeps a measurement only when this holds: the JSON written to a sidecar ([`to_xmp`]) is one the sidecar
+/// read ([`from_xmp`]) takes back. A longer one would lose the whole entry there.
+fn check_analysis(analysis: &Value) -> std::result::Result<(), String> {
+    match serde_json::to_string(analysis) {
+        Ok(text) if text.len() <= MAX_ANALYSIS_BYTES => Ok(()),
+        Ok(text) => Err(format!("`analysis` is {} bytes of JSON, over the {MAX_ANALYSIS_BYTES} a photo can keep", text.len())),
+        Err(e) => Err(format!("`analysis`: {e}")),
+    }
+}
 
 fn set_analysis(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "develop.pluginFilter.setAnalysis";
@@ -313,9 +321,7 @@ fn set_analysis(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(c, "missing `analysis`")),
         Some(Value::Null) => None,
         Some(v) => {
-            if serde_json::to_vec(v).map_or(true, |b| b.len() > MAX_ANALYSIS) {
-                return Err(bad(c, format!("`analysis` must be at most {MAX_ANALYSIS} bytes of JSON")));
-            }
+            check_analysis(v).map_err(|e| bad(c, e))?;
             Some(v.clone())
         }
     };
@@ -440,6 +446,8 @@ fn store_analysis(s: &mut Session, photo: PhotoId, uid: u32, analysis: Value) ->
     let Some(d) = s.develop_of(photo) else { return Ok(false) };
     let mut d = (*d).clone();
     let Some(f) = d.plugin_filters.iter_mut().find(|f| f.uid == uid) else { return Ok(false) };
+    // (a measurement can come out longer than the plug-in wrote it: numbers spelled out, a roll's count added)
+    check_analysis(&analysis).map_err(|e| bad("develop.pluginFilter.analyze", e))?;
     f.analysis = (!analysis.is_null()).then_some(analysis);
     let l = format!("{} › Measure", label(&f.name));
     s.set_develop(photo, d, &l)?;

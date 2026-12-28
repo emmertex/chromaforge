@@ -75,7 +75,7 @@ fn the_scroll_bar_follows_the_window_height() {
 #[test]
 fn showing_or_hiding_the_panels_around_the_grid_keeps_the_bar_to_overflow_only() {
     let mut h = grid([1200.0, 3600.0], "view.photoGrid");
-    for command in ["panel.bottom", "view.filterBar", "view.leftPanel", "view.rightPanel"] {
+    for command in ["panel.bottom", "view.filterBar", "panel.left", "view.rightPanel"] {
         exec(&mut h, command, json!({}));
         assert!(bar_width(&h) < 0.5, "{command}: no bar while the photos fit, {} wide", bar_width(&h));
         exec(&mut h, command, json!({}));

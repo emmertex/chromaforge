@@ -45,6 +45,11 @@ fn the_dialog_reads_the_chart_photo_and_suggests_a_name() {
     assert!(o.name.contains("71 · Daylight · Photo"), "{}", o.name);
     assert!(crate::chart_profile::can_build(&h.app, &o));
     assert!(h.app.session.activity.list().is_empty(), "the reading row is gone");
+    // turning A01 goes to the other corner this grid can have it in, never a quarter turn out
+    for expected in [2, 0] {
+        crate::menus::run_ui_command(&mut h.app, "cameraProfile.turn", &json!({})).unwrap().unwrap();
+        assert_eq!(opts(&h).turns[0], expected);
+    }
 
     crate::menus::run_ui_command(&mut h.app, "cameraProfile.second", &json!({"id": ids[1]})).unwrap().unwrap();
     assert!(h.step_until(T, |h| h.app.chart_profile.shots[1].as_ref().is_some_and(|s| s.prepared.is_some())));

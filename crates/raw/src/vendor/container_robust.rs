@@ -1,6 +1,6 @@
-//! Per-container hostile-input table (completion plan 2.2). Every compressed container with a decoder of its
-//! own (CR3 lossless and C-RAW, Sony ARW6, GoPro VC-5, Fujifilm compressed RAF in Bayer and X-Trans, Nikon High
-//! Efficiency) gets a structurally valid seed from the crate's own procedural test encoders, then truncations of
+//! Per-container hostile-input table (completion plan 2.2). The containers with rows (CR3 lossless and C-RAW,
+//! Sony ARW6, GoPro VC-5, Fujifilm compressed RAF in Bayer and X-Trans, Nikon High Efficiency; not every compressed
+//! container the crate decodes has one) each get a structurally valid seed from the crate's own procedural test encoders, then truncations of
 //! it (every prefix of a seed up to 4 KiB, a spread of up to 4096 prefix lengths plus the last 64 bytes one by
 //! one beyond that) and seeded mutations of it (`lcc_fuzzkit`) through the entry point a photo takes. Each row has two budgets:
 //!
@@ -223,7 +223,11 @@ fn mutated_containers_stay_within_their_budgets() {
                     // `lcc_fuzzkit::run` only truncates the shortest seed and stops at 4 KiB; cover the whole
                     // seed here, tail included, so cuts near the end of a long container are tried too.
                     for n in truncation_lengths(seed.len()) {
-                        check(seed.get(..n).unwrap_or_default());
+                        let cut = seed.get(..n).unwrap_or_default();
+                        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(cut))) {
+                            eprintln!("{name}: panicked on its seed cut to {n} bytes");
+                            std::panic::resume_unwind(panic);
+                        }
                     }
                     lcc_fuzzkit::run(name, &seeds, mutations, check);
                     over

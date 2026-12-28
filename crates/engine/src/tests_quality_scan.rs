@@ -486,3 +486,41 @@ fn a_scan_left_running_is_ended_with_its_scores_before_exit() {
     assert_eq!(scored(&s) as u64, measured, "every score measured is stored, and only those: {r}");
     assert!(s.quality_scan.is_none(), "nothing left running");
 }
+
+/// Photos the caller names are the whole target. A scope that would take in more (the whole catalog, a folder) never
+/// widens it: with `applyFlags` or `autoRate` the extra photos would be written to.
+#[test]
+fn named_ids_are_never_widened_by_the_scope() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    assert!(vis.len() >= 3);
+    let named = vis[1];
+    let folder = std::env::temp_dir().join("lcc-qs-named-ids");
+    // (`id` names a photo as `ids` does; and with no scope at all, which would otherwise be the view)
+    for (key, value) in [("ids", json!([named.0])), ("id", json!(named.0))] {
+        for (scope, extra) in [
+            (None, json!({})),
+            (Some("catalog"), json!({})),
+            (Some("folder"), json!({"path": folder.display().to_string()})),
+            (Some("selected"), json!({})),
+            (Some("view"), json!({})),
+        ] {
+            let mut p = json!({"wait": true, "rescan": true});
+            p.as_object_mut().unwrap().insert(key.into(), value.clone());
+            if let Some(scope) = scope {
+                p.as_object_mut().unwrap().insert("scope".into(), json!(scope));
+            }
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute("photo.qualityScan", &p).unwrap();
+            let measured: Vec<u64> = r["photos"].as_array().unwrap().iter().filter_map(|row| row["id"].as_u64()).collect();
+            assert_eq!(measured, vec![named.0], "{key}, scope {scope:?}: {r}");
+        }
+    }
+    // a mistyped id is refused, not taken as naming nothing
+    assert!(s.execute("photo.qualityScan", &json!({"id": "two", "wait": true})).is_err());
+    for id in vis.iter().filter(|id| **id != named) {
+        assert!(s.catalog.photo(*id).unwrap().analysis.and_then(|a| a.quality).is_none(), "photo {} was not named", id.0);
+    }
+    // the ids do not make an unknown scope acceptable
+    assert!(s.execute("photo.qualityScan", &json!({"ids": [named.0], "scope": "everything", "wait": true})).is_err());
+}

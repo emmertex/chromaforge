@@ -64,6 +64,13 @@ fn has_widget(h: &mut Headless, name: &str) -> bool {
     h.app.widgets.iter().any(|(n, _)| n == name)
 }
 
+/// Brings a browsed photo into the library, as importing its file does.
+fn import(h: &mut Headless, id: lcc_catalog::PhotoId) {
+    let lcc_catalog::Source::File { path } = h.app.session.catalog.photo(id).unwrap().source.clone() else { panic!("a file") };
+    h.app.session.execute("library.import", &json!({"paths": [path]})).unwrap();
+    h.settle(SETTLE);
+}
+
 #[test]
 fn import_is_a_tab_with_cull_before_import_on_and_browsing_shows_it() {
     let mut h = app([1400.0, 900.0], "classic");
@@ -424,9 +431,9 @@ fn browse_show_all_marks_photos_in_the_library() {
     let dir = folder("show-all", 2);
     exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
     assert!(has_widget(&mut h, "button:browseShow-0") && has_widget(&mut h, "button:browseShow-1"), "the quick filter is in the bar");
-    // the first photo joins the library, as Add to My Photos does
+    // the first photo joins the library
     let first = h.app.session.visible_cloned()[0];
-    exec(&mut h, "photo.addToLibrary", json!({"ids": [first.0]}));
+    import(&mut h, first);
     exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
     assert_eq!(h.app.session.visible_cloned().len(), 1, "not imported is the default");
     // Show All: both files, the library one badged
@@ -990,7 +997,7 @@ fn a_file_in_the_library_opens_as_its_catalog_photo() {
     let dir = folder("in-library", 2);
     exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
     let first = h.app.session.visible_cloned()[0];
-    exec(&mut h, "photo.addToLibrary", json!({"ids": [first.0]}));
+    import(&mut h, first);
     exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy(), "show": "all"}));
     exec(&mut h, "library.select", json!({"ids": [first.0]}));
     exec(&mut h, "module.develop", json!({}));
@@ -1044,7 +1051,7 @@ fn export_from_a_browsed_photo_writes_a_file() {
 
 /// Issue #1730: the Import tab defaults to taking Selected (so selecting photos enables the
 /// Import button immediately without needing to flag them with P first), and hides the grid's
-/// duplicate Local folder header (`Add N to My Photos`).
+/// duplicate Local folder header.
 #[test]
 fn default_take_is_selected_and_hides_duplicate_folder_header() {
     let mut h = app([1400.0, 900.0], "classic");
@@ -1054,7 +1061,6 @@ fn default_take_is_selected_and_hides_duplicate_folder_header() {
     assert_eq!(h.app.ui.tab, Tab::Import);
     assert!(has_widget(&mut h, "importGo"));
     assert!(!has_widget(&mut h, "grid:folderHeader"), "no duplicate grid folder header in Import tab");
-    assert!(!has_widget(&mut h, "button:addToLibrary"), "no competing Add to My Photos button in Import tab");
 
     let ids = h.app.session.visible_cloned();
     assert_eq!(ids.len(), 3);

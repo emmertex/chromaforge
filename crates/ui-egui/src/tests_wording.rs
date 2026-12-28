@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Frozen history keeps the old wording: released notes and changelogs, and the upstream review ledger.
 /// The entries not released yet are under `docs/changelog` too: free text anyone adds to, so they are not read.
-const FROZEN: &[&str] = &["docs/changelog", "docs/upstream-pr-reviews", "target/", "node_modules", "dist/", ".astro"];
+const FROZEN: &[&str] = &["docs/changelog", "docs/whats-new", "docs/upstream-pr-reviews", "target/", "node_modules", "dist/", ".astro"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

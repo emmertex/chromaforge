@@ -1,4 +1,6 @@
 //! RFC 4648 base64 (padded); rejects malformed input.
+//! The plug-in SDK (`sdk/plugin`, its own workspace) has a codec of its own for the other end of the same messages:
+//! `tests::the_sdk_codec_agrees` holds the two to the same outputs and the same refusals.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -57,6 +59,42 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sdk_codec_agrees() {
+        use lcc_plugin_sdk::base64 as sdk;
+        let bytes: Vec<u8> = (0..200u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        for n in 0..=bytes.len() {
+            let b = bytes.get(..n).unwrap();
+            assert_eq!(encode(b), sdk::encode(b), "{n} bytes");
+        }
+        // what decodes, and to what, on both sides (the wording of a refusal is each side's own)
+        let same = |s: &str| assert_eq!(decode(s).ok(), sdk::decode(s).ok(), "{s:?}");
+        // every group of four of these, alone, before a good group and after one
+        let chars = ["A", "B", "Q", "z", "0", "+", "/", "=", "-", "_", " ", "\n", "\u{e9}"];
+        for a in chars {
+            for b in chars {
+                for c in chars {
+                    for d in chars {
+                        let group = [a, b, c, d].concat();
+                        same(&group);
+                        same(&format!("{group}Zm9v"));
+                        same(&format!("Zm9v{group}"));
+                    }
+                }
+            }
+        }
+        // every ASCII byte in every place of a padded text, and every length of one cut short
+        let good = encode(b"parity!");
+        for at in 0..good.len() {
+            for c in (0u8..128).map(char::from) {
+                let mut s = good.clone();
+                s.replace_range(at..=at, &c.to_string());
+                same(&s);
+            }
+            same(&good[..at]);
+        }
+    }
 
     #[test]
     fn round_trips_and_rejects_garbage() {

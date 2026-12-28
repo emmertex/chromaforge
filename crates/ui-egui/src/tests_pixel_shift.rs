@@ -10,6 +10,9 @@ const T: Duration = Duration::from_secs(20);
 
 const DELETE: &str = "merge.deleteSourcesNow";
 
+/// The size the catalog gives a frame.
+const FRAME: (u32, u32) = (8256, 5504);
+
 fn frame_bytes(index: u8, shutter: f64) -> Vec<u8> {
     frame_bytes_of(index, 16, shutter)
 }
@@ -54,6 +57,10 @@ fn series(tag: &str) -> (lcc_testkit::TempDir, Headless, Vec<PhotoId>) {
 }
 
 fn series_of(tag: &str, shots: u8) -> (lcc_testkit::TempDir, Headless, Vec<PhotoId>) {
+    series_sized(tag, shots, FRAME)
+}
+
+fn series_sized(tag: &str, shots: u8, size: (u32, u32)) -> (lcc_testkit::TempDir, Headless, Vec<PhotoId>) {
     lcc_engine::sched::dont_wait_for_other_screens();
     let dir = lcc_testkit::TempDir::new(&format!("lc-pixelshift-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -64,7 +71,7 @@ fn series_of(tag: &str, shots: u8) -> (lcc_testkit::TempDir, Headless, Vec<Photo
         let name = format!("frame-{i:02}.nef");
         let path = dir.join(&name).to_string_lossy().to_string();
         std::fs::write(&path, frame_bytes_of(i, u16::from(shots), 0.01)).unwrap();
-        ids.push(add_photo(&mut session, &path, &name, "NEF", Some(captured(i))));
+        ids.push(add_photo(&mut session, &path, &name, "NEF", size, Some(captured(i))));
     }
     let app = LccApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -72,9 +79,16 @@ fn series_of(tag: &str, shots: u8) -> (lcc_testkit::TempDir, Headless, Vec<Photo
     (dir, h, ids)
 }
 
-fn add_photo(session: &mut lcc_engine::Session, path: &str, name: &str, format: &str, captured: Option<String>) -> PhotoId {
+fn add_photo(
+    session: &mut lcc_engine::Session,
+    path: &str,
+    name: &str,
+    format: &str,
+    (width, height): (u32, u32),
+    captured: Option<String>,
+) -> PhotoId {
     let id = session.catalog.alloc_photo_id();
-    let mut photo = lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.into() }, name, format, 8256, 5504, "2031-01-01T00:00:00");
+    let mut photo = lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.into() }, name, format, width, height, "2031-01-01T00:00:00");
     photo.captured = captured;
     session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     id
@@ -99,7 +113,7 @@ fn a_selection_that_is_not_one_series_says_why_and_merges_nothing() {
     h.app.ui.toasts.clear();
     let plain = dir.join("plain.nef");
     std::fs::write(&plain, b"not a tiff").unwrap();
-    let plain_id = add_photo(&mut h.app.session, &plain.to_string_lossy(), "plain.nef", "NEF", None);
+    let plain_id = add_photo(&mut h.app.session, &plain.to_string_lossy(), "plain.nef", "NEF", FRAME, None);
     let mut with_plain = ids[..15].to_vec();
     with_plain.push(plain_id);
     select(&mut h, &with_plain);
@@ -191,7 +205,7 @@ fn the_question_for_another_kind_of_merge_on_a_series_has_three_answers() {
 
 fn merged(h: &mut Headless, dir: &std::path::Path, frames: &[PhotoId]) -> PhotoId {
     let path = dir.join("frame-01-PixelShift.dng").to_string_lossy().to_string();
-    let id = add_photo(&mut h.app.session, &path, "frame-01-PixelShift.dng", "DNG", Some(captured(1)));
+    let id = add_photo(&mut h.app.session, &path, "frame-01-PixelShift.dng", "DNG", FRAME, Some(captured(1)));
     let sources = lcc_catalog::MergeSources {
         engine: 1,
         shot_count: 16,
@@ -505,7 +519,8 @@ fn the_message_after_a_pixel_shift_merge_says_why_it_was_not_registered() {
 /// and HDR for Each Bracket Set finds the stack's set.
 #[test]
 fn photo_merge_works_on_a_collapsed_stack() {
-    let (dir, mut h, ids) = series("stacked");
+    // small frames: the memory a merge may use follows the computer's, and HDR of 16 full-size ones needs 17.6 GiB
+    let (dir, mut h, ids) = series_sized("stacked", 16, (1032, 688));
     select(&mut h, &ids);
     h.app.run("stack.group", json!({})).unwrap();
     assert_eq!(h.app.session.selected().len(), 1, "the collapsed stack is one selected cell");

@@ -37,7 +37,6 @@ fn a_vuescan_rgbi_tiff_keeps_its_infrared_pass_and_is_opaque() {
     assert!(!u.has_alpha && u.alpha.is_none());
     let (a, b) = (u.image.get(5, 3), d.image.get(5, 3));
     assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1e-3), "{a:?} vs {b:?}");
-    // an 8-bit four-sample VueScan file is not the RGBI layout
     // (hostile: a truncated file errors, never panics)
     let mut cut = tiff16(8, 6, 4, "VueScan 9 x64", None, px);
     cut.truncate(cut.len() - 40);

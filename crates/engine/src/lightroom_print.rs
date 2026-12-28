@@ -20,7 +20,7 @@
 //!
 //! What has no equivalent (identity plate, watermark, a package's photo border, a printer profile
 //! named by the printer driver, a contact sheet's fixed cell size) is reported as a note; the
-//! original stays in the import's recovery archive.
+//! original stays in the source catalog.
 //!
 //! Sources: own design, read from the Lua literals of saved prints in a user's own catalog (rows
 //! dumped with `sqlite3` and shared by that user); no Adobe code or data.

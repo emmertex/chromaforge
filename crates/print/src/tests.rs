@@ -642,3 +642,63 @@ fn a_contact_sheet_prints_through_the_windows_spooler() {
     assert!(matches!(e, Err(crate::PrintError::Ipp(_))), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A minimal grey (gamma 2.2) printer profile.
+fn grey_profile() -> Vec<u8> {
+    let d50: Vec<u8> = [0xf6d6u32, 0x1_0000, 0xd32d].iter().flat_map(|v| v.to_be_bytes()).collect();
+    let wtpt = [&b"XYZ \0\0\0\0"[..], &d50].concat();
+    let trc = [&b"curv\0\0\0\0"[..], &1u32.to_be_bytes(), &[0x02, 0x33, 0, 0]].concat();
+    let mut p = vec![0u8; 128];
+    p[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    p[12..24].copy_from_slice(b"prtrGRAYXYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p[68..80].copy_from_slice(&d50);
+    p.extend(2u32.to_be_bytes());
+    let mut at = 128 + 4 + 2 * 12;
+    for (tag, data) in [(b"wtpt", &wtpt), (b"kTRC", &trc)] {
+        p.extend_from_slice(tag);
+        p.extend(u32::try_from(at).unwrap().to_be_bytes());
+        p.extend(u32::try_from(data.len()).unwrap().to_be_bytes());
+        at += data.len();
+    }
+    p.extend(wtpt);
+    p.extend(trc);
+    let size = u32::try_from(p.len()).unwrap();
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
+}
+
+/// The component count in a baseline or progressive JPEG's frame header.
+fn jpeg_components(jpeg: &[u8]) -> u8 {
+    let at = jpeg.windows(2).position(|w| w == [0xff, 0xc0] || w == [0xff, 0xc2]).expect("a frame header");
+    jpeg[at + 9]
+}
+
+/// A grey printer profile has one channel: everything tagged with it must hold one channel too.
+#[test]
+fn a_grey_printer_profile_gives_one_channel_output() {
+    let profile = std::sync::Arc::new(grey_profile());
+    let job = crate::color::ColorJob::new(&crate::PrintColor::default(), Some(grey_profile())).expect("a grey profile is accepted");
+    assert!(job.profile.is_some());
+    let mut s = template("2×2 Cells");
+    let doc = s.build(&ids(1)).unwrap();
+    let out = crate::output::to_jpeg_icc(&doc, &s, &Gradient, &ShapedText::new(), Some(&profile), &mut |_, _| true).unwrap();
+    assert_eq!(jpeg_components(&out.files[0]), 1);
+    let origin = lcc_codecs::decode(&out.files[0], Default::default()).unwrap().space.origin;
+    assert!(matches!(origin, lcc_codecs::SpaceOrigin::IccMatrixTrc | lcc_codecs::SpaceOrigin::IccCms), "{origin:?}");
+    for bit16 in [false, true] {
+        s.job.color.bit16 = bit16;
+        let opt = PdfOptions { photo_profile: Some(profile.clone()), ..PdfOptions::default() };
+        let out = to_pdf(&doc, &s, &Deep, &ShapedText::new(), &opt, &mut |_, _| true).unwrap();
+        let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+        let images = image_streams(&pdf);
+        assert_eq!(images.len(), 1, "bit16 {bit16}");
+        let resolve = |o: &lopdf::Object| match o {
+            lopdf::Object::Reference(r) => pdf.get_object(*r).unwrap().clone(),
+            o => o.clone(),
+        };
+        let cs = resolve(images[0].get(b"ColorSpace").unwrap());
+        let icc = resolve(&cs.as_array().unwrap()[1]);
+        assert_eq!(icc.as_stream().unwrap().dict.get(b"N").unwrap().as_i64().unwrap(), 1, "bit16 {bit16}");
+    }
+}

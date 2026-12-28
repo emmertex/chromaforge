@@ -27,6 +27,5 @@ them.
   release is about.
 - **No entry** for a change no user can notice (a refactor, a test, a document).
 
-`cargo xtask notes --check` (part of `cargo xtask ci`) fails on an entry it can't read, and warns about a long bullet, an
-em dash or `{app}` in one, a section that isn't listed or an entry in the former `docs/whats-new/`; a release waits until the warnings are gone.
-`cargo xtask ci --quick` also warns when a branch changes the manual without adding an entry.
+`cargo xtask notes --check` (part of `cargo xtask ci`) fails on an entry it can't read. It doesn't look at the length of a
+bullet, the section or the wording: check those yourself. Use no em dash in the bullet: a test fails on one. An entry in the former `docs/whats-new/` isn't shown anywhere.

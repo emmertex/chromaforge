@@ -223,3 +223,11 @@ fn what_a_backup_left_out_of_the_caches_is_said_once_for_each_cause() {
     // (a count is not said: one unlistable folder may be thousands of files)
     assert_eq!(said(false, 1), said(false, 5_000));
 }
+
+/// A backup that lacks files behind a link says which.
+#[test]
+fn files_left_behind_a_link_are_named() {
+    assert_eq!(crate::backup_ui::linked_message(&[]), None);
+    let said = crate::backup_ui::linked_message(&["genfill".to_string(), "Interop/lightroom-index.json".to_string()]).unwrap();
+    assert!(said.contains("genfill, Interop/lightroom-index.json"), "{said}");
+}

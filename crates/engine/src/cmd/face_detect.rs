@@ -280,12 +280,18 @@ pub(crate) fn gpu_state(what: &str) -> Option<GpuState> {
     GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(w, _)| *w == what).map(|(_, st)| st.clone())
 }
 
+/// Counts the writes to recognition's state, so a late check can tell that a newer answer is there.
+static RECOGNITION_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(test)]
 pub(crate) fn set_gpu_state_for_test(what: &'static str, st: GpuState) {
     set_gpu_state(what, st);
 }
 
 fn set_gpu_state(what: &'static str, st: GpuState) {
+    if what == "recognition" {
+        RECOGNITION_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     let mut all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
     match all.iter_mut().find(|(w, _)| *w == what) {
         Some((_, old)) => *old = st,
@@ -460,7 +466,11 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(raw).ok_or_else(|| bad(C, format!("unknown device `{raw}`")))?;
-                    let adapters = lcc_gpu::faces::available_devices();
+                    let adapters = if s.draws_a_window {
+                        lcc_gpu::adapters_or_list_later().ok_or_else(|| bad(C, "the graphics cards are still being listed; try again"))?
+                    } else {
+                        lcc_gpu::faces::available_devices()
+                    };
                     let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
                         .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad(C, format!("unknown graphics card `{raw}`")))?;
@@ -610,8 +620,16 @@ pub(crate) fn recognition_gpu_state(s: &Session) -> GpuState {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // asked for on the UI thread (the People view is where a start can open): no driver is waited for before one
+        // has answered a listing
+        if s.draws_a_window && lcc_gpu::adapters_or_list_later().is_none() {
+            return GpuState { checking: true, ..GpuState::default() };
+        }
         let (device_choice, prec, cache_dir) = configured_gpu(s);
         lcc_gpu::faces::set_cache_dir(cache_dir);
+        if s.draws_a_window {
+            return recognition_checked_later(device_choice, prec);
+        }
         match lcc_gpu::faces::accelerator_for((device_choice != "auto").then_some(device_choice.as_str()), prec) {
             Ok(gpu) => GpuState {
                 device: Some(lcc_faces::net::Accelerator::device(&*gpu)),
@@ -626,6 +644,34 @@ pub(crate) fn recognition_gpu_state(s: &Session) -> GpuState {
     {
         GpuState { why: Some("GPU acceleration is not supported on WebAssembly".into()), ..GpuState::default() }
     }
+}
+
+/// Making a face device waits for the driver: on a thread of its own, so the frame that asked goes on. The answer is
+/// kept for the next ask.
+#[cfg(not(target_arch = "wasm32"))]
+fn recognition_checked_later(device_choice: String, prec: lcc_gpu::faces::Precision) -> GpuState {
+    let checking = GpuState { checking: true, ..GpuState::default() };
+    set_gpu_state("recognition", checking.clone());
+    let asked = RECOGNITION_WRITES.load(std::sync::atomic::Ordering::Acquire);
+    let spawned = std::thread::Builder::new().name("lc-face-gpu-status".into()).spawn(move || {
+        let state = match lcc_gpu::faces::accelerator_for((device_choice != "auto").then_some(device_choice.as_str()), prec) {
+            Ok(gpu) => GpuState {
+                device: Some(lcc_faces::net::Accelerator::device(&*gpu)),
+                card: Some(gpu.card().id()),
+                precision: Some(gpu.precision_name()),
+                ..GpuState::default()
+            },
+            Err(why) => GpuState { why: Some(why), ..GpuState::default() },
+        };
+        // not over a verdict or a choice made meanwhile
+        if RECOGNITION_WRITES.load(std::sync::atomic::Ordering::Acquire) == asked {
+            set_gpu_state("recognition", state);
+        }
+    });
+    if spawned.is_err() {
+        set_gpu_state("recognition", GpuState::default());
+    }
+    checking
 }
 
 /// What `faces.gpu` and `faces.models.list` say about the GPU.
@@ -647,7 +693,8 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_devices: Vec<Value> = {
-        let cards = lcc_gpu::faces::available_devices();
+        // a one-shot CLI or MCP call waits for the list: it has no later moment to show it
+        let cards = if s.draws_a_window { lcc_gpu::adapters_or_list_later().unwrap_or_default() } else { lcc_gpu::faces::available_devices() };
         cards
             .iter()
             .map(|a| {

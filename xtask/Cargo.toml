@@ -14,7 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # release notes: `cargo xtask notes`
 lcc-notes = { workspace = true }
-chrono = { workspace = true }
 # the RAM `ci` sizes build jobs and test threads for, cgroup limits included (no dependencies)
 lcc-sysmem = { workspace = true }
 # corpus download checksums

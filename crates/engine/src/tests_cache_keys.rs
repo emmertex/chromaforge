@@ -854,7 +854,7 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
-        "all",
+        "all but plugin_filters",
         [
             0x4be7_af5e_12b6_beb3,
             0xe59e_591a_50a6_3d40_276a_ded5_df7a_4437,
@@ -863,6 +863,30 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
             0x9093_e0a4_57ec_ea42_386c_6e0e_9989_5f1a,
             0x68fc_13ff_982f_a679_e7fb_9f98_56b4_3c53,
             0x4bc9_5422_790e_1c00_617d_5ffa_3123_f918,
+        ],
+    ),
+    (
+        "plugin_filters",
+        [
+            0x851f_1485_4cb6_f9f5,
+            0x1b99_8935_3a0e_62de_c7b1_b57d_d37b_55fb,
+            0x555a_6833_34d6_7090_9551_c8c7_1b79_4843,
+            0x61bc_ac35_1b06_6c82_af8c_9834_2661_d5b8,
+            0x0297_2ed2_dd12_3a6d_6f06_d1ee_f804_58cf,
+            0x127a_5d75_4f3c_2bb8_5dfb_2e11_3f98_c7e1,
+            0xdee0_4013_c415_348e_38a4_a2ff_99c9_6a2b,
+        ],
+    ),
+    (
+        "all",
+        [
+            0x8b0e_4b57_a7b3_fc95,
+            0x530a_2bd6_5b8f_267c_78cc_425a_9921_b510,
+            0x62a2_bc80_096c_813a_40e0_83fa_2639_5775,
+            0xd4ae_888e_a26a_8e9c_8bc1_5f69_13df_04f3,
+            0x0860_7c0f_9561_a995_c09b_3dca_ab8a_fc38,
+            0x0b8f_3816_a7ed_83e0_c8a8_d905_9563_30ec,
+            0x1498_a386_ed46_c706_2051_466c_3b8c_6647,
         ],
     ),
 ];
@@ -876,10 +900,15 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
     );
     let golden = |name: &str| GOLDEN.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
     let (mut all, mut all_but_stand_in, mut all_but_profile_tone) = (KeyTerms::default(), KeyTerms::default(), KeyTerms::default());
+    let mut all_but_plugin_filters = KeyTerms::default();
     for (name, set) in stable() {
         let alone = with(set, GOLDEN_VALUE);
         assert_eq!(Some(golden_of(alone)), golden(name), "{name} alone: the layout of a kept key changed without a version bump");
         set(&mut all, GOLDEN_VALUE);
+        if name == "plugin_filters" {
+            continue;
+        }
+        set(&mut all_but_plugin_filters, GOLDEN_VALUE);
         if name != "profile_tone" {
             set(&mut all_but_profile_tone, GOLDEN_VALUE);
             if name != "stand_in" && name != "stand_in_file" {
@@ -900,13 +929,20 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
     );
     // (the same for the profile's tone: these are the numbers "all" had before that term existed)
     assert_eq!(Some(golden_of(all_but_profile_tone)), golden("all but profile_tone"), "the terms there were before the profile's tone");
-    assert_eq!(golden_of(KeyTerms { profile_tone: 0, ..all }), golden_of(all_but_profile_tone), "a profile tone of 0 is no term");
+    assert_eq!(golden_of(KeyTerms { profile_tone: 0, ..all_but_plugin_filters }), golden_of(all_but_profile_tone), "a profile tone of 0 is no term");
+    // (and for the plug-in filters' builds)
+    assert_eq!(Some(golden_of(all_but_plugin_filters)), golden("all but plugin_filters"), "the terms there were before the filters'");
+    assert_eq!(golden_of(KeyTerms { plugin_filters: 0, ..all }), golden_of(all_but_plugin_filters), "no filter is no term");
     // (a thumbnail from the thumbnail-level source never has it: grid thumbnails are what they were)
     for name in ["stand_in", "stand_in_file"] {
         assert_eq!(golden(name).map(|k| k[4]), golden("none").map(|k| k[4]), "a grid thumbnail from the thumbnail level has no {name}");
     }
     // (a row for each term and no other: a term is added with its golden keys)
-    assert_eq!(GOLDEN.len(), stable().len() + 4, "a row for every stable term, none, all, all but the stand-in's and all but the profile tone's");
+    assert_eq!(
+        GOLDEN.len(),
+        stable().len() + 5,
+        "a row for every stable term, none, all, and all but the newer ones (stand-in, profile tone, filters)"
+    );
     // (a counter is no part of a kept key)
     let counted = KeyTerms { model_generation: 9, arrival: 4, ..all };
     assert_eq!(golden_of(counted), golden_of(all), "a per-process counter reached a kept key");

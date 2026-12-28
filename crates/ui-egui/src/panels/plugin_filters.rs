@@ -473,42 +473,7 @@ fn lcc_filters_label(key: &str, spec: Option<&Value>) -> String {
 }
 
 pub(crate) fn humanise(key: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in key.chars() {
-        if matches!(c, '_' | '-' | ' ') {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_uppercase() && prev_lower {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut out = String::new();
-    for (i, w) in words.iter().enumerate() {
-        let acronym = w.chars().count() > 1 && w.chars().all(|c| !c.is_lowercase());
-        let w = if acronym { w.clone() } else { w.to_lowercase() };
-        if i == 0 {
-            let mut cs = w.chars();
-            if let Some(f) = cs.next() {
-                out.extend(f.to_uppercase());
-                out.push_str(cs.as_str());
-            }
-        } else {
-            out.push(' ');
-            out.push_str(&w);
-        }
-    }
-    if out.is_empty() { key.to_string() } else { out }
+    lcc_engine::plugin_param_label(key)
 }
 
 fn slider_id(uid: u32, key: &str) -> &'static str {

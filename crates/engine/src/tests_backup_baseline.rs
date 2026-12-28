@@ -45,7 +45,7 @@ const NOT_POPULATED: [(&str, &str); 4] = [
 ];
 
 /// Names the table leaves out that are not caches or are filled by what `used_library` already does.
-const NOT_CACHES: [&str; 19] = [
+const NOT_CACHES: [&str; 20] = [
     "backup.json",
     "restore.journal",
     ".restore-*.staged",
@@ -65,6 +65,7 @@ const NOT_CACHES: [&str; 19] = [
     "*.migrating",
     "*.partial",
     "*.corrupt-*",
+    "catalog.log.damaged-*",
 ];
 
 fn hits(pattern: &str, names: &[String]) -> Vec<String> {

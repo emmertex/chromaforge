@@ -19,6 +19,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
+mod former;
+pub use former::{Kind, UPSTREAM_STAMP, read_entries};
+
 /// Files in the entry folder that are not entries.
 pub const NOT_ENTRIES: &[&str] = &["README.md"];
 /// The sections an entry may use, in the order a release lists them. Older releases use other names too.
@@ -53,7 +56,7 @@ pub const UNRELEASED: &str = "Not released yet";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
-    /// The file's name (a path, from [`read_entries`]).
+    /// The file's name (a path, from [`read_unreleased`]).
     pub file: String,
     pub message: String,
 }
@@ -208,7 +211,7 @@ fn open_fence(lines: &[&str]) -> bool {
     heading_levels(lines.iter().copied().chain(["## "])).last().is_some_and(|(_, level)| level.is_none())
 }
 
-/// What a well-formed entry has to change before a release can take it: a section not in [`SECTIONS`], no bullet, a
+/// What a well-formed entry should change before a release: a section not in [`SECTIONS`], no bullet, a
 /// bullet longer than [`MAX_BULLET`] in the app, an em dash in what the app shows (its text has none), or `{app}` (which only
 /// the app fills in, not the release page).
 pub fn to_fix(entry: &Entry) -> Vec<String> {
@@ -238,7 +241,12 @@ pub fn to_fix(entry: &Entry) -> Vec<String> {
 
 /// Reads and checks every entry in `dir`, oldest first (date, then name). A missing folder has none; hidden files
 /// (`.DS_Store`) and [`NOT_ENTRIES`] are skipped; any other non-entry is an error.
-pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
+pub fn read_unreleased(dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
+    read_folder(dir, NOT_ENTRIES, parse_entry)
+}
+
+/// The entries in `dir`, each read by `parse` from its name and text; the names in `not_entries` are skipped.
+fn read_folder(dir: &Path, not_entries: &[&str], parse: fn(&str, &str) -> Result<Entry, Error>) -> Result<Vec<Entry>, Vec<Error>> {
     let shown = dir.display().to_string();
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
@@ -260,7 +268,7 @@ pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
             errors.push(error(&file, "the name is not UTF-8"));
             continue;
         };
-        if name.starts_with('.') || NOT_ENTRIES.contains(&name.as_str()) {
+        if name.starts_with('.') || not_entries.contains(&name.as_str()) {
             continue;
         }
         if path.is_dir() {
@@ -268,7 +276,7 @@ pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
             continue;
         }
         match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_entry(&name, &text) {
+            Ok(text) => match parse(&name, &text) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => errors.push(error(&file, e.message)),
             },
@@ -311,8 +319,8 @@ fn section_rank(section: &str, unknown: &[String]) -> usize {
 
 /// `docs/changelog/<version>.md` with `entries` gathered in: each under its `## Section`, after any entries already
 /// there, in date order. `existing` (the file as started by hand) is kept as written and gains its missing sections at
-/// the end; without it, a new file with sections in [`SECTIONS`] order. The title is `# <version> (<date>)`.
-pub fn release_changelog(existing: Option<&str>, version: &str, date: &str, entries: &[Entry]) -> String {
+/// the end; without it, a new file with sections titled `# <version>` with sections in [`SECTIONS`] order.
+pub fn release_changelog(existing: Option<&str>, version: &str, entries: &[Entry]) -> String {
     let mut sorted: Vec<&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| (&a.date, &a.name).cmp(&(&b.date, &b.name)));
     let mut unknown: Vec<String> = Vec::new();
@@ -323,13 +331,9 @@ pub fn release_changelog(existing: Option<&str>, version: &str, date: &str, entr
     }
     let existing = existing.map(clean);
     let parsed = existing.as_deref().map(sections);
-    let title = format!("# {version} ({date})");
-    let started = parsed.as_ref().map(|p| trimmed_block(&p.preamble)).unwrap_or_default();
-    // the title by hand, dated or not, gives way to the dated one; a text without a title gains it
-    let mut out = match started.split_once('\n') {
-        Some((first, rest)) if first.starts_with("# ") => format!("{title}\n{rest}"),
-        _ if started.is_empty() => format!("{title}\n"),
-        _ => format!("{title}\n\n{started}"),
+    let mut out = match &parsed {
+        Some(p) if !trimmed_block(&p.preamble).is_empty() => trimmed_block(&p.preamble),
+        _ => format!("# {version}\n"),
     };
     let mut done: BTreeSet<&str> = BTreeSet::new();
     let bodies = |section: &str| -> String { sorted.iter().filter(|e| e.heading == section).map(|e| e.body.as_str()).collect() };
@@ -542,7 +546,7 @@ pub fn whats_new(unreleased: &[Entry], releases: &[Release]) -> String {
         }
     };
     if !unreleased.is_empty() {
-        group(UNRELEASED, &release_changelog(None, UNRELEASED, "", unreleased));
+        group(UNRELEASED, &release_changelog(None, UNRELEASED, unreleased));
     }
     for r in releases.iter().take(RELEASES_SHOWN) {
         match release_date(&r.text) {

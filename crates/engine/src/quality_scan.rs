@@ -302,26 +302,28 @@ pub fn rating_after(photo: &Photo, previous: Option<QualityScan>, scan: &Quality
     if options.overwrite_metadata || ours { star } else { photo.rating }
 }
 
-/// The photos a scan looks at:
-/// - `scope: "selected"` (the default with `ids`): `ids`, else the selection, else the photos in
-///   view (the dialog's "the selected photos, else the photos in view");
-/// - `scope: "view"` (the default without `ids`): `ids`, else every photo in view;
+/// The photos a scan looks at: `ids` (or `id`) and nothing else when given, whatever `scope` says; else by `scope`:
+/// - `scope: "selected"`: the selection, else the photos in view (the dialog's "the selected photos, else the
+///   photos in view");
+/// - `scope: "view"` (the default): every photo in view;
 /// - `scope: "folder"`: every library photo in the folder shown — the Folders panel's choice, or
 ///   the folder Browse shows (its subfolders when the view shows them) — or in `path` (and its
 ///   subfolders, unless `subfolders: false`);
 /// - `scope: "catalog"`: every library photo.
 fn targets(s: &mut Session, p: &Value) -> Result<Vec<PhotoId>> {
-    let explicit_ids = p.get("ids").is_some_and(|v| !v.is_null());
+    // (`id` names a photo as `ids` does: left out here, a call for one photo would take the whole view)
+    let explicit_ids = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let scope = match p.get("scope").and_then(Value::as_str) {
         Some(scope) => scope,
         None if explicit_ids => "selected",
         None => "view",
     };
     let mut ids: Vec<PhotoId> = match scope {
+        // named photos are the whole target, whatever the scope (as `photo.analyze` resolves them): a scope never
+        // adds photos the caller did not name, since the run may write flags and ratings onto every one it takes
+        "selected" | "view" | "folder" | "catalog" if explicit_ids => s.targets(p)?,
         "selected" => {
-            if explicit_ids {
-                s.targets(p)?
-            } else if s.selection.ids.is_empty() {
+            if s.selection.ids.is_empty() {
                 // nothing selected (or one photo open with no selection): the view, so the dialog's
                 // "the photos in view" is what happens
                 s.visible_cloned()
@@ -329,13 +331,7 @@ fn targets(s: &mut Session, p: &Value) -> Result<Vec<PhotoId>> {
                 s.selected()
             }
         }
-        "view" => {
-            if explicit_ids {
-                s.targets(p)?
-            } else {
-                s.visible_cloned()
-            }
-        }
+        "view" => s.visible_cloned(),
         "folder" => {
             let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
             let (dir, deep) = match path {
@@ -827,9 +823,10 @@ impl Session {
     /// `to_the_end` (the user at a shell asked for the scan) measures the rest first; otherwise (an agent's server going
     /// away) it stops between batches. Either way what was measured is written. The run's summary, when one was running.
     pub fn finish_quality_scan_before_exit(&mut self, to_the_end: bool) -> Option<Value> {
-        let run = self.quality_scan.as_ref()?;
+        let run = self.quality_scan.as_mut()?;
         if to_the_end {
             log::warn!("Image Quality Scan: finishing the scan still running before exiting");
+            run.paced = false;
         } else {
             run.cancel.store(true, Ordering::Relaxed);
         }
@@ -852,7 +849,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Quality Scan",
             ["Library"],
             None,
-            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, unscored (how many of the pending photos nothing was scored for: stored with score 0 and a Pending verdict, never flagged or rated for it, and read by the score filters as having no score), rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
+            "{scope?: selected|view|folder|catalog (selected: the selection, else the photos in view; view (the default): the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids? or id? (only these photos, whatever the scope), path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, unscored (how many of the pending photos nothing was scored for: stored with score 0 and a Pending verdict, never flagged or rated for it, and read by the score filters as having no score), rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
             always,
             quality_scan
         ),

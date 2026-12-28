@@ -1,43 +1,24 @@
-//! `cargo xtask notes [--check | --release <version> [--date <YYYY-MM-DD>] [--dry-run]]`: release notes, one entry file
-//! per user-visible change (`docs/changelog/unreleased/README.md`).
+//! `cargo xtask notes [--check | --upstream | --release <version> [--dry-run]]`: per-change release notes (`docs/whats-new/`, `docs/changelog/unreleased/`).
 
 use std::path::Path;
 
+use lcc_notes::{Kind, UPSTREAM_STAMP};
+
+const WHATS_NEW: &str = "docs/whats-new.md";
+const WHATS_NEW_DIR: &str = "docs/whats-new";
 const CHANGELOG_DIR: &str = "docs/changelog";
 const UNRELEASED: &str = "docs/changelog/unreleased";
-/// Where What's New entries were until 26.52: a pull request from before may still bring one.
-const FORMER: &[&str] = &["docs/whats-new", "docs/whats-new.md"];
 
-const USAGE: &str = "usage: cargo xtask notes --check | --release <version> [--date <YYYY-MM-DD>] [--dry-run]";
+const USAGE: &str = "usage: cargo xtask notes --check | --upstream | --release <version> [--dry-run]";
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     match args {
         ["--check"] => check(root),
-        ["--release", version, rest @ ..] => {
-            let (mut date, mut dry_run) = (today()?, false);
-            let mut rest = rest.iter();
-            while let Some(arg) = rest.next() {
-                match (*arg, rest.as_slice().first()) {
-                    ("--dry-run", _) => dry_run = true,
-                    ("--date", Some(given)) if lcc_notes::valid_date(given) => {
-                        date = (*given).to_string();
-                        rest.next();
-                    }
-                    _ => return Err(USAGE.to_string()),
-                }
-            }
-            release(root, version, &date, dry_run)
-        }
+        ["--upstream"] => record_upstream(root),
+        ["--release", version] => release(root, version, false),
+        ["--release", version, "--dry-run"] | ["--dry-run", "--release", version] => release(root, version, true),
         _ => Err(USAGE.to_string()),
     }
-}
-
-/// Today's date, UTC.
-fn today() -> Result<String, String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok());
-    now.and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-        .map(|t| t.format("%Y-%m-%d").to_string())
-        .ok_or_else(|| "the clock gives no date; pass --date <YYYY-MM-DD>".to_string())
 }
 
 /// The errors, one per line, with paths relative to the repo and `/`-separated on every OS.
@@ -46,43 +27,50 @@ fn list(errors: &[lcc_notes::Error], root: &Path) -> String {
     errors.iter().map(|e| format!("\n  {}", e.to_string().replace('\\', "/").replace(&prefix, ""))).collect()
 }
 
-/// What has to change before a release: entries that are well-formed but not as they should be, and files where
-/// What's New entries used to be. Only a warning in `--check`, because a pull request whose checks passed before the
-/// rules changed can still land such a file, and an error would then stop every other pull request.
-fn to_fix(root: &Path, entries: &[lcc_notes::Entry]) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> =
-        entries.iter().flat_map(|e| lcc_notes::to_fix(e).into_iter().map(|m| format!("{UNRELEASED}/{}: {m}", e.name))).collect();
-    for former in FORMER {
-        let path = root.join(former);
-        let mut files = Vec::new();
-        if path.is_file() {
-            files.push((*former).to_string());
-        } else if path.is_dir() {
-            for item in std::fs::read_dir(&path).map_err(|e| format!("{former}: {e}"))? {
-                let name = item.map_err(|e| format!("{former}: {e}"))?.file_name().to_string_lossy().into_owned();
-                if !name.starts_with('.') {
-                    files.push(format!("{former}/{name}"));
-                }
-            }
-        }
-        files.sort();
-        out.extend(files.into_iter().map(|f| format!("{f}: What's New has no entries of its own any more; describe the change in {UNRELEASED}/")));
-    }
-    Ok(out)
+/// The hash of upstream's What's New, line endings aside (a Windows checkout may write CRLF).
+fn whats_new_hash(root: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let path = root.join(WHATS_NEW);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(text.replace("\r\n", "\n").as_bytes())))
 }
 
-fn lines(items: &[String]) -> String {
-    items.iter().map(|i| format!("\n  {i}")).collect()
+fn stamp_path(root: &Path) -> std::path::PathBuf {
+    root.join(WHATS_NEW_DIR).join(UPSTREAM_STAMP)
+}
+
+pub fn record_upstream(root: &Path) -> Result<(), String> {
+    let hash = whats_new_hash(root)?;
+    let path = stamp_path(root);
+    std::fs::write(&path, format!("{hash}  {WHATS_NEW}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("notes: recorded {WHATS_NEW} as upstream's ({}/{UPSTREAM_STAMP})", WHATS_NEW_DIR);
+    Ok(())
 }
 
 pub fn check(root: &Path) -> Result<(), String> {
-    let entries = lcc_notes::read_entries(&root.join(UNRELEASED))
-        .map_err(|errors| format!("notes: entries to fix ({UNRELEASED}/README.md):{}", list(&errors, root)))?;
-    println!("notes: well-formed: {}", count(entries.len()));
-    let fix = to_fix(root, &entries)?;
-    if !fix.is_empty() {
-        println!("warning: notes: to fix before the next release ({UNRELEASED}/README.md):{}", lines(&fix));
+    let mut problems = String::new();
+    let mut counts = Vec::new();
+    for (kind, dir, what) in [(Kind::WhatsNew, WHATS_NEW_DIR, "What's New"), (Kind::Changelog, UNRELEASED, "changelog")] {
+        match lcc_notes::read_entries(kind, &root.join(dir)) {
+            Ok(entries) => counts.push(format!("{what}: {}", count(entries.len()))),
+            Err(errors) => problems.push_str(&format!("\n{what} entries to fix ({dir}/README.md):{}", list(&errors, root))),
+        }
     }
+    let recorded = std::fs::read_to_string(stamp_path(root)).unwrap_or_default();
+    let recorded = recorded.split_whitespace().next().unwrap_or_default();
+    match whats_new_hash(root) {
+        Err(e) => problems.push_str(&format!("\n{e}")),
+        Ok(hash) if hash != recorded => problems.push_str(&format!(
+            "\n{WHATS_NEW} changed since the last upstream merge recorded it. It holds upstream's entries only: put a \
+             new entry in its own file, {WHATS_NEW_DIR}/<YYYY-MM-DD>-<slug>.md ({WHATS_NEW_DIR}/README.md). After an \
+             upstream merge, record the merged file with `cargo xtask notes --upstream`."
+        )),
+        Ok(_) => {}
+    }
+    if !problems.is_empty() {
+        return Err(format!("notes:{problems}"));
+    }
+    println!("notes: well-formed: {}; {WHATS_NEW} is upstream's as last recorded", counts.join(", "));
     Ok(())
 }
 
@@ -94,18 +82,15 @@ fn valid_version(version: &str) -> bool {
     version.starts_with(|c: char| c.is_ascii_digit()) && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-fn release(root: &Path, version: &str, date: &str, dry_run: bool) -> Result<(), String> {
+fn release(root: &Path, version: &str, dry_run: bool) -> Result<(), String> {
     if !valid_version(version) {
         return Err(format!("`{version}` is not a version (like 0.9.1 or 0.10.0-rc1); nothing changed\n{USAGE}"));
     }
     let dir = root.join(UNRELEASED);
-    let entries = lcc_notes::read_entries(&dir).map_err(|errors| format!("entries to fix first; nothing changed:{}", list(&errors, root)))?;
-    let fix = to_fix(root, &entries)?;
-    if !fix.is_empty() {
-        return Err(format!("to fix first ({UNRELEASED}/README.md); nothing changed:{}", lines(&fix)));
-    }
+    let entries = lcc_notes::read_entries(Kind::Changelog, &dir)
+        .map_err(|errors| format!("changelog entries to fix first; nothing changed:{}", list(&errors, root)))?;
     if entries.is_empty() {
-        return Err(format!("no entries in {UNRELEASED}/; nothing changed"));
+        return Err(format!("no changelog entries in {UNRELEASED}/; nothing changed"));
     }
     let target = root.join(CHANGELOG_DIR).join(format!("{version}.md"));
     let existing = match std::fs::read_to_string(&target) {
@@ -113,7 +98,7 @@ fn release(root: &Path, version: &str, date: &str, dry_run: bool) -> Result<(), 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}; nothing changed", target.display())),
     };
-    let text = lcc_notes::release_changelog(existing.as_deref(), version, date, &entries);
+    let text = lcc_notes::release_changelog(existing.as_deref(), version, &entries);
     let shown = format!("{CHANGELOG_DIR}/{version}.md");
     if dry_run {
         print!("{text}");
@@ -154,101 +139,75 @@ mod tests {
     fn root(name: &str) -> Root {
         let dir = std::env::temp_dir().join(format!("xtask-notes-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(UNRELEASED)).unwrap();
+        for sub in [WHATS_NEW_DIR, UNRELEASED] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join(WHATS_NEW), "# What's new in {app}\n\n## 2026-10-14\n\n### Up\n- u\n").unwrap();
+        std::fs::write(dir.join(WHATS_NEW_DIR).join("2026-10-16-ours.md"), "### Ours\n- o\n").unwrap();
+        record_upstream(&dir).unwrap();
         Root(dir)
     }
 
     fn write(root: &Path, rel: &str, text: &str) {
-        let path = root.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+        std::fs::write(root.join(rel), text).unwrap();
     }
 
-    fn warnings(root: &Path) -> String {
-        to_fix(root, &lcc_notes::read_entries(&root.join(UNRELEASED)).unwrap()).unwrap().join("\n")
+    #[test]
+    fn an_entry_added_to_upstreams_file_is_sent_to_its_own_file() {
+        let r = root("edited");
+        let path = r.0.join(WHATS_NEW);
+        let text = std::fs::read_to_string(&path).unwrap().replace("## 2026-10-14", "## 2026-10-16\n\n### Mine\n- m\n\n## 2026-10-14");
+        std::fs::write(&path, text).unwrap();
+        let err = check(&r.0).unwrap_err();
+        assert!(err.contains("docs/whats-new/<YYYY-MM-DD>-<slug>.md"), "the message says where entries go: {err}");
+        record_upstream(&r.0).unwrap();
+        assert_eq!(check(&r.0), Ok(()), "recording an upstream merge's result clears it");
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace('\n', "\r\n")).unwrap();
+        assert_eq!(check(&r.0), Ok(()), "a CRLF checkout is the same file");
     }
 
     #[test]
     fn check_names_each_malformed_entry() {
         let r = root("bad");
-        write(&r.0, "docs/changelog/unreleased/2026-10-16-bad.md", "- no heading\n");
+        write(&r.0, "docs/whats-new/2026-10-16-bad.md", "- no heading\n");
         write(&r.0, "docs/changelog/unreleased/2026-02-30-date.md", "## Fixes\n- a\n");
         let err = check(&r.0).unwrap_err();
-        assert!(err.contains("docs/changelog/unreleased/2026-10-16-bad.md: line 1"), "{err}");
+        assert!(err.contains("docs/whats-new/2026-10-16-bad.md: line 1"), "{err}");
         assert!(err.contains("docs/changelog/unreleased/2026-02-30-date.md: `2026-02-30` is not a date"), "{err}");
-    }
-
-    #[test]
-    fn entries_in_the_former_places_and_long_bullets_warn_and_stop_a_release() {
-        let r = root("grace");
-        write(&r.0, "docs/changelog/unreleased/2026-10-16-a.md", "## Fixes\n- **A**\n");
-        assert_eq!(warnings(&r.0), "");
-        for (file, text, want) in [
-            ("docs/whats-new/2026-10-16-late.md", "### Late\n- l\n", "docs/whats-new/2026-10-16-late.md: What's New has no entries"),
-            ("docs/whats-new.md", "# What's new\n", "docs/whats-new.md: What's New has no entries"),
-            ("docs/changelog/unreleased/2026-10-17-b.md", "## Fixed\n- b\n", "2026-10-17-b.md: `## Fixed` is not one"),
-            ("docs/changelog/unreleased/2026-10-17-b.md", &format!("## Fixes\n- {}\n", "b".repeat(300)), "has 300 characters"),
-        ] {
-            write(&r.0, file, text);
-            assert_eq!(check(&r.0), Ok(()), "{file}: a late file doesn't stop other pull requests");
-            assert!(warnings(&r.0).contains(want), "{file}: {}", warnings(&r.0));
-            let err = run(&r.0, &["--release", "0.9.1"]).unwrap_err();
-            assert!(err.contains("nothing changed") && err.contains(want), "{err}");
-            assert!(!r.0.join("docs/changelog/0.9.1.md").exists() && r.0.join("docs/changelog/unreleased/2026-10-16-a.md").exists());
-            std::fs::remove_file(r.0.join(file)).unwrap();
-        }
-        run(&r.0, &["--release", "0.9.1"]).unwrap();
+        std::fs::remove_file(r.0.join(stamp_path(&r.0))).unwrap();
+        assert!(check(&r.0).unwrap_err().contains("changed since the last upstream merge"), "no record is a mismatch");
     }
 
     #[test]
     fn release_gathers_the_entries_and_deletes_them() {
         let r = root("release");
-        write(&r.0, "docs/changelog/unreleased/2026-10-16-a.md", "## Fixes\n- **A**\n  - Detail\n");
+        write(&r.0, "docs/changelog/unreleased/2026-10-16-a.md", "## Fixes\n- **A**\n");
         write(&r.0, "docs/changelog/unreleased/2026-10-17-b.md", "## Library\n- **B**\n");
         write(&r.0, "docs/changelog/unreleased/README.md", "How entries work\n");
         run(&r.0, &["--release", "0.9.1", "--dry-run"]).unwrap();
         assert!(!r.0.join("docs/changelog/0.9.1.md").exists(), "--dry-run writes nothing");
         assert!(r.0.join("docs/changelog/unreleased/2026-10-16-a.md").exists(), "--dry-run deletes nothing");
-        run(&r.0, &["--release", "0.9.1", "--date", "2026-10-18"]).unwrap();
+        run(&r.0, &["--release", "0.9.1"]).unwrap();
         let text = std::fs::read_to_string(r.0.join("docs/changelog/0.9.1.md")).unwrap();
-        assert_eq!(text, "# 0.9.1 (2026-10-18)\n\n## Library\n\n- **B**\n\n## Fixes\n\n- **A**\n  - Detail\n");
+        assert_eq!(text, "# 0.9.1\n\n## Library\n\n- **B**\n\n## Fixes\n\n- **A**\n");
         let left: Vec<String> =
             std::fs::read_dir(r.0.join(UNRELEASED)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left, ["README.md"], "the gathered entries are gone, the README stays");
         let err = run(&r.0, &["--release", "0.9.1"]).unwrap_err();
-        assert!(err.contains("no entries"), "{err}");
+        assert!(err.contains("no changelog entries"), "{err}");
     }
 
     #[test]
-    fn a_release_without_a_date_takes_todays() {
-        let r = root("today");
-        write(&r.0, "docs/changelog/unreleased/2026-10-16-a.md", "## Fixes\n- **A**\n");
-        let before = today().unwrap();
-        run(&r.0, &["--release", "0.9.1"]).unwrap();
-        let text = std::fs::read_to_string(r.0.join("docs/changelog/0.9.1.md")).unwrap();
-        let date = lcc_notes::release_date(&text).unwrap();
-        assert!(date == before || date == today().unwrap(), "{date}");
-    }
-
-    #[test]
-    fn release_changes_nothing_when_an_entry_is_malformed_or_the_arguments_are_odd() {
+    fn release_changes_nothing_when_an_entry_is_malformed_or_the_version_is_odd() {
         let r = root("refuse");
         write(&r.0, "docs/changelog/unreleased/2026-10-16-a.md", "## Fixes\n- **A**\n");
+        write(&r.0, "docs/changelog/unreleased/2026-10-16-b.md", "- no section\n");
+        assert!(run(&r.0, &["--release", "0.9.1"]).unwrap_err().contains("nothing changed"));
         for version in ["../0.9.1", "v0.9.1", "", "0.9 1"] {
             assert!(run(&r.0, &["--release", version]).unwrap_err().contains("is not a version"), "{version:?}");
         }
-        for args in [
-            &["--release"][..],
-            &[],
-            &["--release", "0.9.1", "--date"],
-            &["--release", "0.9.1", "--date", "2026-02-30"],
-            &["--release", "0.9.1", "x"],
-        ] {
-            assert!(run(&r.0, args).unwrap_err().contains("usage"), "{args:?}");
-        }
-        write(&r.0, "docs/changelog/unreleased/2026-10-16-b.md", "- no section\n");
-        assert!(run(&r.0, &["--release", "0.9.1"]).unwrap_err().contains("nothing changed"));
         assert!(!r.0.join("docs/changelog/0.9.1.md").exists());
         assert!(r.0.join("docs/changelog/unreleased/2026-10-16-a.md").exists());
+        assert!(run(&r.0, &["--release"]).is_err() && run(&r.0, &[]).is_err(), "usage errors");
     }
 }

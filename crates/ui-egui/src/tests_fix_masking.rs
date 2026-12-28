@@ -59,14 +59,13 @@ fn widgets(h: &Headless, prefix: &str) -> Vec<String> {
     v
 }
 
-/// The catalog (the English words as keys) of one language, the fork's messages over the base ones.
+/// The catalog (the English words as keys) of one language, plain and format messages.
 fn catalog(code: &str) -> BTreeMap<String, String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap_or_default()
     };
     let mut messages = read(dir.join(format!("{code}.json")));
-    messages.extend(read(dir.join("fork").join(format!("{code}.json"))));
     messages.extend(read(dir.join(format!("{code}-formats.json"))));
     messages
 }
@@ -444,7 +443,8 @@ fn a_section_title_clicked_in_solo_mode_folds_the_others_in_both_layouts() {
 #[test]
 fn the_section_menu_turns_solo_mode_on_in_both_layouts() {
     for compact in [false, true] {
-        let mut h = masking_panel(compact);
+        // (tall: a build with the AI features has more above the sections)
+        let mut h = masking_panel_of(compact, 2000.0);
         exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
         h.step();
         assert!(!h.app.ui.mask_solo);

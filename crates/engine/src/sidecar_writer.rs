@@ -53,6 +53,8 @@ struct State {
     stop: bool,
     /// The folder of the write being made.
     current: Option<PathBuf>,
+    /// The photo file of the write being made.
+    writing: Option<PathBuf>,
     /// The batch running (jobs queued since the writer was last idle): how many are done of how many, and its row in
     /// the activity stack while it runs.
     batch_done: u64,
@@ -127,6 +129,11 @@ impl Writer {
     pub fn stuck_folder(&self) -> Option<PathBuf> {
         let s = lock(&self.shared);
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
+    }
+
+    /// The photo file whose sidecar is being written now.
+    pub fn writing(&self) -> Option<PathBuf> {
+        lock(&self.shared).writing.clone()
     }
 
     /// Forget every write that has not started: its packet is of the library as held in memory. Each one's photo and
@@ -212,6 +219,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                     if let Some(job) = s.jobs.remove(&id) {
                         s.busy += 1;
                         s.current = job.preferred.parent().map(PathBuf::from);
+                        s.writing = Some(job.original.clone());
                         let guard = row.get_or_insert_with(|| {
                             activity.start(
                                 "sidecars",
@@ -242,6 +250,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         let mut s = lock(shared);
         s.busy = s.busy.saturating_sub(1);
         s.current = None;
+        s.writing = None;
         s.batch_done += 1;
         if s.queue.is_empty() && s.busy == 0 {
             // the batch is over: its row goes

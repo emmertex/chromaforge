@@ -13,6 +13,7 @@ pub mod facets;
 pub mod fault;
 mod finite;
 pub mod folders;
+pub mod imports;
 pub mod incoming;
 mod index;
 pub mod journal;
@@ -50,6 +51,8 @@ pub mod restore_lineage;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod progress;
 pub mod query;
+pub mod record;
+mod record_hash;
 pub mod remote;
 pub mod rules;
 pub mod safe_file;
@@ -72,6 +75,11 @@ use std::sync::Arc;
 pub use dates::{DateRun, GroupBy};
 pub use facets::FacetPick;
 pub use folders::{FolderNode, FolderRecord};
+pub use imports::{
+    AlbumRow, BeforeChunk, BeforeGroup, ChunkNo, ChunkRows, Cursor, ExceptionChunk, ExceptionCounter, ExceptionKind, ExceptionLine, FailKind,
+    ImportBegin, ImportChunk, ImportHeader, ImportId, ImportKind, ImportRecord, ImportRefusal, ImportStatus, Packed, Phase, PhotoRow, SourceStamp,
+    StackRow, WalStamp,
+};
 use index::file_path;
 pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
 pub use journal::{Journal, LoadReport, PersistStats, SnapshotPolicy, SnapshotTiming};
@@ -88,6 +96,12 @@ pub use stacks::StackTop;
 pub use store::{FsStore, MemStore, Store};
 pub use vignetting_maps::{ReferenceState, VignettingMapRecord, reference_photo};
 pub use xmp_state::{SidecarStat, XmpStamp, XmpStatus};
+
+/// Whether an I/O error of this kind means there is no room to write: the drive is full, or the account's share of it is.
+/// The one rule for every writer, so that the same condition is not "drive full" in one place and another failure elsewhere.
+pub fn is_drive_full(kind: std::io::ErrorKind) -> bool {
+    matches!(kind, std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+}
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {
@@ -106,13 +120,16 @@ pub enum CatalogError {
     Corrupt(String),
     #[error("catalog storage: {0}")]
     Io(String),
-    /// The drive is full. Told by the I/O error's kind ([`std::io::ErrorKind::StorageFull`]), never by its text.
+    /// The drive is full. Told by the I/O error's kind ([`is_drive_full`]), never by its text.
     #[error("catalog storage: the drive is full ({0})")]
     StorageFull(String),
     /// A catalog in memory that an internal error left half changed ([`Catalog::is_suspect`]) is not written to the
     /// store, the log, a sidecar or a replica. Nothing was written.
     #[error("the catalog in memory is not whole after an internal error, so it was not saved")]
     Suspect,
+    /// An op of the import journal was refused ([`imports`]); nothing changed.
+    #[error("import journal: {0}")]
+    Import(ImportRefusal),
     /// Written by a newer app version; nothing read or modified.
     #[error("this catalog was written by a newer version of the app ({0}); update the app to open it. The catalog was left unchanged.")]
     Newer(String),
@@ -409,6 +426,28 @@ pub enum Op {
         id: lcc_develop::VignettingMapId,
         withdrawn: bool,
     },
+    /// A streamed import's chunk: its rows, before-images and exceptions, and where the import stands after it. Never
+    /// logged (its chunk's checkpoint writes it) and never an undo step; its inverse is [`Op::ImportUnchunk`]. Format v33.
+    ImportChunk {
+        chunk: Box<ImportChunk>,
+    },
+    /// The inverse of [`Op::ImportChunk`], for a batch's rollback only (`header: None` removes the record the chunk
+    /// created). Never logged. Format v33.
+    ImportUnchunk {
+        import: ImportId,
+        header: Option<Arc<ImportHeader>>,
+        chunk: Option<ChunkNo>,
+    },
+    /// An import's status. `Complete` and `Forgotten` also drop its before-images and exceptions: applied alone, never
+    /// logged, no inverse, refused in a batch. Format v33.
+    ImportStatus {
+        import: ImportId,
+        status: ImportStatus,
+    },
+    /// Removes an import's record: applied alone, never logged, no inverse, refused in a batch. Format v33.
+    ImportDrop {
+        import: ImportId,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -472,6 +511,13 @@ pub struct Catalog {
     /// Whether an apply left the records half changed ([`Catalog::is_suspect`]). Never saved.
     #[serde(skip)]
     suspect: Suspect,
+    /// The journal of streamed imports ([`imports`]; format version 33). Kept in the store's own tables, not in the JSON
+    /// form of a catalog (only a library in a folder has any).
+    #[serde(skip)]
+    imports: BTreeMap<ImportId, Arc<ImportRecord>>,
+    /// The imports found damaged when the library was opened ([`Catalog::import_is_damaged`]). Never saved.
+    #[serde(skip)]
+    damaged_imports: imports::DamagedImports,
 }
 
 /// The two ways a catalog in memory stops being whole ([`Catalog::is_suspect`]). Compares equal whatever it holds, like
@@ -566,6 +612,8 @@ struct Changes {
     broad: u64,
     /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
     keyword_list: u64,
+    /// The latest revision made by an op that gave a photo that is there another file.
+    files: u64,
     /// Changes up to this revision are no longer all in `touched`.
     floor: u64,
     /// The revision the last op recorded here made. When the catalog's revision is another, it was set from
@@ -1051,6 +1099,12 @@ impl Catalog {
         Some(if self.changes.keyword_list > revision { photos.with(Aspects::KEYWORD_LIST) } else { photos })
     }
 
+    /// The latest revision at which a photo that was in the library got another file (moved, renamed, relinked): what looks photos
+    /// up by path, and is kept while the library changes, is out of date when this is another number than when it was made.
+    pub fn files_changed_at(&self) -> u64 {
+        self.changes.files
+    }
+
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
         self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor && self.changes.broad <= revision
@@ -1112,6 +1166,7 @@ impl Catalog {
         self.forget_other_past();
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
+        let files = self.changes.files;
         self.changes.torn = false;
         // (left set when the apply panics: the records are then half changed, whoever catches the panic; an op that goes
         // through afterwards does not make them whole, so what an earlier one left set is remembered)
@@ -1143,6 +1198,7 @@ impl Catalog {
                     }
                     self.changes.broad = broad;
                     self.changes.keyword_list = keyword_list;
+                    self.changes.files = files;
                 }
                 return Err(e);
             }
@@ -1158,6 +1214,12 @@ impl Catalog {
     /// a later success.
     pub fn is_suspect(&self) -> bool {
         self.suspect.applying || self.suspect.torn_seen
+    }
+
+    /// Say that the records are half changed: for a caller that applied something and then could not take it back (an
+    /// inverse that failed, a panic between an apply and its inverse). The same state a failed rollback leaves.
+    pub fn mark_torn(&mut self) {
+        self.suspect.torn_seen = true;
     }
 
     /// The catalog was just loaded from what is saved, and replay tolerated a record that failed (as ever): it is what the
@@ -1232,6 +1294,9 @@ impl Catalog {
         // An op that changes one photo says which (`photo_mut`, and adding or removing it below). Most other kinds
         // can change what any photo matches or where it sorts: an album's photos or rules, a stack. The keyword
         // list changes only lists of keywords. Listed kind by kind, so a new one has to be put on one side.
+        if matches!(op, Op::SetFile { .. } | Op::Relink { .. }) {
+            self.changes.files = self.revision.saturating_add(1);
+        }
         match &op {
             // (a photo that comes, goes, or changes what it is to the library counts for every tally; so do the
             // rare kinds whose reach nobody has to think about)
@@ -1299,6 +1364,8 @@ impl Catalog {
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. }
             | Op::SetSavedLocation { .. } => self.changes.broad = self.revision.saturating_add(1),
+            // (the import journal: nothing a filter, tally or sort reads)
+            Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => {}
             // (no photo matches, counts or sorts by it: only lists of keywords change)
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
             // (its reference photo matches the library filter and the smart-collection rule by it; the photos that
@@ -1381,11 +1448,7 @@ impl Catalog {
             }
             Op::SetMeta { id, mut meta } => {
                 let p = self.photo_mut(id)?;
-                meta.gps_removed = match (p.meta.gps, meta.gps) {
-                    (_, Some(_)) => None,
-                    (Some(was), None) => Some(was),
-                    (None, None) => p.meta.gps_removed,
-                };
+                meta.gps_removed = Meta::gps_removed_after(p.meta.gps, meta.gps, p.meta.gps_removed);
                 Op::SetMeta { id, meta: Box::new(std::mem::replace(&mut p.meta, *meta)) }
             }
             Op::SetDeleted { id, deleted } => {
@@ -1818,7 +1881,15 @@ impl Catalog {
                 }
                 None => Op::Batch { ops: Vec::new() },
             },
+            Op::ImportChunk { chunk } => self.import_chunk(*chunk)?,
+            Op::ImportUnchunk { import, header, chunk } => self.import_unchunk(import, header, chunk)?,
+            Op::ImportStatus { import, status } => self.import_status(import, status)?,
+            Op::ImportDrop { import } => self.import_drop(import)?,
             Op::Batch { ops } => {
+                // (no inverse could bring back what these drop: refused before anything is applied)
+                if ops.iter().any(Op::ends_an_import) {
+                    return Err(ImportRefusal::EndInBatch.into());
+                }
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
                     match self.apply_inner(op) {
@@ -2118,7 +2189,11 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetXmpStamp { .. }
         | Op::SetSha1 { .. }
         | Op::AddVignettingMap { .. }
-        | Op::SetVignettingMapState { .. } => false,
+        | Op::SetVignettingMapState { .. }
+        | Op::ImportChunk { .. }
+        | Op::ImportUnchunk { .. }
+        | Op::ImportStatus { .. }
+        | Op::ImportDrop { .. } => false,
     }
 }
 
@@ -2311,6 +2386,8 @@ mod tests_id_guards;
 #[cfg(test)]
 mod tests_import_remap;
 #[cfg(test)]
+mod tests_imports;
+#[cfg(test)]
 mod tests_index;
 #[cfg(test)]
 mod tests_journal;
@@ -2333,6 +2410,8 @@ mod tests_open_writes_nothing;
 mod tests_quality;
 #[cfg(test)]
 mod tests_random_worlds;
+#[cfg(test)]
+mod tests_record;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

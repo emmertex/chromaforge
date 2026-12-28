@@ -5,8 +5,9 @@
 //! `(x + y) & 1 == gpar`, row by row. Every access is checked; a coordinate outside the area or of the wrong parity
 //! gives `None`.
 
-/// Rows whose raw index is `MASK_ROW` modulo 12 hold camera-filled values in the blue sites; the measurement
-/// replaces the green sites of those rows by the mean of the sites two rows above and below.
+/// Rows whose raw index is `MASK_ROW` modulo 12 hold camera-filled values in the blue sites (measured on the Z 8,
+/// the only body merged: [`crate::pixelshift::measured_camera`]). The measurement leaves those rows out; the tile
+/// planes of the analysis fill their green sites with the mean of the sites two rows above and below.
 pub const MASK_PERIOD: usize = 12;
 pub const MASK_ROW: usize = 5;
 

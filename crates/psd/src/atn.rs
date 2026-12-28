@@ -228,6 +228,7 @@ fn write_item(out: &mut Vec<u8>, item: &AtnItem) -> Result<()> {
     match &item.descriptor {
         None => out.put_i32(0),
         Some(d) => {
+            d.check()?;
             out.put_i32(-1);
             d.write(out);
         }
@@ -241,6 +242,12 @@ fn count(n: usize, what: &'static str) -> Result<u32> {
 
 /// Writes an `.atn` file (version 16).
 pub fn write(f: &AtnFile) -> Result<Vec<u8>> {
+    if f.actions.len() > MAX_ACTIONS {
+        return Err(PsdError::LimitExceeded("too many actions in one set"));
+    }
+    if f.actions.iter().any(|a| a.items.len() > MAX_ITEMS) {
+        return Err(PsdError::LimitExceeded("too many steps in one action"));
+    }
     let mut out = Vec::new();
     out.put_u32(VERSION);
     f.name.write(&mut out);

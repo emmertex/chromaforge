@@ -27,10 +27,7 @@ fn spot_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
 fn provider(p: &Value, c: &str) -> Result<lcc_genfill::cloud::Provider> {
     match str_param(p, "provider") {
         None => Ok(lcc_genfill::cloud::DEFAULT),
-        Some(id) => lcc_genfill::cloud::Provider::from_id(id).ok_or_else(|| {
-            let ids: Vec<&str> = lcc_genfill::cloud::ALL.iter().map(|p| p.info().id).collect();
-            bad(c, format!("unknown provider `{id}` (one of {})", ids.join(", ")))
-        }),
+        Some(id) => lcc_genfill::cloud::Provider::parse(id).map_err(|e| bad(c, e)),
     }
 }
 

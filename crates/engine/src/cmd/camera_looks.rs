@@ -2,9 +2,10 @@
 //! person's raw + JPEG pairs ([`lcc_camprof::jpeg_look`]) and keeps it as a profile in the
 //! *Camera Matching* group of the profile browser (an imported `.cube` look, Amount 0–200 %).
 //!
-//! The raw side is the app's render of the raw with its current settings (import defaults give the
-//! look that a fresh import should get); the JPEG side is the camera's JPEG as decoded. Only the
-//! fitted table is kept: nothing of the photos is written anywhere.
+//! The raw side is the app's render of the raw with its current settings, but with no look and no
+//! crop or transform (the fitted look takes the look's place); the JPEG side is the camera's JPEG
+//! with none of the edits made to it here. Only the fitted table is kept: nothing of the photos is
+//! written anywhere.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -52,6 +53,16 @@ fn auto_pairs(s: &Session, ids: &[PhotoId]) -> Vec<(PhotoId, PhotoId)> {
             _ => None,
         })
         .collect()
+}
+
+/// What the raw of a pair is rendered with: its settings without their look (which the fitted one replaces, so it
+/// must not be fitted on top of it) and without crop or transform (which would pair different parts of the frame).
+fn raw_side(photo: &lcc_catalog::Photo) -> lcc_develop::DevelopSettings {
+    let mut settings = (*photo.develop).clone();
+    let plain = lcc_develop::Profile::default();
+    (settings.profile.id, settings.profile.amount) = (plain.id, plain.amount);
+    settings.geometry = photo.camera_defaults().geometry;
+    settings
 }
 
 /// The `pairs` param (`[[raw, jpeg], …]`), else pairs found among the targets.
@@ -103,8 +114,13 @@ fn fit_look(s: &mut Session, p: &Value) -> Result<Value> {
         if task.is_cancelled() {
             return Err(bad(C, "cancelled"));
         }
-        let a = s.render_now(raw, SAMPLE_SIDE, SAMPLE_SIDE);
-        let b = s.render_now(jpeg, SAMPLE_SIDE, SAMPLE_SIDE);
+        let raw_settings = s.rendered_photo_of(raw).map(|p| raw_side(&p));
+        // the JPEG is the camera's rendering only as it came: a preset on import or a later edit is not part of it
+        let jpeg_settings = s.catalog.photo(jpeg).map(|p| p.camera_defaults());
+        let mut render =
+            |id, settings: Option<lcc_develop::DevelopSettings>| s.render_now_with(id, SAMPLE_SIDE, SAMPLE_SIDE, &settings.ok_or("no such photo")?);
+        let a = render(raw, raw_settings);
+        let b = render(jpeg, jpeg_settings);
         match (a, b) {
             (Ok(a), Ok(b)) => {
                 let (aw, ah, bw, bh) = (a.image.width, a.image.height, b.image.width, b.image.height);
@@ -114,7 +130,9 @@ fn fit_look(s: &mut Session, p: &Value) -> Result<Value> {
                     failed.push(json!([[raw.0, jpeg.0], "the JPEG's shape differs from the raw's"]));
                     continue;
                 }
-                match lcc_camprof::jpeg_look::samples_from_images(&a.image.data, aw, ah, &b.image.data, bw, bh) {
+                // each pair its share of what the fit takes, so memory doesn't grow with the pairs
+                let share = lcc_camprof::jpeg_look::MAX_SAMPLES / n;
+                match lcc_camprof::jpeg_look::samples_from_images(&a.image.data, aw, ah, &b.image.data, bw, bh, share) {
                     Some(v) => samples.extend(v),
                     None => failed.push(json!([[raw.0, jpeg.0], "empty render"])),
                 }
@@ -213,6 +231,56 @@ mod tests {
         assert!(after < before * 0.35, "before {before:.2} after {after:.2}");
         lcc_pipeline::lut::unregister(&id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The camera's rendering is fitted, not the edits: neither the JPEG's (a preset on import, a change made
+    /// since) nor a look already on the raw go into the table.
+    #[test]
+    fn edits_on_the_jpeg_and_a_look_on_the_raw_stay_out_of_the_fit() {
+        let dir = std::env::temp_dir().join(format!("lc-camlook-edited-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (192, 128);
+        let src = |x: usize, y: usize| [(x * 250 / w) as u8, (y * 250 / h) as u8, (((x + y) * 7) % 250) as u8];
+        let (a, b) = (dir.join("scene.jpg"), dir.join("scene-camera.jpg"));
+        write_jpeg(&a, w, h, src);
+        write_jpeg(&b, w, h, |x, y| camera(src(x, y)));
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()]})).unwrap();
+        let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let (ra, rb) = (PhotoId(ids[0]), PhotoId(ids[1]));
+        let target = s.render_now(rb, 192, 192).unwrap().image;
+        let plain = s.render_now(ra, 192, 192).unwrap().image;
+        s.execute("develop.set", &json!({"ids": [ids[1]], "control": "light.exposure", "value": -1.5})).unwrap();
+        s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+        s.execute("develop.profile", &json!({"id": "lc.mono"})).unwrap();
+        let out = s.execute("profile.fitCameraLook", &json!({"pairs": [[ids[0], ids[1]]], "name": "Test cam"})).unwrap();
+        let id = out["id"].as_str().unwrap().to_string();
+        // the fit itself changed neither photo
+        assert_eq!(s.catalog.photo(ra).unwrap().develop.profile.id, "lc.mono");
+        s.execute("develop.profile", &json!({"id": id})).unwrap();
+        let looked = s.render_now(ra, 192, 192).unwrap().image;
+        let (before, after) = (mean_diff(&plain, &target), mean_diff(&looked, &target));
+        assert!(after < before * 0.35, "before {before:.2} after {after:.2}");
+        lcc_pipeline::lut::unregister(&id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The table is written as a `.cube` and read and applied by the pipeline: both lookups must agree.
+    #[test]
+    fn the_cube_the_pipeline_reads_looks_up_as_the_fitted_table_does() {
+        let samples: Vec<_> = (0..4000u32)
+            .map(|i| {
+                let c = [i % 16, (i / 16) % 16, (i / 256) % 16].map(|v| v as f32 / 15.0);
+                (c, [c[0] * c[0], c[1] * 0.8 + c[2] * 0.2, c[2].sqrt()])
+            })
+            .collect();
+        let look = lcc_camprof::jpeg_look::fit(&samples).unwrap();
+        let cube = lcc_pipeline::lut::Lut3d::parse_cube(&look.to_cube("parity")).unwrap();
+        for i in 0..1000u32 {
+            let c = [i * 7 % 101, i * 13 % 103, i * 29 % 107].map(|v| v as f32 / 100.0);
+            let (ours, theirs) = (look.apply(c), cube.apply(c));
+            assert!(ours.iter().zip(theirs).all(|(a, b)| (a - b).abs() < 2e-5), "{c:?}: {ours:?} vs {theirs:?}");
+        }
     }
 
     #[test]

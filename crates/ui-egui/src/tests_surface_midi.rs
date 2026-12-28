@@ -450,3 +450,67 @@ fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
         assert_eq!(r["ok"], false, "{r}");
     }
 }
+
+/// A controller that is unplugged can't send the release of a key it holds.
+#[test]
+fn a_lost_port_lets_its_keys_go() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    let p = s.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+    p.base.insert("midi.note.1.46".into(), Binding::command("brush.erase"));
+    let mut h = demo(s);
+    open_photo(&mut h);
+    let port = |open| vec![PortInfo { name: "X-TOUCH MINI".into(), open, error: None }];
+    *h.app.surface.midi.ports.found.write().unwrap() = port(true);
+    h.settle(T);
+    midi(&mut h, &[0x90, 46, 127]);
+    h.settle(T);
+    assert!(h.app.ui.brush_erase, "erasing while held");
+    *h.app.surface.midi.ports.found.write().unwrap() = port(false);
+    h.settle(T);
+    h.step();
+    assert!(!h.app.ui.brush_erase, "still erasing");
+}
+
+/// What a control sends is not told by its first message: it is guessed again from the next ones.
+#[test]
+fn a_learnt_control_is_guessed_again_from_what_it_goes_on_sending() {
+    let mut s = settings();
+    s.midi.feedback = false;
+    let mut h = demo(s);
+    open_photo(&mut h);
+    let mode = |h: &Headless, id: &str| h.app.surface.settings().midi.controls.get(id).map(|c| c.mode);
+    // learnt from a button: 127 on the press reads as a turn until the 0 of the release comes
+    h.app.surface.runtime.arm_learn();
+    midi(&mut h, &[0xB0, 40, 127]);
+    midi(&mut h, &[0xB0, 40, 0]);
+    assert_eq!(mode(&h, "midi.cc.1.40"), Some(CcMode::Button));
+    // learnt from a fader near the bottom: it reads as an endless knob until it moves on
+    h.app.surface.runtime.cancel_learn();
+    h.app.surface.runtime.arm_learn();
+    midi(&mut h, &[0xB0, 41, 10]);
+    h.app.surface.runtime.cancel_learn();
+    for v in [20u8, 40, 60, 90] {
+        midi(&mut h, &[0xB0, 41, v]);
+        h.step();
+    }
+    assert_eq!(mode(&h, "midi.cc.1.41"), Some(CcMode::Absolute));
+    // what the user sets stays set
+    run(&mut h, "surface.midiControl", json!({"control": "midi.cc.1.42", "mode": "offset"}));
+    for v in [127u8, 0] {
+        midi(&mut h, &[0xB0, 42, v]);
+    }
+    assert_eq!(mode(&h, "midi.cc.1.42"), Some(CcMode::Offset));
+}
+
+fn run(h: &mut Headless, command: &str, params: Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// A range of exactly 1 % is allowed, also where the two numbers' difference comes out a hair under.
+#[test]
+fn a_range_of_one_per_cent_is_taken() {
+    let mut h = demo(settings());
+    run(&mut h, "surface.midiControl", json!({"control": "midi.cc.1.1", "from": 0.2, "to": 0.21}));
+}

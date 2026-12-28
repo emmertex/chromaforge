@@ -2,43 +2,8 @@ use serde_json::json;
 
 const DEFAULT_PROFILES: &str = include_str!("../data/default-profiles.json");
 
-use crate::binding::{Binding, Modifier};
-use crate::devices::PageGroup;
+use crate::binding::Binding;
 use crate::profile::{Page, Profile};
-use crate::tactilebridge::binding_of;
-
-fn keys(name: &str, tb: [&str; 9]) -> Page {
-    let mut p = Page { name: name.to_string(), groups: vec![PageGroup::Keys], ..Default::default() };
-    for (i, k) in tb.iter().enumerate() {
-        if let Some(b) = binding_of(k) {
-            p.bindings.insert(format!("key.{}", i + 1), b);
-        }
-    }
-    p
-}
-
-fn dials(name: &str, roller: &str, dial: &str) -> Page {
-    let mut p = Page { name: name.to_string(), groups: vec![PageGroup::Dials], ..Default::default() };
-    for (slot, k) in [("roller", roller), ("dial", dial)] {
-        if let Some(b) = binding_of(k) {
-            p.bindings.insert(slot.to_string(), b);
-        }
-    }
-    p
-}
-
-fn lc_dials(name: &str, dial: &str, roller: &str) -> Page {
-    Page::new(name, &[PageGroup::Dials], [("dial", Binding::value(dial)), ("roller", Binding::value(roller))])
-}
-
-fn pads(p: &mut Profile, tb: [&str; 3]) {
-    for (i, k) in tb.iter().enumerate() {
-        if let Some(b) = binding_of(k) {
-            p.base.insert(format!("pad.{}", i + 1), b);
-        }
-    }
-    p.base.insert("pad.4".into(), Binding::PageNext { group: Some(PageGroup::Dials) });
-}
 
 fn cmd(c: &str) -> Binding {
     Binding::command(c)
@@ -125,6 +90,8 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     let (old_masking, old_mask) = old_mask_pages();
     let own = |name: &Option<String>| name.as_deref().is_some_and(|n| n != old_masking.name && n != old_mask.name && n != MASKS);
     let mut kept = Vec::new();
+    // the built-in pages whose changes went into the merged page
+    let mut carried: Vec<String> = Vec::new();
     let chosen = if own(&mask) {
         mask.clone()
     } else if own(&masking) {
@@ -133,6 +100,7 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
         let mut merged = p.page(MASKS).cloned().unwrap_or_else(|| Page { auto: true, ..masks_page() });
         let pm = masking.as_deref().filter(|n| *n == old_masking.name).and_then(|n| p.page(n)).cloned();
         let pk = mask.as_deref().filter(|n| *n == old_mask.name).and_then(|n| p.page(n)).cloned();
+        carried.extend(pm.iter().chain(&pk).map(|pg| pg.name.clone()));
         let mut controls: std::collections::BTreeSet<String> = merged.bindings.keys().cloned().collect();
         for pg in [&pm, &pk].into_iter().flatten() {
             controls.extend(pg.bindings.keys().cloned());
@@ -163,101 +131,26 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     p.contexts.remove("masking.mask");
     p.contexts.remove("masking.mask.gradient");
     if let Some(name) = chosen {
-        p.contexts.insert("masking".into(), vec![name]);
+        let mut pages = vec![name];
+        // a page of their own on each of the two: both stay mapped
+        if own(&mask)
+            && own(&masking)
+            && let Some(other) = masking.filter(|m| !pages.contains(m))
+        {
+            pages.push(other);
+        }
+        p.contexts.insert("masking".into(), pages);
     }
-    for old in [&old_masking.name, &old_mask.name] {
-        let used = p.contexts.values().any(|l| l.contains(old));
+    // an old built-in page goes once nothing shows it, unless it holds changes that are nowhere else
+    for old in [&old_masking, &old_mask] {
+        let used = p.contexts.values().any(|l| l.contains(&old.name));
         if !used {
-            p.pages.retain(|pg| !(pg.auto && pg.name == *old));
+            let carried = carried.contains(&old.name);
+            p.pages.retain(|pg| !(pg.auto && pg.name == old.name && (carried || pg.bindings == old.bindings)));
         }
     }
     p.sanitize();
     Some(MaskPagesMerged { profile: p.name.clone(), kept })
-}
-
-pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
-    let both: &[PageGroup] = &[];
-    vec![
-        (
-            Page::new(
-                "Crop",
-                both,
-                [
-                    ("key.1", cmd("crop.rotateAspect")),
-                    ("key.2", cmd("crop.autoStraighten")),
-                    ("key.3", cmd("crop.reset")),
-                    ("key.4", cmd("view.zoomIn")),
-                    ("key.5", cmd("view.zoomOut")),
-                    ("key.6", cmd("view.zoomFit")),
-                    ("key.7", cmd("view.cropOverlay")),
-                    ("key.8", cmd("view.cropOverlayOrientation")),
-                    ("key.9", cmd("tool.done")),
-                    ("dial", val("crop.angle")),
-                    ("roller", val("ui.zoom")),
-                ],
-            ),
-            &["crop"],
-        ),
-        (masks_page(), &["masking"]),
-        (
-            Page::new(
-                "Brush",
-                both,
-                [
-                    ("key.1", cmd("mask.invert")),
-                    ("key.2", cmd("brush.erase")),
-                    ("key.3", cmdp("tool.brush", json!({"new": true}))),
-                    ("key.4", val("ui.brushSize")),
-                    ("key.5", val("ui.brushFeather")),
-                    ("key.6", cmd("mask.visible")),
-                    ("key.7", val("ui.brushFlow")),
-                    ("key.8", cmd("edit.undo")),
-                    ("key.9", cmd("tool.done")),
-                    ("dial", val("ui.brushSize")),
-                    ("roller", val("ui.brushFeather")),
-                ],
-            ),
-            &["masking.mask.brush"],
-        ),
-        (
-            Page::new(
-                "Remove",
-                both,
-                [
-                    ("key.1", cmd("view.visualizeSpots")),
-                    ("key.2", cmd("view.zoomIn")),
-                    ("key.3", cmd("view.zoomOut")),
-                    ("key.4", cmd("view.zoomFit")),
-                    ("key.5", cmd("view.zoom100")),
-                    ("key.6", cmd("spot.delete")),
-                    ("key.7", cmd("edit.undo")),
-                    ("key.8", cmd("edit.redo")),
-                    ("key.9", cmd("tool.done")),
-                    ("dial", val("ui.removeSize")),
-                    ("roller", val("ui.removeFeather")),
-                ],
-            ),
-            &["remove"],
-        ),
-        (
-            Page::new(
-                "Dialog",
-                &[PageGroup::Keys],
-                [
-                    ("key.1", cmd("surface.dialogConfirm")),
-                    ("key.3", cmd("surface.dialogCancel")),
-                    ("key.4", cmd("library.selectAll")),
-                    ("key.6", cmd("library.selectNone")),
-                ],
-            ),
-            &["dialog"],
-        ),
-        (lc_dials("Light", "light.exposure", "light.contrast"), &[]),
-        (lc_dials("Color", "wb.temp", "wb.tint"), &[]),
-        (lc_dials("Effects", "effects.clarity", "effects.texture"), &[]),
-        (lc_dials("Detail", "detail.sharpenAmount", "detail.nrLuminance"), &[]),
-        (lc_dials("Optics", "optics.distortion", "optics.vignetting"), &[]),
-    ]
 }
 
 pub fn ring() -> Vec<(String, Binding)> {
@@ -277,240 +170,19 @@ pub fn ring() -> Vec<(String, Binding)> {
     .collect()
 }
 
-fn finish(mut p: Profile) -> Profile {
-    for (c, b) in ring() {
-        p.base.entry(c).or_insert(b);
-    }
-    let first_keys = p.pages_in(PageGroup::Keys).next().map(|p| p.name.clone());
-    let first_dials = p.pages_in(PageGroup::Dials).next().map(|p| p.name.clone());
-    p.contexts.insert("default".into(), first_keys.into_iter().chain(first_dials).collect());
-    for (page, contexts) in tool_pages() {
-        for c in contexts {
-            p.contexts.entry((*c).to_string()).or_default().push(page.name.clone());
-        }
-        if p.page(&page.name).is_none() {
-            p.pages.push(Page { auto: true, ..page });
-        }
-    }
-    p.sanitize();
-    p
-}
-
+/// The built-in profiles (`data/default-profiles.json`; the tests below read it, so a build has them).
 pub fn profiles() -> Vec<Profile> {
-    match serde_json::from_str::<Vec<Profile>>(DEFAULT_PROFILES) {
-        Ok(mut ps) if !ps.is_empty() => {
-            for p in &mut ps {
-                p.sanitize();
-            }
-            ps
-        }
-        _ => tactilebridge_profiles(),
+    let mut ps: Vec<Profile> = serde_json::from_str(DEFAULT_PROFILES).unwrap_or_default();
+    for p in &mut ps {
+        p.sanitize();
     }
-}
-
-pub fn tactilebridge_profiles() -> Vec<Profile> {
-    let mut out = Vec::new();
-
-    let mut d = Profile { name: "Default".into(), description: "Browse, rate and edit: TactileBridge's default layout".into(), ..Default::default() };
-    d.pages.push(keys(
-        "Page 1",
-        [
-            "PreviousImage",
-            "NextImage",
-            "ZoomToFit",
-            "Zoom100",
-            "ToggleBeforeAfter",
-            "CopyAdjustments",
-            "ApplyAdjustments",
-            "AutoAdjust",
-            "ResetAdjustments",
-        ],
-    ));
-    d.pages.push(keys(
-        "Page 2",
-        ["ClearRating", "Rate1Star", "Rate2Stars", "Rate3Stars", "Rate4Stars", "Rate5Stars", "ColorTagRed", "ColorTagGreen", "ColorTagBlue"],
-    ));
-    d.pages.push(keys(
-        "Page 3",
-        [
-            "SelectTool",
-            "CropTool",
-            "SpotRemovalTool",
-            "WBPickerTool",
-            "DrawMaskTool",
-            "EraseMaskTool",
-            "LinearGradientTool",
-            "RadialGradientTool",
-            "LoupeTool",
-        ],
-    ));
-    d.pages.push(dials("Dial Page", "Exposure", "Contrast"));
-    d.pages.push(dials("White Balance", "Kelvin", "Tint"));
-    pads(&mut d, ["CopyAdjustments", "ApplyAdjustments", "Redo"]);
-    out.push(finish(d));
-
-    let mut w = Profile {
-        name: "Wedding".into(),
-        description: "Fast culling, white balance, exposure, copy and paste, skin retouching".into(),
-        ..Default::default()
-    };
-    w.pages.push(keys(
-        "Cull",
-        ["PreviousImage", "NextImage", "ToggleBeforeAfter", "Rate1Star", "Rate3Stars", "Rate5Stars", "ColorTagGreen", "ColorTagRed", "ColorTagNone"],
-    ));
-    w.pages.push(keys(
-        "Edit",
-        ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust", "WBPickerTool", "CropTool", "StraightenTool", "Undo", "Redo", "ResetAdjustments"],
-    ));
-    w.pages.push(keys(
-        "Retouch",
-        ["SpotRemovalTool", "DrawMaskTool", "EraseMaskTool", "NewEmptyLayer", "NewHealLayer", "ToggleLayerOnOff", "ZoomToFit", "Zoom100", "Process"],
-    ));
-    w.pages.push(dials("Exposure/WB", "Exposure", "Kelvin"));
-    w.pages.push(dials("HDR", "Highlight", "Shadow"));
-    pads(&mut w, ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust"]);
-    out.push(finish(w));
-
-    let mut po = Profile {
-        name: "Portrait".into(),
-        description: "Skin tones, white balance, gentle adjustments, black and white".into(),
-        ..Default::default()
-    };
-    po.pages.push(keys(
-        "Cull",
-        ["PreviousImage", "NextImage", "ToggleBeforeAfter", "Rate1Star", "Rate3Stars", "Rate5Stars", "ColorTagGreen", "ColorTagRed", "ColorTagNone"],
-    ));
-    po.pages.push(keys(
-        "Tone",
-        ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust", "WBPickerTool", "CropTool", "RotateRight", "Undo", "Redo", "ResetAdjustments"],
-    ));
-    po.pages.push(keys(
-        "Skin & BW",
-        [
-            "SpotRemovalTool",
-            "DrawHealTool",
-            "DirectColorEditor",
-            "DrawMaskTool",
-            "EraseMaskTool",
-            "NewEmptyLayer",
-            "BWEnable",
-            "ZoomToFit",
-            "Process",
-        ],
-    ));
-    po.pages.push(dials("Exposure/WB", "Exposure", "Kelvin"));
-    po.pages.push(dials("Tone (dials)", "Contrast", "Saturation"));
-    pads(&mut po, ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust"]);
-    out.push(finish(po));
-
-    let mut f = Profile {
-        name: "Fashion".into(),
-        description: "Layer-heavy retouching, colour grading, skin tone, creative colour".into(),
-        ..Default::default()
-    };
-    f.pages.push(keys(
-        "Cull",
-        ["PreviousImage", "NextImage", "ToggleBeforeAfter", "Rate1Star", "Rate3Stars", "Rate5Stars", "ColorTagGreen", "ColorTagRed", "ColorTagNone"],
-    ));
-    f.pages.push(keys(
-        "Retouch",
-        [
-            "SpotRemovalTool",
-            "DrawHealTool",
-            "DrawCloneTool",
-            "DrawMaskTool",
-            "EraseMaskTool",
-            "NewEmptyLayer",
-            "NewHealLayer",
-            "SelectLayerUp",
-            "SelectLayerDown",
-        ],
-    ));
-    f.pages.push(keys(
-        "Grade",
-        ["Undo", "Redo", "ToggleBeforeAfter", "CropTool", "WBPickerTool", "DirectColorEditor", "CopyAdjustments", "ApplyAdjustments", "Process"],
-    ));
-    f.pages.push(dials("Exposure", "Exposure", "Contrast"));
-    f.pages.push(dials("Color", "Saturation", "Kelvin"));
-    f.pages.push(dials("Detail", "Clarity", "SharpeningAmount"));
-    pads(&mut f, ["SpotRemovalTool", "DrawMaskTool", "NewEmptyLayer"]);
-    out.push(finish(f));
-
-    let mut l = Profile {
-        name: "Landscape".into(),
-        description: "Highlight and shadow recovery, clarity and texture, graduated masks, vivid colour".into(),
-        ..Default::default()
-    };
-    l.pages.push(keys(
-        "Navigate",
-        ["PreviousImage", "NextImage", "ZoomToFit", "ToggleBeforeAfter", "Zoom100", "Zoom200", "Rate1Star", "Rate5Stars", "ColorTagGreen"],
-    ));
-    l.pages.push(keys(
-        "Tone",
-        ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust", "WBPickerTool", "CropTool", "StraightenTool", "Undo", "Redo", "ResetAdjustments"],
-    ));
-    l.pages.push(keys(
-        "Layers",
-        [
-            "LinearGradientTool",
-            "RadialGradientTool",
-            "DrawMaskTool",
-            "EraseMaskTool",
-            "NewEmptyLayer",
-            "ToggleLayerOnOff",
-            "SelectLayerUp",
-            "SelectLayerDown",
-            "Process",
-        ],
-    ));
-    l.pages.push(dials("Exposure/WB", "Exposure", "Kelvin"));
-    l.pages.push(dials("HDR", "Highlight", "Shadow"));
-    l.pages.push(dials("Detail", "Clarity", "Structure"));
-    pads(&mut l, ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust"]);
-    out.push(finish(l));
-
-    let mut r = Profile {
-        name: "Real Estate".into(),
-        description: "Perspective correction, white balance, highlights and shadows, batch work".into(),
-        ..Default::default()
-    };
-    r.pages.push(keys(
-        "Navigate",
-        ["PreviousImage", "NextImage", "ZoomToFit", "ToggleBeforeAfter", "Rate1Star", "Rate5Stars", "ColorTagGreen", "ColorTagRed", "ColorTagNone"],
-    ));
-    r.pages.push(keys(
-        "Correct",
-        [
-            "CropTool",
-            "StraightenTool",
-            "KeystoneTool",
-            "KeystoneVertical",
-            "KeystoneHorizontal",
-            "WBPickerTool",
-            "AutoAdjust",
-            "RotateLeft",
-            "RotateRight",
-        ],
-    ));
-    r.pages.push(keys(
-        "Process",
-        ["CopyAdjustments", "ApplyAdjustments", "ResetAdjustments", "SelectAll", "EditAllSelected", "Process", "Undo", "Redo", "ToggleExposureWarn"],
-    ));
-    r.pages.push(dials("Exposure/WB", "Exposure", "Kelvin"));
-    r.pages.push(dials("HDR", "Highlight", "Shadow"));
-    pads(&mut r, ["CopyAdjustments", "ApplyAdjustments", "AutoAdjust"]);
-    out.push(finish(r));
-
-    out
-}
-
-pub fn fine_modifier() -> Binding {
-    Binding::Modifier { modifier: Modifier::Fine }
+    ps
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::devices::PageGroup;
 
     #[test]
     fn six_profiles_every_key_page_full_every_binding_known() {
@@ -609,5 +281,25 @@ pub(crate) mod tests {
         merge_mask_pages(&mut p).unwrap();
         assert_eq!(p.contexts.get("masking"), Some(&vec!["My Mask".to_string()]));
         assert!(p.page("My Mask").is_some());
+    }
+
+    #[test]
+    fn merging_the_mask_pages_loses_no_page_the_user_changed() {
+        // their own page on the Mask context, and changes on the built-in Masking page
+        let mut p = format_3("Landscape");
+        p.pages.iter_mut().find(|pg| pg.name == "Masking").unwrap().bindings.insert("key.8".into(), val("mask.temp"));
+        p.pages.push(Page::new("My Mask", &[], [("dial", Binding::value("mask.clarity"))]));
+        p.contexts.insert("masking.mask".into(), vec!["My Mask".into()]);
+        merge_mask_pages(&mut p).unwrap();
+        assert_eq!(p.page("Masking").and_then(|pg| pg.bindings.get("key.8")), Some(&val("mask.temp")));
+        assert!(p.page("Mask").is_none(), "an unchanged built-in page still goes");
+        // two pages of their own: both stay mapped to the Masks panel
+        let mut p = format_3("Landscape");
+        for (name, context) in [("My Masking", "masking"), ("My Mask", "masking.mask")] {
+            p.pages.push(Page::new(name, &[], [("dial", Binding::value("mask.clarity"))]));
+            p.contexts.insert(context.into(), vec![name.into()]);
+        }
+        merge_mask_pages(&mut p).unwrap();
+        assert_eq!(p.contexts["masking"], ["My Mask", "My Masking"]);
     }
 }

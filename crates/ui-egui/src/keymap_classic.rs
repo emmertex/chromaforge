@@ -134,7 +134,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("view.histogram", Some("Cmd+0")),
     ("view.zoomFit", None),
     ("view.slideshow", Some("Cmd+Enter")),
-    ("view.leftPanel", None),
     ("view.gradingMode", None),
     ("stack.ungroup", Some("Cmd+Shift+G")),
     ("masks.updateAi", Some("Cmd+Alt+U")),

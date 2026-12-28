@@ -18,6 +18,12 @@ pub(crate) fn luma(c: [f32; 3]) -> f32 {
     0.25 * c[0] + 0.6 * c[1] + 0.15 * c[2]
 }
 
+/// [`luma`] in double precision, for sums that feed a solve.
+#[inline]
+pub(crate) fn luma64(c: [f32; 3]) -> f64 {
+    0.25 * f64::from(c[0]) + 0.6 * f64::from(c[1]) + 0.15 * f64::from(c[2])
+}
+
 /// The motion models a fit chooses among, simplest first: (model, name, fewest inliers).
 pub type Models = [(Model, &'static str, usize)];
 
@@ -74,8 +80,10 @@ pub(crate) fn median_luma_of(len: usize, get: impl Fn(usize) -> [f32; 3], clip: 
     if v.is_empty() {
         return clip;
     }
+    v.retain(|y| *y > 0.0);
     v.sort_by(|a, b| a.total_cmp(b));
-    v.get(v.len() / 2).copied().unwrap_or(clip).max(1e-6)
+    // (nothing left: a black frame)
+    v.get(v.len() / 2).copied().unwrap_or(0.0).max(1e-6)
 }
 
 /// The values [`Alignment::model`] takes: one definition, so a producer and the code that branches on it cannot
@@ -121,8 +129,14 @@ pub fn scale_homography(h: &Homography, s: f64) -> Homography {
     Homography([m[0], m[1], m[2] / s, m[3], m[4], m[5] / s, m[6] * s, m[7] * s, m[8]])
 }
 
+/// The area a simple polygon encloses (the shoelace formula).
+pub(crate) fn polygon_area(p: &[Point]) -> f64 {
+    let twice: f64 = p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
+    twice.abs() / 2.0
+}
+
 /// Whether `h` is a plausible handheld motion for a `w × h` frame: corners move less than
-/// `max_frac` of the diagonal and the area changes by < 20 %.
+/// `max_frac` of the diagonal and the area stays between 0.8 and 1.25 times the frame's.
 pub fn plausible(h: &Homography, w: f64, ht: f64, max_frac: f64) -> bool {
     let diag = (w * w + ht * ht).sqrt();
     let corners = [Point::new(0.0, 0.0), Point::new(w, 0.0), Point::new(w, ht), Point::new(0.0, ht)];
@@ -130,15 +144,7 @@ pub fn plausible(h: &Homography, w: f64, ht: f64, max_frac: f64) -> bool {
     if corners.iter().zip(&moved).any(|(a, b)| a.dist(*b) > max_frac * diag || !b.x.is_finite() || !b.y.is_finite()) {
         return false;
     }
-    let area = |p: &[Point]| {
-        let mut s = 0.0;
-        for i in 0..p.len() {
-            let (a, b) = (p[i], p[(i + 1) % p.len()]);
-            s += a.x * b.y - b.x * a.y;
-        }
-        s.abs() / 2.0
-    };
-    let r = area(&moved) / (w * ht);
+    let r = polygon_area(&moved) / (w * ht);
     (0.8..1.25).contains(&r)
 }
 
@@ -189,6 +195,26 @@ pub fn warp(img: &Rgb32f, h: &Homography) -> (Rgb32f, Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A night sky or a black backdrop is mostly zeros: the middle of what is there is the brightness, not the black.
+    #[test]
+    fn black_pixels_do_not_count_towards_the_median() {
+        let mut img = Rgb32f::new(10, 10);
+        img.data[..20].fill([0.2; 3]);
+        assert!((median_luma(&img, 1.0) - 0.2).abs() < 1e-6, "{}", median_luma(&img, 1.0));
+        assert_eq!(median_luma(&Rgb32f::new(4, 4), 1.0), 1e-6, "a black frame");
+        let mut white = Rgb32f::new(4, 4);
+        white.data.fill([1.0; 3]);
+        assert_eq!(median_luma(&white, 1.0), 1.0, "a blown frame");
+    }
+
+    #[test]
+    fn a_motion_is_plausible_within_four_fifths_to_five_quarters_of_the_area() {
+        let scaled = |s: f64| Homography([s, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        for (s, ok) in [(0.79, false), (0.81, true), (1.24, true), (1.26, false), (1.0, true)] {
+            assert_eq!(plausible(&scaled(s), 400.0, 300.0, 1.0), ok, "{s}");
+        }
+    }
 
     #[test]
     fn homography_scaling_conjugates() {

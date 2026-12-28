@@ -1,11 +1,13 @@
 //! `cargo xtask ci --quick [--base REF]`: pre-push gate running fmt, layers, assets, affected clippy/tests, and conditional heif/toasts.
 //! - clippy of `sdk/stamp` when a file under it changed, or a root lint, toolchain or cargo config file
 //!   its build reads (its own workspace, so no package above covers it; its fmt check runs with every `--quick`);
+//! - the tests of every workspace under `sdk/` when a file there, or the toolchain or cargo config, changed
+//!   (`sdk.rs`; no package above covers them);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and
 //!   deletions: the tracker cites paths);
 //! - the wasm check of the changed packages that must build for wasm32.
 //!
-//! A file outside any package that a crate compiles in (`include_str!` of `docs/plugins.md`,
+//! A file outside any package that a crate compiles in (`include_str!` of `docs/whats-new.md`,
 //! fonts and camera profiles under `assets/`, ...) counts as a change to that crate (`EMBEDDED`).
 //! A change to a workspace-wide file (root `Cargo.toml`, `Cargo.lock`, lint or toolchain config)
 //! tests everything. This is the local pre-push check; GitHub's CI on the PR (`ci --fast` plus
@@ -31,22 +33,26 @@ const STAMP_DIR: &str = "sdk/stamp/";
 /// so the root's do not reach it.
 const STAMP_CONFIG: &[&str] = &["clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
 const STAMP_CONFIG_DIRS: &[&str] = &[".cargo/"];
+/// Root files the builds under `sdk/` read besides their own (cargo searches upward for `.cargo/` too).
+const SDK_CONFIG: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
 /// Files outside a package's directory that it compiles in (`include_str!` / `include_bytes!`,
 /// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
-/// `docs/changelog/`, which `lcc-ui-egui` compiles in as What's New, is left out on purpose: nearly every branch adds an
-/// entry, and what its tests ask of one is in `cargo xtask notes --check`, which always runs.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lcc-app"]),
     // the lint `cargo xtask wasm` holds the web build to: checking `lcc-web` runs it
     ("ci/wasm-clippy/", &["lcc-web"]),
     // `plugin-stamp` is a path dependency of lcc-plugins: a change under it changes what that crate compiles
     ("sdk/stamp/", &["lcc-plugins"]),
+    // lcc-plugins' tests build the example plug-ins against the SDK and check its base64 against the SDK's
+    ("sdk/plugin/", &["lcc-plugins"]),
+    ("sdk/examples/", &["lcc-plugins"]),
     ("assets/camera-profiles/", &["lcc-engine"]),
     ("assets/camera-tone/", &["lcc-engine"]),
     ("assets/fonts/", &["lcc-engine", "lcc-ui-egui", "lcc-pdf", "lcc-text"]),
     ("assets/surface-icons/", &["lcc-surface"]),
     ("brand.toml", &["lcc-brand"]),
+    ("docs/whats-new.md", &["lcc-ui-egui"]),
     // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
     ("docs/parity-checklist.md", &["lcc-engine"]),
     // a test in `cmd/plugins.rs` ties the plug-in guide's caps and limits to the code
@@ -82,6 +88,8 @@ pub struct Plan {
     pub parity: bool,
     /// A file under `sdk/stamp/`, or a root config file its build reads, changed: its clippy runs (`ci --quick`).
     pub stamp: bool,
+    /// A file under `sdk/`, or the toolchain or cargo config, changed: the tests there run (`ci --quick`).
+    pub sdk: bool,
     /// A file under `crates/` or `apps/` changed: the list of on-screen messages (`cargo xtask toasts`) and the list of
     /// threads (`cargo xtask threads`) are checked.
     pub toasts: bool,
@@ -95,17 +103,6 @@ impl Plan {
     pub fn rust(&self) -> bool {
         self.workspace_wide || !self.packages.is_empty()
     }
-}
-
-/// The manual's pages: a change people see updates one.
-const MANUAL: &str = "docs/manual-site/src/content/docs/";
-/// Where a change people see is described.
-const ENTRIES: &str = "docs/changelog/unreleased/2";
-
-/// Whether the changes touch a manual page and bring no release-note entry: likely one is missing, not surely (a fix
-/// to the manual itself needs none).
-pub fn entry_missing(changed: &[Changed]) -> bool {
-    changed.iter().any(|c| c.path.starts_with(MANUAL)) && !changed.iter().any(|c| !c.gone && c.path.starts_with(ENTRIES))
 }
 
 /// Decide what to run. `packages` are (name, directory relative to the root, `/`-separated).
@@ -124,6 +121,9 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
         }
         if path.starts_with(STAMP_DIR) || STAMP_CONFIG.contains(&path) || STAMP_CONFIG_DIRS.iter().any(|d| path.starts_with(d)) {
             p.stamp = true;
+        }
+        if path.starts_with(crate::sdk::DIR) || SDK_CONFIG.contains(&path) || WORKSPACE_WIDE_DIRS.iter().any(|d| path.starts_with(d)) {
+            p.sdk = true;
         }
         // the innermost package directory containing the file
         let owner = packages
@@ -297,17 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_page_without_an_entry_is_noticed() {
-        let page = ch("docs/manual-site/src/content/docs/library/survey.mdx");
-        let entry = ch("docs/changelog/unreleased/2026-10-16-survey.md");
-        assert!(entry_missing(std::slice::from_ref(&page)));
-        assert!(!entry_missing(&[page.clone(), entry.clone()]));
-        assert!(!entry_missing(&[ch("crates/raw/src/lib.rs"), ch("docs/manual-site/AUTHORING.md")]), "only the pages count");
-        assert!(entry_missing(&[page.clone(), Changed { gone: true, ..entry }]), "a deleted entry describes nothing");
-        assert!(entry_missing(&[page, ch("docs/changelog/unreleased/README.md")]), "nor does the README");
-    }
-
-    #[test]
     fn the_toast_list_is_checked_when_the_source_it_reads_changes() {
         assert!(plan(&[ch("crates/ui-egui/src/menus.rs")], &pkgs(), "b".into()).toasts);
         assert!(plan(&[ch("apps/web/src/web.rs")], &pkgs(), "b".into()).toasts);
@@ -441,6 +430,21 @@ mod tests {
             for path in ["Cargo.toml", "Cargo.lock"] {
                 let p = plan(&[ch(path)], &pkgs(), "b".into());
                 assert!(!p.stamp && p.workspace_wide, "{path} is not read by the stamp build");
+            }
+        }
+        // the workspaces under sdk/ are tested when a file under them, the toolchain or the cargo config changed
+        {
+            for path in
+                ["sdk/plugin/src/lib.rs", "sdk/examples/job-tools/Cargo.toml", "sdk/stamp/src/lib.rs", "rust-toolchain.toml", ".cargo/config.toml"]
+            {
+                assert!(plan(&[ch(path)], &pkgs(), "b".into()).sdk, "{path}");
+            }
+            for path in ["crates/raw/src/lib.rs", "sdk-notes.md", "Cargo.lock"] {
+                assert!(!plan(&[ch(path)], &pkgs(), "b".into()).sdk, "{path}");
+            }
+            // lcc-plugins' tests build the examples against the SDK
+            for path in ["sdk/plugin/src/lib.rs", "sdk/examples/job-tools/src/lib.rs"] {
+                assert!(plan(&[ch(path)], &pkgs(), "b".into()).packages.contains("lcc-plugins"), "{path}");
             }
         }
         // workspace files heif and parity triggers

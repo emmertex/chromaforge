@@ -7,7 +7,7 @@
 
 use crate::frame::RawFrame;
 use crate::linalg::Vec3;
-use crate::reference::{ChartCorners, ChartMeasurement, Layout, lerp};
+use crate::reference::{ChartCorners, ChartMeasurement, Layout};
 
 /// Planar gain `c0 + cu*u + cv*v` over normalized grid `(u, v)` in `0..=1`, mean 1 at patch centers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,18 +26,7 @@ impl Falloff {
     }
 }
 
-/// Frame grid dimensions for `turns` quarter-turns (odd swaps rows/cols, matching [`super::measure_rotated`]).
-pub fn frame_layout(chart_layout: Layout, turns: u8) -> Layout {
-    if turns % 2 == 1 { Layout { columns: chart_layout.rows, rows: chart_layout.columns } } else { chart_layout }
-}
-
-fn point(corners: &ChartCorners, u: f64, v: f64) -> [f64; 2] {
-    let top = lerp(corners.top_left, corners.top_right, u);
-    let bottom = lerp(corners.bottom_left, corners.bottom_right, u);
-    lerp(top, bottom, v)
-}
-
-/// Fit planar falloff from inter-patch card gaps (`layout` in frame coords via [`frame_layout`]).
+/// Fit planar falloff from inter-patch card gaps (`layout` in frame coords via [`Layout::turned`]).
 /// Returns `None` if <6 valid gap samples or any corner gain `<= 0.2`.
 pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Option<Falloff> {
     let columns = layout.columns.max(1);
@@ -58,15 +47,12 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
     }
     let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len());
     for (u, v) in points {
-        let [x, y] = point(corners, u, v);
+        let [x, y] = corners.point(u, v);
         if !(x.is_finite() && y.is_finite()) {
             continue;
         }
-        let x0 = (x - half[0]).floor().max(0.0) as usize;
-        let y0 = (y - half[1]).floor().max(0.0) as usize;
-        let x1 = (x + half[0]).ceil().max(0.0) as usize;
-        let y1 = (y + half[1]).ceil().max(0.0) as usize;
-        let (values, _, _) = frame.block_means(1, [x0, y0, x1.max(x0 + 1), y1.max(y0 + 1)]);
+        let Some(window) = frame.window([x, y], half) else { continue };
+        let (values, _, _) = frame.block_means(1, window);
         if values.is_empty() {
             continue;
         }
@@ -84,8 +70,11 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
     let mad = median(&residuals)?;
     let limit = 3.0 * 1.4826 * mad + 1e-12;
     let kept: Vec<(f64, f64, f64)> = samples.iter().zip(&residuals).filter(|(_, r)| **r <= limit).map(|(s, _)| *s).collect();
+    // how many points the plane rests on: all of them when too few would be left without the outliers
+    let mut fitted = samples.len();
     if kept.len() >= 6 {
         c = fit_plane(&kept)?;
+        fitted = kept.len();
     }
     let mut mean = 0.0;
     for row in 0..rows {
@@ -100,7 +89,7 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
         return None;
     }
     let coefficients = [c[0] / mean, c[1] / mean, c[2] / mean];
-    let f = Falloff { coefficients, samples: kept.len().max(6), range: 1.0 };
+    let f = Falloff { coefficients, samples: fitted, range: 1.0 };
     let corner_gains = [f.gain(0.0, 0.0), f.gain(1.0, 0.0), f.gain(0.0, 1.0), f.gain(1.0, 1.0)];
     let lo = corner_gains.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = corner_gains.iter().copied().fold(0.0f64, f64::max);
@@ -134,22 +123,25 @@ fn grey_is_blown(measurement: &ChartMeasurement) -> bool {
     (0..measurement.camera_rgb.len()).any(|i| measurement.is_clipped(i) && is_grey(measurement.reference_lab(i)))
 }
 
-/// Per-channel glare offset via `slope * Y + offset` fit on unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`, not
-/// [`ChartMeasurement::clipped`]).
+/// The greys both corrections and their check are judged on, chosen on the patches as read: unclipped neutrals
+/// (`|a*|, |b*| < 4`, `0 < rgb < 0.95`, not [`ChartMeasurement::clipped`]) with their reference luminance. One set
+/// for the measurement and for its corrected copy, where the same test would pick different patches.
+fn greys(measurement: &ChartMeasurement) -> Vec<(usize, f64)> {
+    (0..measurement.camera_rgb.len())
+        .filter(|&i| !measurement.is_clipped(i) && is_grey(measurement.reference_lab(i)))
+        .filter(|&i| measurement.camera_rgb.get(i).is_some_and(|rgb| rgb.v.iter().all(|c| c.is_finite() && *c < 0.95 && *c > 0.0)))
+        .map(|i| (i, crate::color::lab_f_inv((measurement.reference_lab(i).v[0] + 16.0) / 116.0)))
+        .collect()
+}
+
+/// Per-channel glare offset via `slope * Y + offset` fit on the unclipped neutrals.
 /// Negative offsets clamp to `0.0`; returns `None` if `< 4` neutrals or singular.
 pub fn glare(measurement: &ChartMeasurement) -> Option<Vec3> {
-    let mut points: Vec<(f64, [f64; 3])> = Vec::new();
-    for (index, rgb) in measurement.camera_rgb.iter().enumerate() {
-        let lab = measurement.reference_lab(index);
-        if !is_grey(lab) {
-            continue;
-        }
-        if measurement.is_clipped(index) || rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
-            continue;
-        }
-        let y = ((lab.v[0] + 16.0) / 116.0).powi(3);
-        points.push((y, rgb.v));
-    }
+    glare_on(measurement, &greys(measurement))
+}
+
+fn glare_on(measurement: &ChartMeasurement, greys: &[(usize, f64)]) -> Option<Vec3> {
+    let points: Vec<(f64, [f64; 3])> = greys.iter().filter_map(|&(i, y)| Some((y, measurement.camera_rgb.get(i)?.v))).collect();
     if points.len() < 4 {
         return None;
     }
@@ -178,20 +170,17 @@ pub fn remove_glare(measurement: &mut ChartMeasurement, offset: Vec3) {
     }
 }
 
-/// `max(G / Y) / min(G / Y)` over unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`, not [`ChartMeasurement::clipped`]); `1.0` = linear, `None` if `< 4`.
+/// `max(G / Y) / min(G / Y)` over the unclipped neutrals; `1.0` = linear, `None` if `< 4`.
 pub fn ramp_spread(measurement: &ChartMeasurement) -> Option<f64> {
+    spread_on(measurement, &greys(measurement))
+}
+
+fn spread_on(measurement: &ChartMeasurement, greys: &[(usize, f64)]) -> Option<f64> {
     let mut lo = f64::INFINITY;
     let mut hi = 0.0f64;
     let mut n = 0;
-    for (index, rgb) in measurement.camera_rgb.iter().enumerate() {
-        let lab = measurement.reference_lab(index);
-        if !is_grey(lab) {
-            continue;
-        }
-        if measurement.is_clipped(index) || rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
-            continue;
-        }
-        let y = ((lab.v[0] + 16.0) / 116.0).powi(3);
+    for &(i, y) in greys {
+        let Some(rgb) = measurement.camera_rgb.get(i) else { continue };
         let r = rgb.v[1] / y;
         lo = lo.min(r);
         hi = hi.max(r);
@@ -232,7 +221,11 @@ impl EvenOut {
         } else if self.kept {
             format!("neutral ramp {} -> {} of linear: correction kept", show(self.before), show(self.after))
         } else {
-            format!("neutral ramp {} -> {}: the light is not a plane with even glare here; correction discarded", show(self.before), show(self.after))
+            format!(
+                "neutral ramp {} -> {}: evening the light out would not make it near enough to linear, so it is left as it is",
+                show(self.before),
+                show(self.after)
+            )
         });
         lines
     }
@@ -241,23 +234,29 @@ impl EvenOut {
 /// Apply [`falloff`]+[`flatten`] then [`glare`]+[`remove_glare`]; commits only if `after < before && after <= KEEP_SPREAD`
 /// and no grey is too bright to read: the darker greys alone accept corrections that make the profile worse.
 pub fn even_out(frame: &RawFrame, corners: &ChartCorners, layout: Layout, measurement: &mut ChartMeasurement) -> EvenOut {
-    let before = ramp_spread(measurement);
+    let greys = greys(measurement);
+    let before = spread_on(measurement, &greys);
     let mut corrected = measurement.clone();
     let falloff = falloff(frame, corners, layout);
     if let Some(f) = &falloff {
         flatten(&mut corrected, f, layout);
     }
-    let glare = glare(&corrected);
+    let glare = glare_on(&corrected, &greys);
     if let Some(g) = glare {
         remove_glare(&mut corrected, g);
     }
-    let after = ramp_spread(&corrected);
+    let after = spread_on(&corrected, &greys);
     let grey_blown = grey_is_blown(measurement);
-    let kept = !grey_blown && matches!((before, after), (Some(b), Some(a)) if a < b && a <= KEEP_SPREAD);
+    let kept = !grey_blown && worth_keeping(before, after);
     if kept {
         *measurement = corrected;
     }
     EvenOut { falloff, glare, before, after, kept, grey_blown }
+}
+
+/// Whether a correction that takes the grey ramp's spread from `before` to `after` is applied.
+fn worth_keeping(before: Option<f64>, after: Option<f64>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if a < b && a <= KEEP_SPREAD)
 }
 
 fn fit_plane(samples: &[(f64, f64, f64)]) -> Option<[f64; 3]> {
@@ -363,7 +362,7 @@ mod tests {
         let frame = lit_frame(&corners, chart, 0.2, 0.015);
         let mut m = reference::measure_rotated(&frame, chart, &corners, 0.56, 0);
         assert!(ramp_spread(&m) > 1.5, "the painted chart should be uneven");
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let f = falloff(&frame, &corners, layout).expect("the card's surface is sampled");
         assert!((f.range - 1.0 / 0.8).abs() < 0.05, "range {}", f.range);
         flatten(&mut m, &f, layout);
@@ -392,7 +391,7 @@ mod tests {
     fn even_out_keeps_a_correction_that_helps_and_drops_one_that_does_not() {
         let chart = &reference::SPYDERCHECKR_24;
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let uneven = lit_frame(&corners, chart, 0.2, 0.015);
         let mut m = reference::measure_rotated(&uneven, chart, &corners, 0.56, 0);
         let out = even_out(&uneven, &corners, layout, &mut m);
@@ -423,7 +422,7 @@ mod tests {
     fn the_light_is_left_as_it_is_when_a_grey_patch_is_blown() {
         let chart = &reference::SPYDERCHECKR_24;
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let uneven = lit_frame(&corners, chart, 0.2, 0.015);
         let brightest = |grey: bool| {
             let lab = |i: usize| chart.patches[i].lab;
@@ -453,13 +452,60 @@ mod tests {
         }
     }
 
+    /// A grey that reads near white in the picture is left out of the glare fit and out of both ramp figures, also
+    /// when the correction takes it below the limit.
+    #[test]
+    fn a_grey_near_white_takes_no_part_before_or_after() {
+        let chart = &reference::SPYDERCHECKR_24;
+        let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
+        let layout = chart.layout.turned(0);
+        let frame = lit_frame(&corners, chart, 0.2, 0.015);
+        let mut read = reference::measure_rotated(&frame, chart, &corners, 0.56, 0);
+        // the grey on the brightest side, where evening out divides by more than 1
+        let odd = (0..read.camera_rgb.len())
+            .filter(|i| is_grey(read.reference_lab(*i)))
+            .min_by(|a, b| corners.patch_centre(layout, *a)[0].total_cmp(&corners.patch_centre(layout, *b)[0]))
+            .expect("a grey");
+        read.camera_rgb[odd] = Vec3::new(0.955, 0.955, 0.955);
+        let mut m = read.clone();
+        let out = even_out(&frame, &corners, layout, &mut m);
+        assert!(out.kept, "{:?}", out.describe());
+        assert!(out.after.is_some_and(|a| a < 1.1), "{:?}", out.describe());
+    }
+
+    #[test]
+    fn a_falloff_that_would_take_a_corner_near_nothing_is_not_believed() {
+        let chart = &reference::SPYDERCHECKR_24;
+        let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
+        // the fitted corner gains are about 0.33 and 0.18 of the mean, either side of the floor of 0.2
+        for (ramp, believed) in [(0.8, true), (0.9, false)] {
+            let frame = lit_frame(&corners, chart, ramp, 0.0);
+            assert_eq!(falloff(&frame, &corners, chart.layout.turned(0)).is_some(), believed, "{ramp}");
+        }
+    }
+
+    #[test]
+    fn a_correction_is_kept_only_if_it_helps_and_leaves_the_ramp_near_linear() {
+        for (before, after, kept) in [
+            (Some(2.5), Some(1.8), false),
+            (Some(2.5), Some(KEEP_SPREAD + 1e-9), false),
+            (Some(2.5), Some(KEEP_SPREAD), true),
+            (Some(1.2), Some(1.2), false),
+            (Some(1.2), Some(1.1999), true),
+            (None, Some(1.0), false),
+            (Some(2.0), None, false),
+        ] {
+            assert_eq!(worth_keeping(before, after), kept, "{before:?} {after:?}");
+        }
+    }
+
     #[test]
     fn an_even_chart_without_glare_is_left_alone() {
         let chart = &reference::SPYDERCHECKR_24;
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
         let frame = lit_frame(&corners, chart, 0.0, 0.0);
         let m = reference::measure_rotated(&frame, chart, &corners, 0.56, 0);
-        let f = falloff(&frame, &corners, frame_layout(chart.layout, 0)).expect("sampled");
+        let f = falloff(&frame, &corners, chart.layout.turned(0)).expect("sampled");
         assert!((f.range - 1.0).abs() < 0.01, "range {}", f.range);
         let g = glare(&m).expect("neutrals");
         assert!(g.v.iter().all(|c| *c < 0.002), "glare {:?}", g.v);

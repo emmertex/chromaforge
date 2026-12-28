@@ -306,7 +306,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Space", "view.zoomToggle", "{\"space\":true}"),
     // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
-    ("F7", "view.leftPanel", "{}"),
+    ("F7", "panel.left", "{}"),
     // and F8 the right panel
     ("F8", "view.rightPanel", "{}"),
     ("Shift+M", "version.create", "{}"),
@@ -672,8 +672,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
     let popup_open = popup_open || app.text_focus;
-    // Esc during a sidebar section's drag gives the drag up (`panels::left`), and does not also leave the loupe
-    let popup_open = popup_open || app.ui.dragging_section.is_some();
     // the activity list (`panels::activity`) is a popup too: Esc closes it, and only it; Enter waits
     let popup_open = popup_open || app.activity_list;
     // so is the Map's list of saved locations a search matched (`map::side`): Esc closes it, not the module

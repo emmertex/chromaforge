@@ -3094,6 +3094,11 @@ pub fn encode_gain_map_jpeg(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, met
     encode_gain_map_with_quality(Cow::Borrowed(sdr), hdr, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
+/// The highest JPEG quality of a gain map in a file with a size limit. Measured on generated pictures with limits of
+/// 1400 to 250 KB: the picture then settles on a quality no lower than with a one-channel map at quality 92, and the
+/// colours rebuilt from the map stay close to those of a map at quality 92.
+const LIMITED_GAIN_MAP_QUALITY: u8 = 70;
+
 /// [`encode_gain_map_jpeg`], with the JPEG quality a file-size limit settled on (None without one).
 fn encode_gain_map_with_quality(
     sdr: Cow<'_, Rgba8>,
@@ -3121,7 +3126,14 @@ fn encode_gain_map_with_quality(
     let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
     lap("gain map: SDR to linear", &mut t);
     check()?;
-    let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
+    // one gain per colour, at half resolution: a bright saturated colour keeps its colour (JPEG only; the
+    // AVIF writer takes a single channel)
+    let options = gainmap::GainMapOptions { multichannel: true, ..Default::default() };
+    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
+    // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
+    // large a gain is (a channel that is black in the SDR picture only has a large one)
+    let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
+    gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
     check()?;
@@ -3129,7 +3141,9 @@ fn encode_gain_map_with_quality(
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
     // the gain map is encoded once; a file size limit only encodes the primary image again
-    let gain_jpeg = gainmap::encode_gain(&map, &gm, o.quality).map_err(|e| e.to_string())?;
+    // (with a limit set the map is compressed more, or its three channels would take the room from the picture)
+    let map_quality = if o.limit_kb.is_some() { o.quality.min(LIMITED_GAIN_MAP_QUALITY) } else { o.quality };
+    let gain_jpeg = gainmap::encode_gain(&map, &gm, map_quality).map_err(|e| e.to_string())?;
     let e = EncodeImage::rgba8(&base);
     let fixed = gain_jpeg.len() + embedded.len();
     check()?;
@@ -3139,6 +3153,19 @@ fn encode_gain_map_with_quality(
     });
     lap("gain map: JPEG encode", &mut t);
     r
+}
+
+/// The highest value any colour channel of `hdr` (linear, SDR white = 1, `width` pixels a row) reaches, at
+/// least 1; rows in parallel.
+fn hdr_peak(hdr: &[[f32; 3]], width: usize) -> f32 {
+    let width = width.max(1);
+    let mut rows = vec![1.0f32; hdr.len().div_ceil(width)];
+    lcc_raster::par_rows(&mut rows, 1, |y, peak| {
+        if let (Some(row), Some(peak)) = (hdr.chunks(width).nth(y), peak.first_mut()) {
+            *peak = row.iter().flatten().fold(*peak, |a, &v| a.max(v));
+        }
+    });
+    rows.into_iter().fold(1.0, f32::max)
 }
 
 /// The linear values of an 8-bit image encoded with `trc` (a table of the 256 levels: the same
@@ -3901,6 +3928,59 @@ pub fn written_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize)
         return ((w & !1).max(2), (h & !1).max(2));
     }
     output_size(p, o)
+}
+
+/// Bytes a full-size preview holds per pixel of its picture beside the decoded source ([`full_preview_bytes`]), on the
+/// processor and on the GPU: fitted to renders of 45 MP photos (the processor's checked at 81 MP too).
+const PREVIEW_CPU_BYTES_PER_PX: usize = 70;
+const PREVIEW_GPU_BYTES_PER_PX: usize = 185;
+
+/// How a preview at the file's full size can be made ([`full_preview`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullPreview {
+    /// On the device the export uses.
+    AsExported,
+    /// On the processor ([`PreparedExport::on_processor`]): it would not fit on the GPU.
+    OnProcessor,
+    /// Not at all: show a smaller version.
+    TooLarge,
+}
+
+/// The working memory a full-size preview of `p` under `o` is estimated to take: the decoded original (12 B per pixel)
+/// and the pipeline's planes, per pixel of the picture.
+pub fn full_preview_bytes(p: &lcc_catalog::Photo, o: &ExportOptions, gpu: bool) -> usize {
+    let (w, h) = output_size(p, o);
+    let per_px = if gpu { PREVIEW_GPU_BYTES_PER_PX } else { PREVIEW_CPU_BYTES_PER_PX };
+    let source = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(12);
+    source.saturating_add(w.saturating_mul(h).saturating_mul(per_px))
+}
+
+/// The most a full-size preview may take: a quarter of the computer's memory, or the budget of the caches ("Memory for
+/// caches") when that is lower. A higher budget does not raise it: the caches may hold that memory at the same time.
+pub fn full_preview_limit() -> usize {
+    let budget = crate::memory::budget();
+    crate::memory::installed_ram().map_or(budget, |ram| (ram / 4).min(budget))
+}
+
+/// How to preview `p` under `o` at full size within `limit` bytes ([`full_preview_limit`]).
+pub fn full_preview(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize) -> FullPreview {
+    full_preview_on(p, o, limit, export_gpu() && lcc_gpu::enabled())
+}
+
+fn full_preview_on(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize, gpu: bool) -> FullPreview {
+    if full_preview_bytes(p, o, gpu) <= limit {
+        FullPreview::AsExported
+    } else if gpu && full_preview_bytes(p, o, false) <= limit {
+        FullPreview::OnProcessor
+    } else {
+        FullPreview::TooLarge
+    }
+}
+
+/// Hold `bytes` of the export's memory while a preview renders, so that it and a running export don't add up. `None`:
+/// `stop()` said so while it waited.
+pub fn hold_preview_memory(bytes: usize, stop: &dyn Fn() -> bool) -> Option<impl Sized> {
+    crate::memory::export_gate().acquire_until(bytes, stop)
 }
 
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
@@ -5074,6 +5154,12 @@ impl PreparedExport {
     /// rendition alone: half the rendering).
     pub fn keep_hdr(mut self, want: bool) -> Self {
         self.want_hdr = want;
+        self
+    }
+
+    /// Render on the processor, whatever the export would use ([`FullPreview::OnProcessor`]).
+    pub fn on_processor(mut self) -> Self {
+        self.gpu = false;
         self
     }
 
@@ -7167,6 +7253,77 @@ mod tests {
         assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
         let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
         assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+    }
+
+    /// A `w` x `h` HDR JPEG of one flat picture with a patch in the middle: `sdr` (8-bit codes) and `hdr` (linear) are
+    /// (surround, patch), in the output space `space`.
+    fn patch_jpeg(space: OutputSpace, sdr: ([u8; 3], [u8; 3]), hdr: ([f32; 3], [f32; 3])) -> Vec<u8> {
+        let inside = |x: usize, y: usize| (24..40).contains(&x) && (24..40).contains(&y);
+        let img = Rgba8::from_fn(64, 64, |x, y| {
+            let [r, g, b] = if inside(x, y) { sdr.1 } else { sdr.0 };
+            [r, g, b, 255]
+        });
+        let samples = (0..64 * 64).flat_map(|i| if inside(i % 64, i / 64) { hdr.1 } else { hdr.0 }).collect();
+        let deep = DeepImage { width: 64, height: 64, space, samples: DeepSamples::F32(samples) };
+        let o = ExportOptions { hdr: true, quality: 95, color_space: space, ..Default::default() };
+        encode_gain_map_jpeg(&img, &deep, &o, None).unwrap()
+    }
+
+    /// A highlight that is nearly white in the SDR picture and strongly red in HDR stays red: the map holds one gain
+    /// per colour (a single brightness gain brings it back pale pink).
+    #[test]
+    fn an_hdr_jpeg_keeps_the_colour_of_a_saturated_highlight() {
+        use lcc_codecs::gainmap;
+        for space in [OutputSpace::Srgb, OutputSpace::DisplayP3] {
+            let red = [4.0, 0.2, 0.15];
+            let bytes = patch_jpeg(space, ([128, 128, 128], [255, 232, 232]), ([0.216, 0.216, 0.216], red));
+            let gm = gainmap::read_jpeg(&bytes).unwrap();
+            assert_eq!((gm.gain.channels, gm.gain.width, gm.gain.height), (3, 32, 32), "{space:?}");
+            let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::default()).unwrap();
+            let mut lin = d.image.data.clone();
+            gainmap::apply(&mut lin, 64, 64, &gm.gain, &gm.meta, 1.0).unwrap();
+            let got = lin[32 * 64 + 32];
+            for c in 0..3 {
+                assert!((got[c] - red[c]).abs() <= 0.05 + 0.05 * red[c], "{space:?}: {got:?}, not {red:?}");
+            }
+        }
+    }
+
+    /// A channel that is black in SDR but not in HDR has a gain of about five stops, in a picture that reaches
+    /// twice SDR white (one stop): the headroom says one stop, or screens with less than five show it too dark.
+    #[test]
+    fn an_hdr_jpegs_headroom_never_exceeds_the_hdr_peak() {
+        let bytes = patch_jpeg(OutputSpace::Srgb, ([188, 0, 0], [255, 255, 255]), ([0.5, 0.5, 0.0], [2.0, 2.0, 2.0]));
+        let gm = lcc_codecs::gainmap::read_jpeg(&bytes).unwrap();
+        assert!(gm.meta.max[1] > 4.0, "the case has a large gain: {:?}", gm.meta.max);
+        assert!((gm.meta.alternate_headroom - 1.0).abs() < 1e-3, "headroom {}", gm.meta.alternate_headroom);
+    }
+
+    /// With a file size limit the gain map is compressed more, so the picture keeps the room: the map is smaller than
+    /// without a limit even when the limit is generous, and a saturated highlight still comes back in its colour.
+    #[test]
+    fn a_file_size_limit_compresses_the_gain_map_more() {
+        use lcc_codecs::gainmap;
+        // noise in both renditions (a flat map compresses to nothing at any quality), with a red patch in the middle
+        let noise = |i: usize| (i as u32).wrapping_mul(2_654_435_761) >> 24;
+        let inside = |i: usize| (48..80).contains(&(i % 128)) && (48..80).contains(&(i / 128));
+        let red = [4.0, 0.2, 0.15];
+        let img = Rgba8::from_fn(128, 128, |x, y| if inside(y * 128 + x) { [255, 232, 232, 255] } else { [128, 128, 128, 255] });
+        let samples = (0..128 * 128).flat_map(|i| if inside(i) { red } else { [0, 1, 2].map(|c| 0.2 + noise(i * 3 + c) as f32 / 255.0) }).collect();
+        let deep = DeepImage { width: 128, height: 128, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples) };
+        let free = ExportOptions { hdr: true, quality: 92, ..Default::default() };
+        let limited = ExportOptions { limit_kb: Some(10_000), ..free.clone() };
+        let [a, b] = [free, limited].map(|o| encode_gain_map_jpeg(&img, &deep, &o, None).unwrap());
+        // the gain map is the file's last picture
+        let map_len = |f: &[u8]| f.len() - f.windows(3).rposition(|w| w == [0xFF, 0xD8, 0xFF]).unwrap();
+        assert!(map_len(&b) * 5 < map_len(&a) * 4, "map of {} bytes with a limit, {} without", map_len(&b), map_len(&a));
+        let gm = gainmap::read_jpeg(&b).unwrap();
+        let mut lin = lcc_codecs::decode(&b, lcc_codecs::DecodeOptions::default()).unwrap().image.data;
+        gainmap::apply(&mut lin, 128, 128, &gm.gain, &gm.meta, 1.0).unwrap();
+        let got = lin[64 * 128 + 64];
+        for c in 0..3 {
+            assert!((got[c] - red[c]).abs() <= 0.1 + 0.1 * red[c], "{got:?}, not {red:?}");
+        }
     }
 
     fn gain_map_pair(w: usize, h: usize) -> (Rgba8, DeepImage) {

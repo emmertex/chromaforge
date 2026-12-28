@@ -11,6 +11,7 @@ use lcc_layout::{CellKind, Color, Document, Shape};
 use lcc_pdf::{ColorSpace, Image, Paint, Path, Rect as PRect, Stroke as PStroke};
 use lcc_raster::Rgba8;
 
+use crate::color::profile_channels;
 use crate::text::ShapedText;
 use crate::{PrintError, PrintSettings, Result};
 
@@ -73,17 +74,26 @@ pub fn jpeg(img: &Rgba8, quality: u8, ppi: Option<u16>) -> Result<Vec<u8>> {
     jpeg_icc(img, quality, ppi, None)
 }
 
-/// [`jpeg`] with an embedded ICC profile.
+/// [`jpeg`] with an embedded ICC profile. A grey profile gives a one-channel JPEG.
 pub fn jpeg_icc(img: &Rgba8, quality: u8, ppi: Option<u16>, icc: Option<&[u8]>) -> Result<Vec<u8>> {
-    let rgb = rgb_over_white(img);
+    encode(img, quality, &EncodeMeta { ppi, icc, ..Default::default() }, icc.map_or(3, profile_channels))
+}
+
+/// JPEG bytes of `img` with `channels` (1 or 3) channels.
+fn encode(img: &Rgba8, quality: u8, meta: &EncodeMeta, channels: u8) -> Result<Vec<u8>> {
+    let mut samples = rgb_over_white(img);
+    if channels == 1 {
+        samples = samples.as_chunks::<3>().0.iter().map(|p| grey(p.map(u32::from)) as u8).collect();
+    }
     let (w, h) = (u32::try_from(img.width).unwrap_or(u32::MAX), u32::try_from(img.height).unwrap_or(u32::MAX));
-    encode_jpeg(
-        &EncodeImage::new(w, h, 3, Samples::U8(&rgb)),
-        quality.clamp(1, 100),
-        ChromaSubsampling::S444,
-        &EncodeMeta { ppi, icc, ..Default::default() },
-    )
-    .map_err(|e| PrintError::Output(e.to_string()))
+    encode_jpeg(&EncodeImage::new(w, h, channels, Samples::U8(&samples)), quality.clamp(1, 100), ChromaSubsampling::S444, meta)
+        .map_err(|e| PrintError::Output(e.to_string()))
+}
+
+/// The luma of 8- or 16-bit RGB. Equal channels, as the printer transform gives for a grey profile,
+/// come back unchanged; coloured page text and graphics get their lightness.
+fn grey([r, g, b]: [u32; 3]) -> u32 {
+    (77 * r + 150 * g + 29 * b) >> 8
 }
 
 /// Stops an output whose photo source lost something ([`PhotoSource::failure`]).
@@ -119,7 +129,10 @@ pub fn to_pdf(
     let mut images: HashMap<(String, usize, u8), (lcc_pdf::ImageId, usize, usize)> = HashMap::new();
     let mut deep_sizes: HashMap<String, Option<usize>> = HashMap::new();
     // photos already converted into the printer profile are tagged with it
-    let cs = opt.photo_profile.clone().map_or(ColorSpace::Rgb, |profile| ColorSpace::Icc { profile, components: 3 });
+    let cs = opt.photo_profile.clone().map_or(ColorSpace::Rgb, |profile| {
+        let components = profile_channels(&profile);
+        ColorSpace::Icc { profile, components }
+    });
     let n = doc.pages.len();
     for (pi, layout) in doc.pages.iter().enumerate() {
         if !progress(pi, n) {
@@ -251,7 +264,14 @@ fn add_photo(
     {
         let d = downscale16(&deep, long).rotated(turns);
         let (w, h) = (u32::try_from(d.width).unwrap_or(u32::MAX), u32::try_from(d.height).unwrap_or(u32::MAX));
-        let iid = pdf.add_image(Image::samples16(w, h, cs.clone(), &d.data)).map_err(|e| PrintError::Output(e.to_string()))?;
+        let greys: Vec<u16>;
+        let samples = if cs.components() == 1 {
+            greys = d.data.as_chunks::<3>().0.iter().map(|p| grey(p.map(u32::from)) as u16).collect();
+            &greys
+        } else {
+            &d.data
+        };
+        let iid = pdf.add_image(Image::samples16(w, h, cs.clone(), samples)).map_err(|e| PrintError::Output(e.to_string()))?;
         return Ok(Ok((iid, d.width, d.height)));
     }
     let img = match photos.image(id, long) {
@@ -260,7 +280,8 @@ fn add_photo(
         Err(e) => return Ok(Err(e)),
     };
     let img = lcc_layout::render::turned(img, turns);
-    let bytes = jpeg(&img, settings.job.jpeg_quality.max(80), None)?;
+    let channels = if cs.components() == 1 { 1 } else { 3 };
+    let bytes = encode(&img, settings.job.jpeg_quality.max(80), &EncodeMeta::default(), channels)?;
     let iid = pdf.add_image(Image::jpeg(Arc::new(bytes), cs.clone())).map_err(|e| PrintError::Output(e.to_string()))?;
     Ok(Ok((iid, img.width, img.height)))
 }
