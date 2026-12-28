@@ -52,7 +52,10 @@ pub const MAX_CAPTURED_BYTES: usize = 64;
 pub const MAX_SCALE: u16 = 8;
 pub const MAX_SENSOR_SIDE: usize = 65_535;
 /// The gate verdicts a merge writes (`GateVerdict`); any other value reads as no verdict.
-pub const VERDICTS: [&str; 3] = ["better", "equal", "worse"];
+pub const VERDICT_BETTER: &str = "better";
+pub const VERDICT_EQUAL: &str = "equal";
+pub const VERDICT_WORSE: &str = "worse";
+pub const VERDICTS: [&str; 3] = [VERDICT_BETTER, VERDICT_EQUAL, VERDICT_WORSE];
 /// The reasons a merge was plain that this version knows (`Reason`); any other value (a newer version's) reads as none.
 pub const REASONS: [&str; 6] = ["noTexture", "tooFewTiles", "noMatch", "deadFrame", "measuredWorse", "memory"];
 /// The most tiles a block may claim (a series has at most 96); a larger number reads as 0.
@@ -125,12 +128,53 @@ pub struct Provenance {
     pub registration: Option<Registration>,
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+/// The XML 1.0 `Char` production (the surrogate range can't occur in a `char`).
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
 }
 
+/// Text for an element or a double-quoted attribute. Characters XML forbids are dropped (a file name may hold them,
+/// and one would make the whole packet unreadable); a carriage return is written as a reference so it survives.
+fn escape(s: &str) -> String {
+    let s: String = s.chars().filter(|c| xml_char(*c)).collect();
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\r', "&#13;")
+}
+
+/// The character a reference (the text between `&` and `;`) stands for: the five named ones and numeric ones.
+fn entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            let (digits, radix) = digits.strip_prefix('x').map_or((digits, 10), |d| (d, 16));
+            char::from_u32(u32::from_str_radix(digits, radix).ok()?).filter(|c| xml_char(*c))?
+        }
+    })
+}
+
+/// Undo [`escape`], reading the references another writer may use too; anything else is kept as it is. One pass, so
+/// a reference written escaped stays text.
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+    let mut parts = s.split('&');
+    let mut out = String::with_capacity(s.len());
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        match part.split_once(';').and_then(|(name, rest)| Some((entity(name)?, rest))) {
+            Some((c, rest)) => {
+                out.push(c);
+                out.push_str(rest);
+            }
+            None => {
+                out.push('&');
+                out.push_str(part);
+            }
+        }
+    }
+    out
 }
 
 impl Provenance {
@@ -192,11 +236,12 @@ impl Provenance {
     /// Read the block from an XMP packet; `None` when the packet has none or it is unusable. A file is untrusted input:
     /// a packet over [`MAX_PACKET_BYTES`], a block that breaks one of the limits above (shot count, frame list, indices,
     /// strings, scale, window) or is malformed is no block at all, so the file reads as a normal DNG.
+    /// The window is all six numbers or none: one written only in part reads as no window, not as no block.
     pub fn from_packet(packet: &str) -> Option<Provenance> {
         if packet.len() > MAX_PACKET_BYTES {
             return None;
         }
-        let at = packet.find("xmlns:lcps=")?;
+        let at = packet.find(&format!("xmlns:lcps=\"{}\"", ns()))?;
         let start = packet[..at].rfind("<rdf:Description")?;
         let end = start + packet[start..].find("</rdf:Description>")?;
         let d = &packet[start..end];
@@ -330,7 +375,7 @@ fn read_models(text: &str, shot_count: u16) -> Vec<[f32; 4]> {
         if models.len() >= usize::from(shot_count) {
             return Vec::new();
         }
-        let values: Vec<f32> = entry.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let Ok(values) = entry.split_whitespace().map(str::parse).collect::<Result<Vec<f32>, _>>() else { return Vec::new() };
         let Ok(m) = <[f32; 4]>::try_from(values) else { return Vec::new() };
         if !m.iter().all(|v| v.is_finite())
             || m[0].abs() > MAX_MODEL_SHIFT
@@ -677,6 +722,8 @@ mod tests {
             "0 0 0.11 0",
             "0 0 0 -0.11",
             "a b c d",
+            "0 0 x 0 0",
+            "0 0 0 0 none",
             "0 0 0 0;;0 0 0 0",
             ";",
             "",
@@ -688,5 +735,32 @@ mod tests {
         let sixteen: Vec<[f32; 4]> = (0..16).map(|k| [k as f32 * 0.5, -0.25, 1.2e-6, -3.1e-6]).collect();
         let text = sixteen.iter().map(|m| m.iter().map(f32::to_string).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(";");
         assert_eq!(with("Models", &text).models, sixteen);
+    }
+
+    /// The block is the one of this namespace: another `lcps` namespace (a later version's, or another program's)
+    /// is no block, for every reader alike.
+    #[test]
+    fn a_block_of_another_namespace_is_no_block() {
+        let good = valid(4).add_to_packet(PACKET);
+        let other = good.replace(&ns(), "https://example.invalid/ns/pixelshift/2.0/");
+        assert_eq!(Provenance::from_packet(&other), None);
+        assert_eq!(Provenance::from_bytes(other.as_bytes()), None);
+        // our namespace named elsewhere in the packet does not stand in for the block's own declaration
+        let elsewhere = format!("{other}<!-- {} -->", ns());
+        assert_eq!(Provenance::from_packet(&elsewhere), None);
+        assert!(!is_valid(elsewhere.as_bytes()));
+    }
+
+    /// A file name is written so that the packet stays XML, and another writer's references read back.
+    #[test]
+    fn strings_are_escaped_as_xml() {
+        let mut p = valid(4);
+        p.frames[0].file_name = "a\u{1}b\rc'd&#38;\u{fffe}.nef".into();
+        let packet = p.add_to_packet(PACKET);
+        lcc_meta::parse_xmp(&packet).unwrap();
+        assert!(!packet.contains(['\u{1}', '\r', '\u{fffe}']));
+        assert_eq!(Provenance::from_packet(&packet).unwrap().frames[0].file_name, "ab\rc'd&#38;.nef");
+        let theirs = valid(4).add_to_packet(PACKET).replace("frame 1.nef", "&apos;x&#39; &#x26; &#38;amp; &unknown; &#0; &.nef");
+        assert_eq!(Provenance::from_packet(&theirs).unwrap().frames[0].file_name, "'x' & &amp; &unknown; &#0; &.nef");
     }
 }
