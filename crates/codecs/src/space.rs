@@ -73,9 +73,9 @@ impl Trc {
                 }
             }
             Trc::Parametric(_) | Trc::Table(_) => {
-                // Monotone curves: bisection on [0, max(1, v)].
+                // Monotone curves: bisection on [0, max(1, v)]. The range stops growing where the curve stops rising.
                 let (mut lo, mut hi) = (0.0f32, 1.0f32);
-                while self.to_linear(hi) < v && hi < 1e6 {
+                while self.to_linear(hi) < v && self.to_linear(hi * 2.0) > self.to_linear(hi) && hi < 1e6 {
                     hi *= 2.0;
                 }
                 for _ in 0..40 {
@@ -307,7 +307,7 @@ impl SourceSpace {
         self.to_space(&WORKING)
     }
 
-    /// True when the pixels need a matrix to reach the working space.
+    /// True when the pixels are already in the working space, so no matrix is needed.
     pub fn is_working(&self) -> bool {
         self.named == Some(NamedSpace::Rec2020)
     }
@@ -321,6 +321,19 @@ mod tests {
     fn named_recognition_roundtrip() {
         for n in NamedSpace::ALL {
             assert_eq!(NamedSpace::recognize(&n.to_xyz_d50()), Some(n));
+        }
+    }
+
+    /// A curve that stops rising below the value asked for gives its end, not the end of the search.
+    #[test]
+    fn the_inverse_of_a_flat_topped_curve_stays_in_range() {
+        let table = Trc::Table((0..256u32).map(|i| (i * 300).min(60000) as u16).collect());
+        let parametric = Trc::Parametric(vec![1.0, 0.0, 0.9]);
+        for c in [table, parametric] {
+            for v in [0.95, 1.0, 2.0] {
+                let x = c.from_linear(v);
+                assert!((0.0..=1.0 + 1e-4).contains(&x), "{c:?} {v} -> {x}");
+            }
         }
     }
 

@@ -29,9 +29,9 @@ use crate::{Orientation, Rect};
 use lcc_tiff::Ifd;
 
 /// AFInfo2.
-const AF_INFO2: u16 = 0x0026;
+pub(crate) const AF_INFO2: u16 = 0x0026;
 /// AFInfo3 (newer bodies; the same layout).
-const AF_INFO3: u16 = 0x003c;
+pub(crate) const AF_INFO3: u16 = 0x003c;
 /// The most AF points a record may list (the R5 C lists 1053).
 const MAX_POINTS: usize = 4096;
 

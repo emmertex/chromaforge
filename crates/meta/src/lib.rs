@@ -46,7 +46,7 @@ mod xmp_merge;
 /// The longest camera serial number kept.
 pub const MAX_SERIAL: usize = 64;
 
-pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
+pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description, tidy_profile_name};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
 pub use datetime::{DatePrecision, DateTime};
 pub use exif::{exif_has_gps_coordinates, from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
