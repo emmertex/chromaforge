@@ -7,7 +7,7 @@ Chromaforge: clean-room, Rust-first photo library + non-destructive raw develope
 ## Starting work
 [`docs/status.md`](docs/status.md) + the crate docs. Pick work from [`docs/gaps.md`](docs/gaps.md) (`B` = beta blocker); tracker: [`docs/parity-checklist.md`](docs/parity-checklist.md). Update rows, gap and the parity numbers in [`docs/target-app-parity.md`](docs/target-app-parity.md) in the same commit, 🟡 when partial.
 
-Before building, read [`CONTRIBUTING.md`](CONTRIBUTING.md): claims, branches, pre-push checks, commits and the pull request. Before opening a pull request, have a reader that didn't write the change (a new subagent will do) run [`docs/review-prompt.md`](docs/review-prompt.md); a translation or one-line fix may skip it. Never delete, rename or force-push `staging`/`main`/`release`; never `--delete-branch` on a PR headed by one.
+Before building, read [`CONTRIBUTING.md`](CONTRIBUTING.md): claims, branches, pre-push checks, commits and the pull request. Before opening a pull request, have a reader that didn't write the change (a new subagent will do) run [`docs/review-prompt.md`](docs/review-prompt.md); a translation or one-line fix may skip it. To review someone else's: [`docs/reviewing.md`](docs/reviewing.md). Never delete, rename or force-push `staging`/`main`/`release`; never `--delete-branch` on a PR headed by one.
 
 ## Never crash (outranks features)
 Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable error, never panic. Fix crashes before building on them.

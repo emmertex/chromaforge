@@ -22,5 +22,8 @@ Rules: [`AGENTS.md`](AGENTS.md). Discord: [server](https://discord.gg/c3dfYATzsQ
 - **Sources:** algorithm PRs include `Sources:` (paper, spec, or `"own design"`).
 - **Licence:** core contributions are `GPL-3.0-or-later` ([`LICENSE`](LICENSE)). Adopted code keeps its licence + `NOTICE` entry. Pre-2026-11-30 own code conversion: [`docs/licence-conversion.md`](docs/licence-conversion.md).
 
+## Reviewing
+Reviewing or merging someone's pull request: [`docs/reviewing.md`](docs/reviewing.md).
+
 ## Agents
 Agents follow [`AGENTS.md`](AGENTS.md) and this file. The human submitter is responsible for reviewing the PR and answering review comments.
