@@ -77,6 +77,8 @@ pub struct SurfaceHost {
 
     authed: BTreeMap<u64, String>,
     subscribers: Vec<Subscriber>,
+    /// A surface or controller went away: what it held is let go at the next frame ([`tick`]).
+    pub(crate) let_go: bool,
     last_photo: Option<PhotoId>,
 
     /// The [`lcc_engine::Interaction::serial`] of the step the current turn opened, and whether it was opened to move
@@ -129,6 +131,7 @@ impl Default for SurfaceHost {
             pairing: ls::protocol::Pairing::new(&seed()),
             authed: BTreeMap::new(),
             subscribers: Vec::new(),
+            let_go: false,
             last_photo: None,
             gesture: None,
             dirty_since: None,
@@ -193,6 +196,12 @@ impl SurfaceHost {
         self.dirty_since.get_or_insert(self.now);
     }
 
+    /// How many connections are taken for a paired surface.
+    #[cfg(test)]
+    pub(crate) fn authed_connections(&self) -> usize {
+        self.authed.len()
+    }
+
     pub fn connected(&self) -> Vec<(String, &'static str)> {
         self.subscribers.iter().filter(|s| s.sink.is_open()).map(|s| (s.client.clone(), s.device.name)).collect()
     }
@@ -207,6 +216,7 @@ impl SurfaceHost {
             let _ = s.sink.tx.send(json!({"event": "surface.unpaired"}));
         }
         self.subscribers.retain(|s| s.client != client);
+        self.let_go = true;
         self.changed();
     }
 }
@@ -256,7 +266,9 @@ fn zoom_percent(app: &LccApp) -> f64 {
         _ => {
             let w = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| p.width.max(1) as f64);
             match (app.image_rect, w) {
-                (Some(r), Some(w)) => (f64::from(r.width()) * f64::from(app.surface.pixels_per_point) / w * 100.0).clamp(5.0, 800.0),
+                (Some(r), Some(w)) => {
+                    (f64::from(r.width()) * f64::from(app.surface.pixels_per_point) / w * 100.0).clamp(5.0, f64::from(crate::state::MAX_ZOOM))
+                }
                 _ => 100.0,
             }
         }
@@ -512,6 +524,11 @@ pub fn preset_key_icon(app: &LccApp, b: &Binding) -> Option<&'static str> {
 
 struct AppHost<'a>(&'a LccApp);
 
+/// What a binding is called, as its key shows it: a preset by name, else in the app's language.
+pub fn binding_label(app: &LccApp, b: &Binding) -> String {
+    AppHost(app).label(b)
+}
+
 /// Whether what `b` does is on now (a toggle, a mode, a rating), as a lit key shows it; none for a
 /// binding that is never lit.
 pub fn binding_state(app: &LccApp, b: &Binding) -> Option<bool> {
@@ -627,6 +644,12 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let key = context_key(app);
     app.surface.runtime.set_context(&key);
     crate::surface_midi::tick(app);
+    // a surface that went away can't let its keys go; this comes before a held destructive key would run
+    drop_closed(app);
+    if std::mem::take(&mut app.surface.let_go) {
+        let effects = app.surface.runtime.release_all();
+        run_effects(app, effects);
+    }
     let effects = app.surface.runtime.flush(now_ms);
     run_effects(app, effects);
     push(app, now_ms);
@@ -663,6 +686,7 @@ fn listener(app: &mut LccApp, now: f64) {
             Ok(()) => {
                 app.surface.listening = Some(port);
                 app.surface.listen_error = None;
+                crate::surface_plugin::port_opened(app, port);
             }
             Err(e) => {
                 log::warn!("control surfaces: {e}");
@@ -721,8 +745,21 @@ pub fn save(app: &mut LccApp) {
     }
 }
 
-fn push(app: &mut LccApp, _now_ms: f64) {
+/// Forget the surfaces whose connection is gone.
+fn drop_closed(app: &mut LccApp) {
+    let gone: Vec<u64> = app.surface.subscribers.iter().filter(|s| !s.sink.is_open()).map(|s| s.conn).collect();
+    if gone.is_empty() {
+        return;
+    }
     app.surface.subscribers.retain(|s| s.sink.is_open());
+    for conn in gone {
+        app.surface.authed.remove(&conn);
+    }
+    app.surface.let_go = true;
+}
+
+fn push(app: &mut LccApp, _now_ms: f64) {
+    drop_closed(app);
     if app.surface.subscribers.is_empty() {
         return;
     }
@@ -1000,7 +1037,9 @@ pub fn handle(app: &mut LccApp, req: &ControlRequest) -> Option<Outcome> {
                     }
                 }
                 "surface.unsubscribe" => {
+                    let before = app.surface.subscribers.len();
                     app.surface.subscribers.retain(|s| s.conn != req.conn);
+                    app.surface.let_go |= app.surface.subscribers.len() != before;
                     ok(Value::Null)
                 }
                 "surface.layout" => {
@@ -1168,8 +1207,8 @@ pub fn state(app: &LccApp) -> Value {
         "pairing": app.surface.pairing.waiting().map(|q| json!({"request": q.request, "client": q.client, "name": q.name, "code": q.code})).collect::<Vec<_>>(),
         "osd": r.shown(app.surface.now * 1000.0).map(|(s, _)| match s {
             ls::runtime::Shown::Value { target } => json!({"value": target, "text": value(app, target).and_then(|v| ls::targets::target_spec(target).map(|s| s.format(v)))}),
-            ls::runtime::Shown::Command { label, .. } => json!({"command": label}),
-            ls::runtime::Shown::Notice { text } => json!({"notice": text}),
+            ls::runtime::Shown::Command { binding, .. } => json!({"command": binding.describe()}),
+            ls::runtime::Shown::Notice(notice) => json!({"notice": notice.text()}),
             ls::runtime::Shown::Pickup { target, at } => json!({"pickup": target, "at": at}),
         }),
         "loadError": app.surface.load_error,

@@ -173,6 +173,7 @@
   "Go Back to Version {version}": "ვერსიაზე {version} დაბრუნება",
   "Goes into the group “{group}” that exists already.": "მოხვდება არსებულ ჯგუფში „{group}“.",
   "Healed {n} blemishes": "აღდგენილია ლაქა: {n}",
+  "Hold the key: {name}": "დააჭირეთ და არ აუშვათ ღილაკი: {name}",
   "Hold {} and drag or scroll": "დააჭირეთ {} და გადაათრიეთ ან გადაახვიეთ",
   "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.": "ISO {iso}: რეგისტრირებულ გაერთიანებას შეიძლება მარტივზე მეტი ხმაური ჰქონდეს. „Pixel Shift, მარტივი გაერთიანება“ იყენებს კამერის საკუთარ შაბლონს.",
   "Ignored {} face": "იგნორირებულია {} სახე",

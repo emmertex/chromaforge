@@ -13,12 +13,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::midi::MAX_CONTROLS;
+
 /// How close (share of the range) a control must come to the value to take it over.
 pub const NEAR: f64 = 0.03;
 /// A control moved within this long (ms) keeps the value it took over.
 pub const HOLD_MS: f64 = 500.0;
-/// The most controls remembered (input ids come from the device: hostile).
-const MAX_CONTROLS: usize = 512;
 
 /// What a control's move does.
 #[derive(Clone, Copy, Debug, PartialEq)]
