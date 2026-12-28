@@ -2575,6 +2575,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/print_ui.rs::template_browser::report::<saved>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/quality_scan.rs::pump::Toast::new::<text>",
    "class": "result"
   },
