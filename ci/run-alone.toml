@@ -1,0 +1,43 @@
+# Run alone: tests the local gate (`cargo xtask ci --quick`, `affected-tests`) keeps out of the many-threaded run and
+# runs one at a time afterwards (docs/ci.md → Run alone). They still gate: failing alone fails the step.
+# The gate says when a test has earned an entry: it failed with the others and passed alone, twice.
+#
+# name    = "<package>::<test path>"  (unit tests of the library)
+# binary  = "<test target>"           (integration tests only)
+# reason  = why it can't share the machine
+# review  = YYYY-MM-DD, when to look whether it still needs to; after it the gate notes it, and still runs it alone
+
+[[test]]
+name = "lcc-ui-egui::tests_follow_window::a_window_let_go_switches_with_no_further_input"
+reason = "failed in full runs, passed alone: redraws every 0.23 s still asked for at rest"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_fix_right::the_two_looks_special_sections_do_the_same_things"
+reason = "failed in full runs, passed alone: the new layout's Find Dust click runs no command"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_panels::assisted_culling_says_when_the_eyes_were_not_scored"
+reason = "failed in full runs, on a branch and on plain staging"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_survey_zoom::survey_at_100_percent_shows_the_loupes_pixels"
+reason = "failed in full runs, on a branch and on plain staging"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_masking::painting_and_erasing_each_keep_their_own_auto_mask"
+reason = "failed in two of three full runs, passed alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_fix_masking::the_section_menu_turns_solo_mode_on_in_both_layouts"
+reason = "failed in two of three full runs, passed alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_adjustment_quality::high_quality_adjustments_match_settled_pixels_at_every_display_scale"
+reason = "failed in full runs, on plain staging too, passed alone"
+review = "2027-03-28"

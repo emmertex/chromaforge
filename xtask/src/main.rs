@@ -21,6 +21,7 @@ mod package_size;
 mod parity;
 mod quarantine;
 mod rename;
+mod run_alone;
 mod sdk;
 mod skip_gate;
 mod stats;
@@ -471,28 +472,77 @@ fn test_selected(
                 let package = Path::new(manifest).parent().unwrap_or(root).to_owned();
                 ids_binary = Some(parity::IdsBinary { exe: PathBuf::from(exe), package });
             }
-            binaries.push((name.clone(), manifest.to_owned(), exe.to_owned()));
+            let kind = msg["target"]["kind"].as_array();
+            let named = kind.is_some_and(|k| k.iter().any(|k| ["test", "bin", "example", "bench"].iter().any(|t| k == *t)));
+            let target = msg["target"]["name"].as_str().filter(|_| named).map(str::to_owned);
+            binaries.push((name.clone(), manifest.to_owned(), exe.to_owned(), target));
         }
     }
     if binaries.is_empty() {
         println!("no test binaries in {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
         return Ok(None);
     }
+    let listed = run_alone::load(root)?;
+    let today = quarantine::today();
+    for e in listed.iter().filter(|e| e.review < today) {
+        eprintln!("note: {}: {} was to be reviewed by {} ({}); it still runs alone", run_alone::FILE, e.name, e.review, e.reason);
+    }
+    // as many threads as cores, fewer on a machine short of memory; the tests that can't take that are listed
+    let threads = ci_jobs(available_ram_mb(), std::thread::available_parallelism().map_or(4, |n| n.get()));
     let mut failed = Vec::new();
-    for (name, manifest, exe) in &binaries {
+    let mut flaky = Vec::new();
+    for (name, manifest, exe, target) in &binaries {
         let dir = Path::new(manifest).parent().unwrap_or(root);
-        let mut c = Command::new(exe);
-        c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
-        if std::env::var_os("RUST_TEST_THREADS").is_none() {
-            // as the cargo runs of ci (`cargo()`): more threads make the frame-budget tests flaky
-            c.env("RUST_TEST_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(4).to_string());
-        }
+        let command = || {
+            let mut c = Command::new(exe);
+            c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
+            c
+        };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if run(c, &format!("{name}: {file}")).is_err() {
-            failed.push(format!("{name} ({file})"));
+        let id = run_alone::Id { package: name, binary: target.as_deref() };
+        let what = format!("{name}: {file}");
+        let mut program = run_alone::Exe { command: &command, log: skip_log.with_file_name(format!("libtest-{file}.log")), what: &what, threads };
+        let why = match run_alone::run(&mut program, &id.listed(&listed)) {
+            Ok(outcome) => {
+                for test in &outcome.unknown {
+                    eprintln!("note: {} lists {}, which is not in this build (renamed, removed or not built here)", run_alone::FILE, id.label(test));
+                }
+                flaky.extend(outcome.flaky.into_iter().map(|test| (id, test)));
+                outcome.failure
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why {
+            failed.push(format!("{name} ({file}): {why}"));
         }
     }
+    report_flaky(root, skip_log, &today, &flaky);
     if failed.is_empty() { Ok(ids_binary) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+}
+
+/// Say which tests passed only when run alone, count a strike against each, and keep their names for the report.
+fn report_flaky(root: &Path, skip_log: &Path, today: &str, flaky: &[(run_alone::Id<'_>, String)]) {
+    if flaky.is_empty() {
+        return;
+    }
+    eprintln!("\n=== {} test(s) FAILED with the others and passed alone ===", flaky.len());
+    eprintln!("  A busy machine does that; so does a real race. Look before you push.");
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / 86_400;
+    let review = run_alone::review_date(i64::try_from(days).unwrap_or(0));
+    let strikes = run_alone::strike_file(root);
+    for (id, test) in flaky {
+        let label = id.label(test);
+        match strikes.as_ref().map_err(Clone::clone).and_then(|file| run_alone::strike(file, &label, today)) {
+            Ok(n) if n >= run_alone::STRIKES_TO_LIST => {
+                eprintln!("  {label}: strike {n}. Add this to {}:\n\n{}", run_alone::FILE, id.entry_text(test, &review));
+            }
+            Ok(n) => eprintln!("  {label}: strike {n}"),
+            Err(e) => eprintln!("  {label}: strike not counted: {e}"),
+        }
+        if let Err(e) = ci_report::note_flaky(skip_log, &label) {
+            eprintln!("  {label}: not added to the report: {e}");
+        }
+    }
 }
 
 /// The test that prints the messages each language lacks (shown in English); it always passes.
@@ -1025,6 +1075,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
     }
 
     let skips = ci_report::read_skips(&report_dir, &root);
+    let flaky = ci_report::read_flaky(&report_dir);
     let ram_mb = available_ram_mb();
     let report = serde_json::json!({
         "schema": ci_report::SCHEMA,
@@ -1041,6 +1092,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         "steps": results,
         "hardware": hardware_runs.take(),
         "skips": ci_report::skips_json(&skips),
+        "passed_only_alone": flaky,
     });
     print!("{}", ci_report::summary_text(&report));
     let md = ci_report::summary_md(&report);
