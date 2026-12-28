@@ -702,3 +702,100 @@ fn a_grey_printer_profile_gives_one_channel_output() {
         assert_eq!(icc.as_stream().unwrap().dict.get(b"N").unwrap().as_i64().unwrap(), 1, "bit16 {bit16}");
     }
 }
+
+/// A photo of four flat quarters, so that where it was placed can be read off the page.
+struct Quarters;
+impl PhotoSource for Quarters {
+    fn image(&self, _: &str, long: usize) -> Result<Rgba8, String> {
+        let long = long.clamp(8, 600);
+        let (w, h) = (long, long * 2 / 3);
+        Ok(Rgba8::from_fn(w, h, |x, y| [if x < w / 2 { 200 } else { 0 }, if y < h / 2 { 200 } else { 0 }, 40, 255]))
+    }
+}
+
+/// A zoomed and panned photo shows the same part of itself, in the same place, in the raster and in the PDF: the
+/// visible box and where the picture's middle falls in it.
+#[test]
+fn a_panned_photo_shows_the_same_part_in_the_raster_and_the_pdf() {
+    for (zoom, pan) in [(2.0f32, [0.5f32, -0.25f32]), (2.0, [-1.0, 1.0]), (1.5, [0.0, 0.5])] {
+        let mut doc = landscape_cell(0, false, zoom);
+        if let Some(p) = doc.pages[0].cells[0].as_photo_mut() {
+            p.fit = lcc_layout::Fit::Fill;
+            p.pan = pan;
+        }
+        // the raster at 72 ppi: a pixel a point
+        let opt = lcc_layout::render::RenderOptions { dpi: 72.0, ..Default::default() };
+        let img = lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Quarters, &ShapedText::new(), &opt).unwrap().image;
+        let inked: Vec<(usize, usize)> =
+            (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y) != [255, 255, 255, 255]).collect();
+        let seen = [
+            inked.iter().map(|p| p.0).min().unwrap(),
+            inked.iter().map(|p| p.1).min().unwrap(),
+            inked.iter().map(|p| p.0).max().unwrap() + 1,
+            inked.iter().map(|p| p.1).max().unwrap() + 1,
+        ]
+        .map(|v| v as f64);
+        // the first column whose red is off and the first row whose green is off, where the two halves show
+        let edge_x = (seen[0] as usize..seen[2] as usize).find(|&x| img.get(x, seen[1] as usize)[0] < 100).map(|x| x as f64);
+        let edge_y = (seen[1] as usize..seen[3] as usize).find(|&y| img.get(seen[0] as usize, y)[1] < 100).map(|y| y as f64);
+
+        let out = to_pdf(&doc, &PrintSettings::default(), &Quarters, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+        let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+        let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+        let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+        let num = |o: &lopdf::Object| f64::from(o.as_float().unwrap_or_else(|_| o.as_i64().unwrap() as f32));
+        let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+        let clip = ops[..draw].iter().rposition(|o| o.operator == "W").unwrap();
+        let start = ops[..clip].iter().rposition(|o| o.operator == "m").unwrap();
+        let corners: Vec<(f64, f64)> = ops[start..clip]
+            .iter()
+            .filter(|o| matches!(o.operator.as_str(), "m" | "l"))
+            .map(|o| (num(&o.operands[0]), num(&o.operands[1])))
+            .collect();
+        let cm = ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap();
+        let [w, h, x, y] = [0, 3, 4, 5].map(|i| num(&cm.operands[i]));
+        // PDF y runs up from the bottom of the 100 pt page
+        let clipped = [
+            corners.iter().map(|c| c.0).fold(f64::MAX, f64::min).max(x),
+            100.0 - corners.iter().map(|c| c.1).fold(f64::MIN, f64::max).min(y + h),
+            corners.iter().map(|c| c.0).fold(f64::MIN, f64::max).min(x + w),
+            100.0 - corners.iter().map(|c| c.1).fold(f64::MAX, f64::min).max(y),
+        ];
+        for (a, b) in seen.iter().zip(clipped) {
+            assert!((a - b).abs() <= 1.0, "zoom {zoom} pan {pan:?}: raster shows {seen:?}, the PDF {clipped:?}");
+        }
+        for (edge, middle, lo, hi) in [(edge_x, x + w / 2.0, clipped[0], clipped[2]), (edge_y, 100.0 - (y + h / 2.0), clipped[1], clipped[3])] {
+            match edge {
+                Some(e) if e > lo + 1.0 => assert!((e - middle).abs() <= 1.0, "zoom {zoom} pan {pan:?}: middle at {e} and {middle}"),
+                _ => assert!(
+                    middle <= lo + 1.0 || middle >= hi - 1.0,
+                    "zoom {zoom} pan {pan:?}: the PDF shows the middle at {middle}, the raster doesn't"
+                ),
+            }
+        }
+    }
+}
+
+/// A layout page may be 1 to 14 400 points; a PDF page is 3 to 14 400 with its bleed and marks. What one takes and
+/// the other doesn't is an error that says the size, not a crash or a file.
+#[test]
+fn a_page_the_pdf_cannot_hold_is_refused_with_its_size() {
+    use lcc_layout::{CreationKind, Document, Page, PageLayout, Size};
+    let pdf = |side: f32, crop_marks: bool| {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: side, h: side }));
+        doc.pages.push(PageLayout::default());
+        assert!(doc.validate().is_ok(), "the layout takes {side}");
+        let mut s = PrintSettings::default();
+        s.options.crop_marks = crop_marks;
+        to_pdf(&doc, &s, &Gradient, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true)
+    };
+    for (side, crop_marks, ok) in [(2.0, false, false), (3.0, false, true), (14_400.0, false, true), (14_400.0, true, false), (1.0, true, true)] {
+        match pdf(side, crop_marks) {
+            Ok(_) => assert!(ok, "{side} {crop_marks}"),
+            Err(e) => {
+                let said = e.to_string();
+                assert!(!ok && said.contains("3-14400 pt"), "{side} {crop_marks}: {said}");
+            }
+        }
+    }
+}

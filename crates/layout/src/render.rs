@@ -1,9 +1,9 @@
 //! Raster rendering of one page.
 //!
 //! Photos come from a [`PhotoSource`] (the engine implements it with its render/export pipeline,
-//! so prints match exports); text from a [`TextRenderer`]. Until the shaping `text` crate is
-//! plugged in, [`PlaceholderText`] draws each line as a bar of the text's colour, sized from the
-//! font size and character count, which is enough for layout previews and tests.
+//! so prints match exports); text from a [`TextRenderer`] (`lcc-print`'s shapes it with the `text`
+//! crate). [`PlaceholderText`] draws each line as a bar of the text's colour, sized from the font
+//! size and character count, which is enough for tests of layout.
 //!
 //! Resolution independence: everything is placed in points and scaled by `dpi / 72`, so a preview
 //! at 50 dpi and a print at 300 dpi show the same layout.
@@ -17,6 +17,27 @@ use crate::{Align, Cell, CellKind, Color, Fit, GraphicCell, LayoutError, Page, P
 pub const MAX_PIXELS: usize = 600_000_000;
 /// Highest resolution (ppi) a page is rendered at.
 pub const MAX_DPI: f32 = 2_400.0;
+
+/// A text cell's box is drawn up to this many pixels on any page, and up to four times the page's own pixels on a
+/// larger one.
+const TEXT_BOX_PIXELS: usize = 16_000_000;
+
+/// Most pixels a text cell's bitmap may have on a `canvas`-pixel page. The box is drawn whole before what is off the
+/// page is cut away, and a box may be hundreds of times the page (a side up to 28 800 pt): that is gigabytes.
+fn text_box_limit(canvas: usize) -> usize {
+    canvas.saturating_mul(4).clamp(TEXT_BOX_PIXELS, MAX_PIXELS)
+}
+
+/// The pixel size of a page area `w` by `h` points at `k` pixels a point: rounded, at least 1 each way, and at most
+/// [`MAX_PIXELS`] in all.
+fn canvas_size(w: f32, h: f32, k: f32) -> Result<(usize, usize)> {
+    let w = (w * k).round().max(1.0) as usize;
+    let h = (h * k).round().max(1.0) as usize;
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(LayoutError::Render(format!("{w}×{h} pixels is too large")));
+    }
+    Ok((w, h))
+}
 
 /// Longest side (pixels) a photo is rendered at for a page.
 pub const MAX_PHOTO_PX: usize = 16_384;
@@ -151,6 +172,9 @@ pub struct PlaceholderText;
 
 impl TextRenderer for PlaceholderText {
     fn render(&self, text: &str, style: &TextStyle, w: usize, h: usize, k: f32) -> std::result::Result<Rgba8, String> {
+        if w.saturating_mul(h) > MAX_PIXELS {
+            return Err("the text's box is too large to draw".into());
+        }
         let mut img = Rgba8::new(w, h);
         let line_h = (style.size * 1.2 * k).max(1.0);
         let bar_h = (style.size * 0.55 * k).max(1.0);
@@ -214,11 +238,7 @@ pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, t
     }
     let k = opt.dpi / crate::PT_PER_INCH;
     let area = if opt.include_bleed { page.bleed_box() } else { page.trim() };
-    let w = (area.w * k).round().max(1.0) as usize;
-    let h = (area.h * k).round().max(1.0) as usize;
-    if w.saturating_mul(h) > MAX_PIXELS {
-        return Err(LayoutError::Render(format!("{w}×{h} pixels is too large")));
-    }
+    let (w, h) = canvas_size(area.w, area.h, k)?;
     // page point → canvas pixel
     let map = |r: &Rect| Rect::new((r.x - area.x) * k, (r.y - area.y) * k, r.w * k, r.h * k);
     let mut img = Rgba8::filled(w, h, page.background);
@@ -233,6 +253,10 @@ pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, t
                 let s = crate::tokens::text_of(t, &infos, opt.page, opt.pages);
                 let (tw, th) = (r.w.round().max(0.0) as usize, r.h.round().max(0.0) as usize);
                 if tw == 0 || th == 0 || s.is_empty() {
+                    continue;
+                }
+                if tw.saturating_mul(th) > text_box_limit(w * h) {
+                    warnings.push(format!("cell {idx}: text: its box is far larger than the page; make the box smaller"));
                     continue;
                 }
                 match text.render(&s, &t.style, tw, th, k) {
@@ -349,7 +373,9 @@ fn draw_graphic(img: &mut Rgba8, r: Rect, g: &GraphicCell, k: f32) {
             if rx <= 0.0 || ry <= 0.0 {
                 return;
             }
-            let sw = g.stroke.map(|s| (s.width * k).max(1.0)).unwrap_or(0.0);
+            // (a stroke of no width is none, as for a rectangle and in the PDF)
+            let stroke = g.stroke.filter(|s| s.width > 0.0);
+            let sw = stroke.map(|s| (s.width * k).max(1.0)).unwrap_or(0.0);
             let (x0, y0) = (r.x.max(0.0) as usize, r.y.max(0.0) as usize);
             let (x1, y1) = ((r.right().min(img.width as f32)).max(0.0) as usize, (r.bottom().min(img.height as f32)).max(0.0) as usize);
             for y in y0..y1 {
@@ -362,7 +388,7 @@ fn draw_graphic(img: &mut Rgba8, r: Rect, g: &GraphicCell, k: f32) {
                     }
                     // distance to the edge in pixels, roughly
                     let edge = (1.0 - d) * rx.min(ry);
-                    match (g.stroke, g.fill) {
+                    match (stroke, g.fill) {
                         (Some(s), _) if edge < sw => blend(img, x, y, s.color),
                         (_, Some(f)) => blend(img, x, y, f),
                         _ => {}
@@ -714,5 +740,212 @@ mod tests {
         assert_eq!((lo.width, lo.height), (118, 118));
         let hi = render_cells(&p, &[], &Solid, &RenderOptions { dpi: 144.0, ..Default::default() }).unwrap().image;
         assert_eq!((hi.width, hi.height), (200, 200));
+    }
+
+    #[test]
+    fn a_render_is_at_most_2400_ppi_and_600_megapixels() {
+        let dpi = |dpi: f32| render_cells(&Page::new(Size::new(3.0, 3.0)), &[], &Solid, &RenderOptions { dpi, ..Default::default() });
+        for (value, ok) in [(0.0, false), (-1.0, false), (0.001, true), (MAX_DPI, true), (2400.01, false), (f32::INFINITY, false), (f32::NAN, false)]
+        {
+            assert_eq!(dpi(value).is_ok(), ok, "{value}");
+        }
+        // the pixel limit, without making the picture
+        assert_eq!(canvas_size(30_000.0, 20_000.0, 1.0), Ok((30_000, 20_000)), "exactly {MAX_PIXELS}");
+        assert!(canvas_size(30_000.0, 20_001.0, 1.0).is_err(), "one row over");
+        assert!(canvas_size(f32::MAX, f32::MAX, 33.0).is_err());
+        // rounded to the nearest pixel, never none
+        assert_eq!(canvas_size(10.49, 10.5, 1.0), Ok((10, 11)));
+        assert_eq!(canvas_size(10.5, 10.49, 1.0), Ok((11, 10)));
+        assert_eq!(canvas_size(0.4, 0.4, 1.0), Ok((1, 1)));
+    }
+
+    /// Records the box sizes asked of it and draws an `out`-sized red block.
+    struct Boxes {
+        asked: std::cell::RefCell<Vec<(usize, usize)>>,
+        out: (usize, usize),
+    }
+
+    impl Boxes {
+        fn new(out: (usize, usize)) -> Boxes {
+            Boxes { asked: Default::default(), out }
+        }
+    }
+
+    impl TextRenderer for Boxes {
+        fn render(&self, _: &str, _: &TextStyle, w: usize, h: usize, _: f32) -> std::result::Result<Rgba8, String> {
+            self.asked.borrow_mut().push((w, h));
+            Ok(Rgba8::filled(self.out.0, self.out.1, [255, 0, 0, 255]))
+        }
+    }
+
+    fn text_render(page: Page, rect: Rect, text: &Boxes) -> Rendered {
+        let layout = PageLayout { cells: vec![Cell::text(rect, "x", TextStyle::default())], guides: Vec::new() };
+        render_page(&page, &layout, &Solid, text, &RenderOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn a_text_box_far_larger_than_the_page_is_warned_about_not_allocated() {
+        for (h, drawn) in [(3999.0, true), (4000.0, true), (4001.0, false), (28_800.0, false)] {
+            let text = Boxes::new((1, 1));
+            let r = text_render(page(), Rect::new(0.0, 0.0, 4000.0, h), &text);
+            assert_eq!(text.asked.borrow().len(), usize::from(drawn), "4000 x {h}");
+            assert_eq!(r.warnings.len(), usize::from(!drawn), "4000 x {h}: {:?}", r.warnings);
+        }
+        // a larger page allows four times its own pixels
+        assert_eq!(text_box_limit(10_000), TEXT_BOX_PIXELS);
+        assert_eq!(text_box_limit(TEXT_BOX_PIXELS / 4 + 1), TEXT_BOX_PIXELS + 4);
+        assert_eq!(text_box_limit(MAX_PIXELS), MAX_PIXELS);
+        assert!(PlaceholderText.render("x", &TextStyle::default(), 30_000, 20_001, 1.0).is_err());
+    }
+
+    #[test]
+    fn a_text_box_under_a_pixel_is_not_drawn_and_a_picture_of_another_size_is_cut_to_the_page() {
+        let text = Boxes::new((1, 1));
+        for rect in [Rect::new(0.0, 0.0, 0.0, 10.0), Rect::new(0.0, 0.0, 10.0, 0.0), Rect::new(0.0, 0.0, 0.49, 10.0)] {
+            assert!(text_render(page(), rect, &text).warnings.is_empty());
+        }
+        assert!(text.asked.borrow().is_empty());
+        let text = Boxes::new((500, 500));
+        let img = text_render(page(), Rect::new(90.0, 90.0, 5.0, 5.0), &text).image;
+        assert_eq!(*text.asked.borrow(), [(5, 5)]);
+        assert_eq!((img.width, img.height), (100, 100));
+        assert_eq!(img.get(99, 99), [255, 0, 0, 255]);
+        assert_eq!(img.get(89, 89), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_document_numbers_its_pages() {
+        struct Says(std::cell::RefCell<Vec<String>>);
+        impl TextRenderer for Says {
+            fn render(&self, text: &str, _: &TextStyle, _: usize, _: usize, _: f32) -> std::result::Result<Rgba8, String> {
+                self.0.borrow_mut().push(text.to_string());
+                Ok(Rgba8::new(1, 1))
+            }
+        }
+        let cell = Cell::text(Rect::new(0.0, 0.0, 10.0, 10.0), "{Page}/{Pages}", TextStyle::default());
+        let mut doc = crate::Document::new(crate::CreationKind::Book, page());
+        doc.pages = vec![PageLayout { cells: vec![cell], guides: Vec::new() }; 3];
+        let says = Says(Default::default());
+        assert_eq!(render_document(&doc, &Solid, &says, &RenderOptions::default()).unwrap().len(), 3);
+        assert_eq!(*says.0.borrow(), ["1/3", "2/3", "3/3"]);
+    }
+
+    #[test]
+    fn zoom_and_pan_are_held_to_their_ranges() {
+        let cell = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let place = |zoom: f32, pan: [f32; 2]| photo_placement(cell, 200.0, 100.0, &PhotoCell { fit: Fit::Fill, zoom, pan, ..PhotoCell::default() });
+        assert_eq!(place(1.0, [0.0, 0.0]), (1.0, -50.0, 0.0));
+        assert_eq!(place(1.0, [1.0, 0.0]), (1.0, -100.0, 0.0), "the right end");
+        assert_eq!(place(1.0, [-1.0, 0.0]), (1.0, 0.0, 0.0), "the left end");
+        for (over, held) in [(1.001, 1.0), (2.0, 1.0), (-2.0, -1.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0)] {
+            assert_eq!(place(1.0, [over, 0.0]), place(1.0, [held, 0.0]), "pan x {over}");
+            assert_eq!(place(2.0, [0.0, over]), place(2.0, [0.0, held]), "pan y {over}");
+        }
+        for (zoom, held) in [(0.5, 1.0), (25.0, 20.0), (f32::NAN, 1.0)] {
+            assert_eq!(place(zoom, [0.0, 0.0]), place(held, [0.0, 0.0]), "zoom {zoom}");
+        }
+        // a letterboxed axis stays centred whatever the pan
+        let fit = PhotoCell { pan: [1.0, 1.0], zoom: 1.0, ..PhotoCell::default() };
+        assert_eq!(photo_placement(cell, 200.0, 100.0, &fit), (0.5, 0.0, 25.0));
+    }
+
+    #[test]
+    fn colours_are_laid_over_what_is_there_by_their_alpha() {
+        let over = |under: Color, c: Color| {
+            let mut img = Rgba8::filled(1, 1, under);
+            blend(&mut img, 0, 0, c);
+            img.get(0, 0)
+        };
+        assert_eq!(over([0, 0, 0, 255], [255, 255, 255, 128]), [128, 128, 128, 255]);
+        assert_eq!(over([200, 100, 0, 255], [0, 100, 200, 51]), [160, 100, 40, 255]);
+        assert_eq!(over([9, 9, 9, 0], [200, 100, 50, 128]), [200, 100, 50, 128], "over nothing, the colour itself");
+        assert_eq!(over([100, 100, 100, 128], [200, 200, 200, 128]), [167, 167, 167, 191]);
+        assert_eq!(over([1, 2, 3, 0], [200, 100, 50, 0]), [1, 2, 3, 0], "nothing over nothing");
+        assert_eq!(over([1, 2, 3, 255], [200, 100, 50, 0]), [1, 2, 3, 255]);
+        let mut img = Rgba8::filled(2, 2, [0; 4]);
+        blend(&mut img, 2, 0, [255; 4]);
+        blend(&mut img, 0, 2, [255; 4]);
+        assert!(img.data.iter().all(|p| *p == [0; 4]), "outside the picture");
+    }
+
+    const RED: Color = [255, 0, 0, 255];
+    const GREEN: Color = [0, 255, 0, 255];
+    const PAPER: Color = [255, 255, 255, 255];
+
+    fn graphic(shape: Shape, rect: Rect, fill: Option<Color>, stroke: Option<Stroke>) -> Rgba8 {
+        let cell = Cell::graphic(rect, GraphicCell { shape, fill, stroke });
+        render_cells(&page(), &[cell], &Solid, &RenderOptions::default()).unwrap().image
+    }
+
+    #[test]
+    fn an_ellipse_is_filled_inside_and_ringed_at_its_edge() {
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let img = graphic(Shape::Ellipse, r, Some(GREEN), Some(Stroke { width: 10.0, color: RED }));
+        assert_eq!(img.get(1, 1), PAPER, "the corner of the box is outside the ellipse");
+        assert_eq!(img.get(50, 50), GREEN);
+        for (x, colour) in [(0, RED), (9, RED), (10, GREEN), (89, GREEN), (90, RED), (99, RED)] {
+            assert_eq!(img.get(x, 50), colour, "x {x}");
+        }
+        // a hairline is a pixel; a stroke of no width is none, as on a rectangle
+        let thin = graphic(Shape::Ellipse, r, None, Some(Stroke { width: 0.1, color: RED }));
+        assert_eq!((thin.get(0, 50), thin.get(1, 50)), (RED, PAPER));
+        for shape in [Shape::Ellipse, Shape::Rect] {
+            let none = graphic(shape, r, None, Some(Stroke { width: 0.0, color: RED }));
+            assert!(none.data.iter().all(|p| *p == PAPER), "{shape:?}");
+        }
+        for empty in [Rect::new(0.0, 0.0, 0.0, 100.0), Rect::new(0.0, 0.0, 100.0, 0.0)] {
+            assert!(graphic(Shape::Ellipse, empty, Some(GREEN), None).data.iter().all(|p| *p == PAPER));
+        }
+    }
+
+    #[test]
+    fn a_stroke_lies_inside_its_rectangle_and_is_no_wider_than_half_of_it() {
+        let r = Rect::new(10.0, 10.0, 20.0, 10.0);
+        let img = graphic(Shape::Rect, r, None, Some(Stroke { width: 2.0, color: RED }));
+        for (x, y, colour) in [(9, 15, PAPER), (10, 15, RED), (11, 15, RED), (12, 15, PAPER), (28, 15, RED), (30, 15, PAPER), (20, 10, RED)] {
+            assert_eq!(img.get(x, y), colour, "{x},{y}");
+        }
+        let wide = graphic(Shape::Rect, r, None, Some(Stroke { width: 100.0, color: RED }));
+        assert_eq!(wide.data.iter().filter(|p| **p == RED).count(), 200, "the whole rectangle and no more");
+    }
+
+    #[test]
+    fn a_photos_stroke_goes_round_what_shows_of_it() {
+        let mut c = cell("wide", Fit::Fit);
+        c.as_photo_mut().unwrap().stroke = Some(Stroke { width: 2.0, color: GREEN });
+        let img = render_cells(&page(), &[c], &Solid, &RenderOptions::default()).unwrap().image;
+        // the 2:1 photo shows from y 25 to 75 of the square cell
+        assert_eq!(img.get(50, 25), GREEN);
+        assert_eq!(img.get(50, 74), GREEN);
+        assert_eq!(img.get(50, 1), PAPER);
+        assert_eq!(img.get(0, 50), GREEN);
+    }
+
+    #[test]
+    fn guides_are_drawn_only_when_asked_for() {
+        let page = page().with_margins(Insets::all(10.0));
+        let layout = PageLayout { cells: Vec::new(), guides: vec![crate::Guide::Vertical(50.0), crate::Guide::Horizontal(30.0)] };
+        let render = |show_guides| {
+            let opt = RenderOptions { show_guides, ..Default::default() };
+            render_page(&page, &layout, &Solid, &PlaceholderText, &opt).unwrap().image
+        };
+        assert!(render(false).data.iter().all(|p| *p == PAPER));
+        let shown = render(true);
+        for (x, y) in [(10, 50), (50, 10), (50, 60), (60, 30)] {
+            assert_ne!(shown.get(x, y), PAPER, "{x},{y}");
+        }
+        assert_eq!(shown.get(70, 70), PAPER);
+    }
+
+    #[test]
+    fn a_photo_cell_of_no_size_draws_nothing() {
+        for rect in [Rect::new(10.0, 10.0, 0.0, 50.0), Rect::new(10.0, 10.0, 50.0, 0.0)] {
+            let mut c = cell("wide", Fit::Fill);
+            c.rect = rect;
+            c.as_photo_mut().unwrap().stroke = Some(Stroke { width: 4.0, color: GREEN });
+            let r = render_cells(&page(), &[c], &Solid, &RenderOptions::default()).unwrap();
+            assert!(r.image.data.iter().all(|p| *p == PAPER), "{rect:?}");
+            assert!(r.warnings.is_empty());
+        }
     }
 }

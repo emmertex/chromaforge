@@ -704,10 +704,6 @@ impl PrintSettings {
     }
 }
 
-/// `templates` filled with `photos`: empty photo cells take the photos in order and the pages
-/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell. More
-/// than [`lcc_layout::MAX_PAGES`] pages is an error: with `repeat_one` found before any page is
-/// copied, otherwise as soon as the page past the limit would be made (at most that many copies).
 /// How photos are spread over a job's pages.
 enum Paging {
     /// No photo to place: the templates as they are.
@@ -718,47 +714,10 @@ enum Paging {
     Filled { slots: Vec<usize>, total: usize },
 }
 
+/// `templates` filled with `photos` by [`lcc_layout::fill_slots`], the rule layout templates use.
 fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
-    let too_many = || PrintError::Invalid("too many pages".into());
-    let slots: usize = templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).sum();
-    if photos.is_empty() || slots == 0 {
-        return Ok(templates.to_vec());
-    }
-    let mut out = Vec::new();
-    if repeat_one {
-        if photos.len().checked_mul(templates.len()).is_none_or(|n| n > lcc_layout::MAX_PAGES) {
-            return Err(too_many());
-        }
-        for photo in photos {
-            for t in templates {
-                let mut p = t.clone();
-                p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()).for_each(|c| c.photo = Some(photo.clone()));
-                out.push(p);
-            }
-        }
-        return Ok(out);
-    }
-    let mut next = photos.iter();
-    let mut left = photos.len();
-    while left > 0 {
-        for t in templates {
-            if left == 0 {
-                break;
-            }
-            if out.len() >= lcc_layout::MAX_PAGES {
-                return Err(too_many());
-            }
-            let mut p = t.clone();
-            for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()) {
-                if let Some(ph) = next.next() {
-                    c.photo = Some(ph.clone());
-                    left -= 1;
-                }
-            }
-            out.push(p);
-        }
-    }
-    Ok(out)
+    // (too many pages is all it refuses)
+    lcc_layout::fill_slots(templates, photos, repeat_one).map_err(|_| PrintError::Invalid("too many pages".into()))
 }
 
 /// Built-in print templates (own designs): (name, settings).
