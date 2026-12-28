@@ -287,9 +287,10 @@ impl Session {
         Ok(())
     }
 
-    fn ready_to_apply(&mut self) -> Result<()> {
+    pub(crate) fn ready_to_apply(&mut self) -> Result<()> {
         point!("turn.before-persist");
-        self.settle_sidecar_writes()?;
+        // (an import writes no sidecar, so a write set aside at a tear doesn't keep the import from going on)
+        self.settle_queued_sidecar_writes()?;
         self.persist()?;
         point!("turn.persisted");
         Ok(())

@@ -459,6 +459,7 @@ fn a_stuck_sidecar_write_does_not_keep_a_torn_library_from_working() {
     assert!(!held.exists());
     let e = s.settle_sidecar_writes().unwrap_err().to_string();
     assert!(e.contains("still running"), "{e}");
+    s.ready_to_apply().expect("an import that the tear stopped can go on meanwhile");
 
     stall::release(&held);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
