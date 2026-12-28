@@ -2311,6 +2311,7 @@ pub(crate) mod tests {
         // (template, page text, file name, web gallery caption)
         for (template, page, name, web) in [
             ("{title}", "Harbour", "Harbour", "Harbour"),
+            ("{Title}", "Harbour", "Harbour", "Harbour"),
             ("{camera}", "Canon EOS R5", "Canon EOS R5", ""),
             ("{name}", "IMG_0042", "IMG_0042", ""),
             ("{filename}", "IMG_0042.CR3", "IMG_0042", ""),
