@@ -5051,6 +5051,7 @@ dependencies = [
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
+ "lcc-plugin-sdk",
  "lcc-plugins",
  "lcc-preview",
  "lcc-print",
@@ -5138,6 +5139,7 @@ dependencies = [
 name = "lcc-filters"
 version = "26.52.1"
 dependencies = [
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-testkit",
  "rayon",
@@ -5521,6 +5523,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcc-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "lcc-pluginkit"
+version = "26.52.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmi",
+ "wat",
+]
+
+[[package]]
 name = "lcc-plugins"
 version = "26.52.1"
 dependencies = [
@@ -5528,6 +5547,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-plugin-sdk",
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
@@ -5551,6 +5572,7 @@ dependencies = [
  "jpeg-encoder",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-sysmem",
  "log",
  "siphasher",
@@ -5688,6 +5710,7 @@ dependencies = [
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",
+ "lcc-zipread",
  "log",
  "rayon",
  "serde",

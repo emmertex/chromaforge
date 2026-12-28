@@ -44,7 +44,7 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 - Scale: hundreds of thousands of photos open in about a second.
 - A library is the folder: its catalog is **`catalog.redb` together with `catalog.log`**. In the desktop and Android apps, closing a library you did not change writes nothing, and after a short session only appends to the log (the next open reads it back), so copy or move the whole folder, or both files together; `catalog.redb` alone can lag the log. (The web version, and a library in the older JSON format, save the whole catalog each time they close.)
 - Everything is undoable; catalog data is separate from your files, which are never changed without your say.
-- **Previews** (**Library ▸ Previews**): build standard or 1:1 previews of selected photos, discard 1:1 previews. A build asked for while another runs waits for its turn and starts by itself when it ends; **Stop Building Previews** stops the running one and drops the waiting ones.
+- **Previews** (**Library ▸ Previews**): build standard or 1:1 previews of selected photos, discard 1:1 previews (standard-sized previews stay). A build asked for while another runs waits for its turn and starts by itself when it ends; **Stop Building Previews** stops the running one and drops the waiting ones. Built previews are kept on disk, 1:1 previews of photos up to 200 megapixels included. A photo whose preview can’t be saved (the disk is full or read-only, or the photo is larger than that) counts as failed.
 
 <Aside type="note" title="Modern layout">
   **File ▸ Catalog** and **Edit ▸ Catalog Settings…** in the ☰ menu.

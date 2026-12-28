@@ -233,6 +233,8 @@ use lcc_catalog::{Catalog, Filter, Op, PhotoId, Sort};
 use lcc_develop::DevelopSettings;
 /// A measurement's status line (`_status`, ABI v1.1, #1398), for the Plug-in Filters panel.
 pub use lcc_filters::analysis_status as plugin_analysis_status;
+/// A filter parameter's key as a label, for a parameter that declares none.
+pub use lcc_filters::humanise as plugin_param_label;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
 pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, UnionMember, filter_chips};

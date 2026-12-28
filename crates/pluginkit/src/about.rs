@@ -1,22 +1,29 @@
-//! Manifest `about` fields (`homepage`, `repository`, `changelog`, `license`); invalid values are dropped, never fatal.
-//! Synced with `crates/filters` (tested in `lcc-engine`).
+//! Manifest `About` metadata of plug-ins and pixel filters: `homepage`, `repository`, `changelog`,
+//! `license`. Lenient: invalid values are dropped with reasons, never fatal.
 
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::text::hidden;
+
+/// Longest link (`homepage`, `repository`, `changelog`) the host keeps.
 pub const MAX_LINK_BYTES: usize = 2048;
+/// Longest `license` the host keeps (an SPDX expression: `MIT OR Apache-2.0`).
 pub const MAX_LICENSE_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct About {
+    /// Its web page (`https://`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    /// Its source code (`https://`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// What changed in each version (`https://`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
-    /// SPDX expression (never a link).
+    /// Its licence as text (an SPDX expression, never a link).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
 }
@@ -24,7 +31,8 @@ pub struct About {
 pub const ABOUT_FIELDS: &[&str] = &["homepage", "repository", "changelog", "license"];
 
 impl About {
-    /// Returns `(about, dropped_reasons)`. Missing/`null`/empty fields are omitted silently.
+    /// The About fields of manifest JSON `raw`, plus one line per dropped value (`"homepage: not an
+    /// https:// link"`). Missing, `null` or empty fields are absent.
     pub fn parse(raw: &Value) -> (About, Vec<String>) {
         let mut dropped = Vec::new();
         let mut text = |key: &str, max: usize| -> Option<String> {
@@ -70,10 +78,13 @@ impl About {
         (about, dropped)
     }
 
+    /// The issues page for a `https://github.com/<owner>/<repo>` link (or a page inside one); `None`
+    /// for any other host.
     pub fn issues(&self) -> Option<String> {
         github_issues(self.repository.as_deref()?)
     }
 
+    /// The fields as `plugin.list` shows them, plus `issues` when known.
     pub fn info(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Default::default()));
         if let (Some(issues), Some(o)) = (self.issues(), v.as_object_mut()) {
@@ -83,6 +94,8 @@ impl About {
     }
 }
 
+/// One link field of manifest JSON `raw` (a plug-in's `updateUrl`), checked as the About links are:
+/// `None` when it is absent, and when it can't be used, with a line in `dropped` saying why.
 pub fn link_field(raw: &Value, key: &str, dropped: &mut Vec<String>) -> Option<String> {
     let t = match raw.get(key)? {
         Value::Null => return None,
@@ -108,12 +121,9 @@ pub fn link_field(raw: &Value, key: &str, dropped: &mut Vec<String>) -> Option<S
     None
 }
 
-/// Control chars and bidi/zero-width/BOM/soft-hyphen spoofing chars.
-pub(crate) fn hidden(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-}
-
-/// Lower-cased host of an `https://` URL; rejects non-HTTPS, userinfo (`@`), non-ASCII/homoglyphs, and whitespace.
+/// The lower-cased host of `https://` link `url` (`github.com`), or `None` when the host must not
+/// show it: another scheme, no host, user info (`https://a.com@b.com/` hides the real host),
+/// non-ASCII host bytes (no look-alikes), or whitespace.
 pub fn link_host(url: &str) -> Option<String> {
     if url.len() > MAX_LINK_BYTES || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
@@ -157,7 +167,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Every hostile value is dropped with a reason that names its field; none panics.
+    #[test]
+    fn keeps_the_fields_given() {
+        let (a, dropped) = About::parse(&json!({
+            "homepage": "https://example.com/geo", "repository": "https://github.com/me/plugins/tree/main/geo",
+            "changelog": "https://example.com/geo/CHANGES.md", "license": " MIT OR Apache-2.0 "
+        }));
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(a.homepage.as_deref(), Some("https://example.com/geo"));
+        assert_eq!(a.license.as_deref(), Some("MIT OR Apache-2.0"), "trimmed");
+        assert_eq!(a.issues().as_deref(), Some("https://github.com/me/plugins/issues"));
+        assert_eq!(About::parse(&json!({"id": "x"})), (About::default(), vec![]));
+        assert_eq!(About::parse(&json!({"homepage": null, "license": ""})), (About::default(), vec![]), "null and empty are absent");
+    }
+
+    /// Every hostile value is dropped with a reason naming its field; none panics.
     #[test]
     fn drops_what_it_cannot_use_and_says_why() {
         let huge = format!("https://example.com/{}", "a".repeat(MAX_LINK_BYTES));
@@ -190,7 +214,6 @@ mod tests {
             let key = raw.as_object().and_then(|o| o.keys().next()).cloned().unwrap_or_default();
             assert!(dropped.len() == 1 && dropped[0].starts_with(&format!("{key}: ")), "{raw}: {dropped:?}");
         }
-        // one bad field leaves the others
         let (a, dropped) = About::parse(&json!({"homepage": "http://x.com", "license": "MIT"}));
         assert_eq!((a.homepage, a.license.as_deref(), dropped.len()), (None, Some("MIT"), 1));
     }
@@ -202,7 +225,6 @@ mod tests {
         assert_eq!(link_host("https://xn--bcher-kva.example/").as_deref(), Some("xn--bcher-kva.example"));
     }
 
-    /// Report a Problem comes only from a GitHub repository, with or without a path after it.
     #[test]
     fn issues_only_for_a_github_repository() {
         let issues = |r: &str| About { repository: Some(r.into()), ..About::default() }.issues();
@@ -230,5 +252,64 @@ mod tests {
             a.info(),
             json!({"repository": "https://github.com/me/geo", "homepage": "https://example.com", "issues": "https://github.com/me/geo/issues"})
         );
+    }
+
+    #[test]
+    fn links_licences_hosts_and_repository_names_hold_at_their_limits() {
+        let link = |len: usize| format!("https://example.com/{}", "a".repeat(len - "https://example.com/".len()));
+        let license = |len: usize| "x".repeat(len);
+        assert_eq!((MAX_LINK_BYTES, MAX_LICENSE_BYTES), (2048, 256));
+        let at = json!({"homepage": link(2048), "license": license(256)});
+        let (a, dropped) = About::parse(&at);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!((a.homepage.map(|l| l.len()), a.license.map(|l| l.len())), (Some(2048), Some(256)));
+        assert_eq!(link_field(&at, "homepage", &mut Vec::new()).map(|l| l.len()), Some(2048));
+        let over = json!({"homepage": link(2049), "license": license(257)});
+        let (a, dropped) = About::parse(&over);
+        assert_eq!((a, dropped.len()), (About::default(), 2));
+        assert_eq!(link_field(&over, "homepage", &mut Vec::new()), None);
+        assert!(link_host(&link(2048)).is_some() && link_host(&link(2049)).is_none());
+
+        // labels of 63 so that only the whole host's length is at stake
+        let host = |len: usize| {
+            let dots = format!("{}.", "a".repeat(63)).repeat(3);
+            format!("https://{dots}{}/", "a".repeat(len - dots.len()))
+        };
+        assert!(link_host(&host(253)).is_some());
+        assert!(link_host(&host(254)).is_none());
+
+        let issues = |owner: usize, repo: usize| {
+            let url = format!("https://github.com/{}/{}", "o".repeat(owner), "r".repeat(repo));
+            About { repository: Some(url), ..About::default() }.issues()
+        };
+        assert!(issues(1, 1).is_some() && issues(100, 100).is_some());
+        for (owner, repo) in [(0, 1), (1, 0), (101, 1), (1, 101)] {
+            assert_eq!(issues(owner, repo), None, "{owner} {repo}");
+        }
+    }
+
+    /// What a name may not carry, a licence and a link may not either (and nor the joiners).
+    #[test]
+    fn links_and_licences_refuse_every_invisible_character() {
+        for c in [
+            '\u{61C}',
+            '\u{180E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2069}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{200C}',
+            '\u{E0001}',
+            '\u{E0041}',
+        ] {
+            // inside the text: U+2028 and U+2029 are whitespace, so one at an end is trimmed away
+            let raw = json!({"license": format!("M{c}IT"), "homepage": format!("https://example.com/{c}a")});
+            let (a, dropped) = About::parse(&raw);
+            assert_eq!(a, About::default(), "{c:?}");
+            assert_eq!(dropped.len(), 2, "{c:?}: {dropped:?}");
+        }
     }
 }

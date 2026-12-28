@@ -3547,6 +3547,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "hits": d.hits.load(Relaxed),
                     "misses": d.misses.load(Relaxed),
                     "writes": d.writes.load(Relaxed),
+                    "failedWrites": d.failed_writes.load(Relaxed),
+                    "skippedWrites": d.skipped_writes.load(Relaxed),
                 })
             });
             let cache = json!({

@@ -4203,6 +4203,7 @@ impl Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

@@ -68,6 +68,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# `crate::base64` (MIT OR Apache-2.0).
+base64 = { workspace = true }
 ab_glyph = { workspace = true }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
@@ -190,6 +192,8 @@ wgpu = { workspace = true }
 pollster = { workspace = true }
 filmcraft-h264enc = { workspace = true }
 filmcraft-isobmff = { workspace = true }
+# The SDK's base64 (outside the workspace), held to the same inputs as the host's and the engine's.
+lcc-plugin-sdk = { path = "../../sdk/plugin" }
 
 [target.'cfg(windows)'.dependencies]
 # free space on Windows (the Folders panel); its own unsafe FFI stays inside the crate

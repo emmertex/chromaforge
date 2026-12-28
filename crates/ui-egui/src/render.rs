@@ -592,6 +592,8 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
+    /// The filter registry's generation at the last [`Self::poll`].
+    filters_generation: Option<u64>,
     /// Renders that failed because the original file is missing, by slot and job key, with the availability's gone
     /// generation then. Unlike other failures they are not asked for again when the catalog changes (a missing
     /// file is not helped by a rating): only once a file is found gone or back, or a relink gives the photo
@@ -691,10 +693,15 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads =
-            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { default_worker_threads() };
         Self::with_worker_threads(threads)
     }
+}
+
+/// The render workers this machine and memory budget get: the fewer of the cores' and the budget's, at most
+/// [`MAX_WORKERS`]. [`Renderer::default`] starts this many, and `bench-cull` times thumbnails with as many.
+pub fn default_worker_threads() -> usize {
+    JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers).clamp(1, MAX_WORKERS)
 }
 
 /// The most render workers whatever the memory. Each holds a photo's worth of float planes while it
@@ -804,6 +811,7 @@ impl Renderer {
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
             catalog_rev: 0,
+            filters_generation: None,
             offline_failed: HashMap::new(),
             gone_generation: 0,
             prefetched: HashMap::new(),
@@ -930,6 +938,14 @@ impl Renderer {
             self.missing_originals.clear();
         }
         self.missing_originals.insert(id);
+    }
+
+    /// Forget which thumbnail each photo that runs a plug-in filter has, so its cell asks again (the filter's
+    /// installed build is part of the thumbnail's key).
+    fn forget_filtered_thumbs(&mut self) {
+        let plain = |photo: &std::sync::Weak<lcc_catalog::Photo>| photo.upgrade().is_some_and(|p| p.develop.plugin_filters.is_empty());
+        self.thumb_inputs.retain(|_, (photo, ..)| plain(photo));
+        self.embedded_thumbs.retain(|_, (photo, ..)| plain(photo));
     }
 
     /// Forget photo `id`'s remembered thumbnail failures, so its cell asks again.
@@ -1161,6 +1177,24 @@ impl Renderer {
             self.outdate_pictures();
         }
         self.display = display;
+    }
+
+    /// The pool job that runs `run` for `slot` ([`Self::run_for`]). A panic anywhere in it (the render, or making
+    /// its image ready) is answered with `failed`: the slot waits for an answer to every request.
+    fn pool_job(
+        slot: Slot,
+        failed: RenderResult,
+        run: impl FnOnce() -> RenderResult + Send + 'static,
+        display: Option<Arc<lcc_engine::display::Display>>,
+        headroom: Option<f32>,
+    ) -> lcc_preview::pool::Job<Finished> {
+        Box::new(move || {
+            lcc_engine::guard::catch("preparing the picture", move || Self::run_for(slot, run, &display, headroom)).unwrap_or_else(|e| Finished {
+                result: RenderResult { rendered: Err(e), ..failed },
+                color: None,
+                texels: None,
+            })
+        })
     }
 
     /// The monitor profile changes: every picture held was made for the one before. They stay, so the views aren't
@@ -1565,7 +1599,8 @@ impl Renderer {
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
-        let run: lcc_preview::pool::Job<Finished> = Box::new(move || {
+        let failed = job.failure(String::new());
+        let run = move || {
             // the neighbours prepared ahead take turns at the GPU behind the view's own renders
             // and keep one short submission queued at a time, so the window's frames slot in
             // between (`lcc_gpu::as_batch`); a thumbnail on screen does not wait for an
@@ -1579,8 +1614,9 @@ impl Renderer {
                 _ if slot == Slot::Main => lcc_engine::memory::in_foreground(|| job.run()),
                 _ => job.run(),
             };
-            Self::run_for(slot, run, &display, headroom)
-        });
+            run()
+        };
+        let run = Self::pool_job(slot, failed, run, display, headroom);
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
         } else if cached {
@@ -1637,15 +1673,9 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            Box::new(move || {
-                let run = || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
-                Self::run_for(slot, run, &display, None)
-            }),
-        );
+        let failed = job.failure(String::new());
+        let run = move || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
     }
 
     /// Whether a [`Slot::QuickAhead`] stand-in of `photo` for `key` is made (or being made).
@@ -1733,13 +1763,10 @@ impl Renderer {
         self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
         let key = job.key;
         let display = self.display.clone();
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            // (behind the view's own renders at the GPU, one short submission queued at a time)
-            Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run())), &display, None)),
-        );
+        let failed = job.failure(String::new());
+        // (behind the view's own renders at the GPU, one short submission queued at a time)
+        let run = move || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run()));
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
     }
 
     /// Decode an original ahead of a zoom in Survey ([`RenderJob::load_only`]), behind everything else. `false`: not
@@ -1754,7 +1781,9 @@ impl Renderer {
         self.pending.insert(slot, (job.key, priority));
         self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
         let key = job.key;
-        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| job.run()), &None, None)));
+        let failed = job.failure(String::new());
+        let run = move || lcc_engine::memory::in_background(|| job.run());
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, None, None));
         true
     }
 
@@ -2229,6 +2258,11 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.catalog_rev = session.catalog.revision;
+        // a plug-in filter installed, updated or removed: the thumbnails of the photos that run one are asked for again
+        let filters = lcc_engine::filter_plugins::registry().generation();
+        if self.filters_generation.replace(filters).is_some_and(|old| old != filters) {
+            self.forget_filtered_thumbs();
+        }
         self.gone_generation = session.media.availability.gone_generation();
         self.frame += 1;
         self.trim_stages();
@@ -2981,6 +3015,21 @@ mod thumbnail_tests {
     use super::*;
     use lcc_catalog::{Catalog, Op, Photo, Source};
 
+    /// A panic while a job's picture is made ready still answers the request: the slot waits for an answer.
+    #[test]
+    fn a_panic_in_a_render_jobs_work_still_answers_the_request() {
+        let (p, mut quick) = queued_quick_thumbnail(PhotoId(1));
+        quick.request_id = 41;
+        let slot = Slot::ThumbQuick(p.id);
+        let failed = quick.failure(String::new());
+        let mut pool: JobPool<Slot, Finished> = JobPool::new(0);
+        pool.submit(slot, quick.key, 1, Renderer::pool_job(slot, failed, || panic!("a render panics (expected in this test)"), None, None));
+        pool.run_inline(1);
+        let done = pool.try_recv().expect("the request is answered");
+        assert_eq!((done.slot, done.result.result.request_id), (slot, 41));
+        assert!(done.result.result.rendered.is_err() && done.result.color.is_none());
+    }
+
     #[test]
     fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
         let source = Source::File { path: "/photos/trip/IMG_0042.nef".into() };
@@ -3046,6 +3095,39 @@ mod thumbnail_tests {
         assert!(!r.thumb_current(&photo(), 384, 10));
         r.forget_all();
         assert!(r.thumb_inputs.is_empty());
+    }
+    /// A filter installed, updated or removed: the cell of a photo that runs one asks for its thumbnail again (the
+    /// installed build is part of the thumbnail's key); other cells keep theirs.
+    #[test]
+    fn a_filter_change_asks_again_for_the_thumbnails_of_filtered_photos_only() {
+        let plain = photo();
+        let mut filtered = (*photo()).clone();
+        filtered.id = PhotoId(plain.id.0 + 1);
+        let mut develop = (*filtered.develop).clone();
+        develop.plugin_filters.push(Default::default());
+        filtered.develop = Arc::new(develop);
+        let filtered = Arc::new(filtered);
+        let mut session = Session::new();
+        let ctx = egui::Context::default();
+        let mut r = Renderer::default();
+        r.poll(&ctx, &mut session);
+        r.remember_thumb(&plain, 384, 1, false);
+        r.remember_thumb(&filtered, 384, 2, false);
+        let manifest = r#"{"id":"test.render.installed","name":"Installed","kind":"filter"}"#;
+        let module = format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        );
+        lcc_engine::filter_plugins::install_in_memory(&wat::parse_str(&module).unwrap()).unwrap();
+        r.poll(&ctx, &mut session);
+        assert!(!r.thumb_inputs.contains_key(&filtered.id), "asked again");
+        assert!(r.thumb_inputs.contains_key(&plain.id), "kept");
+        lcc_engine::filter_plugins::uninstall("test.render.installed").unwrap();
     }
     #[test]
     fn queue_promotions_running_work_and_cancellation() {

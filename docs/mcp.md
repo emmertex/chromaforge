@@ -9,6 +9,8 @@
 
 - **Flags:** `--library DIR` (persistent library; `catalog.lock` prevents sharing with open desktop app — use `--connect` instead; with `--demo`, seeds demo photos), `--demo` (procedural demo library), `--compact` (helpers only, omits `cmd_*` tools).
 - **Connect transport:** Connects lazily on first call and reconnects on restart. Retries once only if request never reached app (send error or idle-close notice); mid-reply drops/malformed/oversized (> 64 MiB) replies close socket and fail with `"the outcome is unknown"` without retry. Idless `ok: false` pre-dispatch refusals trigger reconnect on next call.
+- **Leaving:** headless, a quality scan, Assisted Culling or burst-stacking run still going when the server ends is cancelled first, so what it measured is written (a stopped stacking run changes no stacks).
+- **Stdio:** a request line holds at most 16 MiB; a longer line, or one that is not UTF-8, gets a JSON-RPC error with a `null` id and the session goes on. Calls run one at a time, in order; `notifications/cancelled` also withdraws a call still waiting (it is not run and gets no reply). While a call runs stdin is read only so far ahead; during an export, requests beyond 1024 waiting lines or 32 MiB are refused with error `-32000` and can be sent again. A client has to read its replies: unread ones hold back further requests.
 
 ## Client wiring
 
@@ -48,7 +50,7 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 | Helper | Semantics |
 |---|---|
 | `list_commands {filter?}` / `run_command {command, params?}` | List or run any command by ID |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). With `--connect`, a file list too long for one control request (4 MiB) is sent as the given folders for the app to scan; that many files named one by one are refused, not sent. `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
 | `query_photos {filter?, sort?, offset?, limit?}` | Query current view or `Filter` |
 | `select_photos {ids, active?, mode?}` | All IDs + `active` must exist (else tool error, selection unchanged) |
 | `list_controls {section?}` / `get_develop {id?}` | Slider specs/values; full develop JSON incl. `process` ([process-versions.md](process-versions.md)) |
