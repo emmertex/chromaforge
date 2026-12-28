@@ -435,6 +435,8 @@ impl IppUri {
             (h.get(..end).unwrap_or("").to_string(), port)
         } else {
             match hostport.rsplit_once(':') {
+                // splitting a bare IPv6 address at its last colon would name another host
+                Some((h, _)) if h.contains(':') => return Err(PrintError::Ipp(format!("put an IPv6 address in [brackets]: {uri}"))),
                 Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| PrintError::Ipp("bad port".into()))?),
                 None => (hostport.to_string(), 631),
             }
@@ -1157,6 +1159,10 @@ mod tests {
         assert!(u.tls && u.port == 631);
         assert!(!IppUri::parse("ipp://h/p").unwrap().tls);
         assert!(IppUri::parse("ipp://h:99999/p").is_err());
+        for bare in ["ipp://::1/p", "ipp://fe80::2:631/p"] {
+            assert!(IppUri::parse(bare).is_err(), "{bare}");
+        }
+        assert_eq!(IppUri::parse("ipp://[::1]/p").map(|u| (u.host, u.port)), Ok(("::1".to_string(), 631)));
         assert!(IppUri::parse("ftp://h").is_err());
         assert!(IppUri::parse("ipp://h/a b").is_err());
     }
