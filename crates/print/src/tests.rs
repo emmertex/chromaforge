@@ -350,6 +350,19 @@ fn sixteen_bit_output_embeds_16_bit_photos_tagged_with_the_printer_profile() {
     let images = image_streams(&pdf);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].get(b"BitsPerComponent").unwrap().as_i64().unwrap(), 16);
+    // two bytes a sample, the high byte first (`Deep` counts in 900s)
+    let data = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .find(|s| s.dict.get(b"Width").is_ok())
+        .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()))
+        .unwrap();
+    let side = |k: &[u8]| usize::try_from(images[0].get(k).unwrap().as_i64().unwrap()).unwrap();
+    assert_eq!(data.len(), side(b"Width") * side(b"Height") * 3 * 2);
+    assert_eq!(data.len(), 6 * 4 * 3 * 2);
+    let high_byte_first = data.windows(2).any(|p| p == 900u16.to_be_bytes());
+    assert!(high_byte_first, "{data:?}");
     let cs = match images[0].get(b"ColorSpace").unwrap() {
         lopdf::Object::Reference(r) => pdf.get_object(*r).unwrap().clone(),
         o => o.clone(),
@@ -992,4 +1005,65 @@ fn papers_are_found_by_key_in_any_case_and_named_in_the_info_line() {
     assert_ne!(named(&s), a4.label);
     s.page.size = lcc_layout::Size { w: 72.0, h: 144.0 };
     assert_eq!(named(&s), "1.00 × 2.00 in");
+}
+
+/// A JPEG page is written at the job's quality, not the PDF photos' floor.
+#[test]
+fn jpeg_pages_follow_the_jobs_quality() {
+    let doc = one_cell(photo_cell());
+    let size = |q: u8| {
+        let mut s = PrintSettings::default();
+        s.job.jpeg_quality = q;
+        to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap().files[0].len()
+    };
+    assert!(size(20) < size(50) && size(50) < size(95));
+}
+
+/// What a PDF page draws besides ordinary photos: empty slots, ellipses, borders, zoomed pictures.
+#[test]
+fn a_pdf_draws_empty_slots_shapes_borders_and_zoom() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape, Stroke};
+    let content = |doc: &lcc_layout::Document| {
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let ops = lopdf::content::Content::decode(&pdf.get_page_content(*pdf.get_pages().get(&1).unwrap())).unwrap().operations;
+        (pdf, ops)
+    };
+    let count = |ops: &[lopdf::content::Operation], name: &str| ops.iter().filter(|o| o.operator == name).count();
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+
+    // a cell with no photo is a grey slot
+    let (pdf, ops) = content(&one_cell(Cell::photo(Rect::new(10.0, 10.0, 80.0, 60.0))));
+    assert!(filled_rects(&pdf, 1).iter().any(|&(w, h)| near(w, 80.0) && near(h, 60.0)));
+    assert!(ops.iter().any(|o| o.operator == "g" && near(number(&o.operands[0]), 0.8)));
+
+    // an ellipse is curves, and its stroke lies inside its box
+    let ellipse = GraphicCell { shape: Shape::Ellipse, fill: None, stroke: Some(Stroke { width: 10.0, color: [0, 0, 0, 255] }) };
+    let (_, ops) = content(&one_cell(Cell::graphic(Rect::new(10.0, 10.0, 80.0, 80.0), ellipse)));
+    assert_eq!((count(&ops, "c"), count(&ops, "S"), count(&ops, "f")), (4, 1, 0));
+    let xs: Vec<f64> = ops.iter().filter(|o| o.operator == "c" || o.operator == "m").map(|o| number(&o.operands[o.operands.len() - 2])).collect();
+    let span = xs.iter().fold(f64::MIN, |a, &b| a.max(b)) - xs.iter().fold(f64::MAX, |a, &b| a.min(b));
+    assert!(near(span, 70.0), "{span}");
+
+    // a border wider than what shows of the photo is left off
+    for (width, drawn) in [(79.0, 1), (80.0, 0), (81.0, 0)] {
+        let mut cell = photo_cell();
+        if let Some(p) = cell.as_photo_mut() {
+            p.stroke = Some(Stroke { width, color: [0, 0, 0, 255] });
+            p.fit = lcc_layout::Fit::Fill;
+        }
+        assert_eq!(count(&content(&one_cell(cell)).1, "S"), drawn, "{width}");
+    }
+
+    // zoom grows the picture past its cell, which clips it
+    let drawn_width = |zoom: f32| {
+        let mut cell = photo_cell();
+        if let Some(p) = cell.as_photo_mut() {
+            p.zoom = zoom;
+        }
+        let (_, ops) = content(&one_cell(cell));
+        let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+        assert!(ops[..draw].iter().any(|o| o.operator == "W"));
+        number(&ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap().operands[0]).abs()
+    };
+    assert!(near(drawn_width(2.0), 2.0 * drawn_width(1.0)));
 }
