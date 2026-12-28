@@ -532,6 +532,7 @@
   "{plugin} asks to: {permission}": "{plugin} žádá: {permission}",
   "{p} photos, {f} files": "{p} fotek, {f} souborů",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Služba {retired} už není nabízena, takže se nic neodeslalo. Dalším stisknutím vyplníte okraje pomocí {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "Služba {retired} se už nenabízí. Chcete-li pokračovat, nastavte jinou službu; fotografie, které jste s ní vyplnili, se nemění.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Vybráno: {sel}",
   "{sent} sent, {got} received, {files} files": "{sent} odesláno, {got} přijato, {files} souborů",

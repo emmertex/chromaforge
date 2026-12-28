@@ -525,6 +525,7 @@
   "{plugin} asks to: {permission}": "{plugin} запрашивает: {permission}",
   "{p} photos, {f} files": "Фото: {p}, файлов: {f}",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Сервис {retired} больше не предлагается, поэтому ничего не отправлено. Нажмите ещё раз, чтобы заполнить края с помощью {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} больше не предлагается. Чтобы продолжить, настройте другой сервис; заполненные с его помощью фото не изменятся.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Выбрано: {sel}",
   "{sent} sent, {got} received, {files} files": "Отправлено: {sent}, получено: {got}, файлов: {files}",

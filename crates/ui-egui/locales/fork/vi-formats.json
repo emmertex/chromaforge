@@ -587,6 +587,7 @@
   "{plugin} asks to: {permission}": "{plugin} yêu cầu: {permission}",
   "{p} photos, {f} files": "{p} ảnh, {f} tệp",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} không còn được cung cấp nên chưa gửi gì cả. Nhấn lại để lấp đầy mép bằng {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} không còn được cung cấp. Hãy thiết lập dịch vụ khác để tiếp tục; ảnh đã lấp đầy bằng dịch vụ đó vẫn giữ nguyên.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Đã chọn {sel}",
   "{sent} sent, {got} received, {files} files": "Đã gửi {sent}, đã nhận {got}, {files} tệp",

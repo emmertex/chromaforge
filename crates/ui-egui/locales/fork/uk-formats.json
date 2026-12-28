@@ -516,6 +516,7 @@
   "{plugin} asks to: {permission}": "{plugin} просить: {permission}",
   "{p} photos, {f} files": "Фото: {p}, файлів: {f}",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Сервіс {retired} більше не пропонується, тому нічого не надіслано. Натисніть ще раз, щоб заповнити краї за допомогою {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} більше не пропонується. Щоб продовжити, налаштуйте інший сервіс; заповнені ним фото не зміняться.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Вибрано: {sel}",
   "{sent} sent, {got} received, {files} files": "Надіслано: {sent}, отримано: {got}, файлів: {files}",

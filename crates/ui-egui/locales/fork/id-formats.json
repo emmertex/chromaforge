@@ -546,6 +546,7 @@
   "{plugin} asks to: {permission}": "{plugin} meminta: {permission}",
   "{p} photos, {f} files": "{p} foto, {f} file",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} tidak lagi ditawarkan, jadi tidak ada yang dikirim. Tekan lagi untuk mengisi tepi dengan {name}.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} tidak lagi ditawarkan. Siapkan layanan lain untuk melanjutkan; foto yang sudah diisi dengannya tidak berubah.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "{sel} dipilih",
   "{sent} sent, {got} received, {files} files": "{sent} terkirim, {got} diterima, {files} berkas",

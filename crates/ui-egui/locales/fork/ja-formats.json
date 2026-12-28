@@ -524,6 +524,7 @@
   "{plugin} asks to: {permission}": "{plugin} が求めています：{permission}",
   "{p} photos, {f} files": "写真 {p} 枚、ファイル {f} 個",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} は提供を終了したため、何も送信していません。もう一度押すと {name} で端を塗りつぶします。",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} は提供されなくなりました。続けるには別のサービスを設定してください。このサービスで塗りつぶした写真は変わりません。",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "{sel} 件選択",
   "{sent} sent, {got} received, {files} files": "送信 {sent}、受信 {got}、ファイル {files}",

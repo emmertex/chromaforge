@@ -601,6 +601,7 @@
   "{plugin} asks to: {permission}": "{plugin} ითხოვს: {permission}",
   "{p} photos, {f} files": "{p} ფოტო, {f} ფაილი",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} აღარ არის შემოთავაზებული, ამიტომ არაფერი გაგზავნილა. კიდეების {name}-ით შესავსებად დააჭირეთ ხელახლა.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} აღარ არის შემოთავაზებული. გასაგრძელებლად დააყენეთ სხვა სერვისი; მისით შევსებული ფოტოები უცვლელი რჩება.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "მონიშნულია: {sel}",
   "{sent} sent, {got} received, {files} files": "გაგზავნილი {sent}, მიღებული {got}, ფაილები {files}",

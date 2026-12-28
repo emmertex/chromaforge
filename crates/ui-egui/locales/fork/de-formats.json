@@ -524,6 +524,7 @@
   "{plugin} asks to: {permission}": "{plugin} möchte: {permission}",
   "{p} photos, {f} files": "{p} Fotos, {f} Dateien",
   "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} wird nicht mehr angeboten, deshalb wurde nichts gesendet. Drücke erneut, um die Ränder mit {name} zu füllen.",
+  "{retired} is no longer offered. Set up another service to go on; photos filled with it are unchanged.": "{retired} wird nicht mehr angeboten. Richte einen anderen Dienst ein, um weiterzumachen; damit gefüllte Fotos bleiben unverändert.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "{sel} ausgewählt",
   "{sent} sent, {got} received, {files} files": "{sent} gesendet, {got} empfangen, {files} Dateien",
