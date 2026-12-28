@@ -997,7 +997,18 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::NavHover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
+        matches!(
+            slot,
+            Slot::Main
+                | Slot::Window(_)
+                | Slot::Tile { .. }
+                | Slot::Before
+                | Slot::Hover
+                | Slot::NavHover
+                | Slot::Compare(_)
+                | Slot::Second
+                | Slot::Show(_)
+        )
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
@@ -1010,7 +1021,9 @@ impl Renderer {
         // in sRGB only lost the colours beyond it)
         let job = job.with_display(self.display.clone());
         // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
-        if self.screen.is_some() && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
+        // (a zoomed view's window and tiles come back as pixels: tiles are cut from them)
+        let zoomed = matches!(slot, Slot::Window(_) | Slot::Tile { .. });
+        if self.screen.is_some() && !zoomed && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
     }
 
     /// Show GPU-resident renders through `screen` from now on (the desktop app, once its GPU
@@ -1868,6 +1881,8 @@ impl Renderer {
     ) -> Option<Slot> {
         let (key, _) = tiles.first()?;
         let slot = Slot::Tile { pane: key.pane, col: key.tile.col, row: key.tile.row };
+        // (the key the render will come back with: the profile is part of it)
+        let job = self.job_for(slot, job);
         self.tile_meta.insert(slot, TileBatch { job: job.key, window, tiles });
         self.request(slot, job, priority);
         Some(slot)
@@ -1902,7 +1917,13 @@ impl Renderer {
         if self.tiles.contains(&key) {
             return;
         }
-        let tex = self.tile_tex(ctx, key, img, 0.0);
+        // (the 1:1 preview is sRGB: converted as every other sRGB picture shown is)
+        let converted = self.display.as_ref().and_then(|d| {
+            let mut img = img.clone();
+            d.profile.from_srgb(&mut img).map_err(|e| log::warn!("display profile: {e}")).ok()?;
+            Some(img)
+        });
+        let tex = self.tile_tex(ctx, key, converted.as_ref().unwrap_or(img), 0.0);
         self.tiles.insert(key, tex, img.width.saturating_mul(img.height).saturating_mul(4), true);
     }
 
@@ -3626,6 +3647,10 @@ mod thumbnail_tests {
         assert!(app.renderer.job_for(Slot::Main, draft).on_screen);
         assert!(!app.renderer.job_for(Slot::Main, full).on_screen);
         assert!(!app.renderer.job_for(Slot::Thumb(PhotoId(1)), thumb).on_screen);
+        // a zoomed view's window and tiles are cut into tiles from their pixels
+        let draft = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
+        assert!(!app.renderer.job_for(Slot::Window(0), draft.clone()).on_screen);
+        assert!(!app.renderer.job_for(Slot::Tile { pane: 0, col: 0, row: 0 }, draft).on_screen);
     }
 
     fn relink_destination() -> lcc_testkit::TempFile {
@@ -5013,6 +5038,31 @@ mod stage_budget_tests {
 #[cfg(test)]
 mod zoom_sampling_tests {
     use super::*;
+
+    /// A part of the 1:1 preview shown until a tile arrives is in the monitor's values like the tile.
+    #[test]
+    fn a_placeholder_is_converted_for_the_monitor_profile() {
+        let ctx = egui::Context::default();
+        let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::ProPhoto);
+        let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+        let srgb = lcc_raster::Rgba8 { width: 2, height: 2, data: vec![[30, 200, 60, 255]; 4] };
+        let mut want = srgb.clone();
+        display.profile.from_srgb(&mut want).unwrap();
+        assert_ne!(want.data, srgb.data);
+        let mut r = Renderer { keep_pixels: true, ..Default::default() };
+        r.set_display(Some(display));
+        let key = crate::region::TileKey {
+            photo: lcc_catalog::PhotoId(1),
+            pane: 0,
+            full: (64, 64),
+            tile: crate::region::TileId { col: 0, row: 0 },
+            look: 1,
+        };
+        r.tile_placeholder(&ctx, key, &srgb);
+        let tex = r.tiles.iter().map(|(_, t)| t).next().expect("the tile");
+        let shown = tex.pixels.as_ref().expect("kept pixels");
+        assert_eq!(shown.pixels[0].to_array(), want.data[0]);
+    }
 
     /// A zoomed-in tile shows each photo pixel as a square past 100 % (#1479): magnified texels are not blended.
     #[test]
