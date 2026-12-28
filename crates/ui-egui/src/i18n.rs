@@ -63,9 +63,7 @@ macro_rules! language_table {
                             .iter()
                             .map(|language| {
                                 let catalog = match *language { $(Self::$variant => Some($catalog),)* _ => None };
-                                let mut messages = parse(catalog);
-                                messages.extend(parse(crate::i18n_fork::overlay(language.code())));
-                                (*language, messages)
+                                (*language, parse(catalog))
                             })
                             .collect()
                     })
@@ -289,6 +287,8 @@ pub(crate) const CONTEXTUAL: &[(&str, &str)] = &[
     // Glow's composite modes: not the Add button, nor the slideshow's Screen aspect
     ("glow composite", "Screen"),
     ("glow composite", "Add"),
+    // the section of a release's most important changes: not the tone slider
+    ("release notes", "Highlights"),
 ];
 
 /// `"<context>|<English>"` split into its context and English message, when it is one of
@@ -1157,9 +1157,7 @@ mod tests {
     #[test]
     fn translated_catalogs_do_not_use_missing_menu_triangles() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-        // upstream's catalogs and the fork's rows the build merges over them (`locales/fork/`)
-        let entries = std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(dir.join("fork")).unwrap());
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -1827,7 +1825,7 @@ mod tests {
     }
 
     /// No language lacks any of the messages and formats the gaps report knows (Help ▸ What's New's
-    /// lines aside, upstream's release notes): a gap would show English text.
+    /// lines aside, the release notes): a gap would show English text.
     #[test]
     fn no_language_has_translation_gaps() {
         let notes = whats_new_lines();
@@ -1881,6 +1879,8 @@ mod tests {
             "Imported Photos",
         ]);
         labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+        // the sections of the release notes
+        labels.extend(lcc_notes::SECTIONS.iter().filter(|section| !lcc_notes::NOT_IN_APP.contains(section)));
         // and every literal the source hands to `tr` or a helper that translates (`tr_format!`
         // messages are the formats' list); a place that asks with a context needs the plain message
         let formats = format_messages();
@@ -1898,25 +1898,25 @@ mod tests {
             .collect()
     }
 
-    /// Help ▸ What's New, line by line as the dialog looks each one up.
+    /// Help ▸ What's New's own text, line by line as the dialog looks each one up. Its headings aren't in it: the
+    /// sections' names are messages like any other.
     fn whats_new_lines() -> Vec<&'static str> {
         crate::panels::dialogs::WHATS_NEW
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("# "))
-            .map(|line| line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.strip_prefix("- ").unwrap_or(line))
             .collect()
     }
 
-    /// `locales/<code>-formats.json` with the fork's rows (`locales/fork/`) over it, as `build.rs`
-    /// compiles them into `tr_format!`, without empty translations.
+    /// `locales/<code>-formats.json` as `build.rs`
+    /// compiles it into `tr_format!`, without empty translations.
     fn formats_catalog(code: &str) -> BTreeMap<String, String> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
             std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
         };
         let mut messages = read(dir.join(format!("{code}-formats.json")));
-        messages.extend(read(dir.join("fork").join(format!("{code}-formats.json"))));
         messages.retain(|_, text| !text.is_empty());
         messages
     }

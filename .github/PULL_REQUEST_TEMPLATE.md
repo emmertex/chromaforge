@@ -30,6 +30,8 @@ User Manual: <!-- the pages updated, or "none, no user-visible change" -->
 
 Second reader: <!-- what docs/review-prompt.md found and what you did, or "skipped: translation / one-line fix" -->
 
+Release note: <!-- the entry added in docs/changelog/unreleased/, or "none, no user-visible change" -->
+
 ## Screenshots
 
 <!-- For a visible change: before and after, labelled. Never a screenshot of an Adobe app. -->

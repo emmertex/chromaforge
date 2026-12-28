@@ -1376,7 +1376,55 @@ fn every_develop_section_is_a_context() {
 #[test]
 fn held_and_guarded_commands_exist() {
     let h = demo();
-    for id in lcc_surface::runtime::MOMENTARY.iter().chain(lcc_surface::runtime::HOLD_TO_RUN) {
+    use lcc_surface::runtime::{HOLD_TO_RUN, MOMENTARY, RUNS_ON_PRESS};
+    for id in MOMENTARY.iter().chain(HOLD_TO_RUN).chain(RUNS_ON_PRESS) {
         assert!(crate::surface::registry_label(&h.app, id).is_some(), "{id}");
     }
+}
+
+/// A new command that removes something has to be classified: held on a surface key, or named with a reason as one that
+/// runs on a press.
+#[test]
+fn every_command_named_for_removing_something_is_held_or_runs_on_press_on_purpose() {
+    use lcc_surface::runtime::{HOLD_TO_RUN, RUNS_ON_PRESS};
+    let h = demo();
+    const VERBS: &[&str] = &[
+        "delete",
+        "remove",
+        "clear",
+        "forget",
+        "purge",
+        "empty",
+        "uninstall",
+        "discard",
+        "trash",
+        "erase",
+        "evict",
+        "wipe",
+        "reset",
+        "unpair",
+        "unlink",
+        "disconnect",
+        "revoke",
+    ];
+    // (whole words of the last part of the id: `applyPreset` is not a reset)
+    let named = |id: &str| {
+        let last = id.rsplit('.').next().unwrap_or(id);
+        let mut words = vec![String::new()];
+        for c in last.chars() {
+            if c.is_uppercase() {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut() {
+                word.push(c.to_ascii_lowercase());
+            }
+        }
+        words.iter().any(|w| VERBS.contains(&w.as_str()))
+    };
+    let all = h.app.session.commands().into_iter().map(|c| c.id.to_string()).chain(crate::menus::ui_commands().map(|c| c.0.to_string()));
+    let unclassified: std::collections::BTreeSet<String> = all
+        .filter(|id| named(id) && id != "brush.erase")
+        .filter(|id| !HOLD_TO_RUN.contains(&id.as_str()) && !RUNS_ON_PRESS.contains(&id.as_str()))
+        .collect();
+    assert!(unclassified.is_empty(), "add to HOLD_TO_RUN or RUNS_ON_PRESS in lcc-surface: {unclassified:?}");
 }

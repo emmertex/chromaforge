@@ -95,7 +95,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;
@@ -678,6 +677,8 @@ mod tests_space_hold;
 mod tests_speed_edit;
 #[cfg(test)]
 mod tests_stand_in_crop;
+#[cfg(test)]
+mod tests_startup_graphics;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
@@ -3964,6 +3965,8 @@ impl LccApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        // (each time: opening another library can bring another session)
+        self.session.draws_a_window = true;
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());

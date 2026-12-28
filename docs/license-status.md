@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-12-16 (post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
+Snapshot: 2026-12-26 (translation catalogs merged; post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
 
 ## Rules
 
@@ -52,7 +52,7 @@ All workspace crates are `GPL-3.0-or-later` unless listed in the dual-licence ta
 | `crates/raw/src/highlight/opposed.rs`, `laplacian.rs` | GPL-3.0-or-later (darktable) | `lcc-raw` GPL-only | Compatible |
 | `crates/raw/src/demosaic/rcd.rs` | GPL-3.0-or-later (RawTherapee) | `lcc-raw` GPL-only | Compatible |
 | `crates/pipeline/src/tone_eq.rs` | GPL-3.0-or-later (darktable) | `lcc-pipeline` GPL-only | Compatible |
-| `crates/ui-egui/locales/*` | MIT or Apache-2.0 (contributor translations) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch, in `assets/ATTRIBUTION.md` |
+| `crates/ui-egui/locales/*` | Mixed: original translations MIT or Apache-2.0; messages merged from `locales/fork/` as contributed (MIT or GPL-3.0-or-later, by date); new ones GPL-3.0-or-later; each file as a whole GPL-3.0-or-later | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch, in `assets/ATTRIBUTION.md` |
 | `crates/ui-egui/src/icons.rs` (Lucide subset) | ISC (Lucide; portions Feather/MIT) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/ui-egui/src/eyedropper.rs` | MIT (OneSlips) | `lcc-ui-egui` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/pipeline/src/mask_space.rs` | Unstated (OneSlips' MIT fork design; see `NOTICE`) | `lcc-pipeline` GPL-only | **Ambiguous:** no file licence; maintainer decision needed (project vs MIT port) |

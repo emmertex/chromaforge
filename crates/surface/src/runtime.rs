@@ -8,6 +8,7 @@
 //! Monotonic `ms` is passed in for determinism. Host loop: `set_context` -> `input` -> `flush`
 //! per frame (`interrupt` on photo switch / app takeover) -> execute `Effect`s.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -148,22 +149,179 @@ pub const MOMENTARY: &[&str] = &["brush.erase"];
 
 /// Commands that destroy or discard something: a console key runs them only after being held
 /// for [`HOLD_MS`] (a quick press shows "Hold the key" instead), so a stray press never deletes.
-/// A new command of this kind goes here; the registry has no flag for it.
+/// A new command of this kind goes here or, with its reason, in [`RUNS_ON_PRESS`]; the registry has no flag for it,
+/// and a test in the app fails for a command named for removing something that is in neither.
 pub const HOLD_TO_RUN: &[&str] = &[
+    // photos leave the library
     "photo.delete",
     "photo.deletePermanently",
     "photo.deleteFromDisk",
     "photo.removeFromCatalog",
+    "library.removeFolder",
+    "library.startOverImport",
+    "library.forgetImport",
+    "library.forgetLocal",
     "library.deleteRejected",
     "library.emptyRecentlyDeleted",
-    "history.clear",
-    "mask.deleteAll",
-    "develop.reset",
+    "merge.deleteSources",
+    "merge.deleteSourcesNow",
+    "folder.delete",
+    // collections, keywords and saved creations
+    "album.delete",
+    "keyword.delete",
+    "keyword.deleteSet",
+    "keyword.purgeUnused",
+    "keyword.merge",
+    "label.deleteSet",
+    "publish.deleteCollection",
+    "publish.deleteService",
+    "web.deleteGallery",
+    "book.deleteSaved",
+    "slideshow.deleteSaved",
+    // versions, presets and templates
     "version.delete",
     "preset.delete",
     "preset.deleteMany",
     "preset.deleteGroup",
+    "mask.deleteEffect",
+    "metadata.deletePreset",
+    "import.deletePreset",
+    "export.deletePreset",
+    "export.deleteGroup",
+    "filter.deletePreset",
+    "curve.deletePreset",
+    "editIn.deletePreset",
+    "naming.deletePreset",
+    "crop.deleteAspect",
+    "slideshow.deleteTemplate",
+    "slideshow.deleteTemplateFolder",
+    "printui.deleteTemplate",
+    "printui.deleteTemplateFolder",
+    "webui.deleteTemplate",
+    "webui.deleteTemplateFolder",
+    // work on a photo or in a book, as a whole
+    "history.clear",
+    "develop.reset",
+    "mask.deleteAll",
+    "book.clearLayout",
+    "map.clearLocationMetadata",
+    // other things the person set up, taught or installed
+    "actions.delete",
+    "camera.dustMap.clear",
+    "camera.pixelMap.clear",
+    "camera.removeDcp",
+    "concepts.forget",
+    "denoise.models.remove",
+    "faces.clearAndRescan",
+    "faces.clearIndex",
+    "faces.clearPrototypes",
+    "faces.models.remove",
+    "lens.db.remove",
+    "map.deleteLocation",
+    "map.clearTracks",
+    "map.removeServer",
+    "ml.aesthetic.clear",
+    "ml.captions.remove",
+    "ml.clearIndex",
+    "ml.models.remove",
+    "ml.orientation.clear",
+    "people.clearRole",
+    "people.forget",
+    "people.forgetAll",
+    "plugin.uninstall",
+    "profile.clearBodyDefault",
+    "profile.deleteCamera",
+    "profile.deleteImported",
+    "profile.remove",
+    "sync.clearPairing",
+    "surface.forget",
+    "surface.uninstallPlugin",
+    "vignettingCalibration.remove",
+    "web.deleteServer",
+    "app.resetShortcuts",
+    "slideshow.reset",
+    "faces.reset",
+    "immich.disconnect",
+    "immich.unlink",
+    "sync.unpair",
+    "plugin.revoke",
+    // replaces the library with a backup
+    "catalog.restore",
 ];
+
+/// Commands named for removing something that run on a plain press, on purpose.
+pub const RUNS_ON_PRESS: &[&str] = &[
+    // one step of the edit in hand, which Undo takes back
+    "mask.delete",
+    "mask.deleteEmpty",
+    "mask.pathClear",
+    "mask.pathRemovePoint",
+    "mask.pointColorDelete",
+    "pointColor.delete",
+    "spot.delete",
+    "spot.selection.clear",
+    "redeye.delete",
+    "crop.clearFill",
+    "develop.pluginFilter.remove",
+    "photo.removeRegion",
+    "photo.clearLabel",
+    "photo.clearAnalysis",
+    "face.removeRegion",
+    "cameraProfile.removeSecond",
+    "book.removePage",
+    "crop.reset",
+    "curve.reset",
+    "develop.resetControl",
+    "develop.resetSection",
+    "levels.reset",
+    "lensBlur.brushReset",
+    "video.resetTrim",
+    "photo.resetExportStatus",
+    // takes something out of a list, a group or the view: the thing itself stays
+    "album.removePhotos",
+    "album.clearQuick",
+    "stack.remove",
+    "profile.groupRemove",
+    "library.clearFilter",
+    "slideshow.clearMusic",
+    "app.clearRecentLibraries",
+    "beforeAfter.resetBefore",
+    "ui.dock.reset",
+    "view.resetWindows",
+    "tether.disconnect",
+    // opens the Remove tool: removes nothing
+    "panel.remove",
+    // made again when wanted
+    "library.clearPreviews",
+    "library.discardPreviews",
+    "update.discard",
+    "denoise.clear",
+];
+
+/// Whether the key bound to `command` with `params` has to be held: the [`HOLD_TO_RUN`] commands (by their other
+/// spelling too: `collection.…` runs `album.…`), and the commands that remove photos only when asked to.
+fn needs_hold(command: &str, params: &Value) -> bool {
+    let command = match command.strip_prefix("collection.") {
+        Some(rest) => Cow::Owned(format!("album.{rest}")),
+        None => Cow::Borrowed(command),
+    };
+    let param = |key: &str| params.get(key).filter(|v| !v.is_null());
+    HOLD_TO_RUN.contains(&command.as_ref())
+        || match command.as_ref() {
+            // (a value of the wrong kind is held too: nothing destructive is ever one press away)
+            "folder.synchronize" => param("removeMissing").is_some_and(|v| v != &Value::Bool(false)),
+            // (updating the photos already there overwrites their edits)
+            "library.importLightroom" => {
+                param("onInterrupted").is_some_and(|v| !matches!(v.as_str(), Some("ask" | "continue")))
+                    || param("updateExisting").is_some_and(|v| v != &Value::Bool(false))
+            }
+            "surface.midiControl" => param("forget").is_some_and(|v| v != &Value::Bool(false)),
+            // (with `settings` it replaces every profile and binding; without, it only reads them)
+            "surface.settings" => param("settings").is_some(),
+            "immich.resolveDeletion" => param("action").is_none_or(|v| v.as_str() != Some("keep")),
+            _ => false,
+        }
+}
 
 /// How long a destructive key must be held (ms).
 pub const HOLD_MS: f64 = 700.0;
@@ -667,7 +825,7 @@ impl Runtime {
         match b {
             Binding::Modifier { .. } => Vec::new(),
             Binding::Command { command, .. } if MOMENTARY.contains(&command.as_str()) => Vec::new(),
-            Binding::Command { command, .. } if HOLD_TO_RUN.contains(&command.as_str()) => {
+            Binding::Command { command, params } if needs_hold(command, params) => {
                 let notice = Notice::HoldKey(b.clone());
                 let text = notice.text();
                 self.show(Shown::Notice(notice), now_ms);
@@ -794,7 +952,7 @@ impl Runtime {
                 out.push(Effect::Changed { notice: None });
                 out
             }
-            Binding::Command { command, .. } if HOLD_TO_RUN.contains(&command.as_str()) && control != "command" => {
+            Binding::Command { command, params } if needs_hold(command, params) && control != "command" => {
                 // destructive: armed now, run by flush once held long enough
                 self.armed = Some((control.to_string(), b.clone(), now_ms));
                 Vec::new()
@@ -1561,6 +1719,10 @@ mod tests {
         for command in [
             "photo.removeFromCatalog",
             "photo.deleteFromDisk",
+            "library.removeFolder",
+            "library.startOverImport",
+            "album.delete",
+            "keyword.delete",
             "library.deleteRejected",
             "library.emptyRecentlyDeleted",
             "preset.deleteMany",
@@ -1572,6 +1734,58 @@ mod tests {
             assert!(r.input(press("key.8"), 0.0).is_empty(), "{command} ran on a plain press");
             assert!(r.arming(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_folder_synchronize_needs_the_key_held_only_when_it_removes_photos() {
+        use serde_json::json;
+        let run = |params: serde_json::Value| {
+            let mut s = settings();
+            s.profiles[0].base.insert("key.8".into(), Binding::command_with("folder.synchronize", params));
+            let mut r = Runtime::new(s);
+            let effects = r.input(press("key.8"), 0.0);
+            (effects.iter().any(|e| matches!(e, Effect::Command { .. })), r.arming())
+        };
+        // (a value that isn't a flag is held too: nothing destructive is ever one press away)
+        for params in [json!({"path": "/p", "removeMissing": true}), json!({"path": "/p", "removeMissing": "true"})] {
+            assert_eq!(run(params.clone()), (false, true), "{params}");
+        }
+        for params in [json!({"path": "/p"}), json!({"path": "/p", "removeMissing": false}), json!({"path": "/p", "removeMissing": null})] {
+            assert_eq!(run(params.clone()), (true, false), "{params}");
+        }
+    }
+
+    #[test]
+    fn a_hold_follows_the_other_spelling_and_the_parameters_that_remove() {
+        use serde_json::json;
+        let held = |command: &str, params: serde_json::Value| needs_hold(command, &params);
+        assert!(held("collection.delete", json!({"id": 1})), "the other spelling of album.delete");
+        assert!(!held("collection.removePhotos", json!({})));
+        for p in [json!({"onInterrupted": "startOver"}), json!({"onInterrupted": 1})] {
+            assert!(held("library.importLightroom", p.clone()), "{p}");
+        }
+        for p in [json!({}), json!({"onInterrupted": "continue"}), json!({"onInterrupted": "ask"}), json!({"onInterrupted": null})] {
+            assert!(!held("library.importLightroom", p.clone()), "{p}");
+        }
+        assert!(held("library.importLightroom", json!({"updateExisting": true})));
+        assert!(!held("library.importLightroom", json!({"updateExisting": false})));
+        assert!(held("surface.midiControl", json!({"forget": true})) && !held("surface.midiControl", json!({"name": "a"})));
+        assert!(held("surface.settings", json!({"settings": {}})) && !held("surface.settings", json!({})));
+        assert!(held("immich.resolveDeletion", json!({"action": "apply"})) && held("immich.resolveDeletion", json!({})));
+        assert!(!held("immich.resolveDeletion", json!({"action": "keep"})));
+        for command in HOLD_TO_RUN {
+            assert!(!RUNS_ON_PRESS.contains(command), "{command} is in both lists");
+        }
+    }
+
+    /// A turn has no release, so it never runs one of these either.
+    #[test]
+    fn a_turn_does_not_run_a_command_held_for_its_parameters() {
+        let mut s = settings();
+        let params = serde_json::json!({"path": "/p", "removeMissing": true});
+        s.profiles[0].base.insert("enc.tl".into(), Binding::command_with("folder.synchronize", params));
+        let mut r = Runtime::new(s);
+        assert!(!r.input(turn("enc.tl", 1), 0.0).iter().any(|e| matches!(e, Effect::Command { .. })));
     }
 
     #[test]

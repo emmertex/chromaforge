@@ -261,6 +261,12 @@
       "sort": "row"
     },
     {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "lc-face-gpu-status",
+      "sort": "infra",
+      "reason": "asks once where face recognition would run and keeps the answer; writes nothing, safe to drop"
+    },
+    {
       "file": "crates/engine/src/cmd/geocode.rs",
       "thread": "place-names-download",
       "sort": "row"
@@ -783,6 +789,18 @@
     {
       "file": "crates/gpu/src/init.rs",
       "thread": "lc-gpu-device",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/deadline.rs",
+      "thread": "lc-gpu-bounded",
+      "sort": "infra",
+      "reason": "one driver call waited for with a limit; left behind in the driver when it passes, writes nothing"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-list",
       "sort": "infra",
       "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
     },

@@ -67,3 +67,40 @@ fn fill_edges_names_the_service_it_would_use_before_sending_for_a_retired_saved_
     click(&mut h, "button:fillEdgesGenerative");
     assert!(h.step_until(T, |_| calls.load(Ordering::SeqCst) > 0), "the second press sends");
 }
+
+/// Someone whose only service was the retired one is told so, not only that none is set up.
+#[test]
+fn with_only_a_retired_service_each_way_in_says_it_is_no_longer_offered() {
+    let dir = lcc_testkit::TempDir::new("genfill-retired-only");
+    let services = Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
+    h.app.session.genfill.keys = lcc_engine::genfill::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    h.app.ui.view = ViewMode::Detail;
+    run(&mut h, "panel.crop", json!({}));
+    click(&mut h, "check:cropExtend");
+    run(&mut h, "crop.set", json!({"rect": [-0.2, 0.0, 1.0, 1.0]}));
+    let notice = "Stability AI is no longer offered";
+    let shown = |h: &mut Headless| {
+        h.settle(T);
+        h.painted_text().iter().any(|t| t.contains(notice))
+    };
+    let settings = |h: &mut Headless| h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "genfill".into() });
+
+    // never chosen: nothing is said about it
+    settings(&mut h);
+    assert!(!shown(&mut h), "settings, never chosen");
+
+    h.app.ui.genfill_provider = "stability".into();
+    h.app.ui.dialog = None;
+    h.settle(T);
+    click(&mut h, "button:fillEdgesGenerative");
+    assert!(h.app.ui.toasts.iter().any(|t| t.text.contains(notice)), "Fill Edges says so");
+    h.app.ui.toasts.clear();
+    assert!(shown(&mut h), "the settings it opens say so");
+
+    h.app.ui.dialog = None;
+    h.app.ui.right = crate::state::RightPanel::Remove;
+    h.app.ui.tool = "generate".into();
+    h.app.ui.remove_tool = "generate".into();
+    assert!(shown(&mut h), "the Remove panel says so");
+}
