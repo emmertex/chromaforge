@@ -515,6 +515,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place}: {token} тут не є маркером і показується так, як введено",
   "{plugin} asks to: {permission}": "{plugin} просить: {permission}",
   "{p} photos, {f} files": "Фото: {p}, файлів: {f}",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Сервіс {retired} більше не пропонується, тому нічого не надіслано. Натисніть ще раз, щоб заповнити краї за допомогою {name}.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Вибрано: {sel}",
   "{sent} sent, {got} received, {files} files": "Надіслано: {sent}, отримано: {got}, файлів: {files}",

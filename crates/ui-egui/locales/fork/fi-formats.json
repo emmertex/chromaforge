@@ -546,6 +546,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place}: {token} ei ole tässä käytettävä tunniste, ja se näkyy sellaisenaan",
   "{plugin} asks to: {permission}": "{plugin} pyytää: {permission}",
   "{p} photos, {f} files": "Kuvia {p}, tiedostoja {f}",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "{retired} ei ole enää tarjolla, joten mitään ei lähetetty. Täytä reunat palvelulla {name} painamalla uudelleen.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Valittu: {sel}",
   "{sent} sent, {got} received, {files} files": "{sent} lähetetty, {got} vastaanotettu, {files} tiedostoa",

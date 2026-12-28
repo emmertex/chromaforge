@@ -389,6 +389,8 @@ mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
+mod tests_genfill_retired;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;

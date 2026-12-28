@@ -26,7 +26,6 @@ use util::{Multipart, b64_decode, b64_encode, data_uri_bytes, png_decode_rgb, pn
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Provider {
     OpenAi,
-    Stability,
     Bfl,
     Fal,
     /// FLUX.2 [klein] 4B on this computer ([`crate::local`]): no key, no upload, no cost.
@@ -78,19 +77,31 @@ pub struct Info {
 }
 
 /// Every provider, this computer first.
-pub const ALL: [Provider; 5] = [Provider::Local, Provider::OpenAi, Provider::Stability, Provider::Bfl, Provider::Fal];
+pub const ALL: [Provider; 4] = [Provider::Local, Provider::OpenAi, Provider::Bfl, Provider::Fal];
 /// The online services (a key, a consent, a price).
-pub const SERVICES: [Provider; 4] = [Provider::OpenAi, Provider::Stability, Provider::Bfl, Provider::Fal];
+pub const SERVICES: [Provider; 3] = [Provider::OpenAi, Provider::Bfl, Provider::Fal];
 
 impl Provider {
     pub fn from_id(id: &str) -> Option<Provider> {
         ALL.into_iter().find(|p| p.info().id == id)
     }
 
+    /// [`Provider::from_id`] for a name a person or a script gave: the error says whether the service was retired
+    /// or never existed.
+    pub fn parse(id: &str) -> Result<Provider, String> {
+        if let Some(p) = Provider::from_id(id) {
+            return Ok(p);
+        }
+        if let Some(gone) = crate::retired(id) {
+            return Err(gone.why.to_string());
+        }
+        let ids: Vec<&str> = ALL.iter().map(|p| p.info().id).collect();
+        Err(format!("unknown provider `{id}` (one of {})", ids.join(", ")))
+    }
+
     pub fn info(self) -> &'static Info {
         match self {
             Provider::OpenAi => &OPENAI,
-            Provider::Stability => &STABILITY,
             Provider::Bfl => &BFL,
             Provider::Fal => &FAL,
             Provider::Local => &LOCAL,
@@ -105,7 +116,6 @@ impl Provider {
     fn base(self) -> &'static str {
         match self {
             Provider::OpenAi => "https://api.openai.com",
-            Provider::Stability => "https://api.stability.ai",
             Provider::Bfl => "https://api.bfl.ai",
             Provider::Fal => "https://queue.fal.run",
             Provider::Local => "http://127.0.0.1",
@@ -117,7 +127,6 @@ impl Provider {
         let under = |d: &str| host == d || host.ends_with(&format!(".{d}"));
         match self {
             Provider::OpenAi => under("openai.com"),
-            Provider::Stability => under("stability.ai"),
             Provider::Bfl => under("bfl.ai"),
             Provider::Fal => under("fal.run") || under("fal.media") || under("fal.ai"),
             Provider::Local => false,
@@ -172,27 +181,6 @@ const OPENAI: Info = Info {
         provenance: "OpenAI says images from its API carry C2PA provenance metadata and an invisible SynthID watermark in the pixels.",
     },
     caveat: "The model redraws the whole crop; the app keeps only the area you painted. Your organisation may need to be verified to use GPT Image models.",
-};
-
-const STABILITY: Info = Info {
-    id: "stability",
-    name: "Stability AI (Inpaint / Erase)",
-    fill_model: "stable-image/edit/inpaint",
-    remove_model: "stable-image/edit/erase",
-    edit_model: "",
-    max_side: 3072,
-    sizes: &[],
-    per_request: 1,
-    usd_per_image: 0.05,
-    key_url: "https://platform.stability.ai/account/keys",
-    policy: Policy {
-        summary: "By default Stability AI may use what you send, and what it returns, to train its models. Turn this off in your Stability account (Account: \"Training: Improve the Model for Everyone\": No) before sending client photos. Stability does not publish how long it keeps uploads.",
-        url: "https://stability.ai/privacy-center",
-        trains_by_default: true,
-        checked: "2026-10-14",
-        provenance: "Stability's API documentation does not say; others report C2PA Content Credentials on images from its hosted service.",
-    },
-    caveat: "Turn off model training in your Stability account before sending client photos.",
 };
 
 /// Black Forest Labs' Generative Fill model. Docs (docs.bfl.ai, checked 2026-12-09) list no "FLUX.2 Fill"; FLUX.2 [pro]
@@ -465,7 +453,7 @@ pub struct Control<'a> {
 
 /// Accepted generations awaiting their results: `(provider, slot, addresses)`; slot = the request's
 /// place in the generation (a variation); addresses are where to fetch the result (`{"polling"}`
-/// BFL, `{"status", "response"}` fal). Synchronous providers (OpenAI, Stability) have none.
+/// BFL, `{"status", "response"}` fal). OpenAI answers at once and has none.
 #[derive(Debug, Default)]
 pub struct Accepted(Mutex<Vec<(Provider, u32, Value)>>);
 
@@ -716,7 +704,6 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     let started = Instant::now();
     let out = match p {
         Provider::OpenAi => openai(key, at, r, n, ctl),
-        Provider::Stability => (0..n).map(|i| stability(key, at, r, i, ctl)).collect(),
         Provider::Bfl => (0..n).map(|i| bfl(key, at, r, i, ctl, started)).collect(),
         Provider::Fal => fal(key, at, r, n, ctl, started),
         Provider::Local => local(r, ctl),
@@ -832,37 +819,6 @@ fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: 
     }
     out.truncate(n as usize);
     Ok(out)
-}
-
-fn stability(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control) -> Result<Image, GenError> {
-    let (image, mask) = pngs(Provider::Stability, r)?;
-    let erase = r.intent == Intent::Erase;
-    let mut m = Multipart::new(r.seed ^ u64::from(i));
-    m.file("image", "image.png", "image/png", &image)
-        .file("mask", "mask.png", "image/png", &mask)
-        .text("output_format", "png")
-        .text("grow_mask", "3");
-    if !erase {
-        m.text("prompt", r.prompt.trim());
-    }
-    m.text("seed", &((r.seed.wrapping_add(u64::from(i))) % 4_294_967_294).to_string());
-    let (ct, body) = m.finish();
-    let path = if erase { "/v2beta/stable-image/edit/erase" } else { "/v2beta/stable-image/edit/inpaint" };
-    let (status, reply) = call(
-        "POST",
-        &at.url(path)?,
-        &[("Authorization", format!("Bearer {key}")), ("Content-Type", ct), ("Accept", "application/json".into())],
-        Some(&body),
-        ctl,
-    )?;
-    check_status(status, &reply)?;
-    let v = json_body(&reply)?;
-    if let Some(f) = v.get("finish_reason").and_then(Value::as_str)
-        && f.eq_ignore_ascii_case("CONTENT_FILTERED")
-    {
-        return Err(GenError::Refused("the result was filtered".into()));
-    }
-    decode_b64_png(v.get("image").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no image in the reply".into()))?)
 }
 
 /// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline.

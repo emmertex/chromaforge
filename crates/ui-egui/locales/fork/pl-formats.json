@@ -531,6 +531,7 @@
   "{place}: {token} is not a token here and shows as typed": "{place}: {token} nie jest tu znacznikiem i jest pokazywany tak, jak wpisano",
   "{plugin} asks to: {permission}": "{plugin} prosi o: {permission}",
   "{p} photos, {f} files": "Zdjęcia: {p}, pliki: {f}",
+  "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.": "Usługa {retired} nie jest już oferowana, więc nic nie zostało wysłane. Naciśnij ponownie, aby wypełnić krawędzie za pomocą {name}.",
   "{reveal}: {collection}": "{reveal}: {collection}",
   "{sel} selected": "Zaznaczone: {sel}",
   "{sent} sent, {got} received, {files} files": "Wysłano: {sent}, odebrano: {got}, pliki: {files}",

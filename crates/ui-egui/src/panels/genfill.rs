@@ -648,10 +648,6 @@ fn strengths(id: &str) -> (&'static str, &'static str) {
             "Following a written prompt: adding or changing something, and understanding the whole scene.",
             "Redraws the whole crop, so details can drift from the photo; large areas come out softer (at most 1536 px per request); slower (30 to 60 seconds).",
         ),
-        "stability" => (
-            "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.",
-            "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.",
-        ),
         "local" => (
             "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.",
             "Smaller and less exact than the online services; at most 1024 px per fill, so large areas come out softer. Quick only with a graphics card with about 8 GB of memory.",
@@ -737,7 +733,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             ui,
             t,
             crate::i18n::tr(
-                "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.",
+                "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send). For realistic textures: FLUX Fill, but its terms allow training on uploads.",
             ),
         );
     });
@@ -856,6 +852,20 @@ pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
                 short_name(&provider)
             ),
         );
+        return;
+    }
+    // A choice saved for a service that is no longer offered is not a choice of the one standing in for it: say which
+    // that is, and send on the next press.
+    if let Some(gone) = lcc_engine::genfill::retired(&app.ui.genfill_provider) {
+        app.toast(
+            ctx,
+            crate::i18n::tr_format!(
+                "{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.",
+                retired = gone.name,
+                name = short_name(&provider)
+            ),
+        );
+        app.ui.genfill_provider = pid;
         return;
     }
     if let Err(e) = app.run("crop.fillEdges", json!({"mode": "generative", "provider": pid})) {
