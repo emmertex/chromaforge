@@ -722,6 +722,69 @@ fn starting_over_says_what_goes_and_then_begins_again() {
     assert!(l.s.catalog.import(id).is_none(), "the one taken back has no record left");
 }
 
+/// A sidecar write set aside when the catalog tore doesn't keep an import from going on or from being taken back, though
+/// both remove photos (an update replaces a record).
+#[cfg(unix)]
+#[test]
+fn a_stuck_sidecar_write_does_not_keep_an_import_from_removing_photos() {
+    use crate::sidecar_writer::stall;
+    let (src, _lib, mut s) = crate::tests_library_state_files::used_library("import-stuck-sidecar");
+    let lr = catalog(&src, "a", 2);
+    import(&mut s, &lr, json!({})).unwrap();
+    // (rated here, so that an updating import has a record to replace)
+    let rate_one = |s: &mut Session, rating: u8| {
+        let id = s.catalog.photos().find(|p| name(p) == "1.ARW").unwrap().id;
+        s.commit("Rate", Op::SetRating { id, rating }).unwrap();
+    };
+    // an import that stops at its third image, with what it did before that in the library
+    let stops = |s: &mut Session, lr: &Path, more: Value| {
+        crate::lightroom_stream::refused::IMAGE.set(Some(3));
+        let r = import(s, lr, more);
+        crate::lightroom_stream::refused::IMAGE.set(None);
+        assert_eq!(stopped(r).0, StoppedHow::Failed);
+    };
+
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    s.flush_sidecar_writes();
+    s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+    let held = src.join("p0.xmp");
+    let _ = std::fs::remove_file(&held);
+    stall::hold(&held);
+    let own = s.catalog.photos().find(|p| p.file_name == "p0.png").unwrap().id;
+    s.selection.active = Some(own);
+    s.execute("photo.rate", &json!({"ids": [own.0], "rating": 3})).unwrap();
+    s.execute_fn("test.tear", crate::tests_torn::tearing).unwrap_err();
+    s.settle_sidecar_writes().expect_err("the write is still stuck");
+
+    let update = json!({"updateExisting": true, "confirmImport": true});
+    // an update replaces records
+    rate_one(&mut s, 1);
+    let r = import(&mut s, &lr, update.clone()).unwrap();
+    assert_ne!(r["updated"], json!(0), "{r}");
+    // one that stopped after replacing, taken back: restores records
+    rate_one(&mut s, 2);
+    let more = catalog(&src, "a", 3);
+    stops(&mut s, &more, update);
+    import(&mut s, &more, json!({"onInterrupted": "startOver", "confirmDiscard": true})).unwrap();
+    // one that stopped after adding, taken back: removes photos
+    let other = catalog(&src, "b", 3);
+    stops(&mut s, &other, json!({}));
+    import(&mut s, &other, json!({"onInterrupted": "startOver", "confirmDiscard": true})).unwrap();
+    assert_eq!(s.unfinished_imports().len(), 0);
+    s.settle_sidecar_writes().expect_err("the write was stuck throughout");
+
+    stall::release(&held);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while s.settle_sidecar_writes().is_err() {
+        assert!(std::time::Instant::now() < until, "the released write was never taken in");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        s.poll_sidecar_writes();
+    }
+    s.set_background_sidecar_writes(false);
+    s.close_library().unwrap();
+}
+
 /// The import of `lr` stopped at image `at`, which the library refuses.
 fn stop_at(s: &mut Session, lr: &Path, at: i64) -> ImportId {
     // (the refused record has the id of a photo that is there: one of the user's, which `paths` leaves out)
