@@ -54,6 +54,12 @@ const MAX_URI: usize = 1023;
 /// The most choices read of one printer option.
 const MAX_CHOICES: usize = 256;
 
+/// Why the printer refused `what`: the status, and its own words for it where it gave any.
+fn refused(what: &str, resp: &Message) -> PrintError {
+    let why = resp.attr(TAG_OPERATION, "status-message").and_then(|a| a.values.first()).and_then(Value::as_str).unwrap_or("");
+    PrintError::Ipp(format!("{what} failed: status 0x{:04x} {}", resp.code, clip(why, MAX_NAME)).trim_end().to_string())
+}
+
 /// `s` cut to at most `max` bytes, at a character boundary.
 pub fn clip(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
@@ -618,7 +624,7 @@ pub fn cups_printers(server: &str) -> Result<Vec<PrinterEntry>> {
     );
     let resp = send(&uri, &msg, &[])?;
     if !resp.is_success() {
-        return Err(PrintError::Ipp(format!("CUPS-Get-Printers failed: status 0x{:04x}", resp.code)));
+        return Err(refused("CUPS-Get-Printers", &resp));
     }
     Ok(resp
         .groups
@@ -811,7 +817,7 @@ pub fn printer_info_pinned(uri: &str, pins: &[String]) -> Result<PrinterInfo> {
     );
     let resp = send_pinned(uri, &msg, &[], pins)?;
     if !resp.is_success() {
-        return Err(PrintError::Ipp(format!("Get-Printer-Attributes failed: status 0x{:04x}", resp.code)));
+        return Err(refused("Get-Printer-Attributes", &resp));
     }
     Ok(parse_printer_info(&resp))
 }
@@ -983,8 +989,7 @@ pub fn print_job_pinned(uri: &str, t: &JobTicket<'_>, document: Vec<u8>, pins: &
     }
     let resp = post(&IppUri::parse(uri)?, &msg, document, pins)?;
     if !resp.is_success() {
-        let why = resp.attr(TAG_OPERATION, "status-message").and_then(|a| a.values.first()).and_then(Value::as_str).unwrap_or("").to_string();
-        return Err(PrintError::Ipp(format!("Print-Job failed: status 0x{:04x} {why}", resp.code)));
+        return Err(refused("Print-Job", &resp));
     }
     warnings.extend(ignored_settings(&resp));
     let job = resp.attr(TAG_JOB, "job-id").and_then(|a| a.values.first()).and_then(Value::as_int).unwrap_or(0);
@@ -1054,7 +1059,7 @@ pub fn job_state_pinned(uri: &str, user: &str, job_id: i32, pins: &[String]) -> 
         );
     let resp = send_pinned(uri, &msg, &[], pins)?;
     if !resp.is_success() {
-        return Err(PrintError::Ipp(format!("Get-Job-Attributes failed: status 0x{:04x}", resp.code)));
+        return Err(refused("Get-Job-Attributes", &resp));
     }
     Ok(parse_job_state(&resp))
 }
@@ -1289,6 +1294,18 @@ mod tests {
         assert_eq!((size.member("x-dimension"), size.member("y-dimension")), (Some(&Value::Int(21000)), Some(&Value::Int(29700))));
         assert_eq!(col.member("media-type"), Some(&Value::Text("stationery".into())));
         assert_eq!(col.member("media-source"), Some(&Value::Text("main".into())));
+    }
+
+    #[test]
+    fn a_refusal_carries_the_printers_own_words() {
+        let mut resp = Message { code: 0x0507, ..Message::request(OP_GET_JOB_ATTRIBUTES, 1, "ipp://h") };
+        resp.groups.clear();
+        assert_eq!(refused("Print-Job", &resp), PrintError::Ipp("Print-Job failed: status 0x0507".into()));
+        let why = Attribute { tag: V_TEXT_WO_LANG, name: "status-message".into(), values: vec![Value::Text("too busy".repeat(100))] };
+        resp.groups.push(Group { tag: TAG_OPERATION, attrs: vec![why] });
+        let said = refused("Get-Job-Attributes", &resp).to_string();
+        assert!(said.starts_with("printer: Get-Job-Attributes failed: status 0x0507 too busy"), "{said}");
+        assert!(said.len() < 350, "{}", said.len());
     }
 
     #[test]

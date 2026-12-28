@@ -971,3 +971,25 @@ fn jpeg_page_colours_are_put_in_the_printer_profile() {
     assert_ne!(scan(&doc, None), scan(&by_hand, None));
     assert_eq!(scan(&doc, Some(&icc)), scan(&by_hand, None));
 }
+
+#[test]
+fn papers_are_found_by_key_in_any_case_and_named_in_the_info_line() {
+    use crate::job::paper;
+    let a4 = paper("a4").unwrap();
+    assert_eq!(paper(" A4 ").unwrap().key, a4.key);
+    assert!(paper("").is_none() && paper("a44").is_none());
+
+    let mut s = PrintSettings::default();
+    s.page.size = a4.size;
+    let named = |s: &PrintSettings| s.info_line().split(" · ").next().unwrap().to_string();
+    assert_eq!(named(&s), a4.label);
+    // turned, and within half a point, it is still that paper
+    s.page.size = lcc_layout::Size { w: a4.size.h, h: a4.size.w };
+    assert_eq!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: a4.size.w + 0.4, h: a4.size.h - 0.4 };
+    assert_eq!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: a4.size.w + 0.6, h: a4.size.h };
+    assert_ne!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: 72.0, h: 144.0 };
+    assert_eq!(named(&s), "1.00 × 2.00 in");
+}

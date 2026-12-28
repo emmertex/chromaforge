@@ -410,6 +410,26 @@ mod unit_tests {
         ipp::PrinterEntry { name: name.into(), uri: format!("ipp://h/printers/{name}"), info: String::new() }
     }
 
+    /// Which way each shape of name goes. A mistyped address with no `://` reads as a system printer's name, which
+    /// only Windows accepts.
+    #[test]
+    fn a_printer_is_a_uri_or_a_system_name_by_its_scheme() {
+        for uri in ["ipp://h/p", "IPP://h/p", "ipps://h", "ftp://h", "HP://x", "a://b"] {
+            assert!(!is_system_printer(uri), "{uri}");
+        }
+        for name in ["Office", "ipp:/h/p", "localhost:631/p", r"  \\server\queue "] {
+            assert!(is_system_printer(name), "{name}");
+        }
+        assert!(!is_system_printer("") && !is_system_printer("  "));
+        assert!(check_printer("IPP://h/p").is_ok());
+        for bad in ["ftp://h", "HP://x", "a://b", ""] {
+            assert!(check_printer(bad).is_err(), "{bad}");
+        }
+        for name in ["Office", "ipp:/h/p", r"\\server\queue"] {
+            assert_eq!(check_printer(name).is_ok(), lcc_winspool::AVAILABLE, "{name}");
+        }
+    }
+
     /// A list that couldn't be had is an error, not "no printers".
     #[test]
     fn a_failed_listing_is_not_an_empty_one() {
