@@ -20,6 +20,7 @@ mod onnxruntime;
 mod package_size;
 mod parity;
 mod quarantine;
+mod ram_disk;
 mod rename;
 mod run_alone;
 mod sdk;
@@ -492,6 +493,8 @@ fn test_selected(
     }
     // as many threads as cores, fewer on a machine short of memory; the tests that can't take that are listed
     let threads = ci_jobs(available_ram_mb(), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // detached when this returns; only made when a program that gains from it is among these
+    let ram_disk = ram_disk::for_tests(binaries.iter().any(|(name, ..)| ram_disk::wanted(name)), available_ram_mb());
     let mut failed = Vec::new();
     let mut flaky = Vec::new();
     for (name, manifest, exe, target) in &binaries {
@@ -500,6 +503,9 @@ fn test_selected(
             let mut c = Command::new(exe);
             c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
             keep_demo_scenes(&mut c);
+            if let Some(disk) = ram_disk.as_ref().filter(|_| ram_disk::wanted(name)) {
+                c.env("TMPDIR", disk.tmp());
+            }
             c
         };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
