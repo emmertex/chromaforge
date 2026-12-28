@@ -7027,13 +7027,15 @@ pub(crate) mod tests {
         ] {
             assert_eq!(finite_wb(bad), None, "{bad:?}");
         }
-        // a sane white point probes with its balance, a hostile one probes without (and still probes)
+        // a sane white point probes with its balance; a hostile one still probes, and counts as not stated (the balance
+        // is daylight's, D65)
         let ok = probe_bytes("a.dng", &dng_with_white_point([0.3127, 0.3290])).expect("the DNG probes");
         let wb = ok.as_shot_wb.expect("a finite white point gives a balance");
         assert!(wb.0.is_finite() && wb.1.is_finite(), "{wb:?}");
         for hostile in [[f64::INFINITY, 0.3290], [0.3127, f64::INFINITY], [f64::INFINITY, f64::INFINITY]] {
             let info = probe_bytes("a.dng", &dng_with_white_point(hostile)).expect("a hostile white point still probes");
-            assert_eq!(info.as_shot_wb, None, "{hostile:?}");
+            let (kelvin, tint) = info.as_shot_wb.expect("a file that states no usable white has daylight's");
+            assert!((kelvin - 6500.0).abs() < 50.0 && tint.is_finite(), "{hostile:?}: {kelvin} {tint}");
             assert_eq!(info.kind, MediaKind::Raw);
         }
     }

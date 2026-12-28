@@ -644,9 +644,6 @@ pub struct Renderer {
     /// Bytes still pooled after the last idle trim ([`Self::trim_when_idle`]).
     #[cfg(not(target_arch = "wasm32"))]
     pooled_after_trim: u64,
-    /// Surface is extended linear sRGB (macOS EDR / Windows scRGB): skip monitor profile
-    /// conversion, let the compositor do it (P2-3).
-    surface_is_extended_linear: bool,
     /// Draws GPU-resident renders; with it, interactive drafts of views stay on the GPU.
     screen: Option<Box<dyn ScreenTextures>>,
     /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
@@ -828,20 +825,9 @@ impl Renderer {
             idle: None,
             #[cfg(not(target_arch = "wasm32"))]
             pooled_after_trim: 0,
-            surface_is_extended_linear: false,
             screen: None,
             natives: HashMap::new(),
             native_frames: HashMap::new(),
-        }
-    }
-
-    /// Set whether the surface is extended linear sRGB (macOS EDR / Windows scRGB). When true,
-    /// skip monitor profile conversion and let the compositor do it (P2-3).
-    pub fn set_surface_extended_linear(&mut self, extended: bool) {
-        if self.surface_is_extended_linear != extended {
-            self.surface_is_extended_linear = extended;
-            // Forget all textures so they are re-rendered without the display profile.
-            self.forget_all();
         }
     }
 }
@@ -1011,20 +997,33 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::NavHover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
+        matches!(
+            slot,
+            Slot::Main
+                | Slot::Window(_)
+                | Slot::Tile { .. }
+                | Slot::Before
+                | Slot::Hover
+                | Slot::NavHover
+                | Slot::Compare(_)
+                | Slot::Second
+                | Slot::Show(_)
+        )
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
     /// the display profile in use.
     pub fn job_for(&self, slot: Slot, job: RenderJob) -> RenderJob {
-        // When the surface is extended linear sRGB (macOS EDR / Windows scRGB), skip monitor
-        // profile conversion: the compositor owns it (P2-3).
         if !Self::renders_for_display(slot) {
             return job;
         }
-        let job = if self.surface_is_extended_linear { job } else { job.with_display(self.display.clone()) };
+        // (in a window that shows HDR too: the picture is converted for the profile afterwards anyway, so rendering it
+        // in sRGB only lost the colours beyond it)
+        let job = job.with_display(self.display.clone());
         // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
-        if self.screen.is_some() && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
+        // (a zoomed view's window and tiles come back as pixels: tiles are cut from them)
+        let zoomed = matches!(slot, Slot::Window(_) | Slot::Tile { .. });
+        if self.screen.is_some() && !zoomed && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
     }
 
     /// Show GPU-resident renders through `screen` from now on (the desktop app, once its GPU
@@ -1882,6 +1881,8 @@ impl Renderer {
     ) -> Option<Slot> {
         let (key, _) = tiles.first()?;
         let slot = Slot::Tile { pane: key.pane, col: key.tile.col, row: key.tile.row };
+        // (the key the render will come back with: the profile is part of it)
+        let job = self.job_for(slot, job);
         self.tile_meta.insert(slot, TileBatch { job: job.key, window, tiles });
         self.request(slot, job, priority);
         Some(slot)
@@ -1916,7 +1917,13 @@ impl Renderer {
         if self.tiles.contains(&key) {
             return;
         }
-        let tex = self.tile_tex(ctx, key, img, 0.0);
+        // (the 1:1 preview is sRGB: converted as every other sRGB picture shown is)
+        let converted = self.display.as_ref().and_then(|d| {
+            let mut img = img.clone();
+            d.profile.from_srgb(&mut img).map_err(|e| log::warn!("display profile: {e}")).ok()?;
+            Some(img)
+        });
+        let tex = self.tile_tex(ctx, key, converted.as_ref().unwrap_or(img), 0.0);
         self.tiles.insert(key, tex, img.width.saturating_mul(img.height).saturating_mul(4), true);
     }
 
@@ -3640,6 +3647,10 @@ mod thumbnail_tests {
         assert!(app.renderer.job_for(Slot::Main, draft).on_screen);
         assert!(!app.renderer.job_for(Slot::Main, full).on_screen);
         assert!(!app.renderer.job_for(Slot::Thumb(PhotoId(1)), thumb).on_screen);
+        // a zoomed view's window and tiles are cut into tiles from their pixels
+        let draft = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
+        assert!(!app.renderer.job_for(Slot::Window(0), draft.clone()).on_screen);
+        assert!(!app.renderer.job_for(Slot::Tile { pane: 0, col: 0, row: 0 }, draft).on_screen);
     }
 
     fn relink_destination() -> lcc_testkit::TempFile {
@@ -5028,6 +5039,31 @@ mod stage_budget_tests {
 mod zoom_sampling_tests {
     use super::*;
 
+    /// A part of the 1:1 preview shown until a tile arrives is in the monitor's values like the tile.
+    #[test]
+    fn a_placeholder_is_converted_for_the_monitor_profile() {
+        let ctx = egui::Context::default();
+        let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::ProPhoto);
+        let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+        let srgb = lcc_raster::Rgba8 { width: 2, height: 2, data: vec![[30, 200, 60, 255]; 4] };
+        let mut want = srgb.clone();
+        display.profile.from_srgb(&mut want).unwrap();
+        assert_ne!(want.data, srgb.data);
+        let mut r = Renderer { keep_pixels: true, ..Default::default() };
+        r.set_display(Some(display));
+        let key = crate::region::TileKey {
+            photo: lcc_catalog::PhotoId(1),
+            pane: 0,
+            full: (64, 64),
+            tile: crate::region::TileId { col: 0, row: 0 },
+            look: 1,
+        };
+        r.tile_placeholder(&ctx, key, &srgb);
+        let tex = r.tiles.iter().map(|(_, t)| t).next().expect("the tile");
+        let shown = tex.pixels.as_ref().expect("kept pixels");
+        assert_eq!(shown.pixels[0].to_array(), want.data[0]);
+    }
+
     /// A zoomed-in tile shows each photo pixel as a square past 100 % (#1479): magnified texels are not blended.
     #[test]
     fn a_zoomed_tile_is_magnified_without_blending() {
@@ -5079,70 +5115,63 @@ mod color_image_tests {
 }
 
 #[cfg(test)]
-mod extended_linear_tests {
+mod hdr_window_tests {
     use super::*;
+    use crate::headless::Headless;
+    use crate::{HdrOutput, LccApp, Services};
+    use serde_json::json;
 
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A window that shows HDR.
+    struct Hdr;
+
+    impl HdrOutput for Hdr {
+        fn headroom(&mut self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn upload(&mut self, view: u8, _: usize, _: usize, _: &[f32]) -> Result<egui::TextureId, String> {
+            Ok(egui::TextureId::User(7 + u64::from(view)))
+        }
+    }
+
+    /// The thumbnails held now, by photo, with the texture each is drawn from.
+    fn thumbs(r: &Renderer) -> Vec<(PhotoId, egui::TextureId)> {
+        r.textures.iter().filter_map(|(slot, t)| if let Slot::Thumb(id) = slot { Some((*id, t.tex.id())) } else { None }).collect()
+    }
+
+    /// Showing an HDR photo left every later SDR view without the monitor profile: rendered in sRGB, so a wide
+    /// monitor showed no colour beyond it. It also dropped every picture held.
     #[test]
-    fn job_for_skips_display_profile_for_extended_linear_surface() {
-        let mut r = Renderer::default();
-        r.set_surface_extended_linear(true);
+    fn sdr_views_keep_the_monitor_profile_after_an_hdr_photo() {
+        let services = Services { png: None, hdr_output: Some(Box::new(Hdr)), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+        assert!(h.settle(WAIT));
+        let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3);
+        let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+        let space = display.space.id;
+        h.app.renderer.set_display(Some(display));
+        h.request("ui.set", json!({"view": "detail"}), WAIT);
+        assert!(h.settle(WAIT));
+        let photo = h.app.session.active().expect("a photo");
+        let before: Vec<_> = thumbs(&h.app.renderer).into_iter().filter(|(id, _)| *id != photo).collect();
+        assert!(!before.is_empty(), "the filmstrip has thumbnails");
 
-        let job = RenderJob {
-            drawn_view_cache: false,
-            on_screen: false,
-            cache_generation: 0,
-            request_id: 1,
-            content: None,
-            photo: lcc_catalog::PhotoId(1),
-            level: lcc_engine::media::SourceLevel::Full,
-            source: lcc_engine::media::SourceRef::File {
-                path: "/tmp/test.jpg".to_string(),
-                content: lcc_preview::Hash128(0),
-                max_edge: 100,
-                loader: None,
-                fallback: None,
-                fallback_fit: false,
-                denoise: None,
-                options: Default::default(),
-                reduced: None,
-                in_memory: None,
-            },
-            origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
-            info: Default::default(),
-            display_fit: None,
-            hdr_texels: None,
-            superseded: None,
-            discard_source: false,
-            load_only: false,
-            latest: None,
-            kept: None,
-            placement: None,
-            larger_face_keys: Vec::new(),
-            settings: Default::default(),
-            request: lcc_pipeline::RenderRequest {
-                max_w: 100,
-                max_h: 100,
-                exact_size: false,
-                quality: Default::default(),
-                apply_crop: false,
-                overlay: Default::default(),
-                space: Default::default(),
-                depth: Default::default(),
-                proof: None,
-                window: None,
-                display: None,
-                downscale: Default::default(),
-                alpha: false,
-            },
-            key: 0,
-            cache: None,
-            view_cache: None,
-            stages: None,
-            display: None,
-            preview_cut: None,
-        };
+        h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), WAIT);
+        assert!(h.step_until(WAIT, |h| h.app.loupe_shown.is_some_and(|(_, s)| s == "hdr")));
+        let after = thumbs(&h.app.renderer);
+        for kept in &before {
+            assert!(after.contains(kept), "a picture was dropped: {kept:?}");
+        }
 
-        let result = r.job_for(Slot::Main, job.clone());
-        assert!(result.display.is_none(), "display profile should be None for extended linear surface");
+        h.request("engine.execute", json!({"command": "library.next"}), WAIT);
+        assert!(h.settle(WAIT));
+        let next = h.app.session.active().expect("a photo");
+        assert_ne!(next, photo);
+        let job = h.app.session.loupe_job(next, 512, 512, true).expect("a job");
+        let asked = h.app.renderer.job_for(Slot::Main, job).request.display;
+        assert_eq!(asked.map(|d| d.id), Some(space), "rendered for the monitor profile");
     }
 }

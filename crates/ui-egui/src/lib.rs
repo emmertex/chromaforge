@@ -389,6 +389,8 @@ mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
+mod tests_genfill_retired;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;
@@ -641,6 +643,8 @@ mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
 #[cfg(test)]
+mod tests_settings_display;
+#[cfg(test)]
 mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
@@ -883,11 +887,6 @@ pub trait HdrOutput {
     /// whether a zoomed view may keep its recent HDR windows ([`render::hdr_cache_fit`]).
     fn gpu_memory(&mut self) -> Option<u64> {
         None
-    }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
     }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.

@@ -63,20 +63,44 @@ pub enum Effect {
 pub enum Shown {
     /// A value being turned (the host reads its current value).
     Value { target: String },
-    /// A command that ran: English label and icon.
-    Command { label: String, icon: Option<&'static str>, area: crate::settings::OsdArea },
-    /// A surface notice (page or profile change, a toggle): English text.
-    Notice { text: String },
+    /// A command that ran, as it was bound (the app names it: a preset by its name), and its icon.
+    Command { binding: Binding, icon: Option<&'static str>, area: crate::settings::OsdArea },
+    /// A surface notice (page or profile change, a toggle).
+    Notice(Notice),
     /// A fader or knob with ends away from the value it's bound to: where it is (0…1); it takes
     /// over once it reaches the value ([`crate::pickup`]).
     Pickup { target: String, at: f64 },
 }
 
+/// A readout that is neither a value nor a command. The app words it in its language; [`Notice::text`] is the English.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notice {
+    /// The page or profile switched to (several pages: joined).
+    Name(String),
+    /// A destructive key was let go too soon, or its action was turned.
+    HoldKey(Binding),
+    ApplyToSelected(bool),
+    FollowContext(bool),
+}
+
+impl Notice {
+    pub fn text(&self) -> String {
+        let on = |on: &bool| if *on { "On" } else { "Off" };
+        match self {
+            Notice::Name(name) => name.clone(),
+            Notice::HoldKey(b) => format!("Hold the key: {}", b.describe()),
+            Notice::ApplyToSelected(v) => format!("Apply to all selected: {}", on(v)),
+            Notice::FollowContext(v) => format!("Pages follow the app: {}", on(v)),
+        }
+    }
+}
+
 /// The part of the app a command is about, from its id (not its label, which is a curated short name): develop,
-/// mask, crop and spot commands, applying a preset, and rotating or flipping a photo are Develop, the rest Elsewhere.
+/// mask, brush, geometry, crop and spot commands, applying a preset, and rotating or flipping a photo are Develop, the
+/// rest Elsewhere.
 pub fn command_area(command: &str) -> crate::settings::OsdArea {
     use crate::settings::OsdArea;
-    const PREFIXES: [&str; 4] = ["develop.", "mask.", "crop.", "spot."];
+    const PREFIXES: [&str; 6] = ["develop.", "mask.", "brush.", "geometry.", "crop.", "spot."];
     const IDS: [&str; 5] = ["preset.apply", "photo.rotateLeft", "photo.rotateRight", "photo.flipHorizontal", "photo.flipVertical"];
     if PREFIXES.iter().any(|p| command.starts_with(p)) || IDS.contains(&command) { OsdArea::Develop } else { OsdArea::Elsewhere }
 }
@@ -91,7 +115,7 @@ pub fn shown_area(s: &Shown) -> crate::settings::OsdArea {
         Shown::Pickup { target, .. } if crate::targets::target_spec(target).is_some_and(|t| t.kind != crate::targets::TargetKind::Ui) => {
             OsdArea::Develop
         }
-        Shown::Value { .. } | Shown::Pickup { .. } | Shown::Notice { .. } => OsdArea::Elsewhere,
+        Shown::Value { .. } | Shown::Pickup { .. } | Shown::Notice(_) => OsdArea::Elsewhere,
     }
 }
 
@@ -123,9 +147,23 @@ pub fn action_control(b: &Binding) -> String {
 pub const MOMENTARY: &[&str] = &["brush.erase"];
 
 /// Commands that destroy or discard something: a console key runs them only after being held
-/// for [`HOLD_MS`] (a quick press shows "Hold to …" instead), so a stray press never deletes.
-pub const HOLD_TO_RUN: &[&str] =
-    &["photo.delete", "photo.deletePermanently", "history.clear", "mask.deleteAll", "develop.reset", "version.delete", "preset.delete"];
+/// for [`HOLD_MS`] (a quick press shows "Hold the key" instead), so a stray press never deletes.
+/// A new command of this kind goes here; the registry has no flag for it.
+pub const HOLD_TO_RUN: &[&str] = &[
+    "photo.delete",
+    "photo.deletePermanently",
+    "photo.deleteFromDisk",
+    "photo.removeFromCatalog",
+    "library.deleteRejected",
+    "library.emptyRecentlyDeleted",
+    "history.clear",
+    "mask.deleteAll",
+    "develop.reset",
+    "version.delete",
+    "preset.delete",
+    "preset.deleteMany",
+    "preset.deleteGroup",
+];
 
 /// How long a destructive key must be held (ms).
 pub const HOLD_MS: f64 = 700.0;
@@ -202,11 +240,7 @@ impl Runtime {
     /// Settings were edited: clamp them, keep pages that still exist.
     pub fn settings_changed(&mut self) {
         self.settings.sanitize();
-        let valid = |p: &Profile, g: PageGroup, n: &String| p.page(n).is_some_and(|pg| pg.in_group(g));
-        if let Some(p) = self.settings.active_profile().cloned() {
-            self.manual.retain(|g, n| valid(&p, *g, n));
-            self.pages.retain(|g, n| valid(&p, *g, n));
-        }
+        self.drop_missing_pages();
         let ctx = std::mem::take(&mut self.context);
         self.apply_context(&ctx);
         self.revision += 1;
@@ -218,6 +252,15 @@ impl Runtime {
         self.settings.sanitize();
         self.reset_pages();
         self.revision += 1;
+    }
+
+    /// Forget shown and hand-picked pages the profile no longer has.
+    fn drop_missing_pages(&mut self) {
+        let valid = |p: &Profile, g: PageGroup, n: &String| p.page(n).is_some_and(|pg| pg.in_group(g));
+        if let Some(p) = self.settings.active_profile().cloned() {
+            self.manual.retain(|g, n| valid(&p, *g, n));
+            self.pages.retain(|g, n| valid(&p, *g, n));
+        }
     }
 
     /// Bumped whenever the layout may have changed (pages, focus, profile, settings).
@@ -287,6 +330,8 @@ impl Runtime {
     /// The next control touched is reported by [`Runtime::take_learned`] instead of acting.
     pub fn arm_learn(&mut self) {
         self.learn = Learn::Armed;
+        // input is captured from now on: a destructive key still being held is not to run
+        self.armed = None;
     }
 
     pub fn cancel_learn(&mut self) {
@@ -313,6 +358,8 @@ impl Runtime {
     fn reset_pages(&mut self) {
         self.manual = self.profile().map(|p| p.pages_for_context("default")).unwrap_or_default();
         self.pages.clear();
+        // what an editor's preview would put back belongs to what is replaced
+        self.preview = None;
         self.focus = None;
         let ctx = std::mem::take(&mut self.context);
         self.apply_context(if ctx.is_empty() { "default" } else { &ctx });
@@ -378,7 +425,7 @@ impl Runtime {
         self.focus = None;
         self.revision += 1;
         let text = names.join(" · ");
-        self.show(Shown::Notice { text: text.clone() }, now_ms);
+        self.show(Shown::Notice(Notice::Name(text.clone())), now_ms);
         vec![Effect::Changed { notice: Some(text) }]
     }
 
@@ -410,6 +457,8 @@ impl Runtime {
         let before = self.pages.clone();
         self.pages = pages;
         self.manual = manual;
+        // a page renamed or deleted while another was previewed
+        self.drop_missing_pages();
         let ctx = self.context.clone();
         self.apply_context(&ctx);
         let changed = before != self.pages;
@@ -434,7 +483,7 @@ impl Runtime {
         }
         self.focus = None;
         self.revision += 1;
-        self.show(Shown::Notice { text: page.name.clone() }, now_ms);
+        self.show(Shown::Notice(Notice::Name(page.name.clone())), now_ms);
         vec![Effect::Changed { notice: Some(page.name) }]
     }
 
@@ -448,11 +497,11 @@ impl Runtime {
             }
         };
         let Some(target) = target else { return Vec::new() };
-        let mut out = self.interrupt();
+        let mut out = self.settle();
         self.settings.profile = target.clone();
         self.reset_pages();
         self.revision += 1;
-        self.show(Shown::Notice { text: target.clone() }, now_ms);
+        self.show(Shown::Notice(Notice::Name(target.clone())), now_ms);
         out.push(Effect::Save);
         out.push(Effect::Changed { notice: Some(target) });
         out
@@ -481,12 +530,15 @@ impl Runtime {
     /// Encoders bound to nothing, or a value, follow the dial focus.
     pub fn binding(&self, control: &str, page: Option<usize>) -> Option<Binding> {
         let p = self.profile()?;
+        // (not a dial's press, `dial.press`: it stays what it is while a value is on the dial)
         if is_encoder(control)
+            && !control.ends_with(".press")
             && let Some(f) = &self.focus
         {
             let own = p.binding(control, &self.pages).cloned().or_else(|| crate::loupedeck::default_binding(control));
-            // a dial focus moves the dial (the first encoder) only; the others keep their values
-            if control == "dial" || own.is_none() {
+            // a dial focus moves the dial (the first encoder, the Loupedeck+'s Control Dial) only; the others keep
+            // their values
+            if control == "dial" || control == "ld.r48" || own.is_none() {
                 return Some(Binding::value(f));
             }
         }
@@ -501,58 +553,80 @@ impl Runtime {
 
     /// Handle one input event at `now_ms`.
     pub fn input(&mut self, input: Input, now_ms: f64) -> Vec<Effect> {
+        // a release only ends what its press started: it counts also while surfaces are off or
+        // the editor is learning, or that would stay held
+        if let Input::Release { control } = &input {
+            return self.release(control, now_ms);
+        }
         if !self.settings.enabled {
             return Vec::new();
         }
         // learning, or learnt and not yet taken: input is captured, never applied (the host takes
         // the control at its next frame; the last one touched wins)
         if self.learn != Learn::Off {
-            let control = match &input {
-                Input::Turn { control, .. } | Input::Press { control, .. } | Input::Position { control, .. } => Some(control.clone()),
-                Input::Release { .. } => None,
-            };
-            if let Some(c) = control {
-                self.learn = Learn::Got(c);
-                self.revision += 1;
-                return vec![Effect::Changed { notice: None }];
-            }
-            return Vec::new();
+            let (Input::Turn { control, .. } | Input::Press { control, .. } | Input::Position { control, .. } | Input::Release { control }) = &input;
+            self.learn = Learn::Got(control.clone());
+            self.revision += 1;
+            return vec![Effect::Changed { notice: None }];
         }
         match input {
             Input::Turn { control, ticks } => self.turn(&control, ticks, now_ms),
             Input::Position { control, position } => self.position(&control, position, now_ms),
             Input::Press { control, page } => self.press(&control, page, now_ms),
-            Input::Release { control } => {
-                let mut out = Vec::new();
-                // a dial's own press binding is held as `dial.press`, but the surface lets go of `dial`
-                let own = format!("{control}.press");
-                let this = |c: &str| c == control || c == own;
-                // a destructive key let go too soon: say how to use it, run nothing
-                if let Some((c, b, start)) = self.armed.take() {
-                    if this(&c) {
-                        let text = format!("Hold the key: {}", b.describe());
-                        self.show(Shown::Notice { text: text.clone() }, now_ms);
-                        out.push(Effect::Changed { notice: Some(text) });
-                    } else {
-                        self.armed = Some((c, b, start));
-                    }
+            Input::Release { control } => self.release(&control, now_ms),
+        }
+    }
+
+    /// A key, or a dial pressed down, was let go.
+    fn release(&mut self, control: &str, now_ms: f64) -> Vec<Effect> {
+        let mut out = Vec::new();
+        // a dial's own press binding is held as `dial.press`, but the surface lets go of `dial`
+        let own = format!("{control}.press");
+        let this = |c: &str| c == control || c == own;
+        // a destructive key let go too soon: say how to use it, run nothing
+        if let Some((c, b, start)) = self.armed.take() {
+            if this(&c) {
+                if self.settings.enabled && self.learn == Learn::Off {
+                    let notice = Notice::HoldKey(b);
+                    let text = notice.text();
+                    self.show(Shown::Notice(notice), now_ms);
+                    out.push(Effect::Changed { notice: Some(text) });
                 }
-                // a momentary command ends with its key
-                if let Some(i) = self.momentary.iter().position(|(c, _, _)| this(c)) {
-                    let (_, command, params) = self.momentary.remove(i);
-                    out.push(Effect::Command { command, params: with_on(&params, false) });
-                    self.revision += 1;
-                    out.push(Effect::Changed { notice: None });
-                }
-                let before = self.held.len();
-                self.held.retain(|(c, _)| !this(c));
-                if self.held.len() != before {
-                    self.revision += 1;
-                    out.push(Effect::Changed { notice: None });
-                }
-                out
+            } else {
+                self.armed = Some((c, b, start));
             }
         }
+        // a momentary command ends with its key
+        if let Some(i) = self.momentary.iter().position(|(c, _, _)| this(c)) {
+            let (_, command, params) = self.momentary.remove(i);
+            out.push(Effect::Command { command, params: with_on(&params, false) });
+            self.revision += 1;
+            out.push(Effect::Changed { notice: None });
+        }
+        let before = self.held.len();
+        self.held.retain(|(c, _)| !this(c));
+        if self.held.len() != before {
+            self.revision += 1;
+            out.push(Effect::Changed { notice: None });
+        }
+        out
+    }
+
+    /// Let go of every key: a surface that held one may have gone (its connection or port closed,
+    /// or surfaces were turned off). Modifiers and momentary commands end; a destructive key being
+    /// held runs nothing.
+    pub fn release_all(&mut self) -> Vec<Effect> {
+        let armed = self.armed.take().is_some();
+        let mut out: Vec<Effect> = std::mem::take(&mut self.momentary)
+            .into_iter()
+            .map(|(_, command, params)| Effect::Command { command, params: with_on(&params, false) })
+            .collect();
+        if armed || !out.is_empty() || !self.held.is_empty() {
+            self.held.clear();
+            self.revision += 1;
+            out.push(Effect::Changed { notice: None });
+        }
+        out
     }
 
     /// An action a surface's own app put on a control (a plugin's action list: see
@@ -594,8 +668,9 @@ impl Runtime {
             Binding::Modifier { .. } => Vec::new(),
             Binding::Command { command, .. } if MOMENTARY.contains(&command.as_str()) => Vec::new(),
             Binding::Command { command, .. } if HOLD_TO_RUN.contains(&command.as_str()) => {
-                let text = format!("Hold the key: {}", b.describe());
-                self.show(Shown::Notice { text: text.clone() }, now_ms);
+                let notice = Notice::HoldKey(b.clone());
+                let text = notice.text();
+                self.show(Shown::Notice(notice), now_ms);
                 vec![Effect::Changed { notice: Some(text) }]
             }
             _ => self.perform(control, b, now_ms),
@@ -683,7 +758,7 @@ impl Runtime {
     }
 
     fn reset(&mut self, target: &str, now_ms: f64) -> Vec<Effect> {
-        let mut out = self.interrupt();
+        let mut out = self.settle();
         if target_spec(target).is_some() {
             self.show(Shown::Value { target: target.to_string() }, now_ms);
             out.push(Effect::Reset { target: target.to_string() });
@@ -711,7 +786,7 @@ impl Runtime {
             }
             Binding::Command { command, params } if MOMENTARY.contains(&command.as_str()) => {
                 // held: on now, off at the release (no readout: the key itself lights up)
-                let mut out = self.interrupt();
+                let mut out = self.settle();
                 self.momentary.retain(|(c, _, _)| c != control);
                 self.momentary.push((control.to_string(), command.clone(), params.clone()));
                 self.revision += 1;
@@ -725,9 +800,9 @@ impl Runtime {
                 Vec::new()
             }
             Binding::Command { command, params } => {
-                self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(b), area: command_area(command) }, now_ms);
+                self.show(Shown::Command { binding: b.clone(), icon: crate::icons::icon_for(b), area: command_area(command) }, now_ms);
                 // a command may change the photo: what the dial did so far goes to this one first
-                let mut out = self.interrupt();
+                let mut out = self.settle();
                 out.push(Effect::Command { command: command.clone(), params: params.clone() });
                 out
             }
@@ -750,8 +825,9 @@ impl Runtime {
             Binding::ApplyToSelected => {
                 self.settings.apply_to_selected = !self.settings.apply_to_selected;
                 self.revision += 1;
-                let text = format!("Apply to all selected: {}", if self.settings.apply_to_selected { "On" } else { "Off" });
-                self.show(Shown::Notice { text: text.clone() }, now_ms);
+                let notice = Notice::ApplyToSelected(self.settings.apply_to_selected);
+                let text = notice.text();
+                self.show(Shown::Notice(notice), now_ms);
                 vec![Effect::Save, Effect::Changed { notice: Some(text) }]
             }
             Binding::FollowContext => {
@@ -759,8 +835,9 @@ impl Runtime {
                 let ctx = self.context.clone();
                 self.apply_context(&ctx);
                 self.revision += 1;
-                let text = format!("Pages follow the app: {}", if self.settings.follow_context { "On" } else { "Off" });
-                self.show(Shown::Notice { text: text.clone() }, now_ms);
+                let notice = Notice::FollowContext(self.settings.follow_context);
+                let text = notice.text();
+                self.show(Shown::Notice(notice), now_ms);
                 vec![Effect::Save, Effect::Changed { notice: Some(text) }]
             }
         }
@@ -791,6 +868,9 @@ impl Runtime {
         if !now_ms.is_finite() {
             return out;
         }
+        if !self.settings.enabled {
+            out.extend(self.release_all());
+        }
         let interval = f64::from(self.settings.transport.flush_ms);
         if !self.pending.is_empty() && (now_ms - self.last_flush_ms >= interval || now_ms < self.last_flush_ms) {
             for (target, d) in std::mem::take(&mut self.pending) {
@@ -807,8 +887,8 @@ impl Runtime {
             && let Some((_, b, _)) = self.armed.take()
             && let Binding::Command { command, params } = &b
         {
-            self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(&b), area: command_area(command) }, now_ms);
-            out.extend(self.interrupt());
+            self.show(Shown::Command { binding: b.clone(), icon: crate::icons::icon_for(&b), area: command_area(command) }, now_ms);
+            out.extend(self.settle());
             out.push(Effect::Command { command: command.clone(), params: params.clone() });
         }
         let idle = f64::from(self.settings.transport.gesture_end_ms);
@@ -818,8 +898,6 @@ impl Runtime {
         out
     }
 
-    /// End any gesture now, applying what is pending (the active photo changed, the app took
-    /// over the edit, the surface went away).
     /// A momentary command (see [`MOMENTARY`]) is running on `control`: its key is held.
     pub fn momentary_on(&self, control: &str) -> bool {
         self.momentary.iter().any(|(c, _, _)| c == control)
@@ -830,7 +908,15 @@ impl Runtime {
         self.armed.is_some()
     }
 
+    /// The app took over (the active photo changed): end any gesture, applying what is pending, and drop a destructive
+    /// key being held, which was meant for what was there before. Held modifiers and momentary commands stay held.
     pub fn interrupt(&mut self) -> Vec<Effect> {
+        self.armed = None;
+        self.settle()
+    }
+
+    /// End any gesture now, applying what is pending (before a command or another value takes its place).
+    fn settle(&mut self) -> Vec<Effect> {
         let mut out: Vec<Effect> = std::mem::take(&mut self.pending)
             .into_iter()
             .filter(|(_, d)| *d != 0.0)
@@ -911,10 +997,11 @@ mod tests {
         // by what a readout names
         let value = |t: &str| Shown::Value { target: t.into() };
         assert_eq!((shown_area(&value("light.exposure")), shown_area(&value("mask.temp"))), (Develop, Develop));
-        assert_eq!(shown_area(&Shown::Notice { text: "Dial: Exposure".into() }), Elsewhere);
+        assert_eq!(shown_area(&Shown::Notice(Notice::Name("Dial: Exposure".into()))), Elsewhere);
         assert_eq!(shown_area(&value("no.such.target")), Elsewhere, "an unknown target is not guessed at");
         assert_eq!((command_area("crop.rotateAspect"), command_area("photo.rate"), command_area("mask.add")), (Develop, Elsewhere, Develop));
         assert_eq!((command_area("preset.apply"), command_area("photo.rotateLeft"), command_area("spot.add")), (Develop, Develop, Develop));
+        assert_eq!((command_area("geometry.upright"), command_area("brush.erase"), command_area("view.zoomIn")), (Develop, Develop, Elsewhere));
     }
 
     fn turn(c: &str, t: i32) -> Input {
@@ -1094,7 +1181,7 @@ mod tests {
         assert!(r.flush(1200.0).iter().all(|e| !matches!(e, Effect::Command { .. })));
         let e = r.input(release("key.8"), 1300.0);
         assert!(e.iter().all(|e| !matches!(e, Effect::Command { .. })), "{e:?}");
-        assert!(matches!(r.shown(1310.0), Some((Shown::Notice { .. }, _))), "Hold to Delete");
+        assert!(matches!(r.shown(1310.0), Some((Shown::Notice(_), _))), "Hold to Delete");
         // held long enough: it runs, once
         r.input(press("key.8"), 2000.0);
         assert!(r.busy(2100.0), "frames keep coming while it is held");
@@ -1358,5 +1445,146 @@ mod tests {
         assert_eq!(shown_area(&Shown::Pickup { target: "light.exposure".into(), at: 0.0 }), crate::settings::OsdArea::Develop);
         r.show_pickup("light.exposure", f64::NAN, 30.0);
         assert!(matches!(r.shown(40.0), Some((Shown::Pickup { at, .. }, _)) if *at == 0.0));
+    }
+
+    #[test]
+    fn pressing_a_dial_that_has_a_focused_value_resets_it_and_keeps_the_focus() {
+        let mut r = Runtime::new(settings());
+        r.input(press("key.2"), 0.0);
+        assert_eq!(r.input(press("dial"), 10.0), [Effect::Reset { target: "light.contrast".into() }]);
+        assert_eq!(r.focus(), Some("light.contrast"));
+    }
+
+    #[test]
+    fn the_loupedeck_control_dial_takes_the_focused_value() {
+        let mut r = Runtime::new(settings());
+        r.input(press("key.2"), 0.0);
+        assert_eq!(r.binding("ld.r48", None), Some(Binding::value("light.contrast")));
+        assert_ne!(r.binding("ld.r33", None), Some(Binding::value("light.contrast")), "the other knobs keep their values");
+    }
+
+    #[test]
+    fn a_preview_of_a_page_renamed_meanwhile_ends_on_a_page_that_exists() {
+        let mut r = Runtime::new(settings());
+        r.input(press("pad.2"), 0.0); // the HDR dial page, picked by hand
+        assert!(r.show_page("Light"));
+        let p = r.settings_mut().profiles.first_mut().unwrap();
+        p.pages.iter_mut().find(|p| p.name == "HDR").unwrap().name = "Bright".into();
+        r.settings_changed();
+        r.end_preview();
+        for name in r.pages().values() {
+            assert!(r.profile().unwrap().page(name).is_some(), "no page {name:?}");
+        }
+        assert_eq!(r.binding("dial", None), Some(Binding::value("light.exposure")), "the default dial page");
+    }
+
+    /// What holds or waits on a key: Fine, the brush's Erase, and a destructive command.
+    fn holding() -> Runtime {
+        let mut s = settings();
+        s.profiles[0].base.insert("key.7".into(), Binding::command("brush.erase"));
+        s.profiles[0].base.insert("key.8".into(), Binding::command("photo.delete"));
+        let mut r = Runtime::new(s);
+        r.input(press("pad.1"), 0.0);
+        r.input(press("key.7"), 1.0);
+        r.input(press("key.8"), 2.0);
+        assert!(r.arming() && r.momentary_on("key.7") && !r.held().is_empty());
+        r
+    }
+
+    fn erase_off() -> Effect {
+        Effect::Command { command: "brush.erase".into(), params: serde_json::json!({"on": false}) }
+    }
+
+    fn deletes(effects: &[Effect]) -> bool {
+        effects.iter().any(|e| matches!(e, Effect::Command { command, .. } if command == "photo.delete"))
+    }
+
+    #[test]
+    fn keys_let_go_while_learning_still_end_what_they_held() {
+        let mut r = holding();
+        r.arm_learn();
+        r.input(release("pad.1"), 10.0);
+        let e = r.input(release("key.7"), 11.0);
+        r.input(release("key.8"), 12.0);
+        assert!(r.held().is_empty());
+        assert!(e.contains(&erase_off()), "{e:?}");
+        assert!(!r.arming() && !deletes(&r.flush(5000.0)));
+    }
+
+    #[test]
+    fn a_destructive_key_held_when_learning_starts_does_not_run() {
+        let mut r = holding();
+        r.arm_learn();
+        assert!(!deletes(&r.flush(5000.0)));
+    }
+
+    #[test]
+    fn turning_surfaces_off_ends_what_is_held_and_runs_nothing_armed() {
+        let mut r = holding();
+        r.settings_mut().enabled = false;
+        let e = r.flush(5000.0);
+        assert!(!deletes(&e), "{e:?}");
+        assert!(e.contains(&erase_off()), "{e:?}");
+        assert!(r.held().is_empty() && !r.momentary_on("key.7") && !r.arming());
+    }
+
+    #[test]
+    fn a_key_let_go_while_surfaces_are_off_is_let_go() {
+        let mut r = holding();
+        r.settings_mut().enabled = false;
+        r.input(release("pad.1"), 10.0);
+        assert!(r.held().is_empty());
+        assert!(r.input(release("key.7"), 11.0).contains(&erase_off()));
+    }
+
+    #[test]
+    fn a_lost_surface_releases_everything() {
+        let mut r = holding();
+        let e = r.release_all();
+        assert!(e.contains(&erase_off()), "{e:?}");
+        assert!(r.held().is_empty() && !r.momentary_on("key.7") && !r.arming());
+        assert!(r.release_all().is_empty(), "nothing left");
+    }
+
+    #[test]
+    fn an_interrupted_destructive_key_does_not_run_later() {
+        // the host interrupts when the photo changes: the key was held for the photo left
+        let mut r = holding();
+        r.interrupt();
+        assert!(!r.arming());
+        assert!(!deletes(&r.flush(5000.0)));
+        assert!(r.momentary_on("key.7") && !r.held().is_empty(), "a held modifier or Erase stays held");
+    }
+
+    #[test]
+    fn every_command_that_removes_photos_or_presets_needs_the_key_held() {
+        for command in [
+            "photo.removeFromCatalog",
+            "photo.deleteFromDisk",
+            "library.deleteRejected",
+            "library.emptyRecentlyDeleted",
+            "preset.deleteMany",
+            "preset.deleteGroup",
+        ] {
+            let mut s = settings();
+            s.profiles[0].base.insert("key.8".into(), Binding::command(command));
+            let mut r = Runtime::new(s);
+            assert!(r.input(press("key.8"), 0.0).is_empty(), "{command} ran on a plain press");
+            assert!(r.arming(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_preview_does_not_bring_back_pages_of_the_profile_left() {
+        let mut s = settings();
+        let mut q = s.profiles[0].clone();
+        q.name = "Q".into();
+        s.profiles.push(q);
+        let mut r = Runtime::new(s);
+        r.input(press("pad.2"), 0.0); // the HDR dial page, picked by hand
+        assert!(r.show_page("Light"));
+        r.perform("x", &Binding::Profile { profile: "Q".into() }, 10.0);
+        r.end_preview();
+        assert_eq!(r.pages()[&PageGroup::Dials], "Light", "a new profile starts on its default pages");
     }
 }
