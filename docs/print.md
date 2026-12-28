@@ -29,7 +29,15 @@ Not carried over from the old dialog: Auto Layout (Picture Package packing cover
 
 ## Persistence (`Chromaforge/print.json`)
 
-Stores user templates, active print settings/template, chosen printer URI, CUPS server, `trustedCertificates`, `trustOnFirstUse`. Updated on `printui.*` commands or panel slider/control release. Damaged file is logged and ignored (resets to default template).
+Stores a format `version` (1), user templates, active print settings/template, chosen printer URI, CUPS server, `trustedCertificates`, `trustOnFirstUse`, `units`, `snap`, `gridSize`, `guides` (the panel's switches) and `infoOverlay`. Updated on `printui.*` commands or panel slider/control release; opening writes nothing.
+
+Nothing in the file is lost by a version that can't read it:
+
+- Top-level keys and keys of a template entry it doesn't know are written back.
+- Template and certificate entries it can't read are written back as they were. Certificates past 500 are kept in the file and not used.
+- When any part can't be read (damaged JSON, an unknown value, a later `version`), the file as it was is copied to `print-unread.json` (`print-unread-2.json`…) before it is first rewritten; if no copy can be made it isn't rewritten. The window shows a warning and `printui.state` reports `storeWarning`.
+- A file that can't be read at all (not a plain file, over 64 MiB, a read error) is never written over; changes aren't saved (`saveError`).
+- Every template in the file is loaded. A name shared with another template (ignoring case) or with a built-in gets a number, so each can be applied.
 
 `printui.set {settings}` merges a partial settings object (`PrintSettings::patched`) and refuses a key the settings don't have, `page.background` set to something other than `options.background` (which replaces it), and a JPEG quality outside 1–100. Saved files are read leniently (`from_json`), as before.
 
