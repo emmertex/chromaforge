@@ -1,5 +1,5 @@
 # Run alone: tests the local gate (`cargo xtask ci --quick`, `affected-tests`) keeps out of the many-threaded run and
-# runs one at a time afterwards (docs/ci.md → Run alone). They still gate: failing alone fails the step.
+# runs one at a time afterwards, each in its own process (docs/ci.md → Run alone). They still gate: failing alone fails the step.
 # The gate says when a test has earned an entry: it failed with the others and passed alone, twice.
 #
 # name    = "<package>::<test path>"  (unit tests of the library)
@@ -9,7 +9,7 @@
 
 [[test]]
 name = "lcc-ui-egui::tests_follow_window::a_window_let_go_switches_with_no_further_input"
-reason = "failed in full runs, passed alone: redraws every 0.23 s still asked for at rest"
+reason = "redraws every 0.23 s still asked for at rest; every time after the fix_right or fix_masking test in one process"
 review = "2027-03-28"
 
 [[test]]

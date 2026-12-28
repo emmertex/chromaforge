@@ -1,5 +1,6 @@
 //! The run-alone lane of `ci --quick` and `affected-tests` (`ci/run-alone.toml`, `docs/ci.md` → Run alone). Each test
-//! program runs with as many threads as the machine can take, less the listed tests, which then run one at a time. A
+//! program runs with as many threads as the machine can take, less the listed tests, which then run one at a time,
+//! each in a process of its own (a test can be upset by what another left behind). A
 //! test that fails in the first run is run again by itself: passing there is a strike (the step passes and says so),
 //! failing there is a failure.
 //!
@@ -153,7 +154,7 @@ pub struct Outcome {
     pub failure: Option<String>,
 }
 
-/// Run `program`'s tests: all but `listed` together, then `listed` one at a time.
+/// Run `program`'s tests: all but `listed` together, then each of `listed` by itself.
 pub fn run(program: &mut dyn Program, listed: &[&str]) -> Result<Outcome, String> {
     let known = program.list(false)?;
     let ignored = program.list(true)?;
@@ -191,17 +192,13 @@ pub fn run(program: &mut dyn Program, listed: &[&str]) -> Result<Outcome, String
         code => failures.push(format!("the test program ended early ({}): nothing is run again", ending(code))),
     }
 
-    // (never with no name: `--exact` alone would run every test)
-    if !alone.is_empty() {
-        let mut args = vec!["--exact"];
-        args.extend(&alone);
-        args.push("--test-threads=1");
-        let ran = program.run(&args)?;
+    for &name in &alone {
+        let ran = program.run(&["--exact", name, "--test-threads=1"])?;
         if ran.code == Some(0) {
-            let missing: Vec<&str> = alone.iter().copied().filter(|t| !ran.passed.contains(*t)).collect();
+            let missing: Vec<&str> = [name].into_iter().filter(|t| !ran.passed.contains(*t)).collect();
             failures.extend(never_passed(&missing));
         } else {
-            failures.push(format!("a test listed in {FILE} failed on its own"));
+            failures.push(format!("{name}, listed in {FILE}, failed on its own"));
         }
     }
     out.failure = (!failures.is_empty()).then(|| failures.join("; "));
@@ -329,10 +326,10 @@ mod tests {
     const SEVEN: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
 
     #[test]
-    fn listed_tests_are_skipped_then_run_one_at_a_time() {
+    fn listed_tests_are_skipped_then_each_run_by_itself() {
         let mut p = Script { tests: vec!["a", "b", "m::a"], ..Script::default() };
-        assert_eq!(run(&mut p, &["a"]).unwrap(), Outcome::default());
-        assert_eq!(p.runs, ["--exact --skip a", "--exact a --test-threads=1"]);
+        assert_eq!(run(&mut p, &["a", "b"]).unwrap(), Outcome::default());
+        assert_eq!(p.runs, ["--exact --skip a --skip b", "--exact a --test-threads=1", "--exact b --test-threads=1"]);
     }
 
     #[test]
