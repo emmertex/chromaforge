@@ -2699,7 +2699,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut added_folders = HashSet::new();
     warnings.extend(crate::lightroom_albums::unkeyed_members_line(book.unkeyed_members));
     let mut saved_prints = 0usize;
-    // a saved print's layout as a Saved Print, or why it stays a plain collection (the original is in the archive)
+    // a saved print's layout as a Saved Print, or why it stays a plain collection (the original stays in the source catalog)
     let mut print_layout =
         |c: &Collection, members: &[PhotoId], warnings: &mut Vec<String>| match c.saved_print(&|image| ids.get(&image).copied(), members) {
             Ok(print) => {
@@ -3141,7 +3141,7 @@ pub(crate) mod tests {
         eprintln!("crs coverage: {mapped} of {} public fields map; dropped: {dropped:?}", PUBLIC_CRS_FIELDS.len());
         // No equivalent in the app: Lightroom's tool bookkeeping (auto white version is quiet since upstream #4747;
         // Upright's preview, centre mode and focal length: ours computes its own) and the pre-2012
-        // single Defringe switch. Reported as unmapped and kept in the archive. (Lens profile setup
+        // single Defringe switch. Reported as unmapped. (Lens profile setup
         // is bookkeeping the import ignores, `crs::IGNORED`: not reported.)
         let expected = ["Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
         assert_eq!(dropped, expected, "{mapped} mapped");

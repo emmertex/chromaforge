@@ -1,6 +1,6 @@
 ## Import
 
-- **A re-import keeps a photo's description:** unless `updateExisting` is asked for, the title, place, position, creator, copyright, contact and corrected capture time stay, and the Lightroom catalog fills only what is empty.
+- **A re-import keeps a photo's description:** unless `updateExisting` is asked for, the title, place, position, creator, copyright, contact, corrected capture time and Copy Name stay, and the catalog (Lightroom or Capture One) fills only what is empty.
 - **Colour labels with other names** are listed and never clear a label the photo has.
 - **Videos imported as photos** by an earlier import become videos again.
 - **Only a person takes back an unfinished import:** a played action refuses it, as MCP does.

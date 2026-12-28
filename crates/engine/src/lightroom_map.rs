@@ -468,7 +468,7 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     fill_camera(&mut p.meta, &src.image);
     // A capture time the library can't hold would fail the whole batch at `SetCaptured`, and an
     // impossible date (2026-02-30) would roll over to another day in date grouping: it is left
-    // out with a warning (the catalog's value stays in the import archive). A year or a month
+    // out with a warning (the catalog's value stays in the source catalog). A year or a month
     // alone (`1983`, `1983-04`: a scanned print's date, from its XMP) is kept as stated.
     let captured = text(&src.image, "captureTime");
     if is_date(captured) {
