@@ -133,6 +133,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "raster"],
     &["brand", "tiff"],
     &["brand", "sysmem"],
+    // a finished download is flushed with the fallback for shares that refuse the full flush
+    &["sysmem", "net"],
     &["brand", "diag"],
     // the recorder, the model runtime and the pairing file read their own files up to a cap
     &["readcap", "diag"],

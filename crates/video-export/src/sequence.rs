@@ -163,7 +163,7 @@ impl SequenceWriter {
             let mut out = mux.finish().map_err(enc)?;
             out.flush().map_err(io)?;
             let file = out.into_inner().map_err(|e| io(e.error()))?;
-            file.sync_all().map_err(io)?;
+            lcc_sysmem::sync_file(&file, false).map_err(io)?;
             drop(file);
             std::fs::rename(&self.partial, &self.out).map_err(io)
         })();
@@ -301,6 +301,22 @@ mod tests {
         w.push_encoded(&Rgb32f::new(32, 16)).unwrap();
         assert!(w.finish().is_err());
         assert!(!dir.join("t.mp4.partial").exists(), "partial file should be removed on a late finish() error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An export folder on an SMB share (issue #1407) refuses the full flush: the movie is kept, not removed.
+    #[test]
+    fn a_movie_is_finished_where_the_full_flush_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lcc-seq-smb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("t.mp4");
+        let mut w = SequenceWriter::create(&out, ClipFormat::H264Mp4, 80, 32, 16, 24, 1).unwrap();
+        w.push_encoded(&Rgb32f::from_fn(32, 16, |_, _| [0.5; 3])).unwrap();
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        w.finish().unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert!(out.is_file() && !dir.join("t.mp4.partial").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

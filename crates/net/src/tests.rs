@@ -341,6 +341,21 @@ fn range_server(data: Vec<u8>, n: usize) -> (u16, Arc<Mutex<Vec<Req>>>, JoinHand
     })
 }
 
+/// A download into a library on an SMB share (issue #1407), where the full flush is refused.
+#[test]
+fn a_download_is_kept_where_the_full_flush_is_refused() {
+    let data = vec![7u8; 4096];
+    let dir = tempdir("dl-smb");
+    let dest = dir.join("original.raw");
+    let (port, _seen, h) = range_server(data.clone(), 1);
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+    client().download(&format!("http://127.0.0.1:{port}/m"), &dest, DownloadOptions::default()).unwrap();
+    h.join().unwrap();
+    assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+}
+
 #[test]
 fn download_resumes_and_verifies() {
     let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();

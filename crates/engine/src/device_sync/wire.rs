@@ -399,7 +399,7 @@ fn receive(ch: &mut Channel, w: &Want, size: u64, offset: u64, cancel: &AtomicBo
         f.write_all(&frame).map_err(io)?;
         at += frame.len() as u64;
     }
-    f.sync_all().map_err(io)?;
+    lcc_sysmem::sync_file(&f, false).map_err(io)?;
     drop(f);
     let good = match w.depth {
         Depth::Full => matches_key(&part, &w.key).map_err(io)?,
@@ -470,6 +470,31 @@ mod tests {
 
     fn want(depth: Depth) -> Want {
         Want { key: "k".into(), depth, dest: PathBuf::from("x") }
+    }
+
+    /// An original synced into a library on an SMB share (issue #1407), where the full flush is refused.
+    #[test]
+    fn a_received_file_is_put_in_place_where_the_full_flush_is_refused() {
+        let dir = lcc_testkit::TempDir::new("lcc-engine-sync-smb");
+        let source = dir.join("source.raw");
+        std::fs::write(&source, b"original").unwrap();
+        let key = hash_file(&source).unwrap();
+        let (a, b) = (lcc_peer::Identity::generate("A").unwrap(), lcc_peer::Identity::generate("B").unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut ch = Channel::handshake(listener.accept().unwrap().0, &b, false).unwrap();
+            ch.send_bytes(b"original").unwrap();
+            ch
+        });
+        let mut ch = Channel::handshake(std::net::TcpStream::connect(address).unwrap(), &a, true).unwrap();
+        let _sender = sender.join().unwrap();
+        let want = Want { key, depth: Depth::Full, dest: dir.join("in/one.raw") };
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        receive(&mut ch, &want, 8, 0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert_eq!(std::fs::read(&want.dest).unwrap(), b"original");
     }
 
     /// Files are asked for a few at a time, so a photo opened meanwhile waits behind no more than 24

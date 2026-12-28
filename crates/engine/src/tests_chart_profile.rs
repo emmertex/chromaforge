@@ -356,3 +356,16 @@ fn a_spydercheckr_rw2_is_found_and_profiled() {
     let raw = cp::build((&prep, &req), None, &uneven).unwrap();
     assert!(raw.calibrations[0].built.matrix_mean_delta_e > built.matrix_mean_delta_e + 0.5);
 }
+
+/// A camera profile filed in a library on an SMB share (issue #1407), where the full flush is refused.
+#[test]
+fn a_profile_is_written_where_the_full_flush_is_refused() {
+    let d = temp_dir("smb");
+    let path = d.join("camera.dcp");
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+    cp::write_atomic(&path, b"profile", &|p, b| std::fs::write(p, b)).unwrap();
+    assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"profile");
+    let _ = std::fs::remove_dir_all(&d);
+}
