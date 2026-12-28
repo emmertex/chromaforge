@@ -18,6 +18,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Color Management**: **Profile** Managed by Printer or a printer / paper ICC profile (RGB only; CMYK is refused), **Intent** Perceptual or Relative with **Black Point Compensation**.
 - **Print Adjustment**: Brightness and Contrast of the print only, not your edits.
 - **Print to File…** writes the file; **Print One** prints a single copy; **Copies** up to 999. **File ▸ Print…** (⌘P) in the module does the same as the Print button; **Print to PDF** always writes a PDF.
+- Windows printers: when the driver prints fewer copies than you asked for, or keeps its own paper size or orientation, a message says so.
 - Printers: **Find Printers** lists the system's (Windows spooler) and IPP / CUPS printers. `ipps://` works over TLS; a self-made certificate is shown with its fingerprint and a **Trust Certificate** button.
 - Per printer, when it reports them: Paper Type, Paper Tray, Two-Sided, Print Quality.
 - 🟡 Vendor-specific driver options are set in the printer's own preferences.

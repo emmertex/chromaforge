@@ -58,6 +58,8 @@ pub struct Job {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Printed {
     pub pages: usize,
+    /// Copies of each page the driver holds after being asked: the job's, unless the driver changed it.
+    pub copies: u32,
     pub warnings: Vec<String>,
 }
 
@@ -166,6 +168,112 @@ pub fn bgr_band(rgba: &[u8], width: usize, y0: usize, y1: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+// The arithmetic and the decisions of the Windows path live here, apart from the calls, so they are tested on
+// every platform.
+
+/// The paper as a printer driver takes it: width and length of the sheet fed (the short side and the long one) in
+/// tenths of a millimetre, and whether the page lies across it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaperRequest {
+    pub landscape: bool,
+    pub width: i16,
+    pub length: i16,
+}
+
+/// The paper request for a page of `paper_mm` (width, height). A square page is portrait.
+pub fn paper_request(paper_mm: [f32; 2]) -> PaperRequest {
+    let [w, h] = paper_mm;
+    let landscape = w > h;
+    let (short, long) = if landscape { (h, w) } else { (w, h) };
+    // a float to integer conversion saturates, and gives 0 for NaN
+    let tenths = |v: f32| ((v * 10.0).round() as i16).max(1);
+    PaperRequest { landscape, width: tenths(short), length: tenths(long) }
+}
+
+/// What a driver holds after merging a request: each value `None` when the driver dropped it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverHolds {
+    pub copies: Option<i16>,
+    pub landscape: Option<bool>,
+}
+
+/// The copies the printer will make when `asked` were wanted on a page lying `landscape`, and what the person is told
+/// about anything the driver changed.
+pub fn driver_answer(asked: u32, landscape: bool, holds: DriverHolds) -> (u32, Vec<String>) {
+    let asked = clamp_copies(asked);
+    let mut warnings = Vec::new();
+    // a driver that drops the field, or answers with less than one, prints once
+    let copies = holds.copies.map_or(1, |c| u32::from(c.unsigned_abs()).max(1));
+    if copies != asked {
+        warnings.push(format!("the printer driver prints {copies} of the {asked} copies asked for: print again for the rest"));
+    }
+    if holds.landscape.is_some_and(|got| got != landscape) {
+        warnings.push(format!("the printer driver did not turn the paper to {}", if landscape { "landscape" } else { "portrait" }));
+    }
+    (copies, warnings)
+}
+
+/// How far, in millimetres, each side of the driver's paper may be from the layout's before the person is told.
+pub const PAPER_TOLERANCE_MM: f32 = 3.0;
+/// How far the shapes of the page and the paper may differ (as a ratio) where the driver reports no resolution.
+pub const ASPECT_TOLERANCE: f64 = 0.02;
+
+/// What to say when the paper the printer reports (`phys` device pixels at `ppi`) is not the paper asked for
+/// (`paper_mm`), for a page of `page` pixels. With no usable resolution only the shapes can be compared.
+pub fn paper_warning(paper_mm: [f32; 2], page: [usize; 2], phys: [i32; 2], ppi: [i32; 2]) -> Option<String> {
+    if phys.iter().any(|&v| v <= 0) {
+        return None;
+    }
+    if ppi.iter().all(|&v| v > 0) {
+        let got = [0, 1].map(|k: usize| phys[k] as f32 / ppi[k] as f32 * 25.4);
+        return (0..2).any(|k| (got[k] - paper_mm[k]).abs() > PAPER_TOLERANCE_MM).then(|| {
+            format!(
+                "the printer uses {:.0} x {:.0} mm paper, not the layout's {:.0} x {:.0} mm: pages are scaled to fit",
+                got[0], got[1], paper_mm[0], paper_mm[1]
+            )
+        });
+    }
+    let src = page[0] as f64 / page[1].max(1) as f64;
+    let dev = f64::from(phys[0]) / f64::from(phys[1]);
+    ((src / dev - 1.0).abs() > ASPECT_TOLERANCE).then(|| "the printer's paper differs from the layout's: pages are scaled to fit".into())
+}
+
+/// The rows of each band a page of `height` rows is sent in.
+pub fn bands(height: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..height).step_by(BAND_ROWS).map(move |y0| (y0, y0.saturating_add(BAND_ROWS).min(height)))
+}
+
+/// Where the rows `y0..y1` of a page land: (top, height) on the device, the page's top at `y` and `scale` device pixels
+/// to a page row. Neighbouring bands meet without a gap, and a band is never less than a pixel high.
+pub fn band_dest(y: i32, y0: usize, y1: usize, scale: f64) -> (i32, i32) {
+    let at = |row: usize| y.saturating_add((row as f64 * scale).round() as i32);
+    let top = at(y0);
+    (top, at(y1).saturating_sub(top).max(1))
+}
+
+/// Whether a `StretchDIBits` result says the band was not drawn: no rows, or `GDI_ERROR`.
+pub fn blit_failed(result: i32) -> bool {
+    result == 0 || result == -1
+}
+
+/// The most bytes of printer records read.
+pub const MAX_PRINTER_LIST_BYTES: u32 = 64 << 20;
+
+/// What the first, sizing `EnumPrinters` call said: the bytes to read, or `None` when there are no printers. It
+/// fails as "buffer too small" whenever there are printers; any other failure (the spooler is stopped, access is
+/// denied) is an error, not an empty list.
+pub fn enum_size(ok: bool, error: Option<i32>, needed: u32) -> Result<Option<usize>> {
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    if !ok && error != Some(ERROR_INSUFFICIENT_BUFFER) {
+        let why = error.map_or_else(|| "unknown error".to_string(), |e| std::io::Error::from_raw_os_error(e).to_string());
+        return Err(Error::System(format!("the printers could not be listed: {why}")));
+    }
+    if needed > MAX_PRINTER_LIST_BYTES {
+        return Err(Error::System("printer list too large".into()));
+    }
+    Ok((needed > 0).then_some(needed as usize))
 }
 
 #[cfg(windows)]

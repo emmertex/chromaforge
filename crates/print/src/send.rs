@@ -61,23 +61,59 @@ pub fn check_printer(printer: &str) -> Result<()> {
 /// then those the CUPS / IPP `server` shares. A CUPS server that doesn't answer is an error only
 /// when there are no system printers either.
 pub fn find_printers(server: &str) -> Result<Vec<ipp::PrinterEntry>> {
-    let mut out: Vec<ipp::PrinterEntry> = match lcc_winspool::printers() {
-        Ok(list) => list
-            .into_iter()
-            .map(|p| ipp::PrinterEntry {
-                info: if p.default { "(Windows, default)".into() } else { "(Windows)".into() },
-                uri: p.name.clone(),
-                name: p.name,
-            })
-            .collect(),
-        Err(_) => Vec::new(),
+    merge_printers(lcc_winspool::printers(), || ipp::cups_printers(server))
+}
+
+/// The system's printers, then the CUPS server's. A source that fails is an error when the other gave nothing to
+/// offer: "no printers" is never how a failed listing reads.
+fn merge_printers(
+    system: lcc_winspool::Result<Vec<lcc_winspool::Printer>>,
+    cups: impl FnOnce() -> Result<Vec<ipp::PrinterEntry>>,
+) -> Result<Vec<ipp::PrinterEntry>> {
+    let (mut out, failed): (Vec<ipp::PrinterEntry>, _) = match system {
+        Ok(list) => (
+            list.into_iter()
+                .map(|p| ipp::PrinterEntry {
+                    info: if p.default { "(Windows, default)".into() } else { "(Windows)".into() },
+                    uri: p.name.clone(),
+                    name: p.name,
+                })
+                .collect(),
+            None,
+        ),
+        // there is no system print spooler on this platform
+        Err(lcc_winspool::Error::Unsupported) => (Vec::new(), None),
+        Err(e) => (Vec::new(), Some(e)),
     };
-    match ipp::cups_printers(server) {
+    match cups() {
         Ok(more) => out.extend(more),
-        Err(e) if out.is_empty() => return Err(e),
-        Err(_) => {}
+        Err(e) if out.is_empty() => {
+            return Err(match failed {
+                Some(w) => PrintError::Ipp(format!("{w}; the CUPS server: {e}")),
+                None => e,
+            });
+        }
+        Err(e) => log::warn!("the CUPS server didn't list its printers: {e}"),
     }
-    Ok(out)
+    match failed {
+        Some(w) if out.is_empty() => Err(PrintError::Ipp(w.to_string())),
+        Some(w) => {
+            log::warn!("{w}");
+            Ok(out)
+        }
+        None => Ok(out),
+    }
+}
+
+/// What went wrong in the Windows spooler, keeping what kind of failure it was.
+fn spooler_error(printer: &str, e: lcc_winspool::Error) -> PrintError {
+    use lcc_winspool::Error;
+    match e {
+        Error::Cancelled => PrintError::Cancelled,
+        Error::Invalid(s) => PrintError::Invalid(format!("{printer}: {s}")),
+        Error::Render(s) => PrintError::Output(s),
+        e @ (Error::System(_) | Error::Unsupported) => PrintError::Ipp(format!("{printer}: {e}")),
+    }
 }
 
 /// Renders `doc` and prints it on `uri`.
@@ -200,14 +236,11 @@ pub fn send_to_system_printer(
         },
         progress,
     );
-    let printed = match r {
-        Ok(p) => p,
-        Err(lcc_winspool::Error::Cancelled) => return Err(PrintError::Cancelled),
-        Err(e) => return Err(PrintError::Ipp(format!("{}: {e}", name.trim()))),
-    };
+    let printed = r.map_err(|e| spooler_error(name.trim(), e))?;
     warnings.extend(page_warnings);
     warnings.extend(printed.warnings);
-    Ok(Sent { format: "windows-spooler".into(), jobs: Vec::new(), pages: printed.pages, copies, state: None, warnings })
+    // the copies the driver will make, which is not always what was asked
+    Ok(Sent { format: "windows-spooler".into(), jobs: Vec::new(), pages: printed.pages, copies: printed.copies, state: None, warnings })
 }
 
 /// A ready-made document sent with [`submit_document`].
@@ -270,5 +303,43 @@ fn follow(uri: &str, user: &str, id: i32, wait: Duration, poll: Duration) -> Opt
             return last;
         }
         std::thread::sleep(poll.min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn entry(name: &str) -> ipp::PrinterEntry {
+        ipp::PrinterEntry { name: name.into(), uri: format!("ipp://h/printers/{name}"), info: String::new() }
+    }
+
+    /// A list that couldn't be had is an error, not "no printers".
+    #[test]
+    fn a_failed_listing_is_not_an_empty_one() {
+        use lcc_winspool::{Error, Printer};
+        let system = |n: &str| Ok(vec![Printer { name: n.into(), default: true }]);
+        let down = || Err(Error::System("the spooler is stopped".into()));
+        let no_cups = || Err(PrintError::Ipp("refused".into()));
+        let names = |r: Result<Vec<ipp::PrinterEntry>>| r.map(|l| l.into_iter().map(|p| p.name).collect::<Vec<_>>());
+
+        assert_eq!(names(merge_printers(system("A"), || Ok(vec![entry("B")]))), Ok(vec!["A".into(), "B".into()]));
+        assert_eq!(names(merge_printers(system("A"), no_cups)), Ok(vec!["A".into()]));
+        assert_eq!(names(merge_printers(Err(Error::Unsupported), || Ok(vec![]))), Ok(vec![]), "no spooler here is no failure");
+        assert_eq!(merge_printers(Err(Error::Unsupported), no_cups).unwrap_err(), PrintError::Ipp("refused".into()));
+        assert_eq!(names(merge_printers(down(), || Ok(vec![entry("B")]))), Ok(vec!["B".into()]));
+        let e = merge_printers(down(), || Ok(vec![])).unwrap_err().to_string();
+        assert!(e.contains("spooler is stopped"), "{e}");
+        let e = merge_printers(down(), no_cups).unwrap_err().to_string();
+        assert!(e.contains("spooler is stopped") && e.contains("refused"), "{e}");
+    }
+
+    #[test]
+    fn spooler_failures_keep_their_kind() {
+        use lcc_winspool::Error;
+        assert_eq!(spooler_error("P", Error::Cancelled), PrintError::Cancelled);
+        assert!(matches!(spooler_error("P", Error::Invalid("paper".into())), PrintError::Invalid(s) if s == "P: paper"));
+        assert!(matches!(spooler_error("P", Error::Render("no photo".into())), PrintError::Output(s) if s == "no photo"));
+        assert!(matches!(spooler_error("P", Error::System("x".into())), PrintError::Ipp(s) if s.starts_with("P: ")));
     }
 }

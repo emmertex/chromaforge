@@ -15,6 +15,7 @@ lcc-pdf = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-text = { workspace = true }
 lcc-winspool = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

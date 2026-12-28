@@ -63,7 +63,7 @@ Uses `lcc-net` (pure-Rust `rustls`). Certificate trusted iff:
 ## Windows Print Spooler (`lcc-winspool`)
 
 - Printer names (`\\server\printer` or plain name) use GDI spooler; Find Printers lists system printers (default first) above CUPS/IPP. Off-Windows non-URI names fail asking for `ipp://`.
-- Renders 8-bit sRGB (or printer profile RGB; disable driver colour management), centred/scaled to physical page with paper size, orientation, and copies. Driver paper refusal falls back to driver's paper scaled-to-fit with warning. IPP options and job-state polling unavailable.
+- Renders 8-bit sRGB (or printer profile RGB; disable driver colour management), centred/scaled to physical page with paper size, orientation, and copies. The driver's answer is read back: fewer copies or another orientation than asked is a warning, and so is paper more than 3 mm from the layout's on a side (pages are scaled to fit). IPP options and job-state polling unavailable.
 - Tested against Microsoft Print to PDF (`a_contact_sheet_prints_through_the_windows_spooler`, `crates/winspool/src/tests.rs`).
 
 ## Testing

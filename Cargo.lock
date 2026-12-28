@@ -5595,6 +5595,7 @@ dependencies = [
  "lcc-testkit",
  "lcc-text",
  "lcc-winspool",
+ "log",
  "lopdf",
  "rustls",
  "rustls-rustcrypto",
