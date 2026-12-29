@@ -73,3 +73,42 @@ fn going_to_the_background_cuts_the_grids_thumbnail_textures() {
     }
     assert!(h.app.renderer.thumb_textures() > 0);
 }
+
+/// Set for the child process below: the GPU's pool is the whole process's, so only a process of its own can tell what
+/// one session left in it.
+const ALONE: &str = "LCC_TEST_SESSION_MEMORY";
+
+#[test]
+fn a_dropped_session_gives_back_its_recycled_gpu_buffers() {
+    let out = std::process::Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--exact", "tests_trim_memory::drop_a_zoomed_session", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .expect("the test program starts");
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+/// Does nothing unless the test above runs it.
+#[test]
+fn drop_a_zoomed_session() {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+    if !lcc_engine::gpu::available() {
+        lcc_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert_eq!(h.request("ui.set", json!({"view": "detail"}), T)["ok"], true);
+    let zoom = json!({"command": "view.navigate", "params": {"zoom": {"percent": 50.0}}});
+    assert_eq!(h.request("engine.execute", zoom, T)["ok"], true);
+    // a process of its own starts cold (device, pipelines), and may be on a machine already busy with other tests
+    assert!(h.settle(std::time::Duration::from_secs(120)), "the zoomed photo renders");
+    // the session must still hold buffers, or emptying the pool before it is gone would pass too
+    let held = lcc_engine::gpu::memory();
+    assert!(held.allocated > held.pooled + held.retired, "the zoomed view holds no device buffers: {held:?}");
+    drop(h);
+    assert_eq!(lcc_engine::gpu::memory().pooled, 0, "a dropped session's buffers stay pooled");
+}
