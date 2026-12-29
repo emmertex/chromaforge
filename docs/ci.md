@@ -24,7 +24,7 @@
   - `quarantine`: `cargo xtask quarantine check`
   - `docs`
   - `notes`: release-note entries (`docs/changelog/unreleased/README.md`)
-  - `i18n`: sorted fork catalogs
+  - `i18n`: sorted catalogs, one set of them
   - `windows`: `crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`
   - `toasts`: `crates/ui-egui/toasts.json` errors ≠ plain toast
   - `threads`: `crates/engine/threads.json`. Every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked
