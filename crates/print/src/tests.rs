@@ -350,6 +350,19 @@ fn sixteen_bit_output_embeds_16_bit_photos_tagged_with_the_printer_profile() {
     let images = image_streams(&pdf);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].get(b"BitsPerComponent").unwrap().as_i64().unwrap(), 16);
+    // two bytes a sample, the high byte first (`Deep` counts in 900s)
+    let data = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .find(|s| s.dict.get(b"Width").is_ok())
+        .map(|s| s.decompressed_content().unwrap_or_else(|_| s.content.clone()))
+        .unwrap();
+    let side = |k: &[u8]| usize::try_from(images[0].get(k).unwrap().as_i64().unwrap()).unwrap();
+    assert_eq!(data.len(), side(b"Width") * side(b"Height") * 3 * 2);
+    assert_eq!(data.len(), 6 * 4 * 3 * 2);
+    let high_byte_first = data.windows(2).any(|p| p == 900u16.to_be_bytes());
+    assert!(high_byte_first, "{data:?}");
     let cs = match images[0].get(b"ColorSpace").unwrap() {
         lopdf::Object::Reference(r) => pdf.get_object(*r).unwrap().clone(),
         o => o.clone(),
@@ -701,4 +714,381 @@ fn a_grey_printer_profile_gives_one_channel_output() {
         let icc = resolve(&cs.as_array().unwrap()[1]);
         assert_eq!(icc.as_stream().unwrap().dict.get(b"N").unwrap().as_i64().unwrap(), 1, "bit16 {bit16}");
     }
+}
+
+/// A photo of four flat quarters, so that where it was placed can be read off the page.
+struct Quarters;
+impl PhotoSource for Quarters {
+    fn image(&self, _: &str, long: usize) -> Result<Rgba8, String> {
+        let long = long.clamp(8, 600);
+        let (w, h) = (long, long * 2 / 3);
+        Ok(Rgba8::from_fn(w, h, |x, y| [if x < w / 2 { 200 } else { 0 }, if y < h / 2 { 200 } else { 0 }, 40, 255]))
+    }
+}
+
+/// A zoomed and panned photo shows the same part of itself, in the same place, in the raster and in the PDF: the
+/// visible box and where the picture's middle falls in it.
+#[test]
+fn a_panned_photo_shows_the_same_part_in_the_raster_and_the_pdf() {
+    for (zoom, pan) in [(2.0f32, [0.5f32, -0.25f32]), (2.0, [-1.0, 1.0]), (1.5, [0.0, 0.5])] {
+        let mut doc = landscape_cell(0, false, zoom);
+        if let Some(p) = doc.pages[0].cells[0].as_photo_mut() {
+            p.fit = lcc_layout::Fit::Fill;
+            p.pan = pan;
+        }
+        // the raster at 72 ppi: a pixel a point
+        let opt = lcc_layout::render::RenderOptions { dpi: 72.0, ..Default::default() };
+        let img = lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Quarters, &ShapedText::new(), &opt).unwrap().image;
+        let inked: Vec<(usize, usize)> =
+            (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y) != [255, 255, 255, 255]).collect();
+        let seen = [
+            inked.iter().map(|p| p.0).min().unwrap(),
+            inked.iter().map(|p| p.1).min().unwrap(),
+            inked.iter().map(|p| p.0).max().unwrap() + 1,
+            inked.iter().map(|p| p.1).max().unwrap() + 1,
+        ]
+        .map(|v| v as f64);
+        // the first column whose red is off and the first row whose green is off, where the two halves show
+        let edge_x = (seen[0] as usize..seen[2] as usize).find(|&x| img.get(x, seen[1] as usize)[0] < 100).map(|x| x as f64);
+        let edge_y = (seen[1] as usize..seen[3] as usize).find(|&y| img.get(seen[0] as usize, y)[1] < 100).map(|y| y as f64);
+
+        let out = to_pdf(&doc, &PrintSettings::default(), &Quarters, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+        let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+        let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+        let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+        let num = |o: &lopdf::Object| f64::from(o.as_float().unwrap_or_else(|_| o.as_i64().unwrap() as f32));
+        let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+        let clip = ops[..draw].iter().rposition(|o| o.operator == "W").unwrap();
+        let start = ops[..clip].iter().rposition(|o| o.operator == "m").unwrap();
+        let corners: Vec<(f64, f64)> = ops[start..clip]
+            .iter()
+            .filter(|o| matches!(o.operator.as_str(), "m" | "l"))
+            .map(|o| (num(&o.operands[0]), num(&o.operands[1])))
+            .collect();
+        let cm = ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap();
+        let [w, h, x, y] = [0, 3, 4, 5].map(|i| num(&cm.operands[i]));
+        // PDF y runs up from the bottom of the 100 pt page
+        let clipped = [
+            corners.iter().map(|c| c.0).fold(f64::MAX, f64::min).max(x),
+            100.0 - corners.iter().map(|c| c.1).fold(f64::MIN, f64::max).min(y + h),
+            corners.iter().map(|c| c.0).fold(f64::MIN, f64::max).min(x + w),
+            100.0 - corners.iter().map(|c| c.1).fold(f64::MAX, f64::min).max(y),
+        ];
+        for (a, b) in seen.iter().zip(clipped) {
+            assert!((a - b).abs() <= 1.0, "zoom {zoom} pan {pan:?}: raster shows {seen:?}, the PDF {clipped:?}");
+        }
+        for (edge, middle, lo, hi) in [(edge_x, x + w / 2.0, clipped[0], clipped[2]), (edge_y, 100.0 - (y + h / 2.0), clipped[1], clipped[3])] {
+            match edge {
+                Some(e) if e > lo + 1.0 => assert!((e - middle).abs() <= 1.0, "zoom {zoom} pan {pan:?}: middle at {e} and {middle}"),
+                _ => assert!(
+                    middle <= lo + 1.0 || middle >= hi - 1.0,
+                    "zoom {zoom} pan {pan:?}: the PDF shows the middle at {middle}, the raster doesn't"
+                ),
+            }
+        }
+    }
+}
+
+/// A layout page may be 1 to 14 400 points; a PDF page is 3 to 14 400 with its bleed and marks. What one takes and
+/// the other doesn't is an error that says the size, not a crash or a file.
+#[test]
+fn a_page_the_pdf_cannot_hold_is_refused_with_its_size() {
+    use lcc_layout::{CreationKind, Document, Page, PageLayout, Size};
+    let pdf = |side: f32, crop_marks: bool| {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: side, h: side }));
+        doc.pages.push(PageLayout::default());
+        assert!(doc.validate().is_ok(), "the layout takes {side}");
+        let mut s = PrintSettings::default();
+        s.options.crop_marks = crop_marks;
+        to_pdf(&doc, &s, &Gradient, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true)
+    };
+    for (side, crop_marks, ok) in [(2.0, false, false), (3.0, false, true), (14_400.0, false, true), (14_400.0, true, false), (1.0, true, true)] {
+        match pdf(side, crop_marks) {
+            Ok(_) => assert!(ok, "{side} {crop_marks}"),
+            Err(e) => {
+                let said = e.to_string();
+                assert!(!ok && said.contains("3-14400 pt"), "{side} {crop_marks}: {said}");
+            }
+        }
+    }
+}
+
+fn one_cell(cell: lcc_layout::Cell) -> lcc_layout::Document {
+    use lcc_layout::{CreationKind, Document, Page, PageLayout, Size};
+    let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 100.0, h: 100.0 }));
+    doc.pages.push(PageLayout { cells: vec![cell], guides: Vec::new() });
+    doc
+}
+
+fn photo_cell() -> lcc_layout::Cell {
+    let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(10.0, 10.0, 80.0, 80.0));
+    if let Some(p) = cell.as_photo_mut() {
+        p.photo = Some("x".into());
+    }
+    cell
+}
+
+fn pdf_bytes(doc: &lcc_layout::Document, s: &PrintSettings, photos: &dyn PhotoSource) -> (Vec<u8>, Vec<String>) {
+    let out = to_pdf(doc, s, photos, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+    (out.files.into_iter().next().unwrap(), out.warnings)
+}
+
+#[test]
+fn a_16_bit_print_says_which_photos_are_8_bit() {
+    let mut s = PrintSettings::default();
+    let doc = one_cell(photo_cell());
+    let said = |s: &PrintSettings, p: &dyn PhotoSource| pdf_bytes(&doc, s, p).1.iter().any(|w| w.contains("8-bit"));
+    assert!(!said(&s, &Gradient), "an 8-bit job says nothing");
+    s.job.color.bit16 = true;
+    assert!(said(&s, &Gradient));
+    assert!(!said(&s, &Deep));
+    assert_eq!(Deep.image16_size("x"), Some((6, 4)));
+    assert_eq!(Gradient.image16_size("x"), None);
+}
+
+#[test]
+fn photos_in_a_pdf_are_encoded_at_80_or_better() {
+    let doc = one_cell(photo_cell());
+    let at = |q: u8| {
+        let mut s = PrintSettings::default();
+        s.job.jpeg_quality = q;
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(&doc, &s, &Gradient).0).unwrap();
+        let images: Vec<Vec<u8>> =
+            pdf.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| s.dict.has(b"Width")).map(|s| s.content.clone()).collect();
+        assert_eq!(images.len(), 1);
+        images.into_iter().next().unwrap()
+    };
+    assert_eq!(at(10), at(80));
+    assert_eq!(at(79), at(80));
+    assert_ne!(at(81), at(80));
+}
+
+/// The fill and stroke opacities set anywhere in `o` (graphics states are written inside a page's resources).
+fn opacities(o: &lopdf::Object, out: &mut Vec<f32>) {
+    let dict = match o {
+        lopdf::Object::Dictionary(d) => d,
+        lopdf::Object::Stream(s) => &s.dict,
+        lopdf::Object::Array(a) => return a.iter().for_each(|o| opacities(o, out)),
+        _ => return,
+    };
+    for (k, v) in dict.iter() {
+        match (k.as_slice(), v.as_float()) {
+            (b"ca" | b"CA", Ok(a)) => out.push(a),
+            _ => opacities(v, out),
+        }
+    }
+}
+
+/// What is translucent in the preview is translucent in the PDF.
+#[test]
+fn translucent_colours_stay_translucent_in_a_pdf() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape, Stroke};
+    let graphic = |alpha: u8, stroke: bool| {
+        let colour = [200, 0, 0, alpha];
+        one_cell(Cell::graphic(
+            Rect::new(10.0, 10.0, 50.0, 50.0),
+            GraphicCell { shape: Shape::Rect, fill: (!stroke).then_some(colour), stroke: stroke.then_some(Stroke { width: 4.0, color: colour }) },
+        ))
+    };
+    let alphas = |doc: &lcc_layout::Document| {
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let mut found = Vec::new();
+        pdf.objects.values().for_each(|o| opacities(o, &mut found));
+        found
+    };
+    for stroke in [false, true] {
+        assert!(alphas(&graphic(255, stroke)).is_empty(), "stroke {stroke}");
+        assert!(alphas(&graphic(51, stroke)).iter().any(|a| (a - 0.2).abs() < 0.01), "stroke {stroke}");
+    }
+    let mut background = one_cell(photo_cell());
+    background.page.background = [0, 0, 0, 51];
+    assert!(alphas(&background).iter().any(|a| (a - 0.2).abs() < 0.01));
+}
+
+#[test]
+fn bleed_has_its_box_and_the_background_fills_it() {
+    let mut doc = one_cell(photo_cell());
+    doc.page.background = [0, 0, 0, 255];
+    for bleed in [0.0f32, 9.0] {
+        doc.page.bleed = bleed;
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(&doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let page = pdf.get_object(*pdf.get_pages().get(&1).unwrap()).unwrap().as_dict().unwrap().clone();
+        let rect = |k: &[u8]| page.get(k).ok().map(|v| v.as_array().unwrap().iter().map(number).collect::<Vec<f64>>());
+        let side = 100.0 + 2.0 * f64::from(bleed);
+        assert_eq!(rect(b"MediaBox"), Some(vec![0.0, 0.0, side, side]));
+        assert_eq!(rect(b"BleedBox"), (bleed > 0.0).then(|| vec![0.0, 0.0, side, side]), "bleed {bleed}");
+        assert!(filled_rects(&pdf, 1).iter().any(|&(w, h)| (w - side).abs() < 0.01 && (h - side).abs() < 0.01), "bleed {bleed}");
+    }
+}
+
+#[test]
+fn a_16_bit_photo_is_scaled_by_averaging() {
+    use crate::output::downscale16;
+    use lcc_layout::render::Rgb16;
+    // 4 × 2, each pixel's red its index times 10, green that plus 1, blue 65535
+    let px = |i: u16| [i * 10, i * 10 + 1, 65_535];
+    let src = Rgb16 { width: 4, height: 2, data: (0..8).flat_map(px).collect() };
+    let small = downscale16(&src, 2);
+    assert_eq!((small.width, small.height), (2, 1));
+    // pixels 0, 1, 4, 5 then 2, 3, 6, 7; a half rounds up
+    assert_eq!(small.data, [25, 26, 65_535, 45, 46, 65_535]);
+    let halves = Rgb16 { width: 2, height: 1, data: vec![0, 1, 2, 1, 2, 4] };
+    assert_eq!(downscale16(&halves, 1).data, [1, 2, 3]);
+    assert_eq!(downscale16(&src, 4), src, "at its own size");
+    assert_eq!(downscale16(&src, 5), src);
+    assert_eq!(downscale16(&src, 3).width, 3);
+}
+
+#[test]
+fn jpeg_pages_say_their_resolution_and_lie_on_white() {
+    let mut s = PrintSettings::default();
+    s.job.dpi = 150.0;
+    let doc = one_cell(photo_cell());
+    let out = to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap();
+    let jfif = out.files[0].windows(5).position(|w| w == b"JFIF\0").unwrap();
+    // version (2), units (1: per inch), x and y density
+    assert_eq!(&out.files[0][jfif + 7..jfif + 12], [1, 0, 150, 0, 150]);
+    let see_through = Rgba8::filled(1, 1, [0, 0, 0, 0]);
+    assert_eq!(crate::output::rgb_over_white(&see_through), [255, 255, 255]);
+    assert_eq!(crate::output::rgb_over_white(&Rgba8::filled(1, 1, [0, 100, 255, 128])), [127, 177, 255]);
+}
+
+/// A JPEG page is tagged with the printer profile as a whole, so what is around the photos is converted too.
+#[test]
+fn jpeg_page_colours_are_put_in_the_printer_profile() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape};
+    let colour = [0, 200, 0, 255];
+    let mut doc = one_cell(Cell::graphic(Rect::new(0.0, 0.0, 50.0, 100.0), GraphicCell { shape: Shape::Rect, fill: Some(colour), stroke: None }));
+    doc.page.background = colour;
+    let s = PrintSettings::default();
+    let icc = lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::AdobeRgb);
+    let converted = {
+        let job = crate::color::ColorJob::new(&s.job.color, Some(icc.clone())).unwrap();
+        let mut one = Rgba8::filled(1, 1, colour);
+        job.apply8(&mut one);
+        one.data[0]
+    };
+    assert!(converted[0] > 60, "the profile moves this colour: {converted:?}");
+    // the picture itself, past the headers (which differ by the embedded profile)
+    let scan = |doc: &lcc_layout::Document, icc: Option<&[u8]>| {
+        let out = crate::output::to_jpeg_icc(doc, &s, &Gradient, &ShapedText::new(), icc, &mut |_, _| true).unwrap();
+        let sos = out.files[0].windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        out.files[0][sos..].to_vec()
+    };
+    let mut by_hand = doc.clone();
+    by_hand.page.background = converted;
+    by_hand.pages[0] =
+        one_cell(Cell::graphic(Rect::new(0.0, 0.0, 50.0, 100.0), GraphicCell { shape: Shape::Rect, fill: Some(converted), stroke: None }))
+            .pages
+            .remove(0);
+    assert_ne!(scan(&doc, None), scan(&by_hand, None));
+    assert_eq!(scan(&doc, Some(&icc)), scan(&by_hand, None));
+}
+
+/// The same in a PDF: page colours are written as values of the printer profile, like the photos' samples.
+#[test]
+fn pdf_page_colours_are_put_in_the_printer_profile() {
+    let s = PrintSettings::default();
+    let icc = lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::AdobeRgb);
+    let colour = [0, 200, 0, 255];
+    let converted = {
+        let job = crate::color::ColorJob::new(&s.job.color, Some(icc.clone())).unwrap();
+        let mut one = Rgba8::filled(1, 1, colour);
+        job.apply8(&mut one);
+        one.data[0]
+    };
+    let mut doc = one_cell(photo_cell());
+    doc.page.background = colour;
+    let mut by_hand = doc.clone();
+    by_hand.page.background = converted;
+    let drawn = |doc: &lcc_layout::Document, profile: Option<&[u8]>| {
+        let opt = crate::output::PdfOptions { photo_profile: profile.map(|p| std::sync::Arc::new(p.to_vec())), ..Default::default() };
+        let out = crate::output::to_pdf(doc, &s, &Gradient, &ShapedText::new(), &opt, &mut |_, _| true).unwrap();
+        page_content(&lopdf::Document::load_mem(&out.files[0]).unwrap()).0
+    };
+    assert_ne!(drawn(&doc, None), drawn(&by_hand, None));
+    assert_eq!(drawn(&doc, Some(&icc)), drawn(&by_hand, None));
+}
+
+#[test]
+fn papers_are_found_by_key_in_any_case_and_named_in_the_info_line() {
+    use crate::job::paper;
+    let a4 = paper("a4").unwrap();
+    assert_eq!(paper(" A4 ").unwrap().key, a4.key);
+    assert!(paper("").is_none() && paper("a44").is_none());
+
+    let mut s = PrintSettings::default();
+    s.page.size = a4.size;
+    let named = |s: &PrintSettings| s.info_line().split(" · ").next().unwrap().to_string();
+    assert_eq!(named(&s), a4.label);
+    // turned, and within half a point, it is still that paper
+    s.page.size = lcc_layout::Size { w: a4.size.h, h: a4.size.w };
+    assert_eq!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: a4.size.w + 0.4, h: a4.size.h - 0.4 };
+    assert_eq!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: a4.size.w + 0.6, h: a4.size.h };
+    assert_ne!(named(&s), a4.label);
+    s.page.size = lcc_layout::Size { w: 72.0, h: 144.0 };
+    assert_eq!(named(&s), "1.00 × 2.00 in");
+}
+
+/// A JPEG page is written at the job's quality, not the PDF photos' floor.
+#[test]
+fn jpeg_pages_follow_the_jobs_quality() {
+    let doc = one_cell(photo_cell());
+    let size = |q: u8| {
+        let mut s = PrintSettings::default();
+        s.job.jpeg_quality = q;
+        to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap().files[0].len()
+    };
+    assert!(size(20) < size(50) && size(50) < size(95));
+}
+
+/// What a PDF page draws besides ordinary photos: empty slots, ellipses, borders, zoomed pictures.
+#[test]
+fn a_pdf_draws_empty_slots_shapes_borders_and_zoom() {
+    use lcc_layout::{Cell, GraphicCell, Rect, Shape, Stroke};
+    let content = |doc: &lcc_layout::Document| {
+        let pdf = lopdf::Document::load_mem(&pdf_bytes(doc, &PrintSettings::default(), &Gradient).0).unwrap();
+        let ops = lopdf::content::Content::decode(&pdf.get_page_content(*pdf.get_pages().get(&1).unwrap())).unwrap().operations;
+        (pdf, ops)
+    };
+    let count = |ops: &[lopdf::content::Operation], name: &str| ops.iter().filter(|o| o.operator == name).count();
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+
+    // a cell with no photo is a grey slot
+    let (pdf, ops) = content(&one_cell(Cell::photo(Rect::new(10.0, 10.0, 80.0, 60.0))));
+    assert!(filled_rects(&pdf, 1).iter().any(|&(w, h)| near(w, 80.0) && near(h, 60.0)));
+    assert!(ops.iter().any(|o| o.operator == "g" && near(number(&o.operands[0]), 0.8)));
+
+    // an ellipse is curves, and its stroke lies inside its box
+    let ellipse = GraphicCell { shape: Shape::Ellipse, fill: None, stroke: Some(Stroke { width: 10.0, color: [0, 0, 0, 255] }) };
+    let (_, ops) = content(&one_cell(Cell::graphic(Rect::new(10.0, 10.0, 80.0, 80.0), ellipse)));
+    assert_eq!((count(&ops, "c"), count(&ops, "S"), count(&ops, "f")), (4, 1, 0));
+    let xs: Vec<f64> = ops.iter().filter(|o| o.operator == "c" || o.operator == "m").map(|o| number(&o.operands[o.operands.len() - 2])).collect();
+    let span = xs.iter().fold(f64::MIN, |a, &b| a.max(b)) - xs.iter().fold(f64::MAX, |a, &b| a.min(b));
+    assert!(near(span, 70.0), "{span}");
+
+    // a border wider than what shows of the photo is left off
+    for (width, drawn) in [(79.0, 1), (80.0, 0), (81.0, 0)] {
+        let mut cell = photo_cell();
+        if let Some(p) = cell.as_photo_mut() {
+            p.stroke = Some(Stroke { width, color: [0, 0, 0, 255] });
+            p.fit = lcc_layout::Fit::Fill;
+        }
+        assert_eq!(count(&content(&one_cell(cell)).1, "S"), drawn, "{width}");
+    }
+
+    // zoom grows the picture past its cell, which clips it
+    let drawn_width = |zoom: f32| {
+        let mut cell = photo_cell();
+        if let Some(p) = cell.as_photo_mut() {
+            p.zoom = zoom;
+        }
+        let (_, ops) = content(&one_cell(cell));
+        let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+        assert!(ops[..draw].iter().any(|o| o.operator == "W"));
+        number(&ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap().operands[0]).abs()
+    };
+    assert!(near(drawn_width(2.0), 2.0 * drawn_width(1.0)));
 }
