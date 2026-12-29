@@ -2191,7 +2191,7 @@
   "Fill cell": "填滿儲存格",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "根據 GPS 填寫空白的城市、州/省和國家（GeoNames 地名，離線）",
   "Fill in the dust, hairs and scratches the scanner's infrared pass shows, before the picture is converted (as the scanner's own infrared cleaning does)": "在轉換影像之前，填補掃描器紅外線通道顯示的灰塵、毛髮與刮痕（如同掃描器本身的紅外線清潔）",
-  "Fill text codes the same way in every module. Turning this on can change what saved text says.": "在所有模組中以相同方式填入文字代碼。開啟後，已儲存文字顯示的內容可能會改變。",
+  "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.": "在所有模組中以相同方式填入文字代碼。關閉時，已儲存的文字維持原樣；開啟後其內容可能改變。",
   "Fill the area past the photo from the photo itself, on this computer": "在本機上用照片本身填充照片之外的區域",
   "Fill the area past the photo with your generative fill service (Settings → Generative Fill)": "用你的生成式填充服務填充照片之外的區域（設定 → 生成式填充）",
   "Fill with": "填補方式",

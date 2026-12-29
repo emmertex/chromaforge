@@ -120,9 +120,9 @@ pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
 /// were made to agree keeps its old results until this is on. Returns whether it changed.
 pub fn text_codes_checkbox(ui: &mut Ui, id: &str, codes: &mut lcc_layout::tokens::TextCodes) -> bool {
     let mut on = codes.is_current();
-    let r = ui
-        .checkbox(&mut on, crate::i18n::tr("Consistent text codes"))
-        .on_hover_text(crate::i18n::tr("Fill text codes the same way in every module. Turning this on can change what saved text says."));
+    let r = ui.checkbox(&mut on, crate::i18n::tr("Consistent text codes")).on_hover_text(crate::i18n::tr(
+        "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.",
+    ));
     register(ui.ctx(), id, r.rect);
     if r.changed() {
         *codes = lcc_layout::tokens::TextCodes::of(on);

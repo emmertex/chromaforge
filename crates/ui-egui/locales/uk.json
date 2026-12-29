@@ -2191,7 +2191,7 @@
   "Fill cell": "Заповнити комірку",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "Заповнити порожні поля «Місто», «Регіон» і «Країна» за GPS (назви місць GeoNames, офлайн)",
   "Fill in the dust, hairs and scratches the scanner's infrared pass shows, before the picture is converted (as the scanner's own infrared cleaning does)": "Заповнити пил, волосинки та подряпини, які показує інфрачервоний прохід сканера, до перетворення зображення (як власне інфрачервоне очищення сканера)",
-  "Fill text codes the same way in every module. Turning this on can change what saved text says.": "Підставляє значення текстових кодів однаково в усіх модулях. Після ввімкнення збережений текст може змінитися.",
+  "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.": "Заповнює текстові коди однаково в усіх модулях. Поки вимкнено, збережений текст читається як раніше; увімкнення може змінити його зміст.",
   "Fill the area past the photo from the photo itself, on this computer": "Заповнює область за фото з самого фото, на цьому комп'ютері",
   "Fill the area past the photo with your generative fill service (Settings → Generative Fill)": "Заповнює область за фото вашим сервісом генеративного заповнення (Налаштування → Генеративне заповнення)",
   "Fill with": "Заповнювати",

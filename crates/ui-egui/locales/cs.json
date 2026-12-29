@@ -2191,7 +2191,7 @@
   "Fill cell": "Vyplnit buňku",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "Doplnit prázdné město, kraj a zemi podle GPS (názvy míst GeoNames offline)",
   "Fill in the dust, hairs and scratches the scanner's infrared pass shows, before the picture is converted (as the scanner's own infrared cleaning does)": "Vyplnit prach, vlasy a škrábance, které ukazuje infračervený průchod skeneru, před převodem obrazu (jako to dělá infračervené čištění skeneru)",
-  "Fill text codes the same way in every module. Turning this on can change what saved text says.": "Vyplňuje textové kódy stejně ve všech modulech. Zapnutí může změnit, co říká uložený text.",
+  "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.": "Vyplňuje textové kódy stejně ve všech modulech. Dokud je volba vypnutá, uložený text se čte jako dřív; její zapnutí může změnit, co říká.",
   "Fill the area past the photo from the photo itself, on this computer": "Vyplní oblast za fotkou ze samotné fotky, na tomto počítači",
   "Fill the area past the photo with your generative fill service (Settings → Generative Fill)": "Vyplní oblast za fotkou vaší službou generativní výplně (Nastavení → Generativní výplň)",
   "Fill with": "Vyplnit pomocí",

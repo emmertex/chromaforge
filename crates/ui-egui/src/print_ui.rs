@@ -2641,7 +2641,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
             }
             CellKind::Graphic(g) => draw_graphic(&p, r, g, k),
             CellKind::Text(tc) => {
-                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
+                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n, doc.text_codes);
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
@@ -3501,6 +3501,48 @@ mod tests {
             assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), bytes, "{file}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A print template saved before text codes were numbered prints the codes it showed as typed as before, until the
+    /// switch is on.
+    #[test]
+    fn a_print_template_saved_before_prints_its_codes_as_typed() {
+        let dir = store_dir("lcc-print-old-codes");
+        let template = |name: &str, info: &str, codes: Option<u32>| {
+            let mut t = template_entry(name);
+            t["settings"]["options"]["photoInfo"] = json!(info);
+            t["settings"].as_object_mut().unwrap().remove("textCodes");
+            if let Some(n) = codes {
+                t["settings"]["textCodes"] = json!(n);
+            }
+            t
+        };
+        const WRITTEN: &str = "{city}|{serial}|{date:%B}|{ title }|{Title}";
+        let templates = [
+            template("Old", WRITTEN, None),
+            template("Typed", "{{city}}|{{serial}}|%B|{{ title }}|{Title}", Some(2)),
+            template("Switched", WRITTEN, Some(2)),
+        ];
+        std::fs::write(dir.join("print.json"), serde_json::to_vec(&json!({"userTemplates": templates})).unwrap()).unwrap();
+        let mut app = app_in(&dir);
+        let id = app.session.visible().first().copied().unwrap();
+        app.session.execute("photo.setMeta", &json!({"ids": [id.0], "city": "Paris", "title": "Dawn"})).unwrap();
+        app.session.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        // the template applied, kept as a saved print, and that print drawn
+        let mut draw = |name: &str| {
+            app.run("printui.template", json!({"name": name})).unwrap();
+            app.print.creation = None;
+            app.run("printui.saveCreation", json!({"name": format!("{name} print")})).unwrap();
+            let held = app.session.execute("creation.get", &json!({"id": app.print.creation.unwrap()})).unwrap();
+            let path = dir.join(format!("{name}.png"));
+            let params = json!({"document": held["document"], "ids": held["photos"], "path": path.to_string_lossy(), "dpi": 100});
+            app.session.execute("print.render", &params).unwrap();
+            std::fs::read(path).unwrap()
+        };
+        let typed = draw("Typed");
+        assert!(draw("Old") == typed, "a template saved before");
+        assert!(draw("Switched") != typed, "switched on");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

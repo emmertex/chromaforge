@@ -2191,7 +2191,7 @@
   "Fill cell": "Täytä solu",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "Täytä tyhjät Kaupunki, Osavaltio ja Maa GPS:stä (offline-paikannimet GeoNamesista)",
   "Fill in the dust, hairs and scratches the scanner's infrared pass shows, before the picture is converted (as the scanner's own infrared cleaning does)": "Täytä skannerin infrapunakuvan näyttämät pöly, hiukset ja naarmut ennen kuvan muunnosta (kuten skannerin oma infrapunapuhdistus)",
-  "Fill text codes the same way in every module. Turning this on can change what saved text says.": "Täyttää tekstikoodit samalla tavalla kaikissa moduuleissa. Käyttöönotto voi muuttaa sitä, mitä tallennettu teksti näyttää.",
+  "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.": "Täyttää tekstikoodit samalla tavalla kaikissa moduuleissa. Kun tämä on pois päältä, tallennettu teksti näkyy kuten ennenkin; päälle kytkeminen voi muuttaa sen sisältöä.",
   "Fill the area past the photo from the photo itself, on this computer": "Täyttää kuvan ulkopuolisen alueen kuvasta itsestään, tällä tietokoneella",
   "Fill the area past the photo with your generative fill service (Settings → Generative Fill)": "Täyttää kuvan ulkopuolisen alueen generatiivisen täytön palvelullasi (Asetukset → Generatiivinen täyttö)",
   "Fill with": "Täytä",

@@ -406,7 +406,7 @@ pub struct Document {
     /// web gallery's settings); its photos are the collection's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<serde_json::Value>,
-    /// The rules the photo values behind this layout's text codes are gathered by. Never stored here: what builds a
+    /// The rules this layout's text codes are filled by. Never stored here: what builds a
     /// layout from saved settings (a print's, a book's) sets theirs, and a layout read back as stored pages keeps the
     /// earlier rules.
     #[serde(skip, default = "TextCodes::earlier")]

@@ -1128,7 +1128,7 @@ mod tests {
             .cells
             .iter()
             .filter_map(|c| match &c.kind {
-                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1)),
+                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1, Default::default())),
                 _ => None,
             })
             .collect();

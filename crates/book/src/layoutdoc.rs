@@ -648,7 +648,7 @@ mod tests {
         let mut e = lcc_text::TextEngine::new();
         let opt = crate::render::Options { dpi: 36.0, bleed: true, text: false, ..crate::render::Options::default() };
         let direct = crate::render::render_page(book, r, &Solid, &mut e, &opt).unwrap().image;
-        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         let layer = lcc_layout::render::render_page(&doc.page, &doc.pages[index], &Solid, &PlaceholderText, &ro).unwrap().image;
         (direct, layer)
     }
@@ -708,7 +708,7 @@ mod tests {
         }
         let doc = to_layout(&b);
         let seen = Seen::default();
-        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Solid, &seen, &ro).unwrap();
         assert_eq!(*seen.0.borrow(), ["main"]);
     }

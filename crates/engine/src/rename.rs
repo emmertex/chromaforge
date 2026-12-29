@@ -2339,7 +2339,7 @@ pub(crate) mod tests {
             ("{custom}", "{custom}", "{custom}"),
             ("{text:Trip}", "{text:Trip}", ""),
         ] {
-            for place in [Place::Page, Place::Web, Place::Slide] {
+            for place in [Place::Page(TextCodes::CURRENT), Place::Web, Place::Slide] {
                 assert_eq!(expand_in(place, template, &info), read, "{place:?} {template}");
             }
             assert_eq!(expand_tokens_with(template, &p, 7, 1, &|_, _, _| None), name, "name {template}");
@@ -2348,7 +2348,7 @@ pub(crate) mod tests {
         for (template, page, web, slide) in
             [("{page}/{pages}", "2/3", "{page}/{pages}", "{page}/{pages}"), ("{sequence}/{total}", "{sequence}/{total}", "{sequence}/{total}", "7/9")]
         {
-            for (place, want) in [(Place::Page, page), (Place::Web, web), (Place::Slide, slide)] {
+            for (place, want) in [(Place::Page(TextCodes::CURRENT), page), (Place::Web, web), (Place::Slide, slide)] {
                 assert_eq!(expand_in(place, template, &info), want, "{place:?} {template}");
             }
         }

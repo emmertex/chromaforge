@@ -2191,7 +2191,7 @@
   "Fill cell": "Isi sel",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "Isi Kota, Provinsi, dan Negara yang kosong dari GPS (nama tempat GeoNames, offline)",
   "Fill in the dust, hairs and scratches the scanner's infrared pass shows, before the picture is converted (as the scanner's own infrared cleaning does)": "Isi debu, rambut, dan goresan yang ditunjukkan lintasan inframerah pemindai sebelum gambar dikonversi (seperti pembersihan inframerah pemindai sendiri)",
-  "Fill text codes the same way in every module. Turning this on can change what saved text says.": "Mengisi kode teks dengan cara yang sama di semua modul. Mengaktifkannya dapat mengubah isi teks yang tersimpan.",
+  "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.": "Mengisi kode teks dengan cara yang sama di setiap modul. Selama nonaktif, teks tersimpan terbaca seperti sebelumnya; mengaktifkannya dapat mengubah isinya.",
   "Fill the area past the photo from the photo itself, on this computer": "Mengisi area di luar foto dari foto itu sendiri, di komputer ini",
   "Fill the area past the photo with your generative fill service (Settings → Generative Fill)": "Mengisi area di luar foto dengan layanan isian generatif Anda (Pengaturan → Isian Generatif)",
   "Fill with": "Isi dengan",

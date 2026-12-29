@@ -50,13 +50,12 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Saved before
 
-- Web galleries, slideshows and their templates saved before the codes were made to agree keep what they said.
-- Books, saved prints and print templates saved before keep their `{keywords}`; a code of theirs that used to show as typed (`{city}`, `{ title }`, `{date:%B}`) now fills.
-- **Consistent text codes** switches it over: in **Book Settings**, the Print **Page** panel, the gallery's **Image Info** and the slideshow's **Overlays**. New ones start with it on.
-- In printed pages and books only `{keywords}` depends on it: off, it lists the photo's own keywords, including ones not marked for export.
+- Web galleries, slideshows, books, saved prints and print templates saved before the codes were made to agree keep what they said. So do the Print settings the app had kept from before.
+- In a book or print saved before, a code it did not have then stays as typed (`{city}`, `{serial}`, `{location}`, `{ title }` with spaces), `{date:%B}` writes `%B`, and `{keywords}` lists the photo's own keywords, including ones not marked for export.
+- **Consistent text codes** switches it over: in **Book Settings**, the Print **Page** panel, the gallery's **Image Info** and the slideshow's **Overlays**. New books, and prints made from a built-in print template or fresh settings, start with it on. A print made from settings saved before (the ones the app had kept, a print template, an opened saved print) keeps it off until you turn it on.
 
 <Aside type="note" title="Scripts">
-  Settings given to a command as `textCodes: 2` (current) or `1` (earlier). New settings without the number take the current rules.
+  Settings given to a command as `textCodes: 2` (current) or `1` (earlier). A new creation's `settings` given without the number take the current rules; settings inside a `document` without it are read as saved before.
 
-  A `document` given without settings (`print.render`, `creation.save`) has no number: its `{keywords}` is filled the earlier way.
+  A layout without settings has no number and is filled the earlier way, as for a print saved before: a `document` of pages and cells given to `print.render` or `creation.save`, or a layout template filled by `template`. A document carrying a book follows the book, and the built-in print templates take the current rules.
 </Aside>

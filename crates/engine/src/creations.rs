@@ -998,7 +998,8 @@ fn render_counted(
         .iter()
         .zip(counts)
         .map(|(p, &(page, pages))| {
-            render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, ..*opt }).map_err(|e| failed(e.to_string()))
+            render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, text_codes: doc.text_codes, ..*opt })
+                .map_err(|e| failed(e.to_string()))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     // (the claim goes with the page bitmaps, which the caller still holds)
@@ -1080,8 +1081,13 @@ fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) ->
     let doc = if let Some(d) = p.get("document") {
         let text = serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?;
         let mut doc = Document::from_json(&text).map_err(|e| bad(c, e.to_string()))?;
-        // a book's layout carries the book, whose rules its codes follow
-        if let Some(codes) = lcc_book::layoutdoc::carried_text_codes(&doc) {
+        // a book's layout carries the book, whose rules its codes follow; a print's settings say theirs, also when
+        // the script gives its own pages beside them
+        let of_print = || {
+            let settings = doc.settings.as_ref().filter(|_| doc.kind == CreationKind::Print)?;
+            serde_json::from_value::<TextCodes>(settings.get("textCodes")?.clone()).ok()
+        };
+        if let Some(codes) = lcc_book::layoutdoc::carried_text_codes(&doc).or_else(of_print) {
             doc.text_codes = codes;
         }
         doc
@@ -2556,6 +2562,76 @@ mod tests {
     /// A machine with plenty of memory and a ledger of its own.
     fn roomy() -> JobBudget {
         JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory { total: Some(64 << 30), ..Default::default() }, override_bytes: None }
+    }
+
+    /// A print or a book saved before text codes were numbered draws the codes it showed as typed as before, until its
+    /// switch is on. Compared as pictures with the same text written out in escaped braces.
+    #[test]
+    fn a_print_or_book_saved_before_draws_its_codes_as_typed_until_switched() {
+        const WRITTEN: &str = "{city}|{serial}|{date:%B}|{ title }|{Title}";
+        const AS_TYPED: &str = "{{city}}|{{serial}}|%B|{{ title }}|{Title}";
+        let mut s = Session::with_demo();
+        let id = s.visible().first().copied().unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "city": "Paris", "title": "Dawn"})).unwrap();
+        fn draw(s: &mut Session, doc: Value, ids: &[u64]) -> Vec<[u8; 4]> {
+            let doc = document_from(s, "print.render", &json!({"document": doc, "ids": ids}), None).unwrap();
+            let opt = RenderOptions { dpi: 100.0, ..RenderOptions::default() };
+            render_document(s, &doc, &opt, &roomy()).unwrap().0.remove(0).image.data
+        }
+        // a saved print: its settings, with or without the rules number
+        let print = |info: &str, codes: Option<u32>| {
+            let mut settings = serde_json::to_value(lcc_print::PrintSettings::default()).unwrap();
+            settings["options"]["photoInfo"] = json!(info);
+            settings.as_object_mut().unwrap().remove("textCodes");
+            if let Some(n) = codes {
+                settings["textCodes"] = json!(n);
+            }
+            let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 612.0, h: 792.0 }));
+            doc.settings = Some(settings);
+            serde_json::to_value(&doc).unwrap()
+        };
+        let typed = draw(&mut s, print(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, print(WRITTEN, None), &[id.0]) == typed, "a print saved before");
+        assert!(draw(&mut s, print(WRITTEN, Some(2)), &[id.0]) != typed, "switched on");
+
+        // a print's own pages given beside its settings are filled under the settings' rules
+        let pages = |text: &str, codes: Option<u32>| {
+            let mut doc = print(text, codes);
+            let mut own = Document::new(CreationKind::Print, Page::new(Size { w: 612.0, h: 792.0 }));
+            let rect = lcc_layout::Rect::new(36.0, 36.0, 540.0, 72.0);
+            let cell = lcc_layout::Cell::text(rect, text, lcc_layout::TextStyle { size: 18.0, ..Default::default() });
+            own.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+            doc["pages"] = serde_json::to_value(&own.pages).unwrap();
+            doc
+        };
+        let typed = draw(&mut s, pages(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, pages(WRITTEN, None), &[id.0]) == typed, "own pages, settings saved before");
+        assert!(draw(&mut s, pages(WRITTEN, Some(2)), &[id.0]) != typed, "own pages, switched on");
+
+        // a saved book: the layout it is kept as, which carries the book
+        let book = |text: &str, codes: Option<u32>| {
+            let mut book = lcc_book::Book::default();
+            book.settings.cover = lcc_book::CoverType::None;
+            book.settings.size = lcc_book::BookSize::SmallSquare;
+            let mut page = lcc_book::templates::page("1-caption").unwrap();
+            for cell in &mut page.cells {
+                match &mut cell.content {
+                    lcc_book::CellContent::Photo { photo, .. } => *photo = Some(id.0.to_string()),
+                    lcc_book::CellContent::Text { text: t, .. } => *t = text.into(),
+                }
+            }
+            book.pages.push(page);
+            let mut value = serde_json::to_value(&book).unwrap();
+            value.as_object_mut().unwrap().remove("textCodes");
+            if let Some(n) = codes {
+                value["textCodes"] = json!(n);
+            }
+            let book = lcc_book::Book::from_json(&value.to_string()).unwrap();
+            serde_json::to_value(lcc_book::layoutdoc::to_layout(&book)).unwrap()
+        };
+        let typed = draw(&mut s, book(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, book(WRITTEN, None), &[id.0]) == typed, "a book saved before");
+        assert!(draw(&mut s, book(WRITTEN, Some(2)), &[id.0]) != typed, "switched on");
     }
 
     /// A one-inch-square page at 100 dpi (10,000 page pixels) with one photo filling it.
