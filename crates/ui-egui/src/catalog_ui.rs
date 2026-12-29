@@ -384,6 +384,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut dlg) = app.catalog_ui.dialog.clone() else { return };
     let welcoming = matches!(dlg, CatalogDialog::Welcome { .. });
     let top_before = crate::widgets::top_modal(ctx);
+    // Esc with a dropdown open in the window closes the list only: claimed before the window is drawn,
+    // since the popup is gone once it has handled the key
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && egui::Popup::is_any_open(ctx) {
+        crate::widgets::take_escape(ctx);
+    }
 
     if welcoming && app.ui.dialog.is_some() {
         return;
@@ -485,7 +490,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 
     // a question in front (tasks still running) takes the keys: the window stays behind it until it's answered
-    if !welcoming && app.quit_prompt.is_none() && crate::widgets::esc_for(own_layer, top_before) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !welcoming
+        && app.quit_prompt.is_none()
+        && !crate::widgets::escape_taken(ctx)
+        && crate::widgets::esc_for(own_layer, top_before)
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         close = true;
     }
     if close {

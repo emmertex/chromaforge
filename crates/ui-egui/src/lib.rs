@@ -1438,6 +1438,8 @@ pub struct LccApp {
     /// Takes a click away from an open popup, or from a text field onto a photo, out of the events, so it only
     /// dismisses what was open (`popup_guard`).
     pub(crate) popup_shield: popup_guard::Shield,
+    /// The key that closed a dropdown and is still held: its repeats are dropped (`popup_typeahead`).
+    popup_held: Option<egui::Key>,
     /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
     touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
@@ -2015,6 +2017,7 @@ impl LccApp {
             pointer_repair: pointer_repair::PointerRepair::default(),
             touch_cancel: pointer_repair::TouchCancel::default(),
             popup_shield: popup_guard::Shield::default(),
+            popup_held: None,
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -3452,6 +3455,7 @@ impl LccApp {
 
     fn logic_frame(&mut self, ctx: &egui::Context) {
         popup_typeahead::navigate(ctx);
+        self.popup_held = popup_typeahead::held_key(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
@@ -4260,6 +4264,7 @@ impl LccApp {
         self.pointer_repair.repair(raw, synthetic_pointer);
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
+        popup_typeahead::drop_held(raw, &mut self.popup_held);
         modern::after_input(self, raw);
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
@@ -4537,7 +4542,7 @@ impl LccApp {
         self.layout(ui);
         popup_guard::end(self, &ctx);
         self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
-        popup_typeahead::settle(ui.ctx());
+        popup_typeahead::settle(ui.ctx(), keyboard::modal_open(self));
         focus_ring::paint(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
