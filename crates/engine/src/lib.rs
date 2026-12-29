@@ -57,6 +57,7 @@ pub mod doc_path;
 pub mod duplicates;
 pub mod dust_map;
 pub mod email;
+pub mod embedded_sync;
 pub mod enhance;
 mod errors;
 pub mod expand;
@@ -519,6 +520,10 @@ pub struct Session {
     pub(crate) appearance: identity::Appearance,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
+    /// Which metadata categories go into image files, and whether pending changes are written when quitting ([`embedded_sync`]).
+    pub embedded: embedded_sync::EmbeddedPrefs,
+    /// The image-file metadata job waiting for its pump; dropped when another library opens.
+    pub embedded_run: embedded_sync::Run,
     /// A catalog read off the interface's thread ([`library::load_catalog`]) waiting for the
     /// next [`Session::open_library`] of its folder, which takes it instead of reading it again.
     pub(crate) staged_catalog: Option<library::LoadedCatalog>,
@@ -1036,6 +1041,8 @@ impl Session {
             appearance: Default::default(),
             stems: Default::default(),
             folder_metadata: None,
+            embedded: Default::default(),
+            embedded_run: Default::default(),
             staged_catalog: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -3259,6 +3266,9 @@ mod tests_dng_validate;
 mod tests_edit_in;
 #[cfg(test)]
 mod tests_edit_roundtrip;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_embedded_sync;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_enhance;

@@ -9,6 +9,19 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
 
 ## Current boundaries
 
+* What exists, as control commands only (no menu, no window): `photo.checkEmbeddedMetadata` reads the header of
+  JPEG originals (Exif, IPTC and XMP as an import reads them, sidecars ignored) and compares ten categories with the
+  catalog: rating, label, pick, title, caption, keywords, named face regions, creator, copyright and GPS, deletions
+  included. `photo.embeddedMetadataStatus`, `library.filterEmbeddedMetadata` and
+  `library.embeddedMetadataPreferences` report, show and configure it (`docs/control-protocol.md`). Nothing writes an
+  image file yet, nothing copies metadata in either direction through these commands, and there is no pending queue
+  to flush.
+* The baseline is in the catalog: `Photo.embedded` (`EmbeddedStamp`, journaled by `Op::SetEmbeddedStamp`, catalog
+  format 30) holds, per category, a print of each side from the last time both agreed, and of the file as last read.
+  Each side is compared only with its own baseline, so the states are in sync, catalog newer, file newer, conflict
+  and unknown (a difference with no baseline); unsupported (not a JPEG original of the catalog, or extended XMP),
+  missing and unreadable are states of their own. File dates are never used. Because the baseline is journaled with
+  the photo, a restored backup can't leave a baseline that is newer than the catalog it describes.
 * The existing `XmpStamp`, `XmpStatus`, auto-write and conflict handling track **sidecars**, not embedded file
   metadata. Read Metadata from File gives a sidecar precedence when one exists. Neither should be relabeled as an
   embedded-file sync state.

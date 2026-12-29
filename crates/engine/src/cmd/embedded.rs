@@ -1,0 +1,202 @@
+//! Commands for the metadata inside image files (issue #2258): check it against the catalog, report and show the
+//! photos by how they stand, and the preferences. The work is [`crate::embedded_sync`]'s.
+
+use lcc_catalog::{EmbeddedProblem, EmbeddedState, Photo, PhotoId};
+use serde_json::{Value, json};
+
+use super::{CommandSpec, always, bad, bool_opt, cmd, only_keys, save_prefs_or_restore, str_req};
+use crate::embedded_sync::{MAX_ROWS, Mode, count, counts_json, targets};
+use crate::{Result, Session};
+
+/// Image files are read by the desktop app only.
+fn native(_: &Session) -> std::result::Result<(), String> {
+    if cfg!(target_arch = "wasm32") { Err("needs the desktop app".into()) } else { Ok(()) }
+}
+
+/// Why the last read or write of the photo's own file was refused. A stamp carried by a photo that takes no part
+/// says nothing of it: a virtual copy starts with its master's, and a photo keeps its own when it is deleted.
+fn own_problem(photo: &Photo) -> Option<EmbeddedProblem> {
+    if photo.embedded_unsupported().is_some() {
+        return None;
+    }
+    photo.embedded.as_ref().and_then(|stamp| stamp.problem)
+}
+
+/// `photo.embeddedMetadataStatus`: how each photo stands by its stamp. No file is read.
+fn status(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "photo.embeddedMetadataStatus";
+    only_keys(p, C, &["ids", "id", "scope"])?;
+    let ids = targets(s, C, p)?;
+    let mask = s.embedded.mask();
+    let mut counts = [0usize; 8];
+    let mut photos = Vec::new();
+    let (mut pending, mut truncated) = (0usize, false);
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(photo) = s.catalog.photo(id) else { continue };
+        let state = s.catalog.embedded_state(photo, mask);
+        let waits = s.catalog.embedded_pending(photo, mask);
+        count(&mut counts, state);
+        if waits {
+            pending = pending.saturating_add(1);
+        }
+        if photos.len() >= MAX_ROWS {
+            truncated = true;
+            continue;
+        }
+        let mut row = serde_json::Map::new();
+        row.insert("id".into(), json!(id.0));
+        row.insert("state".into(), json!(state.key()));
+        row.insert("pending".into(), json!(waits));
+        if let Some(problem) = own_problem(photo) {
+            row.insert("problem".into(), json!(problem.key()));
+        }
+        photos.push(Value::Object(row));
+    }
+    Ok(json!({"photos": photos, "counts": counts_json(&counts), "pending": pending, "truncated": truncated}))
+}
+
+/// What `library.filterEmbeddedMetadata` shows.
+#[derive(Clone, Copy)]
+enum Shown {
+    /// The photos in this state.
+    State(EmbeddedState),
+    /// One side changed, both did, or they differ with no baseline to say which.
+    Mismatch,
+    /// A catalog change waits to be written.
+    Pending,
+    /// The last read or write of the photo's own file was refused.
+    Problem,
+}
+
+/// `library.filterEmbeddedMetadata`: shows the catalog photos that stand one way, by their stamps.
+fn filter(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.filterEmbeddedMetadata";
+    only_keys(p, C, &["state"])?;
+    let shown = match str_req(p, "state", C)? {
+        "inSync" => Shown::State(EmbeddedState::InSync),
+        "catalogNewer" => Shown::State(EmbeddedState::CatalogNewer),
+        "fileNewer" => Shown::State(EmbeddedState::FileNewer),
+        "conflict" => Shown::State(EmbeddedState::Conflict),
+        "unknown" => Shown::State(EmbeddedState::Unknown),
+        "unsupported" => Shown::State(EmbeddedState::Unsupported),
+        "missing" => Shown::State(EmbeddedState::Missing),
+        "unreadable" => Shown::State(EmbeddedState::Unreadable),
+        "mismatch" => Shown::Mismatch,
+        "pending" => Shown::Pending,
+        "problem" => Shown::Problem,
+        other => {
+            return Err(bad(
+                C,
+                format!(
+                    "unknown state `{other}` (catalogNewer|fileNewer|conflict|unknown|mismatch|pending|problem|inSync|unsupported|missing|unreadable)"
+                ),
+            ));
+        }
+    };
+    let mask = s.embedded.mask();
+    let ids: Vec<PhotoId> = s
+        .catalog
+        .photos()
+        .filter(|photo| photo.in_library())
+        .filter(|photo| match shown {
+            Shown::State(state) => s.catalog.embedded_state(photo, mask) == state,
+            Shown::Mismatch => match s.catalog.embedded_state(photo, mask) {
+                EmbeddedState::CatalogNewer | EmbeddedState::FileNewer | EmbeddedState::Conflict => true,
+                // (a photo never checked is unknown too, and is no mismatch anyone has seen)
+                EmbeddedState::Unknown => photo.embedded.is_some(),
+                _ => false,
+            },
+            Shown::Pending => s.catalog.embedded_pending(photo, mask),
+            Shown::Problem => own_problem(photo).is_some(),
+        })
+        .map(|photo| photo.id)
+        .collect();
+    let n = ids.len();
+    // (a fixed list, as Find Similar's: an empty one shows no photos, not all of them)
+    s.show_only(ids);
+    Ok(json!({"photos": n}))
+}
+
+/// `library.embeddedMetadataPreferences`: reads the preferences, after setting the ones the call names.
+fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.embeddedMetadataPreferences";
+    only_keys(p, C, &["writeOnClose", "rating", "label", "pick", "title", "caption", "keywords", "people", "creator", "copyright", "gps"])?;
+    let before = s.embedded;
+    let mut next = before;
+    for (key, on) in [
+        ("writeOnClose", &mut next.write_on_close),
+        ("rating", &mut next.rating),
+        ("label", &mut next.label),
+        ("pick", &mut next.pick),
+        ("title", &mut next.title),
+        ("caption", &mut next.caption),
+        ("keywords", &mut next.keywords),
+        ("people", &mut next.people),
+        ("creator", &mut next.creator),
+        ("copyright", &mut next.copyright),
+        ("gps", &mut next.gps),
+    ] {
+        if let Some(value) = bool_opt(p, key, C)? {
+            *on = value;
+        }
+    }
+    s.embedded = next;
+    if p.as_object().is_some_and(|o| !o.is_empty()) {
+        save_prefs_or_restore(s, |s| &mut s.embedded, before)?;
+    }
+    Ok(serde_json::to_value(s.embedded).unwrap_or_default())
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "photo.checkEmbeddedMetadata",
+            "Check Metadata in Image Files",
+            [],
+            None,
+            "{ids? | scope?: selection|view|all | folder? | album?, background?: false}: reads the metadata inside each JPEG original (header only; sidecars are ignored), compares it with the catalog per category and records what it saw; changes no metadata and no file → {command, preview, total, done, cancelled, ids, counts: {inSync, catalogNewer, fileNewer, conflict, unknown, unsupported, missing, unreadable}, photos: [{id, state, changed: [category], why?, error?}], truncated}. Which side is newer comes from the recorded baseline, never from file dates; without one the state is unknown. Only JPEG is supported: other formats, virtual copies, browsed photos and previews that stand in for an original kept elsewhere are `unsupported` (`why`: format, virtualCopy, browsed, previewOnly, notAFile, deleted). With `background: true` → {started, total}, then photo.embeddedMetadataPump",
+            native,
+            |s, p| crate::embedded_sync::run(s, "photo.checkEmbeddedMetadata", Mode::Check, p)
+        ),
+        cmd!(
+            query "photo.embeddedMetadataStatus",
+            "Image File Metadata Status",
+            [],
+            None,
+            "{ids? | scope?: selection|view|all} → {photos: [{id, state, pending, problem?}], counts, pending, truncated}: the state as of the last check, read or write (no file is read now); the catalog's side is always current",
+            always,
+            status
+        ),
+        cmd!(
+            "library.filterEmbeddedMetadata",
+            "Show Photos by Image File Metadata Status",
+            [],
+            None,
+            "{state: catalogNewer|fileNewer|conflict|unknown|mismatch|pending|problem|inSync|unsupported|missing|unreadable}: shows the catalog photos in that state as of the last check (a fixed list: run it again after a check or a transfer) → {photos: n}",
+            always,
+            filter
+        ),
+        cmd!(
+            "library.embeddedMetadataPreferences",
+            "Image File Metadata Preferences",
+            [],
+            None,
+            "{writeOnClose?, rating?, label?, pick?, title?, caption?, keywords?, people?, creator?, copyright?, gps?: bool} → the preferences; which categories are compared with and written into image files, and whether pending changes are written when quitting",
+            always,
+            prefs
+        ),
+        cmd!(
+            query "photo.embeddedMetadataPump",
+            "Check, Read or Write Image File Metadata in the Background",
+            [],
+            None,
+            "{budgetMs?: 10} → {running: false} | {running: true, done, total} | {running: false, result}: advances a job started with `background: true` for about `budgetMs` (0–1000)",
+            always,
+            crate::embedded_sync::pump
+        ),
+    ]
+}

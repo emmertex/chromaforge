@@ -447,6 +447,8 @@ const FOLDER_STAMPS: &str = "folder-stamps.json";
 #[serde(default, rename_all = "camelCase")]
 struct PrefsFile {
     xmp: crate::sidecar::XmpPrefs,
+    /// Which metadata categories go into image files (`embeddedSync`; the library's own, never the app store's).
+    embedded_sync: crate::embedded_sync::EmbeddedPrefs,
     /// Parameters of the last export (for Export with Previous).
     #[serde(alias = "last_export")]
     last_export: Option<serde_json::Value>,
@@ -881,6 +883,7 @@ impl Session {
         }
         // Photo ids belong to one library; a folder's metadata job and denoise work must not carry into the next.
         self.folder_metadata = None;
+        self.embedded_run = Default::default();
         self.denoise.library_changed();
         self.media.denoise.clear();
         // what was learned about the old library's faces and ML embeddings is saved, and none of it carries over (photo ids are per library)
@@ -955,6 +958,7 @@ impl Session {
         // preferences
         let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
         self.xmp = prefs.xmp;
+        self.embedded = prefs.embedded_sync;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
@@ -1636,6 +1640,7 @@ impl Session {
     fn write_prefs_file(&mut self) -> Result<()> {
         let prefs = PrefsFile {
             xmp: self.xmp,
+            embedded_sync: self.embedded,
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),

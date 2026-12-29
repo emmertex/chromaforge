@@ -9,7 +9,20 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 ← {"id": 1, "ok": true, "result": {"changed": 1}}
 ```
 
-## Embedded JPEG XMP import (partial)
+## Metadata in image files (JPEG)
+
+Commands that set the catalog against the metadata inside the image files themselves, never against sidecars. Only JPEG originals of the catalog take part; every other photo is reported as `unsupported` with the reason in `why` (`format`, `virtualCopy`, `browsed`, `previewOnly`, `notAFile`, `deleted`).
+
+- **`photo.checkEmbeddedMetadata`** `{ids? | scope?: selection|view|all | folder? | album?, background?: false}`: reads each JPEG's header (Exif, IPTC and the XMP packet, as an import reads them), compares it with the catalog per category and records what it saw in the catalog. It changes no metadata and writes no file. Result: `{command, preview, total, done, cancelled, ids, counts, photos: [{id, state, changed: [category], why?, error?}], truncated}`; `photos` lists at most 500 photos, `counts` and `ids` cover them all. With `background: true` it returns `{started, total}` and `photo.embeddedMetadataPump {budgetMs?: 10}` does the work a few milliseconds per call (`{running: true, done, total}`, then `{running: false, result}`), with an `embeddedCheck` row in the activity stack that can be stopped. One such job runs at a time.
+- **`photo.embeddedMetadataStatus`** `{ids? | scope?}` → `{photos: [{id, state, pending, problem?}], counts, pending, truncated}`: the state as of the last check, with the catalog's side as it is now. No file is read.
+- **`library.filterEmbeddedMetadata`** `{state}` shows the catalog photos in one state (`catalogNewer`, `fileNewer`, `conflict`, `unknown`, `inSync`, `unsupported`, `missing`, `unreadable`), or `mismatch` (one side or both changed, or they differ with no baseline), `pending` (a catalog change that is not in the file) or `problem` (the last read of the photo's own file was refused; a photo that takes no part, such as a virtual copy of one, is not shown and reports no `problem`). The list is fixed: run it again after a check.
+- **`library.embeddedMetadataPreferences`** `{writeOnClose?, rating?, label?, pick?, title?, caption?, keywords?, people?, creator?, copyright?, gps?}` → the preferences, kept with the library. A category that is off is neither compared nor listed in `changed`. `pick` and `gps` are off by default. `writeOnClose` is stored for the writer, which does not exist yet.
+
+States: `inSync`, `catalogNewer`, `fileNewer`, `conflict` (both sides changed, or one category changed here and another in the file), `unknown`, `unsupported`, `missing` (the file is gone or offline) and `unreadable` (the header or its XMP packet can't be read). Which side is newer comes from the baseline recorded in the catalog (catalog format 30) the last time both sides agreed on a category, never from file dates: a difference found without a baseline is `unknown`, not a guess. A JPEG whose XMP continues in an extended packet is `unsupported`.
+
+Categories: `rating`, `label`, `pick`, `title`, `caption`, `keywords`, `people` (named face regions), `creator`, `copyright`, `gps`. A label name the catalog's label set does not know reads as no label.
+
+### Embedded JPEG XMP import (partial)
 
 `engine.execute` can first run `photo.previewEmbeddedJpegMetadata` with `{ "ids": [<photo id>], "onlyChanged": true }` to list catalog fields that an import would change. This is not a complete mismatch check: unstated fields are not compared and the newer side is unknown. Preview does not lock the file or the catalog, so they may change before import.
 
