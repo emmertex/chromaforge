@@ -704,22 +704,53 @@ pub(crate) fn stamp(secs: i64) -> String {
     crate::dates::civil(secs).replace('T', " ").replace(':', "")
 }
 
-/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none). Only the header
-/// is wanted, and the catalog in the file is skipped, not built: the file is read as a stream, so a snapshot of gigabytes
-/// is never held in memory by this step (the upgrade then reads the library whole). A plain file, never a link: `open_regular`.
+/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none).
+#[cfg(test)]
 fn snapshot_version(snapshot: &Path) -> u32 {
+    snapshot_header(snapshot).and_then(std::result::Result::ok).unwrap_or(0)
+}
+
+/// The version in the header of the v3 JSON snapshot, or why the header doesn't parse; `None` when there is no file that
+/// could be read. Only the header is wanted, and the catalog in the file is skipped, not built: the file is read as a
+/// stream, so a snapshot of gigabytes is never held in memory by this step (the upgrade then reads the library whole). A
+/// plain file, never a link: `open_regular`.
+fn snapshot_header(snapshot: &Path) -> Option<std::result::Result<u32, serde_json::Error>> {
     #[derive(Deserialize)]
     struct Header {
         #[serde(default)]
         version: u32,
     }
-    match crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)) {
-        Ok(Some(file)) => {
-            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-            // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
-            Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)).ok().map_or(0, |h| h.version)
-        }
-        _ => 0,
+    let file = crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)).ok().flatten()?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
+    match Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)) {
+        Ok(h) => Some(Ok(h.version)),
+        // (a read that failed says nothing about what the file holds: the open reports it)
+        Err(e) if e.is_io() => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Refuse a folder whose log starts past its first change and has no snapshot before it. A v3 log starts at 1 until its
+/// first snapshot is written, so this is the log of a library whose [`DB_FILE`] and [`SNAPSHOT`] are gone: replayed
+/// alone it would be migrated into a nearly empty library. A first line that doesn't read is left to the replay.
+fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+    if dir.join(SNAPSHOT).exists() {
+        return Ok(());
+    }
+    let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? else {
+        return Ok(());
+    };
+    let mut first = Vec::new();
+    std::io::BufReader::new(log).take(crate::journal::MAX_CHECKED_LINE as u64).read_until(b'\n', &mut first).map_err(ioe)?;
+    let record = std::str::from_utf8(&first).ok().and_then(|line| crate::journal::decode_record(line.trim_end()));
+    match record {
+        Some((seq, _)) if seq > 1 => Err(CatalogError::Corrupt(format!(
+            "{LOG} starts at change {seq}, but neither {DB_FILE} nor {SNAPSHOT} is here to hold the ones before it; \
+             put {DB_FILE} back, or restore the library from a backup"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -729,7 +760,15 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
         return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {f:?}")));
     }
     let _running = crate::progress::Running::start(MigrationKind::V3ToV4, dir.display().to_string());
-    let from = snapshot_version(&dir.join(SNAPSHOT));
+    // a snapshot whose header doesn't parse is refused here, as the open would refuse it (it may be a newer build's), so
+    // that an open that can't succeed copies nothing into the library
+    let from = match snapshot_header(&dir.join(SNAPSHOT)) {
+        Some(Ok(version)) => version,
+        Some(Err(e)) => {
+            return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")));
+        }
+        None => 0,
+    };
     // a library a newer build wrote is refused before anything is copied, as the open refuses it (journal.rs: "a newer
     // format is refused, untouched")
     if from > VERSION {
@@ -738,6 +777,7 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     if let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? {
         crate::journal::refuse_newer_records_in(std::io::BufReader::new(log))?;
     }
+    refuse_log_without_its_start(dir)?;
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
     let v3_files = names_to_keep(dir).map_err(ioe)?;

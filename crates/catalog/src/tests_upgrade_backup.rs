@@ -125,6 +125,38 @@ fn a_damaged_older_catalog_is_refused_before_anything_is_written() {
     }
 }
 
+/// A v3 snapshot whose header doesn't read can't be opened, so the failed open writes no copy into the library (and
+/// would write another at every try).
+#[test]
+fn a_v3_snapshot_that_does_not_read_is_refused_before_anything_is_copied() {
+    let s = Scratch::new("keep-v3-unread");
+    let snap = v3_library(&s);
+    for bad in [&snap[..snap.len() / 2], "{\"format\":\"lcc-catalog\",\"version\":\"3\"}", "", "not json"] {
+        std::fs::write(s.path().join(SNAPSHOT), bad).unwrap();
+        let e = open(s.path()).err().expect("refused");
+        assert!(matches!(e, CatalogError::Corrupt(_)), "{bad:?}: {e:?}");
+        assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "{bad:?}: nothing copied");
+        assert_eq!(std::fs::read_to_string(s.path().join(SNAPSHOT)).unwrap(), bad, "the snapshot is left as it was");
+    }
+}
+
+/// A log that starts past its first change, with no snapshot before it, is only the newest changes of a library whose
+/// store is gone: an empty library is not made of it.
+#[test]
+fn a_log_with_no_start_and_no_snapshot_is_refused_and_left_as_it_was() {
+    let s = Scratch::new("keep-v3-no-start");
+    let mut c = Catalog::new();
+    let p = photo(&mut c, 0);
+    let line = format!("{}\n", crate::journal::encode_record(7, &Op::AddPhoto { photo: Box::new(p) }));
+    std::fs::write(s.path().join(LOG), &line).unwrap();
+    let e = open(s.path()).err().expect("refused");
+    assert!(matches!(e, CatalogError::Corrupt(_)), "{e:?}");
+    assert!(e.to_string().contains(DB_FILE), "it names what is missing: {e}");
+    assert!(!s.path().join(DB_FILE).exists() && !s.path().join(SNAPSHOT).exists(), "nothing was made");
+    assert!(kept(s.path(), "before-v").is_empty(), "nothing copied");
+    assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), line);
+}
+
 /// `library::prepare_upgrade` upgrades off-thread with monotonic byte-level progress.
 #[test]
 fn an_older_store_is_bumped_with_progress_before_the_open() {

@@ -593,6 +593,27 @@ fn a_catalog_read_for_an_import_stops_at_a_gap_in_its_log() {
     assert_eq!(report.log_records_failed, 2, "the one that doesn't follow and the one after it: {report:?}");
 }
 
+/// A record a newer build wrote is an edit this version can't apply: the import counts it and what follows as left out,
+/// though nothing after it reads as a record either.
+#[test]
+fn a_catalog_read_for_an_import_counts_a_newer_versions_records_as_left_out() {
+    let s = base_library("close-import-newer", 8);
+    let (j, c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let seq = j.seq();
+    drop(j);
+    let newer = |seq: u64| {
+        let body = "{\"SetSomethingNew\":{\"id\":1}}";
+        format!("{{\"seq\":{seq},\"crc\":{},\"op\":{body}}}", crc32fast::hash(body.as_bytes()))
+    };
+    let log = [crate::journal::encode_record(seq + 1, &Op::SetRating { id, rating: 2 }), newer(seq + 2), newer(seq + 3)].map(|l| l + "\n").concat();
+    std::fs::write(s.path().join(LOG), log).unwrap();
+    let (other, report) = transfer::load_readonly_with_report(s.path()).unwrap();
+    assert_eq!(other.photo(id).unwrap().rating, 2, "the records before it are applied");
+    assert_eq!(report.log_records_failed, 2, "{report:?}");
+    assert!(report.any_loss());
+}
+
 // ---- the review's remaining cases
 
 /// The store file is not what the session loaded (replaced by an older copy, a restore or a sync tool): the close doesn't

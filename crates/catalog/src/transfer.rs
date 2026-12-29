@@ -88,6 +88,7 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
         if !photos.is_empty() {
             let mut a = a.clone();
             a.cover = a.cover.filter(|c| keep.contains(c));
+            a.photo_order.retain(|p| keep.contains(p));
             a.photos = photos;
             albums.insert(a.id, a);
         }
@@ -131,6 +132,11 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
         .collect();
     out.folder_records =
         cat.folder_records.iter().filter(|(k, _)| files.iter().any(|f| folder_within(f, k))).map(|(k, r)| (k.clone(), r.clone())).collect();
+    // a folder's custom order lists only what was exported, as a collection's does: the import counts every other id as
+    // left out
+    for r in out.folder_records.values_mut() {
+        r.photo_order.retain(|p| keep.contains(p));
+    }
     out.saved_locations = cat.saved_locations.clone();
     // the flat-field maps the exported photos use (History and Versions included); a reference photo left behind
     // is no link in the new catalog (its ids are only this catalog's)
@@ -165,6 +171,21 @@ fn unique_in_below(dir: &Path, name: &str, below: u32) -> Option<PathBuf> {
     crate::safe_file::first_free_numbered_below(stem, ext, 2, below, |n| !dir.join(n).exists()).map(|n| dir.join(n))
 }
 
+/// Give the staged copy `tmp` what the original has besides its bytes: its modification time, its extended attributes
+/// (Finder tags) and its permissions. The time goes first: a read-only mode would refuse it. A copy that can't have one
+/// of them is still a whole copy, so each failure is logged and the export goes on.
+fn keep_attributes(tmp: &Path, src: &Path) {
+    let timed = std::fs::metadata(src)
+        .and_then(|m| m.modified())
+        .and_then(|at| std::fs::File::options().write(true).open(tmp).and_then(|f| f.set_modified(at)));
+    if let Err(e) = timed {
+        log::warn!("export: the copy of {} keeps today's date ({e})", src.display());
+    }
+    if let Err(e) = crate::safe_file::keep_mode(tmp, src) {
+        log::warn!("export: {e}");
+    }
+}
+
 /// One file as it is in `dir` under a name no other file has: copied to a hidden temporary name, flushed, read back
 /// against the source ([`crate::upgrade_backup::copy_verified`], the one copy-and-verify of the catalog crate), and only
 /// then given its name (never over a file that is there, never half-written under it).
@@ -176,6 +197,7 @@ fn copy_durable(src: &Path, dir: &Path, name: &str, exact: bool) -> std::io::Res
     let _ = std::fs::remove_file(&tmp);
     let copied = (|| {
         crate::upgrade_backup::copy_verified(src, &tmp, None, &crate::upgrade_backup::CopyControl::NONE)?;
+        keep_attributes(&tmp, src);
         // (a name another file took meanwhile is tried again: the next free one)
         for _ in 0..16 {
             let dest = if exact {
@@ -422,8 +444,9 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         for line in lines.by_ref() {
             let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
                 // a bad line with no record after it is the torn end of an append the app never finished (the open drops it as
-                // torn, not as damage): nothing committed was left out. One with a record after it is damage.
-                if lines.clone().any(crate::journal::line_is_a_record) {
+                // torn, not as damage): nothing committed was left out. One with a record after it is damage. A record a newer
+                // version of the app wrote is a saved edit wherever it stands, so it and what follows count as left out too.
+                if crate::journal::line_is_newer(line) || lines.clone().any(crate::journal::line_is_a_record) {
                     report.log_records_failed += 1;
                 } else {
                     let _ = lines.by_ref().count();
@@ -1035,6 +1058,51 @@ mod k3_tests {
         c.apply(Op::AddAlbum { album: Album::new(id, name) }).unwrap();
         c.apply(Op::SetAlbumPhotos { id, photos: photos.to_vec() }).unwrap();
         id
+    }
+
+    /// A custom order lists only what was exported: an id left behind is counted as left out by the import.
+    #[test]
+    fn an_exported_part_of_a_custom_order_holds_only_the_exported_photos() {
+        let mut here = Catalog::new();
+        let ids: Vec<PhotoId> = ["a", "b", "c"].iter().map(|n| photo(&mut here, &format!("/shoot/{n}.jpg"))).collect();
+        let trip = album(&mut here, "Trip", &ids);
+        let order = vec![ids[2], ids[1], ids[0]];
+        here.apply(Op::SetAlbumPhotoOrder { id: trip, order: order.clone() }).unwrap();
+        let op = here.folder_photo_order_op("/shoot", order);
+        here.apply(op).unwrap();
+        let sub = subset(&here, &ExportOptions { photos: vec![ids[0], ids[2]], ..Default::default() });
+        assert_eq!(sub.album(trip).unwrap().photo_order, [ids[2], ids[0]]);
+        assert_eq!(sub.folder_record("/shoot").unwrap().photo_order, [ids[2], ids[0]]);
+        let mut empty = Catalog::new();
+        let (_, dropped) = plan_import(&empty, &sub).ops_counted(&mut empty, &sub, ConflictRule::Keep);
+        assert!(!dropped.any(), "nothing is left out: {dropped:?}");
+    }
+
+    /// An exported original is the file it was: its time and permissions, not only its bytes.
+    #[test]
+    fn an_exported_original_keeps_its_time_and_permissions() {
+        let s = Scratch::new("export-attributes");
+        let src = s.path().join("a.jpg");
+        std::fs::write(&src, b"jpeg bytes").unwrap();
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(at).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o440)).unwrap();
+        }
+        let mut here = Catalog::new();
+        let id = photo(&mut here, &src.to_string_lossy());
+        let rep =
+            export_catalog(&here, &ExportOptions { photos: vec![id], include_originals: true, include_previews: false }, s.path(), "Trip").unwrap();
+        assert_eq!(rep.originals_copied, 1, "{:?}", rep.originals_failed);
+        let copy = std::fs::metadata(s.path().join("Trip").join("Originals").join("a.jpg")).unwrap();
+        assert_eq!(copy.modified().unwrap(), at);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(copy.permissions().mode() & 0o777, 0o440);
+        }
     }
 
     // ---- #150: collections of one path

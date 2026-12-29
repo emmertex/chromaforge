@@ -1349,14 +1349,16 @@ fn a_preview_of_what_can_not_be_restored_is_refused_and_writes_nothing() {
     std::fs::create_dir_all(&empty).unwrap();
     assert!(restore::preview(&w.lib, &empty, None).is_err());
     assert!(restore::preview(&w.lib, &w.s.path().join("nowhere"), None).is_err());
+    assert_eq!(tree(&w.lib), before, "a refused preview wrote into the library");
     // a restore that stopped in the library: killed at the first operation after its record was written
     let stopped = (1..60)
         .map(|at| w.fresh_copy(&format!("rs-preview-stopped-{at}")).stop_at(at))
         .find(|x| rj::unfinished(&x.lib))
         .expect("a kill point that leaves a record");
+    let as_stopped = tree(&stopped.lib);
     let e = restore::preview(&stopped.lib, &stopped.backup, None).expect_err("an unfinished restore is dealt with first").to_string();
     assert!(e.contains("did not finish"), "{e}");
-    assert!(!before.is_empty());
+    assert_eq!(tree(&stopped.lib), as_stopped, "a refused preview wrote into the library");
 }
 
 #[test]

@@ -410,7 +410,7 @@ pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&
 /// (setuid/setgid/sticky are stripped). The attributes go FIRST: once `tmp` carries a read-only mode (0444, 0400) it
 /// can no longer be written, so a `setxattr` after the `chmod` fails for exactly the files whose owner made them
 /// read-only (and on Linux an ACL set after the `chmod` can rewrite the mode bits again).
-fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
     keep_xattrs(tmp, path);
     #[cfg(unix)]
     {

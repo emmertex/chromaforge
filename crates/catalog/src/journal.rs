@@ -397,6 +397,13 @@ pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
     std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
 }
 
+/// Whether a log line is a whole, checksummed record that a newer build wrote ([`Line::Newer`]): an edit this version
+/// can't apply, not a torn or damaged line.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn line_is_newer(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Newer(_)))
+}
+
 /// One log line, decoded.
 enum Line {
     Record(u64, Op),
