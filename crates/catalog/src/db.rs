@@ -229,6 +229,7 @@ impl<'a> Stored<'a> {
             index: _,
             smart_previews: _,
             publish_services: _,
+            missing_files: _,
         } = c;
         Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: Head::of(c) }
     }

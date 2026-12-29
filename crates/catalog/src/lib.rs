@@ -459,6 +459,21 @@ pub struct Catalog {
     /// does), for the Published Via rule: the names live in `publish.json`, which the catalog never reads.
     #[serde(skip)]
     publish_services: PublishServiceNames,
+    /// The library photos whose original file the engine last found gone (never saved; empty until it
+    /// lists them), for the `missing` filter and the Missing File rule: whether a file is there is the
+    /// engine's to check, the catalog never stats a path.
+    #[serde(skip)]
+    missing_files: MissingFileSet,
+}
+
+/// [`Catalog::set_missing_files`]'s photos. Compares equal whatever it holds, like [`SmartPreviewSet`].
+#[derive(Clone, Debug, Default)]
+struct MissingFileSet(Arc<std::collections::HashSet<PhotoId>>);
+
+impl PartialEq for MissingFileSet {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// [`Catalog::set_publish_services`]'s names. Compares equal whatever it holds, like [`SmartPreviewSet`].
@@ -960,6 +975,27 @@ impl Catalog {
     /// The name of publish service `id`, as last given to [`Catalog::set_publish_services`].
     pub fn publish_service_name(&self, id: &str) -> Option<&str> {
         self.publish_services.0.get(id).map(String::as_str)
+    }
+
+    /// Tell the catalog which library photos' original files are gone (the engine checks the files
+    /// and lists them: the catalog never reads files). Changes what the `missing` filter and the
+    /// Missing File rule match, so it counts as a change for what is keyed by [`Catalog::revision`]
+    /// (nothing is followed photo by photo, so tallies are counted again, as for
+    /// [`Catalog::set_smart_previews`]). A photo not listed counts as present: unknown is present,
+    /// as in the engine's availability cache.
+    pub fn set_missing_files(&mut self, ids: std::collections::HashSet<PhotoId>) {
+        if *self.missing_files.0 != ids {
+            self.missing_files = MissingFileSet(Arc::new(ids));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether `p`'s original file is among the photos last given to
+    /// [`Catalog::set_missing_files`], and `p` is one whose file can be gone at all: a library
+    /// photo (not deleted, not only browsed in Local) whose original is a file. The same scope the
+    /// engine's Missing Photos view checks.
+    pub fn is_missing_file(&self, p: &Photo) -> bool {
+        matches!(&p.source, Source::File { .. }) && p.in_library() && self.missing_files.0.contains(&p.id)
     }
 
     /// The name of a colour label: its custom name, else the colour (`Red`).

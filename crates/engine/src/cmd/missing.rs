@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use lcc_catalog::{Catalog, Op, Photo, PhotoId, Source};
+use lcc_catalog::{Catalog, Filter, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -49,6 +49,67 @@ pub fn missing(s: &Session) -> Vec<(PhotoId, String)> {
 /// not checked yet count as present until the background check finds them gone).
 pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: PhotoId) -> bool {
     !cfg!(target_arch = "wasm32") && cat.photo(id).and_then(|p| checked_path(p)).is_some_and(|f| avail.is_offline(f))
+}
+
+/// Whether `f` asks about missing files: the `missing` filter, a Missing File rule, or a
+/// `missing:`/`offline:` search token (the search box's way of asking).
+fn filter_asks_missing(f: &Filter) -> bool {
+    f.missing.is_some()
+        || f.rule_set.as_ref().is_some_and(|r| r.reads("missingFile"))
+        || f.text.to_lowercase().split_whitespace().any(|t| t.starts_with("missing:") || t.starts_with("offline:"))
+}
+
+impl Session {
+    /// Whether what this view shows asks about missing files: the filter bar's `missing` filter or
+    /// Missing File rules (its own, or of a smart collection it shows). Such a view is worked out
+    /// again when the background checks find a file gone or back, like the Missing Photos source.
+    pub(crate) fn missing_asked(&self) -> bool {
+        if filter_asks_missing(&self.filter) {
+            return true;
+        }
+        let smart_asks = |id: lcc_catalog::AlbumId| self.catalog.album(id).and_then(|a| a.smart.as_deref()).is_some_and(filter_asks_missing);
+        if let Some(members) = self.union() {
+            return members.iter().any(|m| matches!(m.source, crate::LibrarySource::Album(a) if smart_asks(a)));
+        }
+        matches!(self.source, crate::LibrarySource::Album(a) if smart_asks(a))
+    }
+
+    /// List the photos whose files are gone in the catalog ([`Catalog::set_missing_files`]), so the
+    /// `missing` filter and the Missing File rule answer in catalog queries (smart collections
+    /// included), not only in the views the session narrows itself. No-op when nothing asks (no
+    /// revision is spent), in the browser (no files), and when the list is already the catalog's.
+    /// In the app the list is what the availability sweep has found gone so far (unchecked files
+    /// count as present); elsewhere every in-scope file is checked now. Says whether the list
+    /// changed (a held view of missing photos is then let go: a file found back leaves it, and
+    /// one found gone joins it, neither waiting for an edit).
+    pub(crate) fn sync_missing_files(&mut self) -> bool {
+        if cfg!(target_arch = "wasm32") {
+            return false;
+        }
+        let anywhere = self.missing_asked()
+            || self
+                .catalog
+                .albums()
+                .filter(|a| a.is_smart())
+                .filter_map(|a| a.smart.as_deref())
+                .any(filter_asks_missing);
+        if !anywhere {
+            return false;
+        }
+        let avail = &self.media.availability;
+        let ids: HashSet<PhotoId> = if avail.is_background() {
+            self.catalog
+                .photos()
+                .filter(|p| checked_path(p).is_some_and(|f| avail.is_gone(f)))
+                .map(|p| p.id)
+                .collect()
+        } else {
+            self.catalog.photos().filter(|p| is_missing(&self.catalog, avail, p.id)).map(|p| p.id).collect()
+        };
+        let before = self.catalog.revision;
+        self.catalog.set_missing_files(ids);
+        self.catalog.revision != before
+    }
 }
 
 pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {

@@ -345,6 +345,8 @@ fn numeric(field: &str) -> bool {
 
 fn facets(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.facets";
+    // the `missing` filter and Missing File rules read the catalog's list of gone files
+    s.sync_missing_files();
     let fields: Vec<String> = match p.get("fields") {
         None | Some(Value::Null) => fields().into_iter().map(str::to_string).collect(),
         Some(Value::Array(a)) => {

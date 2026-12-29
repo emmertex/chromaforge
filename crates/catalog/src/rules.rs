@@ -175,6 +175,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ),
     ("sourceColorProfile", "Source Color Profile", Kind::Text),
     ("sameContent", "Same Content as Another Photo", Kind::Bool),
+    ("missingFile", "Missing File", Kind::Bool),
     // Date
     ("captureDate", "Capture Date", Kind::Date),
     ("importDate", "Import Date", Kind::Date),
@@ -299,6 +300,7 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "sourceColorMode",
             "sourceColorProfile",
             "sameContent",
+            "missingFile",
         ],
     ),
     ("Date", &["captureDate", "importDate", "editDate", "lastExported", "captureMonth", "captureDay"]),
@@ -1706,6 +1708,9 @@ impl Rule {
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
             "stacked" => yes(cat.stack_of(p.id).is_some()),
             "sameContent" => yes(cat.has_same_content(p)),
+            // the original file is gone, as the engine last listed it ([`Catalog::set_missing_files`]);
+            // a file not checked yet counts as present, a photo with no file never counts as missing
+            "missingFile" => yes(cat.is_missing_file(p)),
             // what the file's header says; a photo not read yet (or a file that says nothing) has no depth, and
             // matches no rule on the mode or the profile (Lightroom's own name for no profile is Untagged)
             "bitsPerChannel" => num_op(op, p.meta.source_colour.as_ref().filter(|c| c.bits > 0).map(|c| f64::from(c.bits)), value),
@@ -3064,6 +3069,62 @@ mod tests {
         for word in words {
             assert!(m(&p, word), "{word}");
         }
+    }
+
+    /// Missing File (issue #2713): a library photo whose file the engine last found gone, as
+    /// listed to the catalog. Unlisted counts as present, a photo with no file (demo, Local
+    /// browse, deleted) is never missing, `is no` is the opposite, and the list changing is a
+    /// revision the tallies recount from.
+    #[test]
+    fn missing_file_rules_follow_the_listed_gone_files() {
+        use crate::tally::AlbumTally;
+        use crate::{Album, AlbumId, Op};
+        let mut cat = Catalog::new();
+        let mut gone = photo(1);
+        gone.source = Source::File { path: "/pics/gone.jpg".into() };
+        let mut here = photo(2);
+        here.source = Source::File { path: "/pics/here.jpg".into() };
+        let mut local = photo(3);
+        local.source = Source::File { path: "/pics/local.jpg".into() };
+        local.local = true;
+        let demo = photo(4);
+        for p in [gone.clone(), here.clone(), local.clone(), demo.clone()] {
+            cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let yes = rs(json!({"rules": [{"field": "missingFile", "op": "is", "value": true}]}));
+        let no = rs(json!({"rules": [{"field": "missingFile", "op": "is", "value": false}]}));
+        assert!(yes.check(&cat).is_empty() && no.check(&cat).is_empty(), "a valid rule");
+        assert_eq!(field_group("missingFile"), Some("File"));
+        let ids = |r: &RuleSet| {
+            let mut v: Vec<u64> = cat.photos().filter(|p| r.matches(p, &cat)).map(|p| p.id.0).collect();
+            v.sort_unstable();
+            v
+        };
+        assert!(
+            ids(&yes).is_empty() && ids(&no) == vec![1, 2, 3, 4],
+            "nothing listed: all present, the Local and demo ones included (never missing)"
+        );
+        // the smart album of missing photos, counted before the list arrives
+        cat.apply(Op::AddAlbum {
+            album: Album {
+                smart: Some(Box::new(crate::Filter { rule_set: Some(yes.clone()), ..Default::default() })),
+                ..Album::new(AlbumId(5), "Gone")
+            },
+        })
+        .unwrap();
+        let mut tally = AlbumTally::of(&cat);
+        assert_eq!(tally.counts().get(&AlbumId(5)), Some(&0));
+        // the engine lists the gone file (and tries the Local and demo ones: out of scope)
+        cat.set_missing_files([gone.id, local.id, demo.id].into_iter().collect());
+        assert!(!tally.update(&cat), "a new list is not followed photo by photo: counted again");
+        tally = AlbumTally::of(&cat);
+        assert_eq!(ids(&yes), vec![1]);
+        assert_eq!(ids(&no), vec![2, 3, 4], "is no is the opposite, the Local and demo photos included");
+        assert_eq!(tally.counts().get(&AlbumId(5)), Some(&1), "the smart collection counts the missing photo");
+        assert_eq!(yes.describe(), "missing file is yes");
+        // the file comes back: the list empties and the album is empty again
+        cat.set_missing_files(Default::default());
+        assert!(ids(&yes).is_empty());
     }
 
     /// Yes/no fields read "Yes" / "No", and a value means the same to matching and to every

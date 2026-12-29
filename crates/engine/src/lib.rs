@@ -2728,6 +2728,13 @@ impl Session {
     /// Photos shown in the grid/filmstrip for the current source, filter and sort.
     pub fn visible(&mut self) -> &[PhotoId] {
         self.reconcile_view();
+        let missing_asked = self.missing_asked();
+        if missing_asked && !self.media.availability.is_background() && self.sync_missing_files() {
+            // checked one by one here (no background sweep, no `gone_generation` in the key below):
+            // refresh the catalog's list of gone files before the key is taken, so a file gone or
+            // found back since the last asking is asked about again, as `library.missing` sees it
+            self.base = None;
+        }
         let mut key = (
             self.catalog.revision,
             format!(
@@ -2759,7 +2766,7 @@ impl Session {
             String::new()
         };
         let view = format!("{}|{rules}", key.1);
-        if self.source == LibrarySource::Missing && self.media.availability.is_background() {
+        if (self.source == LibrarySource::Missing || missing_asked) && self.media.availability.is_background() {
             // the view fills in as the background checks find files gone (a file found there at
             // its first check changes nothing it shows)
             key.1.push_str(&format!("|{}", self.media.availability.gone_generation()));
@@ -2774,6 +2781,12 @@ impl Session {
             // Use this same value to evaluate relative rules and stamp the result.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lcc_catalog::rules::set_now(Some(now.clone()));
+            // the `missing` filter and Missing File rules read the catalog's list of gone files:
+            // refresh it from the availability checks before asking (a changed list spends a
+            // revision, so nothing is followed from the view before it, and a held view is let go)
+            if missing_asked && self.sync_missing_files() {
+                self.base = None;
+            }
             let f = self.shown_filter(&self.filter);
             let union = self.union().is_some();
             // A held view keeps the photos it shows that stopped matching what is asked of them (a smart album's
@@ -2963,19 +2976,34 @@ impl Session {
     /// The view's photos counted by culling mark (picks, rejects, stars, colour labels): its source and
     /// filters without the stars / flags / labels filter itself (`library.tally`, the filter bar's counts).
     pub fn tally(&self) -> lcc_catalog::Tally {
-        self.catalog.tally(&self.shown_filter(&self.filter.without_quick()))
+        let mut f = self.shown_filter(&self.filter.without_quick());
+        // tallying takes `&self`, so the catalog's missing list can't be refreshed here: the
+        // `missing` filter is asked of the availability checks themselves instead (as the
+        // Missing Photos source is narrowed in `people_filter`)
+        if let Some(want) = f.missing {
+            f.missing = None;
+            let (cat, avail) = (&self.catalog, &self.media.availability);
+            let mut ids = cat.query(&f, &lcc_catalog::Sort::default());
+            ids.retain(|id| want == cmd::missing::is_missing(cat, avail, *id));
+            f.only_none = ids.is_empty();
+            f.only = ids;
+        }
+        self.catalog.tally(&f)
     }
 
     /// What the People view counts faces among (issue #1131): the view's source (a folder, a collection,
-    /// Missing Photos…) and the filter bar, without its own person picks. Missing Photos, which a filter
-    /// can't say, becomes the list of photos found missing.
+    /// Missing Photos…) and the filter bar, without its own person picks. Missing Photos and the
+    /// `missing` filter, which a catalog filter can't say on its own here, become the list of
+    /// photos found (or not found) missing.
     pub fn people_filter(&self) -> Filter {
         let base = Filter { person: None, people: Vec::new(), ..self.filter.clone() };
         let mut f = self.shown_filter(&base);
-        if self.source == LibrarySource::Missing && self.union().is_none() {
+        let want = if self.source == LibrarySource::Missing && self.union().is_none() { Some(true) } else { f.missing };
+        if let Some(want) = want {
+            f.missing = None;
             let (cat, avail) = (&self.catalog, &self.media.availability);
             let mut ids = cat.query(&f, &lcc_catalog::Sort::default());
-            ids.retain(|id| cmd::missing::is_missing(cat, avail, *id));
+            ids.retain(|id| want == cmd::missing::is_missing(cat, avail, *id));
             f.only_none = ids.is_empty();
             f.only = ids;
         }
@@ -3749,6 +3777,8 @@ mod tests_merge;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_ml;
+#[cfg(test)]
+mod tests_missing_filter;
 #[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]
