@@ -26,6 +26,7 @@ fn fake_row(key: &'static str, on: bool, installed: bool) -> AiRow {
         size: Some(1_000_000),
         licence: "MIT".into(),
         licence_url: "https://opensource.org/license/mit".into(),
+        sites: None,
         installed,
         on,
         commands: vec![("view.reduceMotionProbe".to_string(), json!({"key": key}))],
@@ -123,6 +124,25 @@ fn finish_sends_only_the_ticked_downloads() {
 
     assert_eq!(ran(&r).len(), 1, "{r}");
     assert!(app.ui.settings.onboarding_done);
+}
+
+// Given Finish starts the downloads, the page that ticks them names every site a file may come from
+// (which models a build offers is a matter of its features, so the row is made here from a listed model's fields)
+#[test]
+fn a_row_names_every_site_its_download_may_come_from() {
+    let listed = json!({"downloadHost": "first.example", "downloadFallbackHosts": ["second.example"]});
+    let sites = crate::onboarding::sites_of(&listed);
+    assert_eq!(sites, Some(("first.example".to_string(), "second.example".to_string())));
+    assert_eq!(crate::onboarding::sites_of(&json!({"downloadHost": "first.example"})), Some(("first.example".to_string(), String::new())));
+    assert_eq!(crate::onboarding::sites_of(&json!({"downloadHost": "", "downloadFallbackHosts": []})), None);
+
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+    app.run("app.gettingStarted", json!({"step": STEP_AI})).unwrap();
+    app.onboarding.wizard.as_mut().unwrap().rows = vec![AiRow { sites, ..fake_row("denoise", true, false) }];
+    let mut h = Headless::new(app, [1280.0, 900.0], 1.0);
+    h.settle(SETTLE);
+    let shown = h.painted_text().join("\n");
+    assert!(shown.contains("first.example") && shown.contains("second.example"), "{shown}");
 }
 
 #[test]

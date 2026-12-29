@@ -67,6 +67,8 @@ pub struct AiRow {
     /// The model's licence and where to read it.
     pub licence: String,
     pub licence_url: String,
+    /// The site the download comes from and the one it falls back to (empty: none), where the model's list names them.
+    pub sites: Option<(String, String)>,
 
     pub installed: bool,
 
@@ -153,18 +155,30 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The site a listed model downloads from and the one it falls back to (empty: none). `None`: it names no site.
+pub(crate) fn sites_of(model: &Value) -> Option<(String, String)> {
+    let host = str_of(model, "downloadHost");
+    (!host.is_empty()).then(|| (host.to_string(), crate::panels::denoise::fallback_hosts(model.get("downloadFallbackHosts").unwrap_or(&Value::Null))))
+}
+
 fn models(v: &Value) -> Vec<Value> {
     v.get("models").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
 fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     let mut out: Vec<AiRow> = Vec::new();
-    let mut push = |key: &'static str, size: Option<u64>, licence: &str, url: &str, installed: bool, commands: Vec<(String, Value)>| {
+    let mut push = |key: &'static str,
+                    size: Option<u64>,
+                    licence: &str,
+                    url: &str,
+                    sites: Option<(String, String)>,
+                    installed: bool,
+                    commands: Vec<(String, Value)>| {
         if out.iter().any(|r| r.key == key) {
             return;
         }
         let on = installed || preticked(key, ram_gb, real_gpu);
-        out.push(AiRow { key, size, licence: licence.to_string(), licence_url: url.to_string(), installed, on, commands });
+        out.push(AiRow { key, size, licence: licence.to_string(), licence_url: url.to_string(), sites, installed, on, commands });
     };
     if let Ok(list) = app.session.execute("denoise.models.list", &json!({})) {
         for m in models(&list) {
@@ -180,7 +194,7 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
             let id = str_of(&m, "id").to_string();
             let lic = m.get("licence").cloned().unwrap_or_default();
             let cmd = vec![("denoise.models.download".to_string(), json!({"id": id, "acknowledged": true}))];
-            push(key, m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "name"), str_of(&lic, "url"), installed, cmd);
+            push(key, m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "name"), str_of(&lic, "url"), sites_of(&m), installed, cmd);
         }
     }
     if let Ok(st) = app.session.execute("ai.models.status", &json!({}))
@@ -196,7 +210,7 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
             let id = str_of(&m, "id").to_string();
             let installed = m.get("installed").and_then(Value::as_bool).unwrap_or(false);
             let cmd = vec![("ai.models.download".to_string(), json!({"id": id, "acknowledged": true}))];
-            push(key, m.get("sizeBytes").and_then(Value::as_u64), str_of(&m, "license"), str_of(&m, "licenseUrl"), installed, cmd);
+            push(key, m.get("sizeBytes").and_then(Value::as_u64), str_of(&m, "license"), str_of(&m, "licenseUrl"), None, installed, cmd);
         }
     }
     if let Ok(list) = app.session.execute("faces.models.list", &json!({}))
@@ -213,7 +227,7 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
                 ("faces.models.download".to_string(), json!({"id": str_of(m, "id"), "acknowledged": true})),
                 ("faces.enable".to_string(), json!({"enabled": true})),
             ];
-            push("faces", m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "name"), str_of(&lic, "url"), installed, cmd);
+            push("faces", m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "name"), str_of(&lic, "url"), None, installed, cmd);
         }
     }
     if let Ok(list) = app.session.execute("ml.models.list", &json!({}))
@@ -226,14 +240,14 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
             ("ml.models.download".to_string(), json!({"id": str_of(&m, "id"), "acceptLicence": true, "acknowledged": true})),
             ("ml.enable".to_string(), json!({"enabled": true})),
         ];
-        push("search", m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "spdx"), str_of(&lic, "url"), installed, cmd);
+        push("search", m.get("sizeBytes").and_then(Value::as_u64), str_of(&lic, "spdx"), str_of(&lic, "url"), None, installed, cmd);
     }
     if let Ok(st) = app.session.execute("lens.db.status", &json!({}))
         && st.get("canDownload").and_then(Value::as_bool) == Some(true)
     {
         let installed = st.get("downloaded").and_then(Value::as_bool).unwrap_or(false);
         let cmd = vec![("lens.db.download".to_string(), json!({}))];
-        push("lens", None, "CC BY-SA 3.0", "https://creativecommons.org/licenses/by-sa/3.0/", installed, cmd);
+        push("lens", None, "CC BY-SA 3.0", "https://creativecommons.org/licenses/by-sa/3.0/", None, installed, cmd);
     }
     out
 }
@@ -486,6 +500,9 @@ fn ai_page(ui: &mut Ui, t: &crate::theme::Tokens, w: &mut Wizard) {
         register(ui.ctx(), format!("check:wizardAi.{}", r.key), resp.rect);
         ui.indent(r.key, |ui| {
             ui.label(dim(t, text));
+            if let Some((host, fallback)) = r.sites.as_ref().filter(|_| !r.installed) {
+                ui.label(RichText::new(crate::panels::denoise::sites_line(host, fallback)).small().color(t.text_dim));
+            }
             if !r.licence.is_empty() {
                 let lic = crate::i18n::tr_format!("Licence: {name}", name = r.licence.as_str());
                 if r.licence_url.starts_with("https://") {

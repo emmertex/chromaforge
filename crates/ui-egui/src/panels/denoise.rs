@@ -490,8 +490,17 @@ fn slot_kind(m: &Value) -> &'static str {
 }
 
 /// The other sites a download may come from, as one text; empty when there is none.
-fn fallback_hosts(v: &Value) -> String {
+pub(crate) fn fallback_hosts(v: &Value) -> String {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+}
+
+/// Every site a download may come from, as one line (Getting Started, before Finish starts the downloads).
+pub(crate) fn sites_line(host: &str, fallback: &str) -> String {
+    if fallback.is_empty() {
+        tr_format!("Downloads from {host}.", host = host)
+    } else {
+        tr_format!("Downloads from {host}, or from {fallback} if that fails.", host = host, fallback = fallback)
+    }
 }
 
 /// The Download button's tooltip: every site the file may come from.
@@ -861,7 +870,11 @@ mod download_source_tests {
     #[test]
     fn every_site_the_model_may_come_from_is_named() {
         let both = fallback_hosts(&json!(["second.example"]));
-        for text in [download_tip("31 MB", "first.example", &both), download_sources("first.example", &both, "starts using it")] {
+        for text in [
+            download_tip("31 MB", "first.example", &both),
+            download_sources("first.example", &both, "starts using it"),
+            sites_line("first.example", &both),
+        ] {
             assert!(text.contains("first.example") && text.contains("second.example") && !text.contains('{'), "{text}");
         }
         // with one site there is nothing to add
