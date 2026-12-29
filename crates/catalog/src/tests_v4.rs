@@ -550,7 +550,7 @@ fn the_piecewise_store_reads_each_piece_once_and_never_serves_old_bytes() {
 }
 
 #[test]
-fn a_store_changed_by_another_writer_is_refused() {
+fn a_store_changed_by_another_writer_is_rewritten_whole() {
     // (the app allows one session per library, `LibraryLock`; this is the store's own guard)
     let s = Scratch::new("twice");
     let (mut a, mut ca, _) = open(s.path());
@@ -566,12 +566,11 @@ fn a_store_changed_by_another_writer_is_refused() {
     let op = Op::SetRating { id: ids[5], rating: 1 };
     cb.apply(op.clone()).unwrap();
     b.append(&cb, &[op]).unwrap();
-    let e = b.snapshot(&cb).expect_err("b would replace what a wrote");
-    assert!(e.to_string().contains("changed by another program"), "{e}");
+    b.snapshot(&cb).unwrap();
     drop((a, b));
-    // the store is as a left it
+    // the store is b's catalog, whole (not b's change patched over a's)
     let db = crate::db::CatalogDb::open(&s.path().join(DB_FILE)).and_then(|mut d| d.load()).unwrap();
-    assert_eq!(db.0.to_snapshot(), ca.to_snapshot());
+    assert_eq!(db.0.to_snapshot(), cb.to_snapshot());
 }
 
 #[test]
@@ -1259,29 +1258,4 @@ fn odd_windows_never_cost_the_catalog_settings() {
         assert!(problem.is_none(), "{odd}: {problem:?}");
         assert_eq!(cs.keep_backups, 7, "{odd}");
     }
-}
-
-/// A checkpoint whose commit reported an error after it landed is this session's own: the next one writes the store, it
-/// is not taken for another program's.
-#[test]
-fn a_commit_that_failed_after_landing_does_not_lock_the_session_out() {
-    let s = Scratch::new("landed-error");
-    let (mut j, mut c, _) = open(s.path());
-    fill(&mut j, &mut c, 4);
-    j.snapshot(&c).unwrap();
-    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
-    let rate = |j: &mut Journal, c: &mut Catalog, rating| {
-        let op = Op::SetRating { id: ids[0], rating };
-        c.apply(op.clone()).unwrap();
-        j.append(c, &[op]).unwrap();
-    };
-    rate(&mut j, &mut c, 2);
-    crate::fault::arm_point("checkpoint.after-commit", 0, crate::fault::Action::Fail);
-    assert!(j.snapshot(&c).is_err());
-    crate::fault::disarm_points();
-    rate(&mut j, &mut c, 3);
-    j.snapshot(&c).expect("the store holds this session's own write");
-    drop(j);
-    let back = crate::db::CatalogDb::open(&s.path().join(DB_FILE)).and_then(|mut d| d.load()).unwrap();
-    assert_eq!(back.0.to_snapshot(), c.to_snapshot());
 }

@@ -1102,6 +1102,19 @@ fn same_capture_time(a: Option<&str>, b: Option<&str>) -> bool {
         && a.offset_minutes.zip(b.offset_minutes).is_none_or(|(x, y)| x == y)
 }
 
+/// Whether the library's capture time says all the sidecar's does: the same moment, with every fraction and offset the
+/// sidecar states. What a write puts over it then loses nothing.
+fn keeps_capture_time(library: &str, sidecar: &str) -> bool {
+    if library == sidecar {
+        return true;
+    }
+    let parse = lcc_meta::DateTime::parse_iso;
+    let (Some(a), Some(b)) = (parse(library), parse(sidecar)) else { return false };
+    same_capture_time(Some(library), Some(sidecar))
+        && (b.millis == 0 || a.millis == b.millis)
+        && (b.offset_minutes.is_none() || a.offset_minutes.is_some())
+}
+
 /// Whether two regions say the same, to the decimals a sidecar writes a rectangle with.
 fn same_region(a: &lcc_meta::Region, b: &lcc_meta::Region) -> bool {
     let (r, s) = (&a.rect, &b.rect);
@@ -1187,6 +1200,10 @@ fn write_would_replace(p: &Photo, sc: &SidecarData, now: &str) -> bool {
     if sc.plugin_fields.iter().any(|(plugin, key, text)| held(plugin, key).as_ref() != Some(text)) {
         return true;
     }
+    // a save writes the library's capture time over the file's, whichever a read would keep
+    if p.captured_stated().zip(sc.captured.as_deref()).is_some_and(|(ours, theirs)| !keeps_capture_time(ours, theirs)) {
+        return true;
+    }
     let mut q = p.clone();
     merge_into(&mut q, sc, now);
     q.meta.keywords.clone_from(&p.meta.keywords);
@@ -1198,9 +1215,8 @@ fn write_would_replace(p: &Photo, sc: &SidecarData, now: &str) -> bool {
     if p.meta.gps.zip(q.meta.gps).is_some_and(|(a, b)| !another_place(a, b)) {
         q.meta.gps = p.meta.gps;
     }
-    if p.captured_stated().is_none() || same_capture_time(p.captured.as_deref(), q.captured.as_deref()) {
-        q.captured.clone_from(&p.captured);
-    }
+    // (decided above; a photo with no capture time writes none)
+    q.captured.clone_from(&p.captured);
     if sc.regions.as_ref().is_some_and(Vec::is_empty) || same_regions(&p.meta.regions, &q.meta.regions) {
         q.meta.regions.clone_from(&p.meta.regions);
     }
@@ -1860,7 +1876,7 @@ fn regions_differ(old: &str, p: &Photo) -> bool {
     if let Some(drawn_on) = d.regions_drawn_on() {
         regions_onto_photo(&mut theirs, drawn_on, d.metadata.orientation, d.regions_turn(), (p.width, p.height));
     }
-    theirs.len() != ours.len() || theirs.iter().zip(&ours).any(|(a, b)| !same_region(a, b))
+    !same_regions(&theirs, &ours)
 }
 
 /// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
@@ -5980,6 +5996,18 @@ mod comparison_tests {
         assert!(same_capture_time(None, None) && !same_capture_time(None, Some(base)));
     }
 
+    /// The library may say more than the sidecar, never less: a write would drop what only the sidecar states.
+    #[test]
+    fn a_write_keeps_a_capture_time_only_when_the_library_says_all_of_it() {
+        let full = "2020-05-01T10:00:00.520+02:00";
+        for sidecar in [full, "2020-05-01T10:00:00.52+02:00", "2020-05-01T10:00:00", "2020-05-01T10:00:00+02:00", "2020-05-01T10:00:00.520"] {
+            assert!(keeps_capture_time(full, sidecar), "{sidecar}");
+        }
+        for library in ["2020-05-01T10:00:00", "2020-05-01T10:00:00.520", "2020-05-01T10:00:00+02:00", "2020-05-01T10:00:00.520+01:00"] {
+            assert!(!keeps_capture_time(library, full), "{library}");
+        }
+    }
+
     /// What another app rounds or reorders is nothing a write would lose; a newer version's settings and a plug-in field
     /// the library doesn't hold are.
     #[test]
@@ -6001,6 +6029,11 @@ mod comparison_tests {
             ..Default::default()
         };
         assert!(!write_would_replace(&p, &rounded, ""), "rounded and reordered");
+        // the sidecar states an offset the library lacks: a write would drop it
+        let mut plain = p.clone();
+        plain.captured = Some("2020-05-01T10:00:00".into());
+        let offset = SidecarData { captured: Some("2020-05-01T10:00:00+02:00".into()), ..Default::default() };
+        assert!(write_would_replace(&plain, &offset, ""));
         let elsewhere = SidecarData { gps: Some((47.2, -122.0)), ..rounded.clone() };
         assert!(write_would_replace(&p, &elsewhere, ""));
         let newer = SidecarData { settings_error: Some("a key of a newer version".into()), ..Default::default() };

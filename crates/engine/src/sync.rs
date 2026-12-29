@@ -27,8 +27,9 @@
 //!
 //! Metadata updates are read in one of two ways ([`SyncChoice`]). `read_metadata` takes every one
 //! (the sidecar wins over what the library holds; the photos whose own unsynced changes it
-//! replaced are in [`SyncReport::replaced`]) but one: a photo changed here since its sidecar was
-//! dated stays a conflict ([`SyncReport::conflicts`]). `auto_read` is the library's automatic read
+//! replaced are in [`SyncReport::replaced`]) but one kind: a photo in conflict whose sidecar is dated before
+//! it came in or its develop settings were last edited stays one ([`SyncReport::conflicts`]). A later
+//! rating or title change is not dated, so a sidecar saved before it is still read. `auto_read` is the library's automatic read
 //! (`photo.autoReadMetadata`, run by [`SyncCommit::finish`]): a sidecar another app changed while
 //! the photo stood still here is read, one changed in both places is a conflict, and what is left
 //! alone is named, typed, in [`SyncReport::skipped`]. The command (`folder.synchronize`) asks for
