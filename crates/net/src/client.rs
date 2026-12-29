@@ -118,6 +118,14 @@ impl Client {
         }
     }
 
+    /// A `POST` to a local device's address ([`Url::parse_local`]): a printer's may name an IPv6 zone or use
+    /// non-ASCII letters.
+    pub fn post_local(&self, url: &str) -> Request<'_> {
+        let mut request = self.request(Method::Post, url);
+        request.url = Url::parse_local(url);
+        request
+    }
+
     pub fn get(&self, url: &str) -> Request<'_> {
         self.request(Method::Get, url)
     }
