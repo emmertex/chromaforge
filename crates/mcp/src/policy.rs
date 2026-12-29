@@ -44,6 +44,9 @@ pub const SAFE_DENY: &[&str] = &[
     "app.jobMemoryOverride",
     // changes when the person is asked about a large print, and is kept
     "app.printConfirmArea",
+    // rewrite original image files
+    "photo.writeMetadataToImageFiles",
+    "photo.syncMetadataWithImageFiles",
 ];
 
 /// Helper tool names refused under `<PREFIX>_MCP_SAFE=1`.

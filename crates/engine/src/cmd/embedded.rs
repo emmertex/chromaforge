@@ -1,5 +1,6 @@
 //! Commands for the metadata inside image files (issue #2258): check it against the catalog, read it into the catalog,
-//! report and show the photos by how they stand, and the preferences. The work is [`crate::embedded_sync`]'s.
+//! write it from the catalog, let the newer side win, report and show the photos by how they stand, and the
+//! preferences. The work is [`crate::embedded_sync`]'s.
 
 use lcc_catalog::{EmbeddedProblem, EmbeddedState, Photo, PhotoId};
 use serde_json::{Value, json};
@@ -8,7 +9,7 @@ use super::{CommandSpec, always, bad, bool_opt, cmd, only_keys, save_prefs_or_re
 use crate::embedded_sync::{MAX_ROWS, Mode, count, counts_json, targets};
 use crate::{Result, Session};
 
-/// Image files are read by the desktop app only.
+/// Image files are read and written by the desktop app only.
 fn native(_: &Session) -> std::result::Result<(), String> {
     if cfg!(target_arch = "wasm32") { Err("needs the desktop app".into()) } else { Ok(()) }
 }
@@ -170,6 +171,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, overwrite?: false, background?: false}: copies metadata from JPEG originals into the catalog, per enabled category, ignoring sidecars; no file is written. Without `confirm: true` it only previews → the result of photo.checkEmbeddedMetadata with `preview: true`, `action` (read|none), `left` and `held?` (categories) per photo, `changed` being what is read, and plan: {read, left, differing} (photos). With it, categories the file changed since the baseline are read (deletions included) in one undo step; a category with no baseline is read only where the catalog has nothing, and one the catalog changed or both changed is left unless `overwrite: true`; one the catalog can't take over (a label name its set does not know, coordinates that give no position (out of range, no valid N/S/E/W), unreadable face regions, the stars of a photo another app rejected (`xmp:Rating` -1) unless `pick` is enabled and the reject is read too) is held and keeps the catalog's value → adds {read, held, failed} (photos)",
             native,
             |s, p| crate::embedded_sync::run(s, "photo.readMetadataFromImageFiles", Mode::ToCatalog, p)
+        ),
+        cmd!(
+            "photo.writeMetadataToImageFiles",
+            "Write Metadata into Image Files",
+            [],
+            None,
+            "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, overwrite?: false, background?: false}: writes the catalog's metadata into JPEG originals, per enabled category, as XMP in the file (Exif and IPTC blocks, pixels and every other byte stay; sidecars are ignored). Without `confirm: true` it only previews → the result of photo.checkEmbeddedMetadata with `preview: true`, `action` (write|none), `left`, `held?` and `problem?` per photo, `changed` being what is written, and plan: {write, left, differing} (photos). With it, categories the catalog changed since the baseline are written (deletions included); one with no baseline only where the file states nothing, and one the file changed or both changed is left unless `overwrite: true`; a value the file states but the app can't read is never replaced without it (held, when the catalog changed it). A value that would not read back (Exif or IPTC still state one that was cleared), a rating over another app's reject unless `pick` is enabled and the reject is taken back too, and face regions the catalog has not read are held. Each file is compared byte for byte right before it is replaced, and nothing is written when nothing changes; Undo does not take a written file back. Refused per photo, with the reason kept: links and hard links, read-only files, JPEGs with more than one picture or signed content, data after the image, extended XMP, a packet or file too large → adds {written, unchanged, held, failed} (photos)",
+            native,
+            |s, p| crate::embedded_sync::run(s, "photo.writeMetadataToImageFiles", Mode::ToFile, p)
+        ),
+        cmd!(
+            "photo.syncMetadataWithImageFiles",
+            "Synchronize Metadata with Image Files",
+            [],
+            None,
+            "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, conflicts?: skip|catalog|file, background?: false}: newer wins, by the recorded baseline: photos only the catalog changed are written as by photo.writeMetadataToImageFiles, photos only the file changed are read as by photo.readMetadataFromImageFiles (one undo step), ones without a baseline are never touched, and ones both changed go the way `conflicts` says (default skip: left; catalog: the catalog's values are written; file: the file's are read). Without `confirm: true` it only previews → `action` (write|read|none), `left`, `held?`, `why?` per photo and plan: {write, read, left, differing} (photos); with it adds {written, read, unchanged, held, failed}",
+            native,
+            |s, p| crate::embedded_sync::run(s, "photo.syncMetadataWithImageFiles", Mode::Newer, p)
         ),
         cmd!(
             query "photo.embeddedMetadataStatus",

@@ -1,7 +1,7 @@
 # Embedded metadata synchronization: design notes (issue #2258)
 
-This describes work still required; it does **not** describe a shipped feature. The behavior reference is the
-[digiKam metadata settings manual](https://docs.digikam.org/en/setup_application/metadata_settings.html), not its
+Part of this exists as control commands ("Current boundaries"); the rest is work still required. The behavior
+reference is the [digiKam metadata settings manual](https://docs.digikam.org/en/setup_application/metadata_settings.html), not its
 implementation. Its lazy mode defers metadata writes until the user applies pending changes or exits. It separately
 configures which fields to write, and whether to use the image, a sidecar, or both. DNG and other raw writes are
 separately opt-in in that product. Issue #2258 additionally asks for explicit embedded-file comparison and two-way
@@ -16,7 +16,14 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   `library.embeddedMetadataPreferences` report, show and configure it (`docs/control-protocol.md`).
   `photo.readMetadataFromImageFiles` copies the file's side into the catalog, after a preview, as one undo step that
   carries the new baseline: the categories the file changed, deletions included, and, only with `overwrite`, those the
-  catalog or both sides changed. Nothing writes an image file yet, and there is no pending queue to flush.
+  catalog or both sides changed. `photo.writeMetadataToImageFiles` writes the catalog's side into the files, and
+  `photo.syncMetadataWithImageFiles` copies whichever side the baseline says is newer; unknown photos are left, and
+  conflicts too unless the call names the side that wins. There is no pending queue to flush, and nothing is written
+  when quitting.
+* The writer handles JPEG only and changes nothing but the XMP packet: Exif and IPTC are left, so a value they state
+  can't be cleared (it is held). It refuses links, hard links (not detectable on Windows), read-only files, more than
+  one picture, signed content, trailing data, extended XMP and packets that do not fit, reads the new bytes back
+  before using them, and replaces the file only while it still is byte for byte what was read.
 * The baseline is in the catalog: `Photo.embedded` (`EmbeddedStamp`, journaled by `Op::SetEmbeddedStamp`, catalog
   format 34) holds, per category, a print of each side from the last time both agreed or the category was copied from
   one to the other, and of the file as last read.
@@ -29,7 +36,8 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   embedded-file sync state.
 * `lcc_meta::merge_jpeg_xmp` prepares an in-memory JPEG with merged XMP; it does not write files, reconcile Exif/IPTC,
   inspect metadata in trailing images, or guarantee that a JPEG is decodable. It refuses extended/duplicate packets
-  and packets after the first scan. It is not wired to a command or UI and is not sufficient for syncing originals.
+  and packets after the first scan. The writer uses its stricter form, `merge_original_jpeg_xmp`; the checks around the
+  file are the writer's own (`crates/engine/src/embedded_sync.rs`).
 * The control command `photo.previewEmbeddedJpegMetadata` previews changes from a JPEG XMP import and can return only
   affected photos. It does not compare unstated fields, lock data, or infer which side is newer.
 * The control command `photo.readEmbeddedJpegMetadata` explicitly imports stated JPEG XMP fields into the catalog,

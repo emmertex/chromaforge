@@ -1,11 +1,13 @@
 //! Metadata inside image files (issue #2258): what a JPEG original says about a photo in its own header, set
-//! against the catalog per category (`photo.checkEmbeddedMetadata`) and copied into it
-//! (`photo.readMetadataFromImageFiles`). Sidecars take no part: they have their own state ([`crate::sidecar`]).
+//! against the catalog per category (`photo.checkEmbeddedMetadata`), copied into it
+//! (`photo.readMetadataFromImageFiles`), written from it (`photo.writeMetadataToImageFiles`), or whichever of the
+//! two the baseline calls for (`photo.syncMetadataWithImageFiles`). Sidecars take no part: they have their own state
+//! ([`crate::sidecar`]).
 //!
 //! - **The file's side** is what an import would read from the file: Exif, IPTC filling what Exif leaves out and
 //!   XMP over both ([`lcc_meta::extract`]), with the pick flag and a reject by the XMP packet's own rules
 //!   ([`crate::sidecar::parse_sidecar`]). Only the header is read, up to the first scan, through a handle that
-//!   follows no link. Nothing here writes a file.
+//!   follows no link.
 //! - **Which side is newer** comes from the baseline the catalog keeps per photo
 //!   ([`lcc_catalog::EmbeddedStamp`]), never from file dates: a check records what it saw (journaled, not an undo
 //!   step), and sets a category's baseline only where both sides agree. Without a baseline a difference is
@@ -16,7 +18,22 @@
 //!   name its set does not know, coordinates that give no position on the globe, a region list that can't be read, the
 //!   stars of a photo another app rejected while the reject itself is not in the catalog) is `held`: the catalog keeps
 //!   its own value. Without `confirm` nothing but the check is done. The values and the new baseline are one undo step
-//!   for the whole job, made when it ends, so Undo brings back both; a photo changed in between is not touched.
+//!   for the whole job, made when it ends, so Undo brings back both; a photo changed in between is not touched. Once
+//!   the file has been written since, Undo brings back the values alone (`forget_older_stamps`).
+//! - **A write** replaces the user's original, so any doubt leaves the file as it is, with the reason kept. Only
+//!   the XMP packet changes, and in it only the properties of the categories written (`OWNED`): pixels, Exif, IPTC
+//!   and everything another app keeps in the packet stay byte for byte, and no develop settings go in. It takes the
+//!   categories the catalog changed since the baseline, and without a baseline one of which the file says nothing.
+//!   What the file states and the app can't read (`FileSide::unread`) is never taken for nothing: the catalog's
+//!   change of it is `held`, unless the call says `overwrite`. The new bytes are read back before they are used: a
+//!   category that would not read as the catalog has it (Exif or IPTC still state a cleared value) is `held`, and
+//!   one that would change along with it refuses the file. The file is replaced whole, through a verified temporary
+//!   file, only while it still is byte for byte what was read (`write_original`). Links, hard links, read-only
+//!   files, JPEGs with more than one picture, signed content or data after the image, and packets that would not
+//!   fit are refused. The catalog's record of the file (its size and content hash) and the new baseline are
+//!   bookkeeping, recorded file by file: no undo takes a written file back.
+//! - **Newer wins** goes by the photo's state: written when only the catalog changed, read when only the file did,
+//!   left when there is no baseline, and a conflict goes to the side the call names (neither, unless it says).
 //! - **Only JPEG originals of the catalog** take part ([`lcc_catalog::Photo::embedded_unsupported`]): another
 //!   format, a virtual copy, a browsed photo, a preview that stands in for an original kept elsewhere and a photo
 //!   without a file are `unsupported`, with the reason. A file that is gone is `missing`, one whose header or XMP
@@ -32,7 +49,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lcc_catalog::embedded_state::{CAPTION, COPYRIGHT, CREATOR, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, people_of};
+use lcc_catalog::embedded_state::{
+    CAPTION, COPYRIGHT, CREATOR, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
+};
 use lcc_catalog::{
     AlbumId, Catalog, CopyrightStatus, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState,
     Filter, Flag, Op, Photo, PhotoId, Sort,
@@ -44,7 +63,7 @@ use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::{bad, bool_opt, names_photos, only_keys, str_opt};
 use crate::{Result, Session};
 
-/// Which metadata categories are compared with (and, later, written into) image files, and whether pending changes
+/// Which metadata categories are compared with and written into image files, and whether pending changes
 /// are written when quitting. Kept with the library (`prefs.json`, `embeddedSync`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -104,6 +123,10 @@ pub enum Mode {
     Check,
     /// Copy the file's metadata into the catalog.
     ToCatalog,
+    /// Write the catalog's metadata into the file.
+    ToFile,
+    /// Whichever of the two the baseline says is newer goes to the other.
+    Newer,
 }
 
 impl Mode {
@@ -112,6 +135,8 @@ impl Mode {
         match self {
             Mode::Check => ("embeddedCheck", "Checking metadata in image files"),
             Mode::ToCatalog => ("embeddedRead", "Reading metadata from image files"),
+            Mode::ToFile => ("embeddedWrite", "Writing metadata into image files"),
+            Mode::Newer => ("embeddedSync", "Synchronizing metadata with image files"),
         }
     }
 
@@ -119,7 +144,35 @@ impl Mode {
     fn keys(self) -> &'static [&'static str] {
         match self {
             Mode::Check => &["ids", "id", "scope", "folder", "album", "background"],
-            Mode::ToCatalog => &["ids", "id", "scope", "folder", "album", "background", "confirm", "overwrite"],
+            Mode::ToCatalog | Mode::ToFile => &["ids", "id", "scope", "folder", "album", "background", "confirm", "overwrite"],
+            Mode::Newer => &["ids", "id", "scope", "folder", "album", "background", "confirm", "conflicts"],
+        }
+    }
+
+    /// Whether files may be written.
+    fn writes(self) -> bool {
+        matches!(self, Mode::ToFile | Mode::Newer)
+    }
+}
+
+/// What [`Mode::Newer`] does with a photo both sides changed (`conflicts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflicts {
+    /// Leave it.
+    Skip,
+    /// The catalog's values go into the file.
+    Catalog,
+    /// The file's values go into the catalog.
+    File,
+}
+
+impl Conflicts {
+    fn parse(command: &str, word: Option<&str>) -> Result<Conflicts> {
+        match word {
+            None | Some("skip") => Ok(Conflicts::Skip),
+            Some("catalog") => Ok(Conflicts::Catalog),
+            Some("file") => Ok(Conflicts::File),
+            Some(other) => Err(bad(command, format!("unknown `conflicts` value `{other}` (skip|catalog|file)"))),
         }
     }
 }
@@ -155,6 +208,20 @@ pub(crate) struct FileSide {
     /// The rating is a reject (-1) with no word of the stars (the app's own rejects keep them in `lc:rating`): the
     /// snapshot has none, as an import reads it, but the file does not say there are none.
     pub stars_unstated: bool,
+    /// The packet lists regions of which some, or all, can't be read: replacing the list would lose them.
+    pub regions_partial: bool,
+}
+
+impl FileSide {
+    /// The categories of which the file states something the snapshot can't show: they compare as empty, but there is
+    /// a value in the file that only an explicit overwrite may replace.
+    fn unread(&self) -> u16 {
+        let label = self.snapshot.label.is_empty() && self.meta.label.as_deref().is_some_and(|name| !name.trim().is_empty());
+        [(label, LABEL), (self.regions_unreadable, PEOPLE), (self.position_unreadable, GPS), (self.stars_unstated, RATING)]
+            .into_iter()
+            .filter(|(unread, _)| *unread)
+            .fold(0u16, |mask, (_, c)| mask | bit(c))
+    }
 }
 
 /// The states a photo can be in, in the order they are counted and reported.
@@ -231,18 +298,45 @@ pub(crate) fn jpeg_head(reader: &mut impl Read, span: u64, steps: usize) -> Opti
     None
 }
 
-/// The header of the original at `path`, opened without following links.
-pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedProblem, String)> {
-    let missing = || (EmbeddedProblem::Missing, "the file is missing or offline".to_string());
+/// A reader that keeps the error it failed with: [`jpeg_head`] only says that it got no header.
+struct Noting<R> {
+    inner: R,
+    failed: Option<String>,
+}
+
+impl<R: Read> Read for Noting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.inner.read(buf);
+        if let Err(e) = &got
+            && e.kind() != std::io::ErrorKind::Interrupted
+        {
+            self.failed = Some(e.to_string());
+        }
+        got
+    }
+}
+
+/// The header of the original at `path`, opened without following links. An error says also whether it stands until
+/// something changes (a link, a file that is no JPEG), or may be gone the next time (a file that is offline, a failed
+/// read).
+pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedProblem, String, bool)> {
+    let missing = || (EmbeddedProblem::Missing, "the file is missing or offline".to_string(), false);
     match lcc_catalog::safe_file::open_regular(Path::new(path), std::fs::OpenOptions::new().read(true)) {
         Ok(Some(file)) => {
             // (the header is walked a few bytes at a time)
-            let mut reader = std::io::BufReader::new(file);
-            jpeg_head(&mut reader, HEAD_SPAN, HEAD_STEPS).ok_or_else(|| (EmbeddedProblem::Unreadable, "its JPEG header can't be read".to_string()))
+            let mut reader = Noting { inner: std::io::BufReader::new(file), failed: None };
+            let head = jpeg_head(&mut reader, HEAD_SPAN, HEAD_STEPS);
+            head.ok_or_else(|| match reader.failed {
+                Some(why) => (EmbeddedProblem::Unreadable, why, false),
+                None => (EmbeddedProblem::Unreadable, "its JPEG header can't be read".to_string(), true),
+            })
         }
         Ok(None) => Err(missing()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
-        Err(e) => Err((EmbeddedProblem::Unreadable, e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            Err((EmbeddedProblem::Linked, "it is a link or not a regular file, and links are not followed".to_string(), true))
+        }
+        Err(e) => Err((EmbeddedProblem::Unreadable, e.to_string(), false)),
     }
 }
 
@@ -266,18 +360,24 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
     // effective values: Exif, IPTC filling what it leaves out, XMP over both
     let m = lcc_meta::extract(bytes);
     let rejected = m.rating.is_some_and(|r| r < 0);
-    let (sc, regions_unreadable, stars_unstated, packet_places) = match e.xmp.as_deref() {
+    let (sc, regions_unreadable, regions_partial, stars_unstated, packet_places) = match e.xmp.as_deref() {
         Some(x) => {
             // (what `parse_sidecar` does, with the packet at hand for the regions)
             let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("its XMP packet can't be read: {why}")))?;
             let sc = crate::sidecar::sidecar_from_xmp(&packet, crate::crs::Target::for_photo(p));
             let unreadable = sc.regions.is_none() && packet.values.contains_key("mwg-rs:Regions");
+            let listed = packet
+                .values
+                .get("mwg-rs:Regions")
+                .and_then(|regions| regions.field("mwg-rs:RegionList"))
+                .map_or(0, |list| list.items().iter().filter(|item| !matches!(item, lcc_meta::XmpValue::Text(t) if t.trim().is_empty())).count());
+            let partial = unreadable || listed > packet.metadata.regions.len();
             // (`lc:rating` counts beside the packet's own rating only, by `sidecar_from_xmp`'s rule)
             let stars = packet.properties.get("lc:rating").and_then(|v| v.first()).is_some_and(|r| r.trim().parse::<u8>().is_ok());
             let unstated = rejected && !(stars && sc.rating.is_some());
-            (sc, unreadable, unstated, packet.states(is_coordinate))
+            (sc, unreadable, partial, unstated, packet.states(is_coordinate))
         }
-        None => (crate::sidecar::SidecarData::default(), false, rejected, false),
+        None => (crate::sidecar::SidecarData::default(), false, false, rejected, false),
     };
     let position_unreadable = m.gps.is_none() && (packet_places || e.exif.as_deref().is_some_and(lcc_meta::exif_has_gps_coordinates));
     // the stars and a reject as an import reads them; the packet's own rules (`lc:flag`, `lc:rating`) win where it states them
@@ -310,7 +410,7 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
         gps: m.gps.map(|g| (g.latitude, g.longitude)),
     }
     .canonical();
-    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated })
+    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated, regions_partial })
 }
 
 /// The ops that give photo `p` the file's values of the categories in `read`, the photo as they leave it, and the
@@ -418,6 +518,306 @@ fn settle(stamp: &mut EmbeddedStamp, read: u16, catalog: &EmbeddedPrints, file: 
     }
 }
 
+/// The largest original that is rewritten: it is held in memory whole, before and after.
+const MAX_JPEG: u64 = 512 << 20;
+
+/// The properties each category owns in an original's packet, in [`EMBEDDED_CATEGORIES`] order, by exact name: never a
+/// whole namespace, and never the develop settings (`lc:settings`). Writing a category removes them and states what
+/// the catalog has.
+const OWNED: [&[&str]; 10] = [
+    &["xmp:Rating"],
+    &["xmp:Label"],
+    &["lc:flag", "lc:rating"],
+    &["dc:title"],
+    &["dc:description"],
+    &["dc:subject", "lr:hierarchicalSubject"],
+    &[crate::sidecar::REGIONS],
+    &["dc:creator"],
+    &["dc:rights", "xmpRights:Marked"],
+    &["exif:GPSLatitude", "exif:GPSLongitude"],
+];
+
+/// Why a file was not written.
+#[derive(Debug)]
+struct Refusal {
+    /// What is kept with the photo (nothing for a failure that says nothing about the file, as a full disk).
+    problem: Option<EmbeddedProblem>,
+    why: String,
+    /// It stays so until the file or the catalog changes: trying again is of no use.
+    standing: bool,
+}
+
+impl Refusal {
+    /// The file can't be written as it is.
+    fn standing(problem: EmbeddedProblem, why: impl Into<String>) -> Refusal {
+        Refusal { problem: Some(problem), why: why.into(), standing: true }
+    }
+
+    /// It failed this time.
+    fn passing(why: impl Into<String>) -> Refusal {
+        Refusal { problem: None, why: why.into(), standing: false }
+    }
+
+    fn missing() -> Refusal {
+        Refusal { problem: Some(EmbeddedProblem::Missing), why: "the file is missing or offline".to_string(), standing: false }
+    }
+
+    /// Why no new bytes could be made for the file.
+    fn unmergeable(e: lcc_meta::JpegXmpWriteError) -> Refusal {
+        use lcc_meta::JpegXmpWriteError as E;
+        let problem = match e {
+            E::MultiPicture => EmbeddedProblem::MultiPicture,
+            E::TrailingData => EmbeddedProblem::TrailingData,
+            E::SignedContent => EmbeddedProblem::SignedContent,
+            E::AmbiguousXmp => EmbeddedProblem::ExtendedXmp,
+            // (nothing is dropped to make it fit)
+            E::PacketTooLarge => EmbeddedProblem::TooLarge,
+            E::InvalidJpeg | E::InvalidXmp => EmbeddedProblem::Unreadable,
+        };
+        Refusal::standing(problem, e.to_string())
+    }
+}
+
+/// Whether the file has more than one name on disk: replacing it under one would part it from the others.
+#[cfg(unix)]
+fn linked(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.nlink() > 1
+}
+
+/// Hard links can't be told here (the count needs a call the standard library does not make).
+#[cfg(not(unix))]
+fn linked(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Refuses a file that must not be replaced, by its directory entry alone.
+fn replaceable(path: &Path) -> std::result::Result<(), Refusal> {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refusal::missing()),
+        Err(e) => return Err(Refusal::passing(e.to_string())),
+    };
+    if m.file_type().is_symlink() || !m.is_file() {
+        return Err(Refusal::standing(EmbeddedProblem::Linked, "it is a link or not a regular file"));
+    }
+    if linked(&m) {
+        return Err(Refusal::standing(
+            EmbeddedProblem::Linked,
+            "the file has another name on disk (a hard link), which a rewrite would part it from",
+        ));
+    }
+    if m.permissions().readonly() {
+        return Err(Refusal::standing(EmbeddedProblem::ReadOnly, "the file is read-only"));
+    }
+    Ok(())
+}
+
+/// A packet that states photo `p`'s values of the categories in `wanted` (and the stars when `stars`), where it has
+/// any, and nothing else: no program name, no develop settings.
+fn fresh_packet(p: &Photo, cat: &Catalog, wanted: u16, stars: bool) -> String {
+    let text = |c: usize, value: &str| (has(wanted, c) && !value.trim().is_empty()).then(|| value.to_string());
+    let keywords = if has(wanted, KEYWORDS) { lcc_catalog::keywords::to_file(&p.meta.keywords) } else { Default::default() };
+    let meta = lcc_meta::Metadata {
+        // (no stars are stated as such: Exif may state some)
+        rating: (has(wanted, RATING) || stars).then(|| crate::sidecar::file_rating(p.rating)),
+        label: p.label.filter(|_| has(wanted, LABEL)).map(|label| cat.label_name(label)),
+        title: text(TITLE, &p.meta.title),
+        caption: text(CAPTION, &p.meta.caption),
+        artist: text(CREATOR, &p.meta.creator),
+        copyright: text(COPYRIGHT, &p.meta.copyright),
+        copyright_marked: p.meta.copyright_status.marked().filter(|_| has(wanted, COPYRIGHT)),
+        keywords: keywords.flat,
+        hierarchical_keywords: keywords.hierarchical,
+        gps: p.meta.gps.filter(|_| has(wanted, GPS)).map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None }),
+        ..Default::default()
+    };
+    let flag = match p.flag {
+        Flag::Pick => Some("pick"),
+        Flag::Reject => Some("reject"),
+        Flag::None => None,
+    };
+    let lc: Vec<(&str, &str)> = flag.filter(|_| has(wanted, PICK)).map(|flag| ("flag", flag)).into_iter().collect();
+    let packet = lcc_meta::write_xmp_lc(&meta, &lc);
+    if has(wanted, PEOPLE) { crate::sidecar::with_regions(packet, p) } else { packet }
+}
+
+/// Which of the categories in `wanted` can't go into the file on their own, and whether the stars have to be stated
+/// along with the flag.
+fn couple(p: &Photo, look: &Look, wanted: u16, enabled: u16, overwrite: bool) -> (u16, bool) {
+    let (mut held, mut stars) = (0u16, false);
+    // a reject another app wrote stands where the stars go: writing them takes the reject back, so the two go together
+    if look.file.meta.rating.is_some_and(|rating| rating < 0) {
+        if has(wanted, PICK) {
+            stars = has(enabled, RATING) && (has(wanted, RATING) || look.catalog.same(&look.file.snapshot, RATING));
+            if !stars {
+                held |= bit(PICK);
+            }
+        }
+        if has(wanted, RATING) && !stars {
+            held |= bit(RATING);
+        }
+    }
+    if has(wanted, PEOPLE) && !overwrite {
+        // regions of the file the catalog has not read would be lost with the list that is replaced
+        let unnamed = |regions: &[lcc_meta::Region]| regions.iter().filter(|r| r.name.as_deref().is_none_or(|name| name.trim().is_empty())).count();
+        if look.file.regions_partial || unnamed(&look.file.meta.regions) > unnamed(&crate::sidecar::written_regions(p)) {
+            held |= bit(PEOPLE);
+        }
+    }
+    (held, stars)
+}
+
+/// The new bytes of a file, checked but not written.
+struct Prepared {
+    /// The categories the new bytes state as the catalog has them.
+    wrote: u16,
+    /// The categories asked for that can't be written.
+    held: u16,
+    /// The new bytes and what they say (none when nothing changes).
+    new: Option<(Vec<u8>, FileSide)>,
+}
+
+/// Merges photo `p`'s values of the categories in `wanted` into the JPEG `bytes` (what `look` was read from) and reads
+/// the result back: a category that does not come back as the catalog has it is held, and the merge done once more
+/// without it; one that changes without having been asked for refuses the file.
+fn prepare(
+    bytes: &[u8],
+    p: &Photo,
+    cat: &Catalog,
+    look: &Look,
+    wanted: u16,
+    enabled: u16,
+    overwrite: bool,
+) -> std::result::Result<Prepared, Refusal> {
+    let (mut wrote, mut held) = (wanted, 0u16);
+    for _ in 0..2 {
+        let (alone, stars) = couple(p, look, wrote, enabled, overwrite);
+        held |= alone;
+        wrote &= !alone;
+        if wrote == 0 {
+            return Ok(Prepared { wrote, held, new: None });
+        }
+        let mut owned: Vec<&str> = OWNED.iter().enumerate().filter(|(c, _)| has(wrote, *c)).flat_map(|(_, names)| names.iter().copied()).collect();
+        if stars && !has(wrote, RATING) {
+            owned.push("xmp:Rating");
+        }
+        if has(wrote, GPS) && p.meta.gps.is_none() {
+            // (an altitude says nothing without its place)
+            owned.extend(["exif:GPSAltitude", "exif:GPSAltitudeRef"]);
+        }
+        let fresh = fresh_packet(p, cat, wrote, stars);
+        let merged = lcc_meta::merge_original_jpeg_xmp(bytes, &fresh, lcc_meta::MergeRules { owned: &owned, owned_if_present: &[] })
+            .map_err(Refusal::unmergeable)?;
+        // what the next check will read
+        let after = jpeg_head(&mut merged.as_slice(), HEAD_SPAN, HEAD_STEPS)
+            .ok_or_else(|| (EmbeddedProblem::Unreadable, "its new JPEG header would not be readable".to_string()))
+            .and_then(|head| file_side(&head, p, cat))
+            .map_err(|(problem, why)| Refusal::standing(problem, why))?;
+        let which = |differs: &dyn Fn(usize) -> bool| (0..EMBEDDED_CATEGORIES.len()).filter(|c| differs(*c)).fold(0u16, |mask, c| mask | bit(c));
+        let moved = which(&|c| !has(wrote, c) && !look.file.snapshot.same(&after.snapshot, c));
+        if moved != 0 {
+            let why = format!("writing it would also change what the file says of: {}", names(moved).join(", "));
+            return Err(Refusal::standing(EmbeddedProblem::Held, why));
+        }
+        let unsaid = which(&|c| has(wrote, c) && !look.catalog.same(&after.snapshot, c));
+        if unsaid == 0 {
+            let new = (merged.as_slice() != bytes).then_some((merged, after));
+            return Ok(Prepared { wrote, held, new });
+        }
+        held |= unsaid;
+        wrote &= !unsaid;
+    }
+    if wrote == 0 {
+        return Ok(Prepared { wrote, held, new: None });
+    }
+    Err(Refusal::standing(EmbeddedProblem::Held, "the new file would not read back as the catalog has it"))
+}
+
+// Tests: something done to the file on this thread right before it is replaced (another program's edit).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_REPLACE: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes photo `p`'s values of the categories in `wanted` into the original at `path`, or says why it was left as it
+/// was. The file is read whole, must still have the header `look` was read from, and is replaced (through a temporary
+/// file beside it, read back) only while it is byte for byte what the new bytes were made from.
+fn write_original(
+    path: &str,
+    p: &Photo,
+    cat: &Catalog,
+    look: &Look,
+    wanted: u16,
+    enabled: u16,
+    overwrite: bool,
+    task: Option<&TaskGuard>,
+) -> std::result::Result<Prepared, Refusal> {
+    let original = Path::new(path);
+    replaceable(original)?;
+    let bytes = lcc_catalog::safe_file::read_no_follow_max(original, MAX_JPEG).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Refusal::missing(),
+        std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, "the file is too large to be rewritten"),
+        std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, "it is a link or not a regular file"),
+        _ => Refusal::passing(e.to_string()),
+    })?;
+    if jpeg_head(&mut bytes.as_slice(), HEAD_SPAN, HEAD_STEPS).as_ref() != Some(&look.head) {
+        return Err(Refusal::passing("the file changed while it was being read: try again"));
+    }
+    let ready = prepare(&bytes, p, cat, look, wanted, enabled, overwrite)?;
+    let Some((new, _)) = &ready.new else { return Ok(ready) };
+    #[cfg(test)]
+    BEFORE_REPLACE.with(|h| {
+        if let Some(meanwhile) = h.borrow().as_ref() {
+            meanwhile(original);
+        }
+    });
+    let mut unchanged = |real: &Path| -> std::io::Result<bool> {
+        // (the name as the catalog has it, then the bytes it leads to)
+        let now = std::fs::symlink_metadata(original)?;
+        if now.file_type().is_symlink() || !now.is_file() || linked(&now) || now.permissions().readonly() {
+            return Ok(false);
+        }
+        lcc_catalog::safe_file::same_content_as(real, &bytes)
+    };
+    // a stop asked for from here on waits for the next photo
+    if let Some(task) = task {
+        task.set_cancellable(false);
+    }
+    let replaced = lcc_catalog::safe_file::replace_verified_if(original, new, &mut unchanged);
+    if let Some(task) = task {
+        task.set_cancellable(true);
+    }
+    replaced.map_err(|e| Refusal::passing(e.to_string()))?;
+    Ok(ready)
+}
+
+/// The ops that make the catalog describe the file photo `id` has now that `bytes` are in it (its size and content
+/// hash, as [`crate::dng_update`] records them after a rewrite), for the photo and its virtual copies, appended to
+/// `ops`; returns those photos. The `:dup` mark of a duplicate imported on purpose is kept, and so is the SHA-1.
+fn describe_rewritten(cat: &Catalog, id: PhotoId, bytes: &[u8], ops: &mut Vec<Op>) -> Vec<PhotoId> {
+    let Some(ph) = cat.photo(id) else { return Vec::new() };
+    let hash = lcc_preview::hash_bytes(bytes).to_string();
+    let mut family = Vec::new();
+    for p in std::iter::once(id).chain(cat.copies_of(id)).filter_map(|id| cat.photo(id)) {
+        if !crate::cmd::convert::shares_reload_source(p, ph) {
+            continue;
+        }
+        let mark = p.content_hash.as_deref().map_or("", |h| h.get(crate::sync::base_hash(h).len()..).unwrap_or_default());
+        ops.push(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: bytes.len() as u64,
+            content_hash: Some(format!("{hash}{mark}")),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        });
+        family.push(p.id);
+    }
+    family
+}
+
 /// The photos a call names: `ids` / `id`, else a library `folder` (with the folders inside it), else an `album`,
 /// else a `scope` (`selection`, the default; `view`; `all`). Ids of photos that are not there are kept: the caller
 /// skips them.
@@ -458,17 +858,66 @@ fn record(s: &mut Session, p: &Photo, stamp: EmbeddedStamp) {
     }
 }
 
+/// Takes the stamps of photo `id` out of the undo and redo steps, now that its file has been written: a read puts one
+/// into its step, and it describes the file as it was before the write. Brought back, it would call the file the
+/// newer side after an Undo, where it is the catalog that moved. The steps keep their values.
+fn forget_older_stamps(s: &mut Session, id: PhotoId) {
+    for step in s.undo.iter_mut().chain(s.redo.iter_mut()) {
+        drop_stamps(&mut step.op, id, 0);
+    }
+}
+
+/// The stamps of photo `id` in the batch `op` (`depth` bounds nested batches; a step holds one only in a batch, with
+/// the values it goes with).
+fn drop_stamps(op: &mut Op, id: PhotoId, depth: u32) {
+    if let Op::Batch { ops } = op
+        && depth < 16
+    {
+        ops.retain(|op| !matches!(op, Op::SetEmbeddedStamp { id: of, .. } if *of == id));
+        for op in ops {
+            drop_stamps(op, id, depth.saturating_add(1));
+        }
+    }
+}
+
 /// A photo's file as it was just read, set against the catalog.
 struct Look {
     catalog: EmbeddedSnapshot,
     /// The prints of `catalog`.
     prints: EmbeddedPrints,
+    /// The file's header, as it was read ([`jpeg_head`]).
+    head: Vec<u8>,
     file: FileSide,
     /// The stamp recorded for it.
     stamp: EmbeddedStamp,
     state: EmbeddedState,
     /// The enabled categories whose values differ, but for one that was settled so ([`settle`]) and has not moved since.
     differing: u16,
+}
+
+impl Look {
+    /// The differing categories `take` says yes to, given how each stands.
+    fn choose(&self, take: impl Fn(usize, EmbeddedCategoryState) -> bool) -> u16 {
+        self.prints
+            .iter()
+            .enumerate()
+            .filter(|(c, now)| has(self.differing, *c) && take(*c, self.stamp.category(*c, **now)))
+            .fold(0u16, |mask, (c, _)| mask | bit(c))
+    }
+}
+
+/// What a job does with one photo.
+#[derive(Default)]
+struct Decision {
+    /// The categories that go from the catalog into the file.
+    write: u16,
+    /// The categories that go from the file into the catalog (never both).
+    read: u16,
+    /// The categories the catalog changed that stay out of the file, because it states a value there that the app
+    /// can't read.
+    held: u16,
+    /// Why neither, where the photo's state says more than the categories left do.
+    why: Option<&'static str>,
 }
 
 /// A photo whose file was read into the catalog: its record as it was then, and the ops that carry the values and the
@@ -489,8 +938,10 @@ pub struct EmbeddedJob {
     mode: Mode,
     /// Do it; without it, only say what would be done.
     confirm: bool,
-    /// Also replace what the catalog changed, what both sides changed, and what differs with no baseline.
+    /// Also replace what the other side changed, what both sides changed, and what differs with no baseline.
     overwrite: bool,
+    /// What a photo both sides changed gets ([`Mode::Newer`]).
+    conflicts: Conflicts,
     /// The enabled categories when the job was planned.
     mask: u16,
     /// The photos whose file is read, each with the file it had when the job was planned.
@@ -512,11 +963,17 @@ pub struct EmbeddedJob {
     differing: usize,
     /// Photos that get something from their file.
     to_read: usize,
-    /// Photos that keep something their file says otherwise.
+    /// Photos whose file gets something from the catalog.
+    to_write: usize,
+    /// Photos that go on differing from their file in something.
     left: usize,
-    /// Photos of whose file the catalog can't take something over.
+    /// Photos with something that one side can't take over from the other.
     held: usize,
-    /// Photos whose file could not be read, or that were changed while the job ran.
+    /// Photos whose file was replaced.
+    written: usize,
+    /// Photos of a write or a sync that needed nothing, or got nothing, on either side.
+    unchanged: usize,
+    /// Photos whose file could not be read or written, or that were changed while the job ran.
     failed: usize,
 }
 
@@ -526,6 +983,7 @@ impl EmbeddedJob {
         only_keys(p, command, mode.keys())?;
         let confirm = bool_opt(p, "confirm", command)?.unwrap_or(false);
         let overwrite = bool_opt(p, "overwrite", command)?.unwrap_or(false);
+        let conflicts = Conflicts::parse(command, str_opt(p, "conflicts", command)?)?;
         if cfg!(target_arch = "wasm32") {
             return Err(bad(command, "image files are read and written by the desktop app only"));
         }
@@ -537,6 +995,7 @@ impl EmbeddedJob {
             mode,
             confirm,
             overwrite,
+            conflicts,
             mask: s.embedded.mask(),
             items: Vec::new(),
             ids: Vec::new(),
@@ -549,8 +1008,11 @@ impl EmbeddedJob {
             reads: Vec::new(),
             differing: 0,
             to_read: 0,
+            to_write: 0,
             left: 0,
             held: 0,
+            written: 0,
+            unchanged: 0,
             failed: 0,
         };
         let mut seen = std::collections::HashSet::new();
@@ -620,16 +1082,29 @@ impl EmbeddedJob {
         };
         let catalog = s.catalog.embedded_snapshot(&p);
         let prints = catalog.prints();
-        let file = match read_head(path).and_then(|head| file_side(&head, &p, &s.catalog)) {
-            Ok(file) => file,
-            Err((problem, why)) => {
+        let read = read_head(path).and_then(|head| match file_side(&head, &p, &s.catalog) {
+            Ok(file) => Ok((head, file)),
+            Err((problem, why)) => Err((problem, why, true)),
+        });
+        let (head, file) = match read {
+            Ok(read) => read,
+            Err((problem, why, standing)) => {
+                // (what a link leads to is not compared, so for a check it is a file that can't be read)
+                let problem = if problem == EmbeddedProblem::Linked && !self.mode.writes() { EmbeddedProblem::Unreadable } else { problem };
                 // the baseline stays: the file may be back, or readable, the next time
-                let stamp = EmbeddedStamp::failed(p.embedded.as_ref(), problem);
+                let mut stamp = EmbeddedStamp::failed(p.embedded.as_ref(), problem);
+                if standing && self.confirm && self.mode.writes() {
+                    stamp.refused = embedded_fold(&prints, self.mask);
+                }
                 let state = stamp.state(&prints, self.mask);
                 record(s, &p, stamp);
                 count(&mut self.counts, state);
                 self.failed = self.failed.saturating_add(1);
-                self.row(json!({"id": id.0, "state": state.key(), "why": why}));
+                let mut row = json!({"id": id.0, "state": state.key(), "why": why});
+                if self.mode.writes() {
+                    row["problem"] = json!(problem.key());
+                }
+                self.row(row);
                 return;
             }
         };
@@ -645,28 +1120,190 @@ impl EmbeddedJob {
         if differing != 0 {
             self.differing = self.differing.saturating_add(1);
         }
+        let look = Look { catalog, prints, head, file, stamp, state, differing };
+        let Decision { write, read, held, why } = self.decide(&look);
         match self.mode {
             Mode::Check => self.row(json!({"id": id.0, "state": state.key(), "changed": names(differing)})),
-            Mode::ToCatalog => self.read_into_catalog(s, &p, path, &Look { catalog, prints, file, stamp, state, differing }),
+            Mode::ToCatalog => self.read_into_catalog(s, &p, path, &look, read),
+            Mode::ToFile | Mode::Newer if (write | held) != 0 => self.write_into_file(s, &p, path, &look, write, held),
+            Mode::ToFile | Mode::Newer if read != 0 => self.read_into_catalog(s, &p, path, &look, read),
+            Mode::ToFile | Mode::Newer => {
+                self.unchanged = self.unchanged.saturating_add(1);
+                if differing != 0 {
+                    self.left = self.left.saturating_add(1);
+                }
+                let mut row = json!({"id": id.0, "state": state.key(), "action": "none", "changed": [], "left": names(differing)});
+                if let Some(why) = why {
+                    row["why"] = json!(why);
+                }
+                self.row(row);
+            }
         }
     }
 
-    /// Decides which of the differing categories the catalog takes from the file of photo `p`, says so, and with
-    /// `confirm` keeps the ops for [`EmbeddedJob::finish`].
-    fn read_into_catalog(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look) {
-        let mut wanted = 0u16;
-        for (c, now) in look.prints.iter().enumerate().filter(|(c, _)| has(look.differing, *c)) {
-            let take = self.overwrite
-                || match look.stamp.category(c, *now) {
-                    EmbeddedCategoryState::FileNewer => true,
-                    // nothing is lost by filling in what the catalog leaves empty
-                    EmbeddedCategoryState::Unknown => look.catalog.is_empty(c),
-                    EmbeddedCategoryState::Same | EmbeddedCategoryState::CatalogNewer | EmbeddedCategoryState::Conflict => false,
-                };
-            if take {
-                wanted |= bit(c);
+    /// Which way each differing category of a photo goes, if any.
+    fn decide(&self, look: &Look) -> Decision {
+        use EmbeddedCategoryState as St;
+        // whether this call puts category `c`, standing as `st`, into the file; a change of the catalog's alone is not put
+        // over a value in `unread`
+        let goes = |c: usize, st: St, unread: u16| {
+            let newer = st == St::CatalogNewer && !has(unread, c);
+            match (self.mode, look.state) {
+                // nothing is lost by filling in what the file says nothing of
+                (Mode::ToFile, _) => self.overwrite || newer || (st == St::Unknown && !has(unread, c) && look.file.snapshot.is_empty(c)),
+                (Mode::Newer, EmbeddedState::Conflict) if self.conflicts == Conflicts::Catalog => newer || matches!(st, St::FileNewer | St::Conflict),
+                (Mode::Newer, EmbeddedState::CatalogNewer) => newer,
+                _ => false,
+            }
+        };
+        // (the stars a reject hides are stated anew whenever the catalog's flag replaces the reject, whichever side changed
+        // the flag, which itself is never unread)
+        let flag_goes = look.choose(|c, st| c == PICK && goes(c, st, 0)) != 0;
+        let unread = look.file.unread() & if flag_goes { !bit(RATING) } else { u16::MAX };
+        let write = || {
+            let write = look.choose(|c, st| goes(c, st, unread));
+            let unwritable = look.choose(|c, st| st == St::CatalogNewer && has(unread, c));
+            Decision { write, held: unwritable & !write, ..Default::default() }
+        };
+        let read = |read: u16| Decision { read, ..Default::default() };
+        let neither = |why: &'static str| Decision { why: Some(why), ..Default::default() };
+        match (self.mode, look.state) {
+            (Mode::Check, _) => Decision::default(),
+            // nothing is lost by filling in what the catalog leaves empty
+            (Mode::ToCatalog, _) => {
+                read(look.choose(|c, st| self.overwrite || st == St::FileNewer || (st == St::Unknown && look.catalog.is_empty(c))))
+            }
+            (Mode::ToFile, _) | (Mode::Newer, EmbeddedState::CatalogNewer) => write(),
+            (Mode::Newer, EmbeddedState::FileNewer) => read(look.choose(|_, st| st == St::FileNewer)),
+            (Mode::Newer, EmbeddedState::Conflict) => match self.conflicts {
+                Conflicts::Skip => neither("both sides changed: say which one wins"),
+                Conflicts::Catalog => write(),
+                Conflicts::File => read(look.choose(|_, st| st != St::Unknown)),
+            },
+            (Mode::Newer, EmbeddedState::Unknown) => neither("there is no baseline to say which side is newer: read or write it"),
+            (Mode::Newer, EmbeddedState::InSync | EmbeddedState::Unsupported | EmbeddedState::Missing | EmbeddedState::Unreadable) => {
+                Decision::default()
             }
         }
+    }
+
+    /// Writes the categories in `wanted` into the file of photo `p` and records what came of it, or without `confirm`
+    /// only says what would be written, by the file's header. Those in `unwritable` are held as they are.
+    fn write_into_file(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look, wanted: u16, unwritable: u16) {
+        let made = if wanted == 0 {
+            Ok(Prepared { wrote: 0, held: 0, new: None })
+        } else if self.confirm {
+            write_original(path, p, &s.catalog, look, wanted, self.mask, self.overwrite, self.task.as_ref())
+        } else {
+            // (what follows the first scan is looked at when the file is written)
+            replaceable(Path::new(path)).and_then(|()| {
+                let short = [look.head.as_slice(), &[0xffu8, 0xd9][..]].concat();
+                prepare(&short, p, &s.catalog, look, wanted, self.mask, self.overwrite)
+            })
+        };
+        let ready = match made {
+            Ok(ready) => ready,
+            Err(refusal) => {
+                self.left = self.left.saturating_add(1);
+                if self.confirm {
+                    self.failed = self.failed.saturating_add(1);
+                    self.keep_refusal(s, p.id, look, &refusal);
+                }
+                let mut row = json!({
+                    "id": p.id.0,
+                    "state": look.state.key(),
+                    "action": "none",
+                    "changed": [],
+                    "left": names(look.differing),
+                    "why": refusal.why,
+                });
+                if let Some(problem) = refusal.problem {
+                    row["problem"] = json!(problem.key());
+                }
+                self.row(row);
+                return;
+            }
+        };
+        let Prepared { wrote, held, new } = ready;
+        let held = held | unwritable;
+        let wrote = if new.is_some() { wrote } else { 0 };
+        let left = look.differing & !wrote & !held;
+        if new.is_some() {
+            self.to_write = self.to_write.saturating_add(1);
+            if self.confirm {
+                self.written = self.written.saturating_add(1);
+            }
+        } else {
+            self.unchanged = self.unchanged.saturating_add(1);
+        }
+        if (left | held) != 0 {
+            self.left = self.left.saturating_add(1);
+        }
+        if held != 0 {
+            self.held = self.held.saturating_add(1);
+        }
+        let mut row = json!({
+            "id": p.id.0,
+            "state": look.state.key(),
+            "action": if new.is_some() { "write" } else { "none" },
+            "changed": names(wrote),
+            "left": names(left),
+        });
+        if held != 0 {
+            row["held"] = json!(names(held));
+        }
+        if self.confirm {
+            // the new baseline: the two sides agree on what was written
+            let mut stamp = match &new {
+                Some((_, after)) => EmbeddedStamp::observed(Some(&look.stamp), &look.catalog, &after.snapshot),
+                None => look.stamp.clone(),
+            };
+            if held != 0 {
+                stamp.problem = Some(EmbeddedProblem::Held);
+                stamp.refused = embedded_fold(&look.prints, self.mask);
+            } else if new.is_some() {
+                stamp.refused = 0;
+            }
+            match new {
+                Some((bytes, _)) => {
+                    // at once, file by file: the file is replaced whatever becomes of the rest of the job
+                    let mut ops = vec![Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) }];
+                    let family = describe_rewritten(&s.catalog, p.id, &bytes, &mut ops);
+                    match s.apply_system(Op::Batch { ops }) {
+                        Ok(()) => forget_older_stamps(s, p.id),
+                        Err(e) => {
+                            log::warn!("photo {}: its image file was written, but the catalog's record of it was not: {e}", p.id.0);
+                            row["why"] = json!(format!("the file was written, but the catalog could not record it: {e}"));
+                        }
+                    }
+                    for id in family {
+                        s.media.forget(id);
+                    }
+                }
+                None => {
+                    if let Some(now) = s.catalog.photo(p.id).cloned() {
+                        record(s, &now, stamp);
+                    }
+                }
+            }
+        }
+        self.row(row);
+    }
+
+    /// Records why the file of photo `id` was not written. A standing reason takes the photo off what waits to be
+    /// written until its catalog values change; a failure that says nothing about the file is only reported.
+    fn keep_refusal(&self, s: &mut Session, id: PhotoId, look: &Look, refusal: &Refusal) {
+        let (Some(problem), Some(now)) = (refusal.problem, s.catalog.photo(id).cloned()) else { return };
+        let mut stamp = EmbeddedStamp::failed(Some(&look.stamp), problem);
+        if refusal.standing {
+            stamp.refused = embedded_fold(&look.prints, self.mask);
+        }
+        record(s, &now, stamp);
+    }
+
+    /// Copies the categories in `wanted` from the file of photo `p`: says so, and with `confirm` keeps the ops for
+    /// [`EmbeddedJob::finish`].
+    fn read_into_catalog(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look, wanted: u16) {
         let left = look.differing & !wanted;
         let (mut ops, q, held) = catalog_ops(p, &look.file, wanted, self.mask, &s.catalog, path);
         let read = wanted & !held;
@@ -674,6 +1311,8 @@ impl EmbeddedJob {
         let changes = !ops.is_empty();
         if changes {
             self.to_read = self.to_read.saturating_add(1);
+        } else {
+            self.unchanged = self.unchanged.saturating_add(1);
         }
         if (left | held) != 0 {
             self.left = self.left.saturating_add(1);
@@ -743,9 +1382,10 @@ impl EmbeddedJob {
         Ok(read)
     }
 
-    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated}`. A read adds `plan`:
-    /// `{read, left, differing}`, and with `confirm` commits what it gathered (that of a stopped job too) and adds
-    /// `{read, held, failed}`. It must therefore run inside a command.
+    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated}`. All but a check add
+    /// `plan`: `{read?, write?, left, differing}`, and with `confirm` commit what was read (that of a stopped job too)
+    /// and add `{read?, written?, unchanged?, held, failed}`; files were written as the job went. It must therefore run
+    /// inside a command.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         let read = self.commit_reads(s)?;
         let (total, done) = (self.total(), self.done());
@@ -761,13 +1401,27 @@ impl EmbeddedJob {
             "photos": self.rows,
             "truncated": self.truncated,
         });
-        if self.mode == Mode::ToCatalog {
-            result["plan"] = json!({"read": self.to_read, "left": self.left, "differing": self.differing});
-            if self.confirm {
+        if self.mode == Mode::Check {
+            return Ok(result);
+        }
+        let reads = matches!(self.mode, Mode::ToCatalog | Mode::Newer);
+        result["plan"] = json!({"left": self.left, "differing": self.differing});
+        if reads {
+            result["plan"]["read"] = json!(self.to_read);
+        }
+        if self.mode.writes() {
+            result["plan"]["write"] = json!(self.to_write);
+        }
+        if self.confirm {
+            if reads {
                 result["read"] = json!(read);
-                result["held"] = json!(self.held);
-                result["failed"] = json!(self.failed);
             }
+            if self.mode.writes() {
+                result["written"] = json!(self.written);
+                result["unchanged"] = json!(self.unchanged);
+            }
+            result["held"] = json!(self.held);
+            result["failed"] = json!(self.failed);
         }
         Ok(result)
     }
@@ -819,7 +1473,7 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// A check or a read of image-file metadata started with `background: true` has not ended yet.
+    /// Work on image-file metadata started with `background: true` has not ended yet.
     pub fn embedded_job_running(&self) -> bool {
         self.embedded_run.job.is_some()
     }

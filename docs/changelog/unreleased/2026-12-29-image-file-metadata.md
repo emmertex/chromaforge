@@ -1,6 +1,9 @@
 ## Library
 
-- **Check and read metadata in JPEG files:** control commands compare the metadata inside JPEG originals with the catalog, say which side is newer, and read the file's changes into the catalog. (#2258)
+- **Metadata inside JPEG files:** control commands compare the metadata in JPEG originals with the catalog, say which side is newer, and copy the changes either way: into the catalog, or into the files. (#2258)
   - `photo.checkEmbeddedMetadata` compares category by category against the last time both sides agreed, never by file dates: in sync, catalog newer, file newer, conflict, or unknown. `photo.embeddedMetadataStatus`, `library.filterEmbeddedMetadata` and `library.embeddedMetadataPreferences` report it, show the photos in one state and choose the categories.
   - `photo.readMetadataFromImageFiles` previews, and with `confirm: true` reads what the file changed, removed values included, in one undo step. What the catalog changed, or both sides did, is replaced only with `overwrite: true`.
-  - JPEG files only; sidecars take no part, and no image file is changed.
+  - `photo.writeMetadataToImageFiles` previews, and with `confirm: true` writes what the catalog changed into the file's XMP packet. The picture, Exif, IPTC and the rest of the XMP stay as they are, and no develop settings are written. Undo does not take a written file back.
+  - `photo.syncMetadataWithImageFiles` goes by which side is newer, and leaves conflicts unless told which side wins.
+  - A file the app can't rewrite safely is left untouched, with the reason: links and hard links, read-only files, files with more than one picture, signed content or data after the image, extended XMP, and metadata too large for a JPEG.
+  - JPEG files only; sidecars take no part.
