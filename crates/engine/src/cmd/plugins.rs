@@ -89,7 +89,8 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     g
 }
 
-/// Puts `m` in the place of the process-wide manager and hands back what was there (hold [`TEST_PLUGINS`]).
+/// Puts `m` in the place of the process-wide manager and hands back what was there.
+/// Hold [`tests::turn`] until it is back; a test that also holds [`TEST_PLUGINS`] takes that first.
 #[cfg(test)]
 pub(crate) fn swap_manager_for_test(m: Option<Manager>) -> Option<Manager> {
     std::mem::replace(&mut *manager_slot(), m)
@@ -4122,6 +4123,7 @@ pub(crate) mod tests {
 
     #[test]
     fn commands_never_grant_and_a_run_or_prepare_step_the_user_started_leaves_an_ask() {
+        let _turn = turn();
         // commands never grant, and a run the user started leaves an ask
         {
             let id = "test.asks";
@@ -4210,7 +4212,6 @@ pub(crate) mod tests {
         }
         // agents cannot grant programs
         {
-            let _turn = turn();
             let mut s = Session::with_demo();
             let grant = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
             let _ = manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog");

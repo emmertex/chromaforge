@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::Photo;
-use lcc_develop::{EmbeddedVignettingMap, VignettingMapId};
+use lcc_develop::{EmbeddedVignettingMap, VignettingMapId, VignettingMapOrigin};
 use lcc_raw::gaintable::SourcePlacement;
 use serde::{Deserialize, Serialize};
 
@@ -365,13 +365,19 @@ pub fn covers(a: &EmbeddedVignettingMap, b: &EmbeddedVignettingMap) -> bool {
     fa == fb && ax <= bx && ay <= by && ax.saturating_add(aw) >= bx.saturating_add(bw) && ay.saturating_add(ah) >= by.saturating_add(bh)
 }
 
-/// Whether two references are of the same setup: the same camera model, the same lens (or both unnamed), the same
-/// aperture (within [`SAME_STOPS`], or both unrecorded) and for a zoom a focal length within [`same_zoom_focal`]. The
-/// body's serial doesn't count. Within a setup, one reference is in use per image area; Create replaces those its new
-/// reference covers ([`covers`]: an FX reference replaces a DX one) and keeps those it doesn't (a DX reference leaves
-/// the FX one for full-frame shots).
-pub fn same_setup(a: &EmbeddedVignettingMap, b: &EmbeddedVignettingMap) -> bool {
-    let (x, y) = (&a.source, &b.source);
+/// One way two reference shots' setups can differ ([`setup_differences`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupDifference {
+    Camera,
+    Lens,
+    FocalLength,
+    Aperture,
+}
+
+/// What sets two reference shots' setups apart: the camera model, the lens (either both name the same one or neither
+/// names one), for a zoom a focal length further off than [`same_zoom_focal`], and the aperture (more than
+/// [`SAME_STOPS`] apart, or recorded on one side only). The body's serial doesn't count.
+pub fn setup_differences(x: &VignettingMapOrigin, y: &VignettingMapOrigin) -> Vec<SetupDifference> {
     let text = |p: Option<&str>, q: Option<&str>| match (p.map(str::trim).filter(|v| !v.is_empty()), q.map(str::trim).filter(|v| !v.is_empty())) {
         (Some(p), Some(q)) => same_text(p, q),
         (None, None) => true,
@@ -383,10 +389,22 @@ pub fn same_setup(a: &EmbeddedVignettingMap, b: &EmbeddedVignettingMap) -> bool 
         (Some(_), None, None) => true,
         _ => false,
     };
-    text(x.model.as_deref(), y.model.as_deref())
-        && text(x.lens.as_deref(), y.lens.as_deref())
-        && same_aperture(x.aperture, y.aperture).is_ok()
-        && focal
+    [
+        (SetupDifference::Camera, text(x.model.as_deref(), y.model.as_deref())),
+        (SetupDifference::Lens, text(x.lens.as_deref(), y.lens.as_deref())),
+        (SetupDifference::FocalLength, focal),
+        (SetupDifference::Aperture, same_aperture(x.aperture, y.aperture).is_ok()),
+    ]
+    .into_iter()
+    .filter_map(|(what, same)| (!same).then_some(what))
+    .collect()
+}
+
+/// Whether two references are of the same setup (no [`setup_differences`]). Within a setup, one reference is in use
+/// per image area; Create replaces those its new reference covers ([`covers`]: an FX reference replaces a DX one) and
+/// keeps those it doesn't (a DX reference leaves the FX one for full-frame shots).
+pub fn same_setup(a: &EmbeddedVignettingMap, b: &EmbeddedVignettingMap) -> bool {
+    setup_differences(&a.source, &b.source).is_empty()
 }
 
 #[cfg(test)]

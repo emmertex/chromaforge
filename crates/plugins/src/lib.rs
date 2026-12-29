@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod about;
-mod b64;
+/// The host's base64 reader and writer; public for the parity test with the engine's and the SDK's.
+#[doc(hidden)]
+pub mod b64;
 pub mod background;
 mod context;
 pub mod manager;
@@ -23,12 +24,12 @@ pub mod signature;
 mod store;
 pub mod updates;
 
-pub use about::About;
 pub use context::{
     COPY_TICK, CopyRequest, DngRequest, HostApi, JobReporter, JobUnit, MAX_FORM_NAME, MAX_FORM_PARTS, MAX_HTTP_TIMEOUT_SECS, MAX_JOB_LABEL,
     MAX_RESPONSE_HEADERS, MAX_SECRET_BYTES, MAX_SPAWNED, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, RUN_TICK, SecretOp,
     SecretRequest, SpawnRequest, Unwatched, secret_service,
 };
+pub use lcc_pluginkit::about::{self, About};
 pub use manager::{
     BeforeImportAsk, Begun, Denial, Failed, Installed, LastCheck, MAX_BATCH, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView,
     SignerAnswer, UpdateCheck, duplicate_error, read_module,

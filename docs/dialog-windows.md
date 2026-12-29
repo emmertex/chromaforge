@@ -215,6 +215,8 @@ they gave it.
 | `dialogs.rs`: aiModels | content | both | 380 | 280 × 160 | the middle | until quit | yes |
 | `dialogs.rs`: lightroomCatalog | question | no | 440 | – | the middle | fixed | yes |
 | `dialogs.rs`: lightroomDestination | form | both | 480 | 280 × 160 | the middle | until quit | yes |
+| `dialogs.rs`: lightroomQuestion | question | no | 480 | – | the middle | fixed | yes |
+| `dialogs.rs`: lightroomStopped | question | no | 480 | – | the middle | fixed | yes |
 | `dialogs.rs`: saveEffect | form | both | 380 | 280 × 160 | the middle | until quit | yes |
 | `dialogs.rs`: manageEffects | content | both | 560 | 280 × 160 | the middle | until quit | yes |
 | `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | the middle | across restarts | yes |

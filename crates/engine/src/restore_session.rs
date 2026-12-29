@@ -155,6 +155,8 @@ impl Session {
     /// [`Session::close_for_restore`], and where the library stood once it was closed (its catalog's `seq` and the id counter, exactly):
     /// what an undo checks the library against.
     fn close_for_restore_at(&mut self) -> Result<(Option<LibraryLock>, lcc_catalog::restore_journal::Restored)> {
+        // (before anything is closed: the library goes back as it was, and the import goes on)
+        self.refuse_while_importing(crate::import_turn::Refused::Restore)?;
         let Some(lib) = self.library.as_ref() else { return Err(EngineError::Other("no library is open".into())) };
         if !lib.on_disk {
             return Err(EngineError::Other("the library is not kept in a folder, so it can't be restored in place".into()));
@@ -388,6 +390,7 @@ impl Session {
     /// Take a library that is not open in this session for a restore or an undo: its lock, with the session saying it is
     /// closed for that folder.
     fn claim_closed(&mut self, dir: &std::path::Path) -> Result<Option<LibraryLock>> {
+        self.refuse_while_importing(crate::import_turn::Refused::Restore)?;
         if self.library.is_some() || self.restore.is_some() {
             return Err(EngineError::Other("close the open catalog first: a restore of another one can't be made beside it".into()));
         }

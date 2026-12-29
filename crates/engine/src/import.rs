@@ -697,75 +697,97 @@ impl ImportDefaults {
     }
 }
 
-/// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
-/// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
-/// camera's, so reading the file must not take it back.
-pub(crate) fn lens_on_without_camera(s: &Session, p: &Photo) -> bool {
-    let mut plain = p.clone();
-    plain.embedded_lens = None;
-    apply_import_defaults(s, &mut plain);
-    plain.develop.optics.lens_profile
+/// What a new photo starts with: the import defaults, and what they name. Borrowed, so that whoever imports in several
+/// steps can keep the values the import began with.
+#[derive(Clone, Copy)]
+pub struct NewPhotoLook<'a> {
+    pub(crate) defaults: &'a ImportDefaults,
+    pub(crate) metadata_presets: &'a [crate::cmd::metadata::MetadataPreset],
+    pub(crate) presets: &'a crate::presets::PresetList,
+    pub(crate) bodies: crate::profile_bodies::Bodies<'a>,
 }
 
-/// Give a freshly imported photo its default settings: the camera defaults, then the matching
-/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
-pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
-    // metadata defaults fill gaps only: the file's own copyright / creator win
-    let d = &s.import_defaults;
-    if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
-        p.meta.copyright = d.copyright.trim().to_string();
+impl<'a> NewPhotoLook<'a> {
+    /// As the session has them now.
+    pub fn of(s: &'a Session) -> NewPhotoLook<'a> {
+        NewPhotoLook { defaults: &s.import_defaults, metadata_presets: &s.metadata_presets, presets: &s.presets, bodies: s.bodies() }
     }
-    if p.meta.creator.trim().is_empty() && !d.creator.trim().is_empty() {
-        p.meta.creator = d.creator.trim().to_string();
+
+    /// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
+    /// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
+    /// camera's, so reading the file must not take it back.
+    pub(crate) fn lens_on_without_camera(&self, p: &Photo) -> bool {
+        let mut plain = p.clone();
+        plain.embedded_lens = None;
+        self.apply_to(&mut plain);
+        plain.develop.optics.lens_profile
     }
-    if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-        crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
-    }
-    // a new photo starts with Constrain Crop as the preference says (on unless turned off); it is
-    // part of the photo's defaults, like its process, so it is not an edit
-    if p.develop.geometry.constrain_crop == d.crop_unconstrained {
-        let mut fresh = (*p.develop).clone();
-        fresh.geometry.constrain_crop = !d.crop_unconstrained;
-        p.develop = std::sync::Arc::new(fresh);
-    }
-    let base = p.camera_defaults();
-    // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let raw = p.develops_raw();
-    let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
-    match preset {
-        Some(pr) => {
-            // (a preset naming one white balance number is resolved on the photo's scale: issue #2910)
-            let info = crate::cmd::develop::wb_partial_names_one_number(&pr.settings).then(|| crate::media::source_info(p));
-            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, info.as_ref()));
+
+    /// Give a freshly imported photo its default settings: the camera defaults, then the matching
+    /// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
+    pub fn apply_to(&self, p: &mut Photo) {
+        // metadata defaults fill gaps only: the file's own copyright / creator win
+        let d = self.defaults;
+        if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
+            p.meta.copyright = d.copyright.trim().to_string();
+        }
+        if p.meta.creator.trim().is_empty() && !d.creator.trim().is_empty() {
+            p.meta.creator = d.creator.trim().to_string();
+        }
+        if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| self.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
+            crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
+        }
+        // a new photo starts with Constrain Crop as the preference says (on unless turned off); it is
+        // part of the photo's defaults, like its process, so it is not an edit
+        if p.develop.geometry.constrain_crop == d.crop_unconstrained {
+            let mut fresh = (*p.develop).clone();
+            fresh.geometry.constrain_crop = !d.crop_unconstrained;
+            p.develop = std::sync::Arc::new(fresh);
+        }
+        let base = p.camera_defaults();
+        // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
+        let raw = p.develops_raw();
+        let preset = self.defaults.preset_for(raw, &p.meta.camera).and_then(|id| self.presets.iter().find(|x| x.id == id));
+        match preset {
+            Some(pr) => {
+                // (a preset naming one white balance number is resolved on the photo's scale: issue #2910)
+                let info = crate::cmd::develop::wb_partial_names_one_number(&pr.settings).then(|| crate::media::source_info(p));
+                let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, info.as_ref()));
+                p.develop = look.clone();
+                p.import_look = (*look != base).then_some(look);
+            }
+            None => {
+                p.develop = std::sync::Arc::new(base);
+                p.import_look = None;
+            }
+        }
+        // AI Denoise above the ISO chosen (Settings ▸ Import): part of the look the photo starts from
+        if self.defaults.denoise_on_import(p) && !p.develop.enhance.denoise_enabled() {
+            let mut d = (*p.develop).clone();
+            d.enhance.denoise_on = Some(true);
+            if !(d.enhance.denoise.is_finite() && d.enhance.denoise > 0.0) {
+                d.enhance.denoise = 50.0;
+            }
+            let look = std::sync::Arc::new(d);
             p.develop = look.clone();
-            p.import_look = (*look != base).then_some(look);
+            p.import_look = Some(look);
         }
-        None => {
-            p.develop = std::sync::Arc::new(base);
-            p.import_look = None;
+        // the body's own camera profile, while the photo is on the camera's default (OneSlips, LR-PROF-BODY)
+        if p.develop.profile.camera.is_empty()
+            && let Some(id) = self.bodies.default_for(p, false).map(str::to_string)
+        {
+            let mut d = (*p.develop).clone();
+            d.profile.camera = id;
+            let look = std::sync::Arc::new(d);
+            p.develop = look.clone();
+            p.import_look = Some(look);
         }
     }
-    // AI Denoise above the ISO chosen (Settings ▸ Import): part of the look the photo starts from
-    if s.import_defaults.denoise_on_import(p) && !p.develop.enhance.denoise_enabled() {
-        let mut d = (*p.develop).clone();
-        d.enhance.denoise_on = Some(true);
-        if !(d.enhance.denoise.is_finite() && d.enhance.denoise > 0.0) {
-            d.enhance.denoise = 50.0;
-        }
-        let look = std::sync::Arc::new(d);
-        p.develop = look.clone();
-        p.import_look = Some(look);
-    }
-    // the body's own camera profile, while the photo is on the camera's default (OneSlips, LR-PROF-BODY)
-    if p.develop.profile.camera.is_empty()
-        && let Some(id) = s.body_default(p).map(str::to_string)
-    {
-        let mut d = (*p.develop).clone();
-        d.profile.camera = id;
-        let look = std::sync::Arc::new(d);
-        p.develop = look.clone();
-        p.import_look = Some(look);
-    }
+}
+
+/// [`NewPhotoLook::apply_to`] with the session's defaults.
+pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
+    NewPhotoLook::of(s).apply_to(p);
 }
 
 /// The web file picker's accept list, derived from [`EXTENSIONS`]. Each extension
@@ -3793,7 +3815,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     && info.preview_only.is_some()
                     && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
                     && !sidecar.as_ref().is_some_and(crate::sidecar::SidecarData::turns_lens_on)
-                    && !lens_on_without_camera(s, &p)
+                    && !NewPhotoLook::of(s).lens_on_without_camera(&p)
                 {
                     p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
                 }
@@ -4181,6 +4203,7 @@ impl Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

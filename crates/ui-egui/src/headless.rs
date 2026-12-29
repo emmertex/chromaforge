@@ -275,6 +275,10 @@ pub struct Headless {
     pub window_focused: bool,
     /// The simulated window is covered or minimized (off by default).
     pub window_occluded: bool,
+    /// Where the simulated window is on the desktop (`None`: the host doesn't say).
+    pub window_position: Option<egui::Pos2>,
+    /// The simulated window is minimised (off by default).
+    pub window_minimized: bool,
     /// The pretend host asks the window to close in the next frame, as the close button or the system does
     /// (`close_requested`); the app may answer `CancelClose` ([`Self::window_commands`]).
     pub host_close: bool,
@@ -285,6 +289,22 @@ pub struct Headless {
     pub last_cursor: egui::CursorIcon,
     /// Files the pretend host drops on the window in the next frame (as a desktop host reports a drag-and-drop).
     pub dropped: Vec<std::path::PathBuf>,
+    /// Stays the last field: fields drop in this order, so it runs once `app` is gone.
+    #[cfg(test)]
+    _give_back: GiveBack,
+}
+
+/// Gives back what a dropped session's renders left in the GPU's recycled buffers. The pool is the whole process's, so
+/// without this a test that opens several sessions in turn keeps the earlier ones' buffers while it renders the next:
+/// memory that tests run side by side on a 16 GB machine don't have. It does not lower what one large session needs.
+#[cfg(test)]
+struct GiveBack;
+
+#[cfg(test)]
+impl Drop for GiveBack {
+    fn drop(&mut self) {
+        lcc_engine::memory::trim_now();
+    }
 }
 
 /// A file the pretend host drops on the window ([`Headless::dropped`]).
@@ -357,9 +377,13 @@ impl Headless {
             window_maximized: false,
             window_focused: true,
             window_occluded: false,
+            window_position: None,
+            window_minimized: false,
             host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
+            #[cfg(test)]
+            _give_back: GiveBack,
         }
     }
 
@@ -402,6 +426,8 @@ impl Headless {
             info.maximized = Some(self.window_maximized);
             info.focused = Some(self.window_focused);
             info.occluded = Some(self.window_occluded);
+            info.minimized = Some(self.window_minimized);
+            info.outer_rect = self.window_position.map(|p| egui::Rect::from_min_size(p, egui::vec2(800.0, 600.0)));
             if std::mem::take(&mut self.host_close) {
                 info.events.push(egui::ViewportEvent::Close);
             }

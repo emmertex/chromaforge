@@ -173,6 +173,15 @@ fn chart_shots_give_a_measured_camera_entry() {
     let profile = lcc_raw::dcp::parse(&std::fs::read(&dcp).unwrap()).unwrap();
     assert!(lcc_raw::color::has_matrix(&profile.color));
     assert!(prev.join("day.chart.png").is_file() && prev.join("tungsten.chart.png").is_file());
+
+    // the profile or report is never written over a shot that was read, and nothing else is written either
+    let before = std::fs::read(&day).unwrap();
+    for flag in ["--dcp", "--report"] {
+        let out = Command::new(BIN).args(["calibrate-chart", "--shot", s(&day), "--corners", &c, flag, s(&day)]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("would replace"), "{flag}: {err}");
+        assert_eq!(std::fs::read(&day).unwrap(), before, "{flag}");
+    }
 }
 
 #[test]

@@ -42,8 +42,12 @@ impl ImageData {
     /// Decodes and returns a single channel plane.
     pub fn decode_channel(&self, header: &Header, index: usize) -> Result<Vec<u8>> {
         let all = self.decode(header)?;
-        let plane = header.row_bytes() * header.height as usize;
-        all.get(index * plane..(index + 1) * plane)
+        let plane = header.row_bytes().checked_mul(header.height as usize);
+        plane
+            .and_then(|len| {
+                let start = index.checked_mul(len)?;
+                all.get(start..start.checked_add(len)?)
+            })
             .map(<[u8]>::to_vec)
             .ok_or_else(|| crate::error::PsdError::invalid(format!("no merged channel {index}")))
     }

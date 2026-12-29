@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
-use lcc_develop::DevelopSettings;
+use lcc_develop::{DevelopSettings, FilterStage};
 use lcc_pipeline::{Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lcc_preview::{Hash128, Hasher128, Lru, PreviewCache};
 use lcc_raster::{Histogram, Rgb32f, Rgba8};
@@ -624,6 +624,10 @@ pub struct Made {
     generation: Option<u64>,
     /// The denoise term of the picture the render took, when the source says which it is (`None`: the job's own).
     denoise: Option<u64>,
+    /// For a render that runs plug-in filters, [`plugin_filters_term`] when it began and the filter registry's
+    /// generation before that was read: a render during which a filter was installed or removed may have run either
+    /// build, and is not kept ([`Self::keepable`]). `None`: it runs none, or this is not known (the job's own).
+    filters: Option<(u64, u64)>,
     /// Whether the original's film inputs, which a render of a source that lacks them asks for ([`RenderJob::film_lookup`]),
     /// were got or are known not to exist; `false`: the file did not decode or could not be read, and the render went
     /// without them (a base curve with no white scale to divide by). That may have been the machine's, a later ask may
@@ -634,15 +638,18 @@ pub struct Made {
 impl Made {
     /// A render backed by `backing`, with nothing else known of what it ran under: the job's own terms stand for them.
     pub const fn of(backing: Backing) -> Self {
-        Made { backing, models: None, generation: None, denoise: None, film_settled: true }
+        Made { backing, models: None, generation: None, denoise: None, filters: None, film_settled: true }
     }
 
     /// Whether what a render made is to be kept: not when the AI models changed while it ran (it may have used the
-    /// one that was removed or the one that came, and either key would name the other's picture), and not when it went
+    /// one that was removed or the one that came, and either key would name the other's picture), likewise when a
+    /// plug-in filter was installed or removed while a render that runs filters ran, and not when it went
     /// without film inputs it could not get (a failure the key does not name, so the picture would stand in for the one
     /// the inputs make until something else moved the key).
     pub(crate) fn keepable(&self) -> bool {
-        self.film_settled && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+        self.film_settled
+            && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+            && self.filters.is_none_or(|(_, before)| before == crate::filter_plugins::registry().generation())
     }
 }
 
@@ -1754,6 +1761,8 @@ impl MediaCache {
             linear_dng: crate::linear_dng::cache_term(p),
             // (a camera profile over Calibrated camera colour)
             profile_tone: profile_tone_term(p, settings),
+            // (a plug-in filter installed, updated or removed)
+            plugin_filters: plugin_filters_term(settings),
             models_identity: if models { models_identity() } else { 0 },
             model_generation: if models { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
@@ -2046,6 +2055,11 @@ impl MediaCache {
     }
 }
 
+/// The longest edge a view is rendered at for the screen: the loupe's ceiling and the largest standard preview.
+pub const MAX_VIEW_EDGE: usize = 8192;
+// (a view that size, square at most, is one the disk cache keeps)
+const _: () = assert!(lcc_preview::disk::fits_cache(MAX_VIEW_EDGE, MAX_VIEW_EDGE));
+
 /// The error of a render skipped because a newer request replaced it ([`RenderJob::superseded`]).
 pub const SUPERSEDED: &str = "replaced by a newer render";
 
@@ -2126,6 +2140,9 @@ pub struct RenderJob {
     /// exact size is missing, a larger cached tile serves this job shrunk via [`fit_for_display`]
     /// instead of re-rendering from source. Empty for non-face jobs.
     pub larger_face_keys: Vec<Hash128>,
+    /// The longest edge of the copy a preview build keeps under [`Self::latest`] (`None`: the render as it is).
+    /// A 1:1 build sets it, so the full-size picture is only under the key that discarding 1:1 previews removes.
+    pub latest_max_edge: Option<usize>,
 }
 
 /// A render left on the GPU for the window to draw ([`RenderResult::frame`]).
@@ -2346,7 +2363,12 @@ impl RenderJob {
                 Some(twin) => twin.key.as_deref().map(denoise_term),
             }
         };
-        Made { backing: source.backing(), models, generation, denoise, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
+        let filters = (!self.settings.plugin_filters.is_empty()).then(|| {
+            // (the generation before the term, so a change after the term was read is seen by `keepable`)
+            let generation = crate::filter_plugins::registry().generation();
+            (plugin_filters_term(&self.settings), generation)
+        });
+        Made { backing: source.backing(), models, generation, denoise, filters, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
     }
 
     /// The film inputs this job's render takes from the original, when it takes any: a base curve divides the scene value
@@ -2559,6 +2581,12 @@ impl RenderJob {
     }
 
     /// This job's result when it fails with `e`.
+    /// The result of this job failing with `e`: what a frontend answers with when its own work on the job's
+    /// result fails, so the request is still answered.
+    pub fn failure(&self, e: String) -> RenderResult {
+        self.failed(e)
+    }
+
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
             request_id: self.request_id,
@@ -3159,14 +3187,19 @@ impl QuickJob {
     /// The stand-in, from the first source that has one. A panic inside is this job's failure
     /// (see [`RenderJob::run`]).
     pub fn run(self) -> RenderResult {
-        let (request_id, photo, key) = (self.request_id, self.photo, self.key);
-        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult {
-            request_id,
+        let failed = self.failure(String::new());
+        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
+    }
+
+    /// [`RenderJob::failure`] for a stand-in.
+    pub fn failure(&self, e: String) -> RenderResult {
+        RenderResult {
+            request_id: self.request_id,
             source_key: None,
             placement: None,
-            photo,
+            photo: self.photo,
             level: SourceLevel::Thumb,
-            key,
+            key: self.key,
             rendered: Err(e),
             gpu_fallback: None,
             loaded: None,
@@ -3174,7 +3207,7 @@ impl QuickJob {
             display: None,
             hdr_texels: None,
             frame: None,
-        })
+        }
     }
 
     fn run_unguarded(self) -> RenderResult {
@@ -3556,6 +3589,11 @@ key_terms! {
     /// contrast no longer follows that option: its pictures kept before are not found. 0 for any other photo. The
     /// earlier state is not listed: the cache's size limit takes those pictures.
     Stable profile_tone = 0x0B, at_thumb Keep, earlier never, up_to 0;
+    /// Stable: the installed builds of the plug-in filters the settings run ([`plugin_filters_term`]): 0 when they run
+    /// none. Installing, updating or removing one of them is another value, so a picture kept from the old build (or
+    /// made without the filter) is not found. The earlier builds are not known: the cache's size limit takes those
+    /// pictures.
+    Stable plugin_filters = 0x0C, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
     PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
@@ -3625,6 +3663,22 @@ pub(crate) fn models_identity_alone(slot: lcc_pipeline::auto_mask::ModelSlot) ->
 pub(crate) fn profile_tone_term(p: &Photo, settings: &DevelopSettings) -> u64 {
     let calibrated = settings.profile.camera_colour == lcc_develop::CameraColour::Colorimetric;
     u64::from(calibrated && crate::camera_profiles::photo_profile_with(p, settings).is_some())
+}
+
+/// Which installed builds the plug-in filters of `settings` would run, as one number that is the same in every launch with
+/// the same modules installed: each filter the render runs, by id, with the installed module's hash (none when it is not
+/// installed). 0 when the settings run no plug-in filter ([`KeyTerms::plugin_filters`]).
+pub(crate) fn plugin_filters_term(settings: &DevelopSettings) -> u64 {
+    let mut k = Hasher128::new();
+    let mut any = false;
+    for stage in [FilterStage::Source, FilterStage::Display] {
+        for f in settings.active_plugin_filters(stage) {
+            let installed = crate::filter_plugins::registry().get(&f.plugin);
+            k.str(&f.plugin).str(installed.as_ref().map_or("", |m| m.module_hash()));
+            any = true;
+        }
+    }
+    if any { k.finish().0 as u64 | 1 } else { 0 }
 }
 
 impl KeyTerms {
@@ -3891,6 +3945,9 @@ impl KeptKey {
         if let Some(denoise) = made.denoise {
             actual.denoise = denoise;
         }
+        if let Some((filters, _)) = made.filters {
+            actual.plugin_filters = filters;
+        }
         self.finish(self.level.map_or(actual, |level| actual.at(level)))
     }
 
@@ -4032,11 +4089,13 @@ impl KeptThumb {
         // make a picture from before the edit look newer than the edit the next time)
         let saved_at = self.cache.disk().and_then(|d| d.modified(self.alias));
         let trust_old = self.import_look || kept_newer_than_edit(saved_at, self.edited.as_deref());
-        let record = self.cache.latest_meta(self.alias);
-        if !kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old) {
+        let fits = |record: Option<&[u8]>| kept_may_stand_in(record, self.settings_hash, trust_old);
+        if !fits(self.cache.latest_meta(self.alias).as_deref()) {
             return None;
         }
-        self.cache.get_latest(self.alias)
+        // (asked again of the record that comes with the picture: a write may have landed between)
+        let (img, record) = self.cache.get_latest_with(self.alias)?;
+        fits(record.as_deref()).then_some(img)
     }
 
     /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
@@ -4081,7 +4140,13 @@ impl KeptThumb {
         let has = self.cache.latest_meta(self.alias);
         let same_look = has.as_deref().and_then(|r| r.get(..16)) == Some(&look[..]);
         let size = has.as_deref().and_then(|r| r.get(16..24)).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes);
-        if same_look && size.is_some_and(|s| s >= self.bucket as u64) && has.as_deref().is_some_and(|r| r.len() >= 32) && self.cache.has(self.alias) {
+        if same_look
+            && size.is_some_and(|s| s >= self.bucket as u64)
+            && has.as_deref().is_some_and(|r| r.len() >= 32)
+            && self.cache.has(self.alias)
+            // (memory has it, but the disk may not: the write was skipped or failed)
+            && !self.cache.latest_unsaved(self.alias)
+        {
             return;
         }
         self.cache.put_latest_with(self.generation, self.alias, real, img, false, Some(&record));
@@ -4425,6 +4490,7 @@ impl crate::Session {
             discard_source,
             load_only: false,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         })
     }
 
@@ -4540,6 +4606,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            latest_max_edge: None,
         })
     }
 
@@ -4619,6 +4686,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys,
+            latest_max_edge: None,
         })
     }
 
@@ -8166,6 +8234,34 @@ mod tests {
         assert_eq!(fit_cached(&img, 1010, 505).map(|i| (i.width, i.height)), Some((1000, 500)), "1 % over: as it is");
         assert!(fit_cached(&img, 1011, 506).is_none(), "above the slack: no stand-in");
         assert_eq!(fit_cached(&img, 500, 250).map(|i| (i.width, i.height)), Some((500, 250)));
+    }
+
+    /// A kept thumbnail whose write to the disk failed is written at the next visit, although memory still shows it.
+    #[test]
+    fn a_kept_thumbnail_that_did_not_reach_the_disk_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("lc-kept-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+        let kept = KeptThumb { cache: cache.clone(), generation: cache.generation(), ..cache_and_kept(256, 100).1 };
+        let real = Hash128(7);
+        let img = Arc::new(Rgba8::new(7, 5));
+        cache.put_memory(real, img.clone());
+        let hex = kept.alias.to_string();
+        let file = dir.join(&hex[..2]).join(format!("{hex}.{}", lcc_preview::disk::EXT));
+        std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+        let written = || {
+            let t0 = std::time::Instant::now();
+            while cache.queued_bytes() > 0 && t0.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            file.is_file()
+        };
+        kept.keep(real, img.clone());
+        assert!(!written());
+        std::fs::remove_dir_all(&file).unwrap();
+        kept.keep(real, img);
+        assert!(written(), "the thumbnail was never written again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cache_and_kept(bucket: usize, version: u64) -> (Arc<PreviewCache>, KeptThumb) {

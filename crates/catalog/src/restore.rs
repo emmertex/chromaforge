@@ -865,8 +865,11 @@ fn recover_probes(dir: &Path) -> Result<(), RestoreError> {
         if !folder.is_empty() && !fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        for name in names_in(&at, "the library's folder")? {
-            let Some(original) = name.strip_suffix(PROBE_SUFFIX).filter(|o| !o.is_empty()) else { continue };
+        let mut names = names_in(&at, "the library's folder")?;
+        // the highest numbered first: [`probe_rename`] takes the first free name, so that is normally the newest
+        names.sort_unstable_by(|a, b| b.cmp(a));
+        for name in names {
+            let Some(original) = probed_name(&name) else { continue };
             let original = at.join(original);
             let unread = |e: io::Error| io_refused(&format!("{} can't be put back", original.display()), &e);
             if !exists(&original).map_err(unread)? {
@@ -879,7 +882,17 @@ fn recover_probes(dir: &Path) -> Result<(), RestoreError> {
     Ok(())
 }
 
-const PROBE_SUFFIX: &str = ".probe.tmp";
+/// `<name>.probe.tmp`, then `<name>.probe2.tmp` to `<name>.probe9.tmp` where the earlier ones are taken.
+fn probe_file_name(name: &str, number: u8) -> String {
+    if number < 2 { format!("{name}.probe.tmp") } else { format!("{name}.probe{number}.tmp") }
+}
+
+/// The name a probe's leftover was probed from, when `file` is one.
+fn probed_name(file: &str) -> Option<&str> {
+    let (name, number) = file.strip_suffix(".tmp")?.rsplit_once(".probe")?;
+    let numbered = matches!(number.as_bytes(), [] | [b'2'..=b'9']);
+    (numbered && !name.is_empty()).then_some(name)
+}
 
 /// The folders a restore renames something in to probe it (`""` is the library's own): those of the kept and tied
 /// names that have a folder in them, read from the tables, and those whose entries are tied one by one.
@@ -935,8 +948,12 @@ fn check_replaceable(dir: &Path, path: &str, probe: bool) -> Result<(), RestoreE
         )));
     }
     if probe && cfg!(windows) {
-        probe_rename(&at)
-            .map_err(|e| refused(format!("{path} can't be moved (is another program holding it open?): {e}. Close it there, then try again.")))?;
+        probe_rename(&at).map_err(|e| {
+            refused(match e.kind() {
+                io::ErrorKind::AlreadyExists => format!("{path} can't be checked: {e}, then try again."),
+                _ => format!("{path} can't be moved (is another program holding it open?): {e}. Close it there, then try again."),
+            })
+        })?;
     }
     Ok(())
 }
@@ -956,11 +973,20 @@ fn same_drive(_dir: &Path, _path: &Path) -> bool {
 }
 
 /// A rename to another name and back, to find out before anything moves whether `path` can be renamed at all: Windows
-/// does not rename a file another program holds open without delete sharing. (A leftover is named `*.tmp`, which the table
-/// knows for a working file, and is put back by the next restore: [`recover_probes`].)
+/// does not rename a file another program holds open without delete sharing. The other name is one nothing has, since a
+/// rename replaces a file. (A leftover is named `*.tmp`, which the table knows for a working file, and is put back by the
+/// next restore: [`recover_probes`].)
 pub(crate) fn probe_rename(path: &Path) -> io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let probe = path.with_file_name(format!("{name}{PROBE_SUFFIX}"));
+    let mut free = None;
+    for number in 1..=9 {
+        let at = path.with_file_name(probe_file_name(&name, number));
+        if !exists(&at)? {
+            free = Some(at);
+            break;
+        }
+    }
+    let probe = free.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, format!("delete the leftover {name}.probe*.tmp files")))?;
     fs::rename(path, &probe)?;
     fs::rename(&probe, path)
 }

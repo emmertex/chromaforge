@@ -9,6 +9,7 @@ use std::sync::Arc;
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformExecutor, TransformOptions};
 
 use crate::display::MAX_PROFILE_BYTES;
+use crate::guarded_option as guarded;
 use crate::proof::ProofIntent;
 use crate::space::{NamedSpace, Trc};
 
@@ -64,10 +65,6 @@ impl std::fmt::Debug for PrintTransform {
             .field("description", &self.description)
             .finish_non_exhaustive()
     }
-}
-
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 fn rendering_intent(intent: ProofIntent) -> RenderingIntent {

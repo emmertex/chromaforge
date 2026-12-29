@@ -101,6 +101,8 @@
         { "name": "aiModels", "content": "content", "width": 380 },
         { "name": "lightroomCatalog", "content": "question", "width": 440 },
         { "name": "lightroomDestination", "content": "form", "width": 480 },
+        { "name": "lightroomQuestion", "content": "question", "width": 480 },
+        { "name": "lightroomStopped", "content": "question", "width": 480 },
         { "name": "saveEffect", "content": "form", "width": 380 },
         { "name": "manageEffects", "content": "content", "width": 560 },
         { "name": "presetsManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across restarts", "savedAs": "presetsManager" },

@@ -104,11 +104,13 @@ pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec
     ops
 }
 
-/// A record whose file was never read: no camera and no exposure information (a Lightroom catalog
-/// import lists an original that isn't there without reading anything).
+/// A record that takes what its file says when it is found again: one whose original was never read (a Lightroom
+/// catalog import lists an original that isn't there, with what the catalog knows of it), or one with no camera and no
+/// exposure information.
 fn never_read(p: &Photo) -> bool {
     let m = &p.meta;
-    m.camera.is_empty() && m.shutter.is_empty() && m.aperture.is_none() && m.iso.is_none() && m.focal_mm.is_none()
+    crate::cmd::read_originals::never_read(p)
+        || m.camera.is_empty() && m.shutter.is_empty() && m.aperture.is_none() && m.iso.is_none() && m.focal_mm.is_none()
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.

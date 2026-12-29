@@ -3,7 +3,7 @@
 pub const MAX_ARCHIVE: usize = 16 * 1024 * 1024;
 pub const MAX_MEMBER: usize = 8 * 1024 * 1024;
 
-/// The file called `name` (exactly, or inside folders) of the archive, at most [`MAX_MEMBER`] bytes unpacked.
+/// The member whose path is exactly `name`, at most [`MAX_MEMBER`] bytes unpacked.
 pub fn read_member(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     if archive.len() > MAX_ARCHIVE {
         return Err("the file is too large to be a Logi profile".into());

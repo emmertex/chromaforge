@@ -34,6 +34,9 @@ pub enum PsdError {
     /// Decompression failure.
     #[error("decompression failed: {0}")]
     Decompress(String),
+    /// The caller asked to stop ([`crate::PsdBuilder::build_cancellable`]).
+    #[error("cancelled")]
+    Cancelled,
     /// Unsupported feature or encoding.
     #[error("unsupported: {0}")]
     Unsupported(String),
