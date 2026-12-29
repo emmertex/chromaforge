@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "应用到所选的 {n} 张",
   "Apply to {n} Selected Photos": "应用到 {n} 张所选照片",
   "Apply to “{mask}” on Selected Photos": "应用到所选照片的“{mask}”",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "这张照片上尚未填充的区域：{areas} 个。每个都会发送并计费。",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "将从这张照片发送的区域：{areas} 个。每个都会计费。",
   "Assisted Culling stopped: {n} photos scored": "辅助筛选已停止：已评分 {n} 张照片",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "辅助筛选：精选 {select}、待审 {review}、弃用 {reject}",
   "Auto ({})": "自动（{}）",

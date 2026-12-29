@@ -123,11 +123,12 @@ fn prices_follow_the_services_formulas() {
     is(at(Fal, Intent::Fill, (2048, 2048), 2), 0.50, true);
     // fal erase: per request, whatever the size
     is(at(Fal, Intent::Erase, (2048, 2048), 3), 0.072, false);
-    // OpenAI: input tokens per request of up to four, output tokens per image
-    let one = at(OpenAi, Intent::Fill, (1536, 1024), 1);
-    is(one, 0.046888, false);
-    is(at(OpenAi, Intent::Fill, (1536, 1024), 4), 0.012928 + 4.0 * 0.03396, false);
-    is(at(OpenAi, Intent::Fill, (1536, 1024), 5), 2.0 * 0.012928 + 5.0 * 0.03396, false);
+    // OpenAI: input tokens per request of up to four, output tokens per image, more for a square one
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 1), 0.054088, false);
+    is(at(OpenAi, Intent::Fill, (1024, 1536), 1), 0.054088, false);
+    is(at(OpenAi, Intent::Fill, (1024, 1024), 1), 0.065608, false);
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 4), 0.012928 + 4.0 * 0.04116, false);
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 5), 2.0 * 0.012928 + 5.0 * 0.04116, false);
     is(at(Local, Intent::Fill, (1024, 1024), 4), 0.0, false);
     // a model of the user's own has no known price; the others are not OpenAI's
     assert_eq!(price_for(true, OpenAi, Intent::Fill, (8, 8), (8, 8), 1), None);

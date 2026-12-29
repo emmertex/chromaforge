@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Käytä valittuihin ({n})",
   "Apply to {n} Selected Photos": "Käytä {n} valittuun kuvaan",
   "Apply to “{mask}” on Selected Photos": "Käytä maskiin ”{mask}” valituissa kuvissa",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Täyttämättömiä alueita tässä kuvassa: {areas}. Jokainen lähetetään ja maksetaan.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Tästä kuvasta lähetettäviä alueita: {areas}. Jokainen maksetaan.",
   "Assisted Culling stopped: {n} photos scored": "Avustettu karsinta pysäytetty: {n} kuvaa pisteytetty",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Avustettu karsinta: {select} valitse, {review} tarkista, {reject} hylkää",
   "Auto ({})": "Automaattiset ({})",

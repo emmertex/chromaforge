@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Použít na vybrané ({n})",
   "Apply to {n} Selected Photos": "Použít na vybrané fotky ({n})",
   "Apply to “{mask}” on Selected Photos": "Použít na masku „{mask}“ u vybraných fotografií",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Oblasti bez výplně na této fotce: {areas}. Každá se odesílá a platí.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Oblasti z této fotky, které se odešlou: {areas}. Za každou se platí.",
   "Assisted Culling stopped: {n} photos scored": "Asistovaný výběr zastaven: ohodnoceno {n} fotek",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Asistovaný výběr: {select} vybrat, {review} zkontrolovat, {reject} odmítnout",
   "Auto ({})": "Automaticky ({})",

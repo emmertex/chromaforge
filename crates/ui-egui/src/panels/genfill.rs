@@ -615,10 +615,10 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
     } else if let Some(e) = plan.field("error").as_str() {
         ui.label(RichText::new(crate::i18n::tr(e)).color(t.caution));
     }
-    // Generate sends every area without a fill, and the price below is for all of them
+    // Generate sends this area and every other one without a fill, and the price below is for all of them
     if let Some(areas) = plan.field("areas").as_u64().filter(|n| *n > 1) {
         ui.label(
-            RichText::new(crate::i18n::tr_format!("Areas without a fill on this photo: {areas}. Each is sent and paid for.", areas = areas))
+            RichText::new(crate::i18n::tr_format!("Areas that will be sent from this photo: {areas}. Each is paid for.", areas = areas))
                 .color(t.text),
         );
     }

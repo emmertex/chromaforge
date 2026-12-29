@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Terapkan ke {n} yang dipilih",
   "Apply to {n} Selected Photos": "Terapkan ke {n} foto terpilih",
   "Apply to “{mask}” on Selected Photos": "Terapkan ke “{mask}” pada foto yang dipilih",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Area tanpa isian di foto ini: {areas}. Masing-masing dikirim dan dibayar.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Area dari foto ini yang akan dikirim: {areas}. Masing-masing dibayar.",
   "Assisted Culling stopped: {n} photos scored": "Kurasi terbantu dihentikan: {n} foto dinilai",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Kurasi terbantu: {select} pilih, {review} tinjau, {reject} tolak",
   "Auto ({})": "Otomatis ({})",

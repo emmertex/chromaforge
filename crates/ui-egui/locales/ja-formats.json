@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "選択中の {n} 枚に適用",
   "Apply to {n} Selected Photos": "選択した {n} 枚の写真に適用",
   "Apply to “{mask}” on Selected Photos": "選択した写真の「{mask}」に適用",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "この写真で未塗りつぶしの範囲: {areas}。それぞれ送信され、料金がかかります。",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "この写真から送信される範囲: {areas}。それぞれ料金がかかります。",
   "Assisted Culling stopped: {n} photos scored": "アシストセレクトを停止しました: {n} 枚を評価",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "アシストセレクト: 選択 {select}、確認 {review}、却下 {reject}",
   "Auto ({})": "自動 ({})",

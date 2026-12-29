@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Áp dụng cho {n} ảnh đã chọn",
   "Apply to {n} Selected Photos": "Áp dụng cho {n} ảnh đã chọn",
   "Apply to “{mask}” on Selected Photos": "Áp dụng cho «{mask}» trên ảnh đã chọn",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Vùng chưa được tô trên ảnh này: {areas}. Mỗi vùng đều được gửi đi và tính phí.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Số vùng của ảnh này sẽ được gửi: {areas}. Mỗi vùng đều tính phí.",
   "Assisted Culling stopped: {n} photos scored": "Đã dừng chọn lọc hỗ trợ: đã chấm điểm {n} ảnh",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Chọn lọc hỗ trợ: {select} chọn, {review} xem lại, {reject} loại",
   "Auto ({})": "Tự động ({})",

@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Använd på {n} markerade",
   "Apply to {n} Selected Photos": "Använd på {n} markerade foton",
   "Apply to “{mask}” on Selected Photos": "Använd på ”{mask}” i markerade foton",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Områden utan fyllning på det här fotot: {areas}. Vart och ett skickas och kostar.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Områden som skickas från det här fotot: {areas}. Vart och ett kostar.",
   "Assisted Culling stopped: {n} photos scored": "Assisterat urval stoppat: {n} foton poängsatta",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Assisterat urval: {select} välj, {review} granska, {reject} avvisa",
   "Auto ({})": "Automatiska ({})",

@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "{n} მონიშნულზე გამოყენება",
   "Apply to {n} Selected Photos": "{n} მონიშნულ ფოტოზე გამოყენება",
   "Apply to “{mask}” on Selected Photos": "გამოყენება მონიშნული ფოტოების ნიღაბზე „{mask}“",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "ამ ფოტოზე შეუვსებელი არეები: {areas}. თითოეული იგზავნება და ფასიანია.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "ამ ფოტოდან გასაგზავნი არეები: {areas}. თითოეული ფასიანია.",
   "Assisted Culling stopped: {n} photos scored": "დამხმარე გადარჩევა შეჩერდა: შეფასდა {n} ფოტო",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "დამხმარე გადარჩევა: {select} არჩევა, {review} გადახედვა, {reject} უარყოფა",
   "Auto ({})": "ავტომატური ({})",

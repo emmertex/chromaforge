@@ -118,7 +118,13 @@ impl KeyStore {
         let damaged = |why: String| KeyProblem::File { path: path.to_path_buf(), why };
         let bytes = match lcc_readcap::read(path, MAX_FILE) {
             Ok(b) => b,
-            Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // a link whose file is away (a volume not mounted) is a keys file that can't be read, not none
+                return match std::fs::symlink_metadata(path) {
+                    Ok(_) => Err(damaged("a link to a file that isn't there".into())),
+                    Err(_) => Ok(BTreeMap::new()),
+                };
+            }
             Err(e) => return Err(damaged(e.to_string())),
         };
         // (the parser's own message can quote the file, keys included: only the place is given)
@@ -282,6 +288,16 @@ mod tests {
         store.set(Provider::OpenAi, Some("sk-test-key-9999")).unwrap();
         assert_eq!(store.get(Provider::OpenAi), settings("sk-test-key-9999"));
         assert_eq!(store.get(Provider::Bfl), settings("bfl-test-key-1234"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_is_away_is_a_problem_not_no_keys() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-keys-link");
+        let store = store(&dir);
+        std::os::unix::fs::symlink(dir.join("away/keys.json"), dir.join("genfill-keys.json")).unwrap();
+        assert!(matches!(store.get(Provider::OpenAi), Err(KeyProblem::File { .. })));
+        assert!(store.set(Provider::OpenAi, Some("sk-test-key-9999")).is_err());
     }
 
     #[test]

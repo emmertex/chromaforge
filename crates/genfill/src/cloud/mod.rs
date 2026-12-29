@@ -228,8 +228,11 @@ pub const PRICES_CHECKED: &str = "2026-12-27";
 
 /// OpenAI: image input and output, USD per million tokens.
 const OPENAI_USD_PER_MILLION: (f64, f64) = (8.0, 30.0);
-/// OpenAI: tokens of a request's input and of one result (medium quality, 1.5 MP crop, measured 2026-12-09).
-const OPENAI_TOKENS: (f64, f64) = (1616.0, 1132.0);
+/// OpenAI: tokens of a request's input (1.5 MP crop, measured 2026-12-09).
+const OPENAI_INPUT_TOKENS: f64 = 1616.0;
+/// OpenAI: output tokens of one medium-quality result, square and otherwise, from the image guide's cost table. Those
+/// of the dearest model in [`OPENAI_MODELS`] (`gpt-image-2`): which one answers is only known afterwards.
+const OPENAI_OUTPUT_TOKENS: (f64, f64) = (1756.0, 1372.0);
 
 /// What a generation is expected to cost.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,8 +261,9 @@ fn price_for(own_model: bool, p: Provider, intent: Intent, input: (usize, usize)
         Provider::OpenAi => {
             let requests = f64::from(images.div_ceil(OPENAI.per_request));
             let (usd_in, usd_out) = OPENAI_USD_PER_MILLION;
-            let (tokens_in, tokens_out) = OPENAI_TOKENS;
-            about((requests * tokens_in * usd_in + n * tokens_out * usd_out) / 1e6)
+            let (square, other) = OPENAI_OUTPUT_TOKENS;
+            let tokens_out = if output.0 == output.1 { square } else { other };
+            about((requests * OPENAI_INPUT_TOKENS * usd_in + n * tokens_out * usd_out) / 1e6)
         }
         // megapixels of 2^20 px, input and output rounded up separately
         Provider::Bfl => {

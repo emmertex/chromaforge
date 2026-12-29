@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Applica a {n} selezionate",
   "Apply to {n} Selected Photos": "Applica a {n} foto selezionate",
   "Apply to “{mask}” on Selected Photos": "Applica a “{mask}” sulle foto selezionate",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Aree senza riempimento in questa foto: {areas}. Ognuna viene inviata e pagata.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Aree di questa foto che verranno inviate: {areas}. Ognuna viene pagata.",
   "Assisted Culling stopped: {n} photos scored": "Selezione assistita interrotta: {n} foto valutate",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Selezione assistita: {select} seleziona, {review} rivedi, {reject} scarta",
   "Auto ({})": "Automatico ({})",

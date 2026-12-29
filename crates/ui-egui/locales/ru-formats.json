@@ -96,7 +96,7 @@
   "Apply to {n} Selected": "Применить к выбранным ({n})",
   "Apply to {n} Selected Photos": "Применить к {n} выбранным фото",
   "Apply to “{mask}” on Selected Photos": "Применить к «{mask}» на выбранных фото",
-  "Areas without a fill on this photo: {areas}. Each is sent and paid for.": "Области без заливки на этом фото: {areas}. Каждая отправляется и оплачивается.",
+  "Areas that will be sent from this photo: {areas}. Each is paid for.": "Областей этого фото будет отправлено: {areas}. Каждая оплачивается.",
   "Assisted Culling stopped: {n} photos scored": "Помощь в отборе остановлена: оценено {n} фото",
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Помощь в отборе: {select} выбрать, {review} проверить, {reject} отклонить",
   "Auto ({})": "Авто ({})",

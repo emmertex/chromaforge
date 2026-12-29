@@ -81,7 +81,7 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 | Provider | Model (Generate / Remove with text / Remove empty) | Mask | Native crop | About | Uploads used for training |
 |---|---|---|---|---|---|
-| **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.05 / image at medium quality (1.5 MP crop, measured 9 Dec: 1,616 input + 1,132 output tokens at $8 / $30 per million; input counted once per request of up to 4) | no (API); 30-day abuse retention |
+| **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.06 / image at medium quality, $0.07 for a square one (1,616 input tokens, measured 9 Dec on a 1.5 MP crop, once per request of up to 4; 1,372 output tokens, 1,756 square, from OpenAI's table for `gpt-image-2`, the dearest model in the list; $8 / $30 per million) | no (API); 30-day abuse retention |
 | Black Forest Labs | FLUX.2 [pro] / FLUX.2 [pro] / FLUX Erase | none for FLUX.2: the crop is sent with the selection painted solid green | up to 2048 px | FLUX.2 [pro]: $0.03 first MP + $0.015 each further MP, for the output and again for the input picture: $0.075 for a 1.5 MP crop (measured 9 Dec). Erase: up to $0.03 first MP + $0.004 each further MP and per input MP. MP = 1,048,576 px, rounded up | **terms allow it**; no images of anyone under 18 |
 | fal.ai | FLUX Fill / object removal | yes | up to 2048 px | Fill: up to $0.05 / MP (rounded up per image). Erase: $0.024 / request | not stated; Chromaforge asks fal not to store the request |
 
@@ -112,7 +112,7 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 - **OpenAI (GPT Image)**: best at following a written prompt and understanding the whole scene;
   redraws the whole crop (details can drift), at most 1536 px per request, 30–60 s per request,
-  about $0.05 per variation. Does not train on API uploads.
+  about $0.06 to $0.07 per variation. Does not train on API uploads.
 - **Black Forest Labs (FLUX.2 [pro] / Erase)**: photographic realism, textures, adding objects that fit the light (2048 px);
   its terms allow training on uploads with no opt-out; not for photos of children. About $0.08 for a 1.5 MP crop.
 - **fal.ai**: FLUX Fill and object removal in one pay-as-you-go account (2048 px); does not say

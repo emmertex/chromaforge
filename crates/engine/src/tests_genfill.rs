@@ -773,6 +773,8 @@ fn the_total_price_adds_up_the_areas_at_their_own_sizes() {
         assert!(total <= sum + 1e-9 && total > sum - 0.02, "{provider}: {total} vs {sum}");
     }
     assert_eq!(plan(&mut s, "bfl", 0)["upTo"], true, "BFL's erase is a bound");
+    // 0.034 is shown as 0.04: a price is rounded up, never to the nearest cent
+    assert_eq!(plan(&mut s, "bfl", 0)["usd"], 0.04);
     // nothing to pay for this computer, and no minus zero
     let list = s.execute("genfill.providers", &json!({})).unwrap();
     assert_eq!(list["providers"][0]["usdPerImage"].to_string(), "0.0", "{list}");
