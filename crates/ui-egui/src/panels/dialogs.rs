@@ -3,6 +3,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
 use lcc_engine::rename::TemplateKind;
 use serde_json::json;
@@ -1425,7 +1426,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !details.is_empty() {
                         ui.add_space(8.0);
                         // every warning, scrolled and copyable (#1309)
-                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(list_height(ui, 320.0)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(list_height(ui, 320.0)).show_following(ui, |ui| {
                             for detail in details.iter() {
                                 ui.add(egui::Label::new(detail).wrap().selectable(true));
                             }
@@ -1457,7 +1458,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(heading).color(t.text_dim));
-                        egui::ScrollArea::vertical().id_salt(heading).max_height(files_h).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(heading).max_height(files_h).show_following(ui, |ui| {
                             for line in lines.iter() {
                                 ui.add(egui::Label::new(line.as_str()).wrap().selectable(true));
                             }
@@ -1534,7 +1535,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let now = (app.session.clock)();
                     let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
                     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
-                    egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show_following(ui, |ui| {
                         crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
                     });
                     let n = view.count;
@@ -4556,7 +4557,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
     let rows_h = (max_h - 116.0).max(60.0);
     let mut chosen = None;
     egui::Frame::NONE.fill(t.inset).stroke(egui::Stroke::new(1.0, t.divider)).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt("export-preset-list").max_height(rows_h).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("export-preset-list").max_height(rows_h).auto_shrink([false, true]).show_following(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for (heading, builtin) in [("Built-in", true), ("User Presets", false)] {
                 let group: Vec<_> = presets.iter().filter(|(_, b)| *b == builtin).collect();
@@ -4843,7 +4844,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         };
         let mut page = ui.new_child(egui::UiBuilder::new().max_rect(column.shrink2(egui::vec2(16.0, 0.0))));
         page.ctx().data_mut(|d| d.insert_temp(egui::Id::new(EXPORT_SCREEN), true));
-        egui::ScrollArea::vertical().id_salt("export-page").auto_shrink([false, false]).show(&mut page, |ui| {
+        egui::ScrollArea::vertical().id_salt("export-page").auto_shrink([false, false]).show_following(&mut page, |ui| {
             ui.add_space(12.0);
             ui.set_width((ui.available_width() - 12.0).max(120.0));
             let stacked = column.width() < 520.0;

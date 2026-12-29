@@ -7,6 +7,7 @@
 //! The engine does the looking (`faces.person`); this draws it. Only the rows on screen ask for a face render.
 
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -613,7 +614,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
     let ppp = ui.ctx().pixels_per_point();
     let edge = super::people::tile_edge(app.ui.thumb_size);
     let mut hit: Option<(Hit, Face, usize)> = None;
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().auto_shrink(false).show_viewport_following(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = super::people::columns(width, edge);
         let row_h = edge + super::people::TILE_GAP;

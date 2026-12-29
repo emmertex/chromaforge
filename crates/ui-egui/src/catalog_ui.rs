@@ -1,6 +1,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::library::RecentCatalogs;
@@ -894,7 +895,7 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         }
     });
     if let Some(changed) = v["changed"].as_array().filter(|c| !c.is_empty()) {
-        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show_following(ui, |ui| {
             for c in changed.iter().take(200) {
                 let what = match (c["settingsDiffer"] == true, c["metadataDiffer"] == true) {
                     (true, true) => "settings, metadata",

@@ -124,7 +124,6 @@ impl Rating {
                 ui.memory_mut(|m| {
                     m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() });
                 });
-                ui.painter().rect_stroke(r.expand(1.0), 6.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
             }
             *slot = r;
         }
@@ -168,9 +167,6 @@ pub fn favorite_button(ui: &mut Ui, widget: String, favorite: bool, name: &str) 
     if resp.hovered() {
         ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
     }
-    if resp.has_focus() {
-        ui.painter().rect_stroke(r.expand(1.0), 6.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
-    }
     let icon = RatingSize::Medium.icon();
     paint_star(ui.painter(), Rect::from_center_size(r.center(), vec2(icon, icon)), favorite, if favorite { t.star } else { t.icon });
     resp.on_hover_text(name)
@@ -179,6 +175,7 @@ pub fn favorite_button(ui: &mut Ui, widget: String, favorite: bool, name: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::FollowFocus as _;
 
     #[test]
     fn the_hovered_star_previews_its_rating() {
@@ -204,7 +201,7 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut out =
             ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))), ..Default::default() }, |ui| {
-                egui::ScrollArea::vertical().max_height(60.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(60.0).show_following(ui, |ui| {
                     for i in 0..30 {
                         favorite_button(ui, format!("effectStar:{i}"), false, "Favorite");
                     }

@@ -1,5 +1,7 @@
+use egui::scroll_area::{ScrollArea, ScrollAreaOutput};
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lcc_develop::{ControlSpec, Shade, Track};
+use std::ops::Range;
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
@@ -90,9 +92,8 @@ fn scrolling_menu(popup: egui::Popup<'_>, ctx: &egui::Context, id: egui::Id, add
             egui::ScrollArea::vertical()
                 .max_height(limit)
                 .auto_shrink([true, true])
-                .show(ui, |ui| {
+                .show_following(ui, |ui| {
                     add_contents(ui);
-                    follow_focus(ui);
                 })
                 .content_size
                 .y
@@ -116,19 +117,174 @@ pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0.push((id, rect)));
 }
 
-pub fn follow_focus(ui: &Ui) {
+/// The frames a scroll takes to show: until then the control is still drawn where it was.
+const SCROLL_PASSES: u64 = 2;
+
+/// The frames after the focus moves in which lists still follow it, enough for three lists inside one another.
+const FOLLOW_PASSES: u64 = 4 * SCROLL_PASSES;
+
+/// A list's word to the list around it: the focused control is in it, and whether a scroll of it has yet to show.
+#[derive(Clone, Copy)]
+struct Followed {
+    layer: egui::LayerId,
+    scrolling: bool,
+}
+
+/// Whether what cut `whole` down to `shown` is an edge outside `clip`. What a list holds is clipped by the list or by
+/// something within it, so such a control is not in the list, even one that is wholly out of view.
+fn cut_outside(whole: egui::Rect, shown: egui::Rect, clip: egui::Rect) -> bool {
+    let outside = |edge: f32, a: f32, b: f32| edge < a.min(b) - 0.5 || edge > a.max(b) + 0.5;
+    let (x, y) = (clip.x_range(), clip.y_range());
+    (shown.min.x > whole.min.x + 0.5 && outside(shown.min.x, x.min, x.max))
+        || (shown.max.x < whole.max.x - 0.5 && outside(shown.max.x, x.min, x.max))
+        || (shown.min.y > whole.min.y + 0.5 && outside(shown.min.y, y.min, y.max))
+        || (shown.max.y < whole.max.y - 0.5 && outside(shown.max.y, y.min, y.max))
+}
+
+/// Scroll the list `ui` is the contents of to the control the focus has just moved to, when that is in it. `inner` is
+/// what a list inside this one said.
+///
+/// An inner list scrolls first, and the lists around it wait until the control is drawn at its new place. Each list
+/// deals with each move of the focus once: what is scrolled afterwards stays where it is put.
+fn follow_focus(ui: &Ui, inner: Option<Followed>) -> Option<Followed> {
     if ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
-        return;
+        return None;
     }
-    let Some(r) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)) else {
-        return;
+    let id = ui.memory(|m| m.focused())?;
+    let r = ui.ctx().read_response(id)?;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let gain_key = egui::Id::new("lc-focus-gained");
+    if r.gained_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(gain_key, (id, pass)));
+    }
+    let (gained, at) = ui.ctx().data(|d| d.get_temp::<(egui::Id, u64)>(gain_key))?;
+    if gained != id || pass.saturating_sub(at) >= FOLLOW_PASSES {
+        return None;
+    }
+    let layer = ui.layer_id();
+    // (a list in a popup opened from here is not part of this one)
+    let inner = inner.filter(|i| i.layer == layer);
+    // A list's contents run on under the bars above and below it, so being within their bounds doesn't make a control
+    // one of them. What is drawn in the list is clipped to it: a control that shows outside it belongs elsewhere.
+    let shows_outside = r.interact_rect.is_positive() && !ui.clip_rect().expand(0.5).contains_rect(r.interact_rect);
+    let elsewhere = shows_outside || cut_outside(r.rect, r.interact_rect, ui.clip_rect());
+    if inner.is_none() && (elsewhere || r.layer_id != layer || !ui.min_rect().contains_rect(r.rect)) {
+        return None;
+    }
+    // What this list did about this move of the focus: the pass it scrolled in, or `None` when the control was in view.
+    let done_key = ui.unique_id().with("lc-focus-followed-here");
+    let done = ui.ctx().data(|d| d.get_temp::<(u64, Option<u64>)>(done_key)).filter(|(gain, _)| *gain == at).map(|(_, scrolled)| scrolled);
+    let waiting = inner.is_some_and(|i| i.scrolling);
+    let scrolled = match done {
+        Some(scrolled) => scrolled,
+        None if waiting => None,
+        None => {
+            let out_of_view = !ui.clip_rect().contains_rect(r.rect);
+            if out_of_view {
+                r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            }
+            let scrolled = out_of_view.then_some(pass);
+            ui.ctx().data_mut(|d| d.insert_temp(done_key, (at, scrolled)));
+            scrolled
+        }
     };
-    if !r.gained_focus() {
-        return;
+    let scrolling = waiting || scrolled.is_some_and(|scrolled| pass.saturating_sub(scrolled) < SCROLL_PASSES);
+    if scrolling {
+        ui.ctx().request_repaint();
     }
-    if r.layer_id == ui.layer_id() && ui.min_rect().contains_rect(r.rect) && !ui.clip_rect().contains_rect(r.rect) {
-        r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    Some(Followed { layer, scrolling })
+}
+
+/// What the lists inside the one being drawn said. Each list takes what was there before its contents, so that only the
+/// lists within it are heard, and never one beside it.
+fn followed_key() -> egui::Id {
+    egui::Id::new("lc-focus-followed")
+}
+
+fn take_followed(ctx: &egui::Context) -> Option<Followed> {
+    ctx.data_mut(|d| {
+        let said = d.get_temp::<Followed>(followed_key());
+        d.remove::<Followed>(followed_key());
+        said
+    })
+}
+
+fn put_followed(ctx: &egui::Context, said: Option<Followed>) {
+    if let Some(said) = said {
+        ctx.data_mut(|d| d.insert_temp(followed_key(), said));
     }
+}
+
+/// `add`, and then the focus followed in the list that holds it.
+fn following<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> (R, Option<Followed>) {
+    let before = take_followed(ui.ctx());
+    let out = add(ui);
+    let inner = take_followed(ui.ctx());
+    let said = follow_focus(ui, inner);
+    put_followed(ui.ctx(), before);
+    (out, said)
+}
+
+/// Pass what this list said to the one around it.
+fn followed<R>(ui: &Ui, out: ScrollAreaOutput<(R, Option<Followed>)>) -> ScrollAreaOutput<R> {
+    let ScrollAreaOutput { inner: (inner, said), id, state, content_size, inner_rect } = out;
+    put_followed(ui.ctx(), said);
+    ScrollAreaOutput { inner, id, state, content_size, inner_rect }
+}
+
+/// A scroll area that brings the control the keyboard moved to into view. `clippy.toml` refuses the
+/// plain `show` methods, so no list is left out.
+pub trait FollowFocus {
+    fn show_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R>;
+    fn show_viewport_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui, Rect) -> R) -> ScrollAreaOutput<R>;
+    fn show_rows_following<R>(self, ui: &mut Ui, row_height: f32, rows: usize, add: impl FnOnce(&mut Ui, Range<usize>) -> R) -> ScrollAreaOutput<R>;
+}
+
+#[allow(clippy::disallowed_methods)]
+impl FollowFocus for ScrollArea {
+    fn show_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show(ui, |ui| following(ui, add));
+        followed(ui, out)
+    }
+
+    fn show_viewport_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui, Rect) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show_viewport(ui, |ui, viewport| following(ui, |ui| add(ui, viewport)));
+        followed(ui, out)
+    }
+
+    fn show_rows_following<R>(self, ui: &mut Ui, row_height: f32, rows: usize, add: impl FnOnce(&mut Ui, Range<usize>) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show_rows(ui, row_height, rows, |ui, range| following(ui, |ui| add(ui, range)));
+        followed(ui, out)
+    }
+}
+
+/// How far an arrow key moves a focused resize bar.
+const RESIZE_STEP: f32 = 10.0;
+
+/// The arrow keys on a focused resize bar: the step along `grow`'s direction (negative against it) and whether Shift
+/// was held. The bar keeps the arrows, so they don't also move the focus.
+pub fn resize_keys(ui: &Ui, bar: &Response, grow: egui::Key) -> Option<(f32, bool)> {
+    use egui::{Key, Modifiers};
+    if !bar.has_focus() {
+        return None;
+    }
+    let (shrink, lock) = match grow {
+        Key::ArrowUp | Key::ArrowDown => {
+            (if grow == Key::ArrowUp { Key::ArrowDown } else { Key::ArrowUp }, egui::EventFilter { vertical_arrows: true, ..Default::default() })
+        }
+        _ => (
+            if grow == Key::ArrowRight { Key::ArrowLeft } else { Key::ArrowRight },
+            egui::EventFilter { horizontal_arrows: true, ..Default::default() },
+        ),
+    };
+    ui.memory_mut(|m| m.set_focus_lock_filter(bar.id, lock));
+    ui.input_mut(|i| {
+        let shift = i.modifiers.shift;
+        let held = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        let grown = i.consume_key(held, grow);
+        let shrunk = i.consume_key(held, shrink);
+        (grown != shrunk).then_some((if grown { RESIZE_STEP } else { -RESIZE_STEP }, shift))
+    })
 }
 
 pub fn take_escape(ctx: &egui::Context) {

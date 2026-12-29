@@ -180,6 +180,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
         if class != egui::ViewportClass::EmbeddedWindow {
+            crate::focus_ring::paint(ctx);
+        }
+        if class != egui::ViewportClass::EmbeddedWindow {
             follow(app, ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
                 app.ui.second_window = false;

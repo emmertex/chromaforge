@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Sense, vec2};
 use lcc_develop::Mask;
 use lcc_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect, RECOLOR_FIELDS};
@@ -238,7 +239,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     let screen_h = ui.ctx().content_rect().height();
     let list_max = (screen_h - 160.0).max(200.0);
     let list_h = crate::panels::pane_size::height(app, "maskEffectList", 420.0_f32.min(list_max), 120.0, list_max);
-    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
         let mut section: Option<&str> = None;
         for (i, (group, name, widget)) in rows.iter().enumerate() {
             if section != Some(group.as_str()) {
@@ -533,7 +534,7 @@ pub fn manage_body(
     let screen_h = ui.ctx().content_rect().height();
     let list_max = (screen_h - 200.0).max(200.0);
     let list_h = crate::panels::pane_size::height(app, "manageEffects", 380.0_f32.min(list_max), 120.0, list_max);
-    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
                 .iter()

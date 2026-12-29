@@ -1,4 +1,5 @@
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 use egui::RichText;
 
 use crate::LccApp;
@@ -97,23 +98,26 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, room: f32) {
     let id_max = (room - name_max - 210.0 - spare).max(80.0);
     let h = crate::panels::dialogs::list_height(ui, 400.0);
     let h = if crate::dialog_frame::plain(ui) { (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(h) } else { h };
-    egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, false]).id_salt("shortcuts-list").show(ui, |ui| {
-        module_keys(app, ui, t, mac, &needle);
-        egui::Grid::new("shortcuts").striped(true).num_columns(if dense { 3 } else { 4 }).spacing([12.0, if dense { 0.0 } else { 4.0 }]).show(
-            ui,
-            |ui| {
-                for (b, sc) in &rows {
-                    row(app, ui, t, b, sc.as_deref(), mac, [name_max, id_max]);
-                }
-                if rows.is_empty() {
-                    ui.label(RichText::new(crate::i18n::tr("No matching commands")).color(t.text_dim));
-                    ui.end_row();
-                }
-            },
-        );
-        fixed_keys(app, ui, t, mac, &needle);
-        speed_keys(app, ui, t, mac, &needle);
-    });
+    egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, false]).id_salt("shortcuts-list").show_following(
+        ui,
+        |ui| {
+            module_keys(app, ui, t, mac, &needle);
+            egui::Grid::new("shortcuts").striped(true).num_columns(if dense { 3 } else { 4 }).spacing([12.0, if dense { 0.0 } else { 4.0 }]).show(
+                ui,
+                |ui| {
+                    for (b, sc) in &rows {
+                        row(app, ui, t, b, sc.as_deref(), mac, [name_max, id_max]);
+                    }
+                    if rows.is_empty() {
+                        ui.label(RichText::new(crate::i18n::tr("No matching commands")).color(t.text_dim));
+                        ui.end_row();
+                    }
+                },
+            );
+            fixed_keys(app, ui, t, mac, &needle);
+            speed_keys(app, ui, t, mac, &needle);
+        },
+    );
 }
 
 pub(crate) fn in_module(module: crate::module::ModuleId, id: &str) -> bool {

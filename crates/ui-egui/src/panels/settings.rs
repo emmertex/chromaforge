@@ -15,6 +15,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -196,7 +197,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f32) 
         let mut page =
             frame.new_child(egui::UiBuilder::new().id_salt("settingsPage").max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         page.set_clip_rect(inner.expand(1.0).intersect(frame.clip_rect()));
-        egui::ScrollArea::vertical().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show(&mut page, |ui| {
+        egui::ScrollArea::vertical().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show_following(&mut page, |ui| {
             ui.set_max_width((ui.available_width() - 10.0).max(120.0));
             tab_body(app, ui, &t, tab);
             register(ui.ctx(), "settings:page", ui.min_rect());
@@ -204,7 +205,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f32) 
         });
         return;
     }
-    egui::ScrollArea::both().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show(&mut frame, |ui| {
+    egui::ScrollArea::both().id_salt(("settingsTab", tab.as_str())).auto_shrink([false, false]).show_following(&mut frame, |ui| {
         // room for the vertical scroll bar, so it never covers a control
         ui.set_max_width((ui.available_width() - 12.0).max(120.0));
         crate::dialog_frame::plain_form(ui, LABEL_W, |ui| {
@@ -334,9 +335,6 @@ fn tab_strip(ui: &mut egui::Ui, t: &Tokens, tab: &mut String) {
         if active {
             let line = egui::Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 2.0), egui::pos2(r.right() - 6.0, r.bottom()));
             painter.rect_filled(line, 1.0, t.accent);
-        }
-        if resp.has_focus() {
-            painter.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
         }
         if resp.clicked() {
             *tab = id.to_string();
@@ -1024,7 +1022,7 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     };
     let chosen = app.session.raw_decoders.clone();
-    egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsRawDecoders").show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsRawDecoders").show_following(ui, |ui| {
         for (i, cam) in cams.iter().enumerate() {
             let key = raw_decoder::camera_key(cam);
             let current = chosen.iter().find(|(k, _)| raw_decoder::camera_key(k) == key).map(|(_, d)| *d).unwrap_or_default();
@@ -1297,7 +1295,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if cams.is_empty() {
             hint(ui, t, crate::i18n::tr("No raw photos yet: cameras appear here once their photos are in the catalog."));
         }
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameras").show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameras").show_following(ui, |ui| {
             for (i, cam) in cams.iter().enumerate() {
                 let entry = d.cameras.iter().find(|c| c.camera.eq_ignore_ascii_case(cam));
                 row(ui, t, cam, |ui| {
@@ -1404,7 +1402,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     let cams = cameras(app);
     if !cams.is_empty() {
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameraProfiles").show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameraProfiles").show_following(ui, |ui| {
             for (i, cam) in cams.iter().enumerate() {
                 let current = defaults.iter().find(|(k, _)| !k.is_empty() && lcc_raw::dcp::covers_model(k, cam)).map(|(_, v)| v);
                 row(ui, t, cam, |ui| {

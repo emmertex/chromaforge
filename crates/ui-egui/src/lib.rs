@@ -87,6 +87,7 @@ pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
 mod film_queue;
+mod focus_ring;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -375,6 +376,8 @@ mod tests_filmstrip_resize;
 mod tests_filter_search;
 #[cfg(test)]
 mod tests_focus_point;
+#[cfg(test)]
+mod tests_focus_ring;
 #[cfg(test)]
 mod tests_folder_add;
 #[cfg(test)]
@@ -4535,6 +4538,7 @@ impl LccApp {
         popup_guard::end(self, &ctx);
         self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
         popup_typeahead::settle(ui.ctx());
+        focus_ring::paint(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
 

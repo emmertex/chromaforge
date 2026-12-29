@@ -6,6 +6,7 @@
 //! [`hold`] when the task ends. While it runs the session holds no library, so the frame's logic waits ([`hold`]) and the card
 //! ([`show`]) has the only buttons: **Cancel**, until the first file moves.
 
+use crate::widgets::FollowFocus as _;
 use lcc_engine::restore_task::{RestoreEvent, RestorePhase, RestoreStatus};
 use serde_json::{Value, json};
 
@@ -138,7 +139,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
     ui.label(egui::RichText::new(crate::i18n::tr("Choose the backup to restore:")).strong());
     let mut picked = None;
     let list_h = crate::panels::dialogs::list_height(ui, 150.0);
-    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show_following(ui, |ui| {
         for (i, b) in c.backups.iter().enumerate() {
             let before_upgrade = b.field("kind") == "beforeUpgrade";
             let label = if before_upgrade { crate::i18n::tr_format!("{when} (before an upgrade)", when = when(b)) } else { when(b) };

@@ -1,4 +1,5 @@
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 #[cfg(not(target_arch = "wasm32"))]
 use lcc_engine::creations::JobOutput;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1392,7 +1393,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
             let list = spreads(&book);
             let rows = list.len().div_ceil(per_row);
             ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                egui::ScrollArea::vertical().id_salt("book-multi").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("book-multi").auto_shrink([false, false]).show_following(ui, |ui| {
                     let total = vec2(area.width(), rows as f32 * (ph + gap.y) + gap.y);
                     let (r, _) = ui.allocate_exact_size(total, Sense::hover());
                     let row_w = per_row as f32 * (2.0 * pw + gap.x) - gap.x;
@@ -1422,7 +1423,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         BookView::Zoomed => {
             let cur = app.ui.book.current;
             ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                egui::ScrollArea::vertical().id_salt("book-zoomed").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("book-zoomed").auto_shrink([false, false]).show_following(ui, |ui| {
                     let pw = (area.width() - 40.0).max(50.0);
                     let ph = pw * aspect;
                     let (r, _) = ui.allocate_exact_size(vec2(area.width(), ph + 40.0), Sense::hover());
@@ -1517,7 +1518,7 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     });
     let h = (r.height() - 12.0).max(20.0);
     ui.scope_builder(UiBuilder::new().max_rect(r.shrink(4.0)), |ui| {
-        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_following(ui, |ui| {
             ui.horizontal(|ui| {
                 for id in ids.iter().take(5000) {
                     let (cell, resp) = ui.allocate_exact_size(vec2(h, h), Sense::click_and_drag());
@@ -1568,7 +1569,7 @@ fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static cra
     let marks = app.ui.settings.film_badges;
     let body = r.shrink2(egui::vec2(0.0, 2.0));
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport_following(ui, |ui, vp| {
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * pitch, size.cell.y.min(body.height())), Sense::hover());
             let painter = ui.painter().clone();
             let d = Draw::new(&painter, s);

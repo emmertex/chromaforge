@@ -23,6 +23,7 @@ mod header_tests;
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -785,7 +786,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
-    let scrolled = area_ui.show_viewport(ui, |ui, viewport| {
+    let scrolled = area_ui.show_viewport_following(ui, |ui, viewport| {
         viewport_seen = viewport;
         let next = GridAnchor::follow(last, lay_id, &ids, &lay, viewport, active);
         ui.ctx().data_mut(|d| match next {

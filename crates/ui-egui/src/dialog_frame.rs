@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Id, Rect, Ui};
 
 pub const SCREEN_MARGIN: f32 = 32.0;
@@ -140,7 +141,7 @@ impl ModalLayout {
                 .max_height(max)
                 .min_scrolled_height(max)
                 .auto_shrink([false, false])
-                .show(ui, |ui| ui.scope_builder(content, add).inner);
+                .show_following(ui, |ui| ui.scope_builder(content, add).inner);
             (out.inner, out.content_size.y)
         } else {
             let top = ui.cursor().top();
@@ -202,7 +203,7 @@ impl TwoColumns {
                 .id_salt(self.id.with("two-columns-scroll"))
                 .max_height(self.right.height())
                 .auto_shrink([false, false])
-                .show(ui, add)
+                .show_following(ui, add)
         });
         let out = out.inner;
         remember(ui.ctx(), self.id.with("two-columns-content"), out.content_size.y.ceil());
