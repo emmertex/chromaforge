@@ -131,6 +131,25 @@ impl Lua {
             _ => None,
         }
     }
+    /// The field `key` when it is a finite number (a number written as text is not one).
+    pub fn num(&self, key: &str) -> Option<f64> {
+        match self.get(key) {
+            Some(Lua::Num(n)) if n.is_finite() => Some(*n),
+            _ => None,
+        }
+    }
+    /// Whether the field `key` is `true` (absent, `false` and anything else are not).
+    pub fn flag(&self, key: &str) -> bool {
+        matches!(self.get(key), Some(Lua::Bool(true)))
+    }
+    /// The names of a table's named fields, in file order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        let fields: &[(String, Lua)] = match self {
+            Lua::Table(_, m) => m,
+            _ => &[],
+        };
+        fields.iter().map(|(k, _)| k.as_str())
+    }
 }
 
 struct LuaParser<'a> {

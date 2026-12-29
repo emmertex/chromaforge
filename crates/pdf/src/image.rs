@@ -1,4 +1,9 @@
 //! PDF images: JPEG passthrough (DCTDecode) and Flate-compressed 8/16-bit samples with optional 8-bit soft mask.
+//!
+//! From a JPEG's header [`jpeg_info`] takes the frame's size and component count and whether there is an Adobe
+//! marker. The bytes are embedded unchanged, and everything else in them is left to the reader unread: its ICC
+//! profile (the image's [`ColorSpace`] is what counts), Exif orientation and density (the page places the picture),
+//! sampling and tables (the decoder's), and the Adobe colour transform byte.
 
 use std::sync::Arc;
 
@@ -49,6 +54,9 @@ impl Image {
         if !matches!(n, 1 | 3 | 4) {
             return Err(PdfError::Image(format!("an ICC colour space with {n} components (1, 3 or 4 supported)")));
         }
+        if let ColorSpace::Icc { profile, .. } = &self.color {
+            check_icc(profile, n)?;
+        }
         let (width, height, bits, adobe_inverted) = match &self.data {
             ImageData::Jpeg(b) => {
                 let info = jpeg_info(b)?;
@@ -78,6 +86,20 @@ impl Image {
         }
         Ok(Checked { width, height, bits, adobe_inverted })
     }
+}
+
+/// An ICC profile whose header says it is grey, RGB or CMYK must have that many components; a PDF that says
+/// otherwise is read wrongly or not at all. A profile of another kind, or with no header to read, is taken at the
+/// caller's word.
+pub(crate) fn check_icc(profile: &[u8], components: usize) -> Result<(), PdfError> {
+    // the data colour space field of the header
+    let (kind, want) = match profile.get(16..20) {
+        Some(b"GRAY") => ("grey", 1),
+        Some(b"RGB ") => ("RGB", 3),
+        Some(b"CMYK") => ("CMYK", 4),
+        _ => return Ok(()),
+    };
+    if components == want { Ok(()) } else { Err(PdfError::Image(format!("a {kind} ICC profile given {components} components ({want} expected)"))) }
 }
 
 pub(crate) struct Checked {
@@ -132,6 +154,11 @@ pub fn jpeg_info(b: &[u8]) -> Result<JpegInfo, PdfError> {
         }
         // SOF0..SOF15 except DHT (C4), JPG (C8) and LCC (CC).
         if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            // PDF readers decode baseline, extended and progressive Huffman frames (SOF0 to SOF2); lossless,
+            // hierarchical and arithmetic-coded ones would be a picture that does not show
+            if marker > 0xC2 {
+                return Err(bad("a lossless, hierarchical or arithmetic-coded frame"));
+            }
             let (Some(&p), Some(h), Some(w), Some(&n)) = (seg.first(), seg.get(1..3), seg.get(3..5), seg.get(5)) else {
                 return Err(bad("short frame header"));
             };
@@ -184,6 +211,58 @@ mod tests {
         assert!(jpeg_info(&zero).is_err());
         zero = fake_jpeg(10, 10, 2, false);
         assert!(jpeg_info(&zero).is_err());
+    }
+
+    /// The frame header of a `fake_jpeg` starts after SOI: marker, length, precision, height, width, components.
+    fn with_frame(marker: u8, precision: u8) -> Vec<u8> {
+        let mut v = fake_jpeg(4, 4, 3, false);
+        v[3] = marker;
+        v[6] = precision;
+        v
+    }
+
+    #[test]
+    fn only_frames_a_pdf_reader_decodes_are_taken() {
+        for marker in [0xC0, 0xC1, 0xC2] {
+            assert!(jpeg_info(&with_frame(marker, 8)).is_ok(), "{marker:#x}");
+        }
+        for marker in [0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF] {
+            assert!(jpeg_info(&with_frame(marker, 8)).is_err(), "{marker:#x}");
+        }
+        assert!(jpeg_info(&with_frame(0xC0, 12)).is_err());
+        assert!(jpeg_info(&fake_jpeg(10, 0, 3, false)).is_err(), "a height given later, in a DNL segment");
+        assert!(jpeg_info(&fake_jpeg(10, 10, 5, false)).is_err());
+    }
+
+    #[test]
+    fn fill_bytes_and_segment_lengths_are_read_to_the_letter() {
+        let good = fake_jpeg(4, 4, 3, false);
+        let with = |extra: &[u8]| {
+            let mut v = good[..2].to_vec();
+            v.extend_from_slice(extra);
+            v.extend_from_slice(&good[2..]);
+            v
+        };
+        assert!(jpeg_info(&with(&[0xFF, 0xFF, 0xFF])).is_ok(), "fill bytes before a marker");
+        assert!(jpeg_info(&with(&[0xFF, 0xE0, 0x00, 0x02])).is_ok(), "an empty segment");
+        assert!(jpeg_info(&with(&[0xFF, 0xE0, 0x00, 0x01])).is_err(), "a length too short for itself");
+        assert!(jpeg_info(&with(&[0xFF, 0xE0, 0xFF, 0xF0])).is_err(), "a length past the end");
+    }
+
+    #[test]
+    fn samples_are_8_or_16_bit() {
+        let samples = |bits: u8, len: usize| Image {
+            data: ImageData::Samples { width: 2, height: 2, bits, data: vec![0; len] },
+            color: ColorSpace::Gray,
+            alpha: None,
+            interpolate: false,
+        };
+        assert!(samples(8, 4).validate().is_ok());
+        assert!(samples(16, 8).validate().is_ok());
+        assert!(samples(16, 7).validate().is_err());
+        for bits in [0, 1, 4, 12, 32] {
+            assert!(samples(bits, usize::from(bits / 8) * 4).validate().is_err(), "{bits}");
+        }
     }
 
     #[test]

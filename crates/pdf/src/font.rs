@@ -144,3 +144,27 @@ impl FaceUse {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_base_font_name_is_up_to_60_plain_characters() {
+        for (name, said) in [("", "Font"), ("\u{65e5}\u{672c}", "Font"), ("Ab-c_1 (x)!\u{e9}", "Ab-c_1x")] {
+            assert_eq!(sanitize(name), said, "{name:?}");
+        }
+        assert_eq!(sanitize(&"a".repeat(60)).len(), 60);
+        assert_eq!(sanitize(&"a".repeat(61)).len(), 60);
+    }
+
+    #[test]
+    fn a_subset_tag_is_six_capitals_and_follows_its_seed() {
+        for seed in [0, 1, u64::MAX] {
+            let tag = subset_tag(seed);
+            assert!(tag.len() == 6 && tag.bytes().all(|c| c.is_ascii_uppercase()), "{tag}");
+            assert_eq!(tag, subset_tag(seed));
+        }
+        assert_ne!(subset_tag(1), subset_tag(2));
+    }
+}
