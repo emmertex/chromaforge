@@ -387,7 +387,7 @@ pub enum Op {
         id: PhotoId,
         stamp: Option<xmp_state::XmpStamp>,
     },
-    /// The embedded-metadata sync baseline (issue #2258); bookkeeping, not an undo step of its own. Format v30.
+    /// The embedded-metadata sync baseline (issue #2258); bookkeeping, not an undo step of its own. Format v34.
     SetEmbeddedStamp {
         id: PhotoId,
         stamp: Option<embedded_state::EmbeddedStamp>,

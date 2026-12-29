@@ -114,6 +114,7 @@ impl Photo {
             embedded_lens: _,
             sha1: _,
             xmp: _,
+            embedded: _,
             preview_only: _,
             preview_checked: _,
             local_baseline: _,

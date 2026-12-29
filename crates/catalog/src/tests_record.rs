@@ -122,6 +122,7 @@ fn fields() -> Vec<Field> {
         f!(Restored, true, local_baseline, |p, v| p.local_baseline = Some(u64::from(v))),
         f!(Kept, true, sha1, |p, v| p.sha1 = Some(format!("{v}").repeat(40))),
         f!(Kept, true, xmp, |p, v| p.xmp = Some(crate::XmpStamp { fingerprint: u64::from(v), ..Default::default() })),
+        f!(Kept, true, embedded, |p, v| p.embedded = Some(crate::EmbeddedStamp { refused: u64::from(v), ..Default::default() })),
         f!(Kept, true, plugin_fields, |p, v| p.plugin_fields = [("a/b".to_string(), serde_json::json!(v))].into_iter().collect()),
         f!(Compared, false, video, |p, v| p.video = Some(VideoMeta {
             duration: 10.0,
@@ -223,7 +224,7 @@ fn the_table_names_every_field_of_photo_and_meta_once() {
     let mut named: BTreeSet<String> = unique.iter().map(|s| (*s).to_string()).collect();
     named.remove("meta");
     assert_eq!(written, named, "a field that the table does not fill, or one that is not a field");
-    assert_eq!(table.len(), 43 + 45, "the 44 fields of Photo less `meta`, and the 45 of Meta");
+    assert_eq!(table.len(), 44 + 45, "the 45 fields of Photo less `meta`, and the 45 of Meta");
 }
 
 #[test]

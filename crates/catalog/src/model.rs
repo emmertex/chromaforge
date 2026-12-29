@@ -539,7 +539,7 @@ pub struct Photo {
     /// Catalog format 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<crate::xmp_state::XmpStamp>,
-    /// The embedded-metadata sync baseline (see [`crate::embedded_state`]). Catalog format 30.
+    /// The embedded-metadata sync baseline (see [`crate::embedded_state`]). Catalog format 34.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded: Option<crate::embedded_state::EmbeddedStamp>,
     /// Plug-in custom metadata fields, `"<plug-in id>/<field key>"` → value: an in-memory index of
