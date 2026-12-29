@@ -52,6 +52,7 @@
   "A profile “{name}” is already there.": "Ein Profil „{name}“ ist bereits vorhanden.",
   "A saved location named “{name}” already exists": "Ein gespeicherter Ort namens „{name}“ existiert bereits",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Eine Vorlage namens {name} gibt es bereits: Wählen Sie einen anderen Namen (ein Skript kann sie mit `replace: true` überschreiben)",
+  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Eine Vorlage namens {name} gibt es bereits: Zum Überschreiben wenden Sie sie zuerst an (ein Skript kann `replace: true` angeben), oder wählen Sie einen anderen Namen",
   "A test information message. It stays {secs} s.": "Eine Test-Information. Sie bleibt {secs} s.",
   "A test message with a button. It stays {secs} s.": "Eine Test-Meldung mit Schaltfläche. Sie bleibt {secs} s.",
   "A test warning. It stays {secs} s.": "Eine Test-Warnung. Sie bleibt {secs} s.",

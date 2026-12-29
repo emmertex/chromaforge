@@ -52,6 +52,7 @@
   "A profile “{name}” is already there.": "Профіль «{name}» уже існує.",
   "A saved location named “{name}” already exists": "Збережене місце «{name}» уже існує",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Шаблон з назвою {name} уже існує: виберіть іншу назву (скрипт може перезаписати його через `replace: true`)",
+  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Шаблон з назвою {name} уже існує: щоб перезаписати його, спершу застосуйте його (скрипт може вказати `replace: true`) або виберіть іншу назву",
   "A test information message. It stays {secs} s.": "Тестове інформаційне повідомлення. Воно залишається {secs} с.",
   "A test message with a button. It stays {secs} s.": "Тестове повідомлення з кнопкою. Воно залишається {secs} с.",
   "A test warning. It stays {secs} s.": "Тестове попередження. Воно залишається {secs} с.",

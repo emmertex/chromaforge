@@ -52,6 +52,7 @@
   "A profile “{name}” is already there.": "Det finns redan en profil ”{name}”.",
   "A saved location named “{name}” already exists": "Det finns redan en sparad plats som heter ”{name}”",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Det finns redan en mall som heter {name}: välj ett annat namn (ett skript kan skriva över den med `replace: true`)",
+  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Det finns redan en mall som heter {name}: använd den först för att skriva över den (ett skript kan ange `replace: true`), eller välj ett annat namn",
   "A test information message. It stays {secs} s.": "Ett informationsmeddelande för test. Det visas i {secs} s.",
   "A test message with a button. It stays {secs} s.": "Ett testmeddelande med en knapp. Det visas i {secs} s.",
   "A test warning. It stays {secs} s.": "En testvarning. Den visas i {secs} s.",

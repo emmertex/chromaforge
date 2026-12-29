@@ -546,7 +546,7 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
     for (command, params) in [
         ("printui.print", json!({"destination": "pdf", "path": path, "ids": many})),
         ("export.contactSheet", json!({"path": path, "columns": 1, "rows": 1, "ids": many})),
-        ("print.render", json!({"path": path, "template": "1 Large, Letter", "ids": many})),
+        ("print.render", json!({"path": path, "template": "1 Large with Stroke", "ids": many})),
     ] {
         let e = h.app.run_typed(command, params).unwrap_err();
         assert_eq!(e.kind, ErrorKind::ResourceLimit, "{command} is refused before it is asked about: {e}");

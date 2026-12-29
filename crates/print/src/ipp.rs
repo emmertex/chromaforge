@@ -449,6 +449,12 @@ impl IppUri {
         if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(PrintError::Ipp(format!("bad printer URI: {uri}")));
         }
+        // a certificate names neither
+        if tls && (host.contains('%') || !host.is_ascii()) {
+            return Err(PrintError::Ipp(format!(
+                "{uri}: over ipps:// give the printer's punycode name or its address without a zone, or use ipp://"
+            )));
+        }
         Ok(IppUri { host, port, path: path.to_string(), tls })
     }
 
@@ -585,7 +591,7 @@ fn post(u: &IppUri, msg: &Message, document: Vec<u8>, extra: &[String]) -> Resul
     let len = (head.len() as u64).saturating_add(document.len() as u64);
     let body = Box::new(Cursor::new(head).chain(Cursor::new(document)));
     let url = format!("{}://{key}{}", if u.tls { "https" } else { "http" }, u.path);
-    let resp = client.post(&url).identity_encoding().body_reader("application/ipp", body, len).send().map_err(failed)?;
+    let resp = client.post_local(&url).identity_encoding().body_reader("application/ipp", body, len).send().map_err(failed)?;
     if resp.status != 200 {
         return Err(http_refusal(resp.status));
     }

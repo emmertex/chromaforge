@@ -115,26 +115,12 @@ fn caption(rect: Rect, text: &str, size: f32, align: Align) -> Cell {
     Cell::text(rect, text, TextStyle { size, align, ..TextStyle::default() })
 }
 
-/// The built-in templates (own designs). Page sizes: US Letter, A4, a 10×8 in landscape book,
-/// 16:9 slides and a web page.
+/// The built-in layout templates (own designs) for books, slides and web pages: a 10×8 in landscape book, 16:9 slides
+/// and a web page. The print templates are the Print module's (`lcc_print::job::builtin_templates`): one set.
 pub fn builtin_templates() -> Vec<Template> {
-    let letter = Page::new(Size::inches(8.5, 11.0)).with_margins(Insets::all(36.0));
-    let a4 = Page::new(Size::mm(210.0, 297.0)).with_margins(Insets::all(15.0 * crate::PT_PER_MM));
-    let letter_land = Page::new(Size::inches(8.5, 11.0).landscape()).with_margins(Insets::all(36.0));
     let book = Page { bleed: 9.0, ..Page::new(Size::inches(10.0, 8.0)).with_margins(Insets::all(36.0)) };
     let slide = Page { background: [24, 24, 24, 255], ..Page::new(Size::new(1920.0, 1080.0)) };
     let web = Page { background: [32, 32, 32, 255], ..Page::new(Size::new(1200.0, 900.0)).with_margins(Insets::all(40.0)) };
-
-    let mut fine_art = grid(&letter, 1, 1, 0.0, Fit::Fit, None);
-    // mat: 1.25 in border with the title below
-    if let Some(c) = fine_art.cells.first_mut() {
-        c.rect = letter.trim().inset(&Insets { top: 90.0, right: 90.0, bottom: 150.0, left: 90.0 });
-    }
-    let fa = letter.size;
-    fine_art.cells.push(caption(Rect::new(90.0, fa.h - 130.0, fa.w - 180.0, 20.0), "{Title}", 12.0, Align::Center));
-    fine_art.cells.push(caption(Rect::new(90.0, fa.h - 105.0, fa.w - 180.0, 14.0), "{Exposure} · {Date}", 8.0, Align::Center));
-
-    let triptych = grid(&letter_land, 1, 3, 12.0, Fit::Fill, None);
 
     let full_bleed = PageLayout {
         cells: vec![{
@@ -163,11 +149,6 @@ pub fn builtin_templates() -> Vec<Template> {
     web_grid.cells.insert(0, Cell::graphic(web.trim(), GraphicCell { fill: Some([32, 32, 32, 255]), ..GraphicCell::default() }));
 
     vec![
-        builtin("1 Large, Letter", CreationKind::Print, letter.clone(), vec![grid(&letter, 1, 1, 0.0, Fit::Fit, None)]),
-        builtin("Fine Art Mat", CreationKind::Print, letter.clone(), vec![fine_art]),
-        builtin("2×2 Cells, A4", CreationKind::Print, a4.clone(), vec![grid(&a4, 2, 2, 18.0, Fit::Fill, None)]),
-        builtin("4×5 Contact Sheet", CreationKind::Print, letter.clone(), vec![grid(&letter, 5, 4, 9.0, Fit::Fit, Some("{Filename}"))]),
-        builtin("Triptych", CreationKind::Print, letter_land, vec![triptych]),
         builtin("Full Bleed Spread", CreationKind::Book, book.clone(), vec![full_bleed]),
         builtin("Two Up with Caption", CreationKind::Book, book, vec![book_two]),
         builtin("Title Slide", CreationKind::Slideshow, slide, vec![slide_title]),
@@ -182,7 +163,8 @@ mod tests {
     #[test]
     fn builtins_are_valid_and_round_trip() {
         let all = builtin_templates();
-        assert!(all.len() >= 8);
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|t| t.document.kind != CreationKind::Print), "print templates are the Print module's");
         for t in &all {
             t.document.validate().unwrap();
             assert!(t.document.pages.iter().all(|p| !p.cells.is_empty()), "{}", t.name);
@@ -194,7 +176,8 @@ mod tests {
 
     #[test]
     fn instantiate_repeats_pages() {
-        let sheet = builtin_templates().into_iter().find(|t| t.name == "4×5 Contact Sheet").unwrap();
+        let letter = Page::new(Size::inches(8.5, 11.0)).with_margins(Insets::all(36.0));
+        let sheet = builtin("Sheet", CreationKind::Print, letter.clone(), vec![grid(&letter, 5, 4, 9.0, Fit::Fit, Some("{Filename}"))]);
         let photos: Vec<String> = (0..45).map(|i| i.to_string()).collect();
         let doc = sheet.instantiate(&photos, false).unwrap();
         assert_eq!(doc.pages.len(), 3);

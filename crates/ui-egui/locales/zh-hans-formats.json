@@ -52,6 +52,7 @@
   "A profile “{name}” is already there.": "配置文件“{name}”已存在。",
   "A saved location named “{name}” already exists": "已存在名为“{name}”的存储位置",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "已有名为 {name} 的模板：请选择其他名称（脚本可用 `replace: true` 覆盖它）",
+  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "已有名为 {name} 的模板：要覆盖它请先应用该模板（脚本可给出 `replace: true`），或选择其他名称",
   "A test information message. It stays {secs} s.": "测试信息消息。它会显示 {secs} 秒。",
   "A test message with a button. It stays {secs} s.": "带按钮的测试消息。它会显示 {secs} 秒。",
   "A test warning. It stays {secs} s.": "测试警告。它会显示 {secs} 秒。",
