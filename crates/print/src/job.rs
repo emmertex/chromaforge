@@ -631,7 +631,7 @@ impl PrintSettings {
                     held += n;
                     held >= rest
                 });
-                rounds.saturating_mul(per).saturating_add(last.map_or(per, |i| i + 1))
+                rounds.saturating_mul(per).saturating_add(last.map_or(per, |i| i + 1)).max(placed_through(&templates))
             }
         };
         if pages > lcc_layout::MAX_PAGES {
@@ -690,6 +690,10 @@ impl PrintSettings {
         // a picture package is pages of one photo each
         let repeat_one = self.image.repeat_one || matches!(self.layout, LayoutStyle::PicturePackage(_));
         let mut pages = fill(&templates, photos, repeat_one)?;
+        // the photos to deal can run out before a page that has a photo placed on it: that page is still made
+        if let Some(rest) = templates.get(pages.len()..placed_through(&templates)) {
+            pages.extend_from_slice(rest);
+        }
         for p in &mut pages {
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut) {
                 if !matches!(self.layout, LayoutStyle::CustomPackage { .. }) {
@@ -882,6 +886,11 @@ enum Paging {
     PerPhoto,
     /// Photos fill the templates' empty cells in turn; `slots` per template, `total` per round.
     Filled { slots: Vec<usize>, total: usize },
+}
+
+/// The pages of `templates` a job makes at least: through the last one with a photo already in a cell.
+fn placed_through(templates: &[PageLayout]) -> usize {
+    templates.iter().rposition(|p| p.photo_cells().any(|c| c.photo.is_some())).map_or(0, |i| i + 1)
 }
 
 /// `templates` filled with `photos` by [`lcc_layout::fill_slots`], the rule layout templates use.
@@ -1176,6 +1185,38 @@ mod tests {
         s.image.repeat_one = true;
         assert!(s.placed_photos().is_empty());
         assert_eq!(s.build(&["1".to_string()]).unwrap().pages[0].photo_cells().filter(|c| c.photo.as_deref() == Some("1")).count(), free + 1);
+    }
+
+    /// A photo placed on a later page stays in the job when the photos to deal run out before that page.
+    #[test]
+    fn a_page_with_a_placed_photo_is_made_however_few_photos_are_dealt() {
+        let cell = |photo: Option<&str>| {
+            let mut c = Cell::photo(Rect::new(36.0, 36.0, 100.0, 100.0));
+            c.as_photo_mut().unwrap().photo = photo.map(str::to_string);
+            PageLayout { cells: vec![c], guides: Vec::new() }
+        };
+        let s =
+            PrintSettings { layout: LayoutStyle::CustomPackage { pages: vec![cell(None), cell(Some("9")), cell(None)] }, ..PrintSettings::default() };
+        let held = |d: &Document| d.pages.iter().map(|p| p.photo_cells().next().and_then(|c| c.photo.clone())).collect::<Vec<_>>();
+        let some = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        for (given, dealt, want) in [
+            (&["9"][..], &[][..], &[None, Some("9"), None][..]),
+            (&["1", "9"], &["1"], &[Some("1"), Some("9")]),
+            (&["1"], &["1"], &[Some("1"), Some("9")]),
+            (&["1", "2"], &["1", "2"], &[Some("1"), Some("9"), Some("2")]),
+            // a later round stops at its last photo, as before
+            (&["1", "2", "3"], &["1", "2", "3"], &[Some("1"), Some("9"), Some("2"), Some("3")]),
+        ] {
+            let want: Vec<Option<String>> = want.iter().map(|p| p.map(str::to_string)).collect();
+            let doc = s.build(&some(given)).unwrap();
+            assert_eq!(held(&doc), want, "{given:?}");
+            let dealt = some(dealt);
+            assert_eq!(s.page_count(dealt.len()).unwrap(), want.len(), "{given:?}");
+            for (at, photo) in want.iter().enumerate() {
+                let one = s.build_page(dealt.len(), at, |range| dealt[range].to_vec()).unwrap();
+                assert_eq!(held(&one), std::slice::from_ref(photo), "{given:?} page {at}");
+            }
+        }
     }
 
     #[test]
