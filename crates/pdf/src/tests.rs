@@ -604,3 +604,672 @@ fn text_opacity_is_written_as_ext_g_state() {
     let page = *doc.get_pages().get(&1).unwrap();
     assert!(!content(&doc, page).contains(" gs"));
 }
+
+// ---- a font made here: CFF outlines, known metrics ----
+
+/// What the made font says in the tables the descriptor is read from.
+#[derive(Clone, Copy)]
+struct Made {
+    italic: i16,
+    fixed: bool,
+    /// An OS/2 table with this `fsType` and family class; `None` = no OS/2 table.
+    os2: Option<(u16, u8)>,
+    /// The table tag of the outlines.
+    outlines: &'static [u8; 4],
+}
+
+impl Default for Made {
+    fn default() -> Self {
+        Made { italic: 0, fixed: false, os2: None, outlines: b"CFF " }
+    }
+}
+
+fn be16(v: &mut Vec<u8>, n: &[i32]) {
+    n.iter().for_each(|&n| v.extend((n as u16).to_be_bytes()));
+}
+
+fn be32(v: &mut Vec<u8>, n: &[u32]) {
+    n.iter().for_each(|n| v.extend(n.to_be_bytes()));
+}
+
+/// A CFF INDEX with one-byte offsets.
+fn cff_index(items: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::new();
+    be16(&mut v, &[items.len() as i32]);
+    if items.is_empty() {
+        return v;
+    }
+    v.push(1);
+    let mut at = 1u8;
+    v.push(at);
+    for i in items {
+        at += i.len() as u8;
+        v.push(at);
+    }
+    items.iter().for_each(|i| v.extend_from_slice(i));
+    v
+}
+
+fn cff_table() -> Vec<u8> {
+    // .notdef, then two triangles
+    let notdef: &[u8] = &[14];
+    let one: &[u8] = &[239, 239, 21, 247, 92, 139, 5, 139, 247, 92, 5, 14];
+    let two: &[u8] = &[239, 239, 21, 239, 139, 5, 139, 239, 5, 14];
+    let strings = cff_index(&[notdef, one, two]);
+    // defaultWidthX 0
+    let private: &[u8] = &[139, 20];
+    let head = [1u8, 0, 4, 1];
+    let names = cff_index(&[b"T"]);
+    let dict = |charstrings: u32, private_at: u32| {
+        let mut d = vec![29];
+        d.extend(charstrings.to_be_bytes());
+        d.push(17);
+        d.push(29);
+        d.extend((private.len() as u32).to_be_bytes());
+        d.push(29);
+        d.extend(private_at.to_be_bytes());
+        d.push(18);
+        cff_index(&[&d])
+    };
+    let empty = cff_index(&[]);
+    let charstrings_at = head.len() + names.len() + dict(0, 0).len() + 2 * empty.len();
+    let mut v = head.to_vec();
+    v.extend(&names);
+    v.extend(dict(charstrings_at as u32, (charstrings_at + strings.len()) as u32));
+    v.extend(&empty);
+    v.extend(&empty);
+    v.extend(&strings);
+    v.extend(private);
+    v
+}
+
+/// An OpenType font of 2000 units per em with glyphs 1 and 2 (advances 1200 and 800).
+fn made_font(made: Made) -> Vec<u8> {
+    let mut head = Vec::new();
+    be32(&mut head, &[0x0001_0000, 0, 0, 0x5F0F_3CF5]);
+    be16(&mut head, &[0, 2000]);
+    head.extend([0; 16]);
+    be16(&mut head, &[-100, -200, 1000, 1600, 0, 8, 2, 0, 0]);
+    let mut hhea = Vec::new();
+    be32(&mut hhea, &[0x0001_0000]);
+    be16(&mut hhea, &[1500, -500, 0, 1200, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 3]);
+    let mut maxp = Vec::new();
+    be32(&mut maxp, &[0x0000_5000]);
+    be16(&mut maxp, &[3]);
+    let mut hmtx = Vec::new();
+    be16(&mut hmtx, &[1000, 0, 1200, 0, 800, 0]);
+    let mut post = Vec::new();
+    be32(&mut post, &[0x0003_0000]);
+    be16(&mut post, &[i32::from(made.italic), 0, -100, 50]);
+    be32(&mut post, &[u32::from(made.fixed), 0, 0, 0, 0]);
+    // format 12: (first, last, glyph), in code point order
+    let groups: [(u32, u32); 5] = [(0x20, 2), (0x41, 1), (0x42, 2), (0xA0, 2), (0x1_D11E, 1)];
+    let mut cmap = Vec::new();
+    be16(&mut cmap, &[0, 1, 3, 10]);
+    be32(&mut cmap, &[12]);
+    be16(&mut cmap, &[12, 0]);
+    be32(&mut cmap, &[16 + 12 * groups.len() as u32, 0, groups.len() as u32]);
+    groups.iter().for_each(|&(c, g)| be32(&mut cmap, &[c, c, g]));
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> =
+        vec![(made.outlines, cff_table()), (b"cmap", cmap), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"maxp", maxp), (b"post", post)];
+    if let Some((fs_type, class)) = made.os2 {
+        let mut os2 = vec![0u8; 78];
+        os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
+        os2[30] = class;
+        tables.push((b"OS/2", os2));
+    }
+    tables.sort_by_key(|t| *t.0);
+    let mut font = b"OTTO".to_vec();
+    be16(&mut font, &[tables.len() as i32, 0, 0, 0]);
+    let mut at = font.len() + 16 * tables.len();
+    let mut body = Vec::new();
+    for (tag, data) in &tables {
+        font.extend_from_slice(*tag);
+        be32(&mut font, &[0, at as u32, data.len() as u32]);
+        body.extend_from_slice(data);
+        body.resize(body.len().next_multiple_of(4), 0);
+        at += data.len().next_multiple_of(4);
+    }
+    font.extend(body);
+    font
+}
+
+fn face_use(made: Made) -> FaceUse {
+    FaceUse {
+        font: lcc_text::FontData::new(made_font(made).into(), 0),
+        glyphs: [1, 2].into(),
+        chars: ['A', 'B'].into(),
+        said: Default::default(),
+        outlines_only: false,
+    }
+}
+
+/// "AB" laid out in Inter, then given the made font and its two glyphs.
+fn made_layout(made: Made) -> lcc_text::TextLayout {
+    let mut e = lcc_text::TextEngine::new();
+    let mut l = laid_out(&mut e, "AB", 30.0);
+    assert_eq!((l.glyphs.len(), l.faces.len()), (2, 1));
+    l.faces[0].font = lcc_text::FontData::new(made_font(made).into(), 0);
+    l.glyphs[0].id = 1;
+    l.glyphs[1].id = 2;
+    l
+}
+
+fn one_page(p: Page) -> lopdf::Document {
+    let mut d = Document::new();
+    d.push_page(p).unwrap();
+    parse(&d.to_bytes().unwrap())
+}
+
+fn page_of(doc: &lopdf::Document) -> lopdf::ObjectId {
+    *doc.get_pages().get(&1).unwrap()
+}
+
+/// The page's fonts: (font dictionary, its descendant, the descriptor).
+fn first_font(doc: &lopdf::Document) -> Option<(Dictionary, Dictionary, Dictionary)> {
+    let res = dict(doc, doc.get_dictionary(page_of(doc)).unwrap().get(b"Resources").unwrap());
+    let fonts = dict(doc, res.get(b"Font").ok()?);
+    let f0 = dict(doc, fonts.get(b"F0").ok()?).clone();
+    let desc = match deref(doc, f0.get(b"DescendantFonts").unwrap()) {
+        Object::Array(a) => dict(doc, &a[0]).clone(),
+        o => panic!("{o:?}"),
+    };
+    let fd = dict(doc, desc.get(b"FontDescriptor").unwrap()).clone();
+    Some((f0, desc, fd))
+}
+
+fn made_document(made: Made) -> lopdf::Document {
+    let mut p = Page::new(200.0, 100.0);
+    p.text(&made_layout(made), "AB", (10.0, 50.0), 1.0);
+    one_page(p)
+}
+
+fn number(o: &Object) -> f64 {
+    match o {
+        Object::Integer(i) => *i as f64,
+        Object::Real(r) => f64::from(*r),
+        o => panic!("not a number: {o:?}"),
+    }
+}
+
+#[test]
+fn a_cff_font_is_embedded_as_a_cid_type0_opentype_program() {
+    let doc = made_document(Made::default());
+    let (f0, desc, fd) = first_font(&doc).expect("the font is embedded");
+    assert_eq!(name(desc.get(b"Subtype").unwrap()), b"CIDFontType0");
+    assert!(desc.get(b"CIDToGIDMap").is_err());
+    assert!(fd.get(b"FontFile2").is_err());
+    let file = stream(&doc, fd.get(b"FontFile3").unwrap());
+    assert_eq!(name(file.dict.get(b"Subtype").unwrap()), b"OpenType");
+    assert!(file.dict.get(b"Length1").is_err());
+    let program = file.decompressed_content().unwrap();
+    let sub = skrifa::FontRef::new(&program).unwrap();
+    assert!(sub.cff().is_ok());
+    assert_eq!(sub.maxp().unwrap().num_glyphs(), 3);
+    let cmap = String::from_utf8_lossy(&stream(&doc, f0.get(b"ToUnicode").unwrap()).decompressed_content().unwrap()).into_owned();
+    assert!(cmap.contains("<0001> <0041>") && cmap.contains("<0002> <0042>"), "{cmap}");
+    assert!(content(&doc, page_of(&doc)).contains("Tj"));
+}
+
+/// Widths and descriptor values are in thousandths of an em, read from the font's tables.
+#[test]
+fn a_fonts_metrics_are_written_in_thousandths_of_an_em() {
+    let doc = made_document(Made { italic: -12, fixed: true, ..Made::default() });
+    let (_, desc, fd) = first_font(&doc).unwrap();
+    let widths: Vec<(f64, f64)> = match deref(&doc, desc.get(b"W").unwrap()) {
+        Object::Array(a) => a.chunks(2).map(|c| (number(&c[0]), nums(&doc, &c[1])[0])).collect(),
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(widths, [(1.0, 600.0), (2.0, 400.0)]);
+    let value = |key: &[u8]| number(fd.get(key).unwrap());
+    assert_eq!((value(b"Ascent"), value(b"Descent")), (750.0, -250.0));
+    assert_eq!(value(b"CapHeight"), 525.0, "no cap height in the font: 0.7 of the ascent");
+    assert_eq!(nums(&doc, fd.get(b"FontBBox").unwrap()), [-50.0, -100.0, 500.0, 800.0]);
+    assert_eq!((value(b"ItalicAngle"), value(b"StemV")), (-12.0, 80.0));
+    // symbolic 4, fixed pitch 1, italic 64, serif 2
+    assert_eq!(value(b"Flags"), 69.0);
+    for (class, serif) in [(0, false), (1, true), (5, true), (6, false), (7, true), (8, false)] {
+        let doc = made_document(Made { os2: Some((0, class)), ..Made::default() });
+        let (_, _, fd) = first_font(&doc).unwrap();
+        assert_eq!(number(fd.get(b"Flags").unwrap()), if serif { 6.0 } else { 4.0 }, "family class {class}");
+    }
+}
+
+/// Only the restricted-licence value of `fsType` keeps a font out of the file: its text is drawn as paths.
+#[test]
+fn a_font_whose_licence_forbids_embedding_is_drawn_as_outlines() {
+    for (fs_type, embedded) in [(0x0000, true), (0x0002, false), (0x0004, true), (0x0008, true), (0x0006, true)] {
+        let made = Made { os2: Some((fs_type, 0)), ..Made::default() };
+        assert_eq!(face_use(made).embed().is_some(), embedded, "fsType {fs_type:#06x}");
+        let doc = made_document(made);
+        assert_eq!(first_font(&doc).is_some(), embedded, "fsType {fs_type:#06x}");
+        let c = content(&doc, page_of(&doc));
+        assert_eq!(c.contains("Tj"), embedded, "{c}");
+        assert!(embedded || (c.contains(" l\n") && c.contains("f\n")), "{c}");
+    }
+}
+
+/// The subsetter is built without variable-font support, so CFF2 outlines are never written as a TrueType program.
+#[test]
+fn a_cff2_font_is_not_embedded() {
+    assert!(face_use(Made::default()).embed().is_some());
+    assert!(face_use(Made { outlines: b"CFF2", ..Made::default() }).embed().is_none());
+}
+
+#[test]
+fn a_glyph_copies_out_as_one_text_the_first_it_is_given() {
+    let mut u = face_use(Made::default());
+    u.chars = [' ', 'B', '\u{a0}', '\u{1d11e}'].into();
+    let map = |u: &FaceUse| u.embed().unwrap().to_unicode;
+    // glyph 2 is the space, B and the no-break space: the first of them; glyph 1 is beyond the first plane
+    assert_eq!(map(&u), [(1, "\u{1d11e}".to_string()), (2, " ".to_string())]);
+    // what the layout said comes first: a ligature, a letter with its accent
+    u.said = [(1, "e\u{301}".to_string()), (2, "ffi".to_string())].into();
+    assert_eq!(map(&u), [(1, "e\u{301}".to_string()), (2, "ffi".to_string())]);
+    // one letter that the font draws with another glyph was given to the wrong one
+    u.said = [(1, "B".to_string())].into();
+    assert_eq!(map(&u)[0], (1, "\u{1d11e}".to_string()));
+    // beyond the first plane it is written as a surrogate pair
+    let mut l = made_layout(Made::default());
+    l.glyphs.truncate(1);
+    l.clusters.clear();
+    let mut p = Page::new(200.0, 100.0);
+    p.text(&l, "\u{1d11e}", (10.0, 50.0), 1.0);
+    let doc = one_page(p);
+    let (f0, _, _) = first_font(&doc).unwrap();
+    let cmap = String::from_utf8_lossy(&stream(&doc, f0.get(b"ToUnicode").unwrap()).decompressed_content().unwrap()).into_owned();
+    assert!(cmap.contains("<0001> <D834DD1E>"), "{cmap}");
+}
+
+#[test]
+fn a_truetype_programs_length1_is_its_length_unpacked() {
+    let mut e = lcc_text::TextEngine::new();
+    let mut p = Page::new(200.0, 100.0);
+    p.text(&laid_out(&mut e, "Length", 20.0), "Length", (10.0, 50.0), 1.0);
+    let doc = one_page(p);
+    let (_, _, fd) = first_font(&doc).unwrap();
+    let file = stream(&doc, fd.get(b"FontFile2").unwrap());
+    let program = file.decompressed_content().unwrap();
+    assert!(program.len() > file.content.len(), "the premise: it is compressed");
+    assert_eq!(file.dict.get(b"Length1").unwrap().as_i64().unwrap(), program.len() as i64);
+}
+
+// ---- what is painted, and in what state ----
+
+/// A painting operator with the state it painted in.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Painted {
+    op: String,
+    /// Text rendering mode.
+    mode: i64,
+    /// The last `/GAn gs`, empty for none.
+    alpha: String,
+    dashed: bool,
+}
+
+/// Runs the page's content stream, checking that every `q` has its `Q`.
+fn painted(doc: &lopdf::Document) -> Vec<Painted> {
+    let ops = lopdf::content::Content::decode(&doc.get_page_content(page_of(doc))).unwrap().operations;
+    let mut now = Painted::default();
+    let mut saved = Vec::new();
+    let mut out = Vec::new();
+    for o in ops {
+        match o.operator.as_str() {
+            "q" => saved.push(now.clone()),
+            "Q" => now = saved.pop().expect("Q without q"),
+            "Tr" => now.mode = o.operands[0].as_i64().unwrap(),
+            "gs" => now.alpha = String::from_utf8_lossy(name(&o.operands[0])).into_owned(),
+            "d" => now.dashed = !o.operands[0].as_array().unwrap().is_empty(),
+            op @ ("f" | "f*" | "S" | "B" | "Tj") => out.push(Painted { op: op.to_string(), ..now.clone() }),
+            _ => {}
+        }
+    }
+    assert!(saved.is_empty(), "q without Q");
+    out
+}
+
+#[test]
+fn faux_bold_does_not_carry_over_to_the_text_after_it() {
+    let mut e = lcc_text::TextEngine::new();
+    let regular = laid_out(&mut e, "a", 20.0);
+    let mut bold = regular.clone();
+    bold.styles.iter_mut().for_each(|s| s.faux_bold = true);
+    let mut p = Page::new(200.0, 100.0);
+    p.stroke(Path::line((0.0, 0.0), (10.0, 0.0)), Stroke { paint: Paint::BLACK, width: 1.0, dash: Some((vec![2.0], 0.0)) });
+    for l in [&regular, &bold, &regular] {
+        p.text(l, "a", (10.0, 50.0), 1.0);
+    }
+    let said: Vec<(String, i64, bool)> = painted(&one_page(p)).into_iter().map(|p| (p.op, p.mode, p.dashed)).collect();
+    // the bold glyph's outline is stroked solid, and only it is stroked
+    let tj = |mode, dashed| ("Tj".to_string(), mode, dashed);
+    assert_eq!(said, [("S".to_string(), 0, true), tj(0, true), tj(2, false), tj(0, true)]);
+}
+
+#[test]
+fn faux_bold_outlines_are_stroked_solid() {
+    let mut l = made_layout(Made { os2: Some((2, 0)), ..Made::default() });
+    l.styles.iter_mut().for_each(|s| s.faux_bold = true);
+    let mut p = Page::new(200.0, 100.0);
+    p.stroke(Path::line((0.0, 0.0), (10.0, 0.0)), Stroke { paint: Paint::BLACK, width: 1.0, dash: Some((vec![2.0], 0.0)) });
+    p.text(&l, "AB", (10.0, 50.0), 1.0);
+    let said: Vec<(String, bool)> = painted(&one_page(p)).into_iter().map(|p| (p.op, p.dashed)).collect();
+    assert_eq!(said, [("S".to_string(), true), ("B".to_string(), false), ("B".to_string(), false)]);
+}
+
+#[test]
+fn saved_states_are_closed_and_opacity_comes_back_with_them() {
+    let square = || Path::rect(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut p = Page::new(100.0, 100.0);
+    p.restore();
+    p.save();
+    p.fill_alpha(square(), Paint::BLACK, 0.5);
+    p.restore();
+    p.restore();
+    p.fill(square(), Paint::BLACK);
+    p.fill_alpha(square(), Paint::BLACK, 0.5);
+    p.fill(square(), Paint::BLACK);
+    // left open at the end of the page
+    p.save();
+    p.save();
+    p.fill(square(), Paint::BLACK);
+    let alphas: Vec<String> = painted(&one_page(p)).into_iter().map(|p| p.alpha).collect();
+    assert_eq!(alphas, ["GA128", "", "GA128", "GA255", "GA255"]);
+}
+
+#[test]
+fn opacity_bytes() {
+    for (opacity, byte) in [(0.0, 0), (0.5, 128), (1.0, 255), (1.5, 255), (-1.0, 0), (f32::NAN, 255), (f32::INFINITY, 255)] {
+        assert_eq!(alpha_u8(opacity), byte, "{opacity}");
+    }
+}
+
+// ---- geometry, clamps and marks ----
+
+/// Every box is asymmetric on its page, so a box written without the flip differs.
+#[test]
+fn boxes_and_paths_are_flipped_to_the_bottom_left_origin() {
+    let mut p = Page::new(200.0, 300.0);
+    p.crop = Some(Rect::new(1.0, 2.0, 190.0, 280.0));
+    p.bleed = Some(Rect::new(3.0, 4.0, 180.0, 270.0));
+    p.trim = Some(Rect::new(10.0, 10.0, 170.0, 250.0));
+    p.art = Some(Rect::new(20.0, 30.0, 100.0, 100.0));
+    p.fill(Path::rect(Rect::new(10.0, 20.0, 30.0, 40.0)), Paint::BLACK);
+    let doc = one_page(p);
+    let page = doc.get_dictionary(page_of(&doc)).unwrap();
+    for (key, want) in [
+        (&b"CropBox"[..], [1.0, 18.0, 191.0, 298.0]),
+        (b"BleedBox", [3.0, 26.0, 183.0, 296.0]),
+        (b"TrimBox", [10.0, 40.0, 180.0, 290.0]),
+        (b"ArtBox", [20.0, 170.0, 120.0, 270.0]),
+    ] {
+        assert_eq!(nums(&doc, page.get(key).unwrap()), want, "{}", String::from_utf8_lossy(key));
+    }
+    let c = content(&doc, page_of(&doc));
+    assert!(c.contains("10 280 m\n40 280 l\n40 240 l\n10 240 l\n"), "{c}");
+}
+
+/// The straight lines of the page, as `x0 y0 x1 y1`, sorted.
+fn lines(doc: &lopdf::Document) -> Vec<[i64; 4]> {
+    let ops = lopdf::content::Content::decode(&doc.get_page_content(page_of(doc))).unwrap().operations;
+    let mut from = [0; 2];
+    let mut out = Vec::new();
+    for o in ops {
+        let at = || [number(&o.operands[0]).round() as i64, number(&o.operands[1]).round() as i64];
+        match o.operator.as_str() {
+            "m" => from = at(),
+            "l" => out.push([from[0], from[1], at()[0], at()[1]]),
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+#[test]
+fn crop_marks_point_away_from_the_trim_and_start_clear_of_it() {
+    let mut p = Page::new(200.0, 300.0);
+    p.crop_marks(Rect::new(50.0, 60.0, 100.0, 150.0), 6.0, 12.0, 0.25);
+    // left and right of each corner, then above and below it (PDF y is from the bottom: trim 90 to 240)
+    let mut want = vec![
+        [44, 240, 32, 240],
+        [50, 246, 50, 258],
+        [44, 90, 32, 90],
+        [50, 84, 50, 72],
+        [156, 240, 168, 240],
+        [150, 246, 150, 258],
+        [156, 90, 168, 90],
+        [150, 84, 150, 72],
+    ];
+    want.sort_unstable();
+    assert_eq!(lines(&one_page(p)), want);
+}
+
+#[test]
+fn a_registration_mark_is_a_cross_with_a_ring_inside_it() {
+    let mut p = Page::new(200.0, 300.0);
+    p.registration_mark(100.0, 50.0, 20.0, 0.25);
+    let doc = one_page(p);
+    assert_eq!(lines(&doc), [[90, 250, 110, 250], [100, 260, 100, 240]]);
+    let c = content(&doc, page_of(&doc));
+    assert!(c.contains("106 250 m\n") && c.contains(" 100 244 c\n"), "a ring of 0.6 of the radius: {c}");
+}
+
+#[test]
+fn marks_with_measures_that_make_no_sense_are_not_drawn() {
+    let trim = Rect::new(50.0, 60.0, 100.0, 150.0);
+    let drawn = |offset: f64, length: f64, width: f64| {
+        let mut p = Page::new(200.0, 300.0);
+        p.crop_marks(trim, offset, length, width);
+        lines(&one_page(p)).len()
+    };
+    assert_eq!(drawn(0.0, 12.0, 0.0), 8, "no gap and the thinnest line");
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(drawn(bad, 12.0, 0.25), 0, "offset {bad}");
+        assert_eq!(drawn(6.0, bad, 0.25), 0, "length {bad}");
+        assert_eq!(drawn(6.0, 12.0, bad), 0, "width {bad}");
+    }
+    assert_eq!(drawn(6.0, 0.0, 0.25), 0);
+    let mut p = Page::new(200.0, 300.0);
+    p.crop_marks(Rect::new(f64::NAN, 0.0, 1.0, 1.0), 6.0, 12.0, 0.25);
+    for (cx, cy, d, width) in [(f64::NAN, 1.0, 10.0, 0.25), (1.0, f64::INFINITY, 10.0, 0.25), (1.0, 1.0, 0.0, 0.25), (1.0, 1.0, 10.0, -1.0)] {
+        p.registration_mark(cx, cy, d, width);
+    }
+    assert!(p.ops.is_empty(), "{:?}", p.ops);
+}
+
+#[test]
+fn values_out_of_range_are_held_to_it() {
+    let line = |to: f64| Path::line((0.0, 0.0), (to, 0.0));
+    let mut p = Page::new(100.0, 100.0);
+    p.fill(line(1.0), Paint::Rgb(f32::NAN, 2.0, -1.0));
+    p.fill(line(1.0), Paint::Gray(2.0));
+    p.fill(line(1.0), Paint::Cmyk(-0.5, 0.25, 3.0, f32::INFINITY));
+    p.stroke(line(1e300), Stroke::solid(Paint::Gray(-1.0), -5.0));
+    p.stroke(line(-1e300), Stroke { paint: Paint::BLACK, width: f64::NAN, dash: Some((vec![-3.0, 2.0], f64::INFINITY)) });
+    p.stroke(line(1.0), Stroke { paint: Paint::BLACK, width: 1.0, dash: Some((vec![0.0, -2.0], 1.0)) });
+    p.stroke(line(1.0), Stroke { paint: Paint::BLACK, width: 1.0, dash: Some((Vec::new(), 5.0)) });
+    let doc = one_page(p);
+    let c = content(&doc, page_of(&doc));
+    for said in ["0 1 0 rg\n", "1 g\n", "0 0.25 1 0 k\n", "0 G\n0 w\n[] 0 d\n", "10000000 100 l\n", "-10000000 100 l\n", "0 w\n[0 2] 0 d\n"] {
+        assert!(c.contains(said), "{said:?} in {c}");
+    }
+    // dashes that are all nothing, or none at all: a solid line
+    assert_eq!(c.matches("1 w\n[] 0 d\n").count(), 2, "{c}");
+}
+
+#[test]
+fn text_without_a_usable_place_or_scale_is_not_drawn() {
+    let mut e = lcc_text::TextEngine::new();
+    let l = laid_out(&mut e, "x", 12.0);
+    let drawn = |origin: (f64, f64), scale: f64| {
+        let mut p = Page::new(100.0, 100.0);
+        p.text(&l, "x", origin, scale);
+        !p.ops.is_empty()
+    };
+    assert!(drawn((0.0, 0.0), 0.001));
+    for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(!drawn((0.0, 0.0), scale), "scale {scale}");
+    }
+    assert!(!drawn((f64::NAN, 0.0), 1.0) && !drawn((0.0, f64::INFINITY), 1.0));
+}
+
+#[test]
+fn a_page_side_is_3_to_14400_points_and_a_box_has_an_area() {
+    for (side, ok) in [(2.999, false), (MIN_SIDE, true), (MAX_SIDE, true), (14_400.01, false)] {
+        assert_eq!(Document::new().push_page(Page::new(side, 100.0)).is_ok(), ok, "width {side}");
+        assert_eq!(Document::new().push_page(Page::new(100.0, side)).is_ok(), ok, "height {side}");
+    }
+    type Set = fn(&mut Page, Rect);
+    let boxes: [Set; 4] = [|p, r| p.bleed = Some(r), |p, r| p.trim = Some(r), |p, r| p.crop = Some(r), |p, r| p.art = Some(r)];
+    for set in boxes {
+        let push = |r: Rect| {
+            let mut p = Page::new(100.0, 100.0);
+            set(&mut p, r);
+            Document::new().push_page(p).is_ok()
+        };
+        assert!(push(Rect::new(0.0, 0.0, 0.001, 0.001)));
+        for (w, h) in [(0.0, 1.0), (1.0, 0.0), (-1.0, 1.0), (1.0, -1.0), (f64::INFINITY, 1.0)] {
+            assert!(!push(Rect::new(0.0, 0.0, w, h)), "{w} x {h}");
+        }
+        // not checked: a box that reaches past the page is written as given
+        assert!(push(Rect::new(-10.0, -10.0, 200.0, 200.0)));
+    }
+}
+
+// ---- images and profiles ----
+
+#[test]
+fn only_an_adobe_cmyk_jpeg_is_read_inverted() {
+    for (n, adobe, color, inverted) in [
+        (3, true, ColorSpace::Rgb, false),
+        (1, true, ColorSpace::Gray, false),
+        (4, false, ColorSpace::Cmyk, false),
+        (4, true, ColorSpace::Cmyk, true),
+    ] {
+        let mut d = Document::new();
+        let id = d.add_image(Image::jpeg(fake_jpeg(8, 8, n, adobe), color)).unwrap();
+        let mut p = Page::new(100.0, 100.0);
+        p.image(id, Rect::new(0.0, 0.0, 10.0, 10.0));
+        d.push_page(p).unwrap();
+        let doc = parse(&d.to_bytes().unwrap());
+        let res = dict(&doc, doc.get_dictionary(page_of(&doc)).unwrap().get(b"Resources").unwrap());
+        let im = stream(&doc, dict(&doc, res.get(b"XObject").unwrap()).get(b"Im0").unwrap());
+        assert_eq!(im.dict.get(b"Decode").is_ok(), inverted, "{n} components, adobe {adobe}");
+    }
+}
+
+#[test]
+fn a_profile_and_its_component_count_must_agree() {
+    let profile = |space: &[u8; 4]| {
+        let mut v = vec![0u8; 132];
+        v[16..20].copy_from_slice(space);
+        Arc::new(v)
+    };
+    for (space, right) in [(b"GRAY", Some(1u8)), (b"RGB ", Some(3)), (b"CMYK", Some(4)), (b"Lab ", None)] {
+        for components in [1u8, 3, 4] {
+            let ok = right.is_none_or(|r| r == components);
+            let mut d = Document::new();
+            let color = ColorSpace::Icc { profile: profile(space), components };
+            assert_eq!(d.add_image(Image::samples8(1, 1, color, vec![0; usize::from(components)])).is_ok(), ok, "{space:?} {components}");
+            d.output_intent =
+                Some(OutputIntent { subtype: "GTS_PDFX".into(), identifier: "x".into(), info: None, profile: profile(space), components });
+            assert_eq!(d.to_bytes().is_ok(), ok, "intent {space:?} {components}");
+        }
+    }
+}
+
+/// One profile buffer used with two component counts is written twice, each with its own.
+#[test]
+fn a_shared_profile_is_written_once_for_each_component_count() {
+    let shared = fake_icc(b"mntr");
+    let mut d = Document::new();
+    let mut p = Page::new(100.0, 100.0);
+    for components in [3u8, 1, 3] {
+        let color = ColorSpace::Icc { profile: shared.clone(), components };
+        let id = d.add_image(Image::samples8(1, 1, color, vec![0; usize::from(components)])).unwrap();
+        p.image(id, Rect::new(0.0, 0.0, 10.0, 10.0));
+    }
+    d.push_page(p).unwrap();
+    let doc = parse(&d.to_bytes().unwrap());
+    let res = dict(&doc, doc.get_dictionary(page_of(&doc)).unwrap().get(b"Resources").unwrap());
+    let xo = dict(&doc, res.get(b"XObject").unwrap());
+    let space = |i: &[u8]| {
+        let cs = stream(&doc, xo.get(i).unwrap()).dict.get(b"ColorSpace").unwrap();
+        deref(&doc, cs).as_array().unwrap()[1].clone()
+    };
+    let n = |i: &[u8]| stream(&doc, &space(i)).dict.get(b"N").unwrap().as_i64().unwrap();
+    assert_eq!((n(b"Im0"), n(b"Im1"), n(b"Im2")), (3, 1, 3));
+    assert_eq!(space(b"Im0"), space(b"Im2"));
+}
+
+#[test]
+fn xmp_escapes_markup_and_leaves_out_what_xml_cannot_hold() {
+    let title = "<a href=\"x\">&\u{1}\u{fffe}\u{ffff}b".to_string();
+    let x = xmp_packet(&Metadata { title: Some(title), ..Metadata::default() });
+    assert!(x.contains(">&lt;a href=&quot;x&quot;&gt;&amp;b</rdf:li>"), "{x}");
+}
+
+// ---- the file's structure ----
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The cross-reference table points at every object, and every stream is as long as it says.
+fn check_structure(bytes: &[u8]) {
+    let tail = &bytes[bytes.len() - 64..];
+    let at = find(tail, b"startxref\n").unwrap() + 10;
+    let xref: usize = std::str::from_utf8(&tail[at..]).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+    assert_eq!(&bytes[xref..xref + 7], b"xref\n0 ");
+    let count_end = xref + 7 + find(&bytes[xref + 7..], b"\n").unwrap();
+    let count: usize = std::str::from_utf8(&bytes[xref + 7..count_end]).unwrap().trim().parse().unwrap();
+    let mut offsets = Vec::new();
+    for i in 0..count {
+        let entry = std::str::from_utf8(&bytes[count_end + 1 + 20 * i..count_end + 1 + 20 * (i + 1)]).unwrap();
+        if entry[17..].starts_with('n') {
+            let offset: usize = entry[..10].parse().unwrap();
+            assert!(bytes[offset..].starts_with(format!("{i} 0 obj").as_bytes()), "object {i} is not at {offset}");
+            offsets.push(offset);
+        } else {
+            assert_eq!(i, 0, "a hole in the object numbers");
+        }
+    }
+    assert_eq!(offsets.len() + 1, count);
+    offsets.push(xref);
+    offsets.sort_unstable();
+    for span in offsets.windows(2) {
+        let object = &bytes[span[0]..span[1]];
+        let Some(data) = find(object, b"\nstream\n") else { continue };
+        let dict = String::from_utf8_lossy(&object[..data]);
+        let length: usize = dict.split("/Length ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+        assert!(object[data + 8 + length..].starts_with(b"\nendstream"), "{dict}");
+    }
+}
+
+#[test]
+fn the_cross_reference_table_stream_lengths_and_page_tree_agree() {
+    let mut e = lcc_text::TextEngine::new();
+    for count in [0usize, 1, 7] {
+        let mut d = Document::new();
+        let id = d.add_image(Image::samples8(3, 3, ColorSpace::Rgb, vec![5; 27])).unwrap();
+        for i in 0..count {
+            let mut p = Page::new(100.0, 100.0);
+            p.image(id, Rect::new(0.0, 0.0, 10.0, 10.0));
+            let s = format!("page {i}");
+            p.text(&laid_out(&mut e, &s, 9.0), &s, (5.0, 50.0), 1.0);
+            d.push_page(p).unwrap();
+        }
+        let bytes = d.to_bytes().unwrap();
+        check_structure(&bytes);
+        let doc = parse(&bytes);
+        let tree = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference().unwrap();
+        let node = doc.get_dictionary(tree).unwrap();
+        assert_eq!(node.get(b"Count").unwrap().as_i64().unwrap(), count as i64);
+        let kids = node.get(b"Kids").unwrap().as_array().unwrap();
+        assert_eq!(kids.len(), count);
+        for kid in kids {
+            let page = doc.get_dictionary(kid.as_reference().unwrap()).unwrap();
+            assert_eq!(page.get(b"Parent").unwrap().as_reference().unwrap(), tree);
+        }
+    }
+}

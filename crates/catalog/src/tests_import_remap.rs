@@ -195,6 +195,37 @@ fn what_cannot_be_named_here_is_left_out_and_counted() {
     assert!(named(&here, "Broken layout").creation.is_none());
 }
 
+/// A Custom Package's saved print names its photos in `settings.layout.pages`, the copy the Print module opens.
+#[test]
+fn a_saved_prints_settings_cells_are_mapped_to_this_librarys_photos() {
+    let (mut other, trip, [a, _, _]) = other_with_trip();
+    let cells = |ids: &[String]| json!([{"cells": ids.iter().map(|p| json!({"type": "photo", "photo": p})).collect::<Vec<_>>()}]);
+    let settings = |pages: serde_json::Value| json!({"layout": {"style": "customPackage", "pages": pages}});
+    let held = [a.0.to_string(), "404".to_string()];
+    // saved by this version (settings only), and by an earlier one (both copies), each with a photo that is gone
+    let now = json!({"version": 1, "kind": "print", "page": {}, "pages": [], "settings": settings(cells(&held))});
+    let before = json!({"version": 1, "kind": "print", "page": {}, "pages": cells(&held), "settings": settings(cells(&held))});
+    let old = album(&mut other, "Earlier print", &[a]);
+    for (id, doc) in [(trip, now), (old, before)] {
+        other.apply(Op::SetAlbumCreation { id, creation: Some(Creation { kind: "print".into(), document: doc.to_string() }) }).unwrap();
+    }
+    let mut here = here();
+    let plan = import(&mut here, &other);
+    for (name, places) in
+        [("Trip", &["/settings/layout/pages/0/cells"][..]), ("Earlier print", &["/pages/0/cells", "/settings/layout/pages/0/cells"])]
+    {
+        let doc: serde_json::Value = serde_json::from_str(&named(&here, name).creation.unwrap().document).unwrap();
+        for place in places {
+            let cell = |i: usize| doc.pointer(&format!("{place}/{i}/photo")).and_then(serde_json::Value::as_str);
+            let mapped = PhotoId(cell(0).unwrap().parse().unwrap());
+            assert_ne!(mapped, a, "{name} {place}: the test needs an id that changes");
+            assert_eq!(file_names(&here, &[mapped]), ["a.jpg"], "{name} {place}");
+            assert_eq!(cell(1), None, "{name} {place}: a photo that is gone leaves its cell empty");
+        }
+    }
+    assert_eq!(plan.dropped.layout_photos, 2, "one lost photo per print, however many copies name it");
+}
+
 #[test]
 fn an_extended_collection_adds_only_the_missing_photos_in_order() {
     // both catalogs have "Trip": the other's photos join this one's, each once, the existing order kept

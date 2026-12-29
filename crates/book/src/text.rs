@@ -27,45 +27,31 @@ pub fn find_preset(book: &crate::Book, name: &str) -> Option<TypeStyle> {
 pub type Kerns = Vec<(usize, f32)>;
 
 /// Expand `template` tokens like [`lcc_layout::tokens::expand`], mapping kern pairs (char indices
-/// in `template`) to byte offsets in the expanded text.
+/// in `template`) to byte offsets in the expanded text. A pair sits after the last character a token
+/// expands to; after an escape (`{{`, `}}`) it may name either of its two characters. A pair inside
+/// a token, or after one that expands to nothing, has no place and is dropped.
 pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs: &[KernPair]) -> (String, Kerns) {
     if pairs.is_empty() {
         return (lcc_layout::tokens::expand(template, info), Vec::new());
     }
     let kern = |i: usize| u32::try_from(i).ok().and_then(|i| pairs.iter().find(|k| k.at == i)).map(|k| k.amount);
-    let chars: Vec<(usize, char)> = template.char_indices().collect();
     let mut out = String::with_capacity(template.len());
     let mut kerns = Vec::new();
+    // the template character the next piece starts at
     let mut i = 0;
-    while let Some(&(b, c)) = chars.get(i) {
-        let next = chars.get(i + 1).map(|x| x.1);
-        // a `{…}` token (no nested `{`) or `{{`/`}}` escape spans several chars
-        let span = if (c == '{' && next == Some('{')) || (c == '}' && next == Some('}')) {
-            2
-        } else if c == '{' {
-            match chars.iter().skip(i + 1).position(|x| x.1 == '}' || x.1 == '{') {
-                Some(n) if chars.get(i + 1 + n).is_some_and(|x| x.1 == '}') => n + 2,
-                _ => 1,
-            }
-        } else {
-            1
-        };
-        let end = chars.get(i + span).map_or(template.len(), |x| x.0);
-        let piece = template.get(b..end).unwrap_or("");
+    for (chars, piece) in lcc_layout::tokens::expand_pieces(template, info) {
         let start = out.len();
-        if span == 1 {
-            out.push(c);
-        } else {
-            out.push_str(&lcc_layout::tokens::expand(piece, info));
-        }
-        let amount = if span == 2 && piece.len() == 2 && piece != "{}" { kern(i).or_else(|| kern(i + 1)) } else { kern(i + span - 1) };
+        out.push_str(&piece);
+        // (two characters that give one: an escape)
+        let escape = chars == 2 && piece.chars().count() == 1;
+        let amount = if escape { kern(i).or_else(|| kern(i + 1)) } else { kern(i + chars.saturating_sub(1)) };
         if let Some(a) = amount
             && out.len() > start
         {
             let last = out.get(start..).and_then(|t| t.char_indices().last()).map_or(start, |(o, _)| start + o);
             kerns.push((last, a));
         }
-        i += span;
+        i += chars;
     }
     (out, kerns)
 }
@@ -350,8 +336,6 @@ mod tests {
 
     /// Every template over a small alphabet of the grammar's atoms, kerned at every character: the
     /// expanded text is always `lcc_layout::tokens::expand`'s, and kern offsets land on characters of it.
-    /// (`expand_kerned` scans the template itself to place kerns, so this fails if `{{`, `}}` or `{token}`
-    /// handling in `lcc-layout` changes without it.)
     #[test]
     fn expand_kerned_text_always_equals_the_token_expansion() {
         let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
