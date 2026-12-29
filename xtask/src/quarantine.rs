@@ -25,11 +25,7 @@ impl Entry {
         self.name.split_once("::").map_or("", |(_, t)| t)
     }
     pub fn filter(&self) -> String {
-        let bin = match &self.binary {
-            Some(b) => format!("{}::{b}", self.package()),
-            None => self.package().to_string(),
-        };
-        format!("(binary_id(={bin}) & test(={}))", self.test_path())
+        nextest_filter(self.package(), self.binary.as_deref(), self.test_path())
     }
     pub fn issue_link(&self) -> String {
         match (self.issue.strip_prefix('#'), std::env::var("GITHUB_REPOSITORY")) {
@@ -45,11 +41,11 @@ impl Entry {
     }
 }
 
-fn ident_ok(s: &str) -> bool {
+pub(crate) fn ident_ok(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn date_ok(s: &str) -> bool {
+pub(crate) fn date_ok(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
     let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
@@ -153,7 +149,30 @@ pub fn gating_filter(active: &[&Entry]) -> Option<String> {
     Some(format!("not ({})", any.join(" | ")))
 }
 
-fn civil(days: i64) -> String {
+/// The nextest filter for one test of `package`; `binary` is its target when that isn't the library.
+pub(crate) fn nextest_filter(package: &str, binary: Option<&str>, test: &str) -> String {
+    // nextest calls an integration test `package::name`, and a bin, example or bench `package::kind/name`
+    let id = binary.map_or_else(|| format!("={package}"), |b| format!("/^{package}::((bin|example|bench)\\/)?{b}$/"));
+    format!("(binary_id({id}) & test(={test}))")
+}
+
+/// The nextest filters of a run under the quarantine and the run-alone list: the tests that run together (`None`:
+/// all of them), then those that run one at a time (`None`: there are none).
+pub(crate) fn lanes(active: &[&Entry], alone: &[String]) -> (Option<String>, Option<String>) {
+    let quarantined: Vec<String> = active.iter().map(|e| e.filter()).collect();
+    let apart: Vec<&str> = quarantined.iter().chain(alone).map(String::as_str).collect();
+    let together = (!apart.is_empty()).then(|| format!("not ({})", apart.join(" | ")));
+    let one_at_a_time = (!alone.is_empty()).then(|| {
+        let listed = format!("({})", alone.join(" | "));
+        match gating_filter(active) {
+            Some(not_quarantined) => format!("{listed} & {not_quarantined}"),
+            None => listed,
+        }
+    });
+    (together, one_at_a_time)
+}
+
+pub(crate) fn civil(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -207,25 +226,33 @@ struct TestRun {
     quarantined: Option<Entry>,
 }
 
-/// The commands of the CI `test` step, with nextest or without it. Every one is given the skip log, so a test that
-/// skips is in `target/ci/report.json` whichever of them ran it.
-fn ci_test_runs(root: &Path, active: &[&Entry], nextest: bool) -> Vec<TestRun> {
+/// The commands of the CI `test` step. Without nextest the doctests are the only one here: the test programs run
+/// through [`crate::test_workspace`]. Every one is given the skip log, so a test that skips is in
+/// `target/ci/report.json` whichever of them ran it.
+fn ci_test_runs(root: &Path, active: &[&Entry], alone: &[String], nextest: bool) -> Vec<TestRun> {
     let mut runs = Vec::new();
     let mut add = |args: &[&str], what: String, quarantined: Option<Entry>| {
         let mut command = crate::cargo();
         command.args(args).env(ci_report::skip_log_env(), ci_report::skip_log(root, "test"));
         runs.push(TestRun { command, what, quarantined });
     };
+    let doc = ["test", "--workspace", "--doc"];
     if !nextest {
-        add(&["test", "--workspace"], "cargo test --workspace".into(), None);
+        add(&doc, "cargo test --workspace --doc".into(), None);
         return runs;
     }
     let all = ["nextest", "run", "--workspace", "--profile", "ci"];
-    match gating_filter(active) {
+    let (together, one_at_a_time) = lanes(active, alone);
+    match together {
         Some(f) => add(&[&all[..], &["-E", &f]].concat(), format!("cargo nextest run --workspace --profile ci -E '{f}'"), None),
         None => add(&all, "cargo nextest run --workspace --profile ci".into(), None),
     }
-    add(&["test", "--workspace", "--doc"], "cargo test --workspace --doc".into(), None);
+    // the run-alone list (ci/run-alone.toml): one test at a time, and still gating
+    if let Some(f) = one_at_a_time {
+        let args = [&all[..], &["--test-threads", "1", "--no-tests", "warn", "-E", &f]].concat();
+        add(&args, format!("cargo nextest run --workspace --profile ci --test-threads 1 -E '{f}'"), None);
+    }
+    add(&doc, "cargo test --workspace --doc".into(), None);
     for e in active {
         let filter = e.filter();
         let args = [&all[..], &["--no-tests", "warn", "-E", &filter]].concat();
@@ -246,10 +273,12 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
             );
         }
     } else {
-        eprintln!("quarantine: cargo-nextest is not installed; running plain `cargo test --workspace` (no retries, nothing excluded)");
+        eprintln!("quarantine: cargo-nextest is not installed; running the test programs and doctests (no retries, nothing excluded)");
+        crate::test_workspace(root, &ci_report::skip_log(root, "test"))?;
     }
+    let listed: Vec<String> = crate::run_alone::load(root)?.iter().map(crate::run_alone::Entry::filter).collect();
     let mut result = Ok(());
-    for TestRun { command, what, quarantined } in ci_test_runs(root, &active, nextest) {
+    for TestRun { command, what, quarantined } in ci_test_runs(root, &active, &listed, nextest) {
         let ran = crate::run(command, &what);
         match quarantined {
             None => result = result.and(ran),
@@ -312,7 +341,10 @@ reason = "timing"
         let e = parse(GOOD).unwrap();
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].filter(), "(binary_id(=lcc-ui-egui) & test(=tests_dialog_fit::export_dialog_is_unchanged_in_a_tall_window))");
-        assert_eq!(e[1].filter(), "(binary_id(=lcc-ui-egui::plugin_worker) & test(=export_hooks_run_off_the_ui_thread_with_an_activity_row))");
+        assert_eq!(
+            e[1].filter(),
+            r"(binary_id(/^lcc-ui-egui::((bin|example|bench)\/)?plugin_worker$/) & test(=export_hooks_run_off_the_ui_thread_with_an_activity_row))"
+        );
     }
 
     #[test]
@@ -337,14 +369,23 @@ reason = "timing"
         let root = Path::new("/workspace");
         let entries = parse(GOOD).unwrap();
         let active: Vec<&Entry> = entries.iter().collect();
-        for (nextest, active, commands) in [(true, &active[..], 4), (true, &[], 2), (false, &active[..], 1)] {
-            let runs = ci_test_runs(root, active, nextest);
+        let listed = ["(binary_id(=a) & test(=b))".to_string()];
+        for (nextest, active, alone, commands) in [
+            (true, &active[..], &listed[..], 5),
+            (true, &active[..], &[], 4),
+            (true, &[], &listed[..], 3),
+            (true, &[], &[], 2),
+            (false, &active[..], &listed[..], 1),
+        ] {
+            let runs = ci_test_runs(root, active, alone, nextest);
             assert_eq!(runs.len(), commands, "nextest: {nextest}");
             for r in &runs {
                 let log = r.command.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(&ci_report::skip_log_env())).and_then(|(_, v)| v);
                 assert_eq!(log, Some(ci_report::skip_log(root, "test").as_os_str()), "`{}` records no skips", r.what);
             }
             assert_eq!(runs.iter().filter(|r| r.quarantined.is_some()).count(), if nextest { active.len() } else { 0 });
+            let one_at_a_time = runs.iter().filter(|r| r.quarantined.is_none() && r.command.get_args().any(|a| a == "--test-threads")).count();
+            assert_eq!(one_at_a_time, usize::from(nextest && !alone.is_empty()), "the listed tests run alone, and gate");
         }
     }
 

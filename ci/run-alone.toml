@@ -1,0 +1,73 @@
+# Run alone, the flake queue: tests the gate, local and CI, keeps out of the many-threaded run and runs one at a time
+# afterwards, each in its own process (docs/ci.md → Run alone). They still gate: failing alone fails the step.
+# A test that turns flaky under load belongs here (or wants fixing); the thread count is not lowered for it.
+# The local gate says when a test has earned an entry: it failed with the others and passed alone, twice.
+#
+# name    = "<package>::<test path>"  (unit tests of the library)
+# binary  = "<test target>"           (integration tests only)
+# kind    = "load"         passes alone; fails more the more runs beside it
+#           "order"        fails after another test in the same process
+#           "unexplained"  fails with the others, passes alone, and which of the two hasn't been found out
+#           A test that also fails alone is broken, not flaky: fix it, don't list it.
+# reason  = why it can't share the machine
+# review  = YYYY-MM-DD, when to look whether it still needs to; after it the gate notes it, and still runs it alone
+
+[[test]]
+name = "lcc-ui-egui::tests_follow_window::a_window_let_go_switches_with_no_further_input"
+kind = "order"
+reason = "redraws every 0.23 s still asked for at rest; every time after the fix_right or fix_masking test in one process"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_fix_right::the_two_looks_special_sections_do_the_same_things"
+kind = "unexplained"
+reason = "fails now and then in full runs, on plain staging too: the new layout's Find Dust click runs no command"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_panels::assisted_culling_says_when_the_eyes_were_not_scored"
+kind = "unexplained"
+reason = "failed in full runs, on a branch and on plain staging"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_survey_zoom::survey_at_100_percent_shows_the_loupes_pixels"
+kind = "unexplained"
+reason = "failed in full runs, on a branch and on plain staging"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_masking::painting_and_erasing_each_keep_their_own_auto_mask"
+kind = "unexplained"
+reason = "failed in two of three full runs, passed alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_fix_masking::the_section_menu_turns_solo_mode_on_in_both_layouts"
+kind = "unexplained"
+reason = "failed in two of three full runs, passed alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_adjustment_quality::high_quality_adjustments_match_settled_pixels_at_every_display_scale"
+kind = "load"
+reason = "failed in full runs, on plain staging too, passed alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_loupe_area::a_drag_at_one_to_one_drafts_a_big_view_smaller_and_sharpens_when_held"
+kind = "load"
+reason = "its wait for the screen to settle ran out with 16 tests at once on a 10-core, 16 GB Mac; passes alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_loupe_area::an_edit_at_one_to_one_renders_one_window_of_what_is_on_screen"
+kind = "load"
+reason = "its wait for the screen to settle ran out with 16 tests at once on a 10-core, 16 GB Mac; passes alone"
+review = "2027-03-28"
+
+[[test]]
+name = "lcc-ui-egui::tests_loupe_area::an_undone_edit_at_one_to_one_needs_no_render"
+kind = "load"
+reason = "its wait for the screen to settle ran out with 16 tests at once on a 10-core, 16 GB Mac; passes alone"
+review = "2027-03-28"

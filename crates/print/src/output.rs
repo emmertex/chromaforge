@@ -1,7 +1,7 @@
 //! Print output: layout pages to PDF (photos as JPEG images, shaped vector text with embedded
 //! subset fonts, graphics, crop marks) and to JPEG files (one raster per page).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lcc_codecs::encode::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
@@ -11,9 +11,9 @@ use lcc_layout::{CellKind, Color, Document, Shape};
 use lcc_pdf::{ColorSpace, Image, Paint, Path, Rect as PRect, Stroke as PStroke};
 use lcc_raster::Rgba8;
 
-use crate::color::profile_channels;
+use crate::color::{ColorJob, profile_channels};
 use crate::text::ShapedText;
-use crate::{PrintError, PrintSettings, Result};
+use crate::{PrintColor, PrintError, PrintSettings, Result};
 
 /// Crop marks: gap between the trim edge and the mark, mark length, line width (points).
 pub const MARK_OFFSET: f64 = 9.0;
@@ -52,6 +52,14 @@ pub struct Output {
 fn paint(c: Color) -> Paint {
     Paint::Rgb(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0)
 }
+
+/// How opaque `c` is, as the raster blends it.
+fn opacity(c: Color) -> f32 {
+    f32::from(c[3]) / 255.0
+}
+
+/// The least JPEG quality of a photo inside a PDF, whatever the job's: it may be encoded again by the printer.
+const PDF_PHOTO_QUALITY: u8 = 80;
 
 fn prect(r: &lcc_layout::Rect, dx: f64, dy: f64) -> PRect {
     PRect::new(f64::from(r.x) + dx, f64::from(r.y) + dy, f64::from(r.w), f64::from(r.h))
@@ -125,14 +133,18 @@ pub fn to_pdf(
     let mut pdf = lcc_pdf::Document::new();
     pdf.metadata = opt.metadata.clone();
     pdf.output_intent = opt.output_intent.clone();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = settings.caption_warning(doc).into_iter().collect();
     let mut images: HashMap<(String, usize, u8), (lcc_pdf::ImageId, usize, usize)> = HashMap::new();
     let mut deep_sizes: HashMap<String, Option<usize>> = HashMap::new();
+    let mut shallow: HashSet<String> = HashSet::new();
     // photos already converted into the printer profile are tagged with it
     let cs = opt.photo_profile.clone().map_or(ColorSpace::Rgb, |profile| {
         let components = profile_channels(&profile);
         ColorSpace::Icc { profile, components }
     });
+    let converted = opt.photo_profile.as_deref().map(|icc| in_printer_space(doc, icc, &settings.job.color)).transpose()?;
+    let doc = converted.as_ref().unwrap_or(doc);
+    let page = &doc.page;
     let n = doc.pages.len();
     for (pi, layout) in doc.pages.iter().enumerate() {
         if !progress(pi, n) {
@@ -146,7 +158,7 @@ pub fn to_pdf(
         }
         let bg = if bleed > 0.0 { trim.inset(-bleed) } else { trim };
         if page.background != lcc_layout::WHITE {
-            out.fill(Path::rect(bg), paint(page.background));
+            out.fill_alpha(Path::rect(bg), paint(page.background), opacity(page.background));
         }
         let (num, total) = opt.page_counts.get(pi).copied().unwrap_or((pi + 1, n));
         let infos = lcc_layout::tokens::page_infos(layout, &|id| photos.info(id), num, total);
@@ -164,7 +176,7 @@ pub fn to_pdf(
                     let key = (id.to_string(), long, turns);
                     let found = match images.get(&key) {
                         Some(v) => Some(*v),
-                        None => match add_photo(&mut pdf, photos, id, long, turns, settings, &cs)? {
+                        None => match add_photo(&mut pdf, photos, id, long, turns, settings, &cs, &mut shallow)? {
                             Ok(v) => {
                                 images.insert(key, v);
                                 Some(v)
@@ -186,14 +198,20 @@ pub fn to_pdf(
                         let k2 = (id.to_string(), long, turns);
                         if let Some(v) = images.get(&k2) {
                             (iid, iw, ih) = *v;
-                        } else if let Ok(v) = add_photo(&mut pdf, photos, id, long, turns, settings, &cs)? {
-                            (iid, iw, ih) = v;
-                            images.insert(k2, v);
+                        } else {
+                            match add_photo(&mut pdf, photos, id, long, turns, settings, &cs, &mut shallow)? {
+                                Ok(v) => {
+                                    (iid, iw, ih) = v;
+                                    images.insert(k2, v);
+                                }
+                                Err(w) => warnings.push(format!("photo {id}: not turned to fit: {w}")),
+                            }
                         }
                     }
                     let cell_pt = lcc_layout::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
                     let (s, ox, oy) = photo_placement(cell_pt, iw as f32, ih as f32, p);
                     if !(s.is_finite() && s > 0.0) {
+                        warnings.push(format!("page {} cell {ci}: photo {id} has no room", pi + 1));
                         continue;
                     }
                     let shown = PRect::new(f64::from(ox), f64::from(oy), iw as f64 * f64::from(s), ih as f64 * f64::from(s));
@@ -208,7 +226,8 @@ pub fn to_pdf(
                         let y1 = (r.y + r.h).min(shown.y + shown.h);
                         let w = f64::from(st.width);
                         if x1 - x0 > w && y1 - y0 > w {
-                            out.stroke(Path::rect(PRect::new(x0, y0, x1 - x0, y1 - y0).inset(w / 2.0)), PStroke::solid(paint(st.color), w));
+                            let path = Path::rect(PRect::new(x0, y0, x1 - x0, y1 - y0).inset(w / 2.0));
+                            out.stroke_alpha(path, PStroke::solid(paint(st.color), w), opacity(st.color));
                         }
                     }
                 }
@@ -218,11 +237,11 @@ pub fn to_pdf(
                         Shape::Ellipse => Path::ellipse(r),
                     };
                     if let Some(f) = g.fill {
-                        out.fill(path(r), paint(f));
+                        out.fill_alpha(path(r), paint(f), opacity(f));
                     }
                     if let Some(st) = g.stroke.filter(|s| s.width > 0.0 && s.width.is_finite()) {
                         let w = f64::from(st.width);
-                        out.stroke(path(r.inset(w / 2.0)), PStroke::solid(paint(st.color), w));
+                        out.stroke_alpha(path(r.inset(w / 2.0)), PStroke::solid(paint(st.color), w), opacity(st.color));
                     }
                 }
                 CellKind::Text(t) => {
@@ -244,12 +263,17 @@ pub fn to_pdf(
         source_ok(photos)?;
         pdf.push_page(out).map_err(|e| PrintError::Output(e.to_string()))?;
     }
+    if !shallow.is_empty() {
+        warnings.push(format!("{} of the photos had no 16-bit render and are 8-bit", shallow.len()));
+    }
     let bytes = pdf.to_bytes().map_err(|e| PrintError::Output(e.to_string()))?;
     Ok(Output { files: vec![bytes], pages: n, warnings })
 }
 
 /// A photo turned `turns` quarter turns, added to `pdf`: 16-bit samples when the job asks for them
-/// and `photos` has them, else JPEG. The inner error is a warning (the photo is drawn as a slot).
+/// and `photos` has them, else JPEG (the photo is then noted in `shallow`). The inner error is a warning (the photo
+/// is drawn as a slot).
+#[allow(clippy::too_many_arguments)]
 fn add_photo(
     pdf: &mut lcc_pdf::Document,
     photos: &dyn PhotoSource,
@@ -258,6 +282,7 @@ fn add_photo(
     turns: u8,
     settings: &PrintSettings,
     cs: &ColorSpace,
+    shallow: &mut HashSet<String>,
 ) -> Result<std::result::Result<(lcc_pdf::ImageId, usize, usize), String>> {
     if settings.job.color.bit16
         && let Some(deep) = photos.image16(id).filter(lcc_layout::render::Rgb16::is_valid)
@@ -279,9 +304,12 @@ fn add_photo(
         Ok(_) => return Ok(Err("empty image".into())),
         Err(e) => return Ok(Err(e)),
     };
+    if settings.job.color.bit16 {
+        shallow.insert(id.to_string());
+    }
     let img = lcc_layout::render::turned(img, turns);
     let channels = if cs.components() == 1 { 1 } else { 3 };
-    let bytes = encode(&img, settings.job.jpeg_quality.max(80), &EncodeMeta::default(), channels)?;
+    let bytes = encode(&img, settings.job.jpeg_quality.max(PDF_PHOTO_QUALITY), &EncodeMeta::default(), channels)?;
     let iid = pdf.add_image(Image::jpeg(Arc::new(bytes), cs.clone())).map_err(|e| PrintError::Output(e.to_string()))?;
     Ok(Ok((iid, img.width, img.height)))
 }
@@ -289,8 +317,7 @@ fn add_photo(
 /// The size key for a 16-bit photo: the source is never upscaled, so every request at or above
 /// its native size maps to one key (and one embedded image).
 fn deep_long(photos: &dyn PhotoSource, id: &str, long: usize, cache: &mut HashMap<String, Option<usize>>) -> usize {
-    let native =
-        *cache.entry(id.to_string()).or_insert_with(|| photos.image16(id).filter(lcc_layout::render::Rgb16::is_valid).map(|d| d.width.max(d.height)));
+    let native = *cache.entry(id.to_string()).or_insert_with(|| photos.image16_size(id).map(|(w, h)| w.max(h)));
     native.map_or(long, |n| long.min(n))
 }
 
@@ -333,6 +360,32 @@ pub fn to_jpeg(doc: &Document, settings: &PrintSettings, photos: &dyn PhotoSourc
     to_jpeg_icc(doc, settings, photos, text, None, progress)
 }
 
+/// `doc` with what is drawn around the photos converted as they were: the whole page is read as being in the
+/// printer profile (a tagged JPEG page, a PDF's output intent, a spooler's bitmap).
+pub(crate) fn in_printer_space(doc: &Document, icc: &[u8], color: &PrintColor) -> Result<Document> {
+    let convert = ColorJob::new(&PrintColor { adjust: false, ..color.clone() }, Some(icc.to_vec()))?;
+    let to = |c: &mut Color| {
+        let mut one = Rgba8::filled(1, 1, *c);
+        convert.apply8(&mut one);
+        if let Some(out) = one.data.first() {
+            *c = *out;
+        }
+    };
+    let mut doc = doc.clone();
+    to(&mut doc.page.background);
+    for cell in doc.pages.iter_mut().flat_map(|p| &mut p.cells) {
+        match &mut cell.kind {
+            CellKind::Photo(p) => p.stroke.iter_mut().for_each(|s| to(&mut s.color)),
+            CellKind::Graphic(g) => {
+                g.fill.iter_mut().for_each(to);
+                g.stroke.iter_mut().for_each(|s| to(&mut s.color));
+            }
+            CellKind::Text(t) => to(&mut t.style.color),
+        }
+    }
+    Ok(doc)
+}
+
 /// [`to_jpeg`] with `icc` (the profile the photos were converted into) embedded in every page.
 /// JPEG holds 8 bits: a 16-bit job prints 8-bit pages and says so.
 pub fn to_jpeg_icc(
@@ -344,10 +397,16 @@ pub fn to_jpeg_icc(
     progress: Progress,
 ) -> Result<Output> {
     doc.validate()?;
+    let converted = icc.map(|icc| in_printer_space(doc, icc, &settings.job.color)).transpose()?;
+    let doc = converted.as_ref().unwrap_or(doc);
     let n = doc.pages.len();
     let mut out = Output { pages: n, ..Output::default() };
+    out.warnings.extend(settings.caption_warning(doc));
     if settings.job.color.bit16 {
         out.warnings.push("JPEG output is 8-bit; 16-bit output needs PDF".into());
+    }
+    if settings.page_crop_marks() {
+        out.warnings.push("crop marks are drawn in PDF files only".into());
     }
     let ppi = settings.job.dpi.round().clamp(1.0, 65_535.0) as u16;
     for (i, p) in doc.pages.iter().enumerate() {
