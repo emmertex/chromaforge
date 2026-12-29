@@ -701,7 +701,9 @@ pub(crate) fn migrate_legacy(app: &mut LccApp) {
     let mut report: Vec<LegacyIssue> = Vec::new();
     for (wanted, settings, notes) in earlier {
         // the module's own settings become the earlier ones while they were never changed (the first place that has some)
-        if app.ui.slides.settings == Settings::default() {
+        // (settings saved before text codes were numbered still count as never changed)
+        let numbered = Settings { text_codes: Default::default(), ..app.ui.slides.settings.clone() };
+        if numbered == Settings::default() {
             app.ui.slides.settings = settings.clone();
         }
         match add_template(app, Template { name: wanted.clone(), folder: Some(IMPORTED_FOLDER.into()), settings }) {

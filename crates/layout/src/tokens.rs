@@ -435,15 +435,15 @@ pub fn expand(template: &str, p: &PhotoInfo) -> String {
 pub fn expand_in(place: Place, template: &str, p: &PhotoInfo) -> String {
     let mut out = String::with_capacity(template.len());
     for piece in pieces(template) {
-        push_piece(&mut out, &piece, p, place);
+        push_piece(&mut out, &piece, p, place, MAX_EXPANDED_BYTES);
     }
     out
 }
 
 /// Appends what `piece` stands for: a literal character, a known token's value, or an unknown token as written.
-/// Nothing is added past [`MAX_EXPANDED_BYTES`].
-fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo, place: Place) {
-    let room = MAX_EXPANDED_BYTES.saturating_sub(out.len());
+/// `out` is not grown past `cap` bytes.
+fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo, place: Place, cap: usize) {
+    let room = cap.saturating_sub(out.len());
     let mut push = |s: &str| {
         let mut n = s.len().min(room);
         while !s.is_char_boundary(n) {
@@ -465,13 +465,15 @@ fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo, place: Place) 
 /// order, the texts are [`expand`]'s.
 pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo) -> impl Iterator<Item = (usize, String)> + 'a {
     let mut rest = pieces(template);
+    let mut room = MAX_EXPANDED_BYTES;
     std::iter::from_fn(move || {
         let before = rest.rest();
         let piece = rest.next()?;
         let taken = before.len() - rest.rest().len();
         let chars = before.get(..taken).map_or(0, |t| t.chars().count());
         let mut out = String::new();
-        push_piece(&mut out, &piece, p, Place::Page);
+        push_piece(&mut out, &piece, p, Place::Page, room);
+        room = room.saturating_sub(out.len());
         Some((chars, out))
     })
 }
@@ -585,6 +587,9 @@ mod tests {
         let p = PhotoInfo { title: "é".repeat(100_000), ..PhotoInfo::default() };
         let out = expand(&"{title}".repeat(100), &p);
         assert!(out.len() <= MAX_EXPANDED_BYTES && out.len() > MAX_EXPANDED_BYTES - 4, "{}", out.len());
+        // piece by piece the same cap holds for the whole
+        let many = "{title}".repeat(100);
+        assert_eq!(expand_pieces(&many, &p).map(|(_, s)| s).collect::<String>(), expand(&many, &p));
         // under the cap nothing is cut
         assert_eq!(expand("{title}{title}", &p).chars().count(), 200_000);
     }

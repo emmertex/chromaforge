@@ -562,12 +562,23 @@ fn servers_json(st: &WebStore) -> Value {
 fn save_gallery(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "web.saveGallery";
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(ID, "missing `name`"))?.to_string();
-    let settings = settings_param(s, p, ID)?;
+    let mut settings = settings_param(s, p, ID)?;
     migrate_galleries(s, ID)?;
     let ids: Option<Vec<PhotoId>> =
         if super::names_photos(p) { Some(s.targets(p)?.into_iter().filter(|i| s.catalog.photo(*i).is_some()).collect()) } else { None };
+    let held = creations::find_creation(s, CreationKind::Web, &name);
+    // a script's own settings saved over a gallery keep its text-code rules unless they say otherwise (those taken
+    // from a `gallery` come with that one's)
+    let from_a_gallery = p.get("gallery").is_some_and(|v| !v.is_null());
+    let says = p.get("settings").is_some_and(|v| v.get("textCodes").is_some());
+    if let Some(g) = &held
+        && !from_a_gallery
+        && !says
+    {
+        settings.text_codes = GallerySettings::saved(&g.settings).text_codes;
+    }
     let settings = serde_json::to_value(&settings).map_err(|e| bad(ID, e.to_string()))?;
-    match creations::find_creation(s, CreationKind::Web, &name) {
+    match held {
         Some(g) => creations::update_settings(s, g.id, CreationKind::Web, settings, ids)?,
         None => {
             creations::save_settings(s, CreationKind::Web, &name, settings, ids.unwrap_or_default())?;
@@ -959,9 +970,27 @@ mod tests {
         let (codes, new) = page(&mut s, json!({"ids": [id], "settings": captions}));
         assert_eq!(codes, 2);
         assert!(new.contains("Pier{nope}"), "{new}");
-        // saving a gallery again keeps what it was saved with
+        // saving a gallery again keeps what it was saved with, also with a script's own settings
+        let codes_of = |s: &mut Session, name: &str| {
+            let all = s.execute("web.galleries", &json!({})).unwrap();
+            all.as_array().unwrap().iter().find(|g| g["name"] == name).unwrap()["settings"]["textCodes"].clone()
+        };
         s.execute("web.saveGallery", &json!({"name": "Old", "gallery": "Old"})).unwrap();
-        assert_eq!(s.execute("web.galleries", &json!({})).unwrap()[0]["settings"]["textCodes"], 1);
+        assert_eq!(codes_of(&mut s, "Old"), 1);
+        s.execute("web.saveGallery", &json!({"name": "Old", "settings": captions})).unwrap();
+        assert_eq!(codes_of(&mut s, "Old"), 1);
+        s.execute("web.saveGallery", &json!({"name": "New", "settings": captions})).unwrap();
+        assert_eq!(codes_of(&mut s, "New"), 2);
+        s.execute("web.saveGallery", &json!({"name": "Old", "settings": {"textCodes": 2}})).unwrap();
+        assert_eq!(codes_of(&mut s, "Old"), 2);
+        // a new gallery numbers its photos and says nothing of a private place
+        let placed = json!({"ids": [id], "settings": {"imageInfo": {"title": "n{seq}", "caption": "in {city}."}}});
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522], "city": "Paris"})).unwrap();
+        let (_, open) = page(&mut s, placed.clone());
+        assert!(open.contains("n001") && open.contains("in Paris."), "{open}");
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        let (_, private) = page(&mut s, placed);
+        assert!(private.contains("in .") && !private.contains("Paris"), "{private}");
     }
 
     #[test]

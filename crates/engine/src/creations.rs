@@ -1512,13 +1512,17 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let d = p.get("document").ok_or_else(|| bad(c, "missing document"))?;
-    let doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
+    let mut doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
     if doc.kind != kind {
         return Err(bad(c, "the document's kind differs from the creation's"));
     }
     // a settings creation given as a whole document must bring its settings: none would erase the stored ones
     if settings_kind(kind) && doc.settings.is_none() {
         return Err(bad(c, "the document has no settings; give `settings`, or a document that has them"));
+    }
+    if settings_kind(kind) {
+        let held = held_settings(s, id);
+        doc.settings = doc.settings.take().map(|v| with_text_codes(v, Some(&held)));
     }
     if doc.pages.is_empty() && settings_kind(kind) {
         // the photos stay unless `ids` are given
@@ -2034,6 +2038,17 @@ mod tests {
             let settings = without(&s);
             s.execute("creation.update", &json!({"id": id, "settings": settings, "ids": ids})).unwrap();
             assert_eq!(codes(&s), 1, "{kind}: an earlier one stays earlier");
+            // the same through a document that carries settings
+            if kind != "print" {
+                let mut earlier = without(&s);
+                earlier["textCodes"] = json!(2);
+                s.execute("creation.update", &json!({"id": id, "settings": earlier, "ids": ids})).unwrap();
+                let mut doc = Document::new(creation_kind("t", &json!({"kind": kind})).unwrap(), Page::new(Size { w: 960.0, h: 540.0 }));
+                doc.settings = Some(json!({}));
+                let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+                s.execute("creation.update", &json!({"id": id, "document": doc, "ids": ids})).unwrap();
+                assert_eq!(codes(&s), 2, "{kind}: replaced by a document");
+            }
         }
     }
 
