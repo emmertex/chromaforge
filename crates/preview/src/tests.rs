@@ -1417,6 +1417,7 @@ fn entry(dir: &std::path::Path, key: Hash128, ext: &str) -> std::path::PathBuf {
     dir.join(&hex[..2]).join(format!("{hex}.{ext}"))
 }
 
+#[cfg(unix)]
 fn jpg(w: usize, h: usize) -> Vec<u8> {
     disk::encode_jpeg(&gradient(w, h, 3)).unwrap()
 }
