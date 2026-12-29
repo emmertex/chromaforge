@@ -1833,7 +1833,7 @@ fn a_write_keeps_what_was_made_from_the_pixels() {
         preview_only: None,
         preview_checked: p.preview_checked.clone(),
     };
-    s.apply_system(op).unwrap();
+    s.commit("Reload", op).unwrap();
     assert_ne!(made(&s, id), before);
     assert!(!s.faces.scanned.contains(id.0));
 }

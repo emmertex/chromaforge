@@ -1695,8 +1695,11 @@ impl EmbeddedJob {
         }
         match self.word(wait) {
             Ok(found) => {
-                self.hand = None;
-                if self.take_in(s, found) { self.next_photo() } else { Step::Did }
+                // (dropped after the file is taken in: that takes the permit back, which would read as work given up)
+                let hand = self.hand.take();
+                let done = self.take_in(s, found);
+                drop(hand);
+                if done { self.next_photo() } else { Step::Did }
             }
             Err(RecvTimeoutError::Timeout) => Step::Waits,
             Err(RecvTimeoutError::Disconnected) => {
