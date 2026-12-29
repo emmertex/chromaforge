@@ -146,7 +146,9 @@ fn export(h: &mut Headless, p: &Value) -> Result<Value, String> {
     let templates = templates(h, req.template.as_deref());
     let s = templates.resolve(&Settings::default(), req.template.as_deref(), req.settings.as_ref())?;
     // (the library's originals are guarded inside prepare and run, as in the app)
-    let job = req.prepare(&mut h.session, &ids, &s, lcc_brand::DISPLAY_NAME, "Slideshow")?;
+    let job = req
+        .prepare(&mut h.session, &ids, &s, lcc_brand::DISPLAY_NAME, "Slideshow")
+        .map_err(|e| e.into_message(lcc_classic_slideshow::export::MEMORY_WHAT, lcc_classic_slideshow::export::MEMORY_SHRINK))?;
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = h.session.activity.start("export", "Exporting slideshow", lcc_engine::activity::Cancel::Flag(cancel.clone()));
     let run = ExportRun::new(guard.id(), req.kind, &req.dir, job.len(), cancel);

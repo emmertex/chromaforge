@@ -8,6 +8,7 @@ sidebar:
 - **Edit ▸ Settings…** (`Cmd/Ctrl+,`). Changes apply at once; there is no OK or Cancel.
 - **Esc** with the cursor in a text box (the search field or a setting's box) leaves the box, and in most of them also takes back what you typed since you entered it; Settings stays open. Esc again closes Settings. With a list open, Esc closes the list first. In the Modern layout, Back does the same.
 - The **?** beside a group or a setting opens this manual at the part about it.
+- In the **Compact** layout each page is a set of cards, one group of settings to a card, in two columns when the window is wide and one when it is narrow. The Presets Manager and the Profile Manager show their groups on the left and the items of the chosen group on the right.
 - **App settings** (layout, theme, GPU, shortcuts…) are this computer's. **Catalog settings** (import defaults, XMP
   sidecars, thumbnail cache) travel with the catalog. Slideshow settings are in the
   [Slideshow module](../../output/slideshow/).
@@ -20,19 +21,20 @@ sidebar:
 ## General
 
 ### Layout and settings categories
-- **Layout**: **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
+- **Layout** (the first row of **Interface**): **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
   and Develop on screen, the rest in the ☰ menu). See [Layouts](../../start/layouts/).
 - **Settings Categories** (Classic and Compact): the Settings window lists its pages down its **Left** side (Classic's
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
   on the left.
 - **Grading Mode**: Witchcraft or Eboda; see [Two grading modes](../../develop/colour/#two-grading-modes).
-- **Language**: the app's language; English first, then by each language's own name.
+- **Language**: the app's language. **System default** follows your system's preferred languages (see [Languages](../../platforms/languages/)); below it, English first, then by each language's own name.
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
 - **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
   highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
   holding Alt/Option as the window appears asks once).
+- **New catalogs ▸ Back up catalog**: the backup schedule a catalog starts with (never, every time the app exits, once a day, once a week, once a month; once a week unless you change it). It applies to catalogs made from now on, including the new one a Lightroom or Capture One import can make; a catalog that already exists keeps its own schedule. Change one catalog's schedule in **Edit ▸ Catalog Settings…**.
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
@@ -43,6 +45,7 @@ sidebar:
 - **Auto Advance**: move to the next photo after rating or flagging.
 - Confirm before moving photos to **Recently Deleted**, and before moving them to another folder on disk.
 - **Close a dialog by clicking outside it**.
+- **Closing the window quits the app** (macOS only; off by default). Off: **⌘W** and the window's close button open Open Catalog and leave the app running. On: they quit the app, after the usual questions about unsaved changes and running tasks, as closing the window does on Windows and Linux. **⌘Q** quits either way.
 
 ### External editing
 Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, in one list.
@@ -132,7 +135,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   use, and **Test my machine**.
 
 ### Thumbnail cache and local folders
-- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**.
+- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**. A preview kept under two names is stored and counted once, where the drive can share files (hard links).
 - **Forget unchanged photos**: photos seen in Local but never added or changed leave the catalog after a while.
   Files stay on disk.
 
@@ -150,6 +153,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 ## Display
 - **Monitor profile**: the screen's own profile, an ICC file you choose, or sRGB. Photos are shown through it, so
   colours are right on wide-gamut and calibrated displays; histogram, caches and exports are not affected.
+  The screen's own profile is that of the monitor showing most of the window: move the window to another monitor
+  and the photos follow once the window rests there (Wayland doesn't say where a window is, so there it is the first
+  display's). The Secondary
+  Display uses the main window's profile. A profile you choose stays whatever monitor the window is on.
   HDR screens: [Display and HDR](../../platforms/desktop/#display-and-hdr).
 
 ## Interface
@@ -172,21 +179,28 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Keywords of the selection**: whole names, or grouped by parent.
 - **List User Presets first**, and whether this catalog keeps its own presets, profiles and habits.
 
+### Dragging a crop
+- **When dragging a crop, move**: **Photo** (the default) or **Crop box**. What a drag inside the crop box moves; see
+  [Crop and straighten](../../develop/crop/).
+
 ### Detail view and eye focus strip
 - **Show the Navigator while zoomed in**, **Hide filter text in Develop mode** and the **Info overlay** (Off, Info 1,
   Info 2; View ▸ View Options chooses the lines).
 - **Eye focus strip**: each person's sharper eye at 100 % across the top of the loupe, judged sharp, soft or blurry.
   Shown in the Library, and separately **while browsing a folder** before import. Pointing at the strip shows an
   **eye** (zooms the loupe to 100 % on that eye) and a **✕** (hides the strip; its switch in the
-  [quick settings bar](#quick-settings-bar) blinks twice so you know where to turn it back on).
+  [footer](#footer-switches) blinks twice so you know where to turn it back on).
 
-### Quick settings bar
-- Point at the empty stretch of the module bar between the identity plate and the module names: a row of switches
-  fades in, and out again when the pointer leaves. It holds the **info overlay** (Off, Info 1, Info 2), the
-  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**
-  and the **filmstrip**. A message in the status line there goes away as soon as the pointer arrives.
-- Each switch runs the same command as its menu item. Plug-ins can add their own buttons
-  ([Plug-ins](../../automate/plugins/)).
+### Footer switches
+- The toolbar at the bottom of the window holds the view switches, and which ones show depends on the module and the
+  view. In the loupe (Library and Develop): the **info overlay** (Off, Info 1, Info 2), the
+  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**,
+  the **filmstrip**, **before and after** and the **zoom** control. Compare and Survey, and each grid, show the ones that
+  apply there (auto advance, the film size, the thumbnail size). The on-screen overlay switch shows in every module.
+- When the window is too narrow for all of them, the ones that do not fit go into a **More** menu at the left end of the
+  switches. Each switch runs the same command as its menu item.
+- A message in the status line goes away after a while, or when you click it; pointing at the module bar no longer
+  dismisses it.
 
 ## Notifications
 How the app tells you what just happened. Two parts: a short message for each change you make (the overlay), and the
@@ -247,9 +261,10 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   lists them); `view.toolProfileEdit {op, …}` changes your own. The Modern layout's cards show their sections whole.
 
 ### Tool Row and Masking
-- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same, or to move a button left or
-  right (`panel.show`, `panel.order`).
+- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles and
+  Reset). Edit can't be hidden. Right-click any button of the row to do the same (`panel.show`). Hiding the tool in use goes back to the Edit panels, and starting a hidden tool (from its key or menu) shows its button again. Drag a button
+  along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
+  The order and the hidden buttons are saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can
   move and resize. Feather, Refine Edges and the mask's sliders stay in the panel. Right-click the window, or a mask,
   to dock it again (`view.masksDetached {on}`).
@@ -299,6 +314,12 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 ## Connections
 - Immich servers (add with the server URL and an API key, **Test**, **Connect**) and where keys are kept (**System
   Keychain** or **Encrypted File**). See [Immich](../../sync/immich/#connect).
+- **External Control**: **Allow other apps to take control** (off by default) opens the [control channel](../../automate/control-channel/)
+  on the **Port** below it (19481 unless you change it; a free port is used when it is taken) every time the app starts, with
+  no command-line option. The line under it says which port is open. Turning it off, or changing the port, closes the
+  channel and the connections already using it. A port given with `--control` wins, and the setting is greyed out.
+  Any other program running as your user can control the app while this is on: the token in the settings folder is the
+  only gate, and the port listens on this computer only.
 
 ## Sync
 - This device's name, finding and pairing devices on your network, syncing the open catalog (the whole catalog or

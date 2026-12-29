@@ -6,6 +6,7 @@ use lcc_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::export_warnings::{warnings_of_all, with_warnings};
 use crate::io_sched::job::{ByteKind, Side};
 use crate::{Result, Session};
 
@@ -214,7 +215,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let new: Vec<lcc_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lcc_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
+    // what any copy's render left out without failing
+    let warnings = warnings_of_all(&copies);
+    Ok(with_warnings(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}), &warnings))
 }
 
 const MAX_EDIT_COPIES: usize = 50;
@@ -228,14 +231,6 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             None => return Err(bad(cmd, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let mut written = Vec::new();
-    let mut write = |path: &str, bytes: &[u8]| -> std::result::Result<(), String> {
-        // durable: the TIFF becomes a library photo the external editor then changes
-        crate::export::write_file_durable(path, bytes)?;
-        written.push(path.to_string());
-        Ok(())
-    };
-    // (written durably through `write`, which records the file: no separate new-file writer)
     // the photo's own `-Edit` copies whose file is gone may be written again: the import below relinks them (FX-185)
     let restores = s
         .catalog
@@ -245,10 +240,14 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             _ => None,
         })
         .collect();
-    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None, restores };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
-    let ext = format!(".{}", opts.format.extension());
-    let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    // durable and never replacing: the TIFF becomes a library photo the external editor then changes, and a file that
+    // appears under the picked name while it renders is left alone
+    let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores, exact_refuses_another_files_sidecar: false };
+    let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: an edit copy is only written as a new file"));
+    let files = crate::export::export_batch(s, &[id], opts, &to, &mut replace, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
+    let out = files.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    let warnings = warnings_of_all(&files);
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -280,13 +279,13 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
                 if !shown {
                     stack_on_top(s, copy, id.0);
                 }
-                Ok(json!({"path": path, "id": copy, "original": id.0}))
+                Ok(with_warnings(json!({"path": path, "id": copy, "original": id.0}), &warnings))
             }
             None => Err(bad(cmd, "the edit copy could not be added")),
         };
     };
     stack_on_top(s, new, id.0);
-    Ok(json!({"path": out, "id": new, "original": id.0}))
+    Ok(with_warnings(json!({"path": out, "id": new, "original": id.0}), &warnings))
 }
 
 /// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
@@ -327,7 +326,23 @@ pub(crate) fn content_op(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info
     })
 }
 
-/// Ops that fill a photo's empty camera fields (camera, serial, lens, exposure, GPS, capture time) from a fresh probe.
+/// Whether `m`'s lens is named only by its range, and the file (`src`) has the maker note's name for it.
+fn lens_range_only(m: &lcc_catalog::Meta, src: &lcc_catalog::Meta) -> bool {
+    src.maker_lens.as_ref().is_some_and(|l| !l.profile_name.is_empty() && l.profile_name == m.lens)
+}
+
+/// The first time a photo's original is read: the exposure time and ISO it states replace what the photo has, which came
+/// from a catalog and can be rounded (1/13 for the file's 1/14, ISO 80 for its 79).
+fn take_exact_exposure(m: &mut lcc_catalog::Meta, src: &lcc_catalog::Meta) {
+    if src.exposure_time.is_some() && !src.shutter.is_empty() {
+        m.shutter = src.shutter.clone();
+        m.exposure_time = src.exposure_time;
+    }
+    m.iso = src.iso.or(m.iso);
+}
+
+/// Ops that fill a photo's empty camera fields (camera, serial, lens, exposure, GPS, capture time) from a fresh probe. What
+/// is set stays, but for what [`take_exact_exposure`] says of a photo whose original was never read ([`super::read_originals::never_read`]).
 pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
@@ -345,18 +360,27 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     if (before.camera_make.is_empty() || before.camera_model.is_empty()) && (!m.camera_make.is_empty() || !m.camera_model.is_empty()) {
         m.camera = lcc_catalog::camera_label(&m.camera_make, &m.camera_model);
     }
-    if m.lens.is_empty() {
+    // a lens named only by its range (from before the maker note's name for it was read, or by a Lightroom catalog) takes
+    // that name
+    if m.lens.is_empty() || lens_range_only(&m, src) {
         m.lens = src.lens.clone();
+        m.maker_lens = src.maker_lens.clone();
     }
     if m.lens_make.is_empty() {
         m.lens_make = src.lens_make.clone();
     }
-    // the body's serial keys its sensor maps and the camera body; a Lightroom catalog import has
-    // none of these (its catalog gives make, model and lens only)
+    // the body's serial keys its sensor maps and the camera body; a photo imported from a Lightroom catalog has only
+    // the serial the catalog gives, as its maker serial, which stays
     if m.camera_serial.is_empty() {
         m.camera_serial = src.camera_serial.clone();
     }
+    if m.maker_serial.is_empty() {
+        m.maker_serial = src.maker_serial.clone();
+    }
     m.lens_range = m.lens_range.or(src.lens_range);
+    if super::read_originals::never_read(ph) {
+        take_exact_exposure(&mut m, src);
+    }
     if m.shutter.is_empty() {
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
@@ -366,6 +390,11 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
     m.iso = m.iso.or(src.iso);
+    m.image_number = m.image_number.or(src.image_number);
+    m.mechanical_shutter_count = m.mechanical_shutter_count.or(src.mechanical_shutter_count);
+    if m.camera_notes.is_none() {
+        m.camera_notes.clone_from(&src.camera_notes);
+    }
     m.flash = m.flash.or(src.flash);
     m.exposure_bias = m.exposure_bias.or(src.exposure_bias);
     m.gps = m.gps.or(src.gps);
@@ -420,27 +449,90 @@ fn legacy_shutter_texts(t: f64) -> [Option<String>; 2] {
     [Some(first), Some(tenth)]
 }
 
+/// `lens` as `ph`'s record takes it: only an import starts a photo with a camera's own correction on
+/// ([`lcc_develop::EmbeddedLens::on_by_default`]); a record keeps the default it had.
+pub(crate) fn with_record_default(mut lens: lcc_develop::EmbeddedLens, ph: &lcc_catalog::Photo) -> lcc_develop::EmbeddedLens {
+    lens.on_by_default = ph.embedded_lens.as_deref().is_some_and(|had| had.on_by_default);
+    lens
+}
+
 /// Ops that give a photo the lens data its file carries now (`info`, a fresh probe), or none when
 /// it already has them. A catalog from before the lens data was read at import has none, so such a
 /// photo's correction stayed off. When the photo gains lens data that import would have turned on
 /// ([`lcc_catalog::Photo::lens_correction_built_in`]) and its develop settings are still what
 /// import gave it, the correction is turned on as import would; an edited photo keeps its settings.
+/// A camera's own correction is not turned on here: a photo already in the library keeps its setting.
 pub(crate) fn lens_ops(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    if info.embedded_lens == ph.embedded_lens.as_deref().copied() {
+    if ph.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens()) {
+        // the file can't say yet (still not decodable): the stand-in import gave the photo stays
+        if info.embedded_lens.is_none() && info.preview_only.is_some() {
+            return Vec::new();
+        }
+        if stand_in_was_wrong(ph, info.embedded_lens.as_ref(), info.lens_from_file) {
+            return drop_stand_in_ops(id, ph, info.embedded_lens);
+        }
+    }
+    let lens = match info.embedded_lens {
+        Some(l) => Some(with_record_default(l, ph)),
+        // a picked lens the database lacks gives none: the photo's default is not lost with it
+        None if ph.develop.optics.lens.is_some() && ph.embedded_lens.as_deref().is_some_and(|l| l.on_by_default) => {
+            Some(crate::files::unread_camera_lens())
+        }
+        None => None,
+    };
+    if lens == ph.embedded_lens.as_deref().copied() {
         return Vec::new();
     }
-    let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];
+    let mut ops = vec![Op::SetEmbeddedLens { id, lens: lens.map(Box::new) }];
+    // the photo gains lens data that import would have turned on, and is still as imported
     // (a photo with a default-preset look keeps it: that look is its import state)
     if ph.embedded_lens.is_none()
         && info.embedded_lens.is_some()
+        && lcc_catalog::lens_built_in_format(&ph.format)
         && ph.import_look.is_none()
         && !ph.is_edited()
         && !ph.develop.optics.lens_profile
-        && lcc_catalog::lens_built_in_format(&ph.format)
     {
         let mut d = (*ph.develop).clone();
         d.optics.lens_profile = true;
         ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Lens Corrections".into(), edited: ph.edited.clone() });
+    }
+    ops
+}
+
+/// Whether `ph` holds a stand-in record ([`crate::files::unread_camera_lens`]) that its file, now read (`lens`,
+/// `from_file`), does not bear out: no correction of the camera's own that starts on (switched off in camera, a lens
+/// without it, a cropped image area). A lens the user picked says nothing about the file.
+pub(crate) fn stand_in_was_wrong(ph: &lcc_catalog::Photo, lens: Option<&lcc_develop::EmbeddedLens>, from_file: bool) -> bool {
+    ph.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens())
+        && ph.develop.optics.lens.is_none()
+        && !(from_file && lens.is_some_and(|l| l.on_by_default))
+}
+
+/// Ops that replace such a stand-in with what the file says (`lens`, not on by default) and take back the switch it
+/// turned on, in the current settings, History, snapshots and the Before view alike. (Import gives no stand-in to a
+/// photo whose switch is on for another reason, Lightroom's setting or a default preset.)
+pub(crate) fn drop_stand_in_ops(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, lens: Option<lcc_develop::EmbeddedLens>) -> Vec<Op> {
+    let off = |settings: &std::sync::Arc<lcc_develop::DevelopSettings>| {
+        let mut d = (**settings).clone();
+        d.optics.lens_profile = false;
+        std::sync::Arc::new(d)
+    };
+    let lens = lens.map(|l| Box::new(lcc_develop::EmbeddedLens { on_by_default: false, ..l }));
+    let mut ops = vec![Op::SetEmbeddedLens { id, lens }];
+    if ph.develop.optics.lens_profile {
+        ops.push(Op::SetDevelop { id, settings: off(&ph.develop), label: "Lens Corrections".into(), edited: ph.edited.clone() });
+    }
+    if ph.history.iter().any(|h| h.settings.optics.lens_profile) {
+        let history = ph.history.iter().map(|h| lcc_catalog::HistoryStep { settings: off(&h.settings), ..h.clone() }).collect();
+        ops.push(Op::SetHistory { id, history });
+    }
+    if ph.versions.iter().any(|v| v.settings.optics.lens_profile) {
+        let versions = ph.versions.iter().map(|v| lcc_catalog::Version { settings: off(&v.settings), ..v.clone() }).collect();
+        ops.push(Op::SetVersions { id, versions });
+    }
+    if let Some(before) = ph.before.as_ref().filter(|b| b.optics.lens_profile) {
+        ops.push(Op::SetBefore { id, before: Some(off(before)) });
     }
     ops
 }
@@ -527,15 +619,24 @@ pub(crate) fn reload_ops(
     for c in cat.photos().filter(|c| c.id != id && shares_reload_source(c, ph)) {
         give_sha1(c, ops);
         // Copies may have independently edited metadata: repair only a recognisable legacy shutter value, not every
-        // missing field on the copy (upstream #1692).
+        // missing field on the copy (upstream #1692). One imported with a photo whose original was never read has what the
+        // catalog said, and gets what the photo itself gets in its place.
         let mut meta = c.meta.clone();
-        let shutter_op = repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
-        let theirs: Vec<Op> = content_op(c.id, c, info.clone())
-            .into_iter()
-            .chain(shutter_op)
-            .chain(lens_ops(c.id, c, info))
-            .chain(as_shot_wb_op(c.id, c, info))
-            .collect();
+        repair_legacy_shutter(&mut meta, &info.meta);
+        if super::read_originals::never_read(c) {
+            // (the same file, so the same body; a copy without it would be another body than its master)
+            if meta.camera_serial.is_empty() {
+                meta.camera_serial = info.meta.camera_serial.clone();
+            }
+            take_exact_exposure(&mut meta, &info.meta);
+            if lens_range_only(&meta, &info.meta) {
+                meta.lens = info.meta.lens.clone();
+                meta.maker_lens = info.meta.maker_lens.clone();
+            }
+        }
+        let meta_op = (meta != c.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
+        let theirs: Vec<Op> =
+            content_op(c.id, c, info.clone()).into_iter().chain(meta_op).chain(lens_ops(c.id, c, info)).chain(as_shot_wb_op(c.id, c, info)).collect();
         if !theirs.is_empty() {
             ops.extend(theirs);
             changed.push(c.id);
@@ -624,7 +725,7 @@ fn render_to_dng(s: &mut Session, p: &Value) -> Result<Value> {
     let job = crate::render_dng::prepare(s, p)?;
     let n = job.len();
     let task = (n > 1).then(|| s.activity.start("renderDng", "Rendering to DNG", crate::activity::Cancel::Yes));
-    let (done, cancelled) = job.run(&mut |path, bytes| crate::export::write_file_durable(path, bytes), &mut |i| {
+    let (done, cancelled) = job.run(crate::render_dng::DngWriter::durable(), &mut |i| {
         let Some(t) = &task else { return true };
         t.progress(i as u64, n as u64);
         !t.is_cancelled()
@@ -768,7 +869,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original}]} (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [text] (what a render left out without failing)} (the app then opens them in the external editor)",
             has_active,
             edit_external
         ),
@@ -779,7 +880,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Render to DNG",
                 ["Photo", "File"],
                 None,
-                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], cancelled}",
+                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], warnings?: [text] (what a render left out without failing; no key when there is none), cancelled}",
                 has_selection,
                 render_to_dng
             )
@@ -845,6 +946,7 @@ mod tests {
         // everything already set.
         {
             let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.cr3".into() }, "x.cr3", "CR3", 1620, 1080, "2026-10-06T00:00:00");
+            ph.content_hash = Some("read".into());
             ph.meta.title = "Mine".into();
             ph.meta.iso = Some(800);
             let mut info = crate::media::ProbeInfo { captured: Some("2026-10-04T08:16:11".into()), ..Default::default() };
@@ -882,6 +984,37 @@ mod tests {
             ph.meta.focus = Some(fp(0.1));
             assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a known focus point is kept");
         }
+        // Reload from Disk gives a photo imported earlier the maker note's values and, over the range it was named by,
+        // the lens's name; a lens named any other way is kept.
+        {
+            let range = "70.0-300.0 mm f/4.5-6.3";
+            let name = "AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR";
+            let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+            ph.captured = Some("2026-10-04T08:16:11".into());
+            let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
+            info.meta.lens = name.into();
+            info.meta.maker_lens = Some(lcc_catalog::MakerLens { name: name.into(), profile_name: range.into() });
+            info.meta.maker_serial = "2000123".into();
+            info.meta.image_number = Some(4321);
+            info.meta.mechanical_shutter_count = Some(1234);
+            info.meta.camera_notes = Some(Box::new(lcc_meta::CameraNotes { burst_group: Some(7), ..Default::default() }));
+            for had in [range, ""] {
+                ph.meta.lens = had.into();
+                let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+                let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+                assert_eq!(
+                    (meta.lens.as_str(), meta.serial(), meta.image_number, meta.mechanical_shutter_count),
+                    (name, "2000123", Some(4321), Some(1234))
+                );
+                assert_eq!((meta.profile_lens(), meta.camera_serial.as_str()), (range, ""), "profiles and bodies go as before");
+                assert_eq!(meta.camera_notes, info.meta.camera_notes);
+            }
+            ph.meta = info.meta.clone();
+            ph.meta.lens = "My lens".into();
+            ph.meta.image_number = Some(1);
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty());
+            assert_eq!(ph.meta.profile_lens(), "My lens");
+        }
     }
 
     fn lens() -> lcc_develop::EmbeddedLens {
@@ -889,8 +1022,135 @@ mod tests {
             warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, -0.1, 0.03, 0.0, 0.0, 0.0]; 3], ..Default::default() }),
             vignette: None,
             stages: Default::default(),
+            on_by_default: false,
         }
     }
+    /// A Nikon Z's correction is turned on by import alone: a photo already in the library keeps its setting and its
+    /// default through Reload, edited or not, while a catalog import's stand-in passes its default on to the file's data.
+    #[test]
+    fn reload_never_turns_on_a_cameras_own_correction_and_keeps_the_records_default() {
+        let nef =
+            || lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+        let own = lcc_develop::EmbeddedLens { on_by_default: true, ..lens() };
+        let info = crate::media::ProbeInfo { embedded_lens: Some(own), ..Default::default() };
+        let apply = |ph: lcc_catalog::Photo, info: &crate::media::ProbeInfo| {
+            let ops = lens_ops(ph.id, &ph, info);
+            let mut c = lcc_catalog::Catalog::default();
+            c.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+            for op in ops {
+                c.apply(op).unwrap();
+            }
+            let after = (**c.photo(lcc_catalog::PhotoId(1)).unwrap()).clone();
+            assert!(lens_ops(after.id, &after, info).is_empty(), "nothing more to do the second time");
+            after
+        };
+        let old = apply(nef(), &info);
+        assert!(!old.develop.optics.lens_profile && !old.is_edited());
+        assert!(old.embedded_lens.as_deref().is_some_and(|l| !l.on_by_default && l.warp.is_some()));
+        // imported before its file was read, whatever its edits: the default stays on, and the switch as it is
+        for on in [true, false] {
+            let mut pending = nef();
+            pending.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            let d = std::sync::Arc::make_mut(&mut pending.develop);
+            (d.optics.lens_profile, d.light.exposure) = (on, 0.7);
+            let own = crate::media::ProbeInfo {
+                embedded_lens: Some(lcc_develop::EmbeddedLens { on_by_default: true, ..lens() }),
+                lens_from_file: true,
+                ..Default::default()
+            };
+            let after = apply(pending.clone(), &own);
+            assert_eq!(after.develop.optics.lens_profile, on);
+            assert!(after.embedded_lens.as_deref().is_some_and(|l| l.on_by_default && l.warp.is_some()));
+            // a file that still can't be decoded leaves the stand-in
+            let unreadable = crate::media::ProbeInfo { preview_only: Some("not decodable yet".into()), ..Default::default() };
+            assert!(lens_ops(pending.id, &pending, &unreadable).is_empty());
+        }
+        // a format's own correction still turns on for an untouched record, but not over a default-preset look
+        let plain = crate::media::ProbeInfo { embedded_lens: Some(lens()), ..Default::default() };
+        let mut looked = old_rw2();
+        looked.import_look = Some(looked.develop.clone());
+        assert!(!apply(looked, &plain).develop.optics.lens_profile);
+        assert!(apply(old_rw2(), &plain).develop.optics.lens_profile);
+    }
+
+    /// A catalog import's stand-in: box on everywhere, as import leaves it before the file is read.
+    fn stand_in() -> lcc_catalog::Photo {
+        let mut p = lcc_catalog::Photo::new(
+            lcc_catalog::PhotoId(1),
+            Source::File { path: "/x.nef".into() },
+            "x.nef",
+            "NEF",
+            6048,
+            4032,
+            "2026-10-06T00:00:00",
+        );
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+        p.develop = std::sync::Arc::new(p.camera_defaults());
+        assert!(p.develop.optics.lens_profile);
+        p.history = vec![lcc_catalog::HistoryStep { label: "Exposure".into(), settings: p.develop.clone(), batch: None }];
+        p.versions = vec![lcc_catalog::Version { name: "v".into(), created: "2026-10-06T00:00:00".into(), settings: p.develop.clone(), auto: false }];
+        p.before = Some(p.develop.clone());
+        p
+    }
+
+    fn after_read(ph: lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> lcc_catalog::Photo {
+        let ops = lens_ops(ph.id, &ph, info);
+        let mut c = lcc_catalog::Catalog::new();
+        c.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        (**c.photo(lcc_catalog::PhotoId(1)).unwrap()).clone()
+    }
+
+    /// The box in the current settings, History, Versions and the Before view.
+    fn boxes(p: &lcc_catalog::Photo) -> [bool; 4] {
+        [
+            p.develop.optics.lens_profile,
+            p.history[0].settings.optics.lens_profile,
+            p.versions[0].settings.optics.lens_profile,
+            p.before.as_ref().unwrap().optics.lens_profile,
+        ]
+    }
+
+    /// Once the file is read, a stand-in stays on only for a camera's own correction that starts on. Anything else (no
+    /// lens data, a lens database match, a cropped image area) takes the switch back everywhere it put it.
+    #[test]
+    fn a_stand_in_the_file_does_not_bear_out_is_taken_back() {
+        let info = |embedded_lens, lens_from_file| crate::media::ProbeInfo { embedded_lens, lens_from_file, ..Default::default() };
+        for (what, read) in
+            [("no correction", info(None, false)), ("database match", info(Some(lens()), false)), ("cropped area", info(Some(lens()), true))]
+        {
+            let after = after_read(stand_in(), &read);
+            assert_eq!(boxes(&after), [false; 4], "{what}");
+            assert_eq!(after.embedded_lens.as_deref().map(|l| l.on_by_default), read.embedded_lens.map(|_| false), "{what}");
+            assert!(!after.is_edited(), "{what}");
+            assert!(lens_ops(after.id, &after, &read).is_empty(), "{what}: nothing more to do");
+        }
+        // a lens the user picked says nothing about the file: the stand-in's default and switch stay
+        let mut picked = stand_in();
+        std::sync::Arc::make_mut(&mut picked.develop).optics.lens = Some(Default::default());
+        for read in [info(None, false), info(Some(lens()), false)] {
+            let after = after_read(picked.clone(), &read);
+            assert_eq!(boxes(&after), [true; 4]);
+            assert!(after.embedded_lens.as_deref().is_some_and(|l| l.on_by_default), "a missing pick doesn't lose the default");
+        }
+    }
+
+    /// A read camera correction keeps its default while a picked lens the database lacks takes the record's place.
+    #[test]
+    fn a_missing_picked_lens_keeps_the_photos_default() {
+        let mut p = stand_in();
+        p.embedded_lens = Some(Box::new(lcc_develop::EmbeddedLens { on_by_default: true, ..lens() }));
+        std::sync::Arc::make_mut(&mut p.develop).optics.lens = Some(Default::default());
+        let gone = after_read(p.clone(), &crate::media::ProbeInfo::default());
+        assert_eq!(gone.embedded_lens.as_deref(), Some(&crate::files::unread_camera_lens()));
+        // without a pick, a file with no correction drops the record
+        std::sync::Arc::make_mut(&mut p.develop).optics.lens = None;
+        assert_eq!(after_read(p, &crate::media::ProbeInfo::default()).embedded_lens, None);
+    }
+
     fn old_rw2() -> lcc_catalog::Photo {
         // as an older build catalogued it: no lens data, correction off
         lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), Source::File { path: "/x.rw2".into() }, "x.rw2", "RW2", 4592, 3448, "2026-10-06T00:00:00")
@@ -1058,6 +1318,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Render to DNG writes a new file only: one that appears at the name after the export looked is kept, and the DNG
+    /// takes the next name. What the render reports is part of the command's result.
+    #[test]
+    fn render_to_dng_keeps_a_file_that_appears_and_reports_warnings() {
+        use std::io::Write as _;
+        fn rival_then_write(path: &str, bytes: &[u8]) -> std::result::Result<bool, String> {
+            if !path.contains("-Rendered-") && !std::path::Path::new(path).exists() {
+                std::fs::write(path, b"theirs").map_err(|e| e.to_string())?;
+            }
+            crate::export::write_file_new_durable(path, bytes)
+        }
+        let dir = scratch("rival");
+        let png = dir.join("shot.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let job = crate::render_dng::prepare(&mut s, &json!({"ids": [id.0]})).unwrap();
+        let (done, _) = job.run(crate::render_dng::DngWriter::with(rival_then_write), &mut |_| true);
+        let path = done[0].result.clone().unwrap();
+        assert!(path.ends_with("shot-Rendered-2.dng"), "{path}");
+        assert_eq!(std::fs::read(dir.join("shot-Rendered.dng")).unwrap(), b"theirs");
+        // a file name so long that the DNG's has to be cut: said in the result
+        let long = dir.join(format!("{}.png", "n".repeat(240)));
+        std::fs::copy(&png, &long).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&long).unwrap().write_all(b"x").unwrap();
+        s.execute("library.import", &json!({"paths": [long.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name.starts_with("nnn")).unwrap().id;
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(r["warnings"].to_string().contains("cut"), "{r}");
+        // a render with nothing left out has no `warnings` key (one shape for every export result: `export_warnings`)
+        let other = dir.join("other.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 3) as u8, (y * 11) as u8, 20, 255]);
+        std::fs::write(&other, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name == "other.png").unwrap().id;
+        let clean = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(clean.get("warnings").is_none(), "{clean}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command itself writes a DNG as a new file: a name that the look finds free but is taken (a link to nowhere,
+    /// which `exists` can't see and the write can) is left alone, and the DNG takes the next name. This goes through the
+    /// command's own writer, which the test above (a writer handed to the job) does not.
+    #[cfg(unix)]
+    #[test]
+    fn the_render_to_dng_command_never_replaces_what_is_at_the_name() {
+        let dir = scratch("rival-command");
+        let png = dir.join("pier.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let taken = dir.join("pier-Rendered.dng");
+        let elsewhere = dir.join("elsewhere.dng");
+        std::os::unix::fs::symlink(&elsewhere, &taken).unwrap();
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        let path = r["copies"][0]["path"].as_str().unwrap();
+        assert!(path.ends_with("pier-Rendered-2.dng"), "{r}");
+        assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink() && !elsewhere.exists(), "the link is as it was");
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.len() > 100), "the DNG is at the next name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn render_to_dng_rejects_bad_params_and_cancels_between_photos() {
         let mut s = Session::with_demo();
@@ -1092,6 +1418,7 @@ mod tests {
     #[test]
     fn reload_repairs_a_shutter_speed_an_older_import_rounded() {
         let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "2026-10-06T00:00:00");
+        ph.content_hash = Some("read".into());
         ph.captured = Some("2026-10-04T08:16:11".into());
         let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
         for (t, legacy, shown) in [
@@ -1125,10 +1452,62 @@ mod tests {
         assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a photo with an exact time is left alone");
     }
 
+    /// The first read of an original: its exact exposure time and ISO replace what a catalog gave the photo and its copy, and
+    /// the maker note's name the range the lens was named by. What the file doesn't state stays, and so does what is set by
+    /// the time of a later read.
+    #[test]
+    fn the_first_read_of_an_original_puts_a_catalogs_rounded_exposure_right() {
+        let range = "400.0 mm f/2.8";
+        let mut cat = lcc_catalog::Catalog::new();
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "");
+        photo.meta.shutter = "1/13".into();
+        photo.meta.exposure_time = Some(1.0 / 13.0);
+        photo.meta.iso = Some(80);
+        photo.meta.aperture = Some(2.8);
+        photo.meta.lens = range.into();
+        cat.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        (photo.id, photo.copy_of) = (PhotoId(2), Some(PhotoId(1)));
+        photo.meta.title = "My copy".into();
+        cat.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        let mut info = crate::media::ProbeInfo { width: 6000, height: 4000, ..Default::default() };
+        info.content_hash = Some("read".into());
+        info.meta.shutter = "1/14".into();
+        info.meta.exposure_time = Some(1.0 / 14.0);
+        info.meta.iso = Some(79);
+        info.meta.lens = "AF-S Nikkor 400mm f/2.8D IF-ED II".into();
+        info.meta.maker_lens = Some(lcc_catalog::MakerLens { name: info.meta.lens.clone(), profile_name: range.into() });
+        let read = |cat: &mut lcc_catalog::Catalog, info: &crate::media::ProbeInfo| {
+            let (mut ops, mut changed) = (Vec::new(), Vec::new());
+            reload_ops(cat, PhotoId(1), info, Reach::Family, &mut ops, &mut changed, &mut Vec::new());
+            for op in ops {
+                cat.apply(op).unwrap();
+            }
+            changed.len()
+        };
+        let is = |cat: &lcc_catalog::Catalog, id: u64| {
+            let m = cat.photo(PhotoId(id)).unwrap().meta.clone();
+            (m.shutter, m.exposure_time, m.iso, m.aperture, m.lens, m.title)
+        };
+        let want = |title: &str| ("1/14".to_string(), Some(1.0 / 14.0), Some(79), Some(2.8), info.meta.lens.clone(), title.to_string());
+        let mut nothing_stated = cat.clone();
+        assert_eq!(read(&mut cat, &info), 2);
+        assert_eq!((is(&cat, 1), is(&cat, 2)), (want(""), want("My copy")));
+        // the file has other values by the next read (it was replaced, say): that fills gaps only
+        let (first, exact) = (info.meta.clone(), (is(&cat, 1), is(&cat, 2)));
+        (info.meta.shutter, info.meta.exposure_time, info.meta.iso) = ("1/2".into(), Some(0.5), Some(6400));
+        assert_eq!(read(&mut cat, &info), 0);
+        assert_eq!((is(&cat, 1), is(&cat, 2)), exact);
+        // a file that states neither: what the catalog gave stays
+        info.meta = lcc_catalog::Meta { shutter: String::new(), exposure_time: None, iso: None, maker_lens: None, ..first };
+        read(&mut nothing_stated, &info);
+        assert_eq!(is(&nothing_stated, 1), ("1/13".into(), Some(1.0 / 13.0), Some(80), Some(2.8), range.into(), String::new()));
+    }
+
     #[test]
     fn reload_repairs_legacy_shutter_on_copies_without_replacing_edits() {
         let mut cat = lcc_catalog::Catalog::new();
         let mut source = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "");
+        source.content_hash = Some("read".into());
         source.meta.shutter = "1/2".into();
         cat.apply(Op::AddPhoto { photo: Box::new(source.clone()) }).unwrap();
         for (id, text, exact) in [(2, "1/2", None), (3, "0.4", None), (4, "1/8", None), (5, "1/2", Some(0.4))] {

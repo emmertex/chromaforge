@@ -1215,7 +1215,7 @@ fn build_previews_fills_the_cache() {
     let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
     let cached = |s: &mut Session, id: u64| {
         let t = s.thumb_job(PhotoId(id), 512).unwrap();
-        let (c, k) = t.cache.clone().unwrap();
+        let (c, k) = t.cache.as_ref().unwrap().asking();
         let q = s.quick_view_job(PhotoId(id), 1024, true).unwrap();
         let (vc, vk) = q.cached[0].clone();
         (c.get(k).is_some(), vc.get(vk).is_some())
@@ -1349,6 +1349,110 @@ fn leaving_an_edited_photo_keeps_an_auto_version() {
     assert_eq!(autos, crate::AUTO_VERSIONS);
 }
 
+/// One more automatic version on `ids[0]`: edit it, then leave it for `ids[1]`.
+fn leave_edited(s: &mut Session, ids: &[u64], n: usize) {
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5 + 0.01 * n as f64})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+}
+
+/// A photo whose only versions are `n` automatic ones, the oldest first, then the active photo is `ids[0]` again.
+fn with_autos(n: usize) -> (Session, Vec<u64>) {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    for i in 0..n {
+        leave_edited(&mut s, &ids, i);
+    }
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    (s, ids)
+}
+
+fn versions_of(s: &Session, id: u64) -> Vec<lcc_catalog::Version> {
+    s.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().versions.clone()
+}
+
+fn autos_in(v: &[lcc_catalog::Version]) -> usize {
+    v.iter().filter(|v| v.auto).count()
+}
+
+#[test]
+fn a_renamed_version_is_kept_when_automatic_ones_are_dropped() {
+    // one below, exactly at, and one above the limit, counted in automatic versions added after the rename
+    for extra in [crate::AUTO_VERSIONS - 1, crate::AUTO_VERSIONS, crate::AUTO_VERSIONS + 1] {
+        let (mut s, ids) = with_autos(1);
+        let first = versions_of(&s, ids[0])[0].created.clone();
+        s.execute("version.rename", &json!({"index": 0, "name": "  Keeper "})).unwrap();
+        let v = versions_of(&s, ids[0]);
+        assert!(!v[0].auto, "a named version is no longer automatic");
+        assert_eq!(v[0].name, "Keeper", "the name is trimmed");
+        assert_eq!(v[0].created, first, "only the name and the kind change");
+        for i in 0..extra {
+            leave_edited(&mut s, &ids, 1 + i);
+        }
+        let v = versions_of(&s, ids[0]);
+        assert!(v.iter().any(|x| x.name == "Keeper" && !x.auto), "extra={extra}: the version the user named is still there");
+        // `extra` automatic versions were added after it: all kept up to the limit, the oldest of them dropped past it
+        assert_eq!(autos_in(&v), extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+        assert_eq!(v.len(), 1 + extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+    }
+}
+
+#[test]
+fn an_updated_version_is_kept_when_automatic_ones_are_dropped() {
+    for extra in [crate::AUTO_VERSIONS - 1, crate::AUTO_VERSIONS, crate::AUTO_VERSIONS + 1] {
+        let (mut s, ids) = with_autos(1);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -0.7})).unwrap();
+        s.execute("version.update", &json!({"index": 0})).unwrap();
+        let v = versions_of(&s, ids[0]);
+        assert!(!v[0].auto, "an updated version is no longer automatic");
+        assert_eq!(v[0].settings.light.exposure, -0.7, "it took the current settings");
+        for i in 0..extra {
+            leave_edited(&mut s, &ids, 1 + i);
+        }
+        let v = versions_of(&s, ids[0]);
+        assert!(v.iter().any(|x| !x.auto && x.settings.light.exposure == -0.7), "extra={extra}: the updated version is still there");
+        assert_eq!(autos_in(&v), extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+    }
+}
+
+#[test]
+fn an_untouched_automatic_version_is_still_dropped_at_the_limit() {
+    for (n, oldest_kept) in [(crate::AUTO_VERSIONS - 1, true), (crate::AUTO_VERSIONS, true), (crate::AUTO_VERSIONS + 1, false)] {
+        let (s, ids) = with_autos(n);
+        let v = versions_of(&s, ids[0]);
+        assert_eq!(autos_in(&v), n.min(crate::AUTO_VERSIONS), "n={n}");
+        assert_eq!(v.iter().any(|x| x.settings.light.exposure == 0.5), oldest_kept, "n={n}: the oldest automatic version");
+    }
+}
+
+#[test]
+fn undoing_a_rename_or_update_makes_the_version_automatic_again() {
+    let (mut s, ids) = with_autos(2);
+    let before = versions_of(&s, ids[0]);
+    s.execute("version.rename", &json!({"index": 1, "name": "Mine"})).unwrap();
+    assert!(!versions_of(&s, ids[0])[1].auto);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(versions_of(&s, ids[0]), before, "name, kind and settings are back");
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -0.7})).unwrap();
+    s.execute("version.update", &json!({"index": 0})).unwrap();
+    assert!(!versions_of(&s, ids[0])[0].auto);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let v = versions_of(&s, ids[0]);
+    assert!(v[0].auto && v[0].settings == before[0].settings && v[0].name == before[0].name);
+}
+
+#[test]
+fn renaming_with_an_empty_name_changes_nothing() {
+    let (mut s, ids) = with_autos(1);
+    let (before, undo) = (versions_of(&s, ids[0]), s.undo.len());
+    for p in [json!({"index": 0, "name": ""}), json!({"index": 0, "name": "   "}), json!({"index": 0})] {
+        let e = s.execute("version.rename", &p).unwrap_err();
+        assert!(e.to_string().contains("missing name"), "{p}: {e}");
+    }
+    assert_eq!(versions_of(&s, ids[0]), before, "still automatic, same name");
+    assert_eq!(s.undo.len(), undo, "no undo step");
+}
+
 #[test]
 fn match_total_exposures() {
     use lcc_catalog::PhotoId;
@@ -1465,6 +1569,13 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     use lcc_catalog::{Photo, PhotoId, Source};
     use std::sync::{Arc, Mutex};
     let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!(
+        "similar-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let cache = || Arc::new(lcc_preview::PreviewCache::with_disk(1024, &dir, 1 << 20));
+    s.media.rendered = cache();
     for i in 1..=16u64 {
         let name = format!("sim{i}.jpg");
         s.catalog
@@ -1501,6 +1612,22 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     }
     s.execute("library.findSimilar", &json!({"id": 2})).unwrap();
     assert_eq!(seen.lock().unwrap().len(), 16, "signatures are cached: a second Find Similar decodes nothing");
+    let mut reopened = Session::new();
+    reopened.catalog = s.catalog.clone();
+    reopened.media.file_loader = s.media.file_loader.clone();
+    drop(s);
+    reopened.media.rendered = cache();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 16, "reopening the cache avoids every decode");
+    // An invalid disk entry should cost one decode, not poison matching.
+    let stamp = crate::media::content_key(reopened.catalog.photo(PhotoId(1)).unwrap());
+    let key = lcc_preview::Hasher128::new().str("find-similar-v1").str(&stamp).finish();
+    reopened.media.rendered.put_data(key, &[255; 256]);
+    reopened.signatures.clear();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 17);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in Lightroom,
@@ -2711,4 +2838,33 @@ fn create_version_and_copy_settings_take_the_photo_as_id() {
         assert!(s.execute(cmd, &json!({"id": 999_999})).is_err(), "{cmd}: a photo the library doesn't have is an error");
         assert!(s.execute(cmd, &json!({"id": "two"})).is_err(), "{cmd}: an id that isn't one is an error");
     }
+}
+
+#[test]
+fn find_similar_background_cancel_preserves_filter_and_success_matches_sync() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.filter.clone();
+    let params = json!({"id":id.0,"wait":false});
+    let pump = |s: &mut Session| {
+        let start = std::time::Instant::now();
+        loop {
+            let r = s.execute("library.findSimilar", &json!({"pump":true})).unwrap();
+            if r["active"] != true {
+                return r;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    assert_eq!(s.filter, before);
+    s.activity.cancel_all();
+    assert_eq!(pump(&mut s)["cancelled"], true);
+    assert_eq!(s.filter, before);
+    s.signatures.clear();
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    let found = pump(&mut s);
+    assert!(!s.filter.only.is_empty());
+    assert_eq!(found, s.execute("library.findSimilar", &params).unwrap());
 }

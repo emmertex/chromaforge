@@ -8,6 +8,32 @@ pub enum Ending {
 
     Escape,
 }
+/// Adds a field that is `width` wide even where the window has less room. (By itself a field takes no more than there
+/// is, which hides from a window that is still being measured how wide it should be.)
+pub fn at_width<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let around = crate::look::dense(ui).map_or(8.0, |s| 2.0 * s.grid.pad);
+    let size = egui::vec2(width + around, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), add).inner
+}
+
+/// The whole `hint` of an empty field under the pointer, when the field is too narrow for it.
+pub fn whole_hint(ui: &egui::Ui, field: &egui::Response, hint: &str) {
+    // (the text's margin at each side)
+    let around = crate::look::dense(ui).map_or(8.0, |s| 2.0 * s.grid.pad + 2.0);
+    whole_text(ui, field, hint, around);
+}
+
+/// The whole `text` of a widget that shortens it, under the pointer. `around`: how much of its width isn't the text's.
+pub fn whole_text(ui: &egui::Ui, on: &egui::Response, text: &str, around: f32) {
+    if !on.hovered() {
+        return;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(text.to_string(), font, egui::Color32::WHITE).size().x;
+    if wide > on.rect.width() - around {
+        on.clone().on_hover_text(text);
+    }
+}
 
 pub struct TextFieldResponse {
     pub response: Response,
@@ -167,6 +193,7 @@ impl<'a> TextField<'a> {
             }
         }
         let name = self.label.clone().or_else(|| self.hint.clone());
+        let hint = self.hint.clone().filter(|_| self.text.is_empty());
         let mut edit = if self.multiline { egui::TextEdit::multiline(self.text) } else { egui::TextEdit::singleline(self.text) };
         edit = edit.id(id);
         if let Some(hint) = self.hint {
@@ -189,6 +216,8 @@ impl<'a> TextField<'a> {
         }
         if let Some(margin) = self.margin {
             edit = edit.margin(margin);
+        } else if let Some(s) = crate::look::dense(ui).filter(|_| self.frame) {
+            edit = edit.margin(egui::Margin::symmetric(s.grid.pad as i8, 2));
         }
         if let Some(rows) = self.rows {
             edit = edit.desired_rows(rows);
@@ -200,8 +229,22 @@ impl<'a> TextField<'a> {
 
         let right = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
         let selection = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range());
-        let mut response = ui.add(edit);
-
+        // the new look: a field as high as the kit's, its words a pad in from the edge
+        let mut response = if let Some(s) = crate::look::dense(ui).filter(|_| self.frame) {
+            let g = s.grid;
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = g.control_h;
+                ui.add(edit)
+            })
+            .inner
+        } else {
+            ui.add(edit)
+        };
+        if let Some(hint) = hint {
+            whole_hint(ui, &response, &hint);
+        }
+        // screen readers: the field by its caption, even once it holds text (egui names it by
+        // nothing but its contents)
         if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
             ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
         }

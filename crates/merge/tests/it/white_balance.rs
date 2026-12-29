@@ -38,6 +38,7 @@ fn raw_frame(image: Rgb32f, color: &ColorData, wb_multipliers: Multipliers) -> F
         unread_opcodes: 0,
         wb_multipliers,
         display_referred: false,
+        bayer: false,
     }
 }
 

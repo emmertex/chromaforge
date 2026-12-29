@@ -111,7 +111,12 @@ pub fn all_commands(app: &LccApp) -> Value {
         let sc = crate::shortcuts::shortcut_of(keymap, id);
         let mut entry = json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true});
         // the Slideshow module's commands say what they take, as the engine's own commands do
-        if let (Some(params), Some(o)) = (crate::slideshow_show::params_doc(id), entry.as_object_mut()) {
+        // and so do the Choose… buttons' commands
+        if let (Some(params), Some(o)) = (
+            crate::slideshow_show::params_doc(id)
+                .or_else(|| crate::choose::params_doc(id).or_else(|| crate::menus::params_doc(id)).map(str::to_string)),
+            entry.as_object_mut(),
+        ) {
             o.insert("params".into(), json!(params));
         }
         v.push(entry);
@@ -149,7 +154,7 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
     let frame_gaps = json!({"hostFrameMs": app.perf.host_frame_ms, "gapMs": app.perf.gap_ms, "maxGapMs": app.perf.max_gap_ms, "maxGapHostMs": app.perf.max_gap_host_ms});
     // the window's focus/visibility changes and their UI-thread time (issue #1188)
     let focus = json!({"count": app.focus_watch.changes, "lastMs": app.focus_watch.last_ms, "worstMs": app.focus_watch.worst_ms});
-    json!({
+    let mut v = json!({
         "ui": serde_json::to_value(&app.ui).unwrap_or_default(),
         "window": [r.width(), r.height()],
         "pixelsPerPoint": ctx.pixels_per_point(),
@@ -197,7 +202,12 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
         "windowFocus": focus,
-    })
+    });
+    // (outside the macro: the object is at its recursion limit)
+    if let Some(perf) = v.get_mut("perf").and_then(Value::as_object_mut) {
+        perf.insert("thumbFirst".into(), serde_json::to_value(app.thumb_first.summary()).unwrap_or_default());
+    }
+    v
 }
 
 /// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
@@ -375,9 +385,18 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             if let Err(e) = lcc_engine::cmd::edit_in::refuse_program_choice(&mut app.session, id, &params) {
                 return err(e);
             }
-            let r = app.run(id, params);
+            // a menu click is a person's: it gets what the person would see, a dialog included. An agent or a
+            // script gets the kind and figures, to decide on without reading the words, and no dialog
+            let r = if req.method == "ui.menu.invoke" {
+                wrap(app.run(id, params))
+            } else {
+                match app.run_typed(id, params) {
+                    Ok(v) => ok(v),
+                    Err(e) => Outcome::Done(e.reply()),
+                }
+            };
             ctx.request_repaint();
-            wrap(r)
+            r
         }
         "engine.commands" => ok(brand_filled(all_commands(app))),
         "ui.menu.list" => ok(brand_filled(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default())),
@@ -387,6 +406,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             ok(brand_filled(tree))
         }
         "ui.inspect" => ok(inspect(app, ctx)),
+        // grid and filmstrip cells' time to first pixels since the last reset ([`crate::thumb_first`])
+        "ui.thumbFirst" => {
+            let summary = app.thumb_first.summary();
+            if p.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                app.thumb_first.reset();
+            }
+            ok(serde_json::to_value(summary).unwrap_or_default())
+        }
         "ui.widgets" => {
             let filter = s("filter").unwrap_or("");
             ok(Value::Array(
@@ -396,14 +423,19 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
         "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" => {
             let Some(id) = s("id") else { return err("missing `id`") };
             let Some(r) = widget_rect(app, id) else { return err(format!("no widget `{id}` on screen (see ui.widgets)")) };
-            // a widget laid out past the window's edge (a panel scrolled away from it) can't take a pointer
-            // event: say so instead of answering ok for a click that lands on nothing
-            if !ctx.content_rect().intersects(r) {
-                return err(format!("widget `{id}` is outside the window (scrolled out of view): scroll it into view first (ui.scroll)"));
-            }
             let m = modifiers(p);
             // optional relative position inside the widget (0..1)
             let at = egui::pos2(r.left() + r.width() * f("fx").unwrap_or(0.5) as f32, r.top() + r.height() * f("fy").unwrap_or(0.5) as f32);
+            // a point the widget does not show: say so instead of answering ok for a press that lands on
+            // something else, or on nothing
+            let gesture = match req.method.as_str() {
+                "ui.clickWidget" => crate::reach::Gesture::Click,
+                "ui.dragWidget" => crate::reach::Gesture::Drag,
+                _ => crate::reach::Gesture::Hover,
+            };
+            if let Some(why) = crate::reach::hidden(ctx, r, at, gesture) {
+                return err(format!("widget `{id}` is hidden at that point, {why}: scroll it into view (ui.scroll) or pick another fx/fy"));
+            }
             if req.method == "ui.hoverWidget" {
                 app.synthetic.push(egui::Event::PointerMoved(at));
             } else if req.method == "ui.clickWidget" {
@@ -622,11 +654,9 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             ok(Value::Null)
         }
         "ui.set" => {
-            // an arrangement of the sidebar is checked, not made whole as a settings file's is
-            let sidebar = match p.get("sidebar").map(crate::sidebar::SidebarLayout::parse).transpose() {
-                Ok(s) => s,
-                Err(e) => return err(e),
-            };
+            if let Some(error) = unknown_panel(p) {
+                return err(error);
+            }
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lcc_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
@@ -642,24 +672,36 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                     if let Err(error) = crate::docking::set_widths(&mut u, p) {
                         return err(error);
                     }
-                    if let Some(sidebar) = sidebar {
-                        u.sidebar = sidebar;
+                    // `openSections`, as scripts set it: exactly these Edit sections open, through their panels' folds
+                    if let Some(ids) = p.get("openSections").and_then(Value::as_array) {
+                        let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).take(64).collect();
+                        u.only_sections_open(&ids);
                     }
-                    // `collapsedSidebar`, as scripts from before `sidebar` set it: the folded sections
-                    if let Some(ids) = p.get("collapsedSidebar").and_then(Value::as_array) {
-                        use crate::sidebar::SidebarSection;
-                        if p.get("sidebar").is_some() {
-                            return err("ui.set: give `sidebar` or the older `collapsedSidebar`, not both".to_string());
-                        }
-                        if let Some(unknown) = ids.iter().find(|id| id.as_str().and_then(SidebarSection::from_id).is_none()) {
-                            return err(format!("ui.set: `collapsedSidebar`: unknown section {unknown} ({})", SidebarSection::ids()));
-                        }
-                        for section in SidebarSection::ALL {
-                            u.sidebar.set_collapsed(section, ids.iter().any(|id| id.as_str() == Some(section.id())));
+                    // `histogram`, as scripts set it: folded or unfolded in both modules that have one
+                    if p.get("histogram").is_some_and(Value::is_boolean) {
+                        u.columns.values_mut().for_each(|c| c.histogram = None);
+                    } else if u.module != app.ui.module {
+                        // (a module changed here is changed as a switch does it)
+                        let to = std::mem::replace(&mut u.module, app.ui.module);
+                        u.swap_histogram(to);
+                        u.module = to;
+                    }
+                    // (`singlePanel: true` is adopted below; off is not in the state a script's object is laid over)
+                    if p.get("singlePanel").and_then(Value::as_bool) == Some(false) {
+                        let module = u.module;
+                        for column in crate::module::columns().filter(|c| c.module == module) {
+                            u.set_solo(column.name, false);
                         }
                     }
-                    // the sections' folds now live in `sidebar`; the Classic panels' `panel:*` folds stay
-                    u.collapsed_sidebar.retain(|id| crate::sidebar::SidebarSection::from_id(id).is_none());
+                    // the panels' folds live in `columns`, as do older names a script sets
+                    u.adopt_panel_folds();
+                    // a language named by a script is a choice, as one picked in the menu; asking for
+                    // System default resolves it now
+                    if p.get("languageSystem").and_then(Value::as_bool) == Some(true) {
+                        u.follow_system_language();
+                    } else if p.get("language").is_some() {
+                        u.language_system = false;
+                    }
                     // a script's values get the same range checks as a settings file's
                     u.clamp_ranges();
                     u.toasts = app.ui.toasts.clone();
@@ -832,7 +874,7 @@ pub fn default_export_dir() -> String {
 
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lcc_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
-/// (exact output file, single photo), `ids` (default: the selection, else the active photo).
+/// (exact output file, single photo), `ids` or `id` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     use lcc_engine::export::{BatchStop, Destination, ExportOptions};
     let asked = p;
@@ -847,6 +889,10 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             .iter()
             .map(|v| v.as_u64().map(lcc_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
+        // one photo named by `id`, as the headless command takes it
+        None if p.get("id").is_some_and(|v| !v.is_null()) => {
+            vec![p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId).ok_or("app.export: `id` must be a photo id (a whole number)")?]
+        }
         None if !app.session.selection.ids.is_empty() => {
             // Batch order (and `{seq}`) follows the grid order.
             let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
@@ -868,7 +914,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let exact = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
     // "Choose folder later": ask for the folder now, then run again with it (and these photos,
     // whatever is selected by the time the folder dialog closes)
-    if opts.destination_mode == lcc_engine::export::DestinationMode::ChooseLater && exact.is_none() && p.get("dir").is_none() {
+    // (a `dir` of null is one not given)
+    if opts.destination_mode == lcc_engine::export::DestinationMode::ChooseLater && exact.is_none() && p.get("dir").is_none_or(Value::is_null) {
         let mut again = asked.clone();
         if let Some(o) = again.as_object_mut() {
             o.insert("ids".into(), json!(ids));
@@ -973,17 +1020,10 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         }
         out
     };
-    // remember for Export with Previous (and to prefill the dialog)
-    let mut last = p.clone();
-    if let Some(o) = last.as_object_mut() {
-        o.remove("ids");
-        o.remove("path");
-        o.insert("dir".into(), json!(dir));
-    }
-    app.session.last_export = Some(last);
-    // the Previous Export source in the Library panel
-    app.session.record_export(&ids);
-    let _ = app.session.save_prefs();
+    // remember for Export with Previous (to prefill the dialog) and the Previous Export source in the Library panel: the
+    // one place every front end does it. The app has no default size (it writes full size: the MCP tool and the
+    // headless backend are the ones that default).
+    app.session.remember_export(p, &dir, false, &ids);
     Ok(out)
 }
 
@@ -1005,6 +1045,17 @@ pub fn save_screenshot(app: &mut LccApp, image: &egui::ColorImage, path: Option<
         },
         None => json!({"ok": false, "error": "no writer configured"}),
     }
+}
+
+/// The first panel list in a `ui.set` that names no panel of this version. A saved settings file drops such names
+/// (`module::lenient_panels`), but a script that mistypes one is told so.
+fn unknown_panel(p: &Value) -> Option<String> {
+    let layouts = p.get("layouts").and_then(Value::as_object).into_iter().flat_map(|m| m.values());
+    let nested = layouts.flat_map(|l| [("layouts.order", l.get("order")), ("layouts.hidden", l.get("hidden"))]);
+    [("panelOrder", p.get("panelOrder")), ("hiddenPanels", p.get("hiddenPanels"))].into_iter().chain(nested).find_map(|(name, list)| {
+        let error = serde_json::from_value::<Vec<crate::module::PanelId>>(list?.clone()).err()?;
+        Some(format!("ui.set: `{name}`: {error}"))
+    })
 }
 
 #[cfg(test)]
@@ -1102,6 +1153,63 @@ mod hostile_gesture_tests {
         assert_eq!(r["ok"], true, "{r}");
         let presses = app.synthetic.iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })).count();
         assert_eq!(presses, 2, "one press and one release");
+    }
+
+    /// An app whose exports are written nowhere, with the names they would have had.
+    fn exporting_app() -> (LccApp, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut app = app();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = written.clone();
+        app.services.write = Some(Box::new(move |p: &str, _: &[u8]| {
+            w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.to_string());
+            Ok(())
+        }));
+        (app, written)
+    }
+
+    /// `app.export {id}` exports that photo, as the headless command does, not the selection.
+    #[test]
+    fn export_takes_a_single_id() {
+        let (mut app, written) = exporting_app();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+        let p = json!({"id": ids[2], "dir": "/nonexistent-lc-test", "longEdge": 32});
+        let r = export_active(&mut app, &p).unwrap();
+        assert_eq!(r["files"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_eq!(r["files"][0]["photo"].as_u64(), Some(ids[2]), "{r}");
+        assert_eq!(written.lock().unwrap().len(), 1);
+        assert!(app.session.last_export.as_ref().unwrap().get("id").is_none(), "Export with Previous takes the photos chosen then");
+        assert!(export_active(&mut app, &json!({"id": "three", "dir": "/nonexistent-lc-test"})).is_err());
+        let r = export_active(&mut app, &json!({"id": null, "dir": "/nonexistent-lc-test", "longEdge": 32})).unwrap();
+        assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "a null id is none: {r}");
+    }
+
+    /// "Choose folder later" asks for the folder when `dir` is null, as when it is left out.
+    #[test]
+    fn a_null_dir_still_asks_for_the_folder_of_a_choose_later_export() {
+        let (mut app, written) = exporting_app();
+        for p in [json!({"destinationMode": "chooseLater", "longEdge": 32}), json!({"destinationMode": "chooseLater", "dir": null, "longEdge": 32})] {
+            let e = export_active(&mut app, &p).unwrap_err();
+            assert!(e.contains("pass `dir`"), "{p}: {e}");
+        }
+        assert!(written.lock().unwrap().is_empty());
+        // with a folder dialog, what it answers is where the files go
+        let w = written.clone();
+        let mut app = LccApp::new(
+            lcc_engine::Session::with_demo(),
+            crate::Services {
+                png: None,
+                write: Some(Box::new(move |p: &str, _: &[u8]| {
+                    w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.to_string());
+                    Ok(())
+                })),
+                pick_folder: Some(Box::new(|| Some("/nonexistent-lc-picked".to_string()))),
+                ..Default::default()
+            },
+        );
+        export_active(&mut app, &json!({"destinationMode": "chooseLater", "dir": null, "longEdge": 32})).unwrap();
+        assert!(written.lock().unwrap().iter().all(|w| w.starts_with("/nonexistent-lc-picked/")));
+        assert!(!written.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -56,13 +56,13 @@ fn the_log_names_each_task_still_running_when_the_timer_ends_the_wait() {
     for _ in 0..4 {
         h.step();
     }
-    let drain = h.app.quit_drain.as_mut().expect("the tasks hold the wait");
+    let drain = h.app.task_drain.as_mut().expect("the tasks hold the wait");
     assert!(quit_lines().is_empty(), "nothing about quitting is logged while the wait goes on");
     // the app's timer, run out
     drain.started = -1.0e9;
     h.step();
     h.step();
-    assert!(h.quit_requested() && h.app.quit_drain.is_none(), "the timer ended the wait");
+    assert!(h.quit_requested() && h.app.task_drain.is_none(), "the timer ended the wait");
     // the host answers the app's close with a close request, as a real window does
     h.host_close = true;
     h.step();

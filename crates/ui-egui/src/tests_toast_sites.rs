@@ -140,8 +140,8 @@ fn a_map_job_ends_in_the_kind_of_message_its_outcome_calls_for() {
 #[test]
 fn deleting_an_album_a_smart_collection_tests_offers_undo_as_a_button_message() {
     let mut h = demo();
-    h.app.ui.toggle_sidebar_section("panel:navigator");
     click(&mut h, "module:library");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     h.settle(T);
     let album = run(&mut h, "album.create", json!({"name": "Target", "addSelected": false}))["id"].as_u64().unwrap();
@@ -187,8 +187,6 @@ fn the_map_look_up_button_says_it_started_as_a_message() {
     let ids = vec![id.0];
     run(&mut h, "library.select", json!({"ids": ids}));
     run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": "http://127.0.0.1:9"}));
-    // the Reverse Geocoding section starts folded
-    h.app.ui.section_open.insert("map:Reverse Geocoding".into(), true);
     h.settle(T);
     h.app.ui.toasts.clear();
     // the side panel scrolls: bring the button into view with the wheel

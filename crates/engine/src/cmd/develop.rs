@@ -1,7 +1,10 @@
 //! Develop commands. All operate on the active photo unless `ids` are given (sync).
 
 use lcc_catalog::{Op, PhotoId, Version};
-use lcc_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode, controls};
+use lcc_develop::{
+    DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode,
+    controls::{self, CROP_ANGLE_MAX},
+};
 use lcc_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
@@ -207,7 +210,7 @@ pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f
         }
         d.crop.geometry.rect = r;
     }
-    let angle = angle.map(|a| a.clamp(-45.0, 45.0));
+    let angle = angle.map(|a| a.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX));
     d.crop.geometry = match (rect, angle) {
         // a new angle alone turns the crop as Straighten does (issue #742)
         (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
@@ -352,14 +355,41 @@ enum Turn {
     AsGiven,
 }
 
+/// Make `d`'s crop `cw × ch` pixels, keeping its centre ([`CropGeometry::reshaped`]). One that may
+/// extend past the photo keeps that reach instead of being pushed inside (issue #861).
+fn reshape_crop(d: &mut DevelopSettings, w: f64, h: f64, cw: f64, ch: f64) {
+    let now = d.crop.geometry;
+    d.crop.geometry = if d.crop.extend && !now.is_largest(w, h) && cw > 0.0 && ch > 0.0 {
+        let c = now.rect_px(w, h).center();
+        CropGeometry { rect: Rect::from_center(c, cw, ch).scale(1.0 / w, 1.0 / h), angle: now.angle }.bounded_extended(w, h)
+    } else {
+        now.reshaped(cw, ch, w, h)
+    };
+}
+
+/// The two crops an X went between, for this session only: a second X goes back to the very crop
+/// there was, also when the first had to move or shrink it. Never saved.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CropSwap {
+    frame: (f64, f64, lcc_geom::Orientation),
+    before: lcc_develop::Crop,
+    after: lcc_develop::Crop,
+}
+
 fn set_aspect(d: &mut DevelopSettings, w: f64, h: f64, aspect: Option<(u32, u32)>, turn: Turn) {
     let r = d.crop.geometry.rect_px(w, h);
     let landscape = if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) { r.width() > r.height() } else { w >= h };
     let aspect = aspect.map(|(aw, ah)| if turn == Turn::LikeCrop && (aw >= ah) != landscape { (ah, aw) } else { (aw, ah) });
     d.crop.aspect = aspect;
-    let a = aspect.map(|(aw, ah)| aw as f64 / ah as f64);
-    let angle = d.crop.geometry.angle;
-    d.crop.geometry = crop_fit_angle(w, h, angle, a);
+    let Some((aw, ah)) = aspect else { return };
+    // the same area in the new shape (a crop of no size: the largest)
+    let (a, area) = (f64::from(aw) / f64::from(ah), (r.width() * r.height()).max(0.0));
+    let (cw, ch) = ((area * a).sqrt(), (area / a).sqrt());
+    if area > 0.0 && area.is_finite() {
+        reshape_crop(d, w, h, cw, ch);
+    } else {
+        d.crop.geometry = crop_fit_angle(w, h, d.crop.geometry.angle, Some(a));
+    }
 }
 
 /// Another photo is selected besides the active one (Crop to Same Aspect Ratio has someone to act on).
@@ -509,7 +539,8 @@ fn user_preset<'a>(s: &'a mut Session, p: &Value, c: &str) -> Result<&'a mut Pre
     Ok(pr)
 }
 
-/// Change version `p.index` of the active photo (`f` gets it and the current settings).
+/// Change version `p.index` of the active photo (`f` gets it and the current settings). A change the user makes on
+/// purpose should clear `auto`, or the version is still dropped with the automatic ones.
 fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce(&mut Version, std::sync::Arc<DevelopSettings>)) -> Result<Value> {
     let id = active(s, c)?;
     let i = index_req(p, "index", c)?;
@@ -709,12 +740,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            let reset = |d: &mut DevelopSettings, dims| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
+            };
+            edit(s, "develop.resetControl", spec.label, |d| {
+                reset(d, dims);
                 Ok(())
-            })
+            })?;
+            // a multi-photo interaction: the other photos' value is reset along, as `develop.adjust` moves it
+            for other in s.interaction_others() {
+                let Some(d) = s.develop_of(other) else { continue };
+                let mut nd = (*d).clone();
+                reset(&mut nd, crop_dims(s, other));
+                if nd != *d {
+                    s.set_develop_silent(other, nd, spec.label)?;
+                }
+            }
+            ok()
         }),
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
@@ -856,28 +900,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !x.is_finite() || !y.is_finite() {
                     return Err(bad("develop.wbPick", "x and y must be finite numbers"));
                 }
-                let half = wb_pick_half(p.get("size").and_then(Value::as_f64));
                 let id = active(s, "develop.wbPick")?;
-                let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                // Sample a small neighbourhood in the oriented source.
-                let o = src.oriented(d.orientation);
-                let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
-                let acc = match wb_sample(&o, cx, cy, half) {
-                    WbSample::Neutral(c) => c,
+                let (t, tint) = match wb_probe(s, id, x, y, p.get("size").and_then(Value::as_f64)).map_err(|e| bad("develop.wbPick", e))? {
+                    WbProbe::White { temp, tint } => (temp, tint),
                     // a white balance from a spot with no colour left is wrong: nothing changes and
                     // the selector stays armed (OneSlips, test notes 2026-10-25 note 13)
                     refused => {
                         let (why, message) = match refused {
-                            WbSample::TooDark => ("dark", "This spot is too dark to read its colour: click a brighter neutral area"),
+                            WbProbe::TooDark => ("dark", "This spot is too dark to read its colour: click a brighter neutral area"),
                             _ => ("bright", "This spot is too bright to read its colour: click a slightly darker neutral area"),
                         };
                         return Ok(json!({"applied": false, "refused": why, "message": message}));
                     }
                 };
-                let patch = lcc_raster::Rgb32f::filled(4, 4, acc);
-                let (t, tint) = lcc_pipeline::auto::auto_wb(&patch, &info);
+                let info = s.source_info(id);
                 edit(s, "develop.wbPick", "White Balance", |d| {
                     lcc_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = WbMode::Custom;
@@ -1015,17 +1051,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle (a corner with the lock on also takes `portrait`: the locked ratio stands upright or lies flat, the opposite corner staying; default the box's own); stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
                 let (w, h) = crop_dims(s, id);
+                // (no handle: a new crop is drawn)
                 let handle = match p.get("handle") {
-                    Some(Value::String(n)) => CropHandle::from_name(n),
-                    Some(v) => v.as_u64().and_then(|i| u8::try_from(i).ok()).and_then(CropHandle::from_index),
-                    None => None,
-                }
-                .ok_or_else(|| bad("crop.drag", "unknown handle"))?;
+                    Some(Value::String(n)) if n == "new" => None,
+                    Some(Value::String(n)) => Some(CropHandle::from_name(n).ok_or_else(|| bad("crop.drag", "unknown handle"))?),
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|i| u8::try_from(i).ok())
+                            .and_then(CropHandle::from_index)
+                            .ok_or_else(|| bad("crop.drag", "unknown handle"))?,
+                    ),
+                    None => return Err(bad("crop.drag", "unknown handle")),
+                };
+                let portrait = p.get("portrait").and_then(Value::as_bool);
                 let point = |k: &str| -> Result<Point> {
                     match numbers(p.get(k)).as_deref() {
                         Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
@@ -1047,12 +1090,36 @@ pub fn specs() -> Vec<CommandSpec> {
                     // orientation is reinterpreted per image, so the frame itself is the truth.
                     // `keepRatio` (Shift held) asks for the same thing for one drag without touching the lock.
                     let ratio = (d.crop.aspect.is_some() || keep_ratio).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    let Some(handle) = handle else {
+                        // the lock keeps its two sides, turned the way the drag asks
+                        let ratio = ratio.filter(|_| d.crop.aspect.is_some()).map(|a| {
+                            let upright = portrait.unwrap_or_else(|| lcc_geom::draw_portrait(None, (to.x - from.x) * w, (to.y - from.y) * h));
+                            if (a < 1.0) == upright { a } else { 1.0 / a }
+                        });
+                        d.crop.geometry = lcc_geom::draw_crop(start, from, to, w, h, ratio, d.crop.extend);
+                        let r = d.crop.geometry.rect_px(w, h);
+                        if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) {
+                            d.crop.aspect = d.crop.aspect.map(|(x, y)| if x != y && (x > y) != (r.width() > r.height()) { (y, x) } else { (x, y) });
+                        }
+                        return Ok(());
+                    };
+                    // a locked corner may be turned while it is pulled (an open lock never is, Shift or not)
+                    let corner = matches!(handle, CropHandle::TopLeft | CropHandle::TopRight | CropHandle::BottomRight | CropHandle::BottomLeft);
+                    let turn = portrait.filter(|_| corner && d.crop.aspect.is_some());
+                    let ratio = ratio.map(|a| if turn.is_some_and(|upright| (a < 1.0) != upright) { 1.0 / a } else { a });
+                    let before = d.crop.geometry.rect_px(w, h);
                     // (Extend Past the Edge lets it reach past the photo, issue #861)
                     d.crop.geometry = if d.crop.extend {
                         lcc_geom::drag_crop_extended(start, handle, from, to, w, h, ratio)
                     } else {
                         drag_crop(start, handle, from, to, w, h, ratio)
                     };
+                    // the lock's two sides are swapped each time the box turns over, as `crop.rotateAspect` swaps them
+                    let after = d.crop.geometry.rect_px(w, h);
+                    let turned = |r: Rect| ((r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height())).then(|| r.width() > r.height());
+                    if turn.is_some() && matches!((turned(before), turned(after)), (Some(a), Some(b)) if a != b) {
+                        d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
+                    }
                     Ok(())
                 })
             }
@@ -1067,7 +1134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = active(s, "crop.straighten")?;
                 let (w, h) = crop_dims(s, id);
-                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-45.0, 45.0);
+                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
                 edit(s, "crop.straighten", "Straighten", |d| {
                     // keep the current crop if it still fits, else shrink it about its centre until it does
                     // (one that may extend past the photo keeps its reach, issue #861)
@@ -1091,7 +1158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             // Same convention as the crop angle (verified: a horizon descending 6° to the right
             // comes out level with angle = level ≈ −6°).
-            let angle = level.clamp(-45.0, 45.0);
+            let angle = level.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
             s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
             Ok(json!({"changed": true, "angle": angle}))
         }),
@@ -1153,19 +1220,51 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{}", has_active, |s, _| {
-            let id = active(s, "crop.rotateAspect")?;
-            let (w, h) = crop_dims(s, id);
-            edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
-                let r = d.crop.geometry.rect_px(w, h);
-                // a degenerate crop has no aspect to rotate: fall back to the image's own
-                let a = Some(r.height() / r.width()).filter(|a| a.is_finite() && *a > 0.0);
-                d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
-                let angle = d.crop.geometry.angle;
-                d.crop.geometry = crop_fit_angle(w, h, angle, a);
-                Ok(())
-            })
-        }),
+        cmd!(
+            "crop.rotateAspect",
+            "Rotate Crop Aspect",
+            [],
+            Some("X"),
+            "{}: swaps the crop's width and height about its centre, moving it and only then shrinking it if it would leave the photo; an uncropped photo takes the largest crop; pressed again it gives back the crop there was",
+            has_active,
+            |s, _| {
+                let id = active(s, "crop.rotateAspect")?;
+                let (w, h) = crop_dims(s, id);
+                let now = s.develop_of(id).unwrap_or_default();
+                let frame = (w, h, now.orientation);
+                let (from, last) = (now.crop, s.crop_swaps.get(&id).copied().filter(|x| x.frame == frame));
+                let back = last.and_then(|x| {
+                    if x.after == from {
+                        Some(x.before)
+                    } else if x.before == from {
+                        Some(x.after)
+                    } else {
+                        None
+                    }
+                });
+                let mut to = from;
+                let done = edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
+                    if let Some(back) = back {
+                        d.crop = back;
+                    } else {
+                        let r = d.crop.geometry.rect_px(w, h);
+                        d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
+                        // a degenerate crop has no shape to turn: the image's own
+                        if r.width() > 0.0 && r.height() > 0.0 && (r.width() * r.height()).is_finite() {
+                            reshape_crop(d, w, h, r.height(), r.width());
+                        } else {
+                            d.crop.geometry = crop_fit_angle(w, h, d.crop.geometry.angle, None);
+                        }
+                    }
+                    to = d.crop;
+                    Ok(())
+                })?;
+                if back.is_none() {
+                    s.crop_swaps.insert(id, CropSwap { frame, before: from, after: to });
+                }
+                Ok(done)
+            }
+        ),
         cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
                 d.crop = Default::default();
@@ -2244,7 +2343,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("version.rename", "Rename Version", [], None, "{index, name}", has_active, |s, p| {
             let c = "version.rename";
             let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?.to_string();
-            edit_version(s, p, c, "Rename Version", |v, _| v.name = name)
+            edit_version(s, p, c, "Rename Version", |v, _| {
+                v.name = name;
+                // (a version the user named is theirs: it is not dropped with the automatic ones)
+                v.auto = false;
+            })
         }),
         cmd!(
             "version.sync",
@@ -2273,7 +2376,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!("version.update", "Update Version with Current Settings", [], None, "{index}", has_active, |s, p| {
-            edit_version(s, p, "version.update", "Update Version", |v, current| v.settings = current)
+            edit_version(s, p, "version.update", "Update Version", |v, current| {
+                v.settings = current;
+                // (an automatic version the user brought up to date is theirs now)
+                v.auto = false;
+            })
         }),
         cmd!("history.clear", "Clear History", [], None, "{}: keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;
@@ -2464,6 +2571,49 @@ mod recipe_tests {
     fn recipe(items: &[(&str, f64)]) -> Vec<(String, f64)> {
         items.iter().map(|(id, v)| (id.to_string(), *v)).collect()
     }
+}
+
+/// What the White Balance Selector reads at a spot ([`wb_probe`]): the white that makes it neutral, or why it can't.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WbProbe {
+    White { temp: f64, tint: f64 },
+    TooDark,
+    TooBright,
+}
+
+/// The white balance a White Balance Selector click at `(x, y)` (normalised coordinates of the oriented photo)
+/// would set on photo `id`, averaging a square of `size` pixels (`develop.wbPick`'s `size`), without changing
+/// anything: `develop.wbPick` sets it, and the Navigator previews it while the selector hovers.
+pub fn wb_probe(s: &mut Session, id: PhotoId, x: f64, y: f64, size: Option<f64>) -> std::result::Result<WbProbe, String> {
+    let half = wb_pick_half(size);
+    let src = s.source_now(id, SourceLevel::Thumb)?;
+    let info = s.source_info(id);
+    let d = s.develop_of(id).unwrap_or_default();
+    // sample a small neighbourhood in the oriented source
+    let o = src.oriented(d.orientation);
+    let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
+    Ok(match wb_sample(&o, cx, cy, half) {
+        // the spot as sampled: auto white balance's weighting is for a whole photo, and it left out a dark
+        // or strongly coloured spot that `wb_sample` accepts, returning As Shot as if applied
+        WbSample::Neutral(c) => {
+            let (temp, tint) = lcc_pipeline::auto::neutral_wb(c.map(f64::from), &info);
+            WbProbe::White { temp, tint }
+        }
+        WbSample::TooDark => WbProbe::TooDark,
+        WbSample::TooBright => WbProbe::TooBright,
+    })
+}
+
+/// Photo `id`'s develop settings with the white balance a White Balance Selector click sets: Custom, `temp` and
+/// `tint`, on the photo's own scale (what `develop.wbPick` stores; the Navigator renders it while hovering).
+pub fn with_picked_wb(s: &Session, id: PhotoId, temp: f64, tint: f64) -> DevelopSettings {
+    let info = s.source_info(id);
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    lcc_pipeline::local::normalize_wb(&mut d, &info);
+    d.wb.mode = WbMode::Custom;
+    d.wb.temp = temp;
+    d.wb.tint = tint;
+    d
 }
 
 /// Half the side of `develop.wbPick`'s averaged square: `size` (pixels, rounded to the next odd

@@ -49,7 +49,11 @@ fn settings_on_a_phone_is_a_section_with_an_icon_rail_and_back_shows_the_list() 
 
     assert!(rail_w(&h) > 0.0 && rail_w(&h) < 80.0, "icons only: {}", rail_w(&h));
     assert!(has(&h, "settings:section:folders") && has(&h, "settings:back"));
+    // the Layout row is the first row of Interface, and no longer on General
+    exec(&mut h, "app.settings", json!({"tab": "interface"}));
     assert!(has(&h, "button:settingsLayout-0") && has(&h, "button:settingsLayout-2"), "the Layout row");
+    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    assert!(!has(&h, "button:settingsLayout-0"), "the Layout row is no longer on General");
 
     crate::settings_screen::reveal(&mut h, "button:settingsStartup-1");
     assert_eq!(click(&mut h, "button:settingsStartup-1")["ok"], true);
@@ -97,7 +101,7 @@ fn settings_fits_both_screens_of_a_folding_phone() {
 #[test]
 fn the_layout_row_switches_both_ways_and_is_saved() {
     let mut h = touch(COVER);
-    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    exec(&mut h, "app.settings", json!({"tab": "interface"}));
     assert_eq!(click(&mut h, "button:settingsLayout-0")["ok"], true);
     assert!(!h.app.ui.modern.enabled, "Classic chosen");
 

@@ -544,6 +544,12 @@ fn parse_gps_coord(s: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// The position two XMP GPS coordinates give, when both read and are in range.
+pub(crate) fn gps_of(latitude: Option<&str>, longitude: Option<&str>) -> Option<Gps> {
+    let (latitude, longitude) = (parse_gps_coord(latitude?)?, parse_gps_coord(longitude?)?);
+    Some(Gps { latitude, longitude, altitude: None }).filter(Gps::on_globe)
+}
+
 /// `mwg-rs:Regions` → every region in its `RegionList`, converted to the full-image normalized frame.
 /// Malformed or out-of-range entries are skipped rather than rejecting the whole list: one bad region
 /// (from Lightroom, digiKam, Picasa, or a hand-edited file) shouldn't hide the rest.
@@ -805,13 +811,9 @@ pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
             | (b("exif:Flash/exif:RedEyeMode") as u16) << 6;
         m.flash = Some(Flash { fired, raw });
     }
-    if let (Some(lat), Some(lon)) =
-        (first("exif:GPSLatitude").and_then(|s| parse_gps_coord(&s)), first("exif:GPSLongitude").and_then(|s| parse_gps_coord(&s)))
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon)
-    {
+    if let Some(position) = gps_of(first("exif:GPSLatitude").as_deref(), first("exif:GPSLongitude").as_deref()) {
         let altitude = num("exif:GPSAltitude").map(|a| if first("exif:GPSAltitudeRef").as_deref() == Some("1") { -a } else { a });
-        m.gps = Some(Gps { latitude: lat, longitude: lon, altitude });
+        m.gps = Some(Gps { altitude, ..position });
     }
     m.regions = values.get("mwg-rs:Regions").map(parse_regions).unwrap_or_default();
     let lc_settings = props.get("lc:settings").and_then(|v| v.first()).cloned();
@@ -959,6 +961,23 @@ pub fn write_xmp_filters(
     video: &[(&str, &str)],
     filters: &[XmpPluginFilter],
 ) -> String {
+    write_packet(meta, lc, plugin_fields, video, filters, true)
+}
+
+/// [`write_xmp_filters`] without the toolkit attribute (`x:xmptk`, the app's name) on `x:xmpmeta`, and without plug-in
+/// fields or video settings: for a file that must not name the app (an export's custom metadata selection).
+pub fn write_xmp_anonymous(meta: &Metadata, lc: &[(&str, &str)], filters: &[XmpPluginFilter]) -> String {
+    write_packet(meta, lc, &[], &[], filters, false)
+}
+
+fn write_packet(
+    meta: &Metadata,
+    lc: &[(&str, &str)],
+    plugin_fields: &[(&str, &str, &str)],
+    video: &[(&str, &str)],
+    filters: &[XmpPluginFilter],
+    toolkit: bool,
+) -> String {
     let mut simple: Vec<(&str, String)> = Vec::new();
     let mut push = |k: &'static str, v: Option<String>| {
         if let Some(v) = v {
@@ -1000,7 +1019,8 @@ pub fn write_xmp_filters(
     push("xmpRights:Marked", meta.copyright_marked.map(|m| if m { "True" } else { "False" }.to_string()));
     push("xmpRights:WebStatement", meta.copyright_url.clone());
     push("photoshop:AuthorsPosition", Some(meta.contact.job_title.trim().to_string()).filter(|v| !v.is_empty()));
-    if let Some(g) = meta.gps {
+    // (the position every writer takes: one that is not on the globe is not written, as the readers refuse it)
+    if let Some(g) = meta.writable_gps() {
         push("exif:GPSLatitude", Some(fmt_gps_coord(g.latitude, 'N', 'S')));
         push("exif:GPSLongitude", Some(fmt_gps_coord(g.longitude, 'E', 'W')));
         if let Some(a) = g.altitude {
@@ -1011,9 +1031,13 @@ pub fn write_xmp_filters(
 
     let mut x = String::new();
     x.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
-    x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"");
-    x.push_str(lcc_brand::DISPLAY_NAME);
-    x.push_str("\">\n");
+    if toolkit {
+        x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"");
+        x.push_str(lcc_brand::DISPLAY_NAME);
+        x.push_str("\">\n");
+    } else {
+        x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+    }
     x.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
     x.push_str("  <rdf:Description rdf:about=\"\"");
     for (p, u) in NAMESPACES.iter().skip(2).filter(|(p, _)| *p != "crs") {
@@ -1185,6 +1209,13 @@ mod tests {
             regions: Vec::new(),
             focus: None,
             fuji_recipe: None,
+            // (maker-note values XMP has no property for)
+            image_number: None,
+            mechanical_shutter_count: None,
+            maker_note_serial: None,
+            maker_note_lens: None,
+            camera_notes: None,
+            maker_note_iso: None,
             make: Some("Maker & Sons".into()),
             model: Some("X <1>".into()),
             serial_number: Some("SN1".into()),

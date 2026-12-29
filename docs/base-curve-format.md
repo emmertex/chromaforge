@@ -6,7 +6,7 @@ A **base curve** replaces a raw photo's base tone (camera look tone or generic r
 
 - Folder: `<config>/base-curves` (`%APPDATA%\Chromaforge\base-curves` or `<exe>\ChromaforgeData\base-curves` portable) or `CHROMAFORGE_BASE_CURVES`.
 - Filename `<name>.json` → photo stores id `base:<name>`. Named `Linear.json` / `Soft shoulder.json` overrides bundled curve.
-- Ignored with warning if >1 MB, invalid, or unsupported newer version. Missing file keeps id, warns in UI/export, falls back to default base tone, and resumes when restored.
+- Ignored with warning if >1 MB, invalid, or unsupported newer version. The picker's **Refresh** rescans the folder and says in a message how many files were not used and why (the first three reasons). The picker lists the first 200 curves and ends with `N more…`; its filter box (from nine curves) searches all of them. Missing file keeps id, warns in UI/export, falls back to default base tone, and resumes when restored.
 - File content is hashed into photo settings hash (replacing file refreshes previews).
 
 ## Bundled curves
@@ -64,6 +64,7 @@ v1 files remain readable; v2 adds `natural-cubic-spline`, `encode`, `decode`, `c
 ## Pipeline context
 
 - `v` = scene-linear Rec.2020 luminance in tone-map stage (after WB, color model, baseline exposure, Exposure, Highlights/Shadows, Clarity, Dehaze, local tone), divided by `SourceInfo::white_scale` (neutral sensor-white = `1.0`; recomputed from original for smart previews when needed).
+- A `BaselineExposure` is part of the color model's gain, so it does not move the curve's input (sensor white stays `x = 1`). Exception: a linear (demosaiced) DNG whose samples were scaled down so the white-balanced white fits, with `BaselineExposure` compensating. There sensor white lies below the file's white level and that exposure only restores the data's scale, so it stays in `x`. Told by tags (`lcc_raw::color::data_scale_ev`): three samples, no mosaic, `BaselineExposure` = log2 of the largest white-balance multiplier relative to green (±0.001 EV). Highlights rebuilt above sensor white keep their headroom (`x > 1`). The scaling in such files can still differ from the camera raw's by up to about 0.1 EV, which no tag states.
 - Replaces camera look's tone & chroma curves; camera color model (matrix, hue/sat tables) still runs.
 - Clipped highlights reconstruct above sensor white (`x >= 1` when `gain < 1`).
 - Contrast, Whites, Blacks act post-transfer; HDR headroom lifts highlights above curve (≤1.5 EV matches SDR); Brightness, Levels, Tone Curve follow as normal.

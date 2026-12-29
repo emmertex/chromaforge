@@ -15,7 +15,7 @@ pub struct ViewState {
     in_viewer: bool,
     memory: VecDeque<(PhotoId, Zoom, (f32, f32))>,
 
-    painted: Vec<Rect>,
+    pub(crate) painted: Vec<Rect>,
     active: Vec<Rect>,
     grabbed: bool,
 }
@@ -50,6 +50,9 @@ pub fn track_with(app: &mut LccApp, phone: bool) {
     let in_viewer = app.ui.view == crate::state::ViewMode::Detail;
     let entered = in_viewer && !app.view_state.in_viewer;
     app.view_state.in_viewer = in_viewer;
+    if !in_viewer || app.ui.module != crate::module::ModuleId::Library {
+        app.ui.z_opened = false;
+    }
     track_photo(app);
     if phone && entered {
         app.ui.zoom = Zoom::Fit;

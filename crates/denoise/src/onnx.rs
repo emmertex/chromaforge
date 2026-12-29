@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::onnx_proto::{self, AttributeProto, NodeProto, TensorProto, ValueInfoProto};
-use std::io::Read;
 
 use crate::net::{Activation, Conv, ConvT2, MAX_WEIGHTS, Net, NetError, Op, SCALES, TensorId};
 
@@ -21,14 +20,10 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, NetError> {
 
 /// Read the model at `path`.
 pub fn read(path: &Path) -> Result<Net, NetError> {
-    let file = std::fs::File::open(path).map_err(|e| NetError::Invalid(e.to_string()))?;
-    let size = usize::try_from(file.metadata().map_err(|e| NetError::Invalid(e.to_string()))?.len())
-        .ok()
-        .filter(|&n| n <= onnx_proto::MAX_BYTES)
-        .ok_or_else(|| NetError::Invalid("model file too large".into()))?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| NetError::Invalid("not enough memory to load the model".into()))?;
-    file.take(onnx_proto::MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| NetError::Invalid(e.to_string()))?;
+    let bytes = lcc_readcap::read(path, onnx_proto::MAX_BYTES as u64).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => NetError::Invalid("model file too large".into()),
+        e => NetError::Invalid(e.to_string()),
+    })?;
     read_bytes(&bytes)
 }
 

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{AudioReader, VideoError, resample};
 
+mod common;
+use common::clean;
+
 const W: u32 = 64;
 const H: u32 = 48;
 const FPS: u32 = 25;
@@ -176,6 +179,12 @@ fn stamp(prefix: u8, v: i64) -> [u8; 5] {
 
 /// H.264 on PID 0x101 and ADTS AAC on PID 0x102, the tone starting with the first shown frame.
 fn ts_clip(path: &Path) {
+    ts_clip_with(path, 1);
+}
+
+/// [`ts_clip`] with `per_pes` ADTS frames in each audio PES packet: only the first carries its
+/// timestamp, as real muxers write them.
+fn ts_clip_with(path: &Path, per_pes: usize) {
     let mut cfg = filmcraft_h264enc::EncoderConfig::new(W, H, FPS, 1);
     cfg.format = filmcraft_h264enc::PacketFormat::AnnexB;
     cfg.keyint = 10;
@@ -201,14 +210,18 @@ fn ts_clip(path: &Path) {
         pes.extend_from_slice(&p.data);
         m.pes(0x101, &pes);
     }
-    for (k, au) in aus.iter().enumerate() {
+    for (g, group) in aus.chunks(per_pes).enumerate() {
+        let k = g * per_pes;
         let pts = base + tick + ((k as i64 * 1024 - i64::from(priming)) * 90_000) / i64::from(SR);
-        let mut frame = filmcraft_aac::AdtsHeader::write(2, 3, 2, au.len(), 0x7FF).to_vec();
-        frame.extend_from_slice(au);
-        let len = (frame.len() + 8) as u16;
+        let mut frames = Vec::new();
+        for au in group {
+            frames.extend(filmcraft_aac::AdtsHeader::write(2, 3, 2, au.len(), 0x7FF));
+            frames.extend_from_slice(au);
+        }
+        let len = (frames.len() + 8) as u16;
         let mut pes = vec![0, 0, 1, 0xC0, (len >> 8) as u8, len as u8, 0x80, 0x80, 5];
         pes.extend(stamp(2, pts));
-        pes.extend(frame);
+        pes.extend(frames);
         m.pes(0x102, &pes);
     }
     std::fs::write(path, m.out).unwrap();
@@ -286,6 +299,68 @@ fn adts_aac_in_transport_stream() {
     check(&p);
 }
 
+/// A 5.1 AAC clip with a different tone in each channel, coded in AAC element order
+/// (C L R Ls Rs LFE): the reader must hand them out in WAV order (L R C LFE Ls Rs).
+#[test]
+fn surround_aac_comes_out_in_wav_order() {
+    // tone frequency per AAC channel: C, L, R, Ls, Rs, LFE
+    let hz = [300.0f32, 600.0, 900.0, 1200.0, 1500.0, 80.0];
+    let mut enc = filmcraft_aac::Encoder::new(filmcraft_aac::EncoderConfig::cbr(SR, 6, 384_000)).unwrap();
+    let n = SR as usize;
+    let chans: Vec<Vec<f32>> = hz.iter().map(|&f| (0..n).map(|k| (k as f32 / SR as f32 * f * TAU).sin() * 0.4).collect()).collect();
+    let mut aus = Vec::new();
+    for start in (0..n).step_by(1024) {
+        let end = (start + 1024).min(n);
+        let block: Vec<&[f32]> = chans.iter().map(|c| &c[start..end]).collect();
+        aus.extend(enc.encode(&block));
+    }
+    aus.extend(enc.flush());
+    let (ps, avcc) = video();
+    let p = scratch("surround.mp4");
+    let mut mux = Mp4Writer::new(BufWriter::new(std::fs::File::create(&p).unwrap()), WriterOptions::new(Brand::Mp4)).unwrap();
+    let mut vt = TrackConfig::new(SampleEntry::avc(AvcConfig::parse(&avcc).unwrap(), W as u16, H as u16), FPS);
+    if ps.iter().any(|q| q.pts != q.dts) {
+        vt.media_start = Some(1);
+    }
+    let vt = mux.add_track(vt).unwrap();
+    let mut at = TrackConfig::new(SampleEntry::aac(enc.audio_specific_config(), 6, SR), SR);
+    at.media_start = Some(i64::from(enc.priming_samples()));
+    let at = mux.add_track(at).unwrap();
+    for q in &ps {
+        mux.write_sample(vt, WriteSample { data: &q.data, duration: 1, composition_offset: (q.pts - q.dts) as i32, is_sync: q.keyframe }).unwrap();
+    }
+    for au in &aus {
+        mux.write_sample(at, WriteSample { data: au, duration: 1024, composition_offset: 0, is_sync: true }).unwrap();
+    }
+    mux.finish().unwrap();
+
+    let mut r = AudioReader::open(&p).unwrap();
+    assert_eq!(r.info().channels, 6);
+    let pcm = r.read_range(0.2, Some(0.7)).unwrap();
+    // zero crossings per channel over the 0.5 s window: 2 per cycle
+    let freq = |c: usize| {
+        let ch: Vec<f32> = pcm.iter().skip(c).step_by(6).copied().collect();
+        ch.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as f32 / 2.0 / 0.5
+    };
+    // WAV order: L R C LFE Ls Rs
+    let want = [600.0, 900.0, 300.0, 80.0, 1200.0, 1500.0];
+    for (c, &w) in want.iter().enumerate() {
+        let got = freq(c);
+        assert!((got - w).abs() < w * 0.06 + 6.0, "output channel {c}: {got} Hz, want {w}");
+    }
+}
+
+/// Several audio frames per PES packet: all but the first have no timestamp of their own, which
+/// used to send every seek far past its target.
+#[test]
+fn adts_aac_in_transport_stream_with_untimed_frames() {
+    for per_pes in [2, 4, 7] {
+        let p = scratch(&format!("tone-{per_pes}.ts"));
+        ts_clip_with(&p, per_pes);
+        check(&p);
+    }
+}
+
 #[test]
 fn resampled_tone_keeps_its_pitch() {
     let p = scratch("resample.mp4");
@@ -315,26 +390,23 @@ fn clips_without_audio_are_unsupported() {
     assert!(AudioReader::open(&scratch("missing.mp4")).is_err());
 }
 
+/// Every call returns a value or a clean error; a decoder that panicked (caught as `Internal`)
+/// fails.
 fn no_panic(p: &Path) {
-    if let Ok(mut r) = AudioReader::open(p) {
-        let _ = r.read_range(0.0, Some(0.3));
-        let _ = r.read_range(1.5, None);
+    if let Some(mut r) = clean("open", AudioReader::open(p)) {
+        clean("range", r.read_range(0.0, Some(0.3)));
+        clean("tail", r.read_range(1.5, None));
         for b in r.samples_from(0.9).take(8) {
-            let _ = b;
+            if clean("block", b).is_none() {
+                break;
+            }
         }
     }
 }
 
-/// Truncations and random corruption of each container never panic.
+/// Truncations and structured corruption of each container never panic.
 #[test]
 fn damaged_clips_never_panic() {
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let mut rnd = move || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
     for (name, make) in [("f.mp4", mp4_clip as fn(&Path)), ("f.mkv", mkv_clip), ("f.ts", ts_clip)] {
         let p = scratch(&format!("good-{name}"));
         make(&p);
@@ -344,15 +416,7 @@ fn damaged_clips_never_panic() {
             std::fs::write(&q, &good[..n]).unwrap();
             no_panic(&q);
         }
-        for _ in 0..40 {
-            let mut b = good.clone();
-            for _ in 0..1 + rnd() % 16 {
-                let i = (rnd() as usize) % b.len();
-                b[i] = rnd() as u8;
-            }
-            std::fs::write(&q, &b).unwrap();
-            no_panic(&q);
-        }
+        common::fuzz_clip(&format!("audio-{name}"), &good, 60, no_panic);
     }
 }
 

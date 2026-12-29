@@ -26,6 +26,25 @@ pub struct MakerNote {
     pub ifd: Ifd,
 }
 
+/// Where the TIFF header of a Nikon maker note that carries one starts, in bytes from the note: its offsets count from here.
+pub const NIKON_V3_BASE: u64 = 10;
+/// The bytes [`nikon_v3_header`] looks at.
+pub const NIKON_V3_HEADER: u64 = 18;
+
+/// The header of a Nikon maker note with a TIFF header of its own (`Nikon\0`, a version other than 1, then the header
+/// at [`NIKON_V3_BASE`]): the note's byte order and the offset of its IFD from that base.
+pub fn nikon_v3_header(note: &[u8]) -> Option<(ByteOrder, u32)> {
+    if !note.starts_with(b"Nikon\0") || note.get(6) == Some(&1) {
+        return None;
+    }
+    let order = match note.get(10..12)? {
+        b"II" => ByteOrder::Little,
+        b"MM" => ByteOrder::Big,
+        _ => return None,
+    };
+    Some((order, order.read_u32(note, 14)?))
+}
+
 pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, make: &str) -> Option<MakerNote> {
     let start = usize::try_from(offset).ok()?;
     let end = start.checked_add(usize::try_from(len).ok()?)?.min(data.len());
@@ -44,10 +63,9 @@ pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, mak
         if note.get(6) == Some(&1) {
             return try_parse(MakerNoteKind::NikonV1, offset.checked_add(8)?, 0, order);
         }
-        let ord = order_at(10)?;
-        let ifd_rel = ord.read_u32(note, 14)? as u64;
-        let base = offset.checked_add(10)?;
-        return try_parse(MakerNoteKind::NikonV3, base.checked_add(ifd_rel)?, base, ord);
+        let (ord, ifd_rel) = nikon_v3_header(note)?;
+        let base = offset.checked_add(NIKON_V3_BASE)?;
+        return try_parse(MakerNoteKind::NikonV3, base.checked_add(u64::from(ifd_rel))?, base, ord);
     }
     if note.starts_with(b"FUJIFILM") || note.starts_with(b"GENERALE") {
         let rel = ByteOrder::Little.read_u32(note, 8)? as u64;

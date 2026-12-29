@@ -434,7 +434,8 @@ fn serve(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, wants: Vec<Get>) ->
                 continue;
             }
         };
-        let opened = File::open(path).and_then(|f| f.metadata().map(|m| (f, m.len())));
+        // (a FIFO or a device at the path is not opened: it would hold this thread; a link to a photo is followed)
+        let opened = lcc_readcap::open_read(path, lcc_readcap::Follow::Links);
         let Ok((mut f, size)) = opened else {
             // (an original on a drive that isn't connected, say)
             send(ch, &not_here(false))?;

@@ -6,7 +6,7 @@ use lcc_engine::activity::{Cancel, TaskGuard};
 use lcc_engine::export::{AfterExport, Destination, ExportOptions, PreparedExport, run_batch_cancellable, set_video_hooks};
 use serde_json::{Value, json};
 
-use crate::LccApp;
+use crate::{CommandError, LccApp};
 
 pub struct ExportTask {
     pub total: usize,
@@ -103,9 +103,9 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
         let guard = Arc::new(app.session.original_guard());
         for item in &mut items {
             item.use_guard(guard.clone());
-            // and its privacy choices as the library has them now (FX-243)
-            item.refresh_privacy(&app.session);
         }
+        // and their privacy choices as the library has them now (FX-243)
+        lcc_engine::export::refresh_privacy_all(&mut items, &app.session);
         match start_now(app, items, opts, to, after, then) {
             Ok(_) => {
                 if let Some(t) = app.export.as_mut() {
@@ -205,7 +205,7 @@ fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Valu
     reply
 }
 
-pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, String> {
+pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
@@ -219,15 +219,26 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
+    // (the row exists before the worker, which says on it when memory runs short and it waits)
+    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
+    let handle = row.handle();
     let work = move || {
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || c.load(Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
         let result = prepared
-            .run(&|done| {
-                if let Ok(mut g) = p.lock() {
-                    g.0 = done;
-                }
-                !c.load(Ordering::Relaxed)
-            })
+            .run_watched(
+                &|done| {
+                    if let Ok(mut g) = p.lock() {
+                        g.0 = done;
+                    }
+                    !c.load(Ordering::Relaxed)
+                },
+                &watch,
+            )
             .and_then(|doc| {
+                // (the renders are done: a note left from the last look at memory is stale)
+                watch.clear();
                 if c.load(Ordering::Relaxed) {
                     return Err("Contact sheet cancelled".into());
                 }
@@ -245,10 +256,14 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
+}
+
+/// What the poll puts on the task's row as its detail: the photo being made, if one is named.
+fn detail_to_show(current: &str) -> Option<&str> {
+    Some(current).filter(|c| !c.is_empty())
 }
 
 pub fn apple_photos_note(outcome: &Value) -> String {
@@ -364,11 +379,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
                     }
 
-                    let warnings: Vec<&str> =
-                        files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
-                    if let Some(first) = warnings.first() {
-                        m += &format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
-                    }
+                    m += &warnings_note(&lcc_engine::export_warnings::warnings_of_all(&files));
 
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
@@ -409,7 +420,10 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             let (done, current) = task.progress.lock().map(|g| g.clone()).unwrap_or_default();
             task.guard.progress(done as u64, task.total as u64);
-            task.guard.detail(&current);
+            // (a task that names no photo, a contact sheet, leaves the row's text to its worker: a memory note)
+            if let Some(text) = detail_to_show(&current) {
+                task.guard.detail(text);
+            }
 
             app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         }
@@ -418,6 +432,20 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             app.toast_error(ctx, crate::i18n::tr("Export stopped unexpectedly"));
             start_next(app, ctx);
         }
+    }
+}
+
+/// What a finished job's notice adds about its warnings: how many, and the first (an app notice is a line, not a list: the
+/// whole set is in the result the command returns, which the command line prints in full). The one note every app front
+/// end uses for an export's warnings (the export queue, Edit In, Edit External, Render to DNG, the web gallery, a publish
+/// run, a book), read from the result by [`lcc_engine::export_warnings::warnings_of`]. Empty when there are none.
+pub(crate) fn warnings_note(warnings: &[String]) -> String {
+    match warnings.first() {
+        Some(first) => {
+            let n = warnings.len();
+            format!(" · {}", crate::i18n::tr_format!("{n} warning{}: {first}", if n == 1 { "" } else { "s" }, n = n, first = first))
+        }
+        None => String::new(),
     }
 }
 
@@ -504,12 +532,7 @@ mod contact_sheet_tests {
     #[test]
     fn a_contact_sheet_with_warnings_says_so_when_it_finishes() {
         let sheet = |warnings: &[&str]| {
-            let doc = lcc_engine::creations::ContactSheetPdf {
-                bytes: b"%PDF-".to_vec(),
-                pages: 1,
-                photos: 3,
-                warnings: warnings.iter().map(|w| w.to_string()).collect(),
-            };
+            let doc = lcc_engine::creations::ContactSheetPdf::new(b"%PDF-".to_vec(), 1, 3, warnings.iter().map(|w| w.to_string()).collect());
             let reply = sheet_reply(&doc, "Sheet.pdf");
             assert_eq!(reply["warnings"], json!(warnings), "the reply carries the warnings");
             let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
@@ -634,6 +657,15 @@ mod contact_sheet_tests {
 mod tests {
     use super::*;
 
+    /// A contact sheet names no photo, and its row's text is the worker's memory note: the poll must not wipe it each frame.
+    #[test]
+    fn the_poll_leaves_a_rows_note_alone_when_no_photo_is_named() {
+        assert_eq!(detail_to_show(""), None);
+        assert_eq!(detail_to_show("IMG_0001.NEF"), Some("IMG_0001.NEF"));
+        // (pinned: a name of only a space is a name)
+        assert_eq!(detail_to_show(" "), Some(" "));
+    }
+
     #[test]
     fn a_size_limit_quality_is_reported_only_when_it_lowered_something() {
         assert_eq!(limit_quality_note(&[json!({"path": "a.jpg"}), json!({"path": "b.jpg", "quality": 90})], 90), None);
@@ -678,5 +710,59 @@ mod worker_died_tests {
         poll(&mut app, &ctx);
         assert!(app.export.is_none());
         assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
+    }
+}
+
+#[cfg(test)]
+mod warnings_tests {
+    use super::warnings_note;
+    use lcc_engine::export_warnings::{warnings_of, warnings_of_all, with_warnings};
+    use serde_json::{Value, json};
+
+    /// One export's warnings, however many its renders left out: how many, and the first, in the app's own words.
+    #[test]
+    fn the_note_of_warnings_is_their_count_and_the_first() {
+        let note = |w: &[&str]| warnings_note(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(note(&[]), "");
+        assert_eq!(note(&["a"]), " · 1 warning: a");
+        assert_eq!(note(&["a", "b"]), " · 2 warnings: a");
+        assert_eq!(note(&["", "b"]), " · 2 warnings: ", "an empty first warning is still counted");
+    }
+
+    /// One export's whole set of warnings reaches every front end of the app, each reading it from its result the one way
+    /// ([`lcc_engine::export_warnings`]): the export queue's notice, Edit In, Edit External, Render to DNG, the web gallery
+    /// and a publish run all say there were three and name the first. (The apps show a count and the first, a line being
+    /// all a notice holds; the whole list is in the result, `lcc-cli`'s `render` prints every one, pinned there by
+    /// `render_prints_every_warning`, and the engine's own commands put the same list in the same key, pinned by
+    /// `every_export_command_puts_the_renders_warnings_in_its_result`.) Each notice is built by the function that
+    /// builds it for the app, from a result of the shape its command returns.
+    #[test]
+    fn one_exports_whole_warning_set_reaches_every_app_front_end() {
+        let set = ["a.jpg: cut", "b.jpg: metadata left out", "c.jpg: image size"].map(String::from);
+        let result = |extra: Value| {
+            let mut r = with_warnings(
+                json!({"path": "/p/a-Edit.tif", "copies": [{"path": "/p/a-Edit.tif"}], "failed": [], "published": [], "removed": []}),
+                &set,
+            );
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        // the export queue: warnings sit on the files, each with its own
+        let files = [with_warnings(json!({"photo": 1}), &set[..2]), with_warnings(json!({"photo": 2}), &set[2..])];
+        let in_files = warnings_note(&warnings_of_all(&files));
+        let r = result(json!({}));
+        let notices = [
+            ("the export queue", in_files),
+            ("Edit In", crate::edit_in::warnings_notice(&r).expect("a notice")),
+            ("Edit External", crate::menus::edit_external_notice(&["/p/a-Edit.tif"], &warnings_of(&r))),
+            ("Render to DNG", crate::render_dng_task::finished_message(&r, 1, false)),
+            ("the web gallery", crate::web_module::result_text(Ok(json!({"files": 3, "photos": 1, "warnings": set})))),
+            ("a publish run", crate::panels::publish::result_message(&r).0),
+        ];
+        for (front, notice) in notices {
+            assert!(notice.contains(" · 3 warnings: a.jpg: cut"), "{front}: {notice}");
+            assert!(!notice.contains("metadata left out"), "{front} shows the first and the count, not a half list: {notice}");
+        }
+        assert_eq!(warnings_of(&r), set, "the result keeps all of them for whoever reads it whole");
     }
 }

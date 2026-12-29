@@ -53,13 +53,7 @@ fn choose(h: &mut Headless, params: serde_json::Value) -> serde_json::Value {
 
 #[test]
 fn only_the_pickers_answer_chooses_a_folder() {
-    lcc_engine::cmd::plugins::use_in_memory_manager();
-    {
-        let mut g = lcc_engine::cmd::plugins::manager();
-        let m = g.as_mut().unwrap();
-        let _ = m.uninstall(ID);
-        m.install_bytes(&module(), None, false).unwrap();
-    }
+    let _plugin = crate::tests_plugin_guard::Installed::new(ID, &module());
     let dir = std::env::temp_dir().join(format!("lcc-ui-choose-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
@@ -101,6 +95,5 @@ fn only_the_pickers_answer_chooses_a_folder() {
     assert_ne!(r["ok"], true, "{r}");
     assert_eq!(granted(), vec![path]);
 
-    let _ = lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall(ID);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -364,4 +364,29 @@ mod tests {
         let text = after.trim_start().strip_prefix("<string>").and_then(|s| s.split_once("</string>")).map_or("", |(s, _)| s);
         assert!(text.contains(&vars["display_name"]), "the prompt's text names the app: {text:?}");
     }
+
+    #[test]
+    fn the_macos_app_declares_its_catalog_file_and_nothing_else_of_its_own() {
+        let root = crate::root();
+        let brand = Brand::load(&root.join(crate::brand::TEST_BRAND)).unwrap();
+        let vars = vars(&root, &brand).unwrap();
+        let template = std::fs::read_to_string(root.join("packaging/macos/Info.plist.in")).unwrap();
+        let plist = render(&template, &vars).unwrap();
+        let (id, ext) = (format!("{}.catalog", vars["app_id"]), &vars["catalog_ext"]);
+        let (exports, rest) = plist
+            .split_once("<key>UTExportedTypeDeclarations</key>")
+            .and_then(|(_, a)| a.split_once("<key>UTImportedTypeDeclarations</key>"))
+            .expect("exported and imported types");
+        assert_eq!(exports.matches("<key>UTTypeIdentifier</key>").count(), 1, "one exported type: the catalog file");
+        assert!(exports.contains(&format!("<string>{id}</string>")), "the catalog type is exported as {id}");
+        assert!(exports.contains(&format!("<array><string>{ext}</string></array>")), "its extension is the brand's catalog extension");
+        assert!(exports.contains("<string>public.json</string>") && exports.contains("<string>public.data</string>"));
+        assert!(!rest.is_empty() && !plist.contains("pcraft"), "PhotoCraft's format is not ours to claim");
+        let (types, _) = plist.split_once("<key>UTExportedTypeDeclarations</key>").expect("exports");
+        let (_, types) = types.split_once("<key>CFBundleDocumentTypes</key>").expect("document types");
+        let ours = types.split("<dict>").find(|d| d.contains(&format!("<string>{id}</string>"))).expect("the catalog is a document type");
+        assert!(ours.contains("<string>Editor</string>") && ours.contains("<string>Owner</string>"), "an editor type, owner rank");
+        let body = plist.split_once("-->").map_or(plist.as_str(), |(_, b)| b);
+        assert!(!body.contains("{{"), "every placeholder is filled (the header comment names them)");
+    }
 }

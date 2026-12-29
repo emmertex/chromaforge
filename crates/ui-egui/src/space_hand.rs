@@ -18,7 +18,12 @@ pub(crate) fn tool_owns_pointer(app: &LccApp) -> bool {
     let picker =
         matches!(app.ui.tool.as_str(), "wbPicker" | "fringe" | "colorRange" | "pointColor" | "maskPointColor" | "maskRecolor" | "maskRecolorFrom")
             || app.ui.tool.starts_with("tat:");
-    app.ui.view == ViewMode::Detail && !crate::slideshow_show::full_screen_playing(app) && app.session.active().is_some() && (panel || picker)
+    // (not on the Export tab, whose Space is its own zoom toggle)
+    app.ui.module != crate::module::ModuleId::Export
+        && app.ui.view == ViewMode::Detail
+        && !crate::slideshow_show::full_screen_playing(app)
+        && app.session.active().is_some()
+        && (panel || picker)
 }
 
 pub(crate) fn begin(app: &mut LccApp, ctx: &egui::Context) -> bool {
@@ -51,7 +56,7 @@ pub(crate) fn tick(app: &mut LccApp, ctx: &egui::Context) {
     }
     app.space_hand = None;
     if tool && !hand.used && now - hand.since <= TAP {
-        let _ = app.run("view.zoomToggle", json!({}));
+        let _ = app.run("view.zoomToggle", json!({"space": true}));
     }
 }
 

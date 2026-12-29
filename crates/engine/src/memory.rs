@@ -94,8 +94,37 @@ pub(crate) fn total_ram() -> Option<usize> {
     *RAM.get_or_init(read_total_ram)
 }
 
+/// Smallest [`own_file_limit`], and the figure where the computer's memory isn't known.
+pub const OWN_FILE_MIN: u64 = 256 << 20;
+
+/// Largest file of the user's own data (the people list, face training) that is read back whole: a sixteenth of the
+/// computer's memory, since parsed JSON takes several times its size. The same figure bounds what is written, so the
+/// app never saves a file it would then refuse.
+pub(crate) fn own_file_limit() -> u64 {
+    own_file_limit_of(total_ram())
+}
+
+fn own_file_limit_of(ram: Option<usize>) -> u64 {
+    ram.map_or(OWN_FILE_MIN, |ram| (ram as u64 / 16).max(OWN_FILE_MIN))
+}
+
 fn read_total_ram() -> Option<usize> {
     lcc_sysmem::total_memory().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+}
+
+/// Physical memory other programs don't hold right now (bytes); `None` where it can't be told.
+pub fn free_memory() -> Option<u64> {
+    lcc_sysmem::free_memory()
+}
+
+/// What work done only ahead of time leaves free for other programs: 4 GB, or an eighth of a larger computer's memory.
+pub fn reserve_for_others() -> u64 {
+    total_ram().map_or(0, |ram| ram as u64 / 8).max(4 << 30)
+}
+
+/// Whether the system says it is short of memory (where it says so at all).
+pub fn under_pressure() -> bool {
+    lcc_sysmem::pressure().is_some_and(|p| p.level != lcc_sysmem::Pressure::Normal)
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
@@ -962,6 +991,17 @@ impl crate::Session {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_own_file_limit_is_a_sixteenth_of_memory_and_never_under_its_floor() {
+        let floor = OWN_FILE_MIN;
+        let at = usize::try_from(floor * 16).unwrap();
+        assert_eq!(own_file_limit_of(None), floor);
+        assert_eq!(own_file_limit_of(Some(0)), floor);
+        assert_eq!(own_file_limit_of(Some(at - 16)), floor);
+        assert_eq!(own_file_limit_of(Some(at)), floor);
+        assert_eq!(own_file_limit_of(Some(at + 16)), floor + 1);
+    }
 
     /// A second job is skipped while the first runs, and runs once the first has ended.
     #[test]

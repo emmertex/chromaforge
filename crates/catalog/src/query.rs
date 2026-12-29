@@ -125,6 +125,81 @@ pub struct Filter {
     /// Metadata column facet picks (#777); all must match.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub facets: Vec<crate::FacetPick>,
+    /// The sources of a view of several (collections, folders, Catalog sources): a photo matches one of them, and
+    /// the rest of the filter. Empty = no constraint.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub any_of: Vec<SourceTerm>,
+}
+
+/// One source of a view of several ([`Filter::any_of`]): what a photo has to match to be in it. Only what the
+/// sources that can be shown together ask: a collection (a set or a smart collection included), a library folder
+/// with or without the folders inside it, an import date, the pick flag, or a list of photos.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceTerm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<AlbumId>,
+    /// Imported library folder (includes subfolders unless `library_folder_only`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_folder: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub library_folder_only: bool,
+    /// Imported at or after this time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<Flag>,
+    /// Only these photos (empty = no constraint).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<PhotoId>,
+    /// No photo at all (since an empty `only` means unconstrained).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_none: bool,
+}
+
+/// What [`Filter::prepare`] works out once for one [`SourceTerm`].
+#[derive(Default)]
+pub(crate) struct PreparedTerm {
+    root: Option<String>,
+    only: Option<std::collections::HashSet<PhotoId>>,
+    /// The term's album is gone, or a smart album that can't be read: no photo is in it.
+    unreadable: bool,
+    /// The term's album is a smart album that can't be read as a whole ([`crate::rules::Walk::album_field`]).
+    album_nested: Option<crate::AlbumId>,
+}
+
+impl SourceTerm {
+    fn library_root(&self) -> Option<String> {
+        self.library_folder.as_deref().filter(|d| !d.trim().is_empty()).map(folder_key)
+    }
+
+    fn matches_in(&self, p: &Photo, cat: &Catalog, t: &PreparedTerm, nested: &crate::rules::Nested) -> bool {
+        if t.unreadable || self.only_none {
+            return false;
+        }
+        if let Some(a) = self.album
+            && !match t.album_nested {
+                Some(id) => cat.member_of_unreadable(id, p, nested),
+                None => cat.album_contains_nested(a, p),
+            }
+        {
+            return false;
+        }
+        if let Some(root) = t.root.as_deref()
+            && !(photo_in_root(p, root) && (!self.library_folder_only || photo_directly_in(p, root)))
+        {
+            return false;
+        }
+        if let Some(d) = &self.imported_from
+            && p.imported.as_str() < d.as_str()
+        {
+            return false;
+        }
+        if self.flag.is_some_and(|f| f != p.flag) {
+            return false;
+        }
+        self.only.is_empty() || t.only.as_ref().map_or_else(|| self.only.contains(&p.id), |only| only.contains(&p.id))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,6 +760,8 @@ pub(crate) struct Prepared {
     plan: Option<crate::rules::Plan>,
     /// The smart albums the rules test that can't be read as a whole, prepared as filters of their own.
     nested: crate::rules::Nested,
+    /// [`Filter::any_of`]'s terms, one each, in order.
+    terms: Vec<PreparedTerm>,
     /// The filter's album field names a smart album that can't be read as a whole: a photo is in it when that album
     /// lists it ([`crate::rules::Walk::album_field`]).
     album_nested: Option<crate::AlbumId>,
@@ -705,6 +782,7 @@ impl Prepared {
             plan,
             nested: Default::default(),
             album_nested: None,
+            terms: filter.any_of.iter().map(|t| PreparedTerm { root: t.library_root(), ..Default::default() }).collect(),
         }
     }
 }
@@ -1205,12 +1283,16 @@ impl Filter {
         if let Some(rs) = self.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
             v.push(cat.map_or_else(|| rs.describe(), |c| rs.describe_with(c)));
         }
+        if !self.any_of.is_empty() {
+            v.push(format!("in any of {} sources", self.any_of.len()));
+        }
         if v.is_empty() { "all photos".into() } else { v.join(", ") }
     }
 
     /// The albums this filter tests: its album field and its rules' Album rules.
     pub fn albums_tested(&self) -> Vec<crate::AlbumId> {
         let mut out: Vec<crate::AlbumId> = self.album.into_iter().collect();
+        out.extend(self.any_of.iter().filter_map(|t| t.album));
         out.extend(self.rule_set.as_ref().map(crate::RuleSet::albums_tested).unwrap_or_default());
         out
     }
@@ -1247,7 +1329,13 @@ impl Filter {
     pub(crate) fn prepare_in(&self, cat: &Catalog, walk: &mut crate::rules::Walk) -> Prepared {
         let (rules_unreadable, album_nested) = self.album.map_or((false, None), |a| walk.album_field(a, cat));
         let plan = self.rule_set.as_ref().map(|rs| walk.plan(rs, cat, false)).filter(|plan| !plan.is_plain());
-        Prepared { album_nested, ..Prepared::base(self, rules_unreadable, plan) }
+        let mut prepared = Prepared { album_nested, ..Prepared::base(self, rules_unreadable, plan) };
+        for (term, t) in self.any_of.iter().zip(prepared.terms.iter_mut()) {
+            if let Some(a) = term.album {
+                (t.unreadable, t.album_nested) = walk.album_field(a, cat);
+            }
+        }
+        prepared
     }
 
     /// [`Filter::prepare_one`] for the filter of a smart album tested by an Album rule that can be read as a whole
@@ -1268,7 +1356,11 @@ impl Filter {
     }
 
     fn whole(&self, prepared: Prepared) -> Prepared {
-        Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..prepared }
+        let mut prepared = Prepared { only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()), whole: true, ..prepared };
+        for (term, t) in self.any_of.iter().zip(prepared.terms.iter_mut()) {
+            t.only = (!term.only.is_empty()).then(|| term.only.iter().copied().collect());
+        }
+        prepared
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -1404,6 +1496,9 @@ impl Filter {
                 None => cat.album_contains_nested(a, p),
             }
         {
+            return false;
+        }
+        if !self.any_of.is_empty() && !self.any_of.iter().zip(&prepared.terms).any(|(term, t)| term.matches_in(p, cat, t, nested)) {
             return false;
         }
         // a partial capture time (`1983-04`) stands for the start of its period
@@ -1656,6 +1751,12 @@ impl Catalog {
     /// Whether any photo carries an Assisted Culling report (issue #1996).
     pub fn any_cull_scanned(&self) -> bool {
         self.photos().any(|p| p.cull_report.is_some())
+    }
+
+    /// Whether any photo matches `filter`: stops at the first one, unlike [`Self::count`].
+    pub fn any_match(&self, filter: &Filter) -> bool {
+        let prepared = filter.prepare(self);
+        self.photos().any(|p| filter.matches_in(p, self, &prepared))
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.

@@ -123,7 +123,8 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
 
     crate::settings_search::forget(ctx);
 
-    if matches!(app.ui.dialog, Some(Dialog::Export { .. })) {
+    // the new look has its popup (drawn with the dialogs); the other layouts keep the full-window screen
+    if matches!(app.ui.dialog, Some(Dialog::Export { .. })) && !crate::look::active(ctx) {
         crate::panels::dialogs::export_screen(app, ctx);
         return true;
     }
@@ -310,6 +311,7 @@ fn export_sheet(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     dim(ctx, screen);
+    let screen = crate::dialog_frame::usable_rect(ctx);
     let w = if phone { screen.width() } else { 560.0f32.min(screen.width() - 32.0) };
     let h_id = Id::new("modern-export-height");
     let h = ctx.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(520.0).min(screen.height() - 24.0);

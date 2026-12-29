@@ -429,8 +429,10 @@ fn upright_vertical_follows_the_posts_not_the_deck_or_the_drapes() {
     for mode in [Upright::Vertical, Upright::Auto] {
         let img = upright_render(&src, mode);
         for right in [false, true] {
+            // (the measure counts the columns brighter than a threshold, so it moves in half pixels: process V14 gives
+            // 1.5 and 1, V15's sharper edge one more half pixel; the raw render leans more than 6)
             assert!(
-                lean(&img, right).abs() < 2.0,
+                lean(&img, right).abs() < 2.5,
                 "{mode:?}: the {} post still leans {} px",
                 if right { "right" } else { "left" },
                 lean(&img, right)
@@ -518,7 +520,9 @@ fn alpha_follows_the_pixels_through_every_frame() {
         let f = Frame::new(w, h, &s, true);
         let (ow, oh) = out;
         let a = f.sample_alpha(&plane, ow, oh);
-        let c = f.sample(&grey, ow, oh);
+        // (an alpha plane samples bilinearly in every process, so it is held to the pixels sampled bilinearly: where
+        // process V15's filter puts a pixel's value is not the alpha's business, where it reads is)
+        let c = Frame { filter: crate::geometry::WarpFilter::Bilinear, ..f.clone() }.sample(&grey, ow, oh);
         assert_eq!((a.width, a.height), (ow, oh), "{name}");
         let mut outside = 0;
         for (i, (&av, px)) in a.data.iter().zip(&c.data).enumerate() {

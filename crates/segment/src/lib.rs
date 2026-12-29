@@ -46,6 +46,8 @@ mod neck;
 #[cfg(not(target_arch = "wasm32"))]
 mod nn;
 
+mod plain_file;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod owl;
 
@@ -89,7 +91,7 @@ pub use tracker::{Click, Decoded};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("SAM 3 model: {0}")]
+    #[error("{0}")]
     Model(String),
     #[error("SAM 3 model files not found in {0} (expected model.safetensors, vocab.json, merges.txt)")]
     Missing(PathBuf),
@@ -258,7 +260,7 @@ impl Sam3 {
         let f = enc.detector.as_ref().ok_or_else(|| Error::Model("detector features".into()))?;
         let (ids, valid) = tok.encode(text);
         let out = det.predict(f, &ids, &valid)?;
-        Ok(detector::merge(&out, threshold))
+        detector::try_merge(&out, threshold)
     }
 
     pub fn detect(&mut self, enc: &mut Encoded, text: &str) -> Result<detector::Output> {

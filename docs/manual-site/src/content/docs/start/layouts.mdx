@@ -8,8 +8,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Classic**: module bar on top, panels left and right. The default.
 - **Modern**: large touch controls. Library and Develop only on screen.
-- **Compact**: Classic, drawn denser: one-line slider rows, tighter spacing.
-- Switch in **Edit ▸ Settings ▸ General ▸ Layout**. The open photo and panel stay put.
+- **Compact**: Classic, drawn denser: one-line slider rows, tighter spacing. The menu bar, top bar, module keys and bottom toolbar are drawn as one set of joined keys.
+- Switch in **Edit ▸ Settings ▸ Interface ▸ Layout**. The open photo and panel stay put.
 - Pick a layout tab on any screenshot; every screenshot follows your choice.
 
 <Shot name="library" alt="The Library grid" />
@@ -33,16 +33,28 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Feature | Where |
 |---|---|
-| Map, Book, Print, Web, Slideshow modules | **Window ▸ Modules ▸ …** |
+| Map, Book, Print, Web, Slideshow modules | **Window ▸ Map**, **Book**, **Print**, **Web** or **Slideshow** |
 | Export | **☰ ▸ Shortcuts ▸ Export…**, **File ▸ Export with Preset** |
 | Settings, Layout, Grading Mode | **☰ ▸ Shortcuts ▸ Settings…**, **Edit ▸ Settings…**, **Window ▸ Grading Mode** |
-| Copy / Paste / Sync settings, Create / Manage Presets, camera profile from chart | **Photo ▸ Develop Settings** |
+| Copy / Paste / Sync settings, Create / Manage Presets, camera profile from chart | **Photo ▸ Develop Settings** (Compact: also the + on the Camera Profile row in Basic) |
 | Before / After split views, zoom | **View ▸ Before/After**, **View ▸ Zoom** |
 | Mask and crop overlays | **View ▸ Tool Overlay** |
-| Profile Browser, Red Eye, Guided Upright, WB picker, brush size | **Window ▸ Edit Panels**, **Window ▸ Tools** |
+| Profile Browser, Red Eye, Guided Upright, WB picker, brush size | In Develop: **Window ▸ Right Panels ▸ Profile Browser**; the **Tools** menu for the rest |
 | Libraries: new, open, recent | **File ▸ New Catalog…**, **Open Catalog…**, **Open Recent** |
 | Libraries: export, back up, test, optimize, rename | **File ▸ Catalog** |
 | Other imports and exports (Lightroom, Capture One, Immich, contact sheet) | **File ▸ More Imports / More Exports** |
 | Stacks, Photo Merge (HDR, panorama, focus stack), Edit In | **Photo ▸ Stack / Photo Merge / Edit In** |
 | Sort and view options | **View ▸ Sort**, **View ▸ Grid View Style** |
 | Help, updates, secondary display, screen modes | **Help**, **Window** |
+
+## Export and Rename in Compact
+
+In the Compact layout, Export opens as a popup over Library and Develop: tick one or more presets, check where the files go and their names, then export. Rename opens a box that keeps your last name pattern. Classic and Modern keep the Export module.
+
+## Dialogs
+
+- A dialog opens in the middle of the app window. Drag it by its top, or by any empty part of it, to move it. One with fields, a list, a grid or a preview opens where you left it until you quit the app; a question always opens in the middle. If the app window is too small for the place you left a dialog at, the dialog is shown at the edge. On a phone, or in a very narrow window, dialogs are sheets at the bottom of the screen and don't move.
+- A window with fields to fill in, or with a list, a grid or a preview, can be resized: drag an edge or a corner. The extra room goes to its contents and the buttons stay at the bottom. A question can't be resized.
+- A dialog you resized opens at that size until you quit the app. In a smaller app window a dialog is shown smaller, and has its size back in a larger one.
+- Settings, the Presets Manager, the Profile Manager, the floating Histogram and the detached Masks list keep their size and their place after you quit as well.
+- **Window ▸ Panels ▸ Reset Window Sizes and Positions** (`view.resetWindows`) puts every dialog and floating window back to its usual size and place.

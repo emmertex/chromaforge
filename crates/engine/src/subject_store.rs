@@ -29,7 +29,7 @@ pub const DIR: &str = "subject-masks";
 /// The model the selections are of: a file of another model is never read.
 const MODEL: &str = "birefnet-lite";
 /// The file name's extension (and, with `.part` after it, a file being written).
-const EXT: &str = "lcsm";
+pub(crate) const EXT: &str = "lcsm";
 /// The cap of a library with few photos.
 pub const BASE_BYTES: u64 = 512 << 20;
 /// What one photo's selection takes (60 Canon R5 C photos measured 2.7–3.4 MB each, 3.1 MB median).
@@ -233,7 +233,7 @@ impl lcc_pipeline::auto_mask::SubjectStore for DiskStore {
         // recency for the cap without a write for every read: remembered for this session, and a file not used for a
         // long while has its date brought forward (for the sessions after)
         self.touch(key);
-        let now = std::time::SystemTime::now();
+        let now = lcc_watch::system_now();
         let unused = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
         if unused.is_some_and(|d| d > STALE)
             && let Ok(f) = std::fs::File::options().write(true).open(&path)

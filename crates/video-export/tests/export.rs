@@ -28,6 +28,11 @@ fn make_clip(path: &Path, audio: bool) {
 
 /// [`make_clip`] with frame `i` at luma `luma(i)`.
 fn make_clip_with(path: &Path, audio: bool, luma: impl Fn(u32) -> u8) {
+    make_clip_px(path, audio, |i, _, _| luma(i));
+}
+
+/// [`make_clip`] with the luma of frame `i` at column `x`, row `y` given by `px(i, x, y)`.
+fn make_clip_px(path: &Path, audio: bool, px: impl Fn(u32, usize, usize) -> u8) {
     let mut cfg = filmcraft_h264enc::EncoderConfig::new(W, H, FPS, 1);
     cfg.format = filmcraft_h264enc::PacketFormat::LengthPrefixed;
     cfg.aud = false;
@@ -55,7 +60,7 @@ fn make_clip_with(path: &Path, audio: bool, luma: impl Fn(u32) -> u8) {
     };
     let spf = (SR / FPS) as usize;
     for i in 0..FRAMES {
-        let y = vec![luma(i); (W * H) as usize];
+        let y: Vec<u8> = (0..(W * H) as usize).map(|k| px(i, k % W as usize, k / W as usize)).collect();
         let ps = enc
             .encode(&filmcraft_h264enc::YuvFrame { y: &y, u: &c, v: &c, y_stride: W as usize, uv_stride: (W / 2) as usize }, i64::from(i))
             .unwrap();
@@ -156,6 +161,8 @@ fn check_export(format: ClipFormat, audio: bool) {
         export_clip(&src, (0.4, Some(1.4)), &shift, &opts(out.clone(), format), &AtomicBool::new(false), &|p| *last.lock().unwrap() = p).unwrap();
     assert_eq!(rep.frames, 25);
     assert_eq!(rep.path, out);
+    // a clip with no audio track has nothing to report; one with sound writes it
+    assert_eq!((rep.has_audio, rep.audio_note.clone()), (audio, None));
     assert!((*last.lock().unwrap() - 1.0f64).abs() < 1e-9);
     assert!(!dir.join(format!("out.{}.partial", format.extension())).exists());
 
@@ -359,4 +366,38 @@ fn cancel_while_every_grader_is_busy_does_not_hang() {
     let r = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled export returns");
     assert!(matches!(r, Err(ExportClipError::Cancelled)), "{r:?}");
     assert!(!out.exists() && !dir.join("out.mp4.partial").exists());
+}
+
+/// Standard deviation of the red of every pixel of `f`.
+fn spread(f: &RgbFrame) -> f32 {
+    let n = f.data.len() as f32;
+    let mean = f.data.iter().map(|p| p[0]).sum::<f32>() / n;
+    (f.data.iter().map(|p| (p[0] - mean).powi(2)).sum::<f32>() / n).sqrt()
+}
+
+#[test]
+fn a_smaller_output_is_decoded_at_its_size_not_at_half_of_it() {
+    // 1-pixel vertical stripes, 64×48 → 48×36 (max side 48: a ratio of 4/3, no whole number of halvings). The
+    // decoder box-decimates by whole factors, and used to round the factor up (2), which averaged the stripes
+    // flat and left the export to scale a half-resolution picture back up; now it decodes at the size asked
+    // for and the stripes survive. Measured on what the grade sees (the frame handed to it).
+    let dir = scratch("stripes");
+    let src = dir.join("stripes.mp4");
+    make_clip_px(&src, false, |_, x, _| if x % 2 == 0 { 200 } else { 50 });
+    let full = lcc_video::FrameReader::open(&src).unwrap().frame_at(0.5, None).unwrap().image;
+    assert!(spread(&full) > 0.1, "the test clip must have stripes to lose: {}", spread(&full));
+    let seen = std::sync::Mutex::new(Vec::new());
+    let grade = |f: &mut RgbFrame| seen.lock().unwrap().push((f.width, f.height, spread(f)));
+    let mut o = opts(dir.join("out.mp4"), ClipFormat::H264Mp4);
+    o.max_side = Some(48);
+    let rep = export_clip(&src, (0.0, Some(1.0)), &grade, &o, &AtomicBool::new(false), &|_| {}).unwrap();
+    assert_eq!((rep.width, rep.height), (48, 36));
+    let seen = seen.into_inner().unwrap();
+    assert!(!seen.is_empty());
+    for (w, h, sd) in seen {
+        assert_eq!((w, h), (48, 36));
+        // a stripe pattern keeps some of its contrast through a 4:3 downscale (about a fifth: the scaler
+        // aliases it); a half-size decode averaged it to none
+        assert!(sd > spread(&full) / 10.0, "the output frames are blurred: spread {sd} of {}", spread(&full));
+    }
 }

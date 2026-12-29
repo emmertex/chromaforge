@@ -1,6 +1,8 @@
 //! `cargo xtask ci --quick [--base REF]`: pre-push gate running fmt, layers, assets, affected clippy/tests, and conditional heif/toasts.
 //! - clippy of `sdk/stamp` when a file under it changed, or a root lint, toolchain or cargo config file
 //!   its build reads (its own workspace, so no package above covers it; its fmt check runs with every `--quick`);
+//! - the tests of every workspace under `sdk/` when a file there, or the toolchain or cargo config, changed
+//!   (`sdk.rs`; no package above covers them);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and
 //!   deletions: the tracker cites paths);
 //! - the wasm check of the changed packages that must build for wasm32.
@@ -31,13 +33,20 @@ const STAMP_DIR: &str = "sdk/stamp/";
 /// so the root's do not reach it.
 const STAMP_CONFIG: &[&str] = &["clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
 const STAMP_CONFIG_DIRS: &[&str] = &[".cargo/"];
+/// Root files the builds under `sdk/` read besides their own (cargo searches upward for `.cargo/` too).
+const SDK_CONFIG: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
 /// Files outside a package's directory that it compiles in (`include_str!` / `include_bytes!`,
 /// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lcc-app"]),
+    // the lint `cargo xtask wasm` holds the web build to: checking `lcc-web` runs it
+    ("ci/wasm-clippy/", &["lcc-web"]),
     // `plugin-stamp` is a path dependency of lcc-plugins: a change under it changes what that crate compiles
     ("sdk/stamp/", &["lcc-plugins"]),
+    // lcc-plugins' tests build the example plug-ins against the SDK and check its base64 against the SDK's
+    ("sdk/plugin/", &["lcc-plugins"]),
+    ("sdk/examples/", &["lcc-plugins"]),
     ("assets/camera-profiles/", &["lcc-engine"]),
     ("assets/camera-tone/", &["lcc-engine"]),
     ("assets/fonts/", &["lcc-engine", "lcc-ui-egui", "lcc-pdf", "lcc-text"]),
@@ -46,6 +55,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("docs/whats-new.md", &["lcc-ui-egui"]),
     // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
     ("docs/parity-checklist.md", &["lcc-engine"]),
+    // a test in `cmd/plugins.rs` ties the plug-in guide's caps and limits to the code
+    ("docs/plugins.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
@@ -77,7 +88,10 @@ pub struct Plan {
     pub parity: bool,
     /// A file under `sdk/stamp/`, or a root config file its build reads, changed: its clippy runs (`ci --quick`).
     pub stamp: bool,
-    /// A file under `crates/` or `apps/` changed: the list of on-screen messages is checked (`cargo xtask toasts`).
+    /// A file under `sdk/`, or the toolchain or cargo config, changed: the tests there run (`ci --quick`).
+    pub sdk: bool,
+    /// A file under `crates/` or `apps/` changed: the list of on-screen messages (`cargo xtask toasts`) and the list of
+    /// threads (`cargo xtask threads`) are checked.
     pub toasts: bool,
     /// What the changes were measured against, for the log and the report.
     pub base: String,
@@ -102,11 +116,14 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
         if PARITY_DOCS.contains(&path) || c.gone {
             p.parity = true;
         }
-        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") {
+        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") || path.starts_with("xtask/src/threads") {
             p.toasts = true;
         }
         if path.starts_with(STAMP_DIR) || STAMP_CONFIG.contains(&path) || STAMP_CONFIG_DIRS.iter().any(|d| path.starts_with(d)) {
             p.stamp = true;
+        }
+        if path.starts_with(crate::sdk::DIR) || SDK_CONFIG.contains(&path) || WORKSPACE_WIDE_DIRS.iter().any(|d| path.starts_with(d)) {
+            p.sdk = true;
         }
         // the innermost package directory containing the file
         let owner = packages
@@ -165,15 +182,15 @@ fn parse_paths_z(out: &str) -> impl Iterator<Item = Changed> + '_ {
     out.split('\0').filter(|p| !p.is_empty()).map(|p| Changed { path: p.to_owned(), gone: false })
 }
 
-/// The files changed since the merge base with `base` (default `origin/main`, else `main`):
+/// The files changed since the merge base with `base` (default `origin/staging`, else `origin/main`, else `main`):
 /// committed, staged, unstaged and untracked. Returns the base description and the files.
 pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
     let base = match base {
         Some(b) => b.to_owned(),
-        None => ["origin/main", "main"]
+        None => ["origin/staging", "origin/main", "main"]
             .into_iter()
             .find(|b| git(root, &["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_ok())
-            .ok_or("no origin/main or main to compare with; pass --base REF")?
+            .ok_or("no origin/staging, origin/main or main to compare with; pass --base REF")?
             .to_owned(),
     };
     let merge_base = git(root, &["merge-base", "HEAD", &base])?.trim().to_owned();
@@ -284,7 +301,101 @@ mod tests {
         assert!(plan(&[ch("crates/ui-egui/src/menus.rs")], &pkgs(), "b".into()).toasts);
         assert!(plan(&[ch("apps/web/src/web.rs")], &pkgs(), "b".into()).toasts);
         assert!(plan(&[ch("Cargo.lock")], &pkgs(), "b".into()).toasts, "a workspace-wide change checks everything");
+        assert!(plan(&[ch("xtask/src/threads.rs")], &pkgs(), "b".into()).toasts, "the thread list check follows its own code");
         assert!(!plan(&[ch("docs/gaps.md")], &pkgs(), "b".into()).toasts);
+    }
+
+    /// A throwaway directory removed on drop, so a failed assertion leaves nothing behind.
+    struct TempRepo(std::path::PathBuf);
+
+    impl std::ops::Deref for TempRepo {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Run git in `root` with a throwaway identity and no signing; the output, or a panic naming the failure.
+    fn test_git(root: &Path, args: &[&str]) -> String {
+        git(root, &[&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"], args].concat()).unwrap()
+    }
+
+    /// A throwaway repo whose `origin/staging` is ahead of `origin/main`; `HEAD` is a branch cut from `staging`.
+    fn repo_with_staging_ahead(name: &str) -> TempRepo {
+        let root = std::env::temp_dir().join(format!("xtask-quick-base-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let g = |args: &[&str]| test_git(&root, args);
+        let commit = |file: &str| {
+            std::fs::write(root.join(file), file).unwrap();
+            g(&["add", file]);
+            g(&["commit", "-q", "-m", file]);
+        };
+        g(&["init", "-q", "-b", "main"]);
+        commit("base.txt");
+        g(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        commit("staging-only.txt");
+        g(&["update-ref", "refs/remotes/origin/staging", "HEAD"]);
+        g(&["switch", "-q", "-c", "feature"]);
+        commit("mine.txt");
+        TempRepo(root)
+    }
+
+    #[test]
+    fn the_default_base_is_staging_so_a_branch_lists_only_its_own_files() {
+        let root = repo_with_staging_ahead("default");
+        let (base, files) = changed_files(&root, None).unwrap();
+        assert!(base.starts_with("origin/staging "), "the summary names the base used: {base}");
+        let paths: Vec<&str> = files.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["mine.txt"], "a branch cut from staging lists only its own change");
+        // --base still overrides
+        let (base, files) = changed_files(&root, Some("origin/main")).unwrap();
+        assert!(base.starts_with("origin/main "));
+        assert_eq!(files.len(), 2, "against main the staging-only file shows too");
+    }
+
+    #[test]
+    fn the_default_base_falls_back_and_errors_without_panicking() {
+        let root = repo_with_staging_ahead("fallback");
+        git(&root, &["update-ref", "-d", "refs/remotes/origin/staging"]).unwrap();
+        let (base, _) = changed_files(&root, None).unwrap();
+        assert!(base.starts_with("origin/main "), "without origin/staging it uses origin/main: {base}");
+        git(&root, &["update-ref", "-d", "refs/remotes/origin/main"]).unwrap();
+        let (base, _) = changed_files(&root, None).unwrap();
+        assert!(base.starts_with("main "), "then main: {base}");
+        git(&root, &["switch", "-q", "-c", "other", "HEAD~2"]).unwrap();
+        git(&root, &["branch", "-q", "-D", "main", "feature"]).unwrap();
+        let err = changed_files(&root, None).unwrap_err();
+        assert!(err.contains("origin/staging") && err.contains("origin/main") && err.contains("--base REF"), "{err}");
+    }
+
+    #[test]
+    fn a_branch_cut_from_main_never_drops_its_own_files() {
+        let root = repo_with_staging_ahead("frommain");
+        let g = |args: &[&str]| test_git(&root, args);
+        // main moves on past staging's fork point, in a file the branch will also edit
+        g(&["switch", "-q", "-c", "main-moves", "origin/main"]);
+        std::fs::write(root.join("shared.txt"), "main").unwrap();
+        g(&["add", "shared.txt"]);
+        g(&["commit", "-q", "-m", "main change"]);
+        g(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // a fix branch cut from that main
+        g(&["switch", "-q", "-c", "fix"]);
+        std::fs::write(root.join("shared.txt"), "fix").unwrap();
+        std::fs::write(root.join("fix.txt"), "x").unwrap();
+        g(&["add", "shared.txt", "fix.txt"]);
+        g(&["commit", "-q", "-m", "fix"]);
+        let (_, files) = changed_files(&root, None).unwrap();
+        let paths: Vec<&str> = files.iter().map(|c| c.path.as_str()).collect();
+        for own in ["fix.txt", "shared.txt"] {
+            assert!(paths.contains(&own), "its own change {own} is listed: {paths:?}");
+        }
     }
 
     #[test]
@@ -319,6 +430,21 @@ mod tests {
             for path in ["Cargo.toml", "Cargo.lock"] {
                 let p = plan(&[ch(path)], &pkgs(), "b".into());
                 assert!(!p.stamp && p.workspace_wide, "{path} is not read by the stamp build");
+            }
+        }
+        // the workspaces under sdk/ are tested when a file under them, the toolchain or the cargo config changed
+        {
+            for path in
+                ["sdk/plugin/src/lib.rs", "sdk/examples/job-tools/Cargo.toml", "sdk/stamp/src/lib.rs", "rust-toolchain.toml", ".cargo/config.toml"]
+            {
+                assert!(plan(&[ch(path)], &pkgs(), "b".into()).sdk, "{path}");
+            }
+            for path in ["crates/raw/src/lib.rs", "sdk-notes.md", "Cargo.lock"] {
+                assert!(!plan(&[ch(path)], &pkgs(), "b".into()).sdk, "{path}");
+            }
+            // lcc-plugins' tests build the examples against the SDK
+            for path in ["sdk/plugin/src/lib.rs", "sdk/examples/job-tools/src/lib.rs"] {
+                assert!(plan(&[ch(path)], &pkgs(), "b".into()).packages.contains("lcc-plugins"), "{path}");
             }
         }
         // workspace files heif and parity triggers

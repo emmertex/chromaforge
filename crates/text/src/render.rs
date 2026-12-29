@@ -10,7 +10,25 @@ use crate::style::{AntiAlias, Color};
 
 pub const FAUX_ITALIC_DEG: f32 = 12.0;
 pub const FAUX_BOLD_RADIUS: f32 = 0.018;
+/// Longest side [`ink_rect`] reports; wider ink is not a rectangle worth drawing (the sum of two such
+/// sides still fits `i32` arithmetic and `usize` on 32-bit targets).
 const MAX_PIXELS: u64 = 256 * 1024 * 1024;
+
+/// Working memory per rasterized pixel: the f32 RGBA accumulator (16 B) plus one f32 coverage plane (4 B).
+pub const BYTES_PER_PIXEL: u64 = 20;
+/// Most working memory [`rasterize`] takes for one text box (about 1 GiB; 256 MiB where `usize` is 32 bits).
+/// Callers that only need part of a huge box use [`rasterize_clipped`].
+pub const MAX_RASTER_BYTES: u64 = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 256 << 20 };
+
+/// Why [`rasterize`] drew nothing for text that has ink. A closed vocabulary: callers branch on it
+/// (warn, clip and retry) instead of mistaking the refusal for empty text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The ink rectangle needs more than [`MAX_RASTER_BYTES`] of working memory.
+    TooLarge,
+    /// The allocator refused the buffer.
+    OutOfMemory,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rendered {
@@ -19,6 +37,8 @@ pub struct Rendered {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<f32>,
+    /// `Some` when the text has ink but was not drawn (nothing in `rgba`); `None` for drawn text and for empty text.
+    pub refused: Option<Refusal>,
 }
 
 impl Rendered {
@@ -82,7 +102,9 @@ pub fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> 
     }
 }
 
-fn rect_from_bounds([x0, y0, x1, y1]: [f64; 4]) -> Option<[i32; 4]> {
+/// The integer pixel rectangle around `bounds` (one pixel of margin), clamped to `i32`; `None` when
+/// it is empty or not finite.
+fn clamped_rect([x0, y0, x1, y1]: [f64; 4]) -> Option<[i32; 4]> {
     if ![x0, y0, x1, y1].into_iter().all(f64::is_finite) {
         return None;
     }
@@ -94,25 +116,70 @@ fn rect_from_bounds([x0, y0, x1, y1]: [f64; 4]) -> Option<[i32; 4]> {
         (x1.ceil() + 1.0).clamp(min, max),
         (y1.ceil() + 1.0).clamp(min, max),
     );
-    if x1 <= x0 || y1 <= y0 || x1 - x0 > MAX_PIXELS as f64 || y1 - y0 > MAX_PIXELS as f64 {
+    if x1 <= x0 || y1 <= y0 {
         return None;
     }
     Some([x0 as i32, y0 as i32, x1 as i32, y1 as i32])
 }
 
-pub fn ink_rect(layout: &TextLayout, transform: &Xform) -> Option<[i32; 4]> {
-    let mut b = Bounds::default();
-    draw(layout, transform, &mut b, None);
-    b.rect.and_then(rect_from_bounds)
+/// [`clamped_rect`] limited to sides of at most [`MAX_PIXELS`].
+fn rect_from_bounds(bounds: [f64; 4]) -> Option<[i32; 4]> {
+    clamped_rect(bounds)
+        .filter(|&[x0, y0, x1, y1]| i64::from(x1) - i64::from(x0) <= MAX_PIXELS as i64 && i64::from(y1) - i64::from(y0) <= MAX_PIXELS as i64)
 }
 
+fn ink_bounds(layout: &TextLayout, transform: &Xform) -> Option<[f64; 4]> {
+    let mut b = Bounds::default();
+    draw(layout, transform, &mut b, None);
+    b.rect
+}
+
+pub fn ink_rect(layout: &TextLayout, transform: &Xform) -> Option<[i32; 4]> {
+    ink_bounds(layout, transform).and_then(rect_from_bounds)
+}
+
+/// Whether a `width` x `height` raster fits [`MAX_RASTER_BYTES`] (checked arithmetic, no overflow).
+fn raster_fits(width: u64, height: u64) -> bool {
+    width.checked_mul(height).and_then(|p| p.checked_mul(BYTES_PER_PIXEL)).is_some_and(|bytes| bytes <= MAX_RASTER_BYTES)
+}
+
+/// The overlap of two `[x0, y0, x1, y1]` rectangles, `None` when they do not overlap.
+fn intersect([ax0, ay0, ax1, ay1]: [i32; 4], [bx0, by0, bx1, by1]: [i32; 4]) -> Option<[i32; 4]> {
+    let r = [ax0.max(bx0), ay0.max(by0), ax1.min(bx1), ay1.min(by1)];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+fn refused(why: Refusal) -> Rendered {
+    Rendered { refused: Some(why), ..Rendered::default() }
+}
+
+/// Rasterize all of the layout's ink. Text whose ink rectangle needs more than [`MAX_RASTER_BYTES`] is
+/// not drawn and comes back with [`Rendered::refused`] set; use [`rasterize_clipped`] when only part
+/// of the box (the visible part) is wanted.
 pub fn rasterize(layout: &TextLayout, transform: &Xform, antialias: AntiAlias) -> Rendered {
-    let Some([x0, y0, x1, y1]) = ink_rect(layout, transform) else { return Rendered::default() };
-    let (w, h) = ((i64::from(x1) - i64::from(x0)) as usize, (i64::from(y1) - i64::from(y0)) as usize);
-    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
-        return Rendered::default();
+    rasterize_clipped(layout, transform, antialias, None)
+}
+
+/// [`rasterize`] restricted to `clip` (`[x0, y0, x1, y1]` in output pixels): only the overlap of the
+/// ink with `clip` is allocated and drawn, with the same coverage the unclipped raster has there.
+pub fn rasterize_clipped(layout: &TextLayout, transform: &Xform, antialias: AntiAlias, clip: Option<[i32; 4]>) -> Rendered {
+    let Some(ink) = ink_bounds(layout, transform).and_then(clamped_rect) else { return Rendered::default() };
+    let rect = match clip {
+        Some(c) => intersect(ink, c),
+        None => Some(ink),
+    };
+    let Some([x0, y0, x1, y1]) = rect else { return Rendered::default() };
+    let (w64, h64) = ((i64::from(x1) - i64::from(x0)) as u64, (i64::from(y1) - i64::from(y0)) as u64);
+    if !raster_fits(w64, h64) {
+        return refused(Refusal::TooLarge);
     }
-    let mut acc = vec![0.0f32; w * h * 4];
+    let (Ok(w), Ok(h)) = (usize::try_from(w64), usize::try_from(h64)) else { return refused(Refusal::TooLarge) };
+    let Some(len) = w.checked_mul(h).and_then(|p| p.checked_mul(4)) else { return refused(Refusal::TooLarge) };
+    let mut acc: Vec<f32> = Vec::new();
+    if acc.try_reserve_exact(len).is_err() {
+        return refused(Refusal::OutOfMemory);
+    }
+    acc.resize(len, 0.0);
     let xf = Xform([1.0, 0.0, 0.0, 1.0, -f64::from(x0), -f64::from(y0)]).mul(transform);
     let mut colors: Vec<Color> = Vec::new();
     for st in &layout.styles {
@@ -121,7 +188,7 @@ pub fn rasterize(layout: &TextLayout, transform: &Xform, antialias: AntiAlias) -
         }
     }
     for c in &colors {
-        let mut cov = Coverage::new(w, h);
+        let Some(mut cov) = Coverage::try_new(w, h) else { return refused(Refusal::OutOfMemory) };
         draw(layout, &xf, &mut cov, Some(c));
         let cov = cov.finish();
         let comps = [c.r, c.g, c.b];
@@ -149,7 +216,7 @@ pub fn rasterize(layout: &TextLayout, transform: &Xform, antialias: AntiAlias) -
             }
         }
     }
-    Rendered { x0, y0, width: w, height: h, rgba: acc }
+    Rendered { x0, y0, width: w, height: h, rgba: acc, refused: None }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,7 +287,7 @@ pub fn outlines(layout: &TextLayout, transform: &Xform) -> Vec<Vec<PathEl>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PIXELS, rect_from_bounds};
+    use super::{BYTES_PER_PIXEL, MAX_PIXELS, MAX_RASTER_BYTES, clamped_rect, intersect, raster_fits, rect_from_bounds};
 
     #[test]
     fn bounds_are_clipped_without_overflow_and_oversized_rectangles_rejected() {
@@ -236,5 +303,41 @@ mod tests {
         for (bounds, expected) in cases {
             assert_eq!(rect_from_bounds(bounds), expected, "bounds: {bounds:?}");
         }
+    }
+
+    /// The side limit is inclusive: the margin adds two pixels, so bounds `MAX_PIXELS - 2` wide give a
+    /// rectangle exactly `MAX_PIXELS` wide (kept), one more pixel is refused. Same on both axes.
+    #[test]
+    fn side_limit_is_inclusive_on_both_axes() {
+        let side = MAX_PIXELS as f64;
+        assert_eq!(rect_from_bounds([0.0, 0.0, side - 2.0, 8.0]), Some([-1, -1, MAX_PIXELS as i32 - 1, 9]));
+        assert_eq!(rect_from_bounds([0.0, 0.0, side - 1.0, 8.0]), None);
+        assert_eq!(rect_from_bounds([0.0, 0.0, 8.0, side - 2.0]), Some([-1, -1, 9, MAX_PIXELS as i32 - 1]));
+        assert_eq!(rect_from_bounds([0.0, 0.0, 8.0, side - 1.0]), None);
+        // the unlimited form keeps what the limited one refuses
+        assert!(clamped_rect([0.0, 0.0, side - 1.0, 8.0]).is_some());
+        assert_eq!(clamped_rect([f64::NAN, 0.0, 1.0, 1.0]), None);
+        assert_eq!(clamped_rect([2.0, 0.0, 2.0, 5.0]).map(|r| r[2] - r[0]), Some(2), "a zero-width box still gets the margin");
+    }
+
+    /// The memory budget is on bytes (area times `BYTES_PER_PIXEL`), inclusive at the limit.
+    #[test]
+    fn raster_budget_is_pinned_at_and_around_the_limit() {
+        let fit = MAX_RASTER_BYTES / BYTES_PER_PIXEL;
+        assert!(raster_fits(fit, 1));
+        assert!(!raster_fits(fit + 1, 1));
+        assert!(raster_fits(1, fit) && !raster_fits(1, fit + 1));
+        assert!(!raster_fits(u64::MAX, u64::MAX) && !raster_fits(u64::MAX, 2), "no overflow wrap to a small number");
+        assert!(raster_fits(0, 5));
+        // a side that passes the 256 Mi side limit still cannot be a raster
+        assert!(!raster_fits(MAX_PIXELS, MAX_PIXELS));
+    }
+
+    #[test]
+    fn intersect_keeps_the_overlap_and_rejects_touching_rectangles() {
+        assert_eq!(intersect([0, 0, 10, 10], [5, 6, 20, 8]), Some([5, 6, 10, 8]));
+        assert_eq!(intersect([0, 0, 10, 10], [10, 0, 20, 10]), None, "sharing only an edge is empty");
+        assert_eq!(intersect([0, 0, 10, 10], [9, 9, 20, 20]), Some([9, 9, 10, 10]));
+        assert_eq!(intersect([0, 0, 10, 10], [-5, -5, -1, -1]), None);
     }
 }

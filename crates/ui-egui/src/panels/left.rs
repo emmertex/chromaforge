@@ -1,19 +1,16 @@
-//! The left panel: the module's Classic column (Library's and Develop's, `classic_left.rs`), or
-//! upstream's "My Photos" sidebar (library sources, albums tree, date groups), which Develop keeps
-//! as one of its panels.
+//! The left panel: the module's Classic column (Library's and Develop's, `classic_left.rs`), and the
+//! rows, trees and menus of the library sources it shows.
 
 use crate::json_ext::JsonExt as _;
-use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
-use lcc_catalog::{Album, AlbumId, FolderNode, KeywordNode};
+use lcc_catalog::{Album, AlbumId, FolderNode};
 use lcc_engine::LibrarySource;
 use serde_json::json;
 
 use crate::LccApp;
 use crate::icons::{Icon, paint};
-use crate::sidebar::SidebarSection;
 use crate::theme::Tokens;
-use crate::widgets::{icon_button, register};
+use crate::widgets::register;
 
 /// Library's and Develop's Classic left columns (fork-owned).
 #[path = "classic_left.rs"]
@@ -48,6 +45,41 @@ fn note_width(ui: &egui::Ui, w: f32) {
     });
 }
 
+/// Sidebar rows drawn in a column that is not the Library's or Develop's sidebar (the Import tab's
+/// sources): they end at `column`'s right edge and take the indent step its own width gives, not
+/// what a sidebar left behind. What the sidebars keep is put back afterwards.
+pub(crate) fn in_own_column(ui: &mut egui::Ui, column: egui::Rect, rows: impl FnOnce(&mut egui::Ui)) {
+    let kept = ["left-visible-right", "left-indent-step", "left-content-width-next", "left-deepest-indent-next"].map(egui::Id::new);
+    let [right, step, content, deepest] = kept;
+    let before = ui.data(|d| kept.map(|id| d.get_temp::<f32>(id)));
+    // this column's own step, worked out last frame
+    let own = egui::Id::new("own-column-indent-step");
+    let now = ui.data(|d| d.get_temp::<f32>(own)).unwrap_or(INDENT_STEP);
+    ui.data_mut(|d| {
+        d.insert_temp(right, column.right());
+        d.insert_temp(step, now);
+        d.insert_temp(content, 0.0f32);
+        d.insert_temp(deepest, 0.0f32);
+    });
+    rows(ui);
+    let (wide, deep) = ui.data(|d| (d.get_temp::<f32>(content).unwrap_or(0.0), d.get_temp::<f32>(deepest).unwrap_or(0.0)));
+    let next = classic::narrowed_step(column.width(), deep, wide, now, dense_scale(ui.ctx()));
+    if next != now {
+        ui.data_mut(|d| d.insert_temp(own, next));
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| {
+        for (id, value) in kept.into_iter().zip(before) {
+            match value {
+                Some(v) => {
+                    d.insert_temp(id, v);
+                }
+                None => d.remove::<f32>(id),
+            }
+        }
+    });
+}
+
 /// One level of a sidebar tree when the panel has room: callers pass `indent` in these steps.
 pub(crate) const INDENT_STEP: f32 = 16.0;
 
@@ -69,7 +101,43 @@ pub(crate) fn indent_step(ctx: &egui::Context) -> f32 {
 
 /// How far right a row at `indent` (in [`INDENT_STEP`]s) is drawn this frame.
 fn indent_x(ctx: &egui::Context, indent: f32) -> f32 {
-    indent / INDENT_STEP * indent_step(ctx)
+    indent / INDENT_STEP * indent_step(ctx) * dense_scale(ctx)
+}
+
+/// How much of Classic's indent a level takes in the new look: its one gutter (12) instead of 16.
+pub(crate) fn dense_scale(ctx: &egui::Context) -> f32 {
+    if crate::look::active(ctx) { crate::look::style_ctx(ctx).grid.gutter / INDENT_STEP } else { 1.0 }
+}
+
+/// The sizes a sidebar row is drawn with: Classic's, or the new look's (the kit's 20 px row, 10.5 text,
+/// the chevron, icon, name and count on the kit's columns).
+#[derive(Clone, Copy)]
+struct RowLook {
+    height: f32,
+    /// From the row's left edge (before the indent) to its name.
+    name_x: f32,
+    /// From the row's right edge to the end of its count.
+    end_x: f32,
+    name_font: f32,
+    count_font: f32,
+    dense: Option<&'static crate::look::Style>,
+}
+
+fn row_look(ui: &egui::Ui) -> RowLook {
+    match crate::look::dense(ui) {
+        Some(s) => {
+            let g = &s.grid;
+            RowLook {
+                height: g.list_row,
+                name_x: g.margin + g.tick + g.step + g.tick + g.step + 2.0 * g.line,
+                end_x: g.margin,
+                name_font: s.text.body,
+                count_font: s.text.body,
+                dense: Some(s),
+            }
+        }
+        None => RowLook { height: ROW_HEIGHT, name_x: 42.0, end_x: 18.0, name_font: 13.5, count_font: 12.5, dense: None },
+    }
 }
 
 /// [`indent_x`] for a row being laid out, which also notes how deep the tree goes, for next
@@ -141,8 +209,9 @@ fn row_sensed(
     let one_line = lcc_catalog::keywords::one_line(label);
     let label: &str = &one_line;
     let t = Tokens::get(ui.ctx());
+    let look = row_look(ui);
     let indent = drawn_indent(ui, indent);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), look.height), sense);
     if scroll_asked(ui, id) {
         ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
     }
@@ -158,6 +227,9 @@ fn row_sensed(
     // the panel's edge, not at the end of the (wider) content
     let visible_right: f32 = ui.data(|d| d.get_temp(egui::Id::new("left-visible-right"))).unwrap_or(f32::MAX);
     let edge = r.right().min(visible_right);
+    if let Some(s) = look.dense {
+        return dense_row(app, ui, s, &look, resp, r, edge, id, icon, label, count, selected, indent, mark);
+    }
     let inner = Rect::from_min_max(r.min + vec2(8.0, 0.0), pos2((r.right() - 8.0).min(edge - 8.0).max(r.left() + 8.0), r.bottom()));
     if selected {
         ui.painter().rect_filled(inner, 4.0, t.canvas);
@@ -192,7 +264,7 @@ fn row_sensed(
     let label_rect = ui.painter().text(pos2(label_left, r.center().y), Align2::LEFT_CENTER, &shown, font.clone(), color);
     register(ui.ctx(), format!("label:{id}"), label_rect);
     let resp = if shown != label { resp.on_hover_text(label) } else { resp };
-    note_width(ui, row_need(indent, full_w, mark_w, count_galley.as_ref().map(|g| g.size().x)));
+    note_width(ui, row_need(&look, indent, full_w, mark_w, count_galley.as_ref().map(|g| g.size().x)));
     if let Some(galley) = count_galley {
         let rect = Rect::from_min_size(pos2(edge - 18.0 - galley.size().x, r.center().y - galley.size().y / 2.0), galley.size());
         register(ui.ctx(), format!("count:{id}"), rect);
@@ -201,13 +273,102 @@ fn row_sensed(
     resp
 }
 
+/// [`row_sensed`] in the new look: the kit's row (20 px, no rounded bar, 10.5 text). The chevron column
+/// is kept free on every row, so names of all rows start in one column; what is selected, hovered or
+/// pressed takes the kit's row greys; a count stands at the right margin; a long name is cut with an
+/// ellipsis (the full name on hover) and never runs under the count or the label dot.
+#[allow(clippy::too_many_arguments)]
+fn dense_row(
+    app: &LccApp,
+    ui: &mut egui::Ui,
+    s: &'static crate::look::Style,
+    look: &RowLook,
+    resp: egui::Response,
+    r: Rect,
+    edge: f32,
+    id: &str,
+    icon: Icon,
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    indent: f32,
+    mark: Option<egui::Color32>,
+) -> egui::Response {
+    use crate::look::Draw;
+    let g = &s.grid;
+    let d = Draw::of(ui);
+    let [hover, pressed, chosen] = s.row;
+    let bar =
+        Rect::from_min_max(pos2(r.left() + g.step + g.line, r.top()), pos2((edge - g.step - g.line).max(r.left() + g.step + g.line), r.bottom()));
+    let fill = if selected {
+        chosen
+    } else if resp.is_pointer_button_down_on() {
+        pressed
+    } else if resp.hovered() {
+        hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        d.block(bar, fill);
+    }
+    if selected {
+        register(ui.ctx(), format!("highlight:{id}"), bar);
+    }
+    let y = r.center().y;
+    // a By Date row has no icon: its name takes the icon's place
+    let iconless = id.starts_with("date:");
+    let icon_w = g.tick + g.step + 2.0 * g.line;
+    let name_x = if iconless { look.name_x - icon_w } else { look.name_x };
+    if !iconless {
+        let icon_x = r.left() + look.name_x + indent - icon_w;
+        d.icon(pos2(icon_x + g.tick / 2.0, y), g.tick, icon, if selected { s.ink } else { s.icon });
+    }
+    let ink = s.ink;
+    // a count of nothing is there, but fainter: the rows that hold photos stand out
+    let count_ink = |n: usize| {
+        if n == 0 {
+            s.ink_off
+        } else if selected {
+            s.ink
+        } else {
+            s.ink_dim
+        }
+    };
+    let count_text = count.filter(|_| app.ui.show_counts).map(|n| (n, n.to_string()));
+    let count_w =
+        count_text.as_ref().map_or(0.0, |(_, t)| ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(look.count_font), ink).size().x);
+    let right = edge - look.end_x;
+    if let Some((n, text)) = &count_text {
+        let room = Rect::from_min_max(pos2(right - count_w - 2.0, r.top()), pos2(right, r.bottom()));
+        let placed = d.text(room, egui::Align::Max, y, crate::look::parts::Text { color: count_ink(*n), ..d.body() }, text);
+        register(ui.ctx(), format!("count:{id}"), placed.rect);
+    }
+    // a label's dot sits just before the count
+    let mut name_right = right - if count_w > 0.0 { count_w + g.pad } else { 0.0 };
+    if let Some(c) = mark {
+        let dot = Rect::from_center_size(pos2(name_right - 3.0, y), vec2(6.0, 6.0));
+        ui.painter().circle_filled(dot.center(), 3.0, c);
+        register(ui.ctx(), format!("labelMark:{id}"), dot);
+        name_right -= 6.0 + g.pad;
+    }
+    let name_left = r.left() + name_x + indent;
+    let room = Rect::from_min_max(pos2(name_left, r.top()), pos2(name_right.max(name_left), r.bottom()));
+    let placed = d.text(room, egui::Align::Min, y, crate::look::parts::Text { color: ink, ..d.body() }, label);
+    register(ui.ctx(), format!("label:{id}"), placed.rect);
+    let full_w = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(look.name_font), ink).size().x;
+    note_width(ui, row_need(look, indent, full_w, if mark.is_some() { g.pad + 6.0 } else { 0.0 }, count_text.as_ref().map(|_| count_w)));
+    if placed.elided { resp.on_hover_text(label) } else { resp }
+}
+
 /// Whether the row `id` about to be drawn is out of sight: then it only takes its room, is listed
 /// for the control channel and asks for its width (so the content does not widen and narrow as
 /// rows scroll by), and the caller skips it. A library can have thousands of keywords or folders,
 /// and drawing them all every frame slows the whole app down (issue #1011). A row the sidebar is
 /// asked to scroll to is drawn. `label`, `count` and `mark` as for [`row_sensed`].
 fn out_of_sight(app: &LccApp, ui: &mut egui::Ui, id: &str, label: &str, count: Option<usize>, indent: f32, mark: bool) -> bool {
-    let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
+    let look = row_look(ui);
+    let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), look.height));
     if ui.is_rect_visible(r) || scroll_asked(ui, id) {
         return false;
     }
@@ -216,9 +377,11 @@ fn out_of_sight(app: &LccApp, ui: &mut egui::Ui, id: &str, label: &str, count: O
     let indent = drawn_indent(ui, indent);
     let t = Tokens::get(ui.ctx());
     let painter = ui.painter();
-    let name_w = painter.layout_no_wrap(label.to_string(), t.font(13.5), t.text_label).size().x;
-    let count_w = count.filter(|_| app.ui.show_counts).map(|n| painter.layout_no_wrap(n.to_string(), t.font(12.5), t.text_dim).size().x);
-    note_width(ui, row_need(indent, name_w, if mark { MARK_W } else { 0.0 }, count_w));
+    let name_w = painter.layout_no_wrap(label.to_string(), egui::FontId::proportional(look.name_font), t.text_label).size().x;
+    let count_w = count
+        .filter(|_| app.ui.show_counts)
+        .map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(look.count_font), t.text_dim).size().x);
+    note_width(ui, row_need(&look, indent, name_w, if mark { MARK_W } else { 0.0 }, count_w));
     true
 }
 
@@ -230,8 +393,8 @@ fn scroll_asked(ui: &egui::Ui, id: &str) -> bool {
 /// How wide a row needs to be, from its indent, name, colour dot and count widths. It asks for
 /// room for its name up to a share of a panel, so one very long name does not make everything
 /// scroll: depth does that.
-fn row_need(indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 {
-    42.0 + indent + name_w.min(MAX_NAME_NEED) + 18.0 + mark_w + count_w.map_or(0.0, |w| w + 16.0)
+fn row_need(look: &RowLook, indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 {
+    look.name_x + indent + name_w.min(MAX_NAME_NEED) + look.end_x + mark_w + count_w.map_or(0.0, |w| w + 16.0)
 }
 
 /// The disclosure chevron at the left of a tree row (`indent` is the row's): right-pointing
@@ -239,6 +402,17 @@ fn row_need(indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 
 /// its response: the caller flips the open state on `clicked()`.
 fn disclosure_chevron(ui: &mut egui::Ui, row: &egui::Response, indent: f32, open: bool, id: egui::Id, widget: String) -> egui::Response {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the kit's chevron column: at the margin, one gutter further in for each level
+        let g = &s.grid;
+        let c = pos2(row.rect.left() + g.margin + g.tick / 2.0 + indent_x(ui.ctx(), indent), row.rect.center().y);
+        let hit = Rect::from_center_size(c, vec2(g.list_row, row.rect.height()));
+        let tr = ui.interact(hit, id, Sense::click());
+        register(ui.ctx(), widget, hit);
+        let col = if tr.hovered() || row.hovered() { s.ink } else { s.icon };
+        crate::look::Draw::of(ui).icon(c, g.tick, if open { Icon::ChevronDown } else { Icon::ChevronRight }, col);
+        return tr;
+    }
     let c = pos2(row.rect.left() + 10.0 + indent_x(ui.ctx(), indent), row.rect.center().y);
     let tri = Rect::from_center_size(c, vec2(16.0, 16.0));
     let tr = ui.interact(tri, id, Sense::click());
@@ -354,380 +528,22 @@ fn tree_toggle(
     tri
 }
 
-/// Space above a section's header.
-const SECTION_GAP: f32 = 10.0;
-/// Height of a section's header.
-const SECTION_HEADER: f32 = 34.0;
-
-/// One sidebar section: the gap above it, its header, and (while it is open) the rows `body`
-/// draws. Every section goes through here, so they all fold, space and announce themselves alike.
-/// `rows`: how many rows the section lists at its top level (a folded header says so).
-fn section(
-    app: &mut LccApp,
-    ui: &mut egui::Ui,
-    section: SidebarSection,
-    rows: usize,
-    body: impl FnOnce(&mut LccApp, &mut egui::Ui),
-) -> PlacedSection {
-    ui.add_space(SECTION_GAP);
-    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_HEADER), Sense::hover());
-    // a hairline in the gap above tells the sections apart
-    let t = Tokens::get(ui.ctx());
-    let edge = visible_right(ui).min(header.right());
-    let y = header.top() - SECTION_GAP / 2.0;
-    ui.painter().hline(header.left() + 18.0..=(edge - 18.0).max(header.left() + 18.0), y, egui::Stroke::new(1.0, t.divider));
-    let show = egui::Id::new("left-show-section");
-    if let Some((asked, frame)) = ui.data(|d| d.get_temp::<(SidebarSection, u64)>(show))
-        && asked == section
-    {
-        ui.data_mut(|d| d.remove::<(SidebarSection, u64)>(show));
-        // asked for by the frame before (a request the section was not drawn for is forgotten),
-        // and up or down only: the sidebar stays where it was scrolled sideways
-        if ui.ctx().cumulative_frame_nr().saturating_sub(frame) <= 2 {
-            let view_top: f32 = ui.data(|d| d.get_temp(egui::Id::new("left-view-top"))).unwrap_or(header.top());
-            let delta = vec2(0.0, view_top - header.top());
-            ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
-        }
-    }
-    let open = section_header(app, ui, section, header, rows, false).open;
-    if open {
-        let rows_from = ui.cursor().top();
-        body(app, ui);
-        if ui.cursor().top() <= rows_from {
-            empty_hint(ui, section);
-        }
-    }
-    PlacedSection { section, top: header.top(), bottom: ui.cursor().top(), open, rows }
-}
-
-/// Where what the panel shows of the sidebar's content ends (screen x): the content is wider
-/// than the panel while the sidebar scrolls sideways.
-fn visible_right(ui: &egui::Ui) -> f32 {
+/// Where what the panel shows of the column's content ends (screen x): the content is wider
+/// than the panel while the column scrolls sideways.
+pub(crate) fn visible_right(ui: &egui::Ui) -> f32 {
     ui.data(|d| d.get_temp(egui::Id::new("left-visible-right"))).unwrap_or(f32::MAX)
 }
 
-/// The header of the open section whose own header has scrolled out of sight stays at the top of
-/// the sidebar (widget `sidebarSectionPinned:<id>`), so it is always clear which section the rows
-/// belong to, and the section can be folded, moved or hidden from anywhere in a long list. The
-/// next section's header pushes it out as it arrives. `view_top`: where the visible part starts.
-fn pinned_header(app: &mut LccApp, ui: &mut egui::Ui, placed: &[PlacedSection], view_top: f32) {
-    let pinned = placed.iter().find(|p| p.open && p.top < view_top && p.bottom > view_top);
-    let rect = pinned.map(|p| {
-        let top = view_top.min(p.bottom - SECTION_HEADER);
-        Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + SECTION_HEADER)
-    });
-    // rows ask where it is (next frame: they are laid out before it)
-    ui.data_mut(|d| d.insert_temp(egui::Id::new("left-pinned-rect"), rect));
-    let (Some(p), Some(r)) = (pinned, rect) else { return };
+/// What Folders says in place of its rows while it has none (widget `sidebarEmpty:folders`).
+fn folders_empty_hint(ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let view = ui.clip_rect();
-    // over the rows scrolling beneath it
-    ui.painter().rect_filled(Rect::from_x_y_ranges(view.x_range(), r.y_range()), 0.0, t.chrome);
-    ui.painter().hline(view.x_range(), r.bottom(), egui::Stroke::new(1.0, t.divider));
-    if section_header(app, ui, p.section, r, p.rows, true).toggled {
-        // folded from here: its own header comes into view, not whatever was below the section
-        // (next frame, when the section is laid out folded: see `section`)
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|d| d.insert_temp(egui::Id::new("left-show-section"), (p.section, frame)));
-        ui.ctx().request_repaint();
-    }
-}
-
-/// What an open section with nothing to list says in place of its rows (widget
-/// `sidebarEmpty:<id>`), so the section stays where it is instead of disappearing.
-fn empty_hint(ui: &mut egui::Ui, section: SidebarSection) {
-    let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
-    register(ui.ctx(), format!("sidebarEmpty:{}", section.id()), r);
-    let text = crate::i18n::tr(section.empty_hint());
-    let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
-    note_width(ui, 42.0 + galley.size().x + 18.0);
-    ui.painter().galley(pos2(r.left() + 42.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
-}
-
-/// Where a section was laid out this frame (screen y): from its header's top to the end of its rows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PlacedSection {
-    pub section: SidebarSection,
-    pub top: f32,
-    pub bottom: f32,
-    /// Not folded: its rows (or its note that there are none) are drawn.
-    pub open: bool,
-    /// How many rows it lists at its top level.
-    pub rows: usize,
-}
-
-/// What a section's header says happened to it this frame.
-struct HeaderOutcome {
-    open: bool,
-    /// A click folded or unfolded the section.
-    toggled: bool,
-}
-
-/// Where a section dragged to `y` would go among the sections drawn: above the first one whose
-/// middle is below `y` (`Some`), or after them all (`None`).
-pub(crate) fn section_drop_before(placed: &[PlacedSection], y: f32) -> Option<SidebarSection> {
-    placed.iter().find(|p| y < (p.top + p.bottom) / 2.0).map(|p| p.section)
-}
-
-/// While a section is dragged by its header: a line shows where it would go, releasing over the
-/// sidebar moves it there (`view.sidebarMoveSection`), releasing elsewhere or Esc leaves it.
-fn section_drag(app: &mut LccApp, ui: &mut egui::Ui, placed: &[PlacedSection]) {
-    let Some(dragged) = app.ui.dragging_section else { return };
-    let (released, pos, esc) = ui.input(|i| (i.pointer.primary_released(), i.pointer.latest_pos(), i.key_pressed(egui::Key::Escape)));
-    if esc {
-        // the drag's Esc, not also a dialog's or a view's
-        crate::widgets::take_escape(ui.ctx());
-        app.ui.dragging_section = None;
-        return;
-    }
-    let view = ui.clip_rect();
-    let Some(pos) = pos.filter(|p| view.contains(*p)) else {
-        if released {
-            app.ui.dragging_section = None;
-        }
-        return;
-    };
-    let before = section_drop_before(placed, pos.y);
-    if released {
-        app.ui.dragging_section = None;
-        let before = before.map_or(serde_json::Value::Null, |b| json!(b.id()));
-        if let Err(e) = app.run("view.sidebarMoveSection", json!({"section": dragged.id(), "before": before})) {
-            app.toast_error(ui.ctx(), e);
-        }
-        return;
-    }
-    // the line: in the gap above the section it would go before, or below the last one
-    let y = match before {
-        Some(b) => placed.iter().find(|p| p.section == b).map(|p| p.top - SECTION_GAP / 2.0),
-        None => placed.last().map(|p| p.bottom + SECTION_GAP / 2.0),
-    };
-    if let Some(y) = y {
-        let t = Tokens::get(ui.ctx());
-        let line = Rect::from_min_max(pos2(view.left() + 8.0, y - 1.0), pos2(visible_right(ui).min(view.right()) - 8.0, y + 1.0));
-        ui.painter().rect_filled(line, 1.0, t.accent);
-        register(ui.ctx(), "sidebarSectionDrop", line);
-    }
-}
-
-/// The dragged section's name follows the pointer; a drag that ended anywhere (also outside the
-/// sidebar, or with the sidebar closed) is over.
-pub fn section_drag_feedback(app: &mut LccApp, ctx: &egui::Context) {
-    let Some(section) = app.ui.dragging_section else { return };
-    let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-    if !down || !app.ui.left_panel {
-        app.ui.dragging_section = None;
-        return;
-    }
-    let Some(pos) = pos else { return };
-    let t = Tokens::get(ctx);
-    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    egui::Area::new(egui::Id::new("drag-section")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
-        ctx,
-        |ui| {
-            egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr(section.title())).color(egui::Color32::WHITE).font(t.semibold(12.0)));
-            });
-        },
-    );
-}
-
-/// A section's header in `r`: a disclosure chevron in the gutter (where tree rows have their
-/// chevron), then the bold title; a click folds or unfolds the section (kept in the UI state, so
-/// it survives restarts), and what the section adds to its header (its button, see `header_button`) sits at
-/// the visible edge. A folded section says how many rows it holds (`rows`, with View ▸ Show Photo
-/// Counts). `pinned`: this is the copy kept at the top of the sidebar (see `pinned_header`).
-fn section_header(app: &mut LccApp, ui: &mut egui::Ui, section: SidebarSection, r: Rect, rows: usize, pinned: bool) -> HeaderOutcome {
-    let t = Tokens::get(ui.ctx());
-    let id = section.id();
-    let title = crate::i18n::tr(section.title());
-    let (interact, widget) = if pinned { ("sidebar-section-pinned", "sidebarSectionPinned") } else { ("sidebar-section", "sidebarSection") };
-    let resp = ui.interact(r, ui.id().with((interact, id)), Sense::click_and_drag());
-    register(ui.ctx(), format!("{widget}:{id}"), r);
-    let toggled = resp.clicked();
-    if toggled {
-        app.ui.sidebar.toggle_collapsed(section);
-    }
-    // dragged by its header, a section moves among the others (see `section_drag`); a press on
-    // the header's button is the button's, also when it turns into a drag
-    let on_button = header_button(section).is_some() && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| header_button_rect(ui, r).contains(p));
-    if resp.drag_started_by(egui::PointerButton::Primary) && !on_button {
-        // picked up by the pinned header, the drag starts inside the top edge (see `drag_auto_scroll`)
-        ui.data_mut(|d| d.insert_temp(egui::Id::new("left-section-drag-from-pinned"), pinned));
-        app.ui.dragging_section = Some(section);
-    }
-    crate::widgets::context_menu(&resp, |ui| sections_menu(app, ui, Some(section)));
-    let open = !app.ui.sidebar.is_collapsed(section);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    // what is visible of the header: its bar and count end at the panel's edge, like a row's
-    let edge = r.right().min(visible_right(ui));
-    let hovered = resp.hovered() && app.ui.dragging_section.is_none();
-    if hovered {
-        let bar = Rect::from_min_max(r.min + vec2(8.0, 2.0), pos2((edge - 8.0).max(r.left() + 8.0), r.bottom() - 2.0));
-        ui.painter().rect_filled(bar, 4.0, t.hover.gamma_multiply(0.6));
-    }
-    let c = pos2(r.left() + 10.0, r.center().y);
-    register(ui.ctx(), format!("{widget}Chevron:{id}"), Rect::from_center_size(c, vec2(16.0, 16.0)));
-    let col = if hovered { t.text } else { t.text_dim };
-    paint(ui.painter(), Rect::from_center_size(c, vec2(16.0, 16.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, col);
-    ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(13.5), t.text_label);
-    let button = header_button(section);
-    // (an album being dragged puts "Top Level" in the Albums header)
-    let room = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
-    if !open && rows > 0 && app.ui.show_counts && room {
-        // folded: how much is in there (left of the header's own button)
-        let right = edge - 18.0 - if button.is_some() { HEADER_BUTTON + 4.0 } else { 0.0 };
-        let count = ui.painter().text(pos2(right, r.center().y), Align2::RIGHT_CENTER, rows.to_string(), t.font(12.5), t.text_dim);
-        register(ui.ctx(), format!("{widget}Count:{id}"), count);
-    }
-    if section == SidebarSection::Albums {
-        top_level_drop_target(app, ui, r);
-    }
-    if let Some(button) = button {
-        show_header_button(app, ui, r, &button);
-    }
-    HeaderOutcome { open, toggled }
-}
-
-/// Side of a header's button.
-const HEADER_BUTTON: f32 = 26.0;
-
-/// A button at the end of a section's header (see [`header_button`]).
-struct HeaderButton {
-    /// Its widget is `icon:<id>`.
-    id: &'static str,
-    icon: Icon,
-    /// What it does, in English: its tooltip and spoken name.
-    tooltip: &'static str,
-    action: HeaderAction,
-}
-
-/// What a header's button does when clicked.
-enum HeaderAction {
-    /// Does it at once (usually: opens a dialog).
-    Run(fn(&mut LccApp, &egui::Context)),
-    /// Opens a menu with these items.
-    Menu(fn(&mut LccApp, &mut egui::Ui)),
-}
-
-/// The button a section has at the end of its header, if it has one. This is the one place that
-/// says so: the header (its own and the pinned copy) draws the button at the visible edge, keeps
-/// its clicks from folding the section and leaves it room beside a folded section's count.
-fn header_button(section: SidebarSection) -> Option<HeaderButton> {
-    match section {
-        SidebarSection::Albums => {
-            Some(HeaderButton { id: "albumNew", icon: Icon::Plus, tooltip: "Create Collection", action: HeaderAction::Menu(new_album_menu) })
-        }
-        SidebarSection::Keywords => {
-            Some(HeaderButton { id: "keywordNew", icon: Icon::Plus, tooltip: "Create Keyword Tag", action: HeaderAction::Run(new_keyword) })
-        }
-        SidebarSection::Local | SidebarSection::ByDate | SidebarSection::Folders => None,
-    }
-}
-
-/// The end of `header` kept for its button: at the visible edge, also when the sidebar is
-/// scrolled sideways.
-fn header_button_rect(ui: &egui::Ui, header: Rect) -> Rect {
-    let right = visible_right(ui).min(header.right());
-    Rect::from_min_max(pos2(right - 50.0, header.top()), pos2(right, header.bottom()))
-}
-
-/// Draw `button` at the end of `header` and act on it.
-fn show_header_button(app: &mut LccApp, ui: &mut egui::Ui, header: Rect, button: &HeaderButton) {
-    let mut hdr =
-        ui.new_child(egui::UiBuilder::new().max_rect(header_button_rect(ui, header)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    let resp = icon_button(&mut hdr, button.id, button.icon, vec2(HEADER_BUTTON, HEADER_BUTTON), false, true, button.tooltip);
-    match button.action {
-        HeaderAction::Run(run) => {
-            if resp.clicked() {
-                run(app, ui.ctx());
-            }
-        }
-        HeaderAction::Menu(items) => {
-            egui::Popup::menu(&resp).show(|ui| items(app, ui));
-        }
-    }
-}
-
-/// Keywords' +: Create Keyword Tag, for a keyword at the usual place for new ones (not inside
-/// whatever is picked in the Keyword List, which may not even be on screen).
-/// Made from here, the keyword is shown here: Keywords opens down to it (`reveal_keyword`).
-fn new_keyword(app: &mut LccApp, _ctx: &egui::Context) {
-    let mut dialog = crate::panels::keyword_list::create_dialog_inside(app, None);
-    if let crate::state::Dialog::KeywordTag { reveal, .. } = &mut dialog {
-        *reveal = true;
-    }
-    app.ui.dialog = Some(dialog);
-}
-
-/// The menu of a section's header (`on`) and of the My Photos title (`None`): hide this section,
-/// show or hide any section, and go back to the usual arrangement. Its items are widgets
-/// `sidebarMenu:hide`, `sidebarMenu:section:<id>` and `sidebarMenu:reset`.
-fn sections_menu(app: &mut LccApp, ui: &mut egui::Ui, on: Option<SidebarSection>) {
-    let mut run = None;
-    if let Some(section) = on {
-        let hide = ui.button(crate::i18n::tr("Hide This Section"));
-        register(ui.ctx(), "sidebarMenu:hide", hide.rect);
-        if hide.clicked() {
-            run = Some(("view.sidebarSection", json!({"section": section.id(), "show": false})));
-        }
-        for (up, label, widget) in [(true, "Move Up", "sidebarMenu:moveUp"), (false, "Move Down", "sidebarMenu:moveDown")] {
-            let item = ui.add_enabled(app.ui.sidebar.can_move(section, up), egui::Button::new(crate::i18n::tr(label)));
-            register(ui.ctx(), widget, item.rect);
-            if item.clicked() {
-                run = Some(("view.sidebarMoveSection", json!({"section": section.id(), "direction": if up { "up" } else { "down" }})));
-            }
-        }
-        ui.separator();
-    }
-    for s in app.ui.sidebar.sections().iter().filter(|s| s.id.available()) {
-        let shown = ui.pick_label(!s.hidden, crate::i18n::tr(s.id.title()));
-        register(ui.ctx(), format!("sidebarMenu:section:{}", s.id.id()), shown.rect);
-        if shown.clicked() {
-            run = Some(("view.sidebarSection", json!({"section": s.id.id(), "show": s.hidden})));
-        }
-    }
-    ui.separator();
-    let reset = ui.add_enabled(!app.ui.sidebar.is_default(), egui::Button::new(crate::i18n::tr("Reset Sidebar Sections")));
-    register(ui.ctx(), "sidebarMenu:reset", reset.rect);
-    if reset.clicked() {
-        run = Some(("view.sidebarReset", json!({})));
-    }
-    if let Some((command, params)) = run {
-        let result = app.run(command, params);
-        app.report(ui.ctx(), result);
-        ui.close();
-    }
-}
-
-/// The menu of Albums' +: Create Album, Smart Album, Folder…
-fn new_album_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    if ui.button(crate::i18n::tr("Create Collection…")).clicked() {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
-    }
-    if ui.button(crate::i18n::tr("Create Smart Collection…")).clicked() {
-        app.ui.dialog = Some(crate::state::Dialog::SmartRules {
-            id: None,
-            name: String::new(),
-            rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
-            parent: None,
-            publish: None,
-        });
-    }
-    if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
-        app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
-    }
-    if ui.button(crate::i18n::tr("Create Collection Set…")).clicked() {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
-    }
-    super::collections::import_item(app, ui, None);
-    // only once the albums were put in an order by hand
-    if app.session.catalog.album_children_are_ordered(None) {
-        ui.separator();
-        if ui.button(crate::i18n::tr("Sort Collections A–Z")).on_hover_text(crate::i18n::tr("Go back to listing them by name")).clicked() {
-            let _ = app.run("album.sort", json!({}));
-        }
-    }
+    let look = row_look(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), look.height), Sense::hover());
+    register(ui.ctx(), "sidebarEmpty:folders", r);
+    let text = crate::i18n::tr("No imported folders yet");
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(look.count_font), t.text_dim);
+    note_width(ui, look.name_x + galley.size().x + look.end_x);
+    ui.painter().galley(pos2(r.left() + look.name_x, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
 }
 
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
@@ -735,192 +551,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        // The module's Classic column, in `classic_left.rs` (fork-owned): Library's Navigator,
-        // Catalog, Folders, Collections and Publish Services, or Develop's Navigator, Presets,
-        // Versions, History and Collections. What is left below is upstream's My Photos column,
-        // which Develop offers as its hidden "My Photos" panel (`classic_left::columns`).
         match app.ui.module {
-            crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
-            crate::module::ModuleId::Develop => return classic::show(app, ui, crate::module::DEVELOP_LEFT, Some(classic::DEVELOP_BAR)),
+            crate::module::ModuleId::Library => classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
+            crate::module::ModuleId::Develop => classic::show(app, ui, crate::module::DEVELOP_LEFT, Some(classic::DEVELOP_BAR)),
+            // only a docking workspace asks for this pane elsewhere: those modules draw their own columns
             _ => {}
         }
-        my_photos_column(app, ui);
     });
-}
-
-/// Upstream's "My Photos" column: its title, then the sources and the sections in a scroll area.
-fn my_photos_column(app: &mut LccApp, ui: &mut egui::Ui) {
-    my_photos_title(app, ui);
-    egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-        drag_auto_scroll(app, ui);
-        // where the visible part of the content starts (screen y), for the pinned header
-        let view_top = ui.cursor().top() + viewport.min.y;
-        ui.data_mut(|d| d.insert_temp(egui::Id::new("left-view-top"), view_top));
-        // rows are as wide as the widest one needs (last frame), at least the panel
-        let wide = viewport.width().max(content_width(ui.ctx()));
-        ui.set_min_width(wide);
-        ui.set_max_width(wide);
-        ui.data_mut(|d| {
-            d.insert_temp(egui::Id::new("left-content-width-next"), 0.0f32);
-            d.insert_temp(egui::Id::new("left-deepest-indent-next"), 0.0f32);
-            // where the visible part of the content ends (screen x), for what stays at the edge
-            d.insert_temp(egui::Id::new("left-visible-right"), ui.cursor().left() + viewport.max.x);
-        });
-        my_photos(app, ui, view_top);
-        crate::widgets::follow_focus(ui);
-        // what the rows asked for becomes next frame's width
-        let next = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-content-width-next"))).unwrap_or(0.0);
-        if (next - content_width(ui.ctx())).abs() > 0.5 {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("left-content-width"), next));
-            ui.ctx().request_repaint();
-        }
-        // …and the deepest row drawn (or passed over out of sight) sets next frame's step
-        let deepest = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-deepest-indent-next"))).unwrap_or(0.0);
-        let step = step_for(viewport.width(), deepest);
-        if step != indent_step(ui.ctx()) {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("left-indent-step"), step));
-            ui.ctx().request_repaint();
-        }
-    });
-}
-
-/// Upstream's "My Photos" title row (widget `sidebarTitle`): it offers the sections' menu too —
-/// where hidden sections come back from — and the open library's name under it, so nobody edits in
-/// the wrong one (issue #902).
-fn my_photos_title(app: &mut LccApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
-    let (hr, title) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    crate::widgets::announce(&title, crate::i18n::tr("My Photos"));
-    register(ui.ctx(), "sidebarTitle", hr);
-    crate::widgets::context_menu(&title, |ui| sections_menu(app, ui, None));
-    let library = crate::panels::settings::open_library_name(app);
-    let title_y = if library.is_some() { hr.center().y - 7.0 } else { hr.center().y };
-    ui.painter().text(pos2(hr.left() + 18.0, title_y), Align2::LEFT_CENTER, crate::i18n::tr("My Photos"), t.semibold(15.0), t.text);
-    if let Some(name) = library {
-        ui.painter().with_clip_rect(hr.shrink2(vec2(18.0, 0.0))).text(
-            pos2(hr.left() + 18.0, hr.center().y + 10.0),
-            Align2::LEFT_CENTER,
-            name,
-            t.font(11.0),
-            t.text_dim,
-        );
-        crate::widgets::register(ui.ctx(), "label:libraryName", hr);
-        if let Some(l) = app.session.library.as_ref() {
-            title.on_hover_text(l.dir.display().to_string());
-        }
-    }
-}
-
-/// Upstream's My Photos rows and sections: the catalog's sources, Recently Deleted with them
-/// (upstream's grouping), then Albums, Local, By Date, Folders and Keywords as the user arranged
-/// them. `view_top`: where the visible part starts (screen y) — the open section whose header has
-/// scrolled past it is the one pinned at the top. [`my_photos_column`] passes the top of its scroll
-/// area; Develop's column, drawing this as one of its panels, the top of the visible column.
-fn my_photos(app: &mut LccApp, ui: &mut egui::Ui, view_top: f32) {
-    let counts = app.caches.counts(&app.session.catalog);
-    let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
-    // My Photos: the catalog's sources, Recently Deleted with them (upstream's grouping)
-    classic::catalog_section(app, ui, total, picks, deleted, true);
-    // the album just made: the folders down to it open, once (also when the section is shut)
-    let reveal = app.ui.reveal_album.take();
-    if reveal.is_some() {
-        // …and Albums itself is shown and opened, so the new album can be seen
-        app.ui.sidebar.reveal(SidebarSection::Albums);
-    }
-    // the keyword just made from Keywords' header: the section and the keywords above it open
-    if let Some(path) = app.ui.reveal_keyword.take() {
-        app.ui.sidebar.reveal(SidebarSection::Keywords);
-        let mut above = String::new();
-        let mut names = path.split('|').peekable();
-        while let Some(name) = names.next().filter(|_| names.peek().is_some()) {
-            if !above.is_empty() {
-                above.push('|');
-            }
-            above.push_str(name);
-            let key = format!("keyword:{}", above.to_lowercase());
-            let open_id = egui::Id::new(("kw-open", above.to_lowercase()));
-            set_tree_open(app, ui, &key, open_id, true);
-        }
-        // …and the sidebar scrolls to it
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(SCROLL_TO_ROW), format!("keyword:{path}").to_lowercase()));
-    }
-    // the folder Show in Folders went to: Folders is shown and opened, and so are the
-    // folders above it, also when it was already the one shown and one was folded by hand…
-    if let Some(path) = app.ui.reveal_folder.take() {
-        app.ui.sidebar.reveal(SidebarSection::Folders);
-        ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::new(LIBFOLDER_REVEALED)));
-        // …and the sidebar scrolls to it
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(SCROLL_TO_ROW), format!("libfolder:{path}").to_lowercase()));
-    }
-    // Local keeps track of the folder being browsed whether or not it is drawn
-    let local = local_now(app, ui);
-    let shown: Vec<SidebarSection> = app.ui.sidebar.shown().collect();
-    let mut placed: Vec<PlacedSection> = Vec::with_capacity(shown.len());
-    for s in shown {
-        let at = match s {
-            SidebarSection::Albums => {
-                let rows = app.session.catalog.albums().filter(|a| a.parent.is_none()).count();
-                section(app, ui, s, rows, |app, ui| albums_rows(app, ui, reveal))
-            }
-            SidebarSection::Local => {
-                let Some(local) = &local else { continue };
-                section(app, ui, s, local.places.places.len(), |app, ui| local_rows(app, ui, local))
-            }
-            SidebarSection::ByDate => {
-                let rows = app.caches.date_groups(&app.session.catalog).len();
-                section(app, ui, s, rows, date_rows)
-            }
-            SidebarSection::Folders => {
-                let tree = app.caches.folder_tree(&app.session.catalog);
-                section(app, ui, s, tree.len(), |app, ui| {
-                    reveal_chosen(app, ui, &tree);
-                    folder_rows(app, ui, &tree, 0.0);
-                })
-            }
-            SidebarSection::Keywords => {
-                let tree = app.caches.keyword_tree(&app.session.catalog);
-                section(app, ui, s, tree.len(), |app, ui| keyword_rows(app, ui, &tree, 0.0))
-            }
-        };
-        placed.push(at);
-    }
-    ui.data_mut(|d| d.remove::<String>(egui::Id::new(SCROLL_TO_ROW)));
-    // room below the last section (a section dragged to the end is dropped here)
-    ui.add_space(SECTION_GAP * 2.0);
-    pinned_header(app, ui, &placed, view_top);
-    section_drag(app, ui, &placed);
-}
-
-/// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
-/// whose folders open down to it.
-fn albums_rows(app: &mut LccApp, ui: &mut egui::Ui, reveal: Option<u64>) {
-    let kids: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
-    let cat = &app.session.catalog;
-    let mut open_to = Vec::new();
-    let mut cur = reveal.map(AlbumId).and_then(|id| cat.album(id)).and_then(|a| a.parent);
-    while let Some(p) = cur.filter(|p| !open_to.contains(p) && open_to.len() < 64) {
-        open_to.push(p);
-        cur = cat.album(p).and_then(|a| a.parent);
-    }
-    albums_tree(app, ui, &kids, None, 0.0, &open_to);
-}
-
-/// By Date: year → month → day; a click filters by that prefix, the triangle opens a level.
-fn date_rows(app: &mut LccApp, ui: &mut egui::Ui) {
-    let groups = app.caches.date_groups(&app.session.catalog);
-    for g in groups.iter() {
-        if date_row(app, ui, &g.year, &crate::i18n::date_group_label(&g.year, true), g.count, 0.0) {
-            for (m, n) in &g.months {
-                let label = crate::i18n::date_group_label(m, true);
-                if date_row(app, ui, m, &label, *n, INDENT_STEP) {
-                    for (d, n) in g.days.iter().filter(|(d, _)| d.starts_with(m.as_str())) {
-                        let label = crate::i18n::date_group_label(d, true);
-                        date_row(app, ui, d, &label, *n, 2.0 * INDENT_STEP);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// How many library photos have no file (Local browse records are not checked; see
@@ -997,10 +634,10 @@ struct LocalNow {
 
 /// Folders on this computer to browse without adding (Lightroom's Local): Pictures, Desktop,
 /// Downloads, the home folder, the folder being browsed, and the folders kept with Browse
-/// Folder…. Worked out every frame the sidebar shows, drawn or not: the row listed for this
+/// Folder…. Worked out every frame the Local panel's rows show: the row listed for this
 /// session only (`local_browse_root`) follows the browsing. `None` where there is no Local (web).
 fn local_now(app: &mut LccApp, ui: &egui::Ui) -> Option<LocalNow> {
-    if !SidebarSection::Local.available() {
+    if cfg!(target_arch = "wasm32") {
         return None;
     }
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
@@ -1037,17 +674,7 @@ fn local_rows(app: &mut LccApp, ui: &mut egui::Ui, now: &LocalNow) {
     }
     if app.services.pick_folder.is_some() && row(app, ui, "local:browse", Icon::Plus, crate::i18n::tr("Browse Folder…"), None, false, 0.0).clicked()
     {
-        let picked = app.services.pick_folder.as_mut().and_then(|f| f());
-        if let Some(path) = picked {
-            match app.run("library.browse", json!({"path": path, "show": "all"})) {
-                // the picked folder stays in Local (and comes back if it was hidden)
-                Ok(r) => {
-                    let dir = r.field("path").as_str().unwrap_or(&path).to_string();
-                    let _ = app.run("local.addRoot", json!({"path": dir}));
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
-        }
+        choose_local_folder(app, ui.ctx());
     }
     // the way back for hidden places: one comes back from the row itself; several are listed, so
     // each comes back on its own, or all at once (issue #2114: the row used to bring every one back)
@@ -1306,7 +933,9 @@ pub(crate) fn folder_tree(
     // a poll's "N new" (issue #123), as on the Folders rows
     let badged = lcc_engine::folder_watch::new_in(&app.session, path).map(|k| format!("{name} · {k} {}", crate::i18n::tr("new")));
     let shown = badged.as_deref().unwrap_or(name);
-    let resp = row(app, ui, &format!("local:{path}"), Icon::Folder, shown, None, sel, indent).on_hover_text(path);
+    // a disk in the Import tab is a drive, not a folder
+    let icon = if place == "drives" && indent == 0.0 { Icon::Drive } else { Icon::Folder };
+    let resp = row(app, ui, &format!("local:{path}"), icon, shown, None, sel, indent).on_hover_text(path);
     let tr = tree_toggle(app, ui, &resp, indent, &key, open_id, &mut open, format!("folderToggle:{path}"));
     if !tr.clicked()
         && resp.clicked()
@@ -1370,9 +999,10 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 open = true;
                 set_tree_open(app, ui, &key, open_id, true);
             }
-            let sel = app.session.source == LibrarySource::Album(a.id);
+            let sel = crate::source_pick::album_shown(&app.session, a.id);
             let resp =
                 row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, sel, indent, Sense::click_and_drag(), None);
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             // the name shows the photos of the set's collections; only the triangle folds it
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
             if resp.drag_started() {
@@ -1392,14 +1022,14 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             }
             // the triangle's click is not the row's as well
             if resp.clicked() && !toggled {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Collections, json!({"kind": "album", "id": a.id.0}));
             }
             folder_menu(app, &resp, a);
             if draw_open {
                 albums_tree(app, ui, all, Some(a.id), indent + INDENT_STEP, open_to);
             }
         } else {
-            let sel = app.session.source == LibrarySource::Album(a.id);
+            let sel = crate::source_pick::album_shown(&app.session, a.id);
             let icon = crate::creations_ui::icon(a).unwrap_or(if a.is_smart() { Icon::SmartAlbum } else { Icon::Album });
             // cached: a smart album's count scans the catalog (in the background: no number until it is known)
             let now = (app.session.clock)();
@@ -1412,6 +1042,7 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             let problems = app.caches.smart_album_problems(&app.session.catalog).get(&a.id).cloned().unwrap_or_default();
             let label = if problems.is_empty() { label } else { format!("⚠ {label}") };
             let mut resp = row_sensed(app, ui, &format!("album:{}", a.id.0), icon, &label, None, n, sel, indent, Sense::click_and_drag(), None);
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             if !problems.is_empty() {
                 crate::widgets::register(ui.ctx(), format!("albumProblem:{}", a.id.0), resp.rect);
             }
@@ -1443,7 +1074,7 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 resp = resp.on_hover_text(tip);
             }
             if resp.clicked() {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Collections, json!({"kind": "album", "id": a.id.0}));
             }
             if resp.double_clicked() {
                 crate::creations_ui::double_clicked(app, ui.ctx(), a);
@@ -1457,22 +1088,6 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
 /// sight is not a drop target).
 fn pointer_over(ui: &egui::Ui, rect: Rect) -> bool {
     crate::docking::drop_target(ui, rect, ui.input(|i| i.pointer.latest_pos()))
-}
-
-/// [`pointer_over`] for a row: a row scrolled beneath the pinned header is covered by it, so the
-/// pointer there is over the header, not over the row.
-fn pointer_over_row(ui: &egui::Ui, rect: Rect) -> bool {
-    pointer_over(ui, rect) && !pointer_on_pinned_header(ui)
-}
-
-/// Where the pinned header was drawn last frame, if one was (rows are laid out before it).
-fn pinned_rect(ui: &egui::Ui) -> Option<Rect> {
-    ui.data(|d| d.get_temp::<Option<Rect>>(egui::Id::new("left-pinned-rect"))).flatten()
-}
-
-fn pointer_on_pinned_header(ui: &egui::Ui) -> bool {
-    let pos = ui.input(|i| i.pointer.latest_pos());
-    pinned_rect(ui).zip(pos).is_some_and(|(r, p)| r.contains(p))
 }
 
 /// How close to the top or bottom edge of the sidebar (points) a dragged album starts scrolling it.
@@ -1492,20 +1107,11 @@ pub fn auto_scroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
 /// pointer is near its top or bottom edge, so rows beyond the visible part can be reached. Call
 /// inside the scroll area.
 fn drag_auto_scroll(app: &LccApp, ui: &egui::Ui) {
-    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() && app.ui.dragging_folder.is_none() {
+    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_folder.is_none() {
         return;
     }
     let view = ui.clip_rect();
     let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| p.x >= view.left() && p.x <= view.right()) else { return };
-    // a section picked up by its pinned header starts inside the top edge: it scrolls once it has
-    // left the header. Any other drag scrolls there as at any edge, to reach what is above
-    let from_pinned = egui::Id::new("left-section-drag-from-pinned");
-    if app.ui.dragging_section.is_some() && ui.data(|d| d.get_temp::<bool>(from_pinned)) == Some(true) {
-        if pointer_on_pinned_header(ui) {
-            return;
-        }
-        ui.data_mut(|d| d.insert_temp(from_pinned, false));
-    }
     let speed = auto_scroll_speed(p.y, view.top(), view.bottom());
     if speed != 0.0 {
         // a positive delta moves the content down: the view goes up
@@ -1618,7 +1224,7 @@ fn album_drop_at(app: &LccApp, dragged: AlbumId, target: &Album, frac: f32, expa
 fn album_drag_over(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, row: &Album, open: Option<&mut bool>, indent: f32) -> bool {
     let hover_id = egui::Id::new(("album-hover", row.id.0));
     let Some(dragged) = app.ui.dragging_album.map(AlbumId) else { return false };
-    let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over_row(ui, resp.rect));
+    let pos = ui.input(|i| i.pointer.latest_pos()).filter(|_| pointer_over(ui, resp.rect));
     let Some(pos) = pos else {
         if ui.data(|d| d.get_temp::<f64>(hover_id)).is_some() {
             ui.data_mut(|d| d.remove_temp::<f64>(hover_id));
@@ -1716,8 +1322,8 @@ pub fn album_drag_feedback(app: &mut LccApp, ctx: &egui::Context) {
 /// release there adds them.
 fn drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, a: &Album) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
-    // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    let over = pointer_over_row(ui, resp.rect);
+    // only where the row can be seen: not scrolled out of the column
+    let over = pointer_over(ui, resp.rect);
     if !over {
         return;
     }
@@ -1744,7 +1350,7 @@ fn drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, a: &A
                 if skipped > 0 {
                     msg.push_str(" · ");
                     msg.push_str(&crate::i18n::tr_format!(
-                        "{n} Local photo{} skipped: collections hold catalog photos (Add to My Photos first)",
+                        "{n} Local photo{} skipped: collections hold catalog photos (import them first)",
                         if skipped == 1 { "" } else { "s" },
                         n = skipped
                     ));
@@ -1839,12 +1445,8 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
                 b = b.on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"));
             }
             if b.clicked() {
-                match app.run("album.duplicate", json!({"id": a.id.0})) {
+                match app.run("album.duplicate", json!({"id": a.id.0, "show": true})) {
                     Ok(r) => {
-                        // a set isn't a source of its own: only a collection is shown
-                        if let Some(n) = r.field("id").as_u64().filter(|_| !a.folder) {
-                            let _ = app.run("library.source", json!({"kind": "album", "id": n}));
-                        }
                         if let Some(n) = r.field("skipped").as_u64().filter(|n| *n > 0) {
                             app.toast(ui.ctx(), crate::i18n::tr_format!("Saved creations not copied: {n}", n = n));
                         }
@@ -1937,6 +1539,12 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         register(ui.ctx(), format!("albumDelete:{}", a.id.0), delete.rect);
         let delete =
             delete.on_hover_text(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."));
+        // several sources shown, this one among them: the row's command is the row's alone (source_rules)
+        let delete = if crate::source_pick::album_shown(&app.session, a.id) && app.session.union().is_some() {
+            delete.on_hover_text(crate::i18n::tr("Only this collection is deleted: the other sources shown stay as they are."))
+        } else {
+            delete
+        };
         if delete.clicked() {
             match app.run("album.delete", json!({"id": a.id.0})) {
                 // smart collections that tested what went list fewer photos now: say which, with Undo at hand
@@ -1986,33 +1594,6 @@ fn is_within(app: &LccApp, id: lcc_catalog::AlbumId, ancestor: lcc_catalog::Albu
 // `lcc_catalog::folders`). A click makes that folder the source, like an album or a Local
 // folder: its photos and those of the folders inside it fill the grid. The triangle opens a
 // level. Only folders holding imported photos are listed; every folder on disk is under Local.
-
-/// A plain collapsible section header (Classic's panels): the title and its disclosure triangle;
-/// a click folds it. Returns the header's rect and whether the section is open.
-fn sidebar_section_header(app: &mut LccApp, ui: &mut egui::Ui, id: &str, title: &str) -> (Rect, bool) {
-    let t = Tokens::get(ui.ctx());
-    let title = crate::i18n::tr(title);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    register(ui.ctx(), format!("sidebarSection:{id}"), r);
-    let section = crate::sidebar::SidebarSection::from_id(id);
-    if resp.clicked()
-        && let Some(s) = section
-    {
-        app.ui.sidebar.toggle_collapsed(s);
-    }
-    let open = !app.ui.sidebar_section_collapsed(id);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    let text = ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(13.5), t.text_label);
-    let c = pos2(text.right() + 10.0, r.center().y);
-    let col = if resp.hovered() { t.text } else { t.text_dim };
-    let pts = if open {
-        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
-    } else {
-        vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
-    (r, open)
-}
 
 /// Classic's Local panel: the folders on disk, shown in place without being imported, under a line saying so.
 pub(crate) fn local_body(app: &mut LccApp, ui: &mut egui::Ui) {
@@ -2133,6 +1714,10 @@ fn folder_rows(app: &mut LccApp, ui: &mut egui::Ui, nodes: &[FolderNode], indent
         // a row whose path would cover other disks' photos too only opens and closes
         let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
         let id = format!("libfolder:{}", n.path);
+        // every row, scrolled out of view too: a Shift range may start or pass there
+        if n.selectable {
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Folders, &json!({"kind": "libraryFolder", "path": n.path}));
+        }
         if !out_of_sight(app, ui, &id, &name, Some(n.count), indent, n.label.is_some()) {
             folder_row(app, ui, n, &id, &name, indent, &key, open_id, &mut open);
         }
@@ -2145,9 +1730,7 @@ fn folder_rows(app: &mut LccApp, ui: &mut egui::Ui, nodes: &[FolderNode], indent
 /// One drawn row of [`folder_rows`], shown as `name`; `open_id` and `open` are its triangle's.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, name: &str, indent: f32, key: &str, open_id: egui::Id, open: &mut bool) {
-    let sel = n.selectable
-        && app.session.source == LibrarySource::LibraryFolder
-        && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, &n.path));
+    let sel = n.selectable && crate::source_pick::folder_shown(&app.session, &n.path, same_folder);
     // the label is said with the name, as it is shown beside it
     let spoken = match n.label {
         Some(l) => format!("{name}, {}", crate::i18n::color_label(&app.session.catalog, l)),
@@ -2180,8 +1763,8 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
     let resp = resp.on_hover_text(tip);
     if resp.clicked() && !toggled {
         if n.selectable {
-            // a source like an album or a Local folder: it replaces what the grid showed
-            let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": n.path}));
+            // a source like an album: it replaces what the grid showed, or joins it (Cmd, Shift)
+            crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Folders, json!({"kind": "libraryFolder", "path": n.path}));
         } else {
             *open = !*open;
             set_tree_open(app, ui, key, open_id, *open);
@@ -2201,8 +1784,8 @@ const SPRING_OPEN_SECONDS: f64 = 0.7;
 /// not in the library) and a release says why; photos already there say so.
 fn folder_drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, n: &FolderNode, key: &str, open_id: egui::Id, open: &mut bool) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
-    // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    if !pointer_over_row(ui, resp.rect) {
+    // only where the row can be seen: not scrolled out of the column
+    if !pointer_over(ui, resp.rect) {
         return;
     }
     spring_open(app, ui, n, key, open_id, open);
@@ -2211,7 +1794,7 @@ fn folder_drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response
     let refused = if !n.selectable {
         Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
     } else if photos.iter().any(|p| p.local) {
-        Some(crate::i18n::tr("Local photos aren't in the catalog yet: Add to My Photos first, then move them"))
+        Some(crate::i18n::tr("Local photos aren't in the catalog yet: import them first, then move them"))
     } else {
         None
     };
@@ -2303,7 +1886,7 @@ pub(crate) fn folder_drop_refused(dragged: &str, target: &FolderNode) -> Option<
 /// stays dark and a release there says why.
 fn folder_onto_folder(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, n: &FolderNode, key: &str, open_id: egui::Id, open: &mut bool) {
     let Some(dragged) = app.ui.dragging_folder.clone() else { return };
-    if !pointer_over_row(ui, resp.rect) {
+    if !pointer_over(ui, resp.rect) {
         return;
     }
     let released = ui.input(|i| i.pointer.primary_released());
@@ -2603,7 +2186,6 @@ pub(crate) enum FolderRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FolderItem {
     ImportHere,
-    AddToMyPhotos,
     AddNew,
     Synchronize,
     ScanFaces,
@@ -2646,9 +2228,7 @@ pub(crate) fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderIt
             &[Reveal, CopyPath],
             &[RemoveDisk],
         ],
-        FolderRow::Local { .. } => {
-            &[&[AddToMyPhotos, Synchronize, ScanFaces], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]]
-        }
+        FolderRow::Local { .. } => &[&[Synchronize, ScanFaces], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]],
     }
 }
 
@@ -2746,19 +2326,6 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 ui.close();
             }
         }
-        FolderItem::AddToMyPhotos => {
-            let r = ui
-                .add_enabled(crate::import::can_open(app), egui::Button::new(crate::i18n::tr("Add to My Photos…")))
-                .on_hover_text(crate::i18n::tr("Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched"))
-                .on_disabled_hover_text(crate::i18n::tr("An import is running"));
-            register(ui.ctx(), "folderAddToMyPhotos", r.rect);
-            if r.clicked() {
-                if let Err(e) = app.run("file.addFolder", json!({"path": path})) {
-                    app.toast_error(ui.ctx(), e);
-                }
-                ui.close();
-            }
-        }
         FolderItem::AddNew => {
             if let Some(n) = node {
                 add_new_item(app, ui, n, if row == FolderRow::Disk { &n.name } else { label });
@@ -2800,17 +2367,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 .on_hover_text(crate::i18n::tr("The folder was moved or renamed outside the app: point its photos at the new place"));
             register(ui.ctx(), "folderUpdateLocation", r.rect);
             if r.clicked() {
-                let picked = app.services.pick_folder.as_mut().and_then(|f| f());
-                if let Some(to) = picked {
-                    match app.run("folder.relocate", json!({"path": path, "to": to})) {
-                        // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
-                        Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => {
-                            app.toast(ui.ctx(), crate::i18n::tr_format!("{n} photos relinked", n = 0))
-                        }
-                        Ok(_) => {}
-                        Err(e) => app.toast_error(ui.ctx(), e),
-                    }
-                }
+                choose_new_location(app, ui.ctx(), path);
                 ui.close();
             }
         }
@@ -2965,72 +2522,33 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
     }
 }
 
-/// "Keywords": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
-/// filters the grid by the keyword (children included), the triangle opens a level, and the
-/// context menu renames, merges or deletes the keyword across the library.
-fn keyword_rows(app: &mut LccApp, ui: &mut egui::Ui, nodes: &[KeywordNode], indent: f32) {
-    for n in nodes {
-        // leaves (most keywords) have no open state to look up
-        let (str_key, open_id) = if !n.children.is_empty() {
-            (Some(format!("keyword:{}", n.path.to_lowercase())), Some(egui::Id::new(("kw-open", n.path.to_lowercase()))))
-        } else {
-            (None, None)
-        };
-        let mut open = str_key.as_deref().zip(open_id).is_some_and(|(k, id)| tree_open(app, ui, k, id, false));
-        let id = format!("keyword:{}", n.path);
-        if !out_of_sight(app, ui, &id, &n.name, Some(n.count), indent, false) {
-            keyword_row(app, ui, n, &id, indent, str_key.as_deref(), open_id, &mut open);
+/// Local's Browse Folder…: the folder comes back as `library.browse`, and stays in Local.
+pub(crate) fn choose_local_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Browse Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let path = p.get("path").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+        match app.run(id, p) {
+            // the picked folder stays in Local (and comes back if it was hidden)
+            Ok(r) => {
+                let dir = r.field("path").as_str().unwrap_or(&path).to_string();
+                let _ = app.run("local.addRoot", json!({"path": dir}));
+            }
+            Err(e) => app.toast_error(ctx, e),
         }
-        if open {
-            keyword_rows(app, ui, &n.children, indent + INDENT_STEP);
-        }
-    }
+    };
+    crate::pick::choose(app, ctx, "library.browse", &json!({"show": "all"}), "path", req, crate::pick::folder_now, Some(answer));
 }
 
-/// One drawn row of [`keyword_rows`]; `open_id` and `open` are its triangle's when it has rows inside it.
-fn keyword_row(
-    app: &mut LccApp,
-    ui: &mut egui::Ui,
-    n: &KeywordNode,
-    id: &str,
-    indent: f32,
-    str_key: Option<&str>,
-    open_id: Option<egui::Id>,
-    open: &mut bool,
-) {
-    // chosen here or among the filter bar's keywords
-    let f = &app.session.filter;
-    let sel = f.keyword.iter().chain(&f.keywords).any(|k| k.eq_ignore_ascii_case(&n.path));
-    let resp = row(app, ui, id, Icon::Tag, &n.name, Some(n.count), sel, indent);
-    if let (Some(k), Some(id)) = (str_key, open_id) {
-        tree_toggle(app, ui, &resp, indent, k, id, open, format!("keywordToggle:{}", n.path));
-    }
-    let resp = resp.on_hover_text(if n.children.is_empty() { n.path.clone() } else { format!("{} (includes the keywords below it)", n.path) });
-    if resp.clicked() {
-        let v = if sel { serde_json::Value::Null } else { json!(n.path) };
-        browse_all_photos(app, !sel);
-        // the Keyword List shows one keyword: it replaces the filter bar's several
-        let _ = app.run("library.filter", json!({"keyword": v, "keywords": []}));
-    }
-    crate::widgets::context_menu(&resp, |ui| {
-        let has_sel = app.session.active().is_some();
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Add to Selected Photos"))).clicked() {
-            let _ = app.run("photo.setMeta", json!({"addKeywords": [n.path]}));
-        }
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Remove from Selected Photos"))).clicked() {
-            let _ = app.run("photo.setMeta", json!({"removeKeywords": [n.path]}));
-        }
-        ui.separator();
-        if ui.button(crate::i18n::tr("Rename Keyword…")).clicked() {
-            app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: n.path.clone(), to: n.path.clone() });
-        }
-        if ui.button(crate::i18n::tr("Merge into…")).clicked() {
-            app.ui.dialog = Some(crate::state::Dialog::MergeKeywords { from: vec![n.path.clone()], into: String::new() });
-        }
-        if ui.button(crate::i18n::tr("Delete Keyword")).clicked() {
-            let _ = app.run("keyword.delete", json!({"keyword": n.path}));
-        }
-    });
+/// Update Folder Location…: the folder's new place comes back as `folder.relocate`.
+pub(crate) fn choose_new_location(app: &mut LccApp, ctx: &egui::Context, path: &str) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Update Folder Location…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| match app.run(id, p) {
+        // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
+        Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => app.toast(ctx, crate::i18n::tr_format!("{n} photos relinked", n = 0)),
+        Ok(_) => {}
+        Err(e) => app.toast_error(ctx, e),
+    };
+    crate::pick::choose(app, ctx, "folder.relocate", &json!({"path": path}), "to", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@
 //! - **Never crash:** every call into `ort` runs under `catch_unwind`, tensors are bounded and checked, and the model
 //!   file is read with a size cap. A fault inside the C++ library can't be caught, which is why callers check a
 //!   session's answer against their own runner before trusting it.
+//! - **A library chosen by the user is always saved** ([`set_library_override`]): a shared library cannot be swapped
+//!   once it is loaded, so the choice takes effect at the next start ([`LibraryChange::AfterRestart`]) rather than
+//!   being refused; [`library_change_pending`] says whether a restart is needed.
 //!
 //! The `unsafe` lives in `ort` (FFI and `libloading`); this crate is safe code only.
 
@@ -43,16 +46,24 @@ pub fn tensorrt_preferred() -> bool {
     PREFER_TENSORRT.load(Ordering::Relaxed)
 }
 
-/// Select a separately installed ONNX Runtime shared library or a folder containing it before first use. The path is
-/// not copied into the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores
-/// normal library discovery.
-pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
-    if compiled_in() && imp::peek().is_some() {
-        if library_override() == path {
-            return Ok(());
-        }
-        return Err(Error::Unavailable("ONNX Runtime is already initialized; restart the app before changing its library".into()));
-    }
+/// What became of a chosen library path: it is in force now, or it waits for the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryChange {
+    /// Nothing was loaded yet, or the path names the library in use: the path is in force from now on.
+    Now,
+    /// ONNX Runtime is already loaded in this process (a shared library cannot be swapped): the path is saved and
+    /// takes effect at the next start of the app.
+    AfterRestart,
+}
+
+/// Select a separately installed ONNX Runtime shared library or a folder containing it. The path is not copied into
+/// the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores normal library
+/// discovery.
+///
+/// The path is always saved, even when ONNX Runtime is already loaded in this process: a shared library cannot be
+/// swapped once it is loaded, so the answer is then [`LibraryChange::AfterRestart`] and the caller tells the user the
+/// app must be started again. Only a path that does not exist is refused.
+pub fn set_library_override(path: Option<PathBuf>) -> Result<LibraryChange, Error> {
     if let Some(path) = path.as_ref()
         && !path.is_file()
         && !path.is_dir()
@@ -60,12 +71,108 @@ pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
         return Err(Error::Unavailable(format!("ONNX Runtime library or folder does not exist: {}", path.display())));
     }
     *LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = path;
-    Ok(())
+    // the library in this process cannot be swapped: a path that is not the one in use waits for the next start.
+    // A load that **failed** does not count: the next use tries again with the path just saved.
+    Ok(if library_change_pending() { LibraryChange::AfterRestart } else { LibraryChange::Now })
 }
 
 /// The externally selected runtime library, without loading it.
 pub fn library_override() -> Option<PathBuf> {
     LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The library file the saved path names: the path itself when it is a file, or the library's name inside it when it
+/// is a folder. `None` when the path is a folder that holds no library.
+fn override_library_file(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() { library_names().iter().map(|name| path.join(name)).find(|p| p.is_file()) } else { Some(path.to_path_buf()) }
+}
+
+/// Whether the saved path is not the library this process runs on: the app has to be started again for it to take
+/// effect.
+///
+/// `false` when nothing is loaded yet (the saved path is in force as soon as it is), or when the saved path names
+/// the loaded library. `true` when the choice was cleared while the chosen library is still in use: the next start
+/// looks for the library beside the app again.
+pub fn library_change_pending() -> bool {
+    if !compiled_in() {
+        return false;
+    }
+    let Some(loaded) = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone()) else {
+        // a library is in this process but did not start: another one cannot be loaded beside it
+        return imp::library_in_use();
+    };
+    change_pending(library_override().as_deref(), Some(&loaded), imp::loaded_from_override())
+}
+
+/// The decision itself, apart from the process it is made in: the saved path, the library in use, and whether the
+/// library in use came from a path the user chose.
+///
+/// The library in use is `None` when no library is loaded (the saved path is then in force at once). A saved path
+/// that names the library in use is not a change: the same library under another name is the same library.
+fn change_pending(saved: Option<&Path>, loaded: Option<&Path>, from_override: bool) -> bool {
+    let Some(loaded) = loaded else {
+        // no library is loaded: the saved path is in force as soon as it is
+        return false;
+    };
+    match saved {
+        // no path saved: the next start looks for the library beside the app, which is not the one in use when the
+        // library in use came from a path the user chose
+        None => from_override,
+        Some(saved) => match override_library_file(saved) {
+            Some(file) => !same_file(&file, loaded),
+            // a folder without the library in it: the saved path cannot be the loaded one
+            None => true,
+        },
+    }
+}
+
+/// Whether two paths name the same file: the same path, or two paths to one file.
+///
+/// The file system says what a file is, not its name: a hard link or a symlink to the loaded library is the same
+/// library, and on Windows the canonical path alone cannot tell (two links have two names).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // on ReFS two files can share the 64-bit file index, so the lengths are compared first
+        if ma.len() != mb.len() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            if file_ids(a, b).is_ok_and(|(ia, ib)| same_file_id(ia, ib)) {
+                return true;
+            }
+        }
+        // elsewhere the canonical path is what says whether two paths name one file
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
+/// The volume serial number and the file index of a file on Windows: what the file system calls it.
+#[cfg(windows)]
+fn file_ids(a: &Path, b: &Path) -> std::io::Result<((u64, u64), (u64, u64))> {
+    use winapi_util::{Handle, file::information};
+    let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
+    let (ia, ib) = (information(&ha)?, information(&hb)?);
+    Ok(((ia.volume_serial_number(), ia.file_index()), (ib.volume_serial_number(), ib.file_index())))
+}
+
+/// A file index of 0 is not a valid identity.
+#[cfg(windows)]
+fn same_file_id(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.1 != 0 && b.1 != 0 && a == b
 }
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
@@ -201,13 +308,15 @@ pub fn peek() -> Option<Result<&'static Runtime, Error>> {
 }
 
 /// For status JSON: `{state: "notLoaded" | "ready" | "unavailable", compiledIn, version?, library?, providers?,
-/// webgpu?, webgpuMissing?, reason?}`. Never loads anything.
+/// webgpu?, webgpuMissing?, reason?, configuredLibrary?, restartRequired?}`. Never loads anything.
 pub fn status() -> std::collections::BTreeMap<&'static str, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("compiledIn", compiled_in().to_string());
     if let Some(path) = library_override() {
         m.insert("configuredLibrary", path.display().to_string());
     }
+    // the saved path is not the library this process runs on: the app has to be started again for it to take effect
+    m.insert("restartRequired", library_change_pending().to_string());
     match peek() {
         None => {
             m.insert("state", "notLoaded".into());
@@ -439,17 +548,16 @@ impl Session {
 
 /// Read a model file, refusing one that is empty or larger than [`MAX_MODEL_BYTES`].
 fn read_model(path: &Path) -> Result<Vec<u8>, Error> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
-    let len = file.metadata().map_err(|e| Error::Load(e.to_string()))?.len();
-    if len == 0 || len > MAX_MODEL_BYTES {
-        return Err(Error::Load(format!("the model file is empty or larger than {} MiB", MAX_MODEL_BYTES / (1024 * 1024))));
+    let too_big = || Error::Load(format!("the model file is empty or larger than {} MiB", MAX_MODEL_BYTES / (1024 * 1024)));
+    // (a FIFO or a device is not opened, and a file that grew past the cap is refused, not cut)
+    let bytes = lcc_readcap::read(path, MAX_MODEL_BYTES).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => too_big(),
+        lcc_readcap::ReadError::Io(e) => Error::Load(format!("{}: {e}", path.display())),
+        lcc_readcap::ReadError::NotAFile => Error::Load(format!("{}: not a regular file", path.display())),
+    })?;
+    if bytes.is_empty() {
+        return Err(too_big());
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(usize::try_from(len).map_err(|_| Error::Load("the model file is too large".into()))?)
-        .map_err(|_| Error::Load("not enough memory to read the model".into()))?;
-    file.take(MAX_MODEL_BYTES).read_to_end(&mut bytes).map_err(|e| Error::Load(e.to_string()))?;
     Ok(bytes)
 }
 
@@ -490,14 +598,52 @@ pub const WEBGPU_TESTED_WINDOWS: (u16, u16) = (1, 31);
 /// Largest file [`pe_file_version`] reads.
 const MAX_PE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Why a DLL's file version is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeVersionUnknown {
+    /// There is no such file.
+    Missing,
+    /// The file could not be read (locked, for example by a virus scan; no permission; not a plain file).
+    Unreadable,
+    /// Read, but larger than the cap, so the version resource may lie past what was read.
+    TooLarge,
+    /// Read whole, but it has no `VS_VERSION_INFO` resource this code understands.
+    NoVersionResource,
+}
+
+impl PeVersionUnknown {
+    fn describe(self) -> &'static str {
+        match self {
+            PeVersionUnknown::Missing => "the file is not there",
+            PeVersionUnknown::Unreadable => "the file could not be read; another program may be holding it, such as a virus scan: try again",
+            PeVersionUnknown::TooLarge => "the file is too large to read its version",
+            PeVersionUnknown::NoVersionResource => "the file has no version",
+        }
+    }
+}
+
 /// The file version (`major.minor.build.revision`) in a Windows DLL's `VS_VERSION_INFO` resource, read as plain bytes
-/// (the library is not loaded); `None` when the file has none or can't be read.
+/// (the library is not loaded); `None` when the file has none or can't be read ([`pe_version_of`] says which).
 pub fn pe_file_version(path: &Path) -> Option<[u16; 4]> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PE_BYTES).read_to_end(&mut bytes).ok()?;
-    file_version_in(&bytes)
+    pe_version_of(path).ok()
+}
+
+/// [`pe_file_version`] with the reason there is no version.
+pub fn pe_version_of(path: &Path) -> Result<[u16; 4], PeVersionUnknown> {
+    // (a FIFO or a device is not opened)
+    let bytes = match lcc_readcap::read_prefix(path, MAX_PE_BYTES, lcc_readcap::Follow::Links) {
+        Ok(bytes) => bytes,
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(PeVersionUnknown::Missing),
+        Err(_) => return Err(PeVersionUnknown::Unreadable),
+    };
+    pe_version_in(&bytes, MAX_PE_BYTES)
+}
+
+/// [`pe_version_of`] on what was read of a file, with the cap it was read under: a file that fills the cap was cut
+/// there, so a version not found in it proves nothing about the rest.
+fn pe_version_in(bytes: &[u8], cap: u64) -> Result<[u16; 4], PeVersionUnknown> {
+    let cut = u64::try_from(bytes.len()).is_ok_and(|n| n >= cap);
+    file_version_in(bytes).ok_or(if cut { PeVersionUnknown::TooLarge } else { PeVersionUnknown::NoVersionResource })
 }
 
 /// [`pe_file_version`] on bytes: the `VS_FIXEDFILEINFO` (signature `0xFEEF04BD`) that follows the `VS_VERSION_INFO`
@@ -518,23 +664,45 @@ pub fn file_version_in(bytes: &[u8]) -> Option<[u16; 4]> {
 }
 
 /// Why the Windows WebGPU plug-in at `path` must not be registered: it was built from an ONNX Runtime newer than
-/// [`WEBGPU_TESTED_WINDOWS`] and `untested` (the setting) does not allow it. `None`: go ahead (other systems, an
-/// unreadable version, a tested one).
+/// [`WEBGPU_TESTED_WINDOWS`], or its version cannot be told, and `untested` (the setting) does not allow it. `None`:
+/// go ahead (other systems, the setting, a tested version, or no such file: there is nothing to register, and ONNX
+/// Runtime says so itself).
+///
+/// This gate keeps out of ONNX Runtime a plug-in known to end the process, which nothing in-process can catch, so it
+/// fails **closed**: a file that cannot be read (a virus scan may hold it for a moment), is too large to be read whole
+/// or has no version is refused too, with the reason and what to do about it.
 pub fn webgpu_refusal(path: &Path, windows: bool, untested: bool) -> Option<String> {
     if !windows || untested {
         return None;
     }
-    let [major, minor, ..] = pe_file_version(path)?;
-    ((major, minor) > WEBGPU_TESTED_WINDOWS).then(|| {
-        format!(
-            "{}: this WebGPU plug-in (ONNX Runtime {major}.{minor}) is newer than the tested one ({}.{}), and newer ones \
-             have ended the app on Windows; set {}=1 to try it anyway",
+    webgpu_verdict(path, pe_version_of(path))
+}
+
+/// The decision of [`webgpu_refusal`] for a Windows system that has not set the override, apart from the file read:
+/// `version` is what reading the plug-in's file version gave. The same decision on every platform, so it is tested
+/// where the Windows file read itself cannot be.
+fn webgpu_verdict(path: &Path, version: Result<[u16; 4], PeVersionUnknown>) -> Option<String> {
+    let setting = lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED");
+    match version {
+        Ok([major, minor, ..]) => ((major, minor) > WEBGPU_TESTED_WINDOWS).then(|| {
+            format!(
+                "{}: this WebGPU plug-in (ONNX Runtime {major}.{minor}) is newer than the tested one ({}.{}), and newer ones \
+                 have ended the app on Windows; set {setting}=1 to try it anyway",
+                path.display(),
+                WEBGPU_TESTED_WINDOWS.0,
+                WEBGPU_TESTED_WINDOWS.1,
+            )
+        }),
+        Err(PeVersionUnknown::Missing) => None,
+        Err(why) => Some(format!(
+            "{}: this WebGPU plug-in is not used because its ONNX Runtime version cannot be checked ({}), and a plug-in newer \
+             than {}.{} has ended the app on Windows; set {setting}=1 to use it anyway",
             path.display(),
+            why.describe(),
             WEBGPU_TESTED_WINDOWS.0,
             WEBGPU_TESTED_WINDOWS.1,
-            lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")
-        )
-    })
+        )),
+    }
 }
 
 /// Whether `<PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED` allows an untested Windows WebGPU plug-in.
@@ -543,18 +711,31 @@ pub fn webgpu_untested_allowed() -> bool {
 }
 
 /// Where the library is looked for, in order: `<PREFIX>_ONNXRUNTIME` when it names a file or folder (`off`/`0`:
-/// nowhere), then beside the executable (Windows), its `lib/`, the Linux packages' `../lib/<binary>/` and `../lib/`,
-/// the macOS bundle's `../Frameworks/`, then (not on Windows, where a bare name would search the current folder) the
-/// bare names for the system's loader.
+/// nowhere), then the path saved with [`set_library_override`], then beside the executable (Windows), its `lib/`, the
+/// Linux packages' `../lib/<binary>/` and `../lib/`, the macOS bundle's `../Frameworks/`, then (not on Windows, where
+/// a bare name would search the current folder) the bare names for the system's loader.
 pub fn library_candidates() -> Vec<PathBuf> {
-    let set = lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty());
-    if set.is_none()
-        && let Some(path) = library_override()
-    {
-        return candidates(Some(path.as_os_str()), None, library_names(), false);
-    }
+    library_plan().0
+}
+
+/// [`library_candidates`] and whether they come from the saved path: the answer the "restart needed" bookkeeping
+/// needs, decided in the one place that decides the candidates (a second copy of the precedence rule could drift from
+/// it). Reads the environment and the saved path once.
+pub(crate) fn library_plan() -> (Vec<PathBuf>, bool) {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    candidates(set.as_deref(), exe_dir.as_deref(), library_names(), !cfg!(windows))
+    library_plan_of(lcc_brand::env_os("ONNXRUNTIME").as_deref(), library_override().as_deref(), exe_dir.as_deref())
+}
+
+/// The decision of [`library_plan`], apart from the process it runs in: `env` is `<PREFIX>_ONNXRUNTIME`, `saved` the
+/// saved path, `exe_dir` the executable's folder. A non-empty environment setting wins over the saved path (an empty
+/// one names nothing), and the saved path wins over looking beside the app. The flag is `true` exactly when the
+/// candidates are the saved path's.
+fn library_plan_of(env: Option<&std::ffi::OsStr>, saved: Option<&Path>, exe_dir: Option<&Path>) -> (Vec<PathBuf>, bool) {
+    let set = env.filter(|v| !v.is_empty());
+    match (set, saved) {
+        (None, Some(path)) => (candidates(Some(path.as_os_str()), None, library_names(), false), true),
+        _ => (candidates(set, exe_dir, library_names(), !cfg!(windows)), false),
+    }
 }
 
 /// Whether ONNX Runtime was switched off with `<PREFIX>_ONNXRUNTIME=off`.

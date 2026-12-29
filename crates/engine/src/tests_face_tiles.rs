@@ -213,7 +213,7 @@ fn face_tiles_never_crash() {
 
     // a damaged cache entry: dropped, and the tile rendered again (from the preview)
     let job = s.face_job(id, FACE, 64).unwrap();
-    let key = job.cache.as_ref().unwrap().1.to_string();
+    let key = job.cache.as_ref().unwrap().asked().to_string();
     assert!(job.run().rendered.is_ok());
     let thumbs = s.library.as_ref().unwrap().thumbs_dir();
     drop(s);

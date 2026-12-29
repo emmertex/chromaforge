@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::ml::{Output, ROW_KIND, ROW_LABEL};
 
+/// The test that changes the saved ONNX Runtime path takes this lock: the path is process-wide state, and the
+/// library that is loaded comes from it (#2330).
+static ONNX_LIBRARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn wait_for(mut cond: impl FnMut() -> bool) {
     let start = Instant::now();
     while !cond() {
@@ -40,6 +44,22 @@ fn session() -> Session {
     let mut s = Session::new();
     s.ml_queue_with(Config::default(), Box::new(|| Ok("Test GPU".into())));
     s
+}
+
+/// An embedder that fails with [`JobError::Device`] while it runs on the graphics card and is `inner` on the CPU: the
+/// queue's GPU-then-CPU re-run (`crate::ml`'s jobs must be able to run twice).
+pub(crate) struct FailsOnGpu(pub Arc<dyn lcc_ml::Encoder>);
+
+impl lcc_ml::Encoder for FailsOnGpu {
+    fn manifest(&self) -> &lcc_ml::ModelManifest {
+        self.0.manifest()
+    }
+    fn encode_images(&self, batch: &[lcc_ml::RgbImage], ctx: &Ctx) -> Result<Vec<Vec<f32>>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_images(batch, ctx) }
+    }
+    fn encode_text(&self, text: &str, ctx: &Ctx) -> Result<Vec<f32>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_text(text, ctx) }
+    }
 }
 
 /// A job that runs until `open` is set or it is cancelled.
@@ -661,6 +681,98 @@ fn search_indexing_pauses_resumes_clears_restarts_and_semantic_search_switches_o
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The search index takes what the computer can hold: a full one takes no more photos and says so; one too large to
+/// load is left exactly as it is; and with room again it loads whole.
+#[test]
+fn a_search_index_beyond_the_memory_bound_stops_growing_and_is_never_overwritten() {
+    let d = temp_dir("memory-bound");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let record = lcc_ml::store::resident_record_bytes(lcc_ml::ModelManifest::read_dir(&src).unwrap().embed_dim);
+    let photos: Vec<String> = [[240, 30, 20, 255], [20, 50, 240, 255], [30, 220, 40, 255]]
+        .iter()
+        .enumerate()
+        .map(|(i, rgba)| {
+            let p = d.join("photos").join(format!("p{i}.png"));
+            write_solid_png(&p, *rgba);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let open = |limit: Option<u64>| {
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models_dir.clone());
+        s.ml.store_limit = limit;
+        s.open_library(&lib_dir, false).unwrap();
+        s
+    };
+
+    // room for two of the three
+    let mut s = open(Some(2 * record));
+    s.execute("library.import", &json!({"paths": photos})).unwrap();
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    pump_ml_until(&mut s, |v| v["indexedPhotos"] == 2);
+    for _ in 0..40 {
+        let v = s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
+        assert_eq!(v["indexedPhotos"], 2, "{v}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = s.execute("ml.indexStatus", &json!({})).unwrap();
+    assert_eq!((st["state"].clone(), st["done"].clone(), st["total"].clone()), (json!("idle"), json!(2), json!(3)), "{st}");
+    assert!(st["problem"].as_str().unwrap().contains("full at 2 photos"), "{st}");
+    assert!(s.execute("ml.index", &json!({})).unwrap()["problem"].as_str().unwrap().contains("full at 2"));
+    s.ml.save_store_now();
+    drop(s);
+    let file = lib_dir.join(lcc_ml::store::store_file_name("test-clip"));
+    let saved = std::fs::read(&file).unwrap();
+
+    // room for one only: the file is not loaded, searches say why, and nothing is written over it
+    let mut small = open(Some(record));
+    let _ = small.execute("ml.status", &json!({}));
+    let err = small.execute("search.semantic", &json!({"text": "red"})).unwrap_err().to_string();
+    assert!(err.contains("left as it is"), "{err}");
+    // it says what to do
+    assert!(err.contains("Clear…") && err.contains("Resume") && err.contains("more memory"), "{err}");
+    // the grid's search fails the same way and leaves the filter as it was: no search is shown that didn't happen
+    small.execute("library.filter", &json!({"text": "p"})).unwrap();
+    let shown = small.visible().len();
+    for params in [json!({"semantic": "red"}), json!({"semantic": "red", "text": "", "rating": 5})] {
+        let err = small.execute("library.filter", &params).unwrap_err().to_string();
+        assert!(err.contains("left as it is"), "{err}");
+        assert_eq!((small.filter.semantic.as_deref(), small.filter.text.as_str(), small.filter.rating), (None, "p", 0));
+        assert_eq!(small.visible().len(), shown);
+    }
+    small.execute("library.clearFilter", &json!({})).unwrap();
+    assert!(small.execute("ml.index", &json!({})).unwrap_err().to_string().contains("left as it is"));
+    // the model itself is still there for what needs no index
+    assert!(small.ensure_encoder_for_test().is_ok());
+    for _ in 0..10 {
+        let _ = small.execute("ml.pump", &json!({"pace": "full"}));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = small.execute("ml.indexStatus", &json!({})).unwrap();
+    assert!(st["problem"].as_str().unwrap().contains("left as it is"), "{st}");
+    drop(small);
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+    // Restart on a refused index clears it, and indexing starts over within the bound
+    let mut restarted = open(Some(record));
+    let _ = restarted.execute("ml.status", &json!({}));
+    restarted.execute("ml.restart", &json!({})).unwrap();
+    let v = pump_ml_until(&mut restarted, |v| v["indexedPhotos"] == 1);
+    assert_eq!(v["indexedPhotos"], 1, "{v}");
+    assert!(restarted.execute("ml.indexStatus", &json!({})).unwrap()["problem"].as_str().unwrap().contains("full at 1"));
+    restarted.ml.save_store_now();
+    drop(restarted);
+
+    // no override: this computer holds it, and the third photo is indexed
+    let mut again = open(None);
+    let v = pump_ml_until(&mut again, |v| v["indexedPhotos"] == 3);
+    assert_eq!(v["indexedPhotos"], 3, "{v}");
+    assert!(again.execute("ml.indexStatus", &json!({})).unwrap()["problem"].is_null());
+}
+
 /// A fault that fails every photo (here: a model whose weights have gone) pauses background indexing after a run of
 /// failures instead of going through the whole library, on every start; the row says why on hover, and resuming tries
 /// again.
@@ -759,6 +871,7 @@ fn photos_that_cant_be_read_are_skipped_and_indexing_goes_on() {
 /// photos at every start), they never count as photos left, and one whose original comes back is indexed then.
 #[test]
 fn photos_that_cant_be_indexed_are_not_tried_again_at_every_launch() {
+    crate::sched::dont_wait_for_other_screens();
     let d = temp_dir("skips-across-launches");
     let lib_dir = d.join("lib");
     let models_dir = d.join("ml-models");
@@ -934,6 +1047,49 @@ fn ai_keywords_add_words_once_skip_tagged_photos_and_write_sidecars() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// AI keywords written to a sidecar are written as every automatic write is: a sidecar another app changed that the
+/// library hasn't read is left as it is (and reported), the tagging stays in the catalog, and a sidecar that is ours is
+/// written and recorded in step.
+#[test]
+fn ai_keywords_leave_a_sidecar_another_app_changed_and_record_the_ones_they_write() {
+    use lcc_catalog::XmpStatus;
+    let d = temp_dir("aikw-conflict");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let warm_path = d.join("photos").join("warm.png");
+    let cool_path = d.join("photos").join("cool.png");
+    write_solid_png(&warm_path, [240, 30, 20, 255]);
+    write_solid_png(&cool_path, [20, 50, 240, 255]);
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(d.join("ml-models"));
+    s.open_library(d.join("lib"), false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [warm_path.to_string_lossy(), cool_path.to_string_lossy()]})).unwrap();
+    let warm = s.catalog.photos().find(|p| p.file_name == "warm.png").unwrap().id;
+    let cool = s.catalog.photos().find(|p| p.file_name == "cool.png").unwrap().id;
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("ml.keywords.settings", &json!({"builtin": false, "extra": "golden sunset, deep blue ocean, green forest, purple flower", "minScore": -1, "minZ": 0, "maxKeywords": 1}))
+        .unwrap();
+    // both photos have a sidecar the library is in step with; another app then edits the warm photo's
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [warm.0, cool.0]})).unwrap();
+    let warm_xmp = d.join("photos").join("warm.xmp");
+    let mut theirs = std::fs::read_to_string(&warm_xmp).unwrap();
+    theirs.push_str("\n<!-- another app's edit -->\n");
+    std::fs::write(&warm_xmp, &theirs).unwrap();
+
+    let r = s.execute("photo.aiKeywords", &json!({"ids": [warm.0, cool.0], "wait": true, "writeFiles": true})).unwrap();
+    assert_eq!(r["taggedCount"], 2, "the keywords are in the catalog either way: {r}");
+    assert_eq!(std::fs::read_to_string(&warm_xmp).unwrap(), theirs, "the other app's sidecar is left as it is");
+    let errors = r["fileErrors"].as_array().unwrap();
+    assert_eq!((errors.len(), &errors[0]["id"]), (1, &json!(warm.0)), "{r}");
+    assert_eq!(s.xmp_status(warm), XmpStatus::Conflict);
+    // the cool photo's sidecar was ours: written, and in step with the catalog
+    assert_eq!(r["written"].as_array().unwrap().len(), 1, "{r}");
+    assert!(std::fs::read_to_string(d.join("photos").join("cool.xmp")).unwrap().contains("deep blue ocean"));
+    assert_eq!(s.xmp_status(cool), XmpStatus::InSync);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
     let d = temp_dir("aikw-bg");
@@ -958,5 +1114,38 @@ fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
     assert!(!s.activity.list().iter().any(|t| t.kind == "mlKeywords"));
     // reported once
     assert!(s.execute("ml.pump", &json!({})).unwrap()["keywordsDone"].is_null());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The ONNX Runtime library the user picks is always saved, even when the runtime is already loaded: a shared
+/// library cannot be swapped, so the answer says the choice waits for the next start (#2330).
+#[test]
+fn the_chosen_onnx_runtime_library_is_saved_and_the_restart_is_reported() {
+    let _g = ONNX_LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let d = temp_dir("onnx-library");
+    let library = d.join("onnxruntime.dll");
+    std::fs::write(&library, b"").unwrap();
+    let mut s = Session::new().with_fs();
+
+    // a path that does not exist is refused
+    let err = s.execute("ml.onnxRuntime.configure", &json!({"path": d.join("nothing-here.dll").to_string_lossy()})).unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+
+    // a path that exists is saved, and the answer says whether it waits for a restart
+    let r = s.execute("ml.onnxRuntime.configure", &json!({"path": library.to_string_lossy()})).unwrap();
+    assert_eq!(r["libraryOrFolder"], library.to_string_lossy().as_ref(), "{r}");
+    assert!(r["restartRequired"].is_boolean(), "{r}");
+    let status = s.execute("ml.status", &json!({})).unwrap();
+    assert_eq!(status["onnxRuntime"]["configuredLibrary"], library.to_string_lossy().as_ref(), "{status}");
+    // the restart flag is a flag in the status too, so the UI can read it as one
+    assert!(status["onnxRuntime"]["restartRequired"].is_boolean(), "{status}");
+
+    // automatic discovery again, without asking a graphics driver (the app does this while drawing its first frame)
+    let asks = lcc_gpu::steps::driver_asks_on_this_thread();
+    let r = s.execute("ml.onnxRuntime.configure", &json!({"path": ""})).unwrap();
+    assert_eq!(lcc_gpu::steps::driver_asks_on_this_thread(), asks, "only `probe` asks the drivers");
+    assert_eq!(r["libraryOrFolder"], Value::Null, "{r}");
+    let status = s.execute("ml.status", &json!({})).unwrap();
+    assert!(status["onnxRuntime"]["configuredLibrary"].is_null(), "{status}");
     let _ = std::fs::remove_dir_all(&d);
 }

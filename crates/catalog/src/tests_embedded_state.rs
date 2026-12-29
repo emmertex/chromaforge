@@ -1,5 +1,5 @@
 //! The embedded-metadata sync baseline (issue #2258): the per-category state table, what a read records, the derived
-//! pending state, what the prints do and don't follow, hostile stamps, and the format-30 op and field.
+//! pending state, what the prints do and don't follow, hostile stamps, and the format-34 op and field.
 
 use std::sync::Arc;
 

@@ -371,7 +371,7 @@ fn opening_crop_after_a_sync_keeps_the_new_render_over_the_old_thumbnail() {
     let thumb_look = move |h: &Headless| h.app.renderer.thumb(id).and_then(|t| t.placement).map(|p| p.look);
     assert!(frames(&mut h, T, |_| {}, |h| thumb_look(h) == Some(before)), "the thumbnail from before the sync");
     // (with the filmstrip away nothing asks for the thumbnail again: it stays as it was before the sync)
-    h.app.run("view.filmstrip", json!({})).expect("the filmstrip hides");
+    h.app.run("panel.bottom", json!({})).expect("the filmstrip hides");
     edit(&mut h, id, |d| {
         d.light.exposure = 0.7;
         d.crop.geometry.rect = SYNCED;

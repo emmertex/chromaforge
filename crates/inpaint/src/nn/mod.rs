@@ -35,10 +35,8 @@ pub struct Model {
 impl Model {
     /// Read the model at `path`.
     pub fn load(path: &Path) -> Result<Self> {
-        use std::io::Read;
-        let file = std::fs::File::open(path).map_err(|e| NnError(format!("cannot open the model: {e}")))?;
-        let mut bytes = Vec::new();
-        file.take(proto::MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| NnError(format!("cannot read the model: {e}")))?;
+        // (a FIFO or a device is not opened, and a file past the size a model may have is refused, not cut)
+        let bytes = lcc_readcap::read(path, proto::MAX_BYTES as u64).map_err(|e| NnError(format!("cannot read the model: {e}")))?;
         Self::from_bytes(&bytes)
     }
 

@@ -109,11 +109,7 @@ fn crs_props(bytes: &[u8]) -> (Option<String>, lcc_engine::crs::Props) {
 fn sidecar_props(raw: &Path) -> Option<lcc_engine::crs::Props> {
     let candidates = [raw.with_extension("xmp"), raw.with_extension("XMP"), PathBuf::from(format!("{}.xmp", raw.display()))];
     candidates.iter().find_map(|p| {
-        let len = std::fs::metadata(p).ok()?.len();
-        if len > 64 << 20 {
-            return None;
-        }
-        let text = std::fs::read_to_string(p).ok()?;
+        let text = lcc_readcap::read_text(p, 64 << 20, lcc_readcap::Follow::Links).ok()?;
         lcc_meta::parse_xmp(&text).ok().map(|d| d.properties)
     })
 }
@@ -201,7 +197,7 @@ fn render_ours(raw: &Path, export_xmp: Option<&str>, space: &str, edge: u32) -> 
     let p = json!({"format": "tiff", "bitDepth": 16, "colorSpace": space, "longEdge": edge, "metadata": "none"});
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     let e = export_photo(&mut s, id, &o, 1)?;
-    Ok(Ours { bytes: e.bytes, applied, partial })
+    Ok(Ours { bytes: e.into_contents()?, applied, partial })
 }
 
 /// Check every raw/export pair under `raws` and `exports`. `progress` is called before each photo with

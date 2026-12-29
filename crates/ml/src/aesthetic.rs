@@ -5,7 +5,7 @@
 //!
 //! Two kinds of head:
 //! - **Prompts** ([`Head::from_prompts`]): zero-shot, the way CLIP compares a photo with captions. Each pair of
-//!   opposite captions ([`PROMPTS`], "a beautiful photo" / "an ugly photo", …) is embedded by the text tower; the
+//!   opposite captions ([`PROMPTS`], "a photo of a beautiful photo" / "a photo of an ugly photo", …) is embedded by the text tower; the
 //!   head is the mean good caption minus the mean bad caption, times CLIP's logit scale ([`LOGIT_SCALE`]), so
 //!   `sigmoid(w · e)` is the two-way softmax CLIP would give the pair. Needs nothing but the model. The idea of
 //!   scoring with antonym prompts is from CLIP-IQA (Wang, Chan & Loy, AAAI 2023), read as a reference; no code or
@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 pub const HEAD_VERSION: u32 = 1;
 /// The largest head file read (bytes).
 pub const MAX_HEAD_BYTES: u64 = 1024 * 1024;
-/// The largest embedding a head may take.
-pub const MAX_EMBED_DIM: usize = 4096;
+/// The largest embedding a head may take (the embedding models' own limit).
+pub use crate::manifest::MAX_EMBED_DIM;
 /// CLIP's learned logit scale (`exp(4.6052) = 100`), used to turn caption similarities into the prompts head.
 pub const LOGIT_SCALE: f32 = 100.0;
 /// The lowest and highest score.
@@ -37,12 +37,17 @@ pub const MIN_FIT_PHOTOS: usize = 20;
 pub const MAX_FIT_PHOTOS: usize = 20_000;
 
 /// Opposite caption pairs for the prompts head: (good, bad). Several pairs, so no one wording decides.
+///
+/// Each caption is written in the form the text tower embeds it in: it starts with
+/// [`crate::tags::PHOTO_PROMPT_PREFIX`], which the CLIP encoder leaves alone (its search-query wrapper would otherwise
+/// write "a photo of " in front of "a beautiful photo", and the head would be built from captions other than the ones
+/// written here). A test pins that no caption is rewritten on its way to the encoder.
 pub const PROMPTS: &[(&str, &str)] = &[
-    ("a beautiful photo", "an ugly photo"),
-    ("a stunning, well composed photograph", "a dull, badly composed photograph"),
-    ("a professional photo with great lighting", "an amateur snapshot with poor lighting"),
-    ("an award-winning photograph", "a forgettable, boring photograph"),
-    ("a sharp, well exposed, striking image", "a blurry, badly exposed, messy image"),
+    ("a photo of a beautiful photo", "a photo of an ugly photo"),
+    ("a photo of a stunning, well composed photograph", "a photo of a dull, badly composed photograph"),
+    ("a photo of a professional photo with great lighting", "a photo of an amateur snapshot with poor lighting"),
+    ("a photo of an award-winning photograph", "a photo of a forgettable, boring photograph"),
+    ("a photo of a sharp, well exposed, striking image", "a photo of a blurry, badly exposed, messy image"),
 ];
 
 /// Where a head came from.
@@ -578,6 +583,56 @@ mod tests {
         assert!(fit(&varied, &prior, "", &|| true).unwrap_err().contains("cancelled"));
     }
 
+    /// `json` padded with trailing whitespace (which JSON ignores) to exactly `len` bytes.
+    fn padded_to(json: &[u8], len: usize) -> Vec<u8> {
+        let mut v = json.to_vec();
+        assert!(v.len() <= len);
+        v.resize(len, b' ');
+        v
+    }
+
+    /// The size cap is on the bytes read: a valid head padded to exactly the cap loads, one byte more is refused for
+    /// its size (not for failing to parse, which all-blank padding would also do).
+    #[test]
+    fn the_head_file_size_cap_is_inclusive() {
+        let json = prompts_head(8).to_json().unwrap();
+        let cap = MAX_HEAD_BYTES as usize;
+        assert!(Head::from_json(&padded_to(&json, cap)).is_ok());
+        let over = Head::from_json(&padded_to(&json, cap + 1)).unwrap_err();
+        assert!(over.contains("at most"), "{over}");
+    }
+
+    #[test]
+    fn the_embedding_dimension_cap_is_inclusive() {
+        let mut h = Head {
+            version: HEAD_VERSION,
+            embedder: "x".into(),
+            embed_dim: MAX_EMBED_DIM as u32,
+            origin: Origin::Prompts,
+            weights: vec![0.0; MAX_EMBED_DIM],
+            bias: 0.0,
+            source: String::new(),
+            report: None,
+        };
+        assert!(h.validate().is_ok());
+        // the largest head still fits the file size cap
+        assert!(h.to_json().unwrap().len() as u64 <= MAX_HEAD_BYTES);
+        h.embed_dim += 1;
+        h.weights.push(0.0);
+        assert!(h.validate().is_err());
+    }
+
+    /// The captions the head is built from reach the encoder as written (see [`PROMPTS`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_prompt_captions_are_not_rewritten_on_their_way_to_the_encoder() {
+        for (good, bad) in PROMPTS {
+            for caption in [good, bad] {
+                assert_eq!(crate::clip::prompt_variants(caption), vec![(*caption).to_string()], "{caption}");
+            }
+        }
+    }
+
     #[test]
     fn hostile_heads_and_inputs_are_errors() {
         let h = prompts_head(8);
@@ -594,7 +649,6 @@ mod tests {
         ] {
             assert!(Head::from_json(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
-        assert!(Head::from_json(&vec![b' '; MAX_HEAD_BYTES as usize + 1]).is_err());
         assert!(Head::from_prompts("x", &[], &[]).is_err());
         assert!(Head::from_prompts("x", &[vec![1.0]], &[]).is_err());
         assert!(Head::from_prompts("x", &[vec![0.0, 0.0]], &[vec![1.0, 0.0]]).is_err());

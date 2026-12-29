@@ -1,0 +1,13 @@
+[package]
+name = "lcc-zipread"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zip reading (L0): the one strict reader of a zip's directory and its stored or deflated files, bounded by what the caller allows. Pure Rust (miniz_oxide, crc32fast)."
+
+[lints]
+workspace = true
+
+[dependencies]
+miniz_oxide = { workspace = true }
+crc32fast = { workspace = true }

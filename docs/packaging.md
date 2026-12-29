@@ -30,7 +30,7 @@ Packaged builds ship one engine binary; `main` runs `lcc_cli::main_with` (`apps/
 | Windows `.msi` / portable zip | ~0.5 MB console launcher `chromaforge-cli.exe` spawning `chromaforge.exe --cli …` inside a kill-on-close job object (external editors stay outside job) | `apps/cli-launcher`, `crates/winjob`, `packaging/windows/package.ps1` |
 | Nix | Symlink to wrapped `chromaforge` | `nix/package.nix` |
 
-- **Name sensitivity:** User symlinks must keep the exact name `chromaforge-cli` (e.g. `ln -sf …/Contents/MacOS/chromaforge-cli ~/.local/bin/chromaforge-cli`).
+- **Name sensitivity:** User symlinks must keep the exact name `chromaforge-cli` (e.g. `ln -sf …/Contents/MacOS/chromaforge-cli ~/.local/bin/chromaforge-cli`). A tool that resolves the link first (`realpath`, `readlink -f`, Python's `Path.resolve()`) starts the app instead: put `--cli` first (`Chromaforge --cli run …`). An option the app doesn't know then fails with a line naming `chromaforge-cli` and `--cli`, ahead of the app's usage text, and the app's `--help` lists both.
 - **Headless Linux deps:** Hard-links only `libc`, `libm`, `libgcc_s`, and loader; X11/Wayland/xkbcommon/EGL/GL/Vulkan are dlopened only by the GUI window (verified in bare arm64 Ubuntu chroot, 2026-11-21).
 - **Overhead:** Negligible (`--version`: 1.25 ms vs 1.21 ms; `commands --json`: 28.2 ms both; ~+1 MB peak RSS, arm64 Linux median of 50).
 - **Updates:** CLI calls `lcc_updater::mark_command_line_tool` so macOS bundle CLI never updates over the app.

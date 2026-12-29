@@ -1,4 +1,5 @@
-use egui::{Align2, RichText, vec2};
+use crate::dialog_window::HoldWidth as _;
+use egui::{RichText, vec2};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -151,19 +152,16 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::get(ctx);
-    let mut choice = None;
+    let id = egui::Id::new("camera-roll-prompt");
+    let mut choice = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id).then_some(false);
     let frame = crate::dialog_frame::card_frame(ctx);
     let shown = egui::Window::new(crate::i18n::tr("Add Your Camera Roll?"))
-        .id(egui::Id::new("camera-roll-prompt"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(420.0)
+        .held(crate::dialog_window::Kind::Question, id, 436.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 400.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Add Your Camera Roll?"), None);
             ui.add(
@@ -176,6 +174,14 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
                 .wrap(),
             );
             ui.label(RichText::new(crate::i18n::tr("You can add it later from Settings ▸ Folders.")).color(t.text_dim));
+            if crate::look::dense(ui).is_some() {
+                // the new look: keys of one size at the right, Add the blue one
+                match crate::dialog_look::foot_keys(ui, &[("Not Now", "button:cameraRollNotNow", true), ("Add Camera Roll", "button:cameraRollAdd", true)]) {
+                    Some(0) => choice = Some(false),
+                    Some(_) => choice = Some(true),
+                    None => {}
+                }
+            } else {
             ui.horizontal(|ui| {
                 for (id, label, add) in [("cameraRollAdd", "Add Camera Roll", true), ("cameraRollNotNow", "Not Now", false)] {
                     let r = ui.add(egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
@@ -185,6 +191,7 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
             });
+            }
         });
 
     if let Some(w) = &shown {

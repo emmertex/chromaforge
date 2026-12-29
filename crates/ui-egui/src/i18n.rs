@@ -63,9 +63,7 @@ macro_rules! language_table {
                             .iter()
                             .map(|language| {
                                 let catalog = match *language { $(Self::$variant => Some($catalog),)* _ => None };
-                                let mut messages = parse(catalog);
-                                messages.extend(parse(crate::i18n_fork::overlay(language.code())));
-                                (*language, messages)
+                                (*language, parse(catalog))
                             })
                             .collect()
                     })
@@ -213,14 +211,14 @@ impl<'de> Deserialize<'de> for Locale {
 
 thread_local! {
     static LOCALE: std::cell::Cell<Locale> = const { std::cell::Cell::new(Locale::En) };
-    /// The host's answer for the "Auto" language ([`set_default_language`]).
+    /// The host's answer for System default ([`set_default_language`]).
     static DEFAULT_LANGUAGE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install the language the "Auto" setting resolves to when nothing is stored. The browser host
-/// calls this once at startup with the browser's own languages ([`locale_from_tags`]); the
-/// desktop host doesn't: there Auto keeps following the environment. Must run before the UI state
-/// is first constructed.
+/// Install the language System default resolves to. The browser and desktop hosts call this once at
+/// startup with the browser's or the system's own languages ([`locale_from_tags`]); headless runs
+/// and tests don't, so they never depend on the machine. Must run before the UI state is first
+/// constructed or loaded.
 pub fn set_default_language(language: Locale) {
     DEFAULT_LANGUAGE.with(|slot| slot.set(Some(language)));
 }
@@ -236,9 +234,9 @@ fn first_in_build(build_language: Option<&str>, tags: &[String]) -> Option<Local
     tags.iter().filter_map(|tag| Locale::parse_tag(tag)).find(|language| Locale::offered_by(build_language, *language))
 }
 
-/// The UI language "Auto" resolves to: the environment's (`<ENV_PREFIX>_LANGUAGE=zh-hans`, for
-/// headless runs), or the host-installed default ([`set_default_language`], the browser's languages
-/// on the web), else English; in a single-language build, English unless that is the build's language.
+/// The UI language System default resolves to: the environment's (`<ENV_PREFIX>_LANGUAGE=zh-hans`, for
+/// headless runs), or the host-installed default ([`set_default_language`], the browser's or the
+/// system's languages), else English; in a single-language build, English unless that is the build's language.
 pub fn default_language() -> Locale {
     let env = lcc_brand::env("LANGUAGE").and_then(|value| Locale::parse_tag(&value));
     default_in(lcc_engine::fonts::BUILD_LANGUAGE, env, DEFAULT_LANGUAGE.with(std::cell::Cell::get))
@@ -289,6 +287,8 @@ pub(crate) const CONTEXTUAL: &[(&str, &str)] = &[
     // Glow's composite modes: not the Add button, nor the slideshow's Screen aspect
     ("glow composite", "Screen"),
     ("glow composite", "Add"),
+    // the section of a release's most important changes: not the tone slider
+    ("release notes", "Highlights"),
 ];
 
 /// `"<context>|<English>"` split into its context and English message, when it is one of
@@ -476,6 +476,18 @@ pub fn source_label(source: lcc_engine::LibrarySource, catalog: &lcc_catalog::Ca
 /// What the grid is titled for the session's source: [`source_label`], or a library folder's last
 /// two names (`photos/travel`; the folder's name is the user's and stays verbatim).
 pub fn source_title(session: &lcc_engine::Session) -> String {
+    // several sources: how many, and of which kind when they are all one
+    if let Some(members) = session.union() {
+        let n = members.len();
+        let all = |k: fn(&lcc_engine::LibrarySource) -> bool| members.iter().all(|m| k(&m.source));
+        return if all(|s| matches!(s, lcc_engine::LibrarySource::Album(_))) {
+            tr_format!("{n} collections", n = n)
+        } else if all(|s| *s == lcc_engine::LibrarySource::LibraryFolder) {
+            tr_format!("{n} folders", n = n)
+        } else {
+            tr_format!("{n} sources", n = n)
+        };
+    }
     match (session.source, session.library_folder.as_deref()) {
         (lcc_engine::LibrarySource::LibraryFolder, Some(path)) => lcc_catalog::folders::folder_label(path),
         (source, _) => source_label(source, &session.catalog),
@@ -698,8 +710,28 @@ pub fn rules_label(rules: &lcc_catalog::RuleSet, catalog: &lcc_catalog::Catalog)
     if language() == Locale::En { rules.describe_with(catalog) } else { describe(rules, catalog, 0) }
 }
 
+/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
+pub(crate) fn file_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} B"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Each unit begins at its own size, not a byte before.
+    #[test]
+    fn a_size_changes_unit_at_the_boundary() {
+        use super::file_size;
+        assert_eq!([0, 1023, 1024, 2047].map(file_size), ["0 B", "1023 B", "1 KB", "1 KB"]);
+        assert_eq!([(1 << 20) - 1, 1 << 20].map(file_size), ["1023 KB", "1.0 MB"]);
+        // (a size just under the next unit rounds up in its own)
+        assert_eq!([(1 << 30) - 1, 1 << 30, 3 << 29].map(file_size), ["1024.0 MB", "1.0 GB", "1.5 GB"]);
+    }
+
     /// The fast-scroll handle's label: day, month and year forms, and nothing for a key that is no date.
     #[test]
     fn the_scroll_label_is_a_short_date_for_each_grouping() {
@@ -1001,7 +1033,7 @@ mod tests {
         assert_eq!(Locale::parse_tag("xx"), None);
     }
 
-    /// The web host's "Auto" (issue #2085): the browser's `navigator.languages` in order, first
+    /// The web host's System default (issue #2085): the browser's `navigator.languages` in order, first
     /// shipped language wins, unsupported tags are skipped, an empty or foreign list stays English
     /// ([`default_language`] fallback).
     #[test]
@@ -1125,9 +1157,7 @@ mod tests {
     #[test]
     fn translated_catalogs_do_not_use_missing_menu_triangles() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-        // upstream's catalogs and the fork's rows the build merges over them (`locales/fork/`)
-        let entries = std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(dir.join("fork")).unwrap());
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -1376,11 +1406,10 @@ mod tests {
         let ctx = fonts_ctx(&[]);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         for (locale, letters, ranges) in languages {
             app.ui.dialog = None;
             let text = painted_text(&ctx, &mut app, locale);
-            assert!(text.contains(locale.tr("My Photos")) && text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
+            assert!(text.contains(locale.tr("All Photographs")), "{locale:?}: {text}");
             for (command, title) in [("app.about", "About {app}"), ("app.shortcuts", "Keyboard Shortcuts"), ("app.settings", "Settings")] {
                 app.ui.dialog = None;
                 app.run(command, serde_json::json!({})).unwrap();
@@ -1483,13 +1512,6 @@ mod tests {
         set_language(Locale::En);
     }
 
-    /// Upstream's My Photos sidebar is one of Develop's Classic panels now, hidden until it is
-    /// asked for: the tests that look for its labels (Meine Fotos, Мої фото, My Photos) show it
-    /// first, so what they read is on screen.
-    fn show_my_photos(app: &mut crate::LccApp) {
-        app.ui.hidden_panels.retain(|p| *p != crate::module::PanelId::Sources);
-    }
-
     /// The text the whole window paints over a few frames in `language`.
     fn painted_text(ctx: &egui::Context, app: &mut crate::LccApp, language: Locale) -> String {
         fn collect(shape: &egui::epaint::Shape, text: &mut String) {
@@ -1532,15 +1554,13 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         app.ui.left_panel = true;
-        show_my_photos(&mut app);
         let ids = |app: &crate::LccApp| crate::menus::menu_entries(app).into_iter().map(|entry| entry.id).collect::<Vec<_>>();
         let english_ids = ids(&app);
         for language in Locale::ALL {
             let text = painted_text(&ctx, &mut app, *language);
             // (Classic names the catalog's row All Photographs, as Lightroom Classic)
-            for label in ["My Photos", "All Photographs"] {
-                assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
-            }
+            let label = "All Photographs";
+            assert!(text.contains(language.tr(label)), "{language:?}: {label} -> {:?} not in\n{text}", language.tr(label));
             assert_eq!(app.font_language, *language, "the fonts follow the language");
             assert_eq!(ids(&app), english_ids, "{language:?}: command ids are presentation-independent");
         }
@@ -1732,6 +1752,7 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         crate::panels::presets::reveal(&mut app).unwrap();
+        crate::tests_panels::hide_catalog_and_folders(&mut app);
         let builtin = app.session.presets.iter().find(|p| p.name == "Warm Glow").unwrap().clone();
         app.session.presets.push(lcc_develop::Preset { id: "user.test".into(), builtin: false, ..builtin });
         let zh = Locale::ZhHant;
@@ -1804,7 +1825,7 @@ mod tests {
     }
 
     /// No language lacks any of the messages and formats the gaps report knows (Help ▸ What's New's
-    /// lines aside, upstream's release notes): a gap would show English text.
+    /// lines aside, the release notes): a gap would show English text.
     #[test]
     fn no_language_has_translation_gaps() {
         let notes = whats_new_lines();
@@ -1858,6 +1879,8 @@ mod tests {
             "Imported Photos",
         ]);
         labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+        // the sections of the release notes
+        labels.extend(lcc_notes::SECTIONS.iter().filter(|section| !lcc_notes::NOT_IN_APP.contains(section)));
         // and every literal the source hands to `tr` or a helper that translates (`tr_format!`
         // messages are the formats' list); a place that asks with a context needs the plain message
         let formats = format_messages();
@@ -1875,25 +1898,25 @@ mod tests {
             .collect()
     }
 
-    /// Help ▸ What's New, line by line as the dialog looks each one up.
+    /// Help ▸ What's New's own text, line by line as the dialog looks each one up. Its headings aren't in it: the
+    /// sections' names are messages like any other.
     fn whats_new_lines() -> Vec<&'static str> {
         crate::panels::dialogs::WHATS_NEW
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("# "))
-            .map(|line| line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.strip_prefix("- ").unwrap_or(line))
             .collect()
     }
 
-    /// `locales/<code>-formats.json` with the fork's rows (`locales/fork/`) over it, as `build.rs`
-    /// compiles them into `tr_format!`, without empty translations.
+    /// `locales/<code>-formats.json` as `build.rs`
+    /// compiles it into `tr_format!`, without empty translations.
     fn formats_catalog(code: &str) -> BTreeMap<String, String> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
             std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
         };
         let mut messages = read(dir.join(format!("{code}-formats.json")));
-        messages.extend(read(dir.join("fork").join(format!("{code}-formats.json"))));
         messages.retain(|_, text| !text.is_empty());
         messages
     }
@@ -2066,7 +2089,8 @@ mod picker_order_tests {
             lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
             return;
         }
-        let menu: Vec<&str> = crate::menus::LANGUAGE_COMMANDS.iter().map(|c| c.1).collect();
+        // (System default, above them, is not a language)
+        let menu: Vec<&str> = crate::menus::LANGUAGE_COMMANDS.iter().filter(|c| c.0 != crate::menus::SYSTEM_LANGUAGE_COMMAND).map(|c| c.1).collect();
         let picker: Vec<&str> = Locale::for_picker().into_iter().map(Locale::name).collect();
         assert_eq!(menu, picker, "Edit ▸ Language and the Settings row list the languages the same way");
     }

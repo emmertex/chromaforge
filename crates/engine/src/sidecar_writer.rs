@@ -53,6 +53,8 @@ struct State {
     stop: bool,
     /// The folder of the write being made.
     current: Option<PathBuf>,
+    /// The photo file of the write being made.
+    writing: Option<PathBuf>,
     /// The batch running (jobs queued since the writer was last idle): how many are done of how many, and its row in
     /// the activity stack while it runs.
     batch_done: u64,
@@ -129,6 +131,25 @@ impl Writer {
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
     }
 
+    /// The photo file whose sidecar is being written now.
+    pub fn writing(&self) -> Option<PathBuf> {
+        lock(&self.shared).writing.clone()
+    }
+
+    /// Forget every write that has not started: its packet is of the library as held in memory. Each one's photo and
+    /// original are given back, so the write can be made again from a library opened anew. A write being made goes on,
+    /// and its result comes with the finished ones ([`Writer::take_done`]).
+    pub fn take_queued(&self) -> Vec<(PhotoId, PathBuf)> {
+        let mut s = lock(&self.shared);
+        let State { queue, jobs, .. } = &mut *s;
+        let taken = queue.drain(..).filter_map(|id| jobs.remove(&id).map(|j| (id, j.original))).collect();
+        jobs.clear();
+        // (the batch's count is of what was queued: nothing queued is left to count)
+        s.batch_total = s.batch_done;
+        self.shared.1.notify_all();
+        taken
+    }
+
     /// Wait until every queued write is made, at most `timeout`. Whether it is idle.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
@@ -177,8 +198,10 @@ impl Writer {
 
 impl Drop for Writer {
     /// The queued writes are still made while the process runs (the thread ends when the queue is empty). A write the
-    /// app quit before is lost: its photo is never recorded in step, so it shows as changed in the catalog (the grid
-    /// badge, the Metadata Status filter) until its sidecar is saved.
+    /// app quit before (this waits at most [`SHUTDOWN_LIMIT`]) is lost: its photo is never recorded in step. A photo
+    /// that already had a sidecar stamp shows as changed in the catalog (the grid badge, the Metadata Status filter)
+    /// until its sidecar is saved; one that never had a sidecar has no stamp, shows as unknown, and is not retried
+    /// after a restart until it is edited again (the in-memory unsaved list does not survive the quit).
     fn drop(&mut self) {
         self.shutdown(SHUTDOWN_LIMIT);
     }
@@ -196,11 +219,14 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                     if let Some(job) = s.jobs.remove(&id) {
                         s.busy += 1;
                         s.current = job.preferred.parent().map(PathBuf::from);
+                        s.writing = Some(job.original.clone());
                         let guard = row.get_or_insert_with(|| {
                             activity.start(
                                 "sidecars",
                                 "Writing XMP sidecars",
-                                crate::activity::Cancel::MustFinish("XMP files are being written; closing the catalog waits for the queue"),
+                                crate::activity::Cancel::MustFinish(
+                                    "XMP files are being written; closing the catalog waits a few seconds for the queue",
+                                ),
                             )
                         });
                         guard.progress(s.batch_done, s.batch_total);
@@ -224,6 +250,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         let mut s = lock(shared);
         s.busy = s.busy.saturating_sub(1);
         s.current = None;
+        s.writing = None;
         s.batch_done += 1;
         if s.queue.is_empty() && s.busy == 0 {
             // the batch is over: its row goes

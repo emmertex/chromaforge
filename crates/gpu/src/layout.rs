@@ -182,6 +182,8 @@ pub static WARP: Layout = Layout {
         ("FIELD", 1),
         ("FIELD_AMOUNT", 1),
         ("FIELD_NODES", 1),
+        // the resample's filter (`lcc_pipeline::geometry::WarpFilter`): 0 bilinear, 1 clamped Catmull-Rom
+        ("KIND", 1),
     ],
 };
 

@@ -191,12 +191,14 @@ pub struct FitReport {
     pub patches_dropped_dark: usize,
     pub patches_dropped_weak: usize,
     pub patches_clipped: usize,
+    /// Ids of the clipped patches, which the fit left out.
+    pub clipped_ids: Vec<String>,
     pub patches_used: usize,
     pub neutral_index: usize,
     pub neutral_ids: Vec<String>,
     pub neutral_id: String,
     pub neutral_is_lightest: bool,
-    /// Max CIEDE2000 of neutral patches from neutral axis.
+    /// Max a*b* chroma of the neutral patches' reference colours.
     pub neutral_de: f64,
     /// RMS CIEDE2000 of `color_matrix` (equals `forward_matrix` at calibration white).
     pub color_matrix_rms_de: f64,
@@ -214,7 +216,11 @@ pub struct FitReport {
     pub notes: Vec<String>,
 }
 
-const CLIP_LEVEL: f64 = 0.97;
+/// A camera signal at or above this fraction of the white level counts as clipped.
+pub(crate) const CLIP_LEVEL: f64 = 0.97;
+
+/// The fewest patches a profile is fitted to.
+const MIN_PATCHES: usize = 6;
 
 /// Fit profile from camera-native `ps.cam` and illuminant-relative `ps.xyz`.
 pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> Result<(Profile, FitReport), ProfileError> {
@@ -238,7 +244,7 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
     if opts.exclude_dark_duplicates {
         report.patches_dropped_dark = target::exclude_darker_patches(&mut work, 0.01);
     }
-    if work.len() < 6 {
+    if work.len() < MIN_PATCHES {
         return Err(ProfileError::Fit(format!("{} usable patches is too few to fit a profile", work.len())));
     }
     progress(0.05);
@@ -257,11 +263,13 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
         if let Some(pw) = opts.weights.patch_weight.get(i) {
             weights[i] *= *pw;
         }
-        // Only apply CLIP_LEVEL to [0, 1]-normalised frame signals (not unscaled .ti3).
-        let normalised = camera_peak <= 1.0 + 1e-9;
-        if normalised && camera[i].max() >= CLIP_LEVEL {
+        // A photo's reader has marked its blown patches; other values count as fractions only while none is above 1 (an
+        // unscaled .ti3 keeps every patch).
+        let clipped = if work.white_level_fractions { p.clipped } else { camera_peak <= 1.0 + 1e-9 && camera[i].max() >= CLIP_LEVEL };
+        if clipped {
             weights[i] = 0.0;
             report.patches_clipped += 1;
+            report.clipped_ids.push(p.id.clone());
             report.notes.push(format!("patch {} is clipped in the camera and was left out", p.id));
         }
         if !camera[i].is_finite() || !reference[i].is_finite() {
@@ -269,12 +277,23 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
         }
     }
     report.patches_used = weights.iter().filter(|w| **w > 0.0).count();
+    if report.patches_used < MIN_PATCHES {
+        return Err(ProfileError::Fit(if report.patches_clipped > 0 {
+            format!("{} of the chart's {n} patches are too bright to read: photograph the chart about one stop darker", report.patches_clipped)
+        } else {
+            format!("only {} of the chart's {n} patches can be used; a profile needs {MIN_PATCHES}", report.patches_used)
+        }));
+    }
 
     let neutrals = neutral_patches(&ref_lab, &weights);
     let neutrals = if neutrals.is_empty() {
-        let selection = target::find_neutral_patch(&work, calib_wp);
-        report.notes.push(format!("the target has no mid-grey patches; the white balance comes from {} alone", work.patch_name(selection.index)));
-        vec![selection.index]
+        // (from the patches in use: a blown one has lost its colour)
+        let used: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0).collect();
+        let usable = PatchSet { patches: used.iter().filter_map(|&i| work.patches.get(i).cloned()).collect(), ..work.clone() };
+        let index = if usable.is_empty() { 0 } else { target::find_neutral_patch(&usable, calib_wp).index };
+        let index = used.get(index).copied().unwrap_or(0);
+        report.notes.push(format!("the target has no mid-grey patches; the white balance comes from {} alone", work.patch_name(index)));
+        vec![index]
     } else {
         neutrals
     };
@@ -313,13 +332,8 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
     let exposure = neutral_exposure(&fm, &balanced, &reference, &neutrals);
     progress(0.75);
 
-    let inverse = fm.inverted().ok_or_else(|| ProfileError::Fit("the forward matrix is singular".into()))?;
-    let mut color_matrix = Mat3::from_diagonal(neutral) * inverse * to_pcs;
-    let peak = (color_matrix * d50).max();
-    if !(peak > 0.0) || !color_matrix.is_finite() {
-        return Err(ProfileError::Fit("the colour matrix is degenerate".into()));
-    }
-    color_matrix = color_matrix.scaled(1.0 / peak);
+    let color_matrix = color_matrix_of(neutral, &fm, calib_wp)
+        .ok_or_else(|| ProfileError::Fit("the forward matrix is singular or the colour matrix is degenerate".into()))?;
 
     let predicted: Vec<Vec3> = balanced.iter().map(|c| fm * *c * exposure).collect();
     let matrix_errors: Vec<f64> = predicted.iter().zip(reference.iter()).map(|(p, r)| ciede2000(*r, *p, d50)).collect();
@@ -383,11 +397,13 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
             "the {} channel's luminance share is held at {f} in the forward matrix{free_shares}; \
                  less renders colours more saturated than the chart's darker and darker{}",
             channels.join(" and "),
-            if free.is_some() {
-                ". The profile follows the free fit wherever its luminance holds up and the \
-                     floored matrix beyond, which is also the DCP's ForwardMatrix"
-            } else {
-                ""
+            match (free.is_some(), dcp_forward_matrix.is_none()) {
+                (true, true) => {
+                    ". The profile follows the free fit wherever its luminance holds up and the \
+                         floored matrix beyond, which is also the DCP's ForwardMatrix"
+                }
+                (true, false) => ". The profile follows the free fit wherever its luminance holds up and the floored matrix beyond",
+                (false, _) => "",
             }
         ));
     }
@@ -418,6 +434,15 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
     }
     report.lut_mean_de = weighted_mean(&prof.lut_patch_errors, &weights);
     Ok((prof, report))
+}
+
+/// DNG `ColorMatrix` from the camera's neutral and a white-locked `forward` matrix under the light `white`:
+/// `diag(wb) * fm^-1 * CAT(white -> D50)`, scaled so `max(cm * D50) = 1`.
+fn color_matrix_of(neutral: Vec3, forward: &Mat3, white: Vec3) -> Option<Mat3> {
+    let d50 = crate::color::D50;
+    let cm = Mat3::from_diagonal(neutral) * forward.inverted()? * bradford_map_white(white, d50);
+    let peak = (cm * d50).max();
+    (peak > 0.0 && cm.is_finite()).then(|| cm.scaled(1.0 / peak)).filter(Mat3::is_finite)
 }
 
 /// Mid-grey indices (`w > 0`, `C* < 3`, `L*` in `25..=92`).
@@ -737,12 +762,10 @@ impl Profile {
         adapt * inverse * cam * scale
     }
 
-    /// Derive DNG `ColorMatrix` (`max(cm * D50) = 1`) consistent with a white-locked `forward` matrix.
-    pub fn color_matrix_for(&self, forward: &Mat3) -> Mat3 {
-        let to_pcs = bradford_map_white(self.illuminant_white_point, crate::color::D50);
-        let cm = Mat3::from_diagonal(self.white_balance) * forward.inverted_or_identity() * to_pcs;
-        let peak = (cm * crate::color::D50).max();
-        if peak > 0.0 { cm.scaled(1.0 / peak) } else { cm }
+    /// Derive DNG `ColorMatrix` (`max(cm * D50) = 1`) consistent with a white-locked `forward` matrix; `None` if
+    /// `forward` is singular or the result is degenerate.
+    pub fn color_matrix_for(&self, forward: &Mat3) -> Option<Mat3> {
+        color_matrix_of(self.white_balance, forward, self.illuminant_white_point)
     }
 
     pub fn has_correction_table(&self) -> bool {
@@ -934,14 +957,14 @@ mod tests {
     fn the_colour_matrix_for_the_forward_matrix_is_the_profiles_own() {
         let ps = synthetic_target(camera_with_negative_blue_luminance());
         let (prof, _) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
-        let derived = prof.color_matrix_for(&prof.forward_matrix);
+        let derived = prof.color_matrix_for(&prof.forward_matrix).unwrap();
         for r in 0..3 {
             for c in 0..3 {
                 assert!((derived[r][c] - prof.color_matrix[r][c]).abs() < 1.0e-12);
             }
         }
         let base = prof.dcp_forward_matrix.unwrap();
-        let n = prof.color_matrix_for(&base) * prof.illuminant_white_point;
+        let n = prof.color_matrix_for(&base).unwrap() * prof.illuminant_white_point;
         assert!((n / n.max()).distance(&prof.white_balance) < 1.0e-9, "{n:?}");
     }
 
@@ -1055,6 +1078,108 @@ mod tests {
         let (_, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
         assert_eq!(report.patches_clipped, 1, "{:?}", report.notes);
         assert_eq!(report.patches_used, ps.len() - 1);
+    }
+
+    /// [`synthetic_target`] as a photo's reader gives it: fractions of the white level, the brightest patch at `peak`.
+    fn photographed(peak: f64) -> PatchSet {
+        let mut ps = synthetic_target(camera());
+        let max = ps.patches.iter().map(|p| p.cam.max()).fold(0.0f64, f64::max);
+        for p in &mut ps.patches {
+            p.cam = p.cam * (peak / max);
+            p.clipped = p.cam.max() >= CLIP_LEVEL;
+        }
+        ps.white_level_fractions = true;
+        ps
+    }
+
+    fn assert_same_fit(a: &Profile, b: &Profile) {
+        assert_eq!(a.forward_matrix, b.forward_matrix);
+        assert_eq!(a.color_matrix, b.color_matrix);
+        assert_eq!(a.white_balance, b.white_balance);
+        assert_eq!(a.exposure, b.exposure);
+        for cam in &b.camera_rgb {
+            assert!(a.render(*cam).distance(&b.render(*cam)) < 1e-9, "{cam:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_reading_above_the_white_level_is_left_out_and_changes_nothing_else() {
+        let ps = photographed(1.08);
+        let blown: Vec<String> = ps.patches.iter().filter(|p| p.clipped).map(|p| p.id.clone()).collect();
+        assert_eq!(blown, vec!["N0"], "only the white is blown");
+        let (with, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!(report.clipped_ids, blown);
+        assert_eq!((report.patches_clipped, report.patches_used), (1, ps.len() - 1));
+        let mut without = ps.clone();
+        without.patches.retain(|p| !p.clipped);
+        let (without, rest) = fit(&without, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_same_fit(&with, &without);
+        assert_eq!(report.neutral_ids, rest.neutral_ids);
+        assert!((report.lut_mean_de - rest.lut_mean_de).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_chart_without_blown_patches_fits_as_it_did() {
+        let ps = photographed(0.9);
+        let (now, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!((report.patches_clipped, report.patches_used), (0, ps.len()));
+        // (the rule for unscaled values is the one every chart had before)
+        let (before, _) = fit(&PatchSet { white_level_fractions: false, ..ps }, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_same_fit(&now, &before);
+    }
+
+    #[test]
+    fn unscaled_values_above_one_keep_every_patch() {
+        let ps = PatchSet { white_level_fractions: false, ..photographed(95.0) };
+        let (_, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!((report.patches_clipped, report.patches_used), (0, ps.len()));
+    }
+
+    #[test]
+    fn fewer_than_six_patches_in_use_is_an_error_however_they_went_out_of_use() {
+        let ps = photographed(0.9);
+        for (used, fits) in [(5, false), (6, true)] {
+            // weighted out: none of them is blown
+            let mut opts = FitOptions { make_lut: false, ..Default::default() };
+            opts.weights.patch_weight = (0..ps.len()).map(|i| if i < used { 1.0 } else { 0.0 }).collect();
+            let got = fit(&ps, &opts, &mut |_| {});
+            match got {
+                Ok((_, report)) => assert!(fits && report.patches_used == used, "{used}: {}", report.patches_used),
+                Err(e) => assert!(!fits && e.to_string().contains("patches"), "{used}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_singular_forward_matrix_gives_no_colour_matrix() {
+        let (prof, _) = fit(&photographed(0.9), &FitOptions { make_lut: false, ..Default::default() }, &mut |_| {}).unwrap();
+        let again = prof.color_matrix_for(&prof.forward_matrix).expect("the fit's own");
+        assert!(again.v.iter().flatten().zip(prof.color_matrix.v.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert_eq!(prof.color_matrix_for(&Mat3::from_rows([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0])), None);
+    }
+
+    #[test]
+    fn the_white_balance_never_comes_from_a_blown_patch() {
+        // no mid grey left: the fallback picks among the patches in use
+        let mut ps = photographed(1.08);
+        ps.patches.retain(|p| !["N1", "N2", "N3", "N4"].contains(&p.id.as_str()));
+        let (_, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
+        assert_ne!(report.neutral_ids, vec!["N0"]);
+        assert_eq!(report.neutral_ids.len(), 1);
+    }
+
+    #[test]
+    fn a_chart_blown_almost_everywhere_is_an_error_that_says_what_to_do() {
+        let mut ps = photographed(1.0);
+        for p in ps.patches.iter_mut().skip(5) {
+            p.clipped = true;
+        }
+        let e = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap_err().to_string();
+        assert!(e.contains("one stop darker"), "{e}");
+        for p in &mut ps.patches {
+            p.clipped = true;
+        }
+        assert!(fit(&ps, &FitOptions::default(), &mut |_| {}).is_err());
     }
 
     #[test]

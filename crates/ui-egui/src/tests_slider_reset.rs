@@ -16,7 +16,7 @@ fn edit_panel() -> Headless {
     let id = h.app.session.visible_cloned()[0].0;
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T)["ok"], true);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
-    h.app.ui.open_sections = vec!["light".to_string()];
+    h.app.ui.only_sections_open(&["light"]);
     h.settle(SETTLE);
     h
 }

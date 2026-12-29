@@ -259,6 +259,59 @@ struct ImageJob {
     large: bool,
     created: String,
     work: crate::export::PreparedExport,
+    foot: Footprint,
+}
+
+/// What an image of a gallery holds ([`gallery_need`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Footprint {
+    /// Its encoded bytes, as they wait to be written.
+    encoded: u64,
+    /// Pixels and longest side of its render.
+    pixels: u64,
+    edge: u64,
+    /// Pixels of the photo it comes from.
+    source: u64,
+}
+
+/// Pixels of a gallery's JPEG that are counted as one byte: every encoded image is held until the last is made, then
+/// written or sent together, at half a byte a pixel. An estimate, high for photographs at quality 80 to 95 (the raws
+/// measured came to a tenth of it).
+const JPEG_PIXELS_PER_BYTE: u64 = 2;
+
+impl Footprint {
+    /// An image `long_edge` long from a photo of `pw` by `ph` pixels.
+    fn of(long_edge: u32, pw: u32, ph: u32) -> Self {
+        let (pixels, edge) = image_footprint(long_edge, pw, ph);
+        // (a photo of no known size is as large as its render)
+        let source = match u64::from(pw).saturating_mul(u64::from(ph)) {
+            0 => pixels,
+            known => known,
+        };
+        Self { encoded: pixels.div_ceil(JPEG_PIXELS_PER_BYTE), pixels, edge, source }
+    }
+}
+
+/// An image `long_edge` long (never larger than its photo, which is `pw` by `ph`): its pixels and longest side.
+fn image_footprint(long_edge: u32, pw: u32, ph: u32) -> (u64, u64) {
+    let longest = pw.max(ph);
+    if pw == 0 || ph == 0 {
+        // (a photo of no known size, or of one side only: counted square)
+        let edge = u64::from(long_edge);
+        return (edge.saturating_mul(edge), edge);
+    }
+    let k = (f64::from(long_edge) / f64::from(longest)).min(1.0);
+    // (a float to integer conversion saturates, and takes NaN to nothing)
+    let (w, h) = ((f64::from(pw) * k).ceil() as u64, (f64::from(ph) * k).ceil() as u64);
+    (w.saturating_mul(h), w.max(h))
+}
+
+/// What a gallery holds at its peak: its `pages` (bytes), every encoded image, and the one render being made (the
+/// largest of them, from the largest photo).
+fn gallery_need(pages: u64, feet: impl Iterator<Item = Footprint>) -> u64 {
+    let (encoded, pixels, edge, source) =
+        feet.fold((0u64, 0u64, 0u64, 0u64), |(e, p, d, s), f| (e.saturating_add(f.encoded), p.max(f.pixels), d.max(f.edge), s.max(f.source)));
+    pages.saturating_add(encoded).saturating_add(crate::creations::render_transient_from(pixels, edge, source, crate::export::OutputDepth::U8))
 }
 
 /// A web export, upload or Immich share set up from the session ([`prepare`]); [`WebJob::run`]
@@ -268,6 +321,8 @@ pub struct WebJob {
     pages: Vec<(String, Vec<u8>)>,
     images: Vec<ImageJob>,
     photos: usize,
+    /// What the job is counted for in the shared memory pool, until it is dropped.
+    _claim: crate::job_memory::Claim,
 }
 
 /// The pages of the site for `ids` and its images, ready to render.
@@ -283,8 +338,10 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
+        let (pw, ph) = s.catalog.photo(id).map_or((0, 0), |p| (p.width, p.height));
+        let foot = Footprint::of(r.long_edge, pw, ph);
         let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
-        images.push(ImageJob { path: r.path.clone(), large: r.large, created, work });
+        images.push(ImageJob { path: r.path.clone(), large: r.large, created, work, foot });
     }
     Ok((pages, images))
 }
@@ -369,13 +426,26 @@ pub fn prepare(s: &mut Session, c: &str, p: &Value) -> Result<WebJob> {
         }
         Target::Sftp { .. } => {}
     }
-    Ok(WebJob { target, pages, images, photos: ids.len() })
+    let claim = crate::job_memory::claim_here(
+        s.job_memory_override,
+        gallery_need(pages.iter().map(|(_, b)| b.len() as u64).fold(0, u64::saturating_add), images.iter().map(|i| i.foot)),
+        "web gallery",
+    )
+    .map_err(|r| crate::creations::PrepareError::Refusal(r).into_engine("this gallery", "choose fewer photos or a smaller image size"))?;
+    Ok(WebJob { target, pages, images, photos: ids.len(), _claim: claim })
 }
 
 /// The device id Immich records for photos the app shares.
 const SHARE_DEVICE: &str = "desktop-share";
 
 impl WebJob {
+    /// Take the privacy decisions of every image again, from the session as it is as the run starts
+    /// ([`crate::export::refresh_privacy_all`]). The gallery's pages were written at [`prepare`] and are not made
+    /// again; the images are rendered later on a worker, which has no session.
+    pub fn refresh_privacy(&mut self, s: &Session) {
+        crate::export::refresh_privacy_all(self.images.iter_mut().map(|im| &mut im.work), s);
+    }
+
     /// Steps [`Self::run`] reports progress over (images to render, plus one for writing / sending).
     pub fn steps(&self) -> usize {
         self.images.len().saturating_add(1)
@@ -385,21 +455,32 @@ impl WebJob {
     /// cancels. The result is the command's.
     pub fn run(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> std::result::Result<Value, String> {
         let total = self.steps();
-        let WebJob { target, pages, images, photos } = self;
+        let WebJob { target, pages, images, photos, _claim } = self;
         // a server that can't take the upload says so now, not after every image has been rendered
         if let Target::Sftp { server, auth } = &target {
             sftp::check(server, auth.clone())?;
         }
         let mut rendered: Vec<(String, Vec<u8>, String)> = Vec::with_capacity(images.len());
+        // what the renders reported without failing, once per photo (its thumbnail and large image say the same)
+        let mut warnings = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (k, im) in images.into_iter().enumerate() {
             if !progress(k, total) {
                 return Err("web gallery cancelled".into());
             }
+            let photo = im.work.photo;
             let e = im.work.run().map_err(|e| format!("{}: {e}", im.path))?;
-            rendered.push((im.path, e.bytes, im.created));
+            for w in &e.warnings {
+                let line = super::publish::named_warning(&e.file_name, w);
+                if seen.insert((photo, line.clone())) {
+                    warnings.push(line);
+                }
+            }
+            let file = e.into_contents().map_err(|e| format!("{}: {e}", im.path))?;
+            rendered.push((im.path, file, im.created));
         }
         progress(total.saturating_sub(1), total);
-        let v = match target {
+        let mut v = match target {
             Target::Folder { dir } => {
                 let mut bytes = 0usize;
                 let mut files = 0usize;
@@ -433,13 +514,15 @@ impl WebJob {
                     "duplicates": r.duplicates, "photos": photos, "expiresAt": options.expires_at, "password": options.password.is_some()})
             }
         };
+        crate::export_warnings::put_warnings(&mut v, &warnings);
         progress(total, total);
         Ok(v)
     }
 }
 
 fn run_now(s: &mut Session, c: &str, p: &Value) -> Result<Value> {
-    let job = prepare(s, c, p)?;
+    let mut job = prepare(s, c, p)?;
+    job.refresh_privacy(s);
     job.run(&mut |_, _| true).map_err(|e| bad(c, e))
 }
 
@@ -555,13 +638,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{settings?: partial web gallery settings {template: grid|square|track|single, site: {title, collectionTitle, description, contact, link}, palette: {background, text, detailText, cell, cellHover, border, accent}, appearance: {columns, thumbSize, cellNumbers, photoBorders, borderWidth, imagePageSize, thumbCaptions}, imageInfo: {title, caption} (tokens {title} {caption} {filename} {date} {camera} {lens} {copyright} {creator} {keywords} {rating} {iso} {aperture} {shutter} {focal}), output: {largeSize, quality, metadata: all|copyrightOnly, watermark, sharpen}}, gallery?: saved gallery name, ids?: photo ids (default: the selection, or every visible photo)} → {settings, photos, files: [{path, bytes, text}], images: [{path, photo, longEdge}]}; renders nothing",
             always, preview),
         cmd!(query "web.export", "Export Web Gallery", [], None,
-            "{dir, settings?, gallery?, ids?}: writes index.html, content/, assets/ and the rendered images/ into dir → {dir, index, files, photos, bytes}",
+            "{dir, settings?, gallery?, ids?}: writes index.html, content/, assets/ and the rendered images/ into dir → {dir, index, files, photos, bytes, warnings?: [text] (what an image's render left out without failing)}",
             always, |s, p| run_now(s, "web.export", p)),
         cmd!(query "web.upload", "Upload Web Gallery", [], None,
-            "{server: saved server name | {host, port?, user, path, keyFile?, knownFingerprint?}, password?, settings?, gallery?, ids?}: renders the gallery and uploads it over SFTP (the host key must be pinned first: web.hostKey shows it, web.trustServer or knownFingerprint pins it; an unpinned or changed key refuses before logging in) → {host, path, files, bytes, photos, fingerprint}",
+            "{server: saved server name | {host, port?, user, path, keyFile?, knownFingerprint?}, password?, settings?, gallery?, ids?}: renders the gallery and uploads it over SFTP (the host key must be pinned first: web.hostKey shows it, web.trustServer or knownFingerprint pins it; an unpinned or changed key refuses before logging in) → {host, path, files, bytes, photos, fingerprint, warnings?}",
             always, |s, p| run_now(s, "web.upload", p)),
         cmd!(query "web.shareImmich", "Share via Immich", [], None,
-            "{account?: connected Immich account (default: the only one), album?: album name (default: the collection or site title), expiresDays?: 1…3650, password?, allowDownload?: true, showMetadata?: true, settings?, gallery?, ids?}: renders the gallery's large images, uploads them to a new Immich album and creates a shared link (IMM-SHARELINK) → {album, albumId, url, uploaded, photos, expiresAt}",
+            "{account?: connected Immich account (default: the only one), album?: album name (default: the collection or site title), expiresDays?: 1…3650, password?, allowDownload?: true, showMetadata?: true, settings?, gallery?, ids?}: renders the gallery's large images, uploads them to a new Immich album and creates a shared link (IMM-SHARELINK) → {album, albumId, url, uploaded, photos, expiresAt, warnings?}",
             always, |s, p| run_now(s, "web.shareImmich", p)),
         cmd!(query "web.galleries", "Saved Web Galleries", [], None, "{} → [{id, name, settings, ids}] (saved creations of kind web)", always, galleries),
         cmd!(
@@ -610,6 +693,80 @@ mod tests {
         (dir, s)
     }
 
+    /// A gallery takes its images' privacy choices again as its run starts (FX-243): with all metadata kept, a place
+    /// marked private between `prepare` and the run leaves the position out of the large image.
+    #[test]
+    fn a_prepared_gallery_takes_the_privacy_choices_it_starts_with() {
+        let (dir, mut s) = session("privacy");
+        let id = s.visible().first().map(|i| i.0).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522]})).unwrap();
+        let out = dir.join("site");
+        let mut job = super::prepare(
+            &mut s,
+            "web.export",
+            &json!({"dir": out.to_string_lossy(), "ids": [id], "settings": {"output": {"metadata": "all", "largeSize": 400}}}),
+        )
+        .unwrap();
+        let positions =
+            |job: &super::WebJob| job.images.iter().map(|im| im.work.render_metadata().is_some_and(|m| m.gps.is_some())).filter(|p| *p).count();
+        assert_eq!(positions(&job), 1, "the thumbnail carries no metadata, the large image all of it");
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        job.refresh_privacy(&s);
+        assert_eq!(positions(&job), 0, "the private place's position is out");
+    }
+
+    /// An image is as large as its photo or the long edge asks, whichever is less: the sides at, one below and one
+    /// above the photo's own.
+    #[test]
+    fn an_image_is_never_counted_larger_than_its_photo() {
+        use super::image_footprint;
+        assert_eq!(image_footprint(1600, 4000, 3000), (1600 * 1200, 1600), "scaled down, the aspect kept");
+        assert_eq!(image_footprint(1600, 3000, 4000), (1200 * 1600, 1600), "a portrait the same");
+        assert_eq!(image_footprint(1600, 1600, 1000), (1600 * 1000, 1600), "at the photo's own size");
+        assert_eq!(image_footprint(1599, 1600, 1000), (1599 * 1000, 1599), "one below it (the short side rounds up)");
+        assert_eq!(image_footprint(1601, 1600, 1000), (1600 * 1000, 1600), "one above it: not enlarged");
+        assert_eq!(image_footprint(1600, 0, 0), (1600 * 1600, 1600), "a photo of no known size is counted square");
+        assert_eq!(image_footprint(1600, 1000, 0), (1600 * 1600, 1600), "a photo with one side missing is no better known");
+        assert_eq!(image_footprint(0, 4000, 3000), (0, 0), "an image of no size holds nothing");
+    }
+
+    #[test]
+    fn a_gallery_is_counted_for_its_pages_its_images_and_one_render() {
+        use super::{Footprint, gallery_need};
+        let f = |encoded, pixels, edge, source| Footprint { encoded, pixels, edge, source };
+        let render = |pixels, edge, source| crate::creations::render_transient_from(pixels, edge, source, crate::export::OutputDepth::U8);
+        assert_eq!(gallery_need(0, std::iter::empty()), 0, "nothing to hold");
+        // the images' bytes add up; the render is that of the largest image from the largest photo, not their sum
+        let feet = [f(10, 1_000_000, 1000, 0), f(20, 400_000, 800, 45_000_000), f(30, 2_000_000, 1600, 0)];
+        assert_eq!(gallery_need(5, feet.into_iter()), 5 + 60 + render(2_000_000, 1600, 45_000_000));
+        assert_eq!(gallery_need(5, feet[..1].iter().copied()), 5 + 10 + render(1_000_000, 1000, 0));
+        assert_eq!(gallery_need(u64::MAX, [f(u64::MAX, 1, 1, 0)].into_iter()), u64::MAX, "saturates");
+        // an encoded image is counted at half a byte a pixel (rounded up), and a photo of no size is as large as its render
+        let a = Footprint::of(1600, 4000, 3000);
+        assert_eq!((a.pixels, a.encoded, a.source), (1600 * 1200, 1600 * 1200 / 2, 4000 * 3000));
+        assert_eq!(Footprint::of(3, 1, 1).encoded, 1, "rounds up");
+        let unknown = Footprint::of(1600, 0, 0);
+        assert_eq!((unknown.pixels, unknown.source), (1600 * 1600, 1600 * 1600));
+    }
+
+    /// A gallery the computer cannot hold is refused as a resource limit, before anything is made or written.
+    #[test]
+    fn a_gallery_too_large_for_memory_is_refused_and_writes_nothing() {
+        let (dir, mut s) = session("memory");
+        let ids: Vec<u64> = s.visible().iter().take(2).map(|i| i.0).collect();
+        let out = dir.join("site");
+        s.job_memory_override = Some(1);
+        let r = s.execute("web.export", &json!({"dir": out.to_string_lossy(), "ids": ids, "settings": {"output": {"largeSize": 400}}}));
+        match r {
+            Err(crate::EngineError::ResourceLimit { refusal, msg }) => {
+                assert!(refusal.needed > 1 && refusal.granted == 1, "{refusal:?}");
+                assert!(msg.contains("this gallery") && msg.contains("smaller image size"), "{msg}");
+            }
+            other => panic!("not a resource limit: {other:?}"),
+        }
+        assert!(!out.exists(), "nothing is written");
+    }
+
     #[test]
     fn preview_lists_pages_and_saved_galleries_round_trip_without_secrets() {
         // preview lists pages and images for the visible photos
@@ -646,6 +803,23 @@ mod tests {
             assert!(s.execute("web.deleteGallery", &json!({"name": "Trip"})).is_err());
             assert!(s.execute("web.saveServer", &json!({"server": {"name": "x"}})).is_err());
         }
+    }
+
+    /// What an image's render left out without failing (here Lens Blur with no depth model) is in the result, once
+    /// per photo, not once for each size of it.
+    #[test]
+    fn a_web_export_reports_what_a_render_left_out() {
+        let (dir, mut s) = session("warnings");
+        let id = s.visible()[0];
+        let p = json!({"dir": dir.join("site").to_string_lossy(), "ids": [id.0], "settings": {"output": {"largeSize": 400}, "appearance": {"thumbSize": 100}}});
+        let v = s.execute("web.export", &p).unwrap();
+        assert!(v.get("warnings").is_none(), "{v}");
+        s.selection = crate::Selection::single(id);
+        s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+        let v = s.execute("web.export", &p).unwrap();
+        let warnings = v["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{v}");
+        assert!(warnings[0].as_str().unwrap().contains(lcc_pipeline::lens_blur::NO_MODEL_WARNING), "{v}");
     }
 
     #[test]

@@ -24,14 +24,16 @@ pub(crate) fn answer_waiting(app: &LccApp) -> bool {
         || app.help.open
         // the quit questions and the settings-file notice
         || app.quit_prompt.is_some()
-        || app.quit_drain.is_some()
+        || app.task_drain.is_some()
         || !app.notices.is_empty()
         || catalog_dialog_modal(app)
         || app.onboarding.wizard.is_some()
+        || crate::torn_notice::open(app)
         || library_problem_modal(app)
 
         || app.modern_sheets.export.is_some()
         || crate::edit_in::modal_open()
+        || app.custom_metadata_up
         || native_question_open(app)
 }
 

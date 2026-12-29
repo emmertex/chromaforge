@@ -8,8 +8,10 @@
 use serde_json::{Value, json};
 
 use crate::export::{
-    BatchStop, Destination, DestinationMode, ExportOptions, PreparedExport, TakenNames, prepare_batch_guarded, prepare_guarded, run_batch_sharing,
+    BatchStop, Destination, DestinationMode, ExportOptions, FileOutcome, PreparedExport, TakenNames, prepare_batch_guarded, prepare_guarded,
+    run_batch_sharing, set_video_hooks,
 };
+use crate::export_video::{VideoHooks, VideoProgress};
 
 /// The most presets one run takes.
 pub const MAX_PRESETS: usize = 32;
@@ -36,6 +38,8 @@ pub struct Prepared {
     failed: Vec<Value>,
     /// The plug-in export destination every file of the run goes to (`pluginDestination`), if one was named.
     destination: Option<Value>,
+    /// Told how far the clip being encoded is ([`Prepared::on_video_progress`]).
+    video_progress: Option<VideoProgress>,
 }
 
 /// What a run did.
@@ -52,8 +56,17 @@ pub struct Report {
 
 impl Report {
     pub fn json(&self) -> Value {
-        let written = self.files.iter().filter(|f| crate::export::FileOutcome::written_path(f).is_some()).count();
-        json!({"presets": self.presets, "photos": self.photos, "decodes": self.decodes, "written": written, "cancelled": self.cancelled})
+        let (mut written, mut failed, mut skipped) = (0, 0, 0);
+        for f in &self.files {
+            match FileOutcome::of(f) {
+                FileOutcome::Written { .. } => written += 1,
+                FileOutcome::Failed { .. } => failed += 1,
+                FileOutcome::Skipped { .. } => skipped += 1,
+                FileOutcome::Unknown => {}
+            }
+        }
+        json!({"presets": self.presets, "photos": self.photos, "decodes": self.decodes,
+               "written": written, "failed": failed, "skipped": skipped, "cancelled": self.cancelled})
     }
 }
 
@@ -179,10 +192,17 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             }
         }
     }
-    Ok(Prepared { recipes, steps, failed, destination })
+    Ok(Prepared { recipes, steps, failed, destination, video_progress: None })
 }
 
 impl Prepared {
+    /// Take the privacy decisions of every export of the run again, from the session as it is as the run starts
+    /// ([`crate::export::refresh_privacy_all`]). The run itself goes photo by photo on a worker, which has no session:
+    /// what changes after it has started is not seen by it.
+    pub fn refresh_privacy(&mut self, s: &crate::Session) {
+        crate::export::refresh_privacy_all(self.steps.iter_mut().flat_map(|step| step.items.iter_mut().map(|(_, item)| item)), s);
+    }
+
     /// Photos in the run.
     pub fn len(&self) -> usize {
         self.steps.len()
@@ -205,6 +225,12 @@ impl Prepared {
         self.destination.as_ref()
     }
 
+    /// Tell `progress` how far each video clip of the run is while it is encoded.
+    pub fn on_video_progress(mut self, progress: VideoProgress) -> Self {
+        self.video_progress = Some(progress);
+        self
+    }
+
     /// Export photo by photo, each decoded once for all recipes; `progress(done, file)` before each
     /// photo. A set `cancel` stops it at once: between photos and presets, and within the one in flight, which gives
     /// up at its next step (decode, render, encode) and writes nothing; the files written so far stay (FX-218). The
@@ -212,7 +238,9 @@ impl Prepared {
     /// ([`TakenNames`]).
     pub fn run(self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, progress: &mut dyn FnMut(usize, &str)) -> Report {
         use std::sync::atomic::Ordering;
-        let Prepared { recipes, steps, failed, .. } = self;
+        let Prepared { recipes, steps, failed, video_progress, .. } = self;
+        // a clip being encoded stops on the run's cancel flag too, and says how far it is
+        let hooks = VideoHooks { cancel: cancel.clone(), progress: video_progress };
         let mut per: Vec<Vec<Value>> = vec![Vec::new(); recipes.len()];
         for f in failed {
             if let Some(ri) = recipes.iter().position(|r| f.get("preset").and_then(Value::as_str) == Some(r.name.as_str())) {
@@ -230,6 +258,7 @@ impl Prepared {
                 break;
             }
             let (which, mut items): (Vec<usize>, Vec<PreparedExport>) = step.items.into_iter().unzip();
+            set_video_hooks(&mut items, &hooks);
             match PreparedExport::share_decodes(&mut items, &stopped) {
                 Ok(n) => decodes += n,
                 Err(_) => {
@@ -288,12 +317,17 @@ impl Prepared {
 /// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     crate::export::ensure_none_running(&s.activity)?;
-    let prepared = prepare(s, p)?;
+    let mut prepared = prepare(s, p)?;
+    prepared.refresh_privacy(s);
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let row = s.activity.start_batch("export", "Exporting", crate::activity::Cancel::Flag(cancel.clone()));
     let total = prepared.len() as u64;
     row.progress(0, total);
+    let detail = row.handle();
+    let prepared = prepared.on_video_progress(std::sync::Arc::new(move |name: &str, x: f64| {
+        detail.detail(&format!("{name} {:.0}%", x.clamp(0.0, 1.0) * 100.0));
+    }));
     let report = prepared.run(&cancel, &mut |done, name| {
         if done > 0 {
             row.item_done();
@@ -386,6 +420,33 @@ mod tests {
         assert!(twice.contains("at most 32"), "the cap is checked first: {twice}");
     }
 
+    /// A run takes its exports' privacy choices again as it starts (FX-243): a place marked private between `prepare`
+    /// and the run is out of every file name and metadata record of every preset.
+    #[test]
+    fn a_prepared_run_takes_the_privacy_choices_it_starts_with() {
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-privacy");
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0].0;
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522], "city": "Paris"})).unwrap();
+        for name in ["Small", "Smaller"] {
+            let d = dir.join(name);
+            s.execute(
+                "export.savePreset",
+                &json!({"name": name, "params": {"format": "jpeg", "longEdge": 48, "naming": "trip_{city}", "dir": d.to_string_lossy()}}),
+            )
+            .unwrap();
+        }
+        let mut prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": [id]})).unwrap();
+        let items = |p: &Prepared| p.steps.iter().flat_map(|st| st.items.iter().map(|(_, i)| i.name_and_notes().0)).collect::<Vec<_>>();
+        assert_eq!(items(&prepared), ["trip_Paris.jpg", "trip_Paris.jpg"]);
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        prepared.refresh_privacy(&s);
+        assert_eq!(items(&prepared), ["trip_.jpg", "trip_.jpg"]);
+        let metadata: Vec<bool> =
+            prepared.steps.iter().flat_map(|st| st.items.iter().map(|(_, i)| i.render_metadata().is_some_and(|m| m.gps.is_some()))).collect();
+        assert_eq!(metadata, [false, false], "the position is out of both");
+    }
+
     /// Previous Export holds each photo of a run once, in the run's order, however many presets exported it (and
     /// whatever the steps hold: the same photo twice, or in several steps, is one photo).
     #[test]
@@ -432,6 +493,21 @@ mod tests {
         assert!(ids.iter().all(|id| s.catalog.photo(lcc_catalog::PhotoId(*id)).unwrap().exported.is_some()));
     }
 
+    /// `export.runPresets` with `p`, again while a plug-in call answered "busy": the plug-in manager is process-wide,
+    /// so an export of any other test running now calls this test's hook too, and holds it for that moment.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_with_the_plugin_free(s: &mut Session, p: Value) -> Value {
+        let t0 = std::time::Instant::now();
+        loop {
+            let r = s.execute("export.runPresets", &p).unwrap();
+            let busy = r["plugins"].as_array().is_some_and(|a| a.iter().any(|v| v["error"].as_str().is_some_and(|e| e.contains("busy"))));
+            if !busy || t0.elapsed().as_secs() > 60 {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// What a single `app.export` does once its files are written (FX-193): the photos become Previous Export, the
     /// plug-in export hooks get the files, and a plug-in destination the run names gets them after the hooks.
     #[cfg(not(target_arch = "wasm32"))]
@@ -449,8 +525,7 @@ mod tests {
         let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
         assert!(s.previous_export.is_empty());
         let dest = json!({"plugin": "test.runpresets", "destination": "d"});
-        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small", "Smaller"], "ids": ids, "pluginDestination": dest}));
-        let r = r.unwrap();
+        let r = run_with_the_plugin_free(&mut s, json!({"presetIds": ["Small", "Smaller"], "ids": ids, "pluginDestination": dest}));
         assert_eq!(r["written"], 4, "{r}");
         // Previous Export is the run's photos
         let mut prev: Vec<u64> = s.previous_export.iter().map(|p| p.0).collect();
@@ -464,10 +539,10 @@ mod tests {
         assert!(plugins[0]["plugin"] == "test.runpresets" && plugins[0]["ok"]["seen"] == true, "{plugins:?}");
         assert!(plugins[1]["destination"] == "d" && plugins[1]["ok"]["seen"] == true, "{plugins:?}");
         // without a destination only the hook runs; a destination that isn't there is reported, not skipped
-        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small"], "ids": ids})).unwrap();
+        let r = run_with_the_plugin_free(&mut s, json!({"presetIds": ["Small"], "ids": ids}));
         assert_eq!(r["plugins"].as_array().unwrap().len(), 1, "{r}");
         let gone = json!({"plugin": "test.runpresets", "destination": "nope"});
-        let r = s.execute("export.runPresets", &json!({"presetIds": ["Small"], "ids": ids, "pluginDestination": gone})).unwrap();
+        let r = run_with_the_plugin_free(&mut s, json!({"presetIds": ["Small"], "ids": ids, "pluginDestination": gone}));
         assert!(r["plugins"].as_array().unwrap().last().unwrap()["error"].is_string(), "{r}");
         manager().get_or_insert_with(lcc_plugins::Manager::in_memory).uninstall("test.runpresets").unwrap();
         // no plug-in, no `plugins`; the photos are still Previous Export

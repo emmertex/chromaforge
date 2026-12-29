@@ -146,21 +146,20 @@ pub fn export_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"dir": effective}))
 }
 
-fn act(app: &mut LccApp, id: &str, reset: bool) -> Result<Value, String> {
-    let pick = |app: &mut LccApp| app.services.pick_folder.as_mut().and_then(|f| f());
+pub(crate) fn act(app: &mut LccApp, ctx: &egui::Context, id: &str, reset: bool) -> Result<Value, String> {
+    // the folder comes back as the command once the chooser closes
+    let pick = |app: &mut LccApp, command: &str, params: Value, key: &'static str| {
+        let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+        crate::pick::choose(app, ctx, command, &params, key, req, crate::pick::folder_now, None);
+        Ok(Value::Null)
+    };
     match (id, reset) {
         ("library", _) => app.run("app.openLibrary", json!({})),
         ("export", false) => app.run("app.exportFolder", json!({})),
         ("export", true) => app.run("app.exportFolder", json!({"reset": true})),
-        ("autoImport", false) => match pick(app) {
-            Some(f) => app.run("library.autoImport", json!({"folder": f})),
-            None => Ok(Value::Null),
-        },
+        ("autoImport", false) => pick(app, "library.autoImport", json!({}), "folder"),
         ("autoImport", true) => app.run("library.autoImport", json!({"folder": null})),
-        ("smartPreviews", false) => match pick(app) {
-            Some(f) => app.run("library.smartPreviewsLocation", json!({"path": f, "existing": "move"})),
-            None => Ok(Value::Null),
-        },
+        ("smartPreviews", false) => pick(app, "library.smartPreviewsLocation", json!({"existing": "move"}), "path"),
         ("smartPreviews", true) => app.run("library.smartPreviewsLocation", json!({"reset": true, "existing": "move"})),
         ("lensProfiles", false) => app.run("app.lensDbFolder", json!({})),
         ("deviceStorage", false) => app.run("app.allFilesAccess", json!({})),
@@ -225,7 +224,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     if let Some((id, reset)) = action {
         ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
-        if let Err(e) = act(app, &id, reset) {
+        if let Err(e) = act(app, &ui.ctx().clone(), &id, reset) {
             app.toast_error(ui.ctx(), e);
         }
     }

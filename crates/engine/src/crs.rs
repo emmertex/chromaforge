@@ -229,6 +229,11 @@ fn curve(props: &Props, k: &str) -> Option<Value> {
 /// `crs:HDRMaxValue` above this is read as a linear peak ratio rather than stops.
 const HDR_MAX_STOPS_READ: f64 = 6.0;
 
+/// Whether settings carry the sliders of the 2012 process and later: the older ones are then ignored.
+pub(crate) fn states_2012_sliders<V>(props: &std::collections::BTreeMap<String, V>) -> bool {
+    props.keys().any(|k| k.ends_with("2012"))
+}
+
 pub fn to_partial(props: &Props, target: Target) -> Value {
     let mut out = Value::Object(Map::new());
     let o = &mut out;
@@ -278,7 +283,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
     let has = |o: &Value, path: &str| path.split('.').try_fold(o, |v, k| v.get(k)).is_some();
     // presets written by newer versions keep the old fields at their defaults: ignore them there
-    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
+    let pv2012 = states_2012_sliders(props);
     let old = |o: &mut Value, crs: &str, path: &str, f: &dyn Fn(f64) -> f64| {
         let v = num(props, &format!("crs:{crs}"));
         if !pv2012
@@ -586,6 +591,23 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
     out
+}
+
+/// Lightroom applies a camera's own lens correction (Nikon Z) whether or not "Enable Profile Corrections" is ticked,
+/// so an Adobe "off" for such a photo (its catalog's, or another app's sidecar) leaves the photo's switch as it is.
+/// `own`: the photo has such a correction ([`crate::files::photo_corrects_lens`]).
+/// Whether mapped settings turn "Enable Lens Corrections" on themselves.
+pub(crate) fn turns_lens_on(partial: &Value) -> bool {
+    partial.get("optics").and_then(|o| o.get("lens_profile")) == Some(&Value::Bool(true))
+}
+
+pub(crate) fn keep_own_lens_correction(partial: &mut Value, own: bool) {
+    if own
+        && let Some(optics) = partial.get_mut("optics").and_then(Value::as_object_mut)
+        && optics.get("lens_profile") == Some(&Value::Bool(false))
+    {
+        optics.remove("lens_profile");
+    }
 }
 
 /// [`to_partial`], plus the adjustments in the packet it could not carry over (field names

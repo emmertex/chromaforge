@@ -459,7 +459,10 @@ fn detached_history_entry_is_checked_before_unrelated_global_retirement() {
     assert!(queued(&s).is_empty() && entry.retry_sidecars.is_empty());
     assert_eq!(s.catalog.photo(first.id).unwrap().source, sources[0]);
     assert_eq!(s.catalog.photo(second.id).unwrap().source, Source::File { path: second.original.to_string_lossy().into_owned() });
-    assert_eq!(s.file_moves(&inverse), vec![(second.original.to_string_lossy().into_owned(), second.moved.to_string_lossy().into_owned())]);
+    assert_eq!(
+        s.file_moves(&inverse, entry.moves_companions),
+        vec![(second.original.to_string_lossy().into_owned(), second.moved.to_string_lossy().into_owned())]
+    );
     assert_eq!(std::fs::read(&first.moved).unwrap(), png);
     assert_eq!(std::fs::read(&second.original).unwrap(), png);
     assert_eq!(std::fs::read(&first.companion).unwrap(), first_stem);

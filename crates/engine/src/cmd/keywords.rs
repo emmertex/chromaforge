@@ -193,7 +193,7 @@ pub fn note_recent(s: &mut Session, added: &[String]) {
         s.recent_keywords.retain(|x| !same_set(x, &k));
         s.recent_keywords.insert(0, k);
     }
-    s.recent_keywords.truncate(9);
+    s.recent_keywords.truncate(KEYWORD_SET_SLOTS);
     let _ = s.save_prefs();
 }
 
@@ -205,13 +205,11 @@ const CAPTURE_ONE_REFUSES: [char; 4] = [';', ',', '<', '>'];
 
 /// A keyword list file's text: at most `MAX_LIST_BYTES`, UTF-8 (with or without a byte-order mark).
 fn read_list(path: &str) -> Result<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| bad("keyword.import", format!("{path}: {e}")))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes).map_err(|e| bad("keyword.import", format!("{path}: {e}")))?;
-    if bytes.len() as u64 > MAX_LIST_BYTES {
-        return Err(bad("keyword.import", format!("{path}: larger than {} MB, not a keyword list", MAX_LIST_BYTES >> 20)));
-    }
+    use crate::bounded_read::{ReadError, read_bounded};
+    let bytes = read_bounded(std::path::Path::new(path), MAX_LIST_BYTES).map_err(|e| match e {
+        ReadError::TooLarge(_) => bad("keyword.import", format!("{path}: larger than {} MB, not a keyword list", MAX_LIST_BYTES >> 20)),
+        e => bad("keyword.import", format!("{path}: {e}")),
+    })?;
     // Notepad and some exporters save UTF-16: say how to get the file in, not just that it isn't
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         return Err(bad("keyword.import", format!("{path}: UTF-16 text. Save it as UTF-8 and import it again")));
@@ -219,12 +217,16 @@ fn read_list(path: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| bad("keyword.import", format!("{path}: not UTF-8 text")))
 }
 
+/// The keywords in a Keyword Set, one on each of the keys ⌥1–⌥9 (Lightroom's fixed count): what `keyword.saveSet` keeps, what
+/// Recent Keywords lists and what `keyword.toggleFromSet` takes as `index`.
+pub const KEYWORD_SET_SLOTS: usize = 9;
+
 /// A set's slots as typed: each cleaned in its place (an empty one is an empty slot, so the others
 /// keep their ⌥ keys), each keyword once whatever its case (a second one leaves its slot empty),
 /// nine at most, no empty ones at the end.
 pub fn slots(typed: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for k in typed.iter().take(9) {
+    for k in typed.iter().take(KEYWORD_SET_SLOTS) {
         let k = clean(k);
         let twice = !k.is_empty() && out.iter().any(|x| lcc_catalog::keywords::same(x, &k));
         out.push(if twice { String::new() } else { k });
@@ -236,7 +238,7 @@ pub fn slots(typed: &[String]) -> Vec<String> {
 }
 
 /// Keyword sets that come with the app (a user set of the same name replaces one).
-pub const BUILTIN_SETS: &[(&str, [&str; 9])] = &[
+pub const BUILTIN_SETS: &[(&str, [&str; KEYWORD_SET_SLOTS])] = &[
     ("Outdoor Photography", ["Landscape", "Wildlife", "Mountains", "Forest", "Water", "Sky", "Sunrise", "Sunset", "Night"]),
     ("Portrait Photography", ["Portrait", "Headshot", "Family", "Children", "Couple", "Group", "Studio", "Outdoors", "Candid"]),
     ("Wedding Photography", ["Ceremony", "Reception", "Bride", "Groom", "Rings", "Dance", "Family", "Details", "Getting Ready"]),
@@ -283,7 +285,7 @@ fn shortcut_keywords(s: &Session, p: &Value) -> Vec<String> {
 pub fn current_keywords(s: &Session) -> Vec<String> {
     let set = s.keyword_set.as_deref().and_then(|n| find_set(s, n));
     let mut v = set.map_or_else(|| s.recent_keywords.clone(), |x| x.keywords);
-    v.truncate(9);
+    v.truncate(KEYWORD_SET_SLOTS);
     v
 }
 
@@ -438,7 +440,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let i = p
                     .get("index")
                     .and_then(Value::as_u64)
-                    .filter(|i| (1..=9).contains(i))
+                    .filter(|i| (1..=KEYWORD_SET_SLOTS as u64).contains(i))
                     .ok_or_else(|| bad("keyword.toggleFromSet", "`index` must be 1..9"))?;
                 // (an empty slot does nothing)
                 let Some(k) = current_keywords(s).get(i as usize - 1).cloned().filter(|k| !k.is_empty()) else {

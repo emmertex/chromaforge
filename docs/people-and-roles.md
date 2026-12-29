@@ -10,7 +10,7 @@ Ported from OneSlips' fork. People masks can bind to a named person or role so m
 
 ## Privacy
 
-- Roles and appearance examples live only in library `people.json` (never written to sidecars, XMP, exports, or network).
+- Roles and appearance examples live only in library `people.json` (never written to sidecars, XMP, exports, or network). The file may be as large as a sixteenth of the computer's memory (at least 256 MB); a change that would pass that is refused.
 - `people.forget {person}` and `people.forgetAll` delete them; face names and recognition data remain under `faces.*`.
 
 ## Not ported

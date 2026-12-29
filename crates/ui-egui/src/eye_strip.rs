@@ -9,6 +9,9 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+/// How long the strip's controls take to fade in and out.
+const FADE_SECS: f32 = 0.2;
+
 const KEEP: usize = 64;
 
 const LABEL_PT: f32 = 13.5;
@@ -477,7 +480,7 @@ fn controls(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, band: Rect, first
         (close, close.translate(vec2(-(SIDE + 4.0), 0.0)))
     };
     let hovered = ui.rect_contains_pointer(band.union(close).union(eye).expand(2.0));
-    let a = ui.ctx().animate_bool_with_time(egui::Id::new("eye-strip-controls"), hovered, crate::quick_bar::FADE_SECS);
+    let a = ui.ctx().animate_bool_with_time(egui::Id::new("eye-strip-controls"), hovered, FADE_SECS);
     if a <= 0.0 {
         return;
     }

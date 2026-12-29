@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use lcc_catalog::PhotoId;
 use lcc_engine::bounded_read::{ReadError, read_bounded};
+use lcc_engine::creations::PrepareError;
 use lcc_engine::export::{ExportFormat, ExportOptions, encode_image, write_file};
 use lcc_engine::originals::OriginalGuard;
 use lcc_engine::{RenderJob, Session};
@@ -84,7 +85,48 @@ pub struct Prepared {
     timing: (f64, f64),
     /// The library's originals: no output file may land on one (checked before the run and again as the files are put in place).
     guard: OriginalGuard,
+    /// The longest side of any photo's render.
+    box_side: usize,
+    /// Pixels of the largest photo.
+    source_px: u64,
+    /// What the export is counted for in the shared memory pool, until it is dropped.
+    claim: Option<lcc_engine::job_memory::Claim>,
 }
+
+/// Bytes a pixel of a movie's frame is counted for: its composed copies, the writer's 12-byte copy and the encoder's.
+/// Measured 2026-12-18 (lab repo `tools/x5-exporters`, six 45.7 MP raws as a 1,920 × 1,080 H.264 movie, CPU path): the
+/// peak was 1.1 times a count of 60 (six 4-byte copies, 12 and 24); rounded up with room.
+const MOVIE_FRAME_BYTES: u64 = 120;
+
+/// What an export holds at its peak ([`Prepared::claim_memory`]): the render being made and, for a movie, the one
+/// after it (4 bytes a pixel each) and what making one takes; the composed copies of a frame (4 bytes a pixel, 4 of
+/// them for a still; a movie's [`MOVIE_FRAME_BYTES`]); the backdrop; a PDF's pages, encoded and then copied whole; a
+/// still's encoded page; and a movie's music, which is copied once to pad it to the movie's length. Estimates, from
+/// one machine and one set of photos.
+fn export_need(p: &Prepared) -> u64 {
+    let frame = (p.width as u64).saturating_mul(p.height as u64);
+    let side = p.box_side as u64;
+    let px = side.saturating_mul(side);
+    let renders = if p.video.is_some() { 2 } else { 1 };
+    let mut need = px
+        .saturating_mul(4 * renders)
+        .saturating_add(lcc_engine::creations::render_transient_from(px, side, p.source_px, OutputDepth::U8))
+        .saturating_add((p.items.len() as u64).saturating_mul(1024))
+        .saturating_add(p.background.as_ref().map_or(0, |b| (b.width as u64).saturating_mul(b.height as u64).saturating_mul(4)));
+    need = need.saturating_add(match &p.video {
+        Some(v) => {
+            let music = v.music.as_ref().map_or(0, |m| (m.samples.len() as u64).saturating_mul(8));
+            frame.saturating_mul(MOVIE_FRAME_BYTES).saturating_add(music)
+        }
+        None if p.pdf => frame.saturating_mul(16).saturating_add(frame.saturating_mul(p.items.len() as u64)),
+        None => frame.saturating_mul(16).saturating_add(frame / 2),
+    });
+    need
+}
+
+/// What a refusal of an export calls it, and how it can need less ([`PrepareError::into_engine`]).
+pub const MEMORY_WHAT: &str = "this slideshow export";
+pub const MEMORY_SHRINK: &str = "choose fewer photos or a smaller size";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -179,6 +221,24 @@ pub fn prepare(
     dir: &Path,
     name: &str,
     plate: &str,
+) -> Result<Prepared, PrepareError> {
+    let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
+    p.claim_memory(session)?;
+    Ok(p)
+}
+
+/// [`prepare`] before the export is counted in the memory pool, for the others to finish setting up.
+#[allow(clippy::too_many_arguments)]
+fn prepare_unclaimed(
+    session: &mut Session,
+    ids: &[PhotoId],
+    settings: &Settings,
+    width: usize,
+    height: usize,
+    quality: u8,
+    dir: &Path,
+    name: &str,
+    plate: &str,
 ) -> Result<Prepared, String> {
     if ids.is_empty() {
         return Err("no photos in the slideshow".into());
@@ -196,10 +256,16 @@ pub fn prepare(
     ordered.music.fit_to_music = false;
     let plan = Plan::new(ids.len(), &ordered, 0x5eed, None);
     let mut items = Vec::with_capacity(ids.len());
+    let mut box_side = 0;
+    let mut source_px = 0u64;
     for (seq, id) in ids.iter().enumerate() {
         let p = session.catalog.photo(*id).ok_or("no such photo")?;
         let info = SlideInfo::from_photo(p, seq + 1, ids.len());
         let (bw, bh) = render_box(width, height, p.width, p.height, &settings);
+        box_side = box_side.max(bw.max(bh));
+        // (a photo of no known size is counted as large as its render)
+        let known = u64::from(p.width).saturating_mul(u64::from(p.height));
+        source_px = source_px.max(if known == 0 { (bw as u64).saturating_mul(bh as u64) } else { known });
         let job = session.export_job(*id, bw, bh, OutputSpace::Srgb, OutputDepth::U8)?;
         items.push(Item { info, job });
     }
@@ -219,6 +285,9 @@ pub fn prepare(
         video: None,
         timing: (plan.hold, plan.fade),
         guard: session.original_guard(),
+        box_side,
+        source_px,
+        claim: None,
     })
 }
 
@@ -268,7 +337,7 @@ pub fn prepare_video(
     dir: &Path,
     name: &str,
     plate: &str,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, PrepareError> {
     if !(1..=60).contains(&fps) {
         return Err("frame rate must be 1…60".into());
     }
@@ -276,9 +345,10 @@ pub fn prepare_video(
     if width < MIN_VIDEO_EDGE || height < MIN_VIDEO_EDGE || width > MAX_VIDEO_EDGE || height > MAX_VIDEO_EDGE || width * height > MAX_VIDEO_PIXELS {
         return Err(format!(
             "a movie frame is {MIN_VIDEO_EDGE}…{MAX_VIDEO_EDGE} px a side and at most {MAX_VIDEO_PIXELS} pixels (4096 × 2304), not {width} × {height}"
-        ));
+        )
+        .into());
     }
-    let mut p = prepare(session, ids, settings, width, height, quality, dir, name, plate)?;
+    let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
     let (music, warning) = match mixed_music(&p.settings) {
         Ok(m) => (m, None),
         Err(e) => (None, Some(e)),
@@ -289,11 +359,12 @@ pub fn prepare_video(
     let secs = music.as_ref().map(crate::music::Audio::seconds);
     let plan = Plan::new(ids.len(), &once, 0x5eed, secs);
     if plan.duration() > MAX_VIDEO_SECONDS {
-        return Err(format!("a slideshow movie runs at most {} hours", MAX_VIDEO_SECONDS / 3600.0));
+        return Err(format!("a slideshow movie runs at most {} hours", MAX_VIDEO_SECONDS / 3600.0).into());
     }
     p.segments = plan.segments;
     p.timing = (plan.hold, plan.fade);
     p.video = Some(VideoSpec { format, fps, music, warning });
+    p.claim_memory(session)?;
     Ok(p)
 }
 
@@ -318,9 +389,10 @@ pub fn prepare_pdf(
     dir: &Path,
     name: &str,
     plate: &str,
-) -> Result<Prepared, String> {
-    let mut p = prepare(session, ids, settings, width, height, quality, dir, name, plate)?;
+) -> Result<Prepared, PrepareError> {
+    let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
     p.pdf = true;
+    p.claim_memory(session)?;
     Ok(p)
 }
 
@@ -328,6 +400,15 @@ pub fn prepare_pdf(
 const PT_PER_PX: f64 = 0.75;
 
 impl Prepared {
+    /// Count the export in the shared memory pool until it is dropped; refused, with what it needs and what it can
+    /// have, when the computer can't hold it.
+    fn claim_memory(&mut self, session: &Session) -> Result<(), PrepareError> {
+        let claim =
+            lcc_engine::job_memory::claim_here(session.job_memory_override, export_need(self), "slideshow export").map_err(PrepareError::Refusal)?;
+        self.claim = Some(claim);
+        Ok(())
+    }
+
     /// Frames to write (slides plus title screens).
     pub fn len(&self) -> usize {
         self.segments.len()
@@ -763,6 +844,37 @@ mod tests {
         assert_eq!(MAX_NAME_BYTES, 235);
     }
 
+    /// An export is counted for its memory: a PDF (every page kept) and a movie (its copies of a frame) more than a
+    /// JPEG sequence, refused one byte under its figure and accepted at it.
+    #[test]
+    fn an_export_is_held_to_the_memory_budget() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(3).map(|p| p.id).collect();
+        let s = Settings::default();
+        let dir = std::env::temp_dir().join("lcc-slideshow-memory-test");
+        let stills = prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").unwrap();
+        let pdf = prepare_pdf(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").unwrap();
+        let movie = prepare_video(&mut session, &ids, &s, 640, 480, 85, 24, VideoFormat::H264, &dir, "show", "").unwrap();
+        let (a, b, c) = (export_need(&stills), export_need(&pdf), export_need(&movie));
+        assert!(a > 0 && b > a && c > a, "stills {a}, pdf {b}, movie {c}");
+        drop((stills, pdf, movie));
+        session.job_memory_override = Some(a - 1);
+        let e = prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").err().unwrap();
+        assert!(matches!(e, PrepareError::Refusal(_)), "{e:?}");
+        let e = e.into_message(MEMORY_WHAT, MEMORY_SHRINK);
+        assert!(e.contains("this slideshow export") && e.contains("choose fewer photos"), "{e}");
+        session.job_memory_override = Some(a);
+        assert!(prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_ok(), "at the figure");
+        session.job_memory_override = Some(b - 1);
+        assert!(prepare_pdf(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_err(), "a PDF needs more than a sequence");
+        session.job_memory_override = Some(b);
+        assert!(prepare_pdf(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_ok(), "a PDF at its figure");
+        session.job_memory_override = Some(c - 1);
+        assert!(prepare_video(&mut session, &ids, &s, 640, 480, 85, 24, VideoFormat::H264, &dir, "show", "").is_err(), "a movie one byte under");
+        session.job_memory_override = Some(c);
+        assert!(prepare_video(&mut session, &ids, &s, 640, 480, 85, 24, VideoFormat::H264, &dir, "show", "").is_ok(), "a movie at its figure");
+    }
+
     #[test]
     fn exports_a_demo_library_as_jpegs_and_refuses_bad_requests() {
         let mut session = Session::with_demo();
@@ -919,7 +1031,7 @@ mod tests {
         assert!(dir.join("Trip (2024).v2.pdf").exists());
         for bad in ["", "  ", "a/b", "../x", "x:y"] {
             let e = prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, bad, "").map(|_| ()).unwrap_err();
-            assert!(!e.is_empty(), "{bad}");
+            assert!(!e.to_string().is_empty(), "{bad}");
         }
         let _ = std::fs::remove_dir_all(dir);
 
@@ -975,7 +1087,7 @@ mod tests {
             match r {
                 Ok(_) => true,
                 Err(e) => {
-                    assert!(e.contains("movie frame"), "{w}×{h}: {e}");
+                    assert!(e.to_string().contains("movie frame"), "{w}×{h}: {e}");
                     false
                 }
             }
@@ -1075,6 +1187,7 @@ mod tests {
             prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, &format!("{name}n"), "")
                 .map(|_| ())
                 .unwrap_err()
+                .to_string()
                 .contains("too long")
         );
         let _ = std::fs::remove_dir_all(dir);

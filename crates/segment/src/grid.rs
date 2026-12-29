@@ -1,9 +1,11 @@
+use crate::mask::{IMAGENET_MEAN, IMAGENET_STD};
 use crate::{Error, Result};
 
-pub const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-pub const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-
 pub const MAX_SIDE: usize = 1 << 16;
+
+/// The most pixels `resize_rgb` and `normalize_padded` will allocate for an output (and for the
+/// resize's intermediate row pass): 2^27, which is 64 times the largest model input used (2048 x 2048).
+pub const MAX_PIXELS: usize = 1 << 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -78,9 +80,19 @@ fn check_size(w: usize, h: usize, rgb_len: usize) -> Result<usize> {
     Ok(n)
 }
 
+/// Refuses an output (or intermediate) of `w` x `h` pixels beyond [`MAX_PIXELS`] before anything is allocated.
+fn check_area(w: usize, h: usize) -> Result<()> {
+    match w.checked_mul(h) {
+        Some(n) if n <= MAX_PIXELS => Ok(()),
+        _ => Err(Error::Message(format!("an image of {w} × {h} pixels is too large to resize or pad"))),
+    }
+}
+
 pub fn resize_rgb(rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, filter: Filter) -> Result<Vec<u8>> {
     check_size(w, h, rgb.len())?;
     check_size(ow, oh, usize::MAX)?;
+    check_area(ow, oh)?;
+    check_area(ow, h)?;
     let cx = coefficients(w, ow, filter);
     let cy = coefficients(h, oh, filter);
 
@@ -126,6 +138,7 @@ pub fn resize_rgb(rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, filter: 
 pub fn normalize_padded(rgb: &[u8], w: usize, h: usize, pw: usize, ph: usize) -> Result<Vec<f32>> {
     check_size(w, h, rgb.len())?;
     check_size(pw, ph, usize::MAX)?;
+    check_area(pw, ph)?;
     if pw < w || ph < h {
         return Err(Error::Message(format!("cannot pad {w} × {h} to {pw} × {ph}")));
     }
@@ -145,34 +158,6 @@ pub fn normalize_padded(rgb: &[u8], w: usize, h: usize, pw: usize, ph: usize) ->
 
 pub fn round_even(x: f64) -> usize {
     x.round_ties_even().max(0.0) as usize
-}
-
-#[allow(dead_code)]
-pub fn to_square_logits(probs: &[f32], w: usize, h: usize, side: usize) -> Vec<f32> {
-    let n = side.saturating_mul(side);
-    let p_lo: f32 = 1e-4;
-    let floor = (p_lo / (1.0 - p_lo)).ln();
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|wh| probs.len() < wh) || side > MAX_SIDE {
-        return vec![floor; n];
-    }
-    let at = |x: usize, y: usize| probs.get(y * w + x).copied().unwrap_or(0.0);
-    let axis = |i: usize, src: usize| {
-        let f = ((i as f32 + 0.5) * src as f32 / side as f32 - 0.5).clamp(0.0, (src - 1) as f32);
-        let i0 = (f.floor() as usize).min(src - 1);
-        (i0, (i0 + 1).min(src - 1), f - i0 as f32)
-    };
-    let xs: Vec<_> = (0..side).map(|i| axis(i, w)).collect();
-    let mut out = Vec::with_capacity(n);
-    for j in 0..side {
-        let (y0, y1, ty) = axis(j, h);
-        for &(x0, x1, tx) in &xs {
-            let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
-            let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
-            let p = (top * (1.0 - ty) + bot * ty).clamp(p_lo, 1.0 - p_lo);
-            out.push((p / (1.0 - p)).ln());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -219,17 +204,70 @@ mod tests {
     }
 
     #[test]
-    fn square_logits_follow_the_grid() {
-        let probs = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
-        let l = to_square_logits(&probs, 4, 2, 8);
-        assert_eq!(l.len(), 64);
-        assert!(l[0] > 9.0 && l[7] < -9.0);
+    fn the_bicubic_kernel_is_catmull_rom_with_radius_two() {
+        // a = -0.5: the weights at half-pixel offsets are 9/16 and -1/16 (a = -0.75 gives 0.59375 and -0.09375)
+        let f = Filter::Bicubic;
+        assert!((f.eval(0.0) - 1.0).abs() < 1e-12 && f.eval(1.0).abs() < 1e-12);
+        assert!((f.eval(0.5) - 0.5625).abs() < 1e-12, "{}", f.eval(0.5));
+        assert!((f.eval(-1.5) + 0.0625).abs() < 1e-12, "{}", f.eval(-1.5));
+        assert_eq!((f.eval(2.0), f.eval(2.5)), (0.0, 0.0));
+        assert!(f.eval(1.999) < 0.0 && f.eval(1.999) > -1e-3, "the second lobe reaches the support radius");
+        assert_eq!(Filter::Bicubic.support(), 2.0);
+        assert_eq!(Filter::Bilinear.support(), 1.0);
+        assert_eq!((Filter::Bilinear.eval(0.25), Filter::Bilinear.eval(1.0)), (0.75, 0.0));
+    }
 
-        let mid = to_square_logits(&[0.0, 1.0], 2, 1, 2);
-        assert!(mid[0] < 0.0 && mid[1] > 0.0);
-        let even = to_square_logits(&[0.5], 1, 1, 3);
-        assert!(even.iter().all(|v| v.abs() < 1e-6));
+    #[test]
+    fn coefficients_sum_to_one_in_fixed_point() {
+        let one = 1i64 << PRECISION_BITS;
+        for filter in [Filter::Bilinear, Filter::Bicubic] {
+            for (src, dst) in [(37, 10), (10, 37), (23, 23), (1000, 7), (3, 100)] {
+                for (lo, k) in coefficients(src, dst, filter) {
+                    let sum: i64 = k.iter().map(|v| i64::from(*v)).sum();
+                    assert!((sum - one).abs() <= k.len() as i64, "{filter:?} {src}->{dst}: {sum} vs {one}");
+                    assert!(lo + k.len() <= src, "taps stay inside the source");
+                }
+            }
+        }
+    }
 
-        assert!(to_square_logits(&[0.5], 4, 4, 2).iter().all(|v| *v < -9.0));
+    #[test]
+    fn bicubic_overshoots_a_step_where_bilinear_does_not() {
+        let step: Vec<u8> = [50u8, 50, 50, 50, 200, 200, 200, 200].iter().flat_map(|v| [*v; 3]).collect();
+        let bil = resize_rgb(&step, 8, 1, 32, 1, Filter::Bilinear).unwrap();
+        assert!(bil.iter().all(|v| (50..=200).contains(v)));
+        let cub = resize_rgb(&step, 8, 1, 32, 1, Filter::Bicubic).unwrap();
+        assert!(cub.iter().any(|v| *v < 50) && cub.iter().any(|v| *v > 200), "Catmull-Rom rings around an edge");
+    }
+
+    #[test]
+    fn sizes_are_capped_per_side_and_by_area() {
+        let strip = vec![7u8; (MAX_SIDE + 1) * 3];
+        assert!(resize_rgb(&strip[..MAX_SIDE * 3], MAX_SIDE, 1, 2, 1, Filter::Bilinear).is_ok());
+        assert!(resize_rgb(&strip, MAX_SIDE + 1, 1, 2, 1, Filter::Bilinear).is_err());
+        assert!(resize_rgb(&[7; 3], 1, 1, MAX_SIDE, 1, Filter::Bilinear).is_ok());
+        assert!(resize_rgb(&[7; 3], 1, 1, MAX_SIDE + 1, 1, Filter::Bilinear).is_err());
+
+        assert!(check_area(MAX_PIXELS, 1).is_ok());
+        assert!(check_area(MAX_PIXELS + 1, 1).is_err());
+        assert!(check_area(usize::MAX, 2).is_err());
+        assert!(resize_rgb(&[7; 3], 1, 1, MAX_SIDE, MAX_SIDE, Filter::Bilinear).is_err(), "12.9 GB output refused, not allocated");
+        assert!(normalize_padded(&[7; 3], 1, 1, MAX_SIDE, MAX_SIDE).is_err());
+    }
+
+    /// The row pass of `resize_rgb` holds an `ow` x `h` intermediate: it is bounded on its own, even when the output
+    /// (`ow` x `oh`) is small. A 1 x 16385 strip widened to 8193 x 1 has a 1-row output but a 134 242 305-pixel
+    /// intermediate (just over `MAX_PIXELS`).
+    #[test]
+    fn the_row_pass_intermediate_is_bounded_separately_from_the_output() {
+        let (h, ow) = (MAX_PIXELS / 8192 + 1, 8192 + 1);
+        assert!(ow * h > MAX_PIXELS && ow <= MAX_PIXELS, "the case is only the intermediate over the limit");
+        let strip = vec![7u8; h * 3];
+        let err = resize_rgb(&strip, 1, h, ow, 1, Filter::Bilinear).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        // one column and one row fewer is exactly the limit, which the guard allows (computing 2^27 pixels is not
+        // a unit test, so only the guard is asked)
+        assert!(check_area(ow - 1, h - 1).is_ok());
+        assert!(check_area(8192, MAX_PIXELS / 8192).is_ok());
     }
 }

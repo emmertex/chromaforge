@@ -550,6 +550,7 @@ pub(crate) fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
         x.collections.push(CollectionConfig { album, folder, sidecars: Default::default() });
     }
     save(s, &dir, &cfg, C)?;
+    super::library::show_made(s, p, album, false)?;
     status_json(s, &cfg, album)
 }
 
@@ -679,6 +680,9 @@ pub struct Job {
     prepared: PreparedExport,
     previous: Option<String>,
     fingerprint: String,
+    /// The photo's remote id in another collection of the same service, up to date with the photo as it is now: the
+    /// service may publish it as that, without a render ([`lcc_publish::PublishService::reuse`], issue #2501).
+    sibling: Option<String>,
 }
 
 /// A publish run, set up from the session ([`plan`]); [`Plan::execute`] needs no session.
@@ -707,6 +711,9 @@ struct LiveState {
     album: AlbumId,
     /// Sent and not recorded yet: (photo, remote id, fingerprint).
     published: Vec<(PhotoId, String, String)>,
+    /// Of those, the ones whose old render's places moved to the new one: photo → that old render
+    /// ([`lcc_publish::Published::replaced`]).
+    replaced: std::collections::HashMap<PhotoId, String>,
     /// Taken off the service and not recorded yet.
     removed: Vec<PhotoId>,
     /// Recorded by [`record_live`]: [`record`] skips their links.
@@ -719,6 +726,7 @@ impl Live {
             service: service.to_owned(),
             album,
             published: Vec::new(),
+            replaced: Default::default(),
             removed: Vec::new(),
             recorded: Default::default(),
         })))
@@ -753,9 +761,15 @@ fn published_link(photo: PhotoId, acct: &str, remote_id: &str, fingerprint: &str
 /// the collection's sections follow the run. Returns how many photos were recorded; on an error they stay waiting and
 /// [`record`] writes them at the end.
 pub fn record_live(s: &mut Session, live: &Live) -> Result<usize> {
-    let (acct, published, removed) = {
+    let (service, acct, published, replaced, removed) = {
         let mut g = live.lock();
-        (lcc_publish::account_id(&g.service, g.album), std::mem::take(&mut g.published), std::mem::take(&mut g.removed))
+        (
+            g.service.clone(),
+            lcc_publish::account_id(&g.service, g.album),
+            std::mem::take(&mut g.published),
+            std::mem::take(&mut g.replaced),
+            std::mem::take(&mut g.removed),
+        )
     };
     if published.is_empty() && removed.is_empty() {
         return Ok(0);
@@ -763,6 +777,11 @@ pub fn record_live(s: &mut Session, live: &Live) -> Result<usize> {
     let now = lcc_catalog::rules::now();
     let mut ops: Vec<Op> =
         published.iter().filter(|(p, _, _)| s.catalog.photo(*p).is_some()).map(|(p, r, fp)| published_link(*p, &acct, r, fp, &now)).collect();
+    for (p, r, fp) in &published {
+        if let Some(old) = replaced.get(p) {
+            ops.extend(sibling_ops(&s.catalog, *p, &service, &acct, old, r, fp, &now));
+        }
+    }
     ops.extend(removed.iter().map(|p| Op::SetRemote { photo: *p, service: lcc_publish::SERVICE.into(), account_id: acct.clone(), record: None }));
     let n = published.len() + removed.len();
     if !ops.is_empty()
@@ -770,6 +789,7 @@ pub fn record_live(s: &mut Session, live: &Live) -> Result<usize> {
     {
         let mut g = live.lock();
         g.published.extend(published);
+        g.replaced.extend(replaced);
         g.removed.extend(removed);
         return Err(e);
     }
@@ -778,21 +798,85 @@ pub fn record_live(s: &mut Session, live: &Live) -> Result<usize> {
     Ok(n)
 }
 
+/// The ops that point `photo`'s links in the other collections of `service` (not `acct`) that named the render `old`
+/// at `remote_id`, up to date (`fp`): the service moved that render's places, those collections' albums included, to
+/// the new one ([`lcc_publish::Published::replaced`], issue #2501).
+#[allow(clippy::too_many_arguments)]
+fn sibling_ops(cat: &Catalog, photo: PhotoId, service: &str, acct: &str, old: &str, remote_id: &str, fp: &str, now: &str) -> Vec<Op> {
+    let prefix = format!("{service}/");
+    cat.remote_of(photo)
+        .filter(|r| r.service == lcc_publish::SERVICE && r.account_id != acct && r.account_id.starts_with(&prefix))
+        .filter(|r| lcc_immich::publish::parse_remote(&r.remote_id).0 == Some(old))
+        .map(|r| published_link(photo, &r.account_id, remote_id, fp, now))
+        .collect()
+}
+
 /// What a run did, for [`apply`].
 pub struct Outcome {
     pub service: String,
     pub album: AlbumId,
     /// (photo, remote id, fingerprint, files written beside it).
     pub published: Vec<(PhotoId, String, String, Vec<String>)>,
+    /// Of those, the ones whose old render's places moved to the new one: photo → that old render.
+    pub replaced: std::collections::HashMap<PhotoId, String>,
     pub removed: Vec<PhotoId>,
     pub failed: Vec<(PhotoId, String)>,
     pub cancelled: bool,
     /// Where the collection can be seen, as the service said at the run's end.
     pub url: Option<String>,
-    /// Problems that didn't fail a photo (the service couldn't finish the run).
+    /// Problems that didn't fail a photo: the service couldn't finish the run, or what a sent photo's render left out.
     pub warnings: Vec<String>,
     /// What [`record_live`] recorded during the run: [`record`] skips those links.
     pub live: Live,
+}
+
+/// The keys of stored export settings `p` that this version doesn't know ([`ExportOptions::known_keys`] would drop
+/// them), a `watermark` key as `watermark.key`. A run that sends photos away refuses to go on with them ([`plan`]): a
+/// key from a newer version could be a privacy choice, and dropping it would send what that choice keeps out.
+fn unknown_stored_keys(p: &Value) -> Vec<String> {
+    let known = ExportOptions::known_keys(p);
+    let Some(stored) = p.as_object() else { return Vec::new() };
+    let mut out: Vec<String> = stored.keys().filter(|k| known.get(k.as_str()).is_none()).cloned().collect();
+    if let Some(w) = stored.get("watermark").and_then(Value::as_object) {
+        let kept = known.get("watermark").and_then(Value::as_object);
+        out.extend(w.keys().filter(|k| !kept.is_some_and(|kept| kept.contains_key(k.as_str()))).map(|k| format!("watermark.{k}")));
+    }
+    out
+}
+
+/// A service's stored export settings, read the one way: by the publish run ([`plan`]) and by the Publish Service dialog
+/// (which opens them to be edited), so what the dialog shows and what a run sends are the same reading.
+pub struct StoredExport {
+    /// What a run sends under: the settings as `from_params` reads them, minus the bit depth a format doesn't have (a
+    /// depth written before issue #1952, the one setting dropped), or why the run refuses: a key this version doesn't
+    /// know (a newer version's, after a downgrade) could be a privacy choice, and dropping it would send what that choice
+    /// keeps out, so nothing is sent under settings this version can't read.
+    pub run: Result<ExportOptions>,
+    /// What the dialog opens with: every setting this version knows, read leniently, so a refused service can still be
+    /// opened and saved again (which writes only what this version knows: the way out of the refusal).
+    pub shown: ExportOptions,
+}
+
+/// Read the stored export settings `stored` of the service called `service` ([`StoredExport`]).
+pub fn read_stored_export(service: &str, stored: &Value) -> StoredExport {
+    const C: &str = "publish.run";
+    let shown = ExportOptions::from_json(&ExportOptions::known_keys_only(stored));
+    let unknown = unknown_stored_keys(stored);
+    let run = if unknown.is_empty() {
+        let mut stored = stored.clone();
+        ExportOptions::drop_unfit_depth(&mut stored, crate::export::ExportFormat::default());
+        ExportOptions::from_params(&stored)
+    } else {
+        Err(bad(
+            C,
+            format!(
+                "the export settings of the service \"{service}\" hold {} this version doesn't know (saved by a newer version?): {}; nothing was sent, as one of them could be a privacy choice. Update the app, or open the service and save its settings again",
+                if unknown.len() == 1 { "a setting" } else { "settings" },
+                unknown.join(", ")
+            ),
+        ))
+    };
+    StoredExport { run, shown }
 }
 
 /// Set up the publish of a collection: its new and modified photos rendered with the service's
@@ -801,7 +885,8 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     const C: &str = "publish.run";
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, &json!({"collection": album.0}), C)?;
-    let opts = ExportOptions::from_params(&svc.export)?;
+    // stored settings, not the caller's typo: read as the Publish Service dialog reads them ([`read_stored_export`])
+    let opts = read_stored_export(&svc.name, &svc.export).run?;
     let st = counted(s, &svc.id, album);
     let acct = lcc_publish::account_id(&svc.id, album);
     let link = |cat: &Catalog, id: PhotoId| cat.remote_links().get(&(id, lcc_publish::SERVICE.to_string(), acct.clone())).cloned();
@@ -813,8 +898,16 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     for (i, id) in st.new.iter().chain(&st.modified).enumerate() {
         let Some(fp) = s.catalog.photo(*id).map(|p| lcc_publish::fingerprint(p)) else { continue };
         let previous = link(&s.catalog, *id).map(|l| l.remote_id);
+        // reusing what this collection already shows would change nothing: a photo marked to republish (its link kept,
+        // its fingerprint cleared) that shares its asset with another collection is rendered and sent again, as Mark to
+        // Republish asks (after an export setting changed, for example). Another collection's own asset is still reused,
+        // as for a photo the Lightroom publish import brought in as modified.
+        let sibling = sibling_link(&s.catalog, *id, &svc.id, &acct, &fp).filter(|sib| {
+            let render = |r: &str| lcc_immich::publish::parse_remote(r).0.map(str::to_string);
+            previous.as_deref().is_none_or(|p| render(p).is_none() || render(p) != render(sib))
+        });
         match crate::export::prepare_guarded(s, *id, &opts, i + 1, guard.clone()) {
-            Ok(prepared) => jobs.push(Job { photo: *id, prepared, previous, fingerprint: fp }),
+            Ok(prepared) => jobs.push(Job { photo: *id, prepared, previous, fingerprint: fp, sibling }),
             Err(e) => failed.push((*id, e)),
         }
     }
@@ -829,6 +922,17 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     };
     let live = Live::new(&svc.id, coll.album);
     Ok(Plan { service: svc, collection: coll, jobs, removals, failed, open, live })
+}
+
+/// `photo`'s link in another collection of service `service` (not `acct`, this collection's) that is up to date with
+/// the photo as it is now (fingerprint `fp`): its remote id. The lowest collection first, so a run picks the same one.
+fn sibling_link(cat: &Catalog, photo: PhotoId, service: &str, acct: &str, fp: &str) -> Option<String> {
+    let prefix = format!("{service}/");
+    cat.remote_of(photo)
+        .filter(|r| r.service == lcc_publish::SERVICE && r.account_id != acct && r.account_id.starts_with(&prefix))
+        .filter(|r| r.remote_checksum.as_deref() == Some(fp))
+        .min_by(|a, b| a.account_id.cmp(&b.account_id))
+        .map(|r| r.remote_id.clone())
 }
 
 /// Opens a Hard Drive collection with what only the session has: the library's originals (no
@@ -850,13 +954,22 @@ fn hard_drive_opener(
             .with_published_names(published)
             .with_guard(std::sync::Arc::new(move |p: &std::path::Path| guard.check(p)));
         if let Some(trash) = trash {
-            hd = hd.with_trash(trash);
+            // (the Hard Drive service moves one file at a time)
+            hd = hd.with_trash(std::sync::Arc::new(move |p: &std::path::Path| trash(&[p.to_path_buf()])));
         }
         Ok(Box::new(hd) as Box<dyn lcc_publish::PublishService>)
     }))
 }
 
 impl Plan {
+    /// Take the privacy decisions of every photo to send again, from the session as it is as the run starts: a place
+    /// marked private, a position cleared or a keyword withheld since [`plan`] stays out of the files, their names and
+    /// their warnings ([`crate::export::refresh_privacy_all`]). Photos are rendered later on a worker, which has no
+    /// session: what changes after the run has started is not seen by it.
+    pub fn refresh_privacy(&mut self, s: &Session) {
+        crate::export::refresh_privacy_all(self.jobs.iter_mut().map(|j| &mut j.prepared), s);
+    }
+
     /// Photos to send plus photos to remove.
     pub fn len(&self) -> usize {
         self.jobs.len() + self.removals.len()
@@ -903,6 +1016,7 @@ impl Plan {
             service: self.service.id.clone(),
             album: self.collection.album,
             published: Vec::new(),
+            replaced: Default::default(),
             removed: Vec::new(),
             failed: self.failed,
             cancelled: false,
@@ -949,7 +1063,8 @@ impl Sent {
             let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
             match svc.finish(&summary) {
                 Ok(url) => out.url = url,
-                Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+                // first: it is about the whole run, and a notice may show only the first warning
+                Err(e) => out.warnings.insert(0, format!("the service couldn't finish the run: {e}")),
             }
         }
         out
@@ -980,10 +1095,32 @@ fn send(
         }
         done += 1;
     }
+    // a photo another collection of the service has up to date is published as that, without a render (issue #2501)
+    let mut to_render = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let Some(sibling) = job.sibling.as_deref() else {
+            to_render.push(job);
+            continue;
+        };
+        if !progress(done, total) {
+            return false;
+        }
+        match svc.reuse(job.photo, job.previous.as_deref(), sibling) {
+            Ok(Some(p)) => {
+                sent(out, live, job.photo, p, job.fingerprint);
+                done += 1;
+            }
+            Ok(None) => to_render.push(job),
+            Err(e) => {
+                out.failed.push((job.photo, e.to_string()));
+                done += 1;
+            }
+        }
+    }
     // renders run a few at a time (P6.1: one at a time left most cores idle between the decode's
     // serial parts); uploads stay in order on this thread, as the service needs `&mut`
     let width = render_width();
-    let mut jobs = jobs.into_iter().peekable();
+    let mut jobs = to_render.into_iter().peekable();
     while jobs.peek().is_some() {
         if !progress(done, total) {
             return false;
@@ -994,7 +1131,10 @@ fn send(
             if !progress(done, total) {
                 return false;
             }
+            // what the render reported without failing (metadata left out, a filter skipped), kept once it is sent
+            let mut said = Vec::new();
             let r = r.and_then(|x| {
+                said = x.warnings.iter().map(|w| named_warning(&x.file_name, w)).collect();
                 // (a video clip's movie, which its export keeps in a file)
                 let bytes = x.contents()?;
                 let up = Upload { photo, file_name: &x.file_name, bytes: &bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
@@ -1002,8 +1142,8 @@ fn send(
             });
             match r {
                 Ok(p) => {
-                    live.lock().published.push((photo, p.remote_id.clone(), fingerprint.clone()));
-                    out.published.push((photo, p.remote_id, fingerprint, p.sidecars));
+                    out.warnings.append(&mut said);
+                    sent(out, live, photo, p, fingerprint);
                 }
                 Err(e) => out.failed.push((photo, e)),
             }
@@ -1012,6 +1152,26 @@ fn send(
     }
     progress(done, total);
     true
+}
+
+/// Note photo `photo` as published `p`, in the run's outcome and for [`record_live`].
+fn sent(out: &mut Outcome, live: &Live, photo: PhotoId, p: lcc_publish::Published, fingerprint: String) {
+    {
+        let mut g = live.lock();
+        g.published.push((photo, p.remote_id.clone(), fingerprint.clone()));
+        if let Some(old) = &p.replaced {
+            g.replaced.insert(photo, old.clone());
+        }
+    }
+    if let Some(old) = p.replaced {
+        out.replaced.insert(photo, old);
+    }
+    out.published.push((photo, p.remote_id, fingerprint, p.sidecars));
+}
+
+/// The warning `w` of the render of the file `name`, naming the file once (some of the export's warnings already do).
+pub(crate) fn named_warning(name: &str, w: &str) -> String {
+    if w.strip_prefix(name).is_some_and(|rest| rest.starts_with(": ")) { w.to_string() } else { format!("{name}: {w}") }
 }
 
 /// Every photo of a run so far, for [`lcc_publish::PublishService::finish`]: failures, removals,
@@ -1062,6 +1222,9 @@ pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
             continue;
         }
         ops.push(published_link(*photo, &acct, remote_id, fp, &now));
+        if let Some(old) = out.replaced.get(photo) {
+            ops.extend(sibling_ops(&s.catalog, *photo, &out.service, &acct, old, remote_id, fp, &now));
+        }
     }
     // Immich: the uploaded originals become the photos' Immich links (sync needs no immich.link)
     if let Ok((_, cfg)) = load(s, "publish.run")
@@ -1079,9 +1242,31 @@ pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
+/// Failed photos logged at most, each with its reason; the rest are counted.
+const LOGGED_FAILURES: usize = 20;
+
+/// A run's failures and warnings in the app log: the result message is gone once dismissed, and the
+/// server's answer is what says why a photo wasn't published.
+fn log_failures(out: &Outcome, warnings: &[String]) {
+    let album = out.album.0;
+    for (photo, why) in out.failed.iter().take(LOGGED_FAILURES) {
+        log::warn!("publish: collection {album}: photo {} not published: {why}", photo.0);
+    }
+    if out.failed.len() > LOGGED_FAILURES {
+        log::warn!("publish: collection {album}: {} more photos not published", out.failed.len() - LOGGED_FAILURES);
+    }
+    for w in warnings {
+        log::warn!("publish: collection {album}: {w}");
+    }
+    if !out.failed.is_empty() || !out.published.is_empty() || !out.removed.is_empty() {
+        log::info!("publish: collection {album}: {} published, {} removed, {} failed", out.published.len(), out.removed.len(), out.failed.len());
+    }
+}
+
 /// A run's result: what [`record`] saved, plus the run's own warnings (the service couldn't finish it).
 pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
     warnings.extend(out.warnings.iter().cloned());
+    log_failures(out, &warnings);
     let mut r = json!({
         "collection": out.album.0,
         "published": out.published.iter().map(|(p, r, _, _)| json!({"id": p.0, "remoteId": r})).collect::<Vec<_>>(),
@@ -1092,9 +1277,7 @@ pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
     if let Some(url) = &out.url {
         r["url"] = json!(url);
     }
-    if !warnings.is_empty() {
-        r["warnings"] = json!(warnings);
-    }
+    crate::export_warnings::put_warnings(&mut r, &warnings);
     r
 }
 
@@ -1150,7 +1333,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut runs = Vec::new();
     for a in albums {
-        let plan = plan(s, a)?;
+        let mut plan = plan(s, a)?;
+        plan.refresh_privacy(s);
         // a row of its own, so the run can be stopped; a stopped run ends the ones after it too
         let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
         let out = plan.execute_tracked(&row.handle());
@@ -1346,7 +1530,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Published Collection…",
             [],
             None,
-            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected)}: a published collection (an album in the service's set) → publish.status",
+            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected), show?: bool (show the new collection, default false)}: a published collection (an album in the service's set) → publish.status",
             always,
             create_collection
         ),

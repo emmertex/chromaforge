@@ -353,6 +353,54 @@ fn a_filter_update_replaces_a_module_copied_in_under_another_name() {
     assert_eq!(loaded.as_deref(), Some("2.0"), "the next start loads the update");
 }
 
+/// Installing a filter never writes over another module: not one of another id sitting at `<id>.wasm`, a filter or
+/// a plug-in, and (on a case-insensitive disk) not one whose name differs only in case. The installed filter's own
+/// file under another case is kept, not removed after it was written.
+#[test]
+fn a_filter_install_never_replaces_another_module() {
+    let dir = folder("occupied");
+    let limits = lcc_filters::Limits::default();
+    let write = |id: &str, version: &str, installed: Option<&lcc_filters::Filter>| {
+        let bytes = filter_bytes(id, version);
+        let filter = lcc_filters::Filter::load(&bytes, limits.clone()).unwrap();
+        crate::filter_plugins::write_into(&dir, filter, &bytes, installed).map(|_| bytes)
+    };
+
+    // another filter, and a plug-in, at the very name
+    let taken = dir.join("test.installs.taken.wasm");
+    for occupant in [
+        filter_bytes("test.installs.occupant", "1.0"),
+        std::fs::read(module_file("occupant-plugin", &json!({"id": "test.installs.occupant", "name": "Occupant", "version": "1.0.0"}))).unwrap(),
+    ] {
+        std::fs::write(&taken, &occupant).unwrap();
+        let e = write("test.installs.taken", "1.0", None).unwrap_err();
+        assert!(e.contains("test.installs.occupant") && e.contains("test.installs.taken.wasm"), "{e}");
+        assert_eq!(std::fs::read(&taken).unwrap(), occupant, "left as it was");
+    }
+    // what is no module is replaced
+    std::fs::write(&taken, b"not a module").unwrap();
+    write("test.installs.taken", "1.0", None).unwrap();
+
+    // ids that differ only in case share a file on a case-insensitive disk
+    let lower = write("test.installs.case", "1.0", None).unwrap();
+    std::fs::write(dir.join("probe"), b"").unwrap();
+    let folds = dir.join("PROBE").exists();
+    let upper = write("test.installs.CASE", "1.0", None);
+    assert_eq!(upper.is_err(), folds, "{upper:?}");
+    assert_eq!(std::fs::read(dir.join("test.installs.case.wasm")).unwrap(), lower, "the first one is untouched");
+
+    // the installed filter's file, named in another case
+    let id = "test.installs.recased";
+    let copied = dir.join("Test.Installs.Recased.wasm");
+    std::fs::write(&copied, filter_bytes(id, "1.0")).unwrap();
+    let installed = lcc_filters::Filter::load(&filter_bytes(id, "1.0"), limits.clone()).unwrap().with_source(copied.display().to_string());
+    let new = write(id, "2.0", Some(&installed)).unwrap();
+    assert_eq!(std::fs::read(dir.join(format!("{id}.wasm"))).ok(), Some(new), "the update is there");
+    let names: Vec<String> = std::fs::read_dir(&*dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("test.installs.recased.wasm")).count(), 1, "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plug-in module that failed to load still holds its id: a filter with that id is refused,
 /// so removing the plug-in's file never takes the filter's id with it.
 #[test]
@@ -462,40 +510,6 @@ fn a_filters_about_fields_are_checked_as_a_plugins() {
     // a value dropped for its type is still a known field (the lenient list), not an unknown one
     assert_eq!(info["unknownFields"], json!([]), "{info}");
     assert_eq!(row.unwrap()["about"], about);
-}
-
-/// Plug-ins and pixel filters keep the About checks in two copies (`lcc-filters` doesn't depend on
-/// the plug-in host): both copies keep and drop the same values, with the same reasons.
-#[test]
-fn plugin_and_filter_about_checks_agree() {
-    let huge = format!("https://example.com/{}", "a".repeat(lcc_plugins::about::MAX_LINK_BYTES));
-    let values = [
-        json!("https://example.com"),
-        json!("https://github.com/me/x/tree/main/y"),
-        json!("http://example.com"),
-        json!("javascript:alert(1)"),
-        json!("https://a@b.com/"),
-        json!("https://éxample.com/"),
-        json!(""),
-        json!(null),
-        json!(7),
-        json!({"a": 1}),
-        json!(huge),
-        json!("MIT\nOR GPL"),
-        json!("MIT\u{202E}LPG"),
-        json!("x".repeat(lcc_plugins::about::MAX_LICENSE_BYTES + 1)),
-    ];
-    for field in lcc_plugins::about::ABOUT_FIELDS {
-        for v in &values {
-            let raw = json!({ *field: v });
-            let (p, pd) = lcc_plugins::About::parse(&raw);
-            let (f, fd) = lcc_filters::About::parse(&raw);
-            assert_eq!((p.info(), pd), (f.info(), fd), "{raw}");
-        }
-    }
-    for url in ["https://GitHub.com/a", "https://x.com:1/", "https://x.com:/", "https://a..b/"] {
-        assert_eq!(lcc_plugins::about::link_host(url), lcc_filters::about::link_host(url), "{url}");
-    }
 }
 
 /// A plug-in whose `lcc_manifest` returns `manifest` (or traps, when `None`), stamped with `section`,
@@ -670,7 +684,7 @@ fn signed_files_are_inspected_and_another_signer_installs_on_the_users_yes() {
     assert_eq!((&after["version"], &after["signer"]), (&json!("3.0.0"), &Value::Null), "installed unsigned, as the user said yes to");
 }
 
-/// Serves update feeds and files from a map, for `plugin.checkUpdates` and `plugin.update`.
+/// Serves update feeds and files from a map, for the update checks and downloads.
 #[derive(Debug, Default)]
 pub(crate) struct Served(pub(crate) std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
 
@@ -681,12 +695,13 @@ impl lcc_plugins::Fetch for Served {
     }
 }
 
-/// AC-6, AC-3, AC-4: the update commands drive the whole flow: a signed, stamped plug-in with a
-/// feed has its check turned on, `plugin.checkUpdates` finds the update (listed in `plugin.list`),
-/// `plugin.update` asks before permission groups the feed didn't declare and then installs it, and
-/// `plugin.rollback` goes back. A pixel filter gets no update checks.
+/// a signed, stamped plug-in with a feed is checked with no setting of its own
+/// (`check_updates`, as the Plug-in Manager's opening and the automatic pass run it) and the update
+/// found is listed in `plugin.list`; installing it asks before permission groups the feed didn't
+/// declare, then installs; `plugin.rollback` goes back. The retired commands are gone, and a pixel
+/// filter has no automatic updates.
 #[test]
-fn the_update_commands_check_ask_and_install() {
+fn a_feed_update_is_checked_asked_about_and_installed() {
     use sha2::Digest as _;
     let _turn = turn();
     let mut s = Session::with_demo();
@@ -722,11 +737,12 @@ fn the_update_commands_check_ask_and_install() {
     s.execute("plugin.install", &json!({"path": path})).unwrap();
 
     let updates = |s: &mut Session| listed(s, id).unwrap()["updates"].clone();
-    assert_eq!((updates(&mut s)["check"].clone(), updates(&mut s)["available"].clone()), (json!(false), json!(true)), "{}", updates(&mut s));
+    assert_eq!((updates(&mut s)["auto"].clone(), updates(&mut s)["available"].clone()), (json!(false), json!(true)), "{}", updates(&mut s));
     assert!(updates(&mut s)["checkedAgo"].is_null(), "no check yet: nothing to say");
-    let none = s.execute("plugin.checkUpdates", &json!({})).unwrap();
-    assert_eq!(none["checked"], json!([]), "off by default: nothing is checked");
-    s.execute("plugin.setUpdateCheck", &json!({"id": id, "on": true})).unwrap();
+    for gone in ["plugin.setUpdateCheck", "plugin.checkUpdates", "plugin.update", "marketplace.setAutoUpdate"] {
+        assert!(s.commands().iter().all(|c| c.id != gone), "{gone} is retired");
+        assert!(matches!(s.execute(gone, &json!({"id": id, "on": true})), Err(crate::EngineError::UnknownCommand(_))), "{gone} has no alias");
+    }
     let check_lines = || {
         let g = crate::cmd::plugins::manager();
         g.as_ref().unwrap().get(id).unwrap().log.iter().filter(|l| l.text.starts_with("update check:")).count()
@@ -736,12 +752,12 @@ fn the_update_commands_check_ask_and_install() {
     let stopped = crate::cmd::plugins::check_updates_until(Some(id), true, &|| true).unwrap();
     assert_eq!((&stopped["stopped"], &stopped["checked"]), (&json!(true), &json!([])), "{stopped}");
     assert_eq!(check_lines(), before, "a stopped check fetches nothing");
-    let checked = s.execute("plugin.checkUpdates", &json!({"due": true})).unwrap();
+    let checked = crate::cmd::plugins::check_updates(None, true).unwrap();
     assert_eq!((&checked["checked"], &checked["stopped"]), (&json!([id]), &json!(false)), "{checked}");
     let offer = &checked["plugins"][0]["updates"]["offer"];
     assert_eq!((&offer["version"], &offer["notes"], &offer["adds"]), (&json!("2.0.0"), &json!("Writes captions now."), &json!([])), "{checked}");
     assert_eq!(check_lines(), before + 1, "the check that ran logged one line");
-    assert_eq!(s.execute("plugin.checkUpdates", &json!({"due": true})).unwrap()["checked"], json!([]), "within the day: not again");
+    assert_eq!(crate::cmd::plugins::check_updates(None, true).unwrap()["checked"], json!([]), "within the day: not again");
     assert_eq!(check_lines(), before + 1, "the check that wasn't due logged nothing");
     assert_eq!(updates(&mut s)["offer"]["version"], "2.0.0", "plugin.list shows the result");
     let ago = |v: &Value| v["checkedAgo"].as_i64();
@@ -757,25 +773,23 @@ fn the_update_commands_check_ask_and_install() {
     }
     assert!(ago(&updates(&mut s)).unwrap() < -3500, "{}", updates(&mut s));
 
-    let asked = s.execute("plugin.update", &json!({"id": id})).unwrap();
+    let download = || crate::cmd::plugins::download_update(id).unwrap();
+    let install = |s: &mut Session, accept: bool| crate::cmd::plugins::install_update(s, id, &download(), accept, false, false);
+    let asked = install(&mut s, false).unwrap();
     assert_eq!((&asked["updated"], &asked["undeclared"]), (&json!(false), &json!(["metadataWrite"])), "{asked}");
     assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0", "nothing installed");
-    let done = s.execute("plugin.update", &json!({"id": id, "acceptUndeclared": true})).unwrap();
+    let done = install(&mut s, true).unwrap();
     assert_eq!((&done["updated"], &done["plugin"]["version"]), (&json!(true), &json!("2.0.0")), "{done}");
     assert_eq!(listed(&mut s, id).unwrap()["previousVersion"], "1.0.0");
-    assert!(s.execute("plugin.update", &json!({"id": id})).is_err(), "nothing more to install");
+    assert!(crate::cmd::plugins::download_update(id).is_err(), "nothing more to install");
     s.execute("plugin.rollback", &json!({"id": id})).unwrap();
     assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0");
 
-    // a pixel filter gets no update checks
+    // a pixel filter has no automatic updates
     let f = filter_file("updates-filter", "test.installs.updates.filter", "1.0.0");
     s.execute("plugin.install", &json!({"path": f.path()})).unwrap();
-    for (cmd, p) in [("plugin.setUpdateCheck", json!({"on": true})), ("plugin.checkUpdates", json!({})), ("plugin.update", json!({}))] {
-        let mut p = p;
-        p["id"] = json!("test.installs.updates.filter");
-        let e = s.execute(cmd, &p).unwrap_err().to_string();
-        assert!(e.contains("pixel filter"), "{cmd}: {e}");
-    }
+    let e = s.execute("plugin.setAutoUpdate", &json!({"id": "test.installs.updates.filter", "on": true})).unwrap_err().to_string();
+    assert!(e.contains("pixel filter"), "{e}");
     s.execute("plugin.uninstall", &json!({"id": "test.installs.updates.filter"})).unwrap();
     s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
 }

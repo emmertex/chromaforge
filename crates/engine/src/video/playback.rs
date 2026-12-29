@@ -11,6 +11,7 @@ use lcc_pipeline::grade::{GradeLut, grade_frame, video_settings};
 use lcc_raster::{Rgb32f, Rgba8};
 
 use super::VideoBackend;
+use super::audio_feed::{Feeder, Piece};
 
 pub const QUEUE: usize = 8;
 pub const PLAY_MAX_SIDE: u32 = 960;
@@ -256,6 +257,9 @@ pub fn spawn_still(
 }
 
 const AUDIO_AHEAD_SECS: usize = 1;
+/// The source sample rates playback converts (Hz): a clip header claiming another is not played.
+const MIN_SOURCE_RATE: u32 = 1_000;
+const MAX_SOURCE_RATE: u32 = 768_000;
 
 /// Streams decoded, resampled stereo audio from `t`; dropping stops playback.
 pub struct AudioPlayback {
@@ -280,6 +284,10 @@ impl AudioPlayback {
         let rate = lcc_audio_out::default_rate().ok_or("no audio output device")?;
         let mut reader = lcc_video::AudioReader::open(&path).map_err(|e| e.to_string())?;
         let info = reader.info().clone();
+        // a header can say any rate; the converter makes `rate / source` frames per input frame
+        if !(MIN_SOURCE_RATE..=MAX_SOURCE_RATE).contains(&info.sample_rate) {
+            return Err(format!("the clip's sound has an unsupported sample rate ({} Hz)", info.sample_rate));
+        }
         let channels = info.channels.max(1);
         let queue: Arc<Mutex<std::collections::VecDeque<f32>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
@@ -289,29 +297,66 @@ impl AudioPlayback {
         std::thread::Builder::new()
             .name("video-audio".into())
             .spawn(move || {
-                while !st.load(Ordering::Relaxed) {
-                    if q.lock().unwrap_or_else(PoisonError::into_inner).len() > cap {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
+                // the queue holds stereo frames at the device rate; `push` waits for room, so a long gap's silence
+                // is made as fast as the device plays it
+                let push = |piece: Piece| -> bool {
+                    let mut left = match &piece {
+                        Piece::Silence(n) => *n,
+                        Piece::Pcm(p) => (p.len() / channels) as u64,
+                    };
+                    let mut at = 0usize;
+                    while left > 0 {
+                        if st.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let mut g = q.lock().unwrap_or_else(PoisonError::into_inner);
+                        if g.len() > cap {
+                            drop(g);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        }
+                        let room = (cap.saturating_sub(g.len()) / 2).max(1) as u64;
+                        let take = left.min(room);
+                        match &piece {
+                            Piece::Silence(_) => {
+                                for _ in 0..take.saturating_mul(2) {
+                                    g.push_back(0.0);
+                                }
+                            }
+                            Piece::Pcm(p) => {
+                                let frames = p.get(at..).unwrap_or(&[]).chunks(channels).take(take as usize);
+                                for f in frames {
+                                    let l = f.first().copied().unwrap_or(0.0);
+                                    let r = f.get(1).copied().unwrap_or(l);
+                                    g.push_back(l);
+                                    g.push_back(r);
+                                }
+                                at = at.saturating_add((take as usize).saturating_mul(channels));
+                            }
+                        }
+                        left -= take;
                     }
+                    true
+                };
+                let mut feeder = Feeder::new(t, channels, info.sample_rate, rate);
+                while !st.load(Ordering::Relaxed) {
                     let block = match reader.next_block() {
                         Ok(Some(b)) => b,
-                        Ok(None) => return,
+                        Ok(None) => {
+                            if let Some(tail) = feeder.finish() {
+                                push(tail);
+                            }
+                            return;
+                        }
                         Err(e) => {
                             log::warn!("video sound of {}: {e}", path.display());
                             return;
                         }
                     };
-                    // the first block may start before `t`: drop the part before it
-                    let skip = if block.time < t { (((t - block.time) * f64::from(info.sample_rate)) as usize).saturating_mul(channels) } else { 0 };
-                    let src = block.samples.get(skip.min(block.samples.len())..).unwrap_or(&[]);
-                    let pcm = lcc_video::resample(src, channels, info.sample_rate, rate);
-                    let mut g = q.lock().unwrap_or_else(PoisonError::into_inner);
-                    for f in pcm.chunks(channels) {
-                        let l = f.first().copied().unwrap_or(0.0);
-                        let r = f.get(1).copied().unwrap_or(l);
-                        g.push_back(l);
-                        g.push_back(r);
+                    for piece in feeder.feed(&block) {
+                        if !push(piece) {
+                            return;
+                        }
                     }
                 }
             })

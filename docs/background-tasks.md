@@ -24,7 +24,7 @@ guard.detail(&file_name);
 ```
 
 - **Guard lifetime**: hold in UI-polled struct or worker thread; drop removes row (even on panic). Workers needing progress-only use `guard.handle()` (`TaskHandle: Clone + Send`).
-- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `embeddedCheck`, `mlIndex`…).
+- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `embeddedCheck`, `mlIndex`, `immich`, `credentials`, `denoiseInstall`…).
 - **`label` & i18n**: sentence-case English, present in all `crates/ui-egui/locales/` catalogs. Never `format!` un-translatable names into `label`; use `{key}` placeholders + `guard.name(key, value)` (`TaskInfo::templates`, `activity::fill`). Once names are set, detail is translated too (use `{key}` templates, not raw filenames).
 - **`progress(done, total)` & units**: `total == 0` sweeps. `set_unit`: `Unit::Count` (default, `"3 of 25"`), `Unit::Bytes` (`"12 of 340 MB"`), `Unit::Percent` (`"40 %"`).
 - **Cancellation**:
@@ -33,6 +33,7 @@ guard.detail(&file_name);
   - `Cancel::Drop(why)`: safe to cut off (read-only, atomic write, redone on restart); no Quit prompt/wait, still logged on exit.
   - `guard.warn_on_stop(text)`: external wait losing work if stopped (e.g. plugin wait); replaces `✕` with *"Stop Waiting…"* prompt (`stopWarning` in `activity.list`; `activity.cancel`/Quit Anyway still stop immediately).
 - **Pause & settings**: `guard.set_controls(Some(Controls { paused, pause, resume, settings_tab, settings_section }))` adds `activity:pause:<id>`/`activity:resume:<id>` and `activity:settings:<id>` (reported as `controls`). Keep row alive with detail `"Paused"`.
+- **Every raw thread start is listed** in `crates/engine/threads.json` (`cargo xtask threads`, in `ci --fast`): `row` for work that holds its own row, `caller` when the caller's row covers it, `scoped`, `infra` or `test` with a one-line reason. A new `thread::spawn` or `Builder::spawn` outside test code fails the check until it is listed; work a person starts or waits for gets a row, not an `infra` entry. The check reads source text: a spawn made inside a macro, through a `Builder` kept in a variable, or on a scope handle passed in as a parameter is not seen, and it does not check that a `row` entry really holds a row.
 - **Quiet periodic work**: `tasks::spawn(.., Row::None("why"), ..)` vs `Row::Show(kind, cancel)`. Only production `Row::None` is auto-import folder listing.
 
 ## Batches
@@ -82,8 +83,17 @@ rows (previews', AI masks', skin queue's).
 | Presets / contact sheet cmd | `run_presets.rs`, `creations.rs` (`contact_sheet_cmd`) | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
 | Slideshow export | `crates/ui-egui/src/slideshow_show.rs`, `crates/classic-slideshow/src/request.rs` | `tasks::spawn_tracked_id` + `Cancel::Flag`; `ExportRun` for `slideshow.exportStatus` |
 | Folder metadata / missing / reload / recheck | `cmd/folder_metadata.rs`, `cmd/missing.rs`, `cmd/reload.rs`, `cmd/recheck.rs` | Per-frame pump or `tasks::spawn_tracked` + `Cancel::Flag` |
-| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |
+| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls`. A Lightroom catalog into a library in a folder (`lightroom_streamed.rs`) runs in steps between frames, 8 ms a frame, and can be cancelled at any time |
 | Fills / AI Denoise / sidecars / scans / ML / dust | `render.rs`, `denoise.rs`, `sidecar_writer.rs`, `focus_scan.rs`, `source_colour_scan.rs`, `ml/src/queue.rs`, `cmd/sensor.rs` | `Cancel::Drop`; continuous batch+child; 0.5 s delay; `spare_pace` pumps |
+
+## The library under a task
+
+A task that holds a library, or a result made for it, takes `Session::library_generation()` when it starts and compares it
+before it commits or applies anything (or resets with the stores' `library_changed`). The engine opens the library again by
+itself after an internal error left the catalog in memory half changed (`crates/engine/src/torn.rs`), and a switch of
+catalogs cannot wait for a task as the user's switch does: the eager import, a folder scan and the Lightroom import are
+stopped by the window (`crates/ui-egui/src/torn_notice.rs`), and a result for an older generation is dropped. A new task of
+this kind does the same; `tests_torn_notice.rs` is the pattern.
 
 ## Testing
 

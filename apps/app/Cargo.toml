@@ -47,6 +47,7 @@ lcc-quitrequest = { workspace = true }
 lcc-surface = { workspace = true }
 lcc-brand = { workspace = true }
 lcc-engine = { workspace = true, features = ["sam"] }
+lcc-readcap = { workspace = true }
 lcc-sysmem = { workspace = true }
 lcc-diag = { workspace = true }
 # the render workers' priority (`threads`)
@@ -67,6 +68,8 @@ chrono = { workspace = true }
 # the control port token
 getrandom = { workspace = true }
 log = { workspace = true }
+# the system's preferred languages, for System default
+sys-locale = { workspace = true }
 # HDR metadata on the window's swapchain (Vulkan; no-op elsewhere)
 lcc-hdrmeta = { workspace = true }
 # how much GPU memory the window's adapter offers (the HDR zoom cache needs room)
@@ -101,6 +104,10 @@ x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 [target.'cfg(windows)'.dependencies]
 # the display's WCS profile association (registry, safe API): screen_profile_windows
 winreg = "0.55"
+# which monitor the window is on, and its registry entry (the unsafe calls are in the crate)
+lcc-winmonitor = { workspace = true }
+# the window's handle, to ask that
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { workspace = true }

@@ -244,14 +244,22 @@ pub fn fit(samples: &[([f32; 3], [f32; 3])]) -> Result<CameraLook, crate::Campro
     Ok(CameraLook { table, error_before, error_after, samples: usable.len() })
 }
 
-/// Pair `a` (render) and `b` (JPEG) RGBA8 pixels by normalized position, skipping clipped (`255`) pixels.
-/// Returns `None` on zero dims, overflow, or truncated buffers.
-pub fn samples_from_images(a: &[[u8; 4]], aw: usize, ah: usize, b: &[[u8; 4]], bw: usize, bh: usize) -> Option<Vec<([f32; 3], [f32; 3])>> {
+/// Pair `a` (render) and `b` (JPEG) RGBA8 pixels by normalized position, skipping clipped (`255`) pixels, at most
+/// `max` of them, taken evenly over the picture. Returns `None` on zero dims, overflow, truncated buffers or `max` 0.
+pub fn samples_from_images(
+    a: &[[u8; 4]],
+    aw: usize,
+    ah: usize,
+    b: &[[u8; 4]],
+    bw: usize,
+    bh: usize,
+    max: usize,
+) -> Option<Vec<([f32; 3], [f32; 3])>> {
     let (na, nb) = (aw.checked_mul(ah)?, bw.checked_mul(bh)?);
-    if na == 0 || nb == 0 || a.len() < na || b.len() < nb {
+    if na == 0 || nb == 0 || a.len() < na || b.len() < nb || max == 0 {
         return None;
     }
-    let step = na.div_ceil(MAX_SAMPLES).max(1);
+    let step = na.div_ceil(max).max(1);
     let f = |p: &[u8; 4]| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0];
     let mut out = Vec::with_capacity(na / step + 1);
     for i in (0..na).step_by(step) {
@@ -335,11 +343,33 @@ mod tests {
         let look = fit(&mixed).unwrap();
         assert!(look.table.iter().flatten().all(|v| v.is_finite()));
         assert!(look.apply([f32::NAN, f32::INFINITY, -3.0]).iter().all(|v| v.is_finite()));
-        assert!(samples_from_images(&[[0; 4]; 2], 2, 2, &[[0; 4]; 4], 2, 2).is_none());
-        assert!(samples_from_images(&[], 0, 0, &[], 0, 0).is_none());
-        assert!(samples_from_images(&[], usize::MAX, 3, &[[0; 4]], 1, 1).is_none());
-        let got = samples_from_images(&[[10, 20, 30, 255]; 12], 4, 3, &[[11, 21, 31, 255]; 15], 5, 3).unwrap();
+        assert!(samples_from_images(&[[0; 4]; 2], 2, 2, &[[0; 4]; 4], 2, 2, 9).is_none());
+        assert!(samples_from_images(&[], 0, 0, &[], 0, 0, 9).is_none());
+        assert!(samples_from_images(&[], usize::MAX, 3, &[[0; 4]], 1, 1, 9).is_none());
+        let got = samples_from_images(&[[10, 20, 30, 255]; 12], 4, 3, &[[11, 21, 31, 255]; 15], 5, 3, MAX_SAMPLES).unwrap();
         assert_eq!(got.len(), 12);
+    }
+
+    #[test]
+    fn a_pair_gives_at_most_its_share_and_no_clipped_pixels() {
+        let grey = [[10, 20, 30, 0]; 100];
+        for (max, got) in [(1, 1), (3, 3), (50, 50), (99, 50), (100, 100), (101, 100)] {
+            assert_eq!(samples_from_images(&grey, 10, 10, &grey, 10, 10, max).unwrap().len(), got, "{max}");
+        }
+        assert!(samples_from_images(&grey, 10, 10, &grey, 10, 10, 0).is_none());
+        // one clipped channel drops the pixel, on either side (the alpha is not a colour)
+        let (mut a, mut b) = (grey, grey);
+        a[3] = [255, 20, 30, 0];
+        b[7] = [10, 20, 255, 0];
+        a[9] = [254, 254, 254, 255];
+        assert_eq!(samples_from_images(&a, 10, 10, &b, 10, 10, 100).unwrap().len(), 98);
+    }
+
+    #[test]
+    fn a_fit_needs_64_matching_pixels() {
+        assert_eq!(MIN_SAMPLES, 64);
+        assert!(fit(&synthetic(63)).is_err());
+        assert_eq!(fit(&synthetic(64)).unwrap().samples, 64);
     }
 
     #[test]

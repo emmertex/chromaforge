@@ -66,9 +66,24 @@ fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": count, "ignored": ignored}))
 }
 
+/// Load the active recognition model's on-disk face embedding index into `s.faces.index`
+/// (without loading the ONNX network) so `Session::face_view` uses the detector view boxes.
+/// No-op when no recognition model is configured/installed or on wasm32.
+pub(crate) fn load_face_index(s: &mut Session) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = imp::current_manifest(s, "faces.buildThumbnails", true);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+    }
+}
+
 /// `faces.ignored`: paged ignored faces in catalog order.
 fn ignored_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.ignored";
+    load_face_index(s);
     let offset = match p.get("offset") {
         None => 0,
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`offset` must be a non-negative index"))?,
@@ -1020,7 +1035,7 @@ mod imp {
 
     /// The chosen recognition model's manifest, with the face index reset to it when it changed, without loading the
     /// ONNX network. `fresh` looks at the models folder again; otherwise a look made in the last second is trusted.
-    fn current_manifest(s: &mut Session, cmd: &str, fresh: bool) -> Result<lcc_faces::ModelManifest> {
+    pub(super) fn current_manifest(s: &mut Session, cmd: &str, fresh: bool) -> Result<lcc_faces::ModelManifest> {
         if !fresh && s.faces.checked.is_some_and(|t| t.elapsed() < RECHECK) {
             return s
                 .faces
@@ -1103,7 +1118,7 @@ mod imp {
     /// (nothing from XMP, nothing drawn or named, no earlier detection) and has not been searched yet.
     fn needs_search(s: &Session, photo: &Photo) -> bool {
         photo.in_library()
-            && !photo.meta.regions.iter().any(|r| matches!(r.kind, RegionKind::Face | RegionKind::IgnoredFace))
+            && !lcc_meta::has_face_region(&photo.meta.regions)
             && !s.faces.scanned.contains(photo.id.0)
             && !s.faces.scan_failed.contains(&photo.id.0)
     }
@@ -1263,6 +1278,7 @@ mod imp {
     fn collect(s: &mut Session) -> (usize, usize) {
         let finished = s.faces.worker.as_ref().map(Worker::finished).unwrap_or_default();
         let (mut embedded, mut failed) = (0usize, 0usize);
+        let import_holds = s.photos_wait_for_import();
         for d in finished {
             let id = d.id;
             let photo_failed = (d.detect_wanted && d.found.is_none()) || d.results.iter().any(|(r, e, _)| e.is_none() && !d.unaligned.contains(r));
@@ -1270,6 +1286,12 @@ mod imp {
             let unlikely = d.unlikely && d.found.is_some();
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
+            if import_holds && !maintenance {
+                // (begun before the import was: the photo is searched again when the import is over)
+                s.faces.in_flight.remove(&id);
+                s.faces.queue_stamp = None;
+                continue;
+            }
             let (done_embeddings, failed_embeddings) = ingest(s, d);
             if maintenance
                 && let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref())
@@ -1701,6 +1723,8 @@ mod imp {
         people_updated: usize,
         prototypes: Vec<Value>,
         scan: Option<Value>,
+        /// Why the training wasn't written to disk, when it wasn't.
+        not_saved: Option<String>,
     }
 
     /// Train prototypes from the confirmed faces in `targets`: the chosen faces become the ones recognition
@@ -1848,8 +1872,9 @@ mod imp {
             }));
             s.faces.prototypes.set(proto);
         }
-        if let Err(e) = s.faces.prototypes.save() {
-            log::warn!("could not save face prototypes: {e}");
+        let not_saved = s.faces.prototypes.save().err().map(|e| e.to_string());
+        if let Some(why) = &not_saved {
+            log::warn!("could not save face prototypes: {why}");
         }
         // Invalidate the suggestion cache immediately so the updated prototypes govern all recognition passes.
         s.faces.suggestions.complete = false;
@@ -1860,7 +1885,7 @@ mod imp {
         } else {
             None
         };
-        Ok(PrototypeSummary { trained_faces, selected_faces, missing_embeddings, excluded_faces, people_updated, prototypes: list, scan })
+        Ok(PrototypeSummary { trained_faces, selected_faces, missing_embeddings, excluded_faces, people_updated, prototypes: list, scan, not_saved })
     }
 
     /// `faces.trainPrototypes`: train or rebuild identity prototypes from confirmed (named) faces — either
@@ -1912,6 +1937,10 @@ mod imp {
             }
         }
         let summary = apply_prototype_training(s, &targets, replace, merge, recognize_after)?;
+        // (training that would be gone at the next launch is not reported as done)
+        if let Some(why) = summary.not_saved {
+            return Err(bad(C, why));
+        }
         let mut out = json!({
             "model": s.faces.index.tag,
             "scope": scope,
@@ -1961,6 +1990,7 @@ mod imp {
             .collect();
         Ok(json!({
             "model": s.faces.prototypes.tag,
+            "problem": s.faces.prototypes.problem(),
             "totalPeople": s.faces.prototypes.len(),
             "totalFaces": s.faces.prototypes.total_faces(),
             "prototypes": list,
@@ -1974,7 +2004,13 @@ mod imp {
         let _ = current_manifest(s, C, false);
         let people = people_filter_param(p, C)?;
         // nothing trained: no file to rewrite and no suggestion cache to refresh
-        if s.faces.prototypes.is_empty() {
+        // (clearing everyone also removes a file that couldn't be read)
+        if let Some(why) = s.faces.prototypes.problem()
+            && people.is_some()
+        {
+            return Err(bad(C, why.to_string()));
+        }
+        if s.faces.prototypes.is_empty() && s.faces.prototypes.problem().is_none() {
             return Ok(json!({"clearedPeople": 0, "remainingPeople": 0}));
         }
         let cleared = if let Some(keys) = people {
@@ -1987,12 +2023,12 @@ mod imp {
             count
         } else {
             let count = s.faces.prototypes.len();
-            s.faces.prototypes.clear();
+            if let Err(e) = s.faces.prototypes.discard() {
+                return Err(bad(C, format!("the trained faces' file couldn't be removed: {e}")));
+            }
             count
         };
-        if let Err(e) = s.faces.prototypes.save() {
-            log::warn!("could not save cleared face prototypes: {e}");
-        }
+        s.faces.prototypes.save().map_err(|e| bad(C, format!("the cleared faces couldn't be saved: {e}")))?;
         s.faces.suggestions.complete = false;
         s.faces.suggestions.indexed = usize::MAX;
         Ok(json!({"clearedPeople": cleared, "remainingPeople": s.faces.prototypes.len()}))
@@ -2272,12 +2308,18 @@ mod imp {
             let cancelled = run.cancelled || run.task.is_cancelled();
             let state = if cancelled { "cancelled" } else { "complete" };
             let mut status = run.status(state);
-            if !cancelled
-                && let Some(plan) = &run.prototype_plan
-                && let Ok(summary) = apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after)
-            {
-                status.trained_faces = Some(summary.trained_faces);
-                status.people_updated = Some(summary.people_updated);
+            if !cancelled && let Some(plan) = &run.prototype_plan {
+                // (training that failed, or would be gone at the next launch, is not reported as done)
+                match apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after) {
+                    Ok(summary) => match summary.not_saved {
+                        Some(why) => status.problem = Some(why),
+                        None => {
+                            status.trained_faces = Some(summary.trained_faces);
+                            status.people_updated = Some(summary.people_updated);
+                        }
+                    },
+                    Err(e) => status.problem = Some(e.to_string()),
+                }
             }
             s.faces.last_maintenance = Some(status);
         }
@@ -2641,7 +2683,9 @@ mod imp {
         let _ = current_manifest(s, cmd, true);
         s.faces.epoch = s.faces.epoch.wrapping_add(1);
         s.faces.index.clear();
-        s.faces.prototypes.clear();
+        if let Err(e) = s.faces.prototypes.discard() {
+            log::warn!("could not remove the trained faces' file: {e}");
+        }
         s.faces.scanned.clear();
         s.faces.scan_failed.clear();
         s.skip_record().clear(crate::skip_record::Work::Faces);
@@ -2656,7 +2700,10 @@ mod imp {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name == "face-scanned.bin" || (name.starts_with("face-embeddings-") && name.ends_with(".bin")) {
+                if [lcc_catalog::library_files::FACE_SCANNED, lcc_catalog::library_files::FACE_EMBEDDINGS]
+                    .iter()
+                    .any(|pattern| lcc_catalog::library_files::name_matches(pattern, &name))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -2872,8 +2919,15 @@ mod imp {
             s.faces.queue_stamp = None;
         }
         s.skips.save_if_due();
+        // (nor is anything searched while an import is not over: the faces found would count as changes since)
+        let import_holds = s.photos_wait_for_import();
+        if import_holds {
+            s.faces.queue.clear();
+            s.faces.queue_stamp = None;
+        }
         // (the queue waits for the record to be read, so the photos it can't do aren't queued meanwhile)
-        if skips_ready && s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
+        if !import_holds && skips_ready && s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision)
+        {
             // the queue is taken from the end, so it is made last first
             let mut queue = pending(s, &[], true);
             queue.retain(|id| s.catalog.photo(*id).is_some_and(|p| !s.skips.skips(crate::skip_record::Work::Faces, p)));
@@ -4151,7 +4205,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Face Thumbnails",
             [],
             None,
-            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; `edge` is the size the frontend's tiles are now, else 256, and tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
+            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; loads the active recognition model's face index first so cache keys match the People view; `edge` is the size the frontend's tiles are now, else 256; cached tiles and larger cached tiles (reused for smaller edges) cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, cached, reused, rendered, failed, cancelled, edge, indexEntries, ms?, lanes?}",
             super::always,
             crate::face_thumbs::build
         ),

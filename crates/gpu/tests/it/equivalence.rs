@@ -139,6 +139,67 @@ fn camera_tone_and_relative_wb() {
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
 }
 
+/// Process V17 tones a raw under a profile without a tone curve with Lightroom Classic's base curve on each linear
+/// ProPhoto channel (`FinishParams::tone_per_channel`), the middle channel kept in its place between the other two and
+/// each channel clipped at the output: the kernel must follow it (exposure +1.5 takes bright colours past the range).
+#[test]
+fn v9_lrc_base_tone_per_channel() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 320, 240);
+    let curve = lcc_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap()
+    .under_default_curve();
+    let info = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    assert!(s.process.process() >= Process::V17);
+    check("V9 base tone per channel", &src, &info, &s, &RenderRequest::fit(320, 240));
+    for (ev, contrast) in [(-1.0, 0.0), (-3.0, 25.0), (1.5, -20.0)] {
+        s.light.exposure = ev;
+        s.light.contrast = contrast;
+        s.color.saturation = 30.0;
+        check(&format!("V9 base tone per channel, exposure {ev}, contrast {contrast}"), &src, &info, &s, &RenderRequest::fit(320, 240));
+    }
+}
+
+/// Process V17's per-channel tone pulls a colour toward its own brightest channel near white (`finish::near_white`),
+/// warm hues only (magenta and blue-led ones, and those with blue well over green, are gated out): a sweep of every
+/// hue at every brightness up to past white, so the pull, its start, its fade and both gates all show in the comparison.
+#[test]
+fn v9_near_white_pull() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (360, 200);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let hue = 6.0 * x as f32 / w as f32;
+        let v = 0.05 + 1.6 * y as f32 / h as f32;
+        let s = if (y / 25) % 2 == 0 { 0.9 } else { 0.6 };
+        let f = |n: f32| {
+            let k = (n + hue) % 6.0;
+            v * (1.0 - s * (k.min(4.0 - k).clamp(0.0, 1.0)))
+        };
+        [f(5.0), f(3.0), f(1.0)]
+    }));
+    let curve = lcc_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap()
+    .under_default_curve();
+    let info = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    for (ev, sat) in [(0.0, 0.0), (0.7, 0.0), (1.2, 25.0), (-0.5, 40.0)] {
+        s.light.exposure = ev;
+        s.color.saturation = sat;
+        check(&format!("V9 near white, exposure {ev}, saturation {sat}"), &src, &info, &s, &RenderRequest::fit(w, h));
+    }
+}
+
 // The base curve library is process-wide: the tests that install curves take turns.
 fn curve_library_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -500,7 +561,7 @@ fn joint_colour_noise_reduction_matches() {
     check("joint colour NR 1600 of 6000", &big, &preview, &s, &RenderRequest::fit(1600, 1200));
     let win = lcc_pipeline::PixelWindow { x: 700, y: 400, w: 320, h: 240 };
     check("joint colour NR window", &big, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1600, 1200) });
-    // a second window of the frame takes the noise model the first worked out (the tiles of a
+    // another window of the frame takes the noise model the first worked out (the tiles of a
     // zoomed view), and still matches the CPU
     let next = lcc_pipeline::PixelWindow { x: 1020, y: 400, w: 320, h: 240 };
     check("joint colour NR next window", &big, &info, &s, &RenderRequest { window: Some(next), ..RenderRequest::fit(1600, 1200) });
@@ -512,6 +573,68 @@ fn joint_colour_noise_reduction_matches() {
     let (r, texels) = lcc_gpu::try_render_hdr_texels(&big, &info, &s, &req, None, 4.0).expect("the GPU renders HDR texels");
     assert_eq!((r.image.width, r.image.height), (win.w, win.h), "the HDR window's own size");
     assert_eq!(texels.len(), 4 * win.w * win.h, "four texel values per pixel of the window");
+}
+
+/// Process V14: the joint colour NR filters the sensor noise the source carries (`lcc_pipeline::sensor_noise`), and the
+/// speck brake leaves alone colour far beyond it (its ceiling, `nrc_joint::speck_brake_for`). A low-noise picture
+/// strewn with small coloured dots, some within the brake's reach and some past its ceiling, renders the same on the
+/// device as on the CPU, at Color 25 and 100, whole, scaled down and as a zoomed window; V13 of the same source too.
+#[test]
+fn sensor_noise_and_the_speck_ceiling_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640usize, 480usize);
+    let hash = |x: usize, y: usize, c: usize| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (c as u32 + 1).wrapping_mul(83492791);
+        (n.wrapping_mul(2654435761).rotate_left(13) >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let base = [0.09, 0.1, 0.08];
+        // a dot every 9 px: one in three a strong colour (past the ceiling), the others faint (within the brake's reach)
+        let dot = x % 9 == 4 && y % 9 == 4;
+        let tint = match (x / 9 + y / 9) % 3 {
+            0 if dot => [0.06, -0.03, -0.04],
+            _ if dot => [0.004, -0.002, 0.003],
+            _ => [0.0; 3],
+        };
+        std::array::from_fn(|c| base[c] + tint[c] + 0.0015 * hash(x, y, c))
+    }));
+    let carried = lcc_pipeline::sensor_noise::SourceNoise {
+        a: 2e-5,
+        b: 2e-7,
+        develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        multipliers: [2.0, 1.0, 1.5],
+        matrix: [[1.6, -0.5, -0.1], [-0.15, 1.35, -0.2], [0.03, -0.4, 1.37]],
+        steps: Vec::new(),
+    };
+    // process V16: the same for a merge's own noise, measured per colour
+    let merge = lcc_pipeline::sensor_noise::LinearSourceNoise {
+        noise: lcc_pipeline::sensor_noise::LinearNoise {
+            a: [2e-5, 1e-5, 3e-5],
+            b: [2e-7; 3],
+            structure: lcc_pipeline::sensor_noise::Structure::Independent,
+        },
+        binned: 2,
+        multipliers: carried.multipliers,
+        matrix: carried.matrix,
+        steps: Vec::new(),
+    };
+    let info = SourceInfo { raw: true, sensor_noise: Some(Arc::new(carried)), ..Default::default() };
+    let merged = SourceInfo { raw: true, linear_noise: Some(Arc::new(merge)), ..Default::default() };
+    for (p, info) in [(Process::V13, &info), (Process::V14, &info), (Process::V15, &merged), (Process::V16, &merged)] {
+        for color in [25.0, 100.0] {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.detail.nr_color = color;
+            check(&format!("sensor noise {color} {p:?}"), &src, info, &s, &RenderRequest::fit(w, h));
+            check(&format!("sensor noise {color} {p:?} 1/2"), &src, info, &s, &RenderRequest::fit(w / 2, h / 2));
+            let win = lcc_pipeline::PixelWindow { x: 200, y: 120, w: 240, h: 180 };
+            check(&format!("sensor noise {color} {p:?} window"), &src, info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+            // straightened: the noise carried through the geometry's own resample
+            s.crop.geometry.angle = 2.0;
+            check(&format!("sensor noise {color} {p:?} straightened"), &src, info, &s, &RenderRequest::fit(w, h));
+        }
+    }
 }
 
 /// Issue #1718: from V13 the white balance keeps negative values (`local::wb_floors`); the device's `wb_k` floors at zero
@@ -580,6 +703,87 @@ fn banded_full_size_render_matches() {
     check("banded 3000×2000", &src, &SourceInfo { raw: true, ..Default::default() }, &s, &RenderRequest::fit(w, h));
 }
 
+/// The current film grain at sizes where single grains are drawn: the explicit particle field, alone and
+/// cross-faded with the Gaussian noise. The V7 case of [`cases`] renders too small to reach either.
+#[test]
+fn particle_grain_field_matches() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::grain::GrainParams;
+    let info = SourceInfo { raw: true, ..Default::default() };
+    // (name, Size, Roughness, Response, Color, width, height, cross-faded with the noise)
+    for (name, size, rough, response, color, w, h, blended) in [
+        ("grain field", 100.0, 60.0, 0.0, 30.0, 1600, 1066, false),
+        ("grain field, halo, response", 100.0, 10.0, 60.0, 0.0, 1600, 1066, false),
+        ("grain field and noise", 100.0, 60.0, -60.0, 100.0, 900, 600, true),
+        ("grain fine, halo, blended", 25.0, 20.0, 0.0, 30.0, 3000, 2000, true),
+    ] {
+        let src = scene(3, w, h);
+        let mut s = DevelopSettings::default();
+        s.grain.amount = 60.0;
+        s.grain.size = size;
+        s.grain.roughness = rough;
+        s.grain.response = response;
+        s.grain.color = color;
+        // (an uncropped full-size render: its long edge is the grain's pixels per long edge)
+        let gp = GrainParams::new(&s.grain, w as f64).expect("grain is on");
+        assert!(gp.w_field > 0.0, "{name}: single grains are drawn");
+        assert_eq!(gp.w_noise > 0.0, blended, "{name}: field {} noise {}", gp.w_field, gp.w_noise);
+        let req = RenderRequest::fit(w, h);
+        check(name, &src, &info, &s, &req);
+        let mut plain = s.clone();
+        plain.grain.amount = 0.0;
+        assert!(diff(&render(&src, &info, &plain, &req).image, &render(&src, &info, &s, &req).image).0 > 1.0, "{name}: the grain is visible");
+    }
+    // a zoomed window of the same: the grains sit at the whole photo's positions on both renderers
+    let mut s = DevelopSettings::default();
+    s.grain.amount = 60.0;
+    s.grain.size = 100.0;
+    let src = scene(1, 1600, 1066);
+    let window = lcc_pipeline::PixelWindow { x: 900, y: 500, w: 480, h: 360 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1600, 1066) };
+    check("grain field, window", &src, &info, &s, &req);
+}
+
+/// An actual Lens Blur render (the global blur with Boost, and a mask's) is the same from both renderers, whole
+/// and as a zoomed window: the GPU renderer runs the CPU's blur on the scene-linear image it reads back.
+#[test]
+fn lens_blur_renders_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640, 427);
+    let src = scene(3, w, h);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let global = DevelopSettings {
+        lens_blur: lcc_develop::LensBlur { enabled: true, amount: 80.0, boost: 60.0, focal_distance: 0.0, focal_range: 10.0, ..Default::default() },
+        ..Default::default()
+    };
+    let masked = DevelopSettings {
+        masks: vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+            }],
+            adjust: lcc_develop::LocalAdjustments { lens_blur: 80.0, lens_blur_boost: 60.0, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let window = lcc_pipeline::PixelWindow { x: 160, y: 120, w: 320, h: 200 };
+    for (name, s) in [("lens blur", global), ("lens blur in a mask", masked)] {
+        let full = RenderRequest::fit(w, h);
+        let plain = render(&src, &info, &DevelopSettings::default(), &full).image;
+        assert!(diff(&plain, &render(&src, &info, &s, &full).image).0 > 0.5, "{name}: the blur is visible");
+        check(name, &src, &info, &s, &full);
+        check(&format!("window: {name}"), &src, &info, &s, &RenderRequest { window: Some(window), ..full });
+    }
+}
+
 fn cases() -> Vec<(&'static str, Edit)> {
     vec![
         ("default", |_| {}),
@@ -613,6 +817,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.color.saturation = -20.0;
         }),
         ("colour mixer", |s| {
+            s.mixer.blue.sat = -60.0;
+            s.mixer.orange.hue = 30.0;
+            s.mixer.green.lum = 40.0;
+        }),
+        // V1–V9's band mixer (V17 measures Lightroom Classic's: the case above)
+        ("colour mixer (V8)", |s| {
+            s.process = Process::V8.version();
             s.mixer.blue.sat = -60.0;
             s.mixer.orange.hue = 30.0;
             s.mixer.green.lum = 40.0;
@@ -682,6 +893,32 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.hsl_curves.hue = vec![Point::new(0.55, -0.4), Point::new(0.8, 0.3)];
             s.hsl_curves.sat = vec![Point::new(0.3, -0.6)];
             s.hsl_curves.lum = vec![Point::new(0.65, 0.5)];
+        }),
+        ("colour grading (V9 split, Blending 75 and 100)", |s| {
+            s.process = lcc_develop::Process::V17.version();
+            s.grading.shadows = Wheel { hue: 18.0, sat: 30.0, lum: 0.0 };
+            s.grading.highlights = Wheel { hue: 200.0, sat: 25.0, lum: 0.0 };
+            s.grading.blending = 75.0;
+            s.grading.balance = 21.0;
+        }),
+        ("colour grading (V9 split, Blending 100)", |s| {
+            s.process = lcc_develop::Process::V17.version();
+            s.grading.shadows = Wheel { hue: 18.0, sat: 12.0, lum: 0.0 };
+            s.grading.highlights = Wheel { hue: 42.0, sat: 9.0, lum: 0.0 };
+            s.grading.blending = 100.0;
+            s.grading.balance = 21.0;
+            // the split goes on after the curves: a steep one must agree too
+            s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.3, 0.15), Point::new(0.6, 0.75), Point::new(1.0, 1.0)];
+        }),
+        ("highlights/shadows ±100 (V9 curve)", |s| {
+            s.process = lcc_develop::Process::V17.version();
+            s.light.shadows = 100.0;
+            s.light.highlights = -100.0;
+        }),
+        ("highlights/shadows (V7 response)", |s| {
+            s.process = lcc_develop::Process::V7.version();
+            s.light.shadows = 70.0;
+            s.light.highlights = -70.0;
         }),
         ("tone curves", |s| {
             s.curve.highlights = -30.0;
@@ -1184,6 +1421,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 },
             ];
         }),
+        ("masks (local color mixer, V8)", |s| {
+            let edit = cases().into_iter().find(|(name, _)| *name == "masks (local color mixer)").map(|c| c.1).expect("the V9 case");
+            edit(s);
+            s.process = Process::V8.version();
+        }),
         ("masks (Lightroom brush)", |s| {
             use lcc_develop::BrushStroke;
             // overlapping soft strokes add up, a hard one, an eraser and a legacy stroke in one component
@@ -1329,6 +1571,16 @@ fn rgb_contrast_mode_renders_on_the_gpu() {
         let edit = cases().into_iter().find(|(n, _)| *n == name).map(|c| c.1).unwrap();
         edit(&mut s);
         check(name, &src, &raw, &s, &req);
+        // process V17 toned per ProPhoto channel (a camera tone kept under a profile without a curve): the per-channel
+        // Contrast/Blacks runs after that tone on the GPU too
+        let kept = lcc_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+            let x = 0.004 * 1.18f32.powi(i as i32);
+            [x, 1.0 - (-2.0 * x).exp()]
+        }))
+        .unwrap()
+        .under_default_curve();
+        let per_channel = SourceInfo { camera_tone: Some(kept), ..raw.clone() };
+        check(&format!("{name}, V9 per-channel tone"), &src, &per_channel, &s, &req);
     }
 }
 
@@ -1413,12 +1665,34 @@ fn gpu_matches_cpu() {
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
 }
 
+/// Process V9 as released (main's: V8's tone with Calibration Saturation in linear light, #1031) on the GPU: every
+/// case on a raw and on a display-referred source, so both processes the app writes today are covered.
+#[test]
+fn gpu_matches_cpu_at_process_v9() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let req = RenderRequest::fit(720, 720);
+    for (kind, info) in [("raw", SourceInfo { raw: true, ..Default::default() }), ("display", SourceInfo::default())] {
+        for (name, edit) in cases() {
+            let mut s = DevelopSettings { process: Process::V9.version(), ..DevelopSettings::default() };
+            edit(&mut s);
+            if s.process.process() != Process::V9 {
+                // (a case that sets its own process)
+                continue;
+            }
+            check(&format!("V9 {kind}, {name}"), &src, &info, &s, &req);
+        }
+    }
+}
+
 /// Float samples of the two cases with an open cross-card difference (#1938): Recolor and local Color Mixer differ in
 /// a few of a million floats by <1e-5 (below a 16-bit step). Every other case, and these two in 8 bits, must match
 /// bit for bit.
 fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeline::DeepImage>) -> bool {
     use lcc_pipeline::DeepSamples::F32;
-    matches!(case, "masks (recolor)" | "masks (local color mixer)")
+    matches!(case, "masks (recolor)" | "masks (local color mixer)" | "masks (local color mixer, V8)")
         && matches!((a, b), (Some(a), Some(b))
             if matches!((&a.samples, &b.samples), (F32(a), F32(b))
                 if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)))
@@ -1542,6 +1816,129 @@ fn clipped_highlights_stay_neutral_on_both() {
     }
 }
 
+/// Process V17's extra Highlights pull next to clipped areas (`lcc_pipeline::hl_edge`): the GPU reads the same plane
+/// as the CPU, on the whole frame and on a zoomed window of it, at Highlights −100 and −50.
+#[test]
+fn v9_highlights_pull_next_to_clipped_areas_matches() {
+    if !gpu() {
+        return;
+    }
+    // a dark ground under a bright sky whose middle clips, with a cloud edge running through it
+    let (w, h) = (960usize, 640usize);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        if y > 460 {
+            return [0.02, 0.025, 0.018];
+        }
+        let d = ((x as f32 - 480.0) / 300.0).powi(2) + ((y as f32 - 200.0) / 160.0).powi(2);
+        let cloud = if x + y / 2 > 520 { 1.0 } else { 0.55 };
+        let v = (2.6 - 2.0 * d).max(0.2) * cloud;
+        [0.9 * v, 0.95 * v, 1.1 * v]
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let win = lcc_pipeline::PixelWindow { x: 300, y: 80, w: 320, h: 240 };
+    for hl in [-100.0, -50.0] {
+        let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+        s.light.highlights = hl;
+        let req = RenderRequest::fit(w, h);
+        let plan = lcc_pipeline::plan(&src, &info, &s, &req);
+        assert!(plan.edge_pull.is_some(), "Highlights {hl}: the pull is on");
+        check(&format!("V9 edge pull {hl}"), &src, &info, &s, &req);
+        check(&format!("V9 edge pull {hl} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..req });
+    }
+}
+
+/// Process V17's Highlights pull across a soft step (`hl_edge::EdgePull::across_step`): a dark beam over a clipped sky,
+/// slanted, with a few pixels of tones between them, so the edge pixels grade their pull on both renderers.
+#[test]
+fn v9_highlights_pull_grades_across_a_soft_edge() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (960usize, 640usize);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        // the edge falls 1 px every 7, with an 8-px ramp from the beam (0.04) to the clipped sky (3.0)
+        let t = ((y as f32 - 280.0 - x as f32 / 7.0) / 8.0).clamp(0.0, 1.0);
+        let v = 0.04 + (3.0 - 0.04) * t;
+        [0.9 * v, 0.95 * v, 1.1 * v]
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let win = lcc_pipeline::PixelWindow { x: 200, y: 260, w: 320, h: 160 };
+    let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    s.light.highlights = -100.0;
+    let req = RenderRequest::fit(w, h);
+    assert!(lcc_pipeline::plan(&src, &info, &s, &req).edge_pull.is_some(), "the pull is on");
+    check("V9 pull across a soft edge", &src, &info, &s, &req);
+    check("V9 pull across a soft edge, window", &src, &info, &s, &RenderRequest { window: Some(win), ..req });
+}
+
+/// Process V17's Highlights pull inside a clipped lamp on a dim ceiling, with a glow around it: each grid cell reads
+/// its own neighbourhood by tone and the reads blend bilinearly (`hl_edge::EdgePull::at`), on both renderers.
+#[test]
+fn v9_highlights_pull_reads_a_clipped_lamp_by_cell() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (960usize, 640usize);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let r = ((x as f32 - 470.0).powi(2) / 1.6 + (y as f32 - 300.0).powi(2)).sqrt();
+        // a clipped disc 300 px across, a short glow, a dark ceiling
+        let v = if r < 150.0 { 1.3 } else { 0.01 + 0.3 * (-(r - 150.0) / 12.0).exp() };
+        [0.95 * v, 0.9 * v, 0.8 * v]
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let win = lcc_pipeline::PixelWindow { x: 330, y: 200, w: 280, h: 200 };
+    let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    s.light.highlights = -100.0;
+    let req = RenderRequest::fit(w, h);
+    assert!(lcc_pipeline::plan(&src, &info, &s, &req).edge_pull.is_some(), "the pull is on");
+    check("V9 pull in a clipped lamp", &src, &info, &s, &req);
+    check("V9 pull in a clipped lamp, window", &src, &info, &s, &RenderRequest { window: Some(win), ..req });
+}
+
+/// Process V17's highlight lift under a negative Exposure (`lcc_pipeline::negev_lift`): the GPU lifts the same pixels
+/// by the same table as the CPU, at −0.5, −1, −2 and −3 EV, at Highlights 0 and −50, on the whole frame, a window and
+/// under a mask's Exposure.
+#[test]
+fn v9_negative_exposure_highlight_lift_matches() {
+    if !gpu() {
+        return;
+    }
+    // a dark ground under a bright warm sky whose middle clips: every headroom from deep to past the clip
+    let (w, h) = (640usize, 480usize);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        if y > 380 {
+            return [0.02, 0.025, 0.018];
+        }
+        let d = ((x as f32 - 320.0) / 220.0).powi(2) + ((y as f32 - 160.0) / 130.0).powi(2);
+        let v = (6.0 * (1.0 - d)).exp2().max(0.05) * 0.2;
+        [1.1 * v, 0.95 * v, 0.8 * v]
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let win = lcc_pipeline::PixelWindow { x: 200, y: 60, w: 240, h: 180 };
+    for (ev, hl) in [(-0.5, 0.0), (-1.0, 0.0), (-2.0, 0.0), (-3.0, 0.0), (-1.0, -50.0), (-3.0, -50.0)] {
+        let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+        s.light.exposure = ev;
+        s.light.highlights = hl;
+        let tone = lcc_pipeline::finish::base_tone(&s, &info, 1.0);
+        assert!(lcc_pipeline::negev_lift::NegEvLift::new(&tone, ev as f32, hl as f32).is_some(), "Exposure {ev}: the lift is on");
+        let req = RenderRequest::fit(w, h);
+        check(&format!("V9 negative-Exposure lift {ev} highlights {hl}"), &src, &info, &s, &req);
+        check(&format!("V9 negative-Exposure lift {ev} highlights {hl} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..req });
+        s.masks = vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+            }],
+            adjust: lcc_develop::LocalAdjustments { exposure: 0.5, ..Default::default() },
+            ..Default::default()
+        }];
+        check(&format!("V9 negative-Exposure lift {ev} highlights {hl} with a mask"), &src, &info, &s, &req);
+    }
+}
+
 /// Black pixels have no hue. The GPU's `atan2(0, 0)` is undefined (NaN on some GPUs), which made
 /// every exactly black pixel NaN once a colour tool ran, and a lightening vignette then showed it:
 /// the CPU lifted the black corners, the GPU left them black.
@@ -1629,6 +2026,7 @@ fn embedded_lens_perspective_edges_match() {
         }),
         vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let info = SourceInfo { lens: Some(lens), ..raw };
     let mut s = DevelopSettings::default();
@@ -2074,8 +2472,9 @@ fn a_zoomed_window_of_a_big_brush_matches_and_is_quick() {
 /// upload with the view's stages counted it against the stage budget on every tick of a drag and
 /// got the stages cleared, and the upload and resampling redone: the window's stages are its own
 /// pixels, not the photo's.
-// (these two share the process's one big source: a test lock keeps them from replacing each other's)
-static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// (these two share the process's one big source: a test lock keeps them from replacing each other's; the fallback test takes it
+// too, since its simulated out-of-memory releases what the device keeps, that source included)
+pub(crate) static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn a_window_does_not_keep_the_whole_source_on_the_device() {
@@ -2479,6 +2878,11 @@ fn overrange_colours_match_on_every_process() {
         s.color.saturation = 40.0;
         check(&format!("{p:?} pushed past white"), &src, &raw, &s, &req);
     }
+    // a saturated ramp through the shoulder and the lightness it may not take
+    let ramp = Arc::new(Rgb32f::from_fn(640, 64, |x, _| [1.0, 0.125, 0.015].map(|t| t * (0.3 + x as f32 / 640.0 * 3.0))));
+    for p in [Process::V8, Process::V17] {
+        check(&format!("{p:?} saturated ramp"), &ramp, &raw, &DevelopSettings { process: p.version(), ..DevelopSettings::default() }, &req);
+    }
 }
 
 /// The loupe's display fit done on the device (`try_render_fitted`) gives the pixels the CPU's
@@ -2673,9 +3077,11 @@ fn a_document_over_the_mask_cap_renders_alike_on_both() {
     };
     let cap = lcc_pipeline::masks::max_masks(20_000, 20_000);
     assert_eq!(cap, 16, "the floor: the test's 20 masks are over it");
-    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), ..Default::default() };
+    // (process V14: the cap's bite is measured on V14's plain tone; V17's shoulder takes most of +0.4 EV in this scene's highlights)
+    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), process: lcc_develop::Process::V14.version(), ..Default::default() };
     let req = RenderRequest { window: Some(PixelWindow { x: 9_968, y: 9_976, w: 64, h: 48 }), ..RenderRequest::fit(20_000, 20_000) };
     check("20 masks over the cap", &src, &info, &doc(20), &req);
+    check("20 masks over the cap, V17", &src, &info, &DevelopSettings { process: lcc_develop::Process::V17.version(), ..doc(20) }, &req);
     // the cap bites: the 16 kept masks alone make the same picture, and fewer would not
     let on_gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &info, s, &req, None).expect("gpu render").image;
     let (over, kept, fewer) = (on_gpu(&doc(20)), on_gpu(&doc(16)), on_gpu(&doc(12)));
@@ -2972,6 +3378,99 @@ fn dithered_gradients_match_in_phase() {
     }
 }
 
+/// A raw source of process V17 whose camera-profile tables wait for the white balance: a hue/saturation map that
+/// shifts and saturates by hue, and a value-indexed, sRGB-coded look table (the shapes real profiles use).
+fn deferred_tables_source(gain: f32) -> SourceInfo {
+    use lcc_raw::profile::HsvTable;
+    let (h, s) = (18usize, 5usize);
+    let mut map = Vec::new();
+    for hi in 0..h {
+        for si in 0..s {
+            let a = hi as f64 / h as f64 * std::f64::consts::TAU;
+            map.extend_from_slice(&[8.0 * a.sin(), 1.0 + 0.5 * (si as f64 / (s - 1) as f64) * (1.0 + a.cos()) / 2.0, 1.0]);
+        }
+    }
+    let (lh, ls, lv) = (12usize, 4usize, 6usize);
+    let mut look = Vec::new();
+    for vi in 0..lv {
+        for hi in 0..lh {
+            for si in 0..ls {
+                let a = hi as f64 / lh as f64 * std::f64::consts::TAU;
+                look.extend_from_slice(&[-4.0 * a.cos(), 0.9 + 0.08 * si as f64, 0.92 + 0.03 * vi as f64]);
+            }
+        }
+    }
+    let mut tags = lcc_raw::ColorData {
+        illuminant: [17, 21],
+        color_matrix: [
+            Some(lcc_color::Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]])),
+            Some(lcc_color::Mat3([[0.7, 0.3, -0.1], [-0.35, 1.3, 0.1], [0.05, -0.2, 1.0]])),
+        ],
+        ..Default::default()
+    };
+    let table = HsvTable::from_tags(&[h as u64, s as u64, 1], &map, 0).expect("valid map");
+    tags.profile.hue_sat_map = [Some(table.clone()), Some(table)];
+    tags.profile.look_table = HsvTable::from_tags(&[lh as u64, ls as u64, lv as u64], &look, 1);
+    assert!(tags.profile.look_table.is_some());
+    let (temp, tint) = (5500.0, 0.0);
+    let cc = lcc_pipeline::CameraColor { tags, developed_for: lcc_color::cct::temp_tint_to_xy(temp, tint), deferred_tables_gain: Some(gain) };
+    SourceInfo { raw: true, as_shot_temp: temp, as_shot_tint: tint, camera_color: Some(Arc::new(cc)), ..Default::default() }
+}
+
+/// Process V17 toned per ProPhoto channel: the white-balance stage clips the scene colour at ProPhoto's edge, not
+/// Rec.2020's (`local::prophoto_floor`), so a magenta light beyond ProPhoto keeps a green of exactly 0. Saturated
+/// magentas and purples with a negative Rec.2020 green, through `wb_k` and (with a profile's tables) `wb_tables_k`.
+#[test]
+fn v9_prophoto_floor_matches() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (320, 160);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let t = x as f32 / w as f32;
+        let v = 0.03 + 1.4 * y as f32 / h as f32;
+        // red-led magenta to blue-led purple, green from −0.25 of the brightest channel to +0.1
+        let g = -0.25 + 0.35 * ((y / 8) % 5) as f32 / 4.0;
+        [v * (1.0 - 0.6 * t), v * g, v * (0.4 + 0.6 * t)]
+    }));
+    let curve = lcc_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap()
+    .under_default_curve();
+    let req = RenderRequest::fit(w, h);
+    let plain = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
+    let tables = SourceInfo { camera_tone: Some(curve), ..deferred_tables_source(1.0) };
+    for (name, info) in [("matrix", &plain), ("tables", &tables)] {
+        let mut s = DevelopSettings::for_raw(5500.0, 0.0);
+        assert!(lcc_pipeline::local::prophoto_floor(info, &s).is_some(), "{name}: toned per channel");
+        check(&format!("V9 ProPhoto floor, {name}"), &src, info, &s, &req);
+        s.light.exposure = 1.0;
+        (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 4200.0, 15.0);
+        check(&format!("V9 ProPhoto floor, {name}, +1 EV at 4200 K"), &src, info, &s, &req);
+    }
+}
+
+#[test]
+fn deferred_profile_tables_render_on_the_gpu() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 320, 240);
+    let req = RenderRequest::fit(320, 240);
+    for gain in [1.0f32, 1.6] {
+        let info = deferred_tables_source(gain);
+        assert!(!lcc_pipeline::lin_needs_cpu(&DevelopSettings::for_raw(5500.0, 0.0), &info), "the tables have a kernel");
+        let mut s = DevelopSettings::for_raw(5500.0, 0.0);
+        check(&format!("V9 tables as shot ×{gain}"), &src, &info, &s, &req);
+        (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 3200.0, 12.0);
+        check(&format!("V9 tables 3200 K ×{gain}"), &src, &info, &s, &req);
+        typical(&mut s);
+        check(&format!("V9 tables edited ×{gain}"), &src, &info, &s, &req);
+    }
+}
+
 /// A flat-field map (Capture One LCC "Uniform Light", `lcc_pipeline::vignetting_calibration`): the GPU's `warp_gain` samples
 /// the same field as `Warp::gain`. On a raw source whose 5:4 image area sits inside a 3:2 map's window, turned by
 /// the user; with manual vignetting on top; with a lens profile's vignetting (stepping aside) and distortion; at the
@@ -3022,6 +3521,7 @@ fn vignetting_calibration_matches() {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.03, 0.01, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
         vignette: Some(EmbeddedVignette { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let lensed = SourceInfo { lens: Some(lens), ..info.clone() };
     s.optics.lens_profile = true;
@@ -3329,4 +3829,274 @@ fn bundled_base_curves_match() {
         check_hdr(&format!("{id} hdr"), &src, &info, &s, 320, 240);
     }
     lcc_develop::base_curve::install_library(vec![]);
+}
+
+/// Process V14's noise model takes the demosaic's response to noise from the CPU's AHD (`lcc_pipeline::sensor_noise`,
+/// measured once per white balance); a full-size decode demosaics on the GPU (`lcc_gpu::demosaic_ahd`). The same noisy
+/// flat mosaics (a grey under typical multipliers, noise with the shot mix and with the read mix of the model) through
+/// both: the noise each passes on has the same per-channel variance (within 3 %), the same correlation between the
+/// channels and the same correlation with the next pixel across and down (within 0.03).
+#[test]
+fn the_gpu_ahd_passes_on_the_noise_the_cpu_ahd_does() {
+    if !gpu() {
+        return;
+    }
+    let n = 256usize;
+    let m = [2.05f32, 1.0, 1.48];
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    let colour = |x: usize, y: usize| cfa.color_at(x, y) as usize;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut normal = move || {
+        let mut u = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+    };
+    let clean: Vec<f32> = (0..n * n).map(|i| 0.18 / m[colour(i % n, i / n)]).collect();
+    let planes = |data: &[f32]| {
+        let cpu = lcc_raw::demosaic(
+            &lcc_raw::Normalized { width: n, height: n, cpp: 1, data: data.to_vec(), cfa: Some(cfa.clone()) },
+            lcc_raw::Method::Ahd,
+        );
+        let gpu = lcc_gpu::demosaic_ahd(n, n, data, [0, 1, 1, 2]).expect("the GPU demosaics");
+        (cpu, gpu)
+    };
+    let (cpu_clean, gpu_clean) = planes(&clean);
+    for (mix, sigma) in [("shot", [1.0 / m[0], 1.0 / m[1], 1.0 / m[2]]), ("read", [1.0f32; 3])] {
+        let noisy: Vec<f32> = clean.iter().enumerate().map(|(i, v)| v + 0.02 * sigma[colour(i % n, i / n)].sqrt() * normal()).collect();
+        let (cpu, gpu) = planes(&noisy);
+        // per channel variance, the channels' correlations, and each channel's correlation with the pixel across and down
+        let stats = |noisy: &Rgb32f, clean: &Rgb32f| {
+            let d = |x: usize, y: usize| -> [f64; 3] {
+                let (p, q) = (noisy.data[y * n + x], clean.data[y * n + x]);
+                std::array::from_fn(|c| f64::from(p[c] - q[c]))
+            };
+            let (mut cov, mut across, mut down, mut count) = ([[0.0f64; 3]; 3], [0.0f64; 3], [0.0f64; 3], 0.0);
+            for y in 12..n - 13 {
+                for x in 12..n - 13 {
+                    let (p, r, b) = (d(x, y), d(x + 1, y), d(x, y + 1));
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            cov[i][j] += p[i] * p[j];
+                        }
+                        across[i] += p[i] * r[i];
+                        down[i] += p[i] * b[i];
+                    }
+                    count += 1.0;
+                }
+            }
+            let var: [f64; 3] = std::array::from_fn(|i| cov[i][i] / count);
+            let corr: [f64; 3] = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| cov[i][j] / count / (var[i] * var[j]).sqrt());
+            let lag: [f64; 6] = std::array::from_fn(|k| if k < 3 { across[k] / count / var[k] } else { down[k - 3] / count / var[k - 3] });
+            (var, corr, lag)
+        };
+        let ((cv, cc, cl), (gv, gc, gl)) = (stats(&cpu, &cpu_clean), stats(&gpu, &gpu_clean));
+        eprintln!("AHD {mix} noise: variance gpu / cpu {:.4?}; ", [0, 1, 2].map(|c| gv[c] / cv[c]));
+        eprintln!("  channel correlation cpu {cc:.3?} gpu {gc:.3?}; lag 1 cpu {cl:.3?} gpu {gl:.3?}");
+        for c in 0..3 {
+            assert!((gv[c] / cv[c] - 1.0).abs() < 0.03, "{mix}: channel {c} variance {} on the GPU, {} on the CPU", gv[c], cv[c]);
+        }
+        for (g, c) in gc.iter().chain(&gl).zip(cc.iter().chain(&cl)) {
+            assert!((g - c).abs() < 0.03, "{mix}: correlations {gc:?} {gl:?} on the GPU, {cc:?} {cl:?} on the CPU");
+        }
+    }
+}
+
+// ---- the resample's filter (process V15's clamped Catmull-Rom, `geom.wgsl` `sample_kind`) ------------------------
+
+/// The embedded lens of the warp cases: a distortion that differs a little between the colour planes (lateral colour
+/// fringes), a centre off the middle.
+fn fringed_lens() -> lcc_develop::EmbeddedLens {
+    use lcc_develop::{EmbeddedLens, EmbeddedWarp};
+    EmbeddedLens {
+        warp: Some(EmbeddedWarp {
+            planes: [[1.0, -0.03, 0.01, 0.0, 0.001, -0.002], [1.0, -0.028, 0.01, 0.0, 0.001, -0.002], [1.0, -0.026, 0.01, 0.0, 0.001, -0.002]],
+            center: Point::new(0.52, 0.48),
+            radius: 0.6,
+        }),
+        vignette: None,
+        ..Default::default()
+    }
+}
+
+/// Every warp the resample serves, on both filters: the lens with separate red and blue positions and manual fringes,
+/// perspective, a rotation, a straightening on a crop of fractional pixels, the manual distortion, and a turned frame. The
+/// GPU render equals the CPU's within the suite's bounds (mean 0.5, max 3 levels) under processes V14 (bilinear, as
+/// before), V15 (clamped Catmull-Rom) and V16 (V15's).
+#[test]
+fn the_resample_matches_the_cpu_under_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let with_lens = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    type Edit = Box<dyn Fn(&mut DevelopSettings)>;
+    let cases: Vec<(&str, Edit, &SourceInfo)> = vec![
+        (
+            "lens with fringes",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.optics.ca_red = 30.0;
+                s.optics.ca_blue = -20.0
+            }),
+            &with_lens,
+        ),
+        (
+            "lens turned",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.orientation = Orientation::Rotate270;
+            }),
+            &with_lens,
+        ),
+        (
+            "perspective",
+            Box::new(|s| {
+                s.geometry.vertical = 25.0;
+                s.geometry.horizontal = -12.0
+            }),
+            &plain,
+        ),
+        ("rotation", Box::new(|s| s.crop.geometry.angle = 3.0), &plain),
+        (
+            "straighten on a fractional crop",
+            Box::new(|s| {
+                s.crop.geometry.angle = -1.1;
+                s.crop.geometry.rect = Rect { x0: 0.0613, y0: 0.0721, x1: 0.9317, y1: 0.9042 }
+            }),
+            &plain,
+        ),
+        ("manual distortion", Box::new(|s| s.optics.distortion = 35.0), &plain),
+        ("shift by a fraction of a pixel", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.00371, y0: 0.0052, x1: 1.0, y1: 1.0 }), &plain),
+    ];
+    for process in [Process::V14, Process::V15, Process::V16] {
+        for (name, edit, info) in &cases {
+            let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+            edit(&mut s);
+            check(&format!("{name} ({process:?})"), &src, info, &s, &RenderRequest::fit(700, 700));
+        }
+    }
+}
+
+/// V15 on the GPU gives a hard step no halo: the render of a checkerboard through a rotation and a lens never leaves the
+/// range of the unwarped render (a plain Catmull-Rom overshoots by about 9 % of the step), and V14 does not either.
+#[test]
+fn the_gpu_clamped_catmull_rom_gives_a_hard_step_no_halo() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(600, 400, |x, y| {
+        let v = if (x / 9 + y / 9) % 2 == 0 { 0.03 } else { 0.9 };
+        [v, v, v]
+    }));
+    // (equal planes: a grey stays grey, so the range of the channels is the range of the picture; the colour fringes of the
+    // other lens move red and blue apart, and the gamut clip then takes a fringe past the grey's range)
+    let mut lens = fringed_lens();
+    if let Some(w) = lens.warp.as_mut() {
+        w.planes = [w.planes[1]; 3];
+    }
+    let info = SourceInfo { lens: Some(lens), raw: true, ..Default::default() };
+    // (what the warp brings in from outside the photo is blank canvas, not a sample: the 24 px along the edges, where it
+    // shows at the corners, are left out)
+    let range = |img: &Rgba8| {
+        let (w, h) = (img.width, img.height);
+        img.data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (24..w - 24).contains(&(i % w)) && (24..h - 24).contains(&(i / w)))
+            .flat_map(|(_, p)| p[..3].iter().copied())
+            .fold((255u8, 0u8), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    let level = |p: Process, edit: &dyn Fn(&mut DevelopSettings)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        // (the sharpening of the finish overshoots at an edge by design, and a warp brings in blank canvas at the corners: only
+        // the resample is under test, on a crop well inside the photo)
+        s.detail.sharpen_amount = 0.0;
+        s.crop.geometry.rect = Rect { x0: 0.15, y0: 0.2, x1: 0.85, y1: 0.8 };
+        edit(&mut s);
+        range(&lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(600, 400), None).expect("gpu render").image)
+    };
+    let (lo, hi) = level(Process::V15, &|_| {});
+    assert!(hi > lo + 100, "the checkerboard has contrast: {lo}..{hi}");
+    for process in [Process::V14, Process::V15] {
+        for (name, edit) in [
+            ("rotation", Box::new(|s: &mut DevelopSettings| s.crop.geometry.angle = 1.9) as Box<dyn Fn(&mut DevelopSettings)>),
+            ("lens", Box::new(|s: &mut DevelopSettings| s.optics.lens_profile = true)),
+        ] {
+            let (l, h) = level(process, &*edit);
+            assert!(l >= lo.saturating_sub(1) && h <= hi.saturating_add(1), "{process:?} {name}: {l}..{h} leaves the unwarped {lo}..{hi}");
+        }
+    }
+}
+
+/// A 24 MP render through a lens warp with separate colour positions: the GPU equals the CPU within the bounds under both
+/// filters, and the time of each (the GPU's best of 5, the CPU's one render) is reported (`--nocapture`).
+#[test]
+fn a_big_warp_matches_the_cpu_under_both_filters_and_reports_its_time() {
+    let _lock = BIG_SOURCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    if lcc_gpu::software_adapter() {
+        lcc_testkit::skip!(Gpu, "a 24 MP source on the device needs a hardware adapter");
+        return;
+    }
+    let (w, h) = (6000usize, 4000usize);
+    let src = scene(2, w, h);
+    let info = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let req = RenderRequest::fit(w, h);
+    for process in [Process::V14, Process::V15] {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.optics.lens_profile = true;
+        let _ = lcc_gpu::render(&src, &info, &s, &req, None);
+        let mut best = f64::MAX;
+        let mut out = None;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let r = lcc_gpu::render(&src, &info, &s, &req, None).expect("gpu render");
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            out = Some(r.image);
+        }
+        let gpu_img = out.expect("rendered");
+        let t = std::time::Instant::now();
+        let cpu = render(&src, &info, &s, &req);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (mean, max, over) = diff(&cpu.image, &gpu_img);
+        eprintln!(
+            "WARP 24 MP {process:?}: GPU best of 5 {best:.1} ms, CPU {cpu_ms:.0} ms; CPU vs GPU mean {mean:.4} max {max} >1: {:.4}%",
+            over * 100.0
+        );
+        assert!(mean < mean_lsb() && max <= max_lsb(), "{process:?}: mean {mean:.4} LSB, max {max} LSB");
+    }
+}
+
+/// The kernels differ: the device renders a rotation under V15 with other pixels than under V14, and with the same ones
+/// where the mapping lands on whole pixels.
+#[test]
+fn the_device_has_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let render_with = |p: Process, edit: &dyn Fn(&mut DevelopSettings), size: (usize, usize)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        edit(&mut s);
+        lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(size.0, size.1), None).expect("gpu render").image
+    };
+    let rotated = |s: &mut DevelopSettings| s.crop.geometry.angle = 2.0;
+    assert_ne!(
+        render_with(Process::V14, &rotated, (900, 600)).data,
+        render_with(Process::V15, &rotated, (900, 600)).data,
+        "a rotation reads between pixels"
+    );
+    let whole = |s: &mut DevelopSettings| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.25, x1: 0.7, y1: 0.75 };
+    // (the device computes the positions in f32: a position a hair off a pixel centre may round a level the other way)
+    let (mean, max, _) = diff(&render_with(Process::V14, &whole, (540, 300)), &render_with(Process::V15, &whole, (540, 300)));
+    assert!(max <= 1 && mean < 0.01, "a crop on whole pixels reads pixel centres: mean {mean}, max {max}");
 }

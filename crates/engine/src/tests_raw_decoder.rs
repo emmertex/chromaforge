@@ -383,7 +383,7 @@ fn dng_export_reads_the_raw_with_the_cameras_chosen_decoder() {
     let exported = exported.unwrap();
     assert!(calls >= 1, "the DNG export never reached the camera's chosen decoder");
     // the DNG holds LibRaw's mosaic (34 x 24 with a masked border), not the 16-px-wide file's own
-    let back = lcc_raw::decode(&exported.bytes).unwrap();
+    let back = lcc_raw::decode(&exported.contents().unwrap()).unwrap();
     assert_eq!((back.width, back.height), (34, 24), "the DNG was not written from the chosen decoder's mosaic");
 }
 
@@ -611,4 +611,32 @@ fn a_cameras_choice_renames_only_its_denoised_products() {
     assert_eq!(a_libraw.1, none.1, "and not B's");
     assert_eq!(both.0, a_libraw.0, "B's choice leaves A's product's name");
     assert_ne!(both.1, a_libraw.1, "B's choice renames B's");
+}
+
+/// A variant lcc-raw's header probe refuses but another decoder reads imports with that decoder's description, not as
+/// preview-only: the probe must reach the same fallback as the decode, or the photo never develops from its sensor data
+/// (Canon EOS R6 Mark II RAW burst frames: CRX encoding 3, which LibRaw reads).
+#[test]
+fn a_variant_another_decoder_reads_imports_with_its_size_not_as_preview_only() {
+    let bytes = unsupported();
+    assert!(matches!(lcc_raw::probe_info(&bytes), Err(lcc_raw::RawError::Unsupported(_))), "the fixture is an unsupported variant");
+    let fake = Fake::new(Ok(frame()));
+    let probed = probe_info_by(&bytes, || decode_as(&bytes, Decoder::Auto, Some(&fake), None)).map(|i| (i.width, i.height, i.active_area));
+    assert_eq!(probed.unwrap(), (34, 24, lcc_raw::Rect::new(2, 0, 32, 24)), "described from LibRaw's frame, not refused");
+    // without another decoder, or when it fails too, the refusal stands (the embedded preview is shown as before)
+    assert!(matches!(probe_info_by(&bytes, || decode_as(&bytes, Decoder::Auto, None, None)), Err(lcc_raw::RawError::Unsupported(_))));
+    let failing = Fake::new(Err("no".into()));
+    assert!(matches!(probe_info_by(&bytes, || decode_as(&bytes, Decoder::Auto, Some(&failing), None)), Err(lcc_raw::RawError::Unsupported(_))));
+    // lcc-raw only: the refusal stands without asking LibRaw
+    let before = fake.calls();
+    assert!(probe_info_by(&bytes, || decode_as(&bytes, Decoder::Lcc, Some(&fake), None)).is_err());
+    assert_eq!(fake.calls(), before);
+    // a file lcc-raw reads is described from its header: no decode at all
+    let (dng, asked) = (dng(), AtomicUsize::new(0));
+    let described = probe_info_by(&dng, || {
+        asked.fetch_add(1, Ordering::Relaxed);
+        decode_as(&dng, Decoder::Auto, Some(&fake), None)
+    });
+    assert!(described.is_ok());
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "decoded a file lcc-raw describes from its header");
 }

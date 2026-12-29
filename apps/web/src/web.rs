@@ -176,6 +176,7 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         dialog_errors: None,
         pick_display_profile: None,
         screen_profile: None,
+        screen_monitor: None,
         background_clicks: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
@@ -268,6 +269,7 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         pick_surface_file: None,
         save_surface_file: None,
         surface_listener: None,
+        control_listener: None,
         surface_plugin: None,
     }
 }
@@ -292,7 +294,7 @@ async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bo
             };
             if let Err(e) = r {
                 log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
+                files.failed(ops.get(i..).unwrap_or_default());
                 files.set_error(Some(e));
                 failed_at.set(perf_now());
                 break 'outer;
@@ -823,9 +825,9 @@ impl eframe::App for WebApp {
     }
 }
 
-/// "Auto" follows the browser's languages (issue #2085): the first of `navigator.languages` (else
+/// System default follows the browser's languages (issue #2085): the first of `navigator.languages` (else
 /// `navigator.language`) that the app ships becomes the UI's default. Every step is fallible
-/// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
+/// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator System default is English,
 /// as before.
 fn install_browser_language() {
     let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };

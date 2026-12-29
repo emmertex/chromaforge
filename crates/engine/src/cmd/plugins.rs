@@ -1,6 +1,8 @@
 //! Plug-in commands (P4.3): [`lcc_plugins::Manager`] behind engine commands (docs/plugins.md).
 //! Process-wide manager in `<PREFIX>_PLUGINS` or `<settings>/plugins`; [`SessionHost`] gates catalog access.
 
+/// The most files or selected photos one plug-in call is given (the interface says when more were left out).
+pub use lcc_plugins::MAX_BATCH;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -28,6 +30,40 @@ pub fn plugins_dir() -> Option<PathBuf> {
     lcc_brand::env_os("PLUGINS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("plugins")))
 }
 
+/// A catalog was restored over the open one. Plug-ins keep their values outside it, by catalog and photo number, and the
+/// numbers from the restored catalog's counter on will be given to other photos: those values move aside under the
+/// restore's stamp. → what to tell the person, if there is anything to.
+pub(crate) fn set_aside_values(library: &str, from: u64, stamp: &str) -> Option<String> {
+    let (moved, failed) = manager().as_mut()?.set_aside_photo_data(library, from, stamp);
+    values_note(
+        (moved > 0).then(|| {
+            format!("Plug-in fields of {moved} photos that the restored catalog does not have were set aside, so that new photos don't get them.")
+        }),
+        failed,
+    )
+}
+
+/// The restore of `stamp` was undone: the plug-in values it moved aside are the catalog's again.
+pub(crate) fn bring_back_values(library: &str, stamp: &str) {
+    if let Some(m) = manager().as_mut() {
+        let (_, failed) = m.bring_back_photo_data(library, stamp);
+        for why in failed {
+            log::warn!("restore: plug-in values can't be brought back: {why}");
+        }
+    }
+}
+
+fn values_note(moved: Option<String>, failed: Vec<String>) -> Option<String> {
+    for why in &failed {
+        log::warn!("restore: plug-in values: {why}");
+    }
+    let failed = (!failed.is_empty()).then(|| {
+        format!("Some plug-in fields could not be set aside, so photos imported from now on may show another photo's: {}", failed.join("; "))
+    });
+    let said: Vec<String> = moved.into_iter().chain(failed).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// Process-wide manager; open failure leaves an in-memory manager with `failed` populated.
 pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager_slot();
@@ -51,6 +87,13 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
         });
     }
     g
+}
+
+/// Puts `m` in the place of the process-wide manager and hands back what was there.
+/// Hold [`tests::turn`] until it is back; a test that also holds [`TEST_PLUGINS`] takes that first.
+#[cfg(test)]
+pub(crate) fn swap_manager_for_test(m: Option<Manager>) -> Option<Manager> {
+    std::mem::replace(&mut *manager_slot(), m)
 }
 
 /// Forces in-memory plug-in manager for tests (if not yet opened).
@@ -83,6 +126,30 @@ fn with_library<R>(library: &str, f: impl FnOnce(&mut Manager) -> Result<R>) -> 
     let mut g = manager_for(library);
     let m = g.get_or_insert_with(Manager::in_memory);
     f(m)
+}
+
+/// Which plug-ins of `ids` are gone, when the installed ones may have changed since `seen`. One that is disabled or didn't
+/// load is installed, and while the plug-ins folder can't be read none is known to be gone. It never waits: nothing is said
+/// until the manager is open, or while it is in use, and `seen` stays, so that the next call looks.
+pub fn gone_since(seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    let g = match MANAGER.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    gone_from(g.as_ref(), lcc_plugins::background::generation(), seen, ids)
+}
+
+/// [`gone_since`] for the manager `m` (none: not open yet) at generation `now`.
+fn gone_from(m: Option<&Manager>, now: u64, seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    match m {
+        Some(m) if *seen != Some(now) => {
+            *seen = Some(now);
+            let unread = m.dir().is_none() && !m.failed.is_empty();
+            ids.iter().filter(|id| !unread && !m.knows(id)).cloned().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub struct SessionHost<'a>(pub &'a mut Session);
@@ -287,8 +354,8 @@ fn updates_json(p: &lcc_plugins::Installed, features: &[String]) -> Value {
     v
 }
 
-fn list(_: &mut Session, _: &Value) -> Result<Value> {
-    with_manager(|m| {
+fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    let mut listing = with_manager(|m| {
         let mut plugins: Vec<Value> = m
             .list()
             .map(|p| {
@@ -329,6 +396,12 @@ fn list(_: &mut Session, _: &Value) -> Result<Value> {
                 if !id.is_empty() {
                     v["id"] = json!(id);
                 }
+                // an entry whose module file is gone: what it had been granted stays visible
+                if f.file_missing() {
+                    v["fileMissing"] = json!(true);
+                    v["granted"] =
+                        json!(m.kept_grant(&f.id).map(|g| g.requests().iter().map(|r| r.describe()).collect::<Vec<_>>()).unwrap_or_default());
+                }
                 v
             })
             .collect();
@@ -336,7 +409,24 @@ fn list(_: &mut Session, _: &Value) -> Result<Value> {
         // past the most the folder loads: neither kind looked at them
         let skipped = m.skipped.iter().filter(|p| !filter_files.contains(&p.display().to_string())).count();
         Ok(json!({"dir": m.dir(), "host": host, "plugins": plugins, "failed": failed, "skipped": skipped}))
-    })
+    })?;
+    // each declared program: is it installed here (left out while the desktop is still looking)
+    if let Some(rows) = listing["plugins"].as_array_mut() {
+        for p in rows.iter_mut() {
+            let decls = p["requested"]["programs"].as_array().cloned().unwrap_or_default();
+            for r in p["requests"].as_array_mut().into_iter().flatten().filter(|r| r["group"] == "programs") {
+                let Some(decl) = decls.iter().find(|d| d["id"] == r["value"]) else { continue };
+                if let Some(found) = find_program(s, decl) {
+                    r["installed"] = json!(!found.is_empty());
+                }
+            }
+        }
+    }
+    // the index and the marketplace's store are read with the manager's lock released
+    if let Some(rows) = listing["plugins"].as_array_mut() {
+        super::marketplace::annotate_updates(rows);
+    }
+    Ok(listing)
 }
 
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
@@ -488,37 +578,24 @@ pub(crate) fn install_module(
     Ok(r)
 }
 
-fn set_update_check(_: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "plugin.setUpdateCheck";
+fn set_auto_update(_: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "plugin.setAutoUpdate";
     let id = id_param(p, C)?;
-    if crate::filter_plugins::registry().get(id).is_some() {
-        return Err(bad(C, format!("{id:?} is a pixel filter: pixel filters get no update checks")));
-    }
     let on = match p.get("on") {
         Some(Value::Bool(b)) => *b,
         _ => return Err(bad(C, "missing `on`: true or false")),
     };
+    if crate::filter_plugins::registry().get(id).is_some() {
+        return Err(bad(C, format!("{id:?} is a pixel filter: pixel filters update only when you press Update")));
+    }
     with_manager(|m| {
-        m.set_update_check(id, on).map_err(|e| plugin_err(C, e))?;
-        let i = m.get(id).ok_or_else(|| bad(C, format!("no plug-in {id:?} is installed")))?;
-        Ok(json!({"id": id, "updates": updates_json(i, m.features())}))
+        m.set_auto_update(id, on).map_err(|e| plugin_err(C, e))?;
+        Ok(json!({"id": id, "autoUpdate": on}))
     })
 }
 
-fn check_updates_cmd(_: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "plugin.checkUpdates";
-    let id = str_param(p, "id").or_else(|| str_param(p, "plugin"));
-    if let Some(id) = id
-        && crate::filter_plugins::registry().get(id).is_some()
-    {
-        return Err(bad(C, format!("{id:?} is a pixel filter: pixel filters get no update checks")));
-    }
-    check_updates(id, bool_or(p, "due", false)).map_err(|e| plugin_err(C, e))
-}
-
-/// Checks plug-ins' update feeds (`plugin.checkUpdates`): plug-in `id` on request, else every
-/// plug-in whose check the user turned on, only those whose last check is a day old when `due`
-/// (the Plug-in Manager opening). The feeds are fetched off the manager's lock, so it may run on a
+/// Checks plug-ins' update feeds: plug-in `id` on request, else every plug-in that has a feed,
+/// only those whose last check is a day old when `due` (the Plug-in Manager opening, the automatic pass). The feeds are fetched off the manager's lock, so it may run on a
 /// worker. → `{checked: [ids], plugins: [{id, name, version, updates}]}` for the plug-ins checked.
 pub fn check_updates(id: Option<&str>, due: bool) -> lcc_plugins::Result<Value> {
     check_updates_until(id, due, &|| false)
@@ -552,7 +629,7 @@ pub fn check_updates_until(id: Option<&str>, due: bool, stopped: &dyn Fn() -> bo
     Ok(json!({"stopped": checked.len() < checks.len(), "checked": checked, "plugins": plugins}))
 }
 
-/// Downloads the update plug-in `id`'s last check found (`plugin.update`'s first half), off the
+/// Downloads the update plug-in `id`'s last check found (first half of an update from its feed), off the
 /// manager's lock, so it may run on a worker. Refused when there is none, or it needs host
 /// features this version lacks.
 pub fn download_update(id: &str) -> lcc_plugins::Result<Vec<u8>> {
@@ -564,14 +641,14 @@ pub fn download_update(id: &str) -> lcc_plugins::Result<Vec<u8>> {
     fetcher.get(&offer.url, max).map_err(|e| lcc_plugins::Error::Update(format!("the download failed: {e}")))
 }
 
-/// Installs a downloaded update (`plugin.update`'s second half; `by_user` as for an install from
+/// Installs a downloaded update (second half of an update from its feed; `by_user` as for an install from
 /// the Plug-in Manager) → `{updated: true, plugin}`, or, when the file asks for permission groups
 /// its feed didn't declare and `accept_undeclared` isn't set, `{updated: false, reason, undeclared:
 /// [groups], requests: [{group, value?}]}` with nothing installed.
-pub fn install_update(s: &mut Session, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool) -> Result<Value> {
-    const C: &str = "plugin.update";
+pub fn install_update(s: &mut Session, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool, auto: bool) -> Result<Value> {
+    const C: &str = "marketplace.updateAll";
     let lib = s.plugin_library.clone();
-    let r = with_library(&lib, |m| match m.install_update(id, bytes, accept_undeclared, by_user) {
+    let r = with_library(&lib, |m| match m.install_update_as(id, bytes, accept_undeclared, by_user, auto) {
         Ok(i) => Ok(json!({"updated": true, "plugin": i.info()})),
         Err(e @ lcc_plugins::Error::Undeclared { .. }) => {
             let reason = e.to_string();
@@ -584,16 +661,6 @@ pub fn install_update(s: &mut Session, id: &str, bytes: &[u8], accept_undeclared
         sync_fields(s);
     }
     Ok(r)
-}
-
-fn update(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "plugin.update";
-    let id = id_param(p, C)?;
-    if crate::filter_plugins::registry().get(id).is_some() {
-        return Err(bad(C, format!("{id:?} is a pixel filter: pixel filters get no updates")));
-    }
-    let bytes = download_update(id).map_err(|e| plugin_err(C, e))?;
-    install_update(s, id, &bytes, bool_or(p, "acceptUndeclared", false), false)
 }
 
 /// `acceptSigner: "<fingerprint>"` or `acceptUnsigned: true`: the user's yes to a file that isn't
@@ -928,8 +995,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         with_library(&lib, |m| m.begin_command(id, command, &args, &selection, &source, &mut host).map_err(|e| plugin_err(C, e)))?
     };
     let r = match begun {
-        Begun::Message(m) => return Ok(json!({"message": m, "ran": false})),
-        Begun::Call(call) if call.is_job() => return super::plugin_jobs::run(s, *call, wait).map_err(|e| plugin_err(C, e)),
+        Begun::Message(m) => return Ok(noting_left_out(json!({"message": m, "ran": false}), ids.len())),
+        Begun::Call(call) if call.is_job() => {
+            return super::plugin_jobs::run(s, *call, wait).map(|v| noting_left_out(v, ids.len())).map_err(|e| plugin_err(C, e));
+        }
         Begun::Call(mut call) => {
             if s.plugin_ask_user {
                 call.ask_user();
@@ -955,7 +1024,25 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // the command may have written the plug-in's own fields
     sync_fields(s);
-    r
+    r.map(|v| noting_left_out(v, ids.len()))
+}
+
+/// A command's reply, with `selectionLeftOut` when the selection was larger than the plug-in was given.
+fn noting_left_out(mut reply: Value, selected: usize) -> Value {
+    let left_out = selected.saturating_sub(lcc_plugins::MAX_BATCH);
+    if left_out == 0 {
+        return reply;
+    }
+    // (a plug-in may answer any JSON: what is not an object is kept beside the note, as `result`)
+    reply = match reply {
+        Value::Object(o) => Value::Object(o),
+        Value::Null => json!({}),
+        other => json!({"result": other}),
+    };
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("selectionLeftOut".into(), json!(left_out));
+    }
+    reply
 }
 
 /// The `source` a command gets: the one in `p`, checked, else the Library source `s` shows.
@@ -977,7 +1064,7 @@ fn commands(_: &mut Session, _: &Value) -> Result<Value> {
                 pm.commands.iter().map(move |c| {
                     let values = m.command_values(&pm.id, &c.id, &c.dialog);
                     json!({"plugin": pm.id, "pluginName": pm.name, "command": c.id, "label": c.label, "menu": c.menu, "dialog": c.dialog,
-                        "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
+                        "dialogKeeps": c.dialog_keeps, "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
                 })
             })
             .collect();
@@ -1024,7 +1111,8 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Value> {
                     json!({"dialog": fields_with_values(&fields, &values), "error": error})
                 }
                 lcc_plugins::Prepared::Run(args) => json!({"run": args}),
-                lcc_plugins::Prepared::Message(message) => json!({"message": message}),
+                // (nothing runs: the message may rest on the part of the selection the plug-in was given)
+                lcc_plugins::Prepared::Message(message) => noting_left_out(json!({"message": message}), selection.len()),
             })
         })
     };
@@ -1081,11 +1169,17 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     with_library(&lib, |m| m.set_settings(id, values, &mut host).map(|v| json!({"id": id, "values": v})).map_err(|e| plugin_err(C, e)))
 }
 
+/// Most photos one metadata-suggestion call is asked about.
+const MAX_SUGGEST_PHOTOS: usize = 1000;
+
 fn suggest(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.suggestMetadata";
     let ids = s.targets(p)?;
+    if ids.len() > MAX_SUGGEST_PHOTOS {
+        return Err(bad(C, format!("suggestions are made for at most {MAX_SUGGEST_PHOTOS} photos at a time ({} given): select fewer", ids.len())));
+    }
     let mut photos = Vec::new();
-    for id in ids.iter().take(1000) {
+    for id in &ids {
         let mut v = s.execute("photo.inspect", &json!({"id": id.0})).map_err(|e| bad(C, e.to_string()))?;
         if v.get("id").is_none() {
             v["id"] = json!(id.0.to_string());
@@ -1097,9 +1191,19 @@ fn suggest(s: &mut Session, p: &Value) -> Result<Value> {
     with_library(&lib, |m| Ok(Value::Array(m.suggest_metadata(&photos, &mut host))))
 }
 
+/// A plug-in call takes at most [`lcc_plugins::MAX_BATCH`] files: more are refused, never cut.
+fn check_batch(files: &[Value], cmd: &str) -> Result<()> {
+    let n = files.len();
+    if n > lcc_plugins::MAX_BATCH {
+        return Err(bad(cmd, format!("a plug-in takes at most {} files at a time ({n} given): pass them in parts", lcc_plugins::MAX_BATCH)));
+    }
+    Ok(())
+}
+
 fn post_export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.postExport";
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `files: [{path, photo?}]`"))?;
+    check_batch(files, C)?;
     let lib = s.plugin_library.clone();
     let mut host = HookSession::plain(SessionHost(s));
     let r = with_library(&lib, |m| Ok(Value::Array(m.post_export(files, &mut host))));
@@ -1321,6 +1425,8 @@ pub struct ExportHooks {
     calls: Vec<(String, Option<String>, std::result::Result<(Value, Vec<PathBuf>), lcc_plugins::Error>)>,
     /// How long the calls wait in all for plug-ins busy with a slice of their queued work.
     wait: std::time::Duration,
+    /// Written files past [`lcc_plugins::MAX_BATCH`], which no plug-in is given: every result says how many.
+    files_left_out: usize,
 }
 
 /// The results of `files` that wrote a file: what plug-in export hooks are given.
@@ -1340,7 +1446,11 @@ pub fn export_hooks(library: &str, files: &[Value], destination: Option<&Value>)
         .map(|d| (d["plugin"].as_str().unwrap_or_default(), d["destination"].as_str().unwrap_or_default(), d.get("args").unwrap_or(&Value::Null)));
     // the destination's arguments are remembered for its dialog
     let calls = manager_for(library).as_mut().map(|m| m.export_calls(&files, dest)).unwrap_or_default();
-    (!calls.is_empty()).then_some(ExportHooks { library: library.to_string(), calls, wait: super::plugin_jobs::HOOK_WAIT })
+    let files_left_out = files.len().saturating_sub(lcc_plugins::MAX_BATCH);
+    if files_left_out > 0 && !calls.is_empty() {
+        log::warn!("plug-in export hooks: {files_left_out} of {} files are past the most one call takes and are not given to them", files.len());
+    }
+    (!calls.is_empty()).then_some(ExportHooks { library: library.to_string(), calls, wait: super::plugin_jobs::HOOK_WAIT, files_left_out })
 }
 
 impl ExportHooks {
@@ -1380,6 +1490,9 @@ impl ExportHooks {
             };
             if let Some(d) = dest {
                 v["destination"] = json!(d);
+            }
+            if self.files_left_out > 0 {
+                v["filesLeftOut"] = json!(self.files_left_out);
             }
             out.push(v);
         }
@@ -2433,6 +2546,7 @@ fn export_to(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_param(p, C)?;
     let dest = str_param(p, "destination").ok_or_else(|| bad(C, "missing `destination`"))?;
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `files: [{path, photo?}]`"))?;
+    check_batch(files, C)?;
     let args = p.get("args").cloned().unwrap_or(Value::Null);
     let lib = s.plugin_library.clone();
     let mut host = HookSession::plain(SessionHost(s));
@@ -2456,7 +2570,10 @@ const MAX_FIELD_PHOTOS: usize = 10_000;
 /// else `id`, else the active photo.
 fn field_photos(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
     match p.get("ids").and_then(Value::as_array) {
-        Some(a) if !a.is_empty() => a.iter().take(MAX_FIELD_PHOTOS).map(|v| photo_id(v).map(|v| v.to_string()).map_err(|e| bad(cmd, e))).collect(),
+        Some(a) if a.len() > MAX_FIELD_PHOTOS => {
+            Err(bad(cmd, format!("a plug-in field takes at most {MAX_FIELD_PHOTOS} photos at a time ({} given): select fewer", a.len())))
+        }
+        Some(a) if !a.is_empty() => a.iter().map(|v| photo_id(v).map(|v| v.to_string()).map_err(|e| bad(cmd, e))).collect(),
         _ => field_photo(s, p, cmd).map(|v| vec![v]),
     }
 }
@@ -2612,23 +2729,21 @@ pub(crate) fn sync_fields_with(s: &mut Session, write_sidecars: bool) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {check, available, reason, checkedAt?, checkedAgo?, error?, offer?} as plugin.checkUpdates says, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
+        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted, exists?: (fs) the folder is there, readHeld?: (fs) the write asked for isn't allowed but reading is still granted, installed?: (programs) it is installed here, absent while the desktop is still looking}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
+        cmd!(query "plugin.setAutoUpdate", "Update Plug-in Automatically", [], None, "{id, on: bool}: turns automatic updates on or off for one installed plug-in (off by default; pixel filters have none). With it on for any plug-in, the app checks for updates when it starts and once a day while it runs (marketplace.autoUpdate), and installs one by itself only when it is the file its feed or the marketplace names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is (an unsigned plug-in's update is installed with nothing allowed; a signed version of an unsigned plug-in waits); anything else waits for the user on the Installed tab (plugin.list → updates.waiting) → {id, autoUpdate}", always, set_auto_update),
         cmd!(query "plugin.inspectFile", "Inspect Plug-in File", [], None, "{path, verify?: false}: reads a .wasm without installing it. A plug-in stamped with its manifest (a photo-plugin.manifest section) is read from the section without running it: source: \"section\", verified: false (the file's claim; install checks it against lcc_manifest). One without a section, or any plug-in with verify: true, is loaded in the sandbox and read through lcc_manifest (a section that differs is an error naming the fields): source: \"export\", verified: true → {manifest, source, verified, installed: {version, granted, same: the installed version and code are this file's (installing it changes nothing), loaded?: false (it needs features this version lacks)} | null, missing: [features this version lacks], versionError: why `version` isn't semver | null, downgrade: older than the installed version (pixel filters too), conflict: why a module of the other kind (plug-in or pixel filter) with this id stops it | null, unknownFields: manifest fields this version doesn't know, by path (they're ignored; installing still goes ahead), dropped: manifest values this version can't use, each with why (`homepage: not an https:// link`; left out, installing still goes ahead)}; manifest.about: {homepage?, repository?, changelog?, license?, issues?}; plugin.install refuses each of these (a downgrade only without allowDowngrade); signature: \"none\" | \"valid\" | \"invalid\" (the author signature, a photo-plugin.signature section; read without running the module; invalid: install refuses it, signatureError says why), signer: the valid signature's key fingerprint | null, signerKey: that key in base64 (what acceptSigner says yes to exactly) | null, pinned: {signer: the fingerprint pinned for the installed plug-in | null (installed unsigned), readable: false when plugins.json's pin can't be read} | null (not installed), matchesPin: installing this file needs no acceptSigner/acceptUnsigned (true when the installed plug-in is unsigned) | null (not installed). A file over the install size limit is refused as install refuses it. The install dialog inspects with verify: true and lists the permissions it may ask for", always, inspect_file),
-        cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; an update keeps what the user allowed (cut back to what the new version asks for) and what they denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. A module whose code differs from the installed one keeps none of its programs (its log says so). Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
+        cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; what the user allowed was for the code they saw: a file whose module differs from the installed one (or replaces one that stopped loading) keeps none of it, and the folders and hosts chosen in its settings are cleared (its log says so); the same module again keeps it, cut back to what the version asks for. What the user denied stays denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
         cmd!(query "plugin.uninstall", "Remove Plug-in", [], None, "{id} | {file}, keepData?: bool = false: removes the module and its data (with keepData its data and settings stay, for a later install of the same id; a pixel filter keeps none); also a plug-in listed under plugin.list → failed (by its id there). With `file` (a plugin.list → failed row's): only that module file when another module has its id (the first by file name loads), else the plug-in as by its id", always, uninstall),
-        cmd!(query "plugin.rollback", "Go Back to Previous Plug-in Version", [], None, "{id, acceptSigner?, acceptUnsigned?}: goes back to the version the plug-in's last update replaced (plugin.list → previousVersion), with its settings as they were before that update; one level deep. That file must still be signed as it was when it was replaced (the signer recorded beside it): another key, unsigned or an invalid signature is refused naming both, unless acceptSigner (its signerKey or fingerprint) or acceptUnsigned says yes, as for plugin.install. Its grant is kept, cut back to what that version asks for, without programs (only the user keeps those, from the plug-in's page). An error when no version is kept; nothing changes when the old module can't be written → the plug-in, as plugin.list lists it", always, rollback),
-        cmd!(query "plugin.setUpdateCheck", "Check Plug-in for Updates", [], None, "{id, on: bool}: turns a plug-in's update check on or off (off by default). Only a plug-in whose manifest names an update feed (updateUrl) and whose file is stamped and signed by its pinned author key can have one (plugin.list → updates.available, or updates.reason why not); pixel filters get none. With it on, opening the Plug-in Manager checks the feed when the last check is a day old (plugin.checkUpdates {due: true}); nothing checks while the Plug-in Manager is closed → {id, updates}", always, set_update_check),
-        cmd!(query "plugin.checkUpdates", "Check Plug-ins for Updates", [], None, "{id?, due?: bool = false}: fetches update feeds (https only, at most 1 MB): plug-in `id` now, whatever its setting and the age of its last check (an error when it can't have one), else every plug-in whose update check is on; with due: true only those whose last check is a day old or more. Each result is kept (plugins.json) and shown as plugin.list → updates: {check: the user turned it on, available: it can have one, reason: why not | null, checkedAt: seconds since 1970, checkedAgo: seconds since then (absent before the first check; negative if the clock went back), error: why the check failed | null, offer: {version (above the installed one), url, sha256, requires, permissions: groups the feed declares, changelog, notes: plain text, at most 280 characters, adds: declared groups the installed version doesn't have, missing: host features this version lacks (not installable)} | null}. A feed entry is matched by its `id`; one whose version isn't above the installed one, can't be read, or shares its id with another offers nothing (the plug-in's log says why). It waits for the network (each fetch ends within 5 minutes); the Plug-in Manager runs it on a worker, whose activity row's ✕ stops it between feeds → {checked: [ids of the feeds fetched], stopped: feeds were left unfetched (due again), plugins: [{id, name, version, updates}]}", always, check_updates_cmd),
-        cmd!(query "plugin.update", "Update Plug-in", [], None, "{id, acceptUndeclared?: bool = false}: downloads the version the last check found (plugin.list → updates.offer) and installs it as plugin.install does (its grant kept, cut back to what it asks for; new permissions not granted; the version replaced kept for plugin.rollback). Refused, installing nothing: no update found, one needing host features this version lacks, a file over the install size limit, whose SHA-256 isn't the feed's, that isn't stamped, is another plug-in or version than offered, or isn't signed by the pinned author key. A file whose manifest asks for permission groups the feed didn't declare installs nothing and gives {updated: false, reason, undeclared: [groups], requests: [{group, value?}]: what it asks for that the installed version doesn't}, until called again with acceptUndeclared: true. It waits for the download (at most 5 minutes); the Plug-in Manager runs it on a worker → {updated: true, plugin}", always, update),
+        cmd!(query "plugin.rollback", "Go Back to Previous Plug-in Version", [], None, "{id, acceptSigner?, acceptUnsigned?}: goes back to the version the plug-in's last update replaced (plugin.list → previousVersion), with its settings as they were before that update; one level deep. That file must still be signed as it was when it was replaced (the signer recorded beside it): another key, unsigned or an invalid signature is refused naming both, unless acceptSigner (its signerKey or fingerprint) or acceptUnsigned says yes, as for plugin.install. A grant is for the code the user saw: going back to different code from this command keeps nothing allowed and clears the folders and hosts chosen in its settings (only Go Back, clicked by the user, keeps them, cut back to what that version asks for). An error when no version is kept; nothing changes when the old module can't be written → the plug-in, as plugin.list lists it", always, rollback),
         cmd!(query "plugin.enable", "Enable Plug-in", [], None, "{id, enabled?: bool = true}", always, enable),
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
         cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|libraryImport|pixels|crop|virtualCopy|secrets|print|network|fs|programs|certificate|sftp|hostKey, value?: the host, folder or program id, a trusted certificate as \"<host> <SHA-256 fingerprint>\" or a trusted SSH host key as \"<host>:<port> SHA256:…\" (none: all of the group)}: takes back one permission (a certificate or host key: the trust in it); the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
         cmd!(query "plugin.stopBackground", "Stop Plug-in Background Work", [], None, "{id, kind: watch|timer, name: the watch's or timer's id}: stops a folder the plug-in watches or a timer it runs (plugin.list → background: [{kind, id, path?, recursive?, patterns?, everySeconds?, state: active|disabled|noHook|notGranted}]), as Stop in the Plug-in Manager does; it doesn't resume at the next start. The plug-in starts it again only from one of its commands → {stopped: whether it was running}", always, stop_background),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
-        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
+        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, dialogKeeps: \"fixed\" | \"untilQuit\" | \"acrossRestarts\" | null, how long its window keeps its size and place, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
-        cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`", always, run),
+        cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`. A plug-in is given at most 10,000 of the selected photos; the reply says `selectionLeftOut` for the rest", always, run),
         cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set. A folder setting's value is its path, a host setting's the host (\"\": none chosen); a secret setting has no value, only stored: whether one is kept (null with storeError when the secret store can't say)", always, settings),
         cmd!(query "plugin.setSettings", "Set Plug-in Settings", [], None, "{id, values: {key: value (null: the default)}}: each value checked against its field (numbers clamped); an unknown key or a value that doesn't fit changes nothing. Folder and host settings are chosen by the user on the plug-in's Settings page (null clears one), secrets are typed there → {id, values}", always, set_settings),
         cmd!(query "plugin.suggestMetadata", "Suggest Metadata (Plug-ins)", [], None, "{ids?}: asks metadata providers about the photos → [{plugin, ok: {suggestions}} | {plugin, error}]; writes nothing", always, suggest),
@@ -2651,6 +2766,33 @@ pub(crate) mod tests {
 
     pub(crate) fn turn() -> MutexGuard<'static, ()> {
         TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The caps `docs/plugins.md` tells plug-in authors for a watched folder are the ones the host
+    /// enforces: a constant changed without the text (or the text without the constant) fails here.
+    #[test]
+    fn the_docs_state_the_watch_caps_the_host_enforces() {
+        let docs = include_str!("../../../../docs/plugins.md");
+        // 1000 -> "1,000"
+        let n = |v: usize| {
+            let digits = v.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        assert_eq!(n(1000), "1,000");
+        assert_eq!(n(200_000), "200,000");
+        assert_eq!(n(999), "999");
+        let scan =
+            format!("{} matching files or {} entries", n(crate::plugin_background::MAX_SCAN_FILES), n(crate::plugin_background::MAX_SCAN_ENTRIES));
+        assert!(docs.contains(&scan), "docs/plugins.md should say: {scan}");
+        let batch = format!("Batch at {} files/call", n(lcc_plugins::background::MAX_WATCH_FILES));
+        assert!(docs.contains(&batch), "docs/plugins.md should say: {batch}");
     }
 
     /// A plug-in publish service whose upload answers `{remoteId: "r1"}` and whose export hook
@@ -2715,6 +2857,38 @@ pub(crate) mod tests {
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "ro", "value": true, "id": id})).is_err());
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": 5, "id": id})).is_err());
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": "x", "id": "bogus"})).is_err());
+
+        // past one call's most, nothing is cut without saying so
+        let batch = lcc_plugins::MAX_BATCH;
+        let files = |n: usize| vec![json!({"path": "/tmp/x.jpg"}); n];
+        let r = after_export(&mut s, &files(batch), Some(&d)).unwrap();
+        assert!(r.iter().all(|v| v.get("filesLeftOut").is_none()), "{:?}", r.first());
+        let r = after_export(&mut s, &files(batch + 1), Some(&d)).unwrap();
+        assert!(r.len() >= 2 && r.iter().all(|v| v["filesLeftOut"] == 1), "the hooks and the destination both say it");
+        // (the whole batch is checked here: the test module's memory is too small to be handed one by a command)
+        assert!(check_batch(&files(batch), "plugin.postExport").is_ok());
+        for (cmd, mut params) in [("plugin.postExport", json!({})), ("plugin.exportTo", json!({"plugin": "test.pub", "destination": "d"}))] {
+            params["files"] = json!(files(batch + 1));
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains("at most 10000 files") && e.contains("10001 given"), "{cmd}: {e}");
+        }
+        // a field on more photos than one call takes is set on none of them
+        let ids: Vec<u64> = std::iter::once(id).chain(1..=batch as u64).collect();
+        let many = json!({"plugin": "test.pub", "field": "job", "value": "J-10", "ids": ids});
+        let e = s.execute("plugin.setField", &many).unwrap_err().to_string();
+        assert!(e.contains("at most 10000 photos") && e.contains("10001 given") && e.contains("select fewer"), "{e}");
+        assert_eq!(field(&mut s, json!(id))["value"], "J-9", "nothing written");
+        assert!(s.execute("plugin.metadataFields", &json!({"ids": ids})).is_err());
+        s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": "J-9", "ids": [id]})).unwrap();
+        let e = s.execute("plugin.suggestMetadata", &json!({"ids": ids.get(..MAX_SUGGEST_PHOTOS + 1).unwrap()})).unwrap_err().to_string();
+        assert!(e.contains("at most 1000 photos") && e.contains("1001 given"), "{e}");
+        // a command is told how much of the selection its plug-in wasn't given
+        assert_eq!(noting_left_out(json!({"message": "m"}), batch), json!({"message": "m"}));
+        assert_eq!(noting_left_out(json!({"message": "m"}), batch + 1), json!({"message": "m", "selectionLeftOut": 1}));
+        assert_eq!(noting_left_out(json!(null), batch + 1), json!({"selectionLeftOut": 1}));
+        assert_eq!(noting_left_out(json!(null), batch), json!(null));
+        assert_eq!(noting_left_out(json!("done"), batch), json!("done"));
+        assert_eq!(noting_left_out(json!([1, 2]), batch + 1), json!({"result": [1, 2], "selectionLeftOut": 1}));
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.pub").unwrap();
     }
 
@@ -3558,6 +3732,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn switch_anyway_ends_a_program_wait_with_status_switch_and_leaves_the_program_running() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let (mut s, desktop) = with_quit_program("test.progswitch", None, std::time::Duration::from_secs(60));
+        let run = s.execute("plugin.run", &json!({"plugin": "test.progswitch", "command": "go"})).unwrap();
+        let folder = PathBuf::from(run["tmpDir"].as_str().unwrap());
+        assert_eq!(s.activity.cancel_all_for(crate::activity::StopReason::Switch), 1, "Switch Anyway stops the wait");
+        eventually("the wait's row to go", || program_rows(&s).is_empty());
+        let log = log_of("test.progswitch");
+        // (the test plug-in answers `quit` and `exited` by name, any other status as "other")
+        assert!(log.iter().any(|l| l.contains("status other")), "program.end runs with neither quit nor exited: {log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("switch: program.end (switch) for Converter ended within its window")
+                    && l.contains("Converter was left running")),
+            "{log:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(folder.exists(), "the program is left running");
+        s.activity.switch_over();
+        desktop.finish_programs();
+        eventually("the folder to go once the program exits", || !folder.exists());
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.progswitch").unwrap();
+    }
+
+    #[test]
     fn a_program_end_past_its_window_is_given_up_on_and_its_catalog_requests_are_refused() {
         let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = turn();
@@ -3923,6 +4123,7 @@ pub(crate) mod tests {
 
     #[test]
     fn commands_never_grant_and_a_run_or_prepare_step_the_user_started_leaves_an_ask() {
+        let _turn = turn();
         // commands never grant, and a run the user started leaves an ask
         {
             let id = "test.asks";
@@ -4011,7 +4212,6 @@ pub(crate) mod tests {
         }
         // agents cannot grant programs
         {
-            let _turn = turn();
             let mut s = Session::with_demo();
             let grant = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
             let _ = manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog");
@@ -4201,5 +4401,70 @@ pub(crate) mod tests {
             assert!(r.as_ref().is_err_and(|e| e != HOOK_NO_RUN), "attended: {attended}: {:?}", r.map(|r| r.code));
         }
         let _ = std::fs::remove_dir_all(&runs);
+    }
+    /// A desktop that finds no program, and starts none.
+    struct NoPrograms;
+    impl crate::desktop::Desktop for NoPrograms {
+        fn reveal(&self, _: &std::path::Path) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn launch(&self, _: &[String]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn run_and_wait(&self, _: &[String]) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+        fn find_program(&self, _: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
+            Vec::new()
+        }
+        fn start_program(
+            &self,
+            _: &lcc_plugins::Found,
+            _: &[String],
+            _: &std::path::Path,
+        ) -> std::result::Result<Box<dyn lcc_plugins::Running>, String> {
+            Err("nothing to start".into())
+        }
+    }
+
+    /// `plugin.list` says, on a program's request, whether it is installed here.
+    #[test]
+    fn plugin_list_says_whether_a_declared_program_is_installed() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let decl = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
+        manager()
+            .get_or_insert_with(Manager::in_memory)
+            .install_bytes_by_user(&program_module(), Some(serde_json::from_value(decl).unwrap()), false)
+            .unwrap();
+        let installed = |s: &mut Session| {
+            let listed = s.execute("plugin.list", &json!({})).unwrap();
+            let p = listed["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "test.prog").cloned().unwrap();
+            p["requests"].as_array().unwrap().iter().find(|r| r["group"] == "programs").map(|r| r["installed"].clone()).unwrap()
+        };
+        s.desktop = std::sync::Arc::new(NoPrograms);
+        let missing = installed(&mut s);
+        s.desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+        let present = installed(&mut s);
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog").unwrap();
+        assert_eq!(missing, json!(false), "a program this machine lacks is listed as not installed");
+        assert_eq!(present, json!(true), "and one it has as installed");
+    }
+
+    /// What was saved for a plug-in is forgotten only when the manager can tell that the plug-in is gone.
+    #[test]
+    fn a_plug_in_counts_as_gone_only_when_the_installed_ones_are_known() {
+        let ids = ["org.example.one".to_string()];
+        let mut seen = None;
+        assert!(gone_from(None, 1, &mut seen, &ids).is_empty(), "nothing is known before the manager is open");
+        assert_eq!(seen, None, "so the next call looks again");
+        let mut unread = Manager::in_memory();
+        unread.failed.push(lcc_plugins::Failed::new("plugins".into(), "permission denied".into()));
+        assert!(gone_from(Some(&unread), 1, &mut seen, &ids).is_empty(), "a folder that can't be read says nothing about what is in it");
+        let open = Manager::in_memory();
+        assert_eq!(gone_from(Some(&open), 2, &mut seen, &ids), ids, "one that isn't installed is gone");
+        assert!(gone_from(Some(&open), 2, &mut seen, &ids).is_empty(), "and is looked for once per change");
+        assert_eq!(gone_from(Some(&open), 3, &mut seen, &ids), ids, "a change makes it look again");
     }
 }

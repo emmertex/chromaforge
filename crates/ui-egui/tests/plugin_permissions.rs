@@ -285,6 +285,37 @@ fn a_refused_permission_shows_both_sides_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder that was allowed and has gone is marked on the Permissions tab and in `plugin.list`; the grant stays.
+#[test]
+fn an_allowed_folder_that_is_gone_says_so_and_stays_allowed() {
+    let _turn = turn();
+    let dir = folder("folder-gone");
+    let id = "test.perm.gone";
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let root = shared.display().to_string();
+    let manifest = json!({"id": id, "name": "Gone", "version": "1.0.0",
+        "permissions": {"fs": [{"path": root, "write": false}]}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let path = write_module(&dir, id, &manifest, r#"{"method":"catalog.stats","params":{}}"#);
+    let mut h = app();
+    exec(&mut h, "plugin.install", json!({"path": path}));
+    let grant = lcc_plugins::Permissions { fs: vec![lcc_plugins::FsRoot { path: root.clone(), write: false }], ..Default::default() };
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_grant_by_user(id, grant).unwrap();
+    exec(&mut h, "plugins.page", json!({"id": id, "tab": "permissions"}));
+    assert_eq!(state(&mut h, id, "fs")["exists"], true);
+    assert!(!painted(&h, "folder not found"), "a folder that is there isn't marked: {:?}", h.painted_text());
+
+    std::fs::remove_dir_all(&shared).unwrap();
+    exec(&mut h, "plugins.page", json!({"id": id, "tab": "permissions"}));
+    let row = state(&mut h, id, "fs");
+    assert_eq!((row["exists"].clone(), row["state"].clone()), (json!(false), json!("allowed")), "{row}");
+    assert!(painted(&h, "folder not found"), "the tab says it: {:?}", h.painted_text());
+    exec(&mut h, "plugins.manager", json!({"open": false}));
+    exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     let _turn = turn();

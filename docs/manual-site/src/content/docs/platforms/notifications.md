@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: How the app tells you what happened: the overlay, the messages, and what each one means.
+description: "How the app tells you what happened: the overlay, the messages, and what each one means."
 sidebar:
   order: 8
 ---

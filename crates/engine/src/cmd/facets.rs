@@ -369,7 +369,7 @@ fn facets(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut out = serde_json::Map::new();
     for field in &fields {
-        let f = s.view_filter(s.source, &without(field, &s.filter));
+        let f = s.shown_filter(&without(field, &s.filter));
         let ids = s.catalog.query(&f, &Sort::default());
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut none = 0usize;

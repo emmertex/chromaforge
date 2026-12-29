@@ -1058,3 +1058,50 @@ fn removing_or_deleting_an_empty_folder_made_in_the_app_takes_its_row_away() {
     s.execute("library.removeFolder", &json!({"path": dir.path("trip")})).unwrap();
     assert_eq!((listed(&s, &one), listed(&s, &two), listed(&s, &dir.path("trip"))), (None, None, None));
 }
+
+/// A folder that moved carries every record under it: the library's photos, one in Recently Deleted and one browsing
+/// left behind. One left pointing at the old place has its file reported missing, though the file moved with the rest.
+#[test]
+fn a_relocated_folder_carries_every_record_under_it() {
+    let dir = Scratch::new("relocate-every-record");
+    std::fs::create_dir_all(dir.0.join("shoot/RAWs")).unwrap();
+    std::fs::create_dir_all(dir.0.join("moved/RAWs")).unwrap();
+    let shoot = dir.path("shoot");
+    let mut s = Session::new();
+    for n in ["a", "b", "c", "d"] {
+        add(&mut s, &format!("{shoot}/RAWs/{n}.jpg"));
+        std::fs::write(dir.0.join(format!("moved/RAWs/{n}.jpg")), b"x").unwrap();
+    }
+    let id_of = |s: &Session, n: &str| {
+        s.catalog.photos().find(|p| matches!(&p.source, Source::File { path } if path.ends_with(&format!("{n}.jpg")))).map(|p| p.id).unwrap()
+    };
+    let (deleted, local) = (id_of(&s, "c"), id_of(&s, "d"));
+    s.catalog.apply(Op::SetDeleted { id: deleted, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetLocal { id: local, local: true }).unwrap();
+    let r = s.execute("folder.relocate", &json!({"path": shoot, "to": dir.path("moved")})).unwrap();
+    assert_eq!(r["relinked"].as_u64(), Some(4), "{r}");
+    for path in file_paths(&s) {
+        assert!(Path::new(&path).starts_with(dir.path("moved")), "{path} stayed behind");
+        assert!(Path::new(&path).is_file(), "{path} is where the file is");
+    }
+}
+
+/// Moving a folder in the app carries a photo whose stored path spells the folder another way (letter case on
+/// Windows, where folders are not case-sensitive) the same as its neighbours.
+#[cfg(windows)]
+#[test]
+fn a_moved_folder_carries_a_photo_stored_with_other_letter_case() {
+    let dir = Scratch::new("move-other-case");
+    std::fs::create_dir_all(dir.0.join("shoot/RAWs")).unwrap();
+    let shoot = dir.path("shoot");
+    let mut s = Session::new();
+    add(&mut s, &format!("{shoot}/RAWs/a.jpg"));
+    add(&mut s, &format!("{shoot}/raws/b.jpg"));
+    for n in ["a", "b"] {
+        std::fs::write(dir.0.join(format!("shoot/RAWs/{n}.jpg")), b"x").unwrap();
+    }
+    s.execute("folder.rename", &json!({"path": shoot, "name": "moved"})).unwrap();
+    for path in file_paths(&s) {
+        assert!(path.contains("moved"), "{path} stayed behind");
+    }
+}

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::manager_table::{self as table, Col, Columns, Dragged, GroupAction, GroupHead};
+
+mod dense;
 use crate::LccApp;
 use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
@@ -13,6 +15,8 @@ use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
 pub const WINDOW: &str = "app-profile-manager";
+/// The name its size and place are saved under.
+pub const KEPT: &str = "profileManager";
 const KEY: &str = "profileManager";
 const COLS: Columns = Columns { info_w: 230.0 };
 
@@ -269,6 +273,10 @@ pub fn drawn_rows(ctx: &egui::Context) -> Option<(usize, usize)> {
 }
 
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &mut Option<String>, rename: &mut Option<(String, String)>) {
+    if crate::look::active(ui.ctx()) {
+        dense::body(app, ui, query, confirm, rename);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let mut actions: Vec<(&'static str, Value)> = Vec::new();
     let built = groups(ui, app);
@@ -298,9 +306,11 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     let look_groups: Vec<String> = built.groups.iter().filter(|g| !g.camera).map(|g| g.name.clone()).collect();
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing - 12.0).max(120.0);
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(WINDOW), room, super::presets_manager::LIST_MIN_H);
+    let height = room.max(super::presets_manager::LIST_MIN_H);
     let confirm_h = table::confirm_h(ui.ctx());
-    let hs: Vec<f32> = list.iter().map(|r| if matches!(r, Row::Confirm(_)) { confirm_h } else { table::ROW_H }).collect();
+    let hs: Vec<f32> = list.iter().map(|r| if matches!(r, Row::Confirm(_)) { confirm_h } else { table::row_h(ui.ctx()) }).collect();
     let drawn = table::virtual_list(ui, "profileManagerList", &hs, height, |ui, ri| {
         let Some(row) = list.get(ri) else { return };
         match *row {
@@ -362,10 +372,8 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, built: &Built, actions: &mut Vec
         }
         let b = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Import Folder…")));
         register(ui.ctx(), "button:profileManagerImportFolder", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            actions.push(("file.importPresets", json!({"paths": [dir]})));
+        if b.clicked() {
+            super::presets_manager::choose_preset_folder(app, ui.ctx());
         }
         if built.removed > 0 {
             let b = ui.button(tr_format!("Restore Built-in Looks ({n})", n = built.removed));
@@ -492,7 +500,7 @@ fn item_row(
         }
         return;
     }
-    let (rect, resp, rid) = table::row(ui, table::ROW_H, ("profile", &id));
+    let (rect, resp, rid) = table::row(ui, table::row_h(ui.ctx()), ("profile", &id));
     table::paint_item(ui, t, rect, n, resp.contains_pointer());
     let renamable = p.kind != Kind::Camera;
     let renaming = rename.as_ref().is_some_and(|(k, _)| *k == row_key);
@@ -554,7 +562,7 @@ fn item_row(
             }
         }
     } else {
-        table::text_in(ui, rr.name, &p.shown, t.font(13.0), if p.hidden { t.text_disabled } else { t.text });
+        table::text_in(ui, rr.name, &p.shown, t.font(table::text_size(ui.ctx(), 13.0)), if p.hidden { t.text_disabled } else { t.text });
         register(ui.ctx(), format!("profileManagerRow:{id}"), rr.name);
     }
     let mut info: Vec<String> = vec![match (p.kind, p.builtin) {
@@ -617,7 +625,7 @@ mod tests {
     fn the_users_own_groups_come_first() {
         let m = json!({
             "profiles": [
-                {"id": "lc.color", "name": "Craft Colour", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
+                {"id": "lc.color", "name": "None", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
                 {"id": "lut:mine", "name": "Mine", "group": "My LUTs", "kind": "lut", "usedBy": 0},
             ],
             "cameras": [

@@ -94,13 +94,11 @@ pub(crate) fn write_checked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Read at most `max` bytes of the app's own file at `path` (no link check: the path is the app's,
 /// not one a plug-in named, and needn't be canonical, e.g. `/var` vs `/private/var` on macOS).
 pub(crate) fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    let f = File::open(path)?;
-    let mut out = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() as u64 > max {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")));
-    }
-    Ok(out)
+    // (a FIFO or a device named for the file is not opened)
+    lcc_readcap::read(path, max).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")),
+        e => e.into(),
+    })
 }
 
 /// Opens the regular file at the resolved `path`, refusing a link swapped in after the check (the
@@ -108,36 +106,31 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// length. Public for the host's `fs.copy` ([`crate::HostApi::copy_file`]), which must open its
 /// source the same way.
 pub fn open_checked(path: &Path) -> std::io::Result<(File, u64)> {
-    let f = File::open(path)?;
-    let opened = f.metadata()?;
-    let here = std::fs::symlink_metadata(path)?;
-    let moved = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file changed while opening it (a symbolic link?)");
-    if !here.is_file() || !opened.is_file() || path.canonicalize()? != path {
-        return Err(moved());
+    fn moved(_: &Path) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file changed while opening it (a symbolic link?)")
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (opened.dev(), opened.ino()) != (here.dev(), here.ino()) {
-            return Err(moved());
-        }
+    fn not_plain(_: &Path) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not a plain file (a folder, pipe, device or symbolic link)")
     }
-    Ok((f, opened.len()))
+    // the name must be a plain file, not a link, before it is opened (a FIFO or a device named for a file in a folder a
+    // plug-in may read would block the host thread at the open), and the file opened must be that very file
+    let f = lcc_readcap::open_plain(path, std::fs::OpenOptions::new().read(true), lcc_readcap::Follow::Never, not_plain, moved)?;
+    let len = f.metadata()?.len();
+    if path.canonicalize()? != path {
+        return Err(moved(path));
+    }
+    Ok((f, len))
 }
 
 /// Read at most `max` bytes of the regular file at the resolved `path`, refusing a link swapped
 /// in after the check ([`open_checked`]).
 pub(crate) fn read_checked(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    let (f, len) = open_checked(path)?;
-    if len > max {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")));
-    }
-    let mut out = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() as u64 > max {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")));
-    }
-    Ok(out)
+    let (mut f, len) = open_checked(path)?;
+    // (one cap policy, with a file that grew refused and a memory shortage an error)
+    lcc_readcap::read_opened(len, max, |out, limit| lcc_readcap::read_to_end_at_most(&mut f, out, limit)).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {max} bytes")),
+        e => e.into(),
+    })
 }
 
 /// At most `len` bytes of the regular file at the resolved `path` from byte `offset` on (none past
@@ -300,6 +293,50 @@ mod tests {
         assert!(write_checked(&sub.join("x.txt"), b"x").is_err());
         assert!(!outside.join("x.txt").exists());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "no temp file left outside");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_granted_folder_is_not_opened_by_any_of_the_readers() {
+        let d = tmp("fifo");
+        let fifo = d.join("pipe.json");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let f = fifo.clone();
+        let results = lcc_testkit::within(10, move || {
+            (
+                open_checked(&f).map(|_| ()).is_err(),
+                read_checked(&f, 100).is_err(),
+                read_range_checked(&f, 0, 10).is_err(),
+                read_capped(&f, 100).is_err(),
+                crate::manager::read_module(&f, &crate::Limits::default()).is_err(),
+            )
+        })
+        .expect("a FIFO must not be opened");
+        assert_eq!(results, (true, true, true, true, true));
+        // (a plugins.json that is a FIFO is a state file that can't be used: opened, nothing loaded, nothing hung)
+        let dir = tmp("fifo-state");
+        assert!(lcc_testkit::make_fifo(&dir.join("plugins.json")));
+        let again = dir.clone();
+        let m = lcc_testkit::within(10, move || crate::Manager::open_with_features(&again, &[]).map(|_| ())).expect("a FIFO must not be opened");
+        assert!(m.is_ok());
+        assert!(std::fs::symlink_metadata(dir.join("plugins.json")).is_ok_and(|m| !m.is_file()), "left where it was");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_at_the_cap_is_read_and_one_byte_over_is_refused_by_the_capped_readers() {
+        let d = tmp("caps");
+        let p = d.join("f.bin");
+        std::fs::write(&p, [7u8; 10]).unwrap();
+        assert_eq!(read_capped(&p, 10).unwrap().len(), 10, "at");
+        assert_eq!(read_capped(&p, 11).unwrap().len(), 10, "below");
+        assert_eq!(read_capped(&p, 9).unwrap_err().kind(), std::io::ErrorKind::InvalidData, "above");
+        assert_eq!(read_capped(&d.join("none"), 9).unwrap_err().kind(), std::io::ErrorKind::NotFound);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

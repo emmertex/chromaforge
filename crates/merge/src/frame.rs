@@ -28,12 +28,22 @@ impl FrameColor {
     /// no white balance to set, and multipliers that aren't finite and above zero change nothing.
     pub fn set_as_shot_multipliers(&mut self, multipliers: [f32; 3]) {
         if let FrameColor::Camera(c) = self
-            && multipliers.iter().all(|v| v.is_finite() && *v > 0.0)
+            && usable_multipliers(&multipliers)
         {
-            c.as_shot_neutral = Some(multipliers.map(|v| 1.0 / f64::from(v)));
+            c.as_shot_neutral = Some(neutral_of(multipliers));
             c.as_shot_white_xy = None;
         }
     }
+}
+
+/// Whether white-balance multipliers can be used: all finite and above zero.
+fn usable_multipliers(multipliers: &[f32; 3]) -> bool {
+    multipliers.iter().all(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The camera-RGB neutral white-balance multipliers say: their reciprocal.
+fn neutral_of(multipliers: [f32; 3]) -> [f64; 3] {
+    multipliers.map(|v| 1.0 / f64::from(v))
 }
 
 /// One input photo.
@@ -68,6 +78,9 @@ pub struct Frame {
     /// The pixels were decoded from integer samples of a display-referred file (JPEG, PNG, 8/16-bit TIFF) through its
     /// transfer curve: the camera's own response curve is still in them ([`crate::response`]).
     pub display_referred: bool,
+    /// A raw whose sensor samples are a Bayer mosaic: the pixels are its demosaic (or its binning), with the noise that leaves.
+    /// What a merge's DNG says of its sources ([`lcc_raw::linear_source::MergeMarker::bayer`]).
+    pub bayer: bool,
 }
 
 impl Frame {
@@ -89,6 +102,7 @@ impl Frame {
             unread_opcodes: 0,
             wb_multipliers: None,
             display_referred: false,
+            bayer: false,
         }
     }
 
@@ -99,11 +113,25 @@ impl Frame {
         lcc_raw::OpcodeLists { unread: self.unread_opcodes, ..Default::default() }.require_all_read().map_err(crate::MergeError::from_dng_write)
     }
 
+    /// The camera-RGB neutral of this frame's white balance: the colour tags' `AsShotNeutral`, else
+    /// what its maker-note multipliers say (a raw with a matrix of its own may have no neutral).
+    /// `None` for linear colour, or when neither says.
+    pub fn camera_neutral(&self) -> Option<[f64; 3]> {
+        let FrameColor::Camera(c) = &self.color else { return None };
+        c.as_shot_neutral.or_else(|| self.wb_multipliers.filter(usable_multipliers).map(neutral_of))
+    }
+
     pub fn width(&self) -> usize {
         self.image.width
     }
     pub fn height(&self) -> usize {
         self.image.height
+    }
+
+    /// Apply the lens corrections to the pixels, for a merge whose result cannot carry them (a panorama). They are
+    /// written for the unturned pixels: before [`Self::orient`].
+    pub fn apply_lens(&mut self) -> std::result::Result<(), lcc_raster::AllocError> {
+        lcc_raw::opcodes::apply_list3(&std::mem::take(&mut self.lens), &mut self.image)
     }
 
     /// Apply the display orientation to the pixels. The lens corrections, written for the unturned pixels, are dropped.
@@ -113,6 +141,46 @@ impl Frame {
             self.orientation = Orientation::Normal;
             self.lens.clear();
         }
+    }
+}
+
+/// What a frame's RGB values mean, as far as putting frames together goes: raw camera colour of one camera model, or
+/// linear colour of some primaries. A stitch or a stack adds pixels of several frames and tags the result with one
+/// frame's colour, so the frames must [match](ColourKind::matches).
+#[derive(Clone, Debug)]
+pub(crate) enum ColourKind {
+    Camera(Option<String>),
+    Linear(Mat3),
+}
+
+impl ColourKind {
+    pub(crate) fn of(f: &Frame) -> ColourKind {
+        match &f.color {
+            FrameColor::Camera(_) => ColourKind::Camera(f.metadata.model.clone()),
+            FrameColor::Linear { to_xyz_d50 } => ColourKind::Linear(*to_xyz_d50),
+        }
+    }
+
+    /// Whether the values of both mean the same colour. Profiles of one colour space differ in the fourth decimal; a
+    /// raw that names no camera can't be told from another.
+    pub(crate) fn matches(&self, other: &ColourKind) -> bool {
+        match (self, other) {
+            (ColourKind::Camera(a), ColourKind::Camera(b)) => a.is_none() || b.is_none() || a == b,
+            (ColourKind::Linear(a), ColourKind::Linear(b)) => a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3),
+            _ => false,
+        }
+    }
+
+    /// `Err` unless every one of `kinds` matches the first.
+    pub(crate) fn require_one<'a>(kinds: impl IntoIterator<Item = &'a ColourKind>) -> Result<()> {
+        let mut kinds = kinds.into_iter();
+        let Some(first) = kinds.next() else { return Ok(()) };
+        if kinds.all(|k| first.matches(k)) {
+            return Ok(());
+        }
+        Err(crate::MergeError::Mismatch(
+            "the photos' colour differs (raw and rendered files, different colour profiles or different cameras); merge photos of one kind".into(),
+        ))
     }
 }
 
@@ -130,12 +198,15 @@ pub fn exif_exposure(m: &Metadata) -> Option<f64> {
 /// differently doesn't move it. With an even number of voters the median is the mean of the middle two. Frames without
 /// usable multipliers don't vote; `None` when none does.
 pub fn consensus_multipliers<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Option<[f32; 3]> {
+    consensus_of(frames.into_iter().filter_map(|f| f.wb_multipliers))
+}
+
+/// [`consensus_multipliers`] of the frames' multipliers alone, for a merge that keeps no frames.
+pub(crate) fn consensus_of(multipliers: impl IntoIterator<Item = [f32; 3]>) -> Option<[f32; 3]> {
     let (mut r_over_g, mut b_over_g) = (Vec::new(), Vec::new());
-    for [r, g, b] in frames.into_iter().filter_map(|f| f.wb_multipliers) {
-        if [r, g, b].iter().all(|v| v.is_finite() && *v > 0.0) {
-            r_over_g.push(f64::from(r) / f64::from(g));
-            b_over_g.push(f64::from(b) / f64::from(g));
-        }
+    for [r, g, b] in multipliers.into_iter().filter(usable_multipliers) {
+        r_over_g.push(f64::from(r) / f64::from(g));
+        b_over_g.push(f64::from(b) / f64::from(g));
     }
     Some([median(r_over_g)? as f32, 1.0, median(b_over_g)? as f32])
 }
@@ -291,6 +362,7 @@ fn load_frame_method(
         unread_opcodes: 0,
         wb_multipliers: None,
         display_referred: !d.float,
+        bayer: false,
     };
     if orient {
         f.orient();
@@ -331,8 +403,9 @@ fn raw_frame(
     orient: bool,
     colour: &RawColour,
 ) -> Result<Frame> {
-    // Lens corrections stay with the develop settings ("profile corrections"): frames are merged uncorrected, and
-    // the output DNG carries the reference frame's corrections, re-expressed for the default crop `develop` keeps.
+    // Lens corrections stay with the develop settings ("profile corrections"): frames of a bracket or stack are merged
+    // uncorrected, and the output DNG carries the reference frame's corrections, re-expressed for the default crop
+    // `develop` keeps. A panorama applies each frame's own before stitching ([`Frame::apply_lens`]).
     // The DNG 1.6 skip rule is applied here: the `WarpRectilinear` / `WarpFisheye` that follows an optional `WarpRectilinear2`
     // is dropped, so the `WarpRectilinear2` left has no fallback and is made required (flag bit 0 cleared, a reader that
     // cannot apply it must say so rather than leave the picture uncorrected). Every other part of an opcode's header (its
@@ -377,6 +450,7 @@ fn raw_frame(
         unread_opcodes: raw.opcodes.unread,
         wb_multipliers: raw.wb_multipliers,
         display_referred: false,
+        bayer: raw.cfa.as_ref().is_some_and(|c| c.is_bayer()),
     };
     if f.exposure.is_none() {
         f.exposure = exif_exposure(&f.metadata);

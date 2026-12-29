@@ -26,7 +26,7 @@ fn sample() -> (Catalog, Vec<Op>) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     let log = String::from_utf8(m.get(LOG).unwrap()).unwrap();
     let ops = log.lines().filter_map(decode_record).map(|(_, op)| op).collect();
     (c, ops)
@@ -51,7 +51,7 @@ fn open_and_use(snap: Option<&[u8]>, log: Option<&[u8]>) {
     let id = c.alloc_photo_id();
     let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/x.jpg".into() }, "x.jpg", "JPEG", 2, 2, "2026-01-01")) };
     if c.apply(op.clone()).is_ok() {
-        let _ = j.append(&[op]);
+        let _ = j.append(&c, &[op]);
     }
     let _ = j.snapshot(&c);
     drop(j);
@@ -61,7 +61,8 @@ fn open_and_use(snap: Option<&[u8]>, log: Option<&[u8]>) {
 #[test]
 fn snapshots_of_every_format_never_panic() {
     let (c, _) = sample();
-    let seeds: Vec<String> = (1..=VERSION).map(|v| snap_file(v, 3, &c)).collect();
+    // (today's shape stamped with each version, and the oldest hand-written shape of each: see `tests_format_version`)
+    let seeds: Vec<String> = (1..=VERSION).flat_map(|v| [snap_file(v, 3, &c), crate::tests_format_version::oldest_snapshot(v)]).collect();
     let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
     lcc_fuzzkit::run_json("catalog.snapshot", &seed_refs, 400, |s| open_and_use(Some(s.as_bytes()), None));
 }
@@ -298,17 +299,17 @@ fn full_disk_during_catalog_saves_keeps_the_library() {
         let disk = FullDisk { files: files.clone(), room: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)) };
         let (mut j, mut c, _) = Journal::open(Box::new(disk.clone())).unwrap();
         let first = add_ops(&mut c, 5);
-        j.append(&first).unwrap();
+        j.append(&c, &first).unwrap();
         j.snapshot(&c).unwrap();
         // the disk fills up
         disk.room.store(room, std::sync::atomic::Ordering::SeqCst);
         let mut saved = 5;
         for _ in 0..20 {
             let ops = add_ops(&mut c, 3);
-            match j.append(&ops) {
+            match j.append(&c, &ops) {
                 Ok(()) => saved += 3,
                 Err(e) => {
-                    assert!(matches!(e, CatalogError::Io(_)), "{e}");
+                    assert!(matches!(e, CatalogError::Io(_) | CatalogError::StorageFull(_)), "{e}");
                     break;
                 }
             }
@@ -330,23 +331,46 @@ fn full_disk_during_catalog_saves_keeps_the_library() {
 fn full_disk_during_settings_backup_and_catalog_export() {
     let s = v4_library("robust-full");
     let (mut j, c, _) = open_dir(s.path()).unwrap();
+    // settings: a save with no room fails, and the file that was there still reads as it was
+    let saved = CatalogSettings { keep_backups: 7, ..CatalogSettings::default() };
+    saved.save(s.path()).unwrap();
     {
         let _full = safe_file::fail_writes_after(10);
-        assert!(CatalogSettings::default().save(s.path()).is_err());
+        let other = CatalogSettings { keep_backups: 99, optimize: !saved.optimize, ..saved.clone() };
+        assert!(other.save(s.path()).is_err());
     }
-    // the settings file that was there is intact
-    let _ = CatalogSettings::load(s.path());
+    assert_eq!(CatalogSettings::load(s.path()), saved, "a failed save changed the settings that were there");
+    // the export with no room is an error (not a report of success), and leaves no catalog behind that would open
     let opts = transfer::ExportOptions { photos: c.photos().map(|p| p.id).collect(), ..Default::default() };
     let out = Scratch::new("robust-full-export");
     let r = {
         let _full = safe_file::fail_writes_after(0);
         transfer::export_catalog(&c, &opts, out.path(), "Exported")
     };
-    if let Ok(rep) = r {
-        // whatever reported success must open
-        assert!(transfer::load_readonly(&rep.entry).is_ok());
+    assert!(r.is_err(), "an export that could not write was reported as done: {r:?}");
+    // (what the failed export leaves, if anything, is not a part of the library presented as the whole: it holds no
+    // photos. Today it leaves an empty catalog folder behind, which also blocks exporting under that name again: see
+    // the follow-up on `transfer::export_catalog`.)
+    if let Ok(leftover) = transfer::load_readonly(&out.path().join("Exported")) {
+        assert_eq!(leftover.len(), 0, "a failed export left part of the library as if it were the export");
     }
-    drop(j.backup(&c, &s.path().join("bk"), 1));
+    // and with room, an export works and opens (so the failure above was the disk, not the export)
+    let rep = transfer::export_catalog(&c, &opts, out.path(), "Exported again").unwrap();
+    assert_eq!(transfer::load_readonly(&rep.entry).unwrap().len(), c.len());
+    // the backup with no room: an error, no complete-looking backup left, and the library as it was
+    let bk = s.path().join("bk");
+    let backed = {
+        let _full = safe_file::fail_writes_after(0);
+        j.backup(&c, &bk, 1)
+    };
+    assert!(backed.is_err(), "a backup that could not write was reported as done: {backed:?}");
+    let entries: Vec<std::path::PathBuf> = std::fs::read_dir(&bk).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    for entry in &entries {
+        assert!(transfer::load_readonly(entry).is_err(), "a partial backup {entry:?} opens as if it were whole");
+    }
+    drop(j);
+    let (_, again, _) = open_dir(s.path()).unwrap();
+    assert_eq!(again.len(), c.len(), "the failed backup changed the library");
 }
 
 /// Format 7: saved creations with hostile kinds and documents are refused or stored opaquely,
@@ -359,7 +383,7 @@ fn hostile_creations_never_panic() {
     let id = c.alloc_album_id();
     let add = Op::AddAlbum { album: Album::new(id, "C") };
     c.apply(add.clone()).unwrap();
-    j.append(&[add]).unwrap();
+    j.append(&c, &[add]).unwrap();
     let big = "x".repeat(MAX_CREATION_BYTES + 1);
     let deep = "[".repeat(10_000);
     let docs = ["", "{", "null", "\u{0}", big.as_str(), deep.as_str()];
@@ -368,7 +392,7 @@ fn hostile_creations_never_panic() {
             for target in [Some(id), folder, Some(AlbumId(u64::MAX))].into_iter().flatten() {
                 let op = Op::SetAlbumCreation { id: target, creation: Some(Creation { kind: kind.into(), document: doc.to_string() }) };
                 if c.apply(op.clone()).is_ok() {
-                    j.append(&[op]).unwrap();
+                    j.append(&c, &[op]).unwrap();
                 }
             }
         }
@@ -410,7 +434,7 @@ fn exhausted_sequence_is_an_error() {
     let id = c.alloc_photo_id();
     let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/z.jpg".into() }, "z.jpg", "JPEG", 2, 2, "2026-01-01")) };
     c.apply(op.clone()).unwrap();
-    assert!(matches!(j.append(&[op]), Err(CatalogError::Corrupt(_))));
+    assert!(matches!(j.append(&c, &[op]), Err(CatalogError::Corrupt(_))));
     drop(j);
     assert!(Journal::open(Box::new(m)).is_ok());
 }
@@ -456,4 +480,13 @@ fn oversized_or_garbage_entry_file_is_refused() {
     assert!(matches!(e, CatalogError::Corrupt(_)) && e.to_string().contains("too large"), "{e:?}");
     std::fs::write(&entry, b"\xff\x00not json").unwrap();
     assert!(matches!(library::resolve(&entry), Err(CatalogError::Corrupt(_))));
+}
+
+#[test]
+fn a_full_drive_and_a_used_up_quota_are_both_a_full_drive() {
+    use std::io::ErrorKind as K;
+    assert!(crate::is_drive_full(K::StorageFull) && crate::is_drive_full(K::QuotaExceeded));
+    for other in [K::PermissionDenied, K::WriteZero, K::Other, K::NotFound] {
+        assert!(!crate::is_drive_full(other), "{other:?}");
+    }
 }

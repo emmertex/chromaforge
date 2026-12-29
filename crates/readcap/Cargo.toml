@@ -1,0 +1,11 @@
+[package]
+name = "lcc-readcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded file reading (L0): open only a plain file (never a FIFO, device or folder; a link only where the caller allows it), and read it up to a cap that holds. No dependencies."
+
+[lints]
+workspace = true
+
+[dependencies]

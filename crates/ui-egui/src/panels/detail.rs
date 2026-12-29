@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LccApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, CropDragMoves, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -105,6 +105,8 @@ pub enum Gesture {
         angle: f64,
         /// The view as the drag started: pointer positions mean photo points through it.
         map: CanvasMap,
+        /// A corner of a locked crop: what decides whether the pull turns the box.
+        turn: Option<CornerTurn>,
     },
     /// Straighten tool: a line drawn along something that should be level (or plumb).
     StraightenLine {
@@ -113,6 +115,12 @@ pub enum Gesture {
     CropRotate {
         start_angle: f64,
         a0: f32,
+    },
+    /// Crop tool, Alt + drag: a new crop drawn from where the button went down (`at`, on screen). Nothing is changed
+    /// until the pointer is [`CROP_DRAW_MIN`] from there.
+    CropDraw {
+        at: Pos2,
+        drawing: Option<CropDrawing>,
     },
     Pan {
         start: (f32, f32),
@@ -335,6 +343,118 @@ pub(crate) fn crop_view(
     CropView { map, photo, centre, k: if finite(k) { k } else { 1.0 } }
 }
 
+/// Everything a fit of the still view depends on: the photo and how it is turned, Extend Past the
+/// Edge, the view's area, the zoom and the screen's scale. A change of any of them fits again.
+type HoldOf = (PhotoId, lcc_geom::Orientation, (f64, f64), bool, Rect, Zoom, f32);
+
+/// Where the crop tool holds the photo with the crop box mode. Nothing here depends on where the
+/// crop lies or how large it is, so changing the crop leaves the photo where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CropHold {
+    of: HoldOf,
+    pan: (f32, f32),
+    angle: f64,
+    /// Screen points per pixel of the oriented photo.
+    k: f32,
+    /// The photo's centre from where a fresh fit puts it (not zero once a straightening held the box).
+    offset: egui::Vec2,
+    /// The photo alone on screen: what an overview map of it shows.
+    photo: Rect,
+    /// The crop box's centre on screen.
+    centre: Pos2,
+    /// The photo on screen (with Extend Past the Edge, all the crop may reach), and its size in pixels:
+    /// what the view pans and zooms.
+    reach: Rect,
+    size: [usize; 2],
+}
+
+impl CropHold {
+    /// The pan that brings the point `(u, v)` of the photo (as an overview map shows it) to the middle. The
+    /// view pans what it reaches, which with Extend Past the Edge is more than the photo.
+    pub(crate) fn pan_of(&self, u: f32, v: f32) -> (f32, f32) {
+        let along = |at: f32, from: f32, size: f32| if size > 0.0 { ((at - from) / size).clamp(0.0, 1.0) } else { 0.5 };
+        let (p, r) = (self.photo, self.reach);
+        (along(p.left() + u * p.width(), r.left(), r.width()), along(p.top() + v * p.height(), r.top(), r.height()))
+    }
+}
+
+/// [`crop_view`] for the crop box mode. The whole photo (all the crop may reach, when it may
+/// `extend` past the photo) is fitted or placed as `zoom` and `pan` say. While `held` still stands, a new
+/// straighten angle turns the photo at the same scale and the box keeps its place on screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn still_view(
+    id: PhotoId,
+    frame: &Frame,
+    crop: lcc_geom::CropGeometry,
+    extend: bool,
+    area: Rect,
+    zoom: Zoom,
+    ppp: f32,
+    pan: (f32, f32),
+    held: Option<&CropHold>,
+) -> (CropView, CropHold) {
+    let finite = |k: f32| k.is_finite() && k > 0.0;
+    let full_crop = lcc_geom::CropGeometry { angle: crop.angle, ..Default::default() };
+    // the whole photo turned upright: what places it, whatever the crop
+    let full = Frame { crop: full_crop, ..frame.clone() };
+    let (w, h) = full.native_size();
+    let (w, h) = ((w as f32).max(1e-3), (h as f32).max(1e-3));
+    let place = |centre: Pos2, k: f32| CanvasMap::new(&full, Rect::from_center_size(centre, vec2(w * k, h * k)));
+    let uv_to_norm = frame.out_to_norm(1, 1);
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| uv_to_norm.apply(Point::new(u, v)));
+    let reach = if extend {
+        let (ow, oh) = (frame.ow.max(1.0), frame.oh.max(1.0));
+        let rect = crop.extended_bounds(ow, oh).scale(1.0 / ow, 1.0 / oh);
+        Frame { crop: lcc_geom::CropGeometry { rect, angle: crop.angle }, ..frame.clone() }.crop_quad_norm()
+    } else {
+        corners
+    };
+    // (at one point per pixel around the origin, the photo's centre)
+    let unit = place(Pos2::ZERO, 1.0);
+    let b = Rect::from_points(&reach.map(|c| unit.screen(c)));
+    let of = (id, frame.orient, (frame.ow, frame.oh), extend, area, zoom, ppp);
+    let held = held.filter(|hold| hold.of == of);
+    let fit = match zoom {
+        Zoom::Percent(p) if finite(p) && finite(ppp) => p / 100.0 / ppp,
+        _ => (area.width() / b.width()).min(area.height() / b.height()),
+    };
+    // (at Fit a turned photo keeps the scale it was held at)
+    let k = held.map_or(fit, |hold| hold.k);
+    let k = if finite(k) { k } else { 1.0 };
+    let base = match zoom {
+        Zoom::Percent(p) if finite(p) && finite(ppp) => {
+            let size = b.size() * k;
+            let pan = bounded_pan(area, size, pan);
+            area.center() - vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y)
+        }
+        _ => area.center(),
+    } - b.center().to_vec2() * k;
+    // (a pan is a place asked for: it starts from the pan alone)
+    let mut at = base + held.filter(|hold| hold.pan == pan).map_or(egui::Vec2::ZERO, |hold| hold.offset);
+    let quad = Frame { crop, ..frame.clone() }.crop_quad_norm();
+    let middle = |m: &CanvasMap| {
+        let q = quad.map(|c| m.screen(c));
+        pos2(q.iter().map(|p| p.x).sum::<f32>() / 4.0, q.iter().map(|p| p.y).sum::<f32>() / 4.0)
+    };
+    // a new angle turns the photo about the box, which stays where it was. (Not for Reset, whose box is
+    // the whole photo: there the photo stays.)
+    if let Some(hold) = held.filter(|hold| hold.angle != crop.angle && hold.pan == pan)
+        && crop != lcc_geom::CropGeometry::default()
+    {
+        let now = middle(&place(at, k));
+        if now.is_finite() && hold.centre.is_finite() {
+            at += hold.centre - now;
+        }
+    }
+    let map = place(at, k);
+    let centre = middle(&map);
+    let reach = Rect::from_center_size(at + b.center().to_vec2() * k, b.size() * k);
+    let size = [(b.width().round().max(1.0)) as usize, (b.height().round().max(1.0)) as usize];
+    let view = CropView { photo: corners.map(|c| map.screen(c)), centre, k, map };
+    let photo = view.bounds();
+    (view, CropHold { of, pan, angle: crop.angle, k, offset: at - base, photo, centre, reach, size })
+}
+
 /// The uncropped render drawn turned and placed as the crop tool's view lays it out.
 fn crop_view_mesh(tex: egui::TextureId, view: &CropView) -> egui::Shape {
     let mut mesh = egui::epaint::Mesh::with_texture(tex);
@@ -417,7 +537,7 @@ pub(crate) fn snap_fit_rect(rect: Rect, ppp: f32) -> Rect {
 }
 
 /// Keep the viewport inside the photo; axes smaller than the viewport stay centred.
-fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
+pub(crate) fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
     let bound = |visible: f32, image: f32, centre: f32| {
         let centre = if centre.is_finite() { centre } else { 0.5 };
         if image > visible.max(0.0) {
@@ -436,6 +556,25 @@ pub(crate) fn pan_image(app: &mut LccApp, area: Rect, img: Rect, delta: egui::Ve
     let _ = app.run("view.navigate", json!({"pan": pan}));
 }
 
+/// Whether a left press on the view has ended the glide a wheel notch or scroll left behind: true on the
+/// press and on the frames where the rest of that glide still arrives, which is then dropped. New wheel or
+/// pinch input is taken as ever.
+fn stop_glide(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let key = egui::Id::new("loupe-glide-stopped");
+    let pressed = resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed());
+    let fresh = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_))));
+    let gliding = ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.zoom_delta() != 1.0);
+    let was = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let stopped = gliding && (pressed || (was && !fresh));
+    ui.data_mut(|d| d.insert_temp(key, stopped));
+    if stopped {
+        ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("loupe-wheel-zoom")));
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        ui.ctx().request_repaint();
+    }
+    stopped
+}
+
 /// A drag with the middle button (the mouse wheel pressed) pans the zoomed photo whatever tool is
 /// active, so the healing brush, mask brushes and crop never paint or move while you look around;
 /// the hand cursor shows while it does.
@@ -451,7 +590,7 @@ fn middle_pan(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, area: Rect
 }
 
 /// Net vertical notches (up is positive) of unmodified line/page-unit wheel events: a real mouse wheel, not a trackpad.
-fn wheel_notches(events: &[egui::Event]) -> f32 {
+pub(crate) fn wheel_notches(events: &[egui::Event]) -> f32 {
     events
         .iter()
         .filter_map(|e| match e {
@@ -466,7 +605,7 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 }
 
 /// Net delta (up/right is positive) of unmodified point-unit wheel events: a trackpad scroll, not a notched mouse wheel.
-fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
+pub(crate) fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
     events
         .iter()
         .filter_map(|e| match e {
@@ -544,7 +683,7 @@ fn shift_wheel_feather(app: &mut LccApp, ui: &egui::Ui, is_brush: bool) -> bool 
         let MaskShape::Radial { center, rx, ry, angle, feather, invert } = shape else { return false };
         let feather = (feather + f64::from(step)).clamp(0.0, 100.0);
         let shape = MaskShape::Radial { center, rx, ry, angle, feather, invert };
-        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": shape}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mask, "component": comp, "shape": shape}));
     } else {
         return false;
     }
@@ -660,29 +799,57 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
 
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
     // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
-    let wheel_id = egui::Id::new("loupe-wheel-zoom");
-    if notches != 0.0 {
-        ui.data_mut(|d| d.insert_temp(wheel_id, true));
-    }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
-        let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
-            ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
-            delta = egui::Vec2::ZERO;
-        }
-    }
+    wheel_glide(ui, notches != 0.0, ui.input(|i| i.smooth_scroll_delta.y), &mut factor, &mut delta);
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;
     }
     let Some(anchor) = anchor.filter(|p| area.contains(*p)) else { return false };
-    let ppp = ui.ctx().pixels_per_point();
+    let (zoom, pan) = zoomed_about(area, img, native, ui.ctx().pixels_per_point(), app.ui.zoom, factor, delta, anchor);
+    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// Turn a mouse wheel's notches into zoom: from the frame that has a notch (`notched`) until egui's
+/// smoothed scroll (`smooth`, points) comes to rest, that scroll multiplies `factor` and doesn't pan.
+/// Returns whether such a glide is under way.
+pub(crate) fn wheel_glide(ui: &egui::Ui, notched: bool, smooth: f32, factor: &mut f32, delta: &mut egui::Vec2) -> bool {
+    let wheel_id = egui::Id::new("loupe-wheel-zoom");
+    if notched {
+        ui.data_mut(|d| d.insert_temp(wheel_id, true));
+    }
+    if !ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
+        return false;
+    }
+    if smooth == 0.0 {
+        ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
+        return false;
+    }
+    let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    *factor *= (speed * smooth).exp();
+    *delta = egui::Vec2::ZERO;
+    true
+}
+
+/// The zoom and pan of a photo drawn as `img` in `area` after scaling it by `factor` about `anchor`
+/// and then moving it by `delta`. `zoom` is what it is shown at, kept when `factor` is 1; a scale at
+/// or below the Fit is [`Zoom::Fit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zoomed_about(
+    area: Rect,
+    img: Rect,
+    native: [usize; 2],
+    ppp: f32,
+    zoom: Zoom,
+    factor: f32,
+    delta: egui::Vec2,
+    anchor: egui::Pos2,
+) -> (Zoom, (f32, f32)) {
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
     let fit_pct = fit.width() * ppp * 100.0 / native[0].max(1) as f32;
-    let mut zoom = app.ui.zoom;
+    let mut zoom = zoom;
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
         let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
@@ -695,10 +862,7 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
     let point = (anchor - img.min) / img.size();
     let offset = area.center() - anchor - delta;
     let pan = bounded_pan(area, size, (point.x + offset.x / size.x.max(1.0), point.y + offset.y / size.y.max(1.0)));
-    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
-    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-    ui.ctx().request_repaint();
-    true
+    (zoom, pan)
 }
 
 /// The largest texture the GPU behind `ctx` takes (egui reports it; 2048 until it does, the
@@ -831,6 +995,13 @@ fn brief_info(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
 /// What the tiles of a zoomed view (the loupe, a Compare / Reference photo) need to know about
 /// the view they belong to.
 pub(crate) struct WindowCtx {
+    /// Added to the renders' priority: the active photo of several zoomed ones goes first.
+    pub boost: u32,
+    /// Survey: whether it is this photo's turn to render (`None`: the loupe's own rule).
+    pub may_render: Option<bool>,
+    /// Survey, not the active photo: its HDR window too waits for the turn. The active one keeps and
+    /// updates its window as the loupe does, or an edit or a held slider would take it away.
+    pub hdr_waits: bool,
     pub(crate) id: PhotoId,
     /// Long edge of the frame the tiles are cut from (`None`: no tiles).
     pub(crate) frame_edge: Option<usize>,
@@ -1021,7 +1192,7 @@ pub(crate) fn request_window(
             // renders nothing again
             let tiles = (c.still && full_quality && frame == full && !app.ui.settings.high_quality_adjustment_previews).then_some((look, side));
             let geom = crate::render::WindowGeom { photo: c.id, full: frame, window: rendered, look: c.look, key: look, full_quality, tiles };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY);
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY.saturating_add(c.boost));
         }
         wanted.push(Slot::Window(v.pane));
         return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
@@ -1034,7 +1205,13 @@ pub(crate) fn request_window(
     // the original is decoded once: until it is held, one tile at a time asks for it (each worker
     // would decode its own copy), the After side first
     let original_held = app.session.media.has_source(c.id, lcc_engine::SourceLevel::for_size(full.0.max(full.1)));
-    let mut budget = if original_held {
+    let mut budget = if let Some(may) = c.may_render {
+        match (may, original_held) {
+            (false, _) => 0,
+            (true, true) => usize::MAX,
+            (true, false) => 1,
+        }
+    } else if original_held {
         usize::MAX
     } else if app.renderer.tiles_pending() > 0 || (v.before && app.region_view.is_some_and(|w| w.photo == c.id)) {
         0
@@ -1071,7 +1248,7 @@ pub(crate) fn request_window(
     let held = |g: crate::render::WindowGeom| {
         (g.photo == c.id && g.full == full && g.key == look && g.full_quality).then(|| crate::region::accurate_part(full, g.window)).flatten()
     };
-    let arrived = app.renderer.window_texture(v.pane).and_then(|(_, g)| held(g));
+    let arrived = app.renderer.window_texture(v.pane).filter(|(t, _)| !t.stale).and_then(|(_, g)| held(g));
     let coming = app.renderer.pending_window(v.pane).and_then(held);
     let missing: Vec<crate::region::TileId> = ids
         .iter()
@@ -1084,8 +1261,10 @@ pub(crate) fn request_window(
     }
     // Nothing on screen is there with this look: the part on screen as one window at full quality,
     // in the pane's own slot, whose stage cache a drag has kept warm
+    // (not in Survey: a pane's window keeps a stage cache for slider drags, the whole original with it, and many
+    // photos are zoomed at once there; tiles keep none)
     let window_failed = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_some();
-    if missing.len() == ids.len() && sdr && !window_failed {
+    if missing.len() == ids.len() && sdr && !window_failed && c.may_render.is_none() {
         let vis = visible_px(full, v.target, v.visible);
         if budget > 0
             && let Some(win) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
@@ -1098,7 +1277,7 @@ pub(crate) fn request_window(
             };
             let geom =
                 crate::render::WindowGeom { photo: c.id, full, window: win, look: c.look, key: look, full_quality: true, tiles: Some((look, side)) };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY.saturating_add(c.boost).saturating_add(1));
             wanted.push(Slot::Window(v.pane));
             return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
         }
@@ -1131,7 +1310,7 @@ pub(crate) fn request_window(
             return None;
         };
         let cut = batch.iter().filter_map(|&t| Some((key_of(t), crate::region::tile_rect(full, side, t)?))).collect();
-        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY) {
+        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY.saturating_add(c.boost)) {
             budget -= 1;
             wanted.push(slot);
         }
@@ -1195,6 +1374,33 @@ fn draw_held(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView,
     draw_tiles(&over);
 }
 
+/// Whether everything of `view` that `visible` shows of the photo drawn at `img` is rendered at full
+/// quality: by its tiles or by the pane's window.
+pub(crate) fn pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::region::RegionView, img: Rect, visible: Rect) -> bool {
+    let full = view.full;
+    let window = app
+        .renderer
+        .window_texture(pane)
+        .filter(|(t, g)| !t.stale && g.photo == id && g.full == full && g.key == view.key && g.full_quality)
+        .and_then(|(_, g)| crate::region::accurate_part(full, g.window));
+    crate::region::tiles_for(full, view.tile, visible_px(full, img, visible), 0).into_iter().all(|(tile, _)| {
+        app.renderer.tiles.has_render(&crate::region::TileKey { photo: id, pane, full, tile, look: view.settings })
+            || crate::region::tile_rect(full, view.tile, tile).is_some_and(|r| window.is_some_and(|w| crate::region::holds(w, r)))
+    })
+}
+
+/// [`pane_sharp`] for an HDR edit shown in HDR, which draws its pane's HDR window instead of tiles:
+/// whether the newest one asked for has arrived and holds everything `visible` shows.
+pub(crate) fn hdr_pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::region::RegionView, img: Rect, visible: Rect) -> bool {
+    let hdr = crate::render::HDR_ZOOMED.saturating_add(pane);
+    !app.renderer.is_pending(Slot::HdrView(hdr))
+        && app
+            .renderer
+            .hdr_view
+            .get(&hdr)
+            .is_some_and(|f| f.photo == id && f.window.is_some_and(|w| covers(view.full, visible_px(view.full, img, visible), w)))
+}
+
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
 /// or (in a drag) the newest of its place, or its part of the 1:1 preview. The pane's drag window
 /// goes under them while it shows the current settings, and alone while a slider drags; a drag's
@@ -1220,6 +1426,8 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
         }
     }
     let mut drag_drawn = false;
+    // the window render of the monitor profile in use: tiles from before a change of it don't cover it again
+    let mut fresh = None;
     if let Some((tex, g)) = app.renderer.window_texture(v.pane)
         && g.photo == c.id
         && (g.full == full || !g.full_quality)
@@ -1227,6 +1435,7 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
     {
         p.image(tex.id(), place_in(v.img, g.full, g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         drag_drawn = true;
+        fresh = crate::region::accurate_part(g.full, g.window).filter(|_| !tex.stale && g.full == full && g.full_quality);
     }
     if drag_drawn && c.interacting {
         // the tiles there are show an earlier value of the slider
@@ -1235,6 +1444,9 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
     for (tile, _) in crate::region::tiles_for(full, view.tile, visible_px(full, v.img, v.visible), 0) {
         let Some(rect) = crate::region::tile_rect(full, view.tile, tile) else { continue };
         let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look: view.settings };
+        if app.renderer.tiles.is_outdated(&key) && fresh.is_some_and(|a| crate::region::holds(a, rect)) {
+            continue;
+        }
         let Some(tex) = app.renderer.tiles.draw(&key, c.interacting || c.holding) else { continue };
         let dst = place(rect);
         p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -1244,6 +1456,7 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
+    app.film_queue.loupe(app.renderer.frame());
     let fullscreen = app.ui.fullscreen;
     let show_film = crate::module::edge_visible(app, crate::module::Edge::Bottom) && !fullscreen;
     let film_h = if show_film { app.ui.film_height() } else { 0.0 };
@@ -1355,6 +1568,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let display_aspect = visible_texture_aspect.filter(|a| !(crop_tool || guided) && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
+    // (the Import tab's loupe has no tools: one left armed elsewhere is not in use there)
+    if browsing || !crate::popup_guard::photo_tool_in_use(app, right) {
+        app.popup_shield.photo(&resp);
+    }
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     // the Modern layout's swipe to the next or previous photo: the photo follows the finger
@@ -1369,9 +1586,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
+    // With the Crop tool open a press ends what is left of a zoom's or scroll's glide, so that it acts on
+    // the crop as drawn, at once
+    let glide_stopped = crop_tool && stop_glide(ui, &resp);
+    // With the crop box mode the view pans and zooms what it really shows, where it holds it: the
+    // turned photo (or all the crop may reach). A pan after a straightening then starts without a jump.
+    let still = crop_tool && app.ui.settings.crop_drag_moves == CropDragMoves::Box;
+    let held = app.crop_hold.as_ref().filter(|_| still).map(|h| (h.reach, h.size));
     for &view_area in &areas {
-        let view_img = in_pane(view_area, img_rect);
-        if navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img) {
+        let (view_img, native) = held.unwrap_or((in_pane(view_area, img_rect), native));
+        if (!glide_stopped && navigate_gesture(app, ui, &resp, view_area, view_img, native)) || middle_pan(app, ui, &resp, view_area, view_img) {
             navigating = true;
             target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
             img_rect = target_rect;
@@ -1379,14 +1603,25 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     // the crop tool: the crop box upright and the photo turned around it, held still while the crop
-    // changes so the photo moves under the box (issue #60)
-    if !crop_tool || app.session.interaction.is_none() {
+    // changes so the photo moves under the box (issue #60), or, with the crop box mode, the
+    // photo held still and the box moving over it
+    if !crop_tool || app.session.interaction.is_none() || still {
         app.crop_layout = None;
     }
-    let crop_view =
-        crop_tool.then(|| crop_view(&frame, shown_crop(&d, &frame), d.crop.extend, main_area, app.crop_layout.clone(), app.ui.zoom, ppp, app.ui.pan));
+    if !still {
+        app.crop_hold = None;
+    }
+    let crop_view = crop_tool.then(|| {
+        let crop = shown_crop(&d, &frame);
+        if !still {
+            return crop_view(&frame, crop, d.crop.extend, main_area, app.crop_layout.clone(), app.ui.zoom, ppp, app.ui.pan);
+        }
+        let (view, hold) = still_view(id, &frame, crop, d.crop.extend, main_area, app.ui.zoom, ppp, app.ui.pan, app.crop_hold.as_ref());
+        app.crop_hold = Some(hold);
+        view
+    });
     if let Some(v) = &crop_view {
-        if app.session.interaction.is_some() && app.crop_layout.is_none() {
+        if app.session.interaction.is_some() && app.crop_layout.is_none() && !still {
             app.crop_layout = Some(CropLayout::Pinned { centre: v.centre, k: v.k });
         }
         let b = v.bounds();
@@ -1435,11 +1670,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let draft_drag = interacting && (!hq || app.hq_drag.fell_back());
     let overlay = view_overlay(app, &d, ui.input(|i| i.modifiers.alt));
     // an overlay hidden while a mask slider worked comes back once it rests, input or not
-    if let Some(left) = app.ui.mask_adjusting_until.map(|t| t.saturating_duration_since(std::time::Instant::now())).filter(|d| !d.is_zero()) {
+    if let Some(left) = app.ui.mask_adjusting_until.map(|t| t.saturating_duration_since(web_time::Instant::now())).filter(|d| !d.is_zero()) {
         ui.ctx().request_repaint_after(left);
     }
     // a picked mask's peek overlay goes again when its moment is up (issue #1109)
-    if let Some(left) = app.ui.mask_peek_until.map(|t| t.saturating_duration_since(std::time::Instant::now())).filter(|d| !d.is_zero()) {
+    if let Some(left) = app.ui.mask_peek_until.map(|t| t.saturating_duration_since(web_time::Instant::now())).filter(|d| !d.is_zero()) {
         ui.ctx().request_repaint_after(left);
     }
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
@@ -1624,8 +1859,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // (nor while a cell on screen waits for its first picture: those come before anything bigger;
     // nor while the user's own work runs, an export above all)
     // (nor while the photographer paints: only the photo on screen renders, OneSlips NOTES-1028 note 29)
+    // (nor while Auto Sync carries edits to the photos around: they are prepared once the edits pause)
     if !interacting
         && !app.paint_hold
+        && !app.sync_hold
         && !app.renderer.is_pending(Slot::Main)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)
         && !app.pictures_busy(app.renderer.frame())
@@ -1759,7 +1996,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
-    if !interacting && let Some(i) = here {
+    if !interacting
+        && !app.sync_hold
+        && let Some(i) = here
+    {
         look_ahead(app, &ids, i, want.max(8), !crop_tool);
     }
     // (held \ peeks only while the main window has the keys: not behind a window that waits over
@@ -1806,6 +2046,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         h.finish()
     };
     let window_ctx = WindowCtx {
+        boost: 0,
+        may_render: None,
+        hdr_waits: false,
         id,
         spot_base: Some(spot_base),
         frame_edge,
@@ -2250,9 +2493,18 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if !guided && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
-    if !navigating {
+    // (the White Balance Selector's wheel steps its sample size, not the view: its loupe is drawn on those frames too,
+    // so the grid shows the new size at once instead of vanishing for a frame on each notch)
+    // The crop frame, its shade and handles are drawn on every frame, while the view moves too (the tools
+    // drawn by the Crop panel's Straighten and Guided Upright stay as the others)
+    let crop_shown = right == RightPanel::Crop && !matches!(app.ui.tool.as_str(), "straighten" | "guidedUpright");
+    if !navigating || app.ui.tool == "wbPicker" || crop_shown {
         match right {
-            RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
+            // (a moving view only draws the crop; a button held or let go is still taken)
+            RightPanel::Crop => {
+                let input = !navigating || ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+                crop_overlay(app, ui, &resp, &map, &frame, &d, id, input);
+            }
             // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
             RightPanel::Edit if guided => {
                 guided_tool(app, ui, &resp, &map, &frame, &d, id);
@@ -2292,7 +2544,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::speed_edit::interact(app, ui, canvas);
     // Compact (OneSlips 0c58de7ad): the overlay switched on to stay (O) overrides showing it only when useful, so the
     // photo says so; it steps aside while a slider or dial adjusts (the overlay does too)
-    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.overlay_on() && !adjusting(app) && !fullscreen {
+    if right == RightPanel::Masking
+        && crate::theme::compact(ui.ctx())
+        && app.overlay_choice() == crate::overlay_rule::OverlayChoice::On
+        && app.overlay_on()
+        && !adjusting(app)
+        && !fullscreen
+    {
         overlay_on_hint(ui, canvas, app.ui.mask_overlay_color);
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
@@ -2304,13 +2562,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         let over = img_rect.intersect(canvas);
         if ai_progress(ui, if over.is_positive() { over } else { canvas }, &what) {
-            let r = if m.components.len() <= 1 {
-                app.run("mask.delete", json!({"id": m.id}))
+            if m.components.len() <= 1 {
+                app.run_reported(ui.ctx(), "mask.delete", json!({"id": m.id}));
             } else {
-                app.run("mask.component", json!({"id": m.id, "component": comp, "action": "delete"}))
-            };
-            if let Err(e) = r {
-                app.toast_error(ui.ctx(), e);
+                crate::panels::masking::delete_component(app, ui.ctx(), m.id, comp);
             }
         }
     }
@@ -3092,7 +3347,7 @@ fn navigator(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: P
         // centre the view on the point under the pointer
         let u = ((q.x - frame.left()) / frame.width()).clamp(0.0, 1.0);
         let v = ((q.y - frame.top()) / frame.height()).clamp(0.0, 1.0);
-        app.ui.pan = (u, v);
+        app.ui.pan = app.crop_hold.as_ref().map_or((u, v), |hold| hold.pan_of(u, v));
     }
     Some(frame.expand(5.0))
 }
@@ -3106,6 +3361,8 @@ pub(crate) const AHEAD_WHILE_HOLDING: usize = 30;
 const BEHIND: usize = 1;
 /// The look-ahead's priority: below the loupe's own render (100), above everything else.
 const AHEAD_PRIORITY: u32 = 96;
+/// The priority of the thumbnails made ahead. The filmstrip's cells in view share it and go first ([`crate::film_queue`]).
+pub(crate) const AHEAD_THUMB_PRIORITY: u32 = AHEAD_PRIORITY + 2;
 /// Thumbnails the loupe keeps while stepping (as many as the grid keeps), and how many photos on
 /// either side of the open one stay when it trims them.
 const MAX_LOUPE_THUMBS: usize = 600;
@@ -3194,8 +3451,10 @@ fn look_ahead(app: &mut LccApp, ids: &[PhotoId], i: usize, edge: usize, crop: bo
     // fifth of a second: a quarter of the steps showed nothing at all (2026-11-10 culling sweep);
     // while it is held, the thumbnails go further ahead.
     let thumbs_ahead = if app.loupe_timing.holding() { AHEAD_WHILE_HOLDING } else { AHEAD };
-    for nid in ahead_and_behind(ids, i, app.prep_backward, thumbs_ahead, BEHIND) {
-        super::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2);
+    let thumbs = ahead_and_behind(ids, i, app.prep_backward, thumbs_ahead, BEHIND);
+    app.film_queue.look_ahead(&thumbs);
+    for nid in thumbs {
+        super::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_THUMB_PRIORITY);
     }
     // (an edited photo's stand-in made ahead is its last render, if any: never a raw decode for a
     // thumbnail ahead, which would take the cores from the render the user waits for)
@@ -3640,10 +3899,6 @@ pub(crate) fn request_hdr(app: &mut LccApp, view: u8, job: lcc_engine::media::Re
     }
     let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
     app.renderer.set_hdr_headroom(headroom);
-    // (an extended-linear surface takes sRGB: no monitor profile conversion)
-    if let Some(o) = app.services.hdr_output.as_ref() {
-        app.renderer.set_surface_extended_linear(o.extended());
-    }
     let job = if edited && editing(app, job.photo) && adjust_drafts(app) { job.draft() } else { job };
     let mut job = hdr_view_job(job, headroom);
     // (on the GPU its texture's texels are made there, for the headroom the output uploads with)
@@ -3723,11 +3978,17 @@ pub(crate) enum HdrPane {
 ///
 /// [`Renderer::reuse_hdr`]: crate::render::Renderer::reuse_hdr
 pub(crate) fn hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize, usize)) -> HdrPane {
-    if !hdr_shown(app) || c.holding || app.headless_screenshotting {
+    // Survey's other photos take turns: outside its turn, and while a wheel or pinch runs, one
+    // asks for nothing and keeps showing the window it has
+    let waits = c.hdr_waits && (c.may_render == Some(false) || c.holding);
+    if !hdr_shown(app) || (c.holding && !waits) || app.headless_screenshotting {
         return HdrPane::Sdr;
     }
     if !v.before && (c.overlay != lcc_pipeline::Overlay::None || c.proof.is_some()) {
         return HdrPane::Sdr;
+    }
+    if waits {
+        return held_hdr_window(app, c, v, full);
     }
     let Some(win) = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), crate::region::max_span(c.texture_side)) else {
         return HdrPane::Sdr;
@@ -3750,14 +4011,39 @@ pub(crate) fn hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: 
         return HdrPane::Frame(frame);
     }
     let slot = Slot::HdrView(hdr_view);
-    // the whole frame's HDR render this pane is drawn over
-    let under = match v.pane {
+    let underlay = hdr_underlay(app, c.id, v.pane);
+    if underlay && app.renderer.is_pending(slot) && app.renderer.failed_key(slot) != Some(key) { HdrPane::Pending } else { HdrPane::Sdr }
+}
+
+/// Whether the whole frame's HDR render that zoomed pane `pane` is drawn over shows photo `id`.
+fn hdr_underlay(app: &LccApp, id: PhotoId, pane: u8) -> bool {
+    let under = match pane {
         crate::render::PANE_AFTER => crate::render::HDR_LOUPE,
         crate::render::PANE_BEFORE => crate::render::HDR_BEFORE,
         pane => crate::render::HDR_COMPARE.saturating_add(pane.saturating_sub(crate::render::PANE_COMPARE)),
     };
-    let underlay = app.renderer.hdr_view.get(&under).is_some_and(|h| h.photo == c.id);
-    if underlay && app.renderer.is_pending(slot) && app.renderer.failed_key(slot) != Some(key) { HdrPane::Pending } else { HdrPane::Sdr }
+    app.renderer.hdr_view.get(&under).is_some_and(|h| h.photo == id)
+}
+
+/// [`hdr_window`] for a Survey pane that may not render now: the window it has, while a render of
+/// that same part would still give those pixels (the zoom, the settings and the display's headroom
+/// are unchanged), else nothing over the whole frame.
+fn held_hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize, usize)) -> HdrPane {
+    if app.session.catalog.photo(c.id).is_none_or(|p| !p.develop.hdr.enabled) {
+        return HdrPane::Sdr;
+    }
+    let view = crate::render::HDR_ZOOMED.saturating_add(v.pane);
+    if let Some(held) = app.renderer.hdr_view.get(&view).copied().filter(|f| f.photo == c.id)
+        && let Some(window) = held.window
+    {
+        let job = app.session.region_job(c.id, full.0, full.1, window, !c.crop_tool).map(|j| j.with_hidden_grading(app.ui.grading_hidden_for(c.id)));
+        let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
+        if job.is_some_and(|j| hdr_view_job(j, headroom).key == held.key) {
+            return HdrPane::Frame(held);
+        }
+        app.renderer.forget_hdr_frame(view);
+    }
+    if hdr_underlay(app, c.id, v.pane) { HdrPane::Pending } else { HdrPane::Sdr }
 }
 
 /// The diagnostic overlay the loupe shows (the selected mask, Point Color's visualized range,
@@ -3784,13 +4070,14 @@ pub(crate) fn mask_gesture(app: &LccApp) -> bool {
 /// the crop angle, a transform with its fine grid) keep them.
 pub(crate) fn adjusting(app: &LccApp) -> bool {
     let slider = app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c));
-    let mask_slider = app.ui.right == RightPanel::Masking && app.ui.mask_adjusting_until.is_some_and(|t| std::time::Instant::now() < t);
+    let mask_slider = app.ui.right == RightPanel::Masking && app.ui.mask_adjusting_until.is_some_and(|t| web_time::Instant::now() < t);
     slider || mask_slider || app.surface.adjusting()
 }
 
 /// Slider ids that change what the tool graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
     matches!(id, "refine" | "smoothness" | "edge" | "feather" | "maskFeather" | "ui.removeSize" | "ui.removeFeather")
+        || id == crate::panels::masking::RANGE_DRAG
         || id.starts_with("geometry.")
         || id.starts_with("crop.")
 }
@@ -3896,6 +4183,29 @@ fn general_cursor(app: &LccApp, ui: &egui::Ui, resp: &egui::Response, img: Rect,
     ui.ctx().set_cursor_icon(cursor);
 }
 
+/// The White Balance Selector over the photo at `(x, y)` (normalised): what a click there would set, kept in
+/// [`LccApp::wb_hover`] for the Navigator's preview. Read again only when the spot, the sample size or the photo
+/// changes (the pointer at rest costs nothing); off the photo there is nothing to preview.
+fn wb_hover(app: &mut LccApp, x: f64, y: f64) {
+    let Some(photo) = app.session.selection.active else {
+        app.wb_hover = None;
+        return;
+    };
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        app.wb_hover = None;
+        return;
+    }
+    let (at, sample) = ((x as f32, y as f32), app.ui.wb_sample);
+    if app.wb_hover.is_some_and(|h| h.photo == photo && h.at == at && h.sample == sample) {
+        return;
+    }
+    let white = match lcc_engine::cmd::wb_probe(&mut app.session, photo, x, y, Some(f64::from(sample))) {
+        Ok(lcc_engine::cmd::WbProbe::White { temp, tint }) => Some((temp, tint)),
+        _ => None,
+    };
+    app.wb_hover = Some(crate::WbHover { photo, at, sample, white });
+}
+
 fn general_interaction(
     app: &mut LccApp,
     ui: &mut egui::Ui,
@@ -3922,6 +4232,10 @@ fn general_interaction(
             }
         } else if let Some(q) = resp.hover_pos() {
             wb_loupe(app, ui, q, img, canvas);
+            let n = map.norm(q);
+            wb_hover(app, n.x, n.y);
+        } else {
+            app.wb_hover = None;
         }
         return;
     }
@@ -4119,20 +4433,29 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 }
 
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
-/// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
+/// Fit or Fill → the zoom control's percentage at the clicked point and back to its Fit/Fill choice, a
+/// drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
+    // a double-click on the Library loupe's photo returns to the grid, as in Lightroom; its first click
+    // toggled the zoom, and this one toggles it back (below) before leaving, so the zoom is as it was
+    let to_grid = resp.double_clicked() && app.ui.view == crate::state::ViewMode::Detail && app.ui.module == crate::module::ModuleId::Library;
+    if resp.double_clicked() || resp.clicked() {
+        // from Fit or Fill the click zooms to the control's percentage, centred where it landed; from a
+        // percentage it goes back to the control's Fit/Fill choice
+        if matches!(app.ui.zoom, Zoom::Fit | Zoom::Fill)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
             let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
             let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
             app.ui.pan = (u, v);
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+        app.ui.zoom = app.ui.click_zoom_next();
         app.ui.zoom_anim = true;
-    } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
-        app.ui.zoom_anim = true;
+        if to_grid {
+            crate::menus::loupe_to_grid(app);
+            return;
+        }
     }
     if zoomed && resp.dragged() {
         pan_image(app, canvas, img, resp.drag_delta());
@@ -4141,8 +4464,51 @@ pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: R
 
 // ------------------------------------------------------------------------ crop
 
-fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
-    if guided_tool(app, ui, resp, map, frame, d, id) {
+/// A crop being drawn, once the drag has gone far enough to draw one.
+#[derive(Clone, Debug)]
+pub struct CropDrawing {
+    /// The crop there was, as shown.
+    start: lcc_geom::Rect,
+    angle: f64,
+    /// The view as the drawing started.
+    map: CanvasMap,
+    /// With a locked ratio: whether the box stands upright (it turns only past [`lcc_geom::DRAW_TURN_DELAY_DEG`]).
+    portrait: Option<bool>,
+}
+
+/// How far (screen points) an Alt + drag goes before it draws: less is a click.
+const CROP_DRAW_MIN: f32 = 6.0;
+
+/// Alt alone (not with Ctrl, which AltGr also holds, nor Cmd) makes a drag in the crop tool draw a new crop.
+fn draw_modifier(m: egui::Modifiers) -> bool {
+    m.alt && !m.ctrl && !m.command
+}
+
+/// A locked crop's corner being pulled, for [`lcc_geom::corner_portrait`].
+#[derive(Clone, Copy, Debug)]
+pub struct CornerTurn {
+    /// The box on screen as the drag started, in points.
+    size: (f64, f64),
+    /// Whether it stood upright then, and whether it does now.
+    start: bool,
+    portrait: bool,
+    /// The allowed area ends close past the box's short side ([`lcc_geom::corner_turn_at_edge`]).
+    at_edge: bool,
+}
+
+/// The crop tool on the photo: drawn, and (with `input`) acting on the pointer and the keys.
+#[allow(clippy::too_many_arguments)]
+fn crop_overlay(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    d: &DevelopSettings,
+    id: PhotoId,
+    input: bool,
+) {
+    if input && guided_tool(app, ui, resp, map, frame, d, id) {
         return;
     }
     if app.ui.tool == "straighten" {
@@ -4150,12 +4516,12 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // hold ⌘ and drag: draw a straighten line without leaving the crop tool
-    let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
+    let cmd_drag = input && resp.drag_started() && ui.input(|i| i.modifiers.command);
     if cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. })) {
         straighten_overlay(app, ui, resp, true, d.crop.geometry.angle);
         return;
     }
-    if resp.hovered() && ui.input(|i| i.modifiers.command) {
+    if input && resp.hovered() && ui.input(|i| i.modifiers.command) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
     // the crop as it will be: shrunk as the render shrinks it (lens corrections; perspective with
@@ -4211,6 +4577,9 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
         p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
     }
+    if !input {
+        return;
+    }
     // the keyboard: each handle (and the box itself) a stand-in Tab reaches and the arrows move
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
         return;
@@ -4222,7 +4591,7 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     };
     // a crop drag cut short (the tool closed before the release) leaves its gesture behind: with no
     // button held it is over
-    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. }))
+    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropDraw { .. }))
         && !resp.drag_stopped()
         && !ui.input(|i| i.pointer.any_down())
     {
@@ -4233,7 +4602,14 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     let pointer = resp.hover_pos().or_else(|| if rotating { ui.input(|i| i.pointer.latest_pos()) } else { None });
     // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
     let straightening = !rotating && ui.input(|i| i.modifiers.command);
-    if let Some(hq) = pointer.filter(|_| !straightening) {
+    // with Alt held a drag draws a new crop (not by touch). A button already down without it began another drag,
+    // which keeps its own pointer
+    let drawing = matches!(app.gesture, Some(Gesture::CropDraw { .. }))
+        || app.gesture.is_none() && ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches() && !i.pointer.any_down());
+    if drawing && pointer.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if let Some(hq) = pointer.filter(|_| !straightening && !drawing) {
         // a move or resize drag keeps its pointer wherever it goes, even past the box
         let held = match app.gesture {
             Some(Gesture::CropHandle { handle, .. }) => Some(usize::from(handle)),
@@ -4279,6 +4655,15 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     {
         let zone = crop_zone(&pts, q, inside(q));
         ui.data_mut(|m| m.insert_temp(zone_key, zone));
+        // (Alt counts as it is when the button goes down, whatever it does afterwards)
+        if ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches()) {
+            app.gesture = Some(Gesture::CropDraw { at: q, drawing: None });
+        }
+    }
+    if let Some(Gesture::CropDraw { at, drawing }) = app.gesture.clone() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        crop_draw(app, ui, resp, map, frame, id, at, drawing);
+        return;
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
@@ -4295,12 +4680,27 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // screen points per pixel of the photo: the box's width on screen over its width in pixels
         let native_w = Frame { crop: g, ..frame.clone() }.native_size().0 as f32;
         let k = pts[0].distance(pts[1]) / native_w.max(1e-3);
-        let pinned = Some(CropLayout::Pinned { centre: box_centre, k });
+        let still = app.ui.settings.crop_drag_moves == CropDragMoves::Box;
+        let pinned = (!still).then_some(CropLayout::Pinned { centre: box_centre, k });
         let zone = ui.data_mut(|m| m.remove_temp::<Option<usize>>(zone_key)).unwrap_or_else(|| crop_zone(&pts, q, inside(q)));
         let (gesture, layout) = match zone {
-            Some(8) => (Gesture::CropHandle { handle: 8, start, angle, map }, pinned),
+            Some(8) => (Gesture::CropHandle { handle: 8, start, angle, map, turn: None }, pinned),
             Some(h) => {
-                (Gesture::CropHandle { handle: u8::try_from(h.min(8)).unwrap_or(8), start, angle, map: map.clone() }, Some(CropLayout::Frozen(map)))
+                let handle = u8::try_from(h.min(8)).unwrap_or(8);
+                // a locked box that is not square may be turned by a corner
+                let size = (f64::from(pts[0].distance(pts[1])), f64::from(pts[0].distance(pts[3])));
+                let locked = app.session.develop_of(id).is_some_and(|d| d.crop.aspect.is_some());
+                let turn = lcc_geom::CropHandle::from_index(handle)
+                    .filter(|_| h < 4 && locked && (size.0 - size.1).abs() > 1e-3 * size.0.max(size.1))
+                    .map(|corner| {
+                        let (w, ht) = Frame { crop: g, ..frame.clone() }.native_size();
+                        let photo = (w / g.rect.width(), ht / g.rect.height());
+                        let extend = app.session.develop_of(id).is_some_and(|d| d.crop.extend);
+                        let upright = size.1 > size.0;
+                        let at_edge = lcc_geom::corner_turn_at_edge(g, corner, photo.0, photo.1, extend);
+                        CornerTurn { size, start: upright, portrait: upright, at_edge }
+                    });
+                (Gesture::CropHandle { handle, start, angle, map: map.clone(), turn }, (!still).then_some(CropLayout::Frozen(map)))
             }
             None => (Gesture::CropRotate { start_angle: angle, a0: (q - box_centre).angle() }, pinned),
         };
@@ -4311,20 +4711,31 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         && let Some(q) = resp.interact_pointer_pos()
     {
         match app.gesture.clone() {
-            Some(Gesture::CropHandle { handle, start, angle, map }) => {
+            Some(Gesture::CropHandle { handle, start, angle, map, mut turn }) => {
                 // The crop model decides what the drag does (anchor, aspect lock, image bounds): see
                 // `lcc_geom::drag_crop`; the UI only reports where the pointer started and is.
                 let n = to_straight(map.norm(q), angle, frame);
                 let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
-                // moving: the photo follows the pointer under the box, so the box moves the other way
-                // over the photo
-                let (orig, n) = if is_move_handle(usize::from(handle)) { (n, orig) } else { (orig, n) };
+                // moving: the box follows the pointer over a still photo, or (in Photo mode) the photo
+                // follows it under the box, so the box moves the other way over the photo
+                let swap = is_move_handle(usize::from(handle)) && app.ui.settings.crop_drag_moves == CropDragMoves::Photo;
+                let (orig, n) = if swap { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
-                let _ = app.run(
-                    "crop.drag",
-                    json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio}),
-                );
+                let mut params = json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio});
+                if let Some(t) = &mut turn {
+                    // the pulled corner, seen from the fixed one, in screen points (handles 1, 2 are the right
+                    // corners and 2, 3 the bottom ones)
+                    let out = |size: f64, moved: f64, len: f64, plus: bool| size + if plus { moved } else { -moved } * size / len;
+                    let x = out(t.size.0, n.x - orig.x, start.width(), matches!(handle, 1 | 2));
+                    let y = out(t.size.1, n.y - orig.y, start.height(), matches!(handle, 2 | 3));
+                    t.portrait = lcc_geom::corner_portrait(t.start, t.portrait, (x, y), t.size, t.at_edge);
+                    if let Some(p) = params.as_object_mut() {
+                        p.insert("portrait".into(), json!(t.portrait));
+                    }
+                    app.gesture = Some(Gesture::CropHandle { handle, start, angle, map, turn });
+                }
+                let _ = app.run("crop.drag", params);
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
                 let a = (q - box_centre).angle();
@@ -4346,6 +4757,59 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some(at) = readout_at {
         // the canvas (the loupe's own rect), not the photo: rotating happens in the margin around it
         angle_readout(ui, at, shown_angle, resp.rect);
+    }
+}
+
+/// An Alt + drag that started at `at`: the new crop follows the pointer once it is [`CROP_DRAW_MIN`] away, and the
+/// release ends it. A click, or a smaller drag, changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn crop_draw(
+    app: &mut LccApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    id: PhotoId,
+    at: Pos2,
+    mut drawing: Option<CropDrawing>,
+) {
+    if resp.dragged()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        if drawing.is_none() && q.distance(at) >= CROP_DRAW_MIN {
+            if let Err(e) =
+                app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null))
+            {
+                app.ui.status = e;
+                let _ = app.session.cancel_interaction();
+                app.gesture = None;
+                return;
+            }
+            let g = shown_crop(&app.session.develop_of(id).unwrap_or_default(), frame);
+            drawing = Some(CropDrawing { start: g.rect, angle: g.angle, map: map.clone(), portrait: None });
+            // the photo stays where it is while the box is drawn
+            app.crop_layout = (app.ui.settings.crop_drag_moves == CropDragMoves::Photo).then(|| CropLayout::Frozen(map.clone()));
+        }
+        if let Some(d) = &mut drawing {
+            let by = q - at;
+            let portrait = lcc_geom::draw_portrait(d.portrait, f64::from(by.x), f64::from(by.y));
+            d.portrait = Some(portrait);
+            let (from, to) = (to_straight(d.map.norm(at), d.angle, frame), to_straight(d.map.norm(q), d.angle, frame));
+            let r = d.start;
+            let _ = app.run(
+                "crop.drag",
+                json!({"handle": "new", "from": [from.x, from.y], "to": [to.x, to.y], "start": [r.x0, r.y0, r.x1, r.y1], "portrait": portrait}),
+            );
+        }
+        app.gesture = Some(Gesture::CropDraw { at, drawing: drawing.clone() });
+    }
+    // (a click ends without a drag)
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+        app.gesture = None;
+        app.crop_layout = None;
+        if drawing.is_some() {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
     }
 }
 
@@ -4458,7 +4922,12 @@ fn crop_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, handles: &[Po
         // the drag runs in the straightened crop frame, as a pointer drag from the handle would;
         // the arrows follow the screen
         let angle = d.crop.geometry.angle;
-        let to_q = at + vec2(dx as f32 * map.rect.width(), dy as f32 * map.rect.height());
+        // (a step is a share of the box's size; the still view's map spans the whole photo)
+        let size = match (app.ui.settings.crop_drag_moves, pts) {
+            (CropDragMoves::Box, &[a, b, _, c]) => vec2(a.distance(b), a.distance(c)),
+            _ => map.rect.size(),
+        };
+        let to_q = at + vec2(dx as f32 * size.x, dy as f32 * size.y);
         let (from, to) = (to_straight(map.norm(at), angle, frame), to_straight(map.norm(to_q), angle, frame));
         let started = app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null));
         if let Err(e) = started {
@@ -4906,12 +5375,12 @@ fn finish_brush_gesture(app: &mut LccApp, resp: &egui::Response, map: &CanvasMap
     let shift = resp.ctx.input(|i| i.modifiers.shift);
     let connect = shift && resp.clicked() && points.len() == 1;
     let params = brush_params(app, d, &points, &pressure, &erase, sent, connect, f64::from(map.per_long()));
-    let made = app.run("mask.brushStroke", params);
+    let made = app.run_reported(&resp.ctx, "mask.brushStroke", params);
     if sent > 0 {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(&resp.ctx, "develop.endInteraction", json!({}));
     }
     // the first stroke of a tool armed for a new mask made it: the brush paints on into it
-    if made.is_ok() && app.ui.mask_new.take().is_some() {
+    if made.is_some() && app.ui.mask_new.take().is_some() {
         app.ui.active_mask_component = Some(0);
     }
     if erase.last().copied().unwrap_or(app.ui.brush_erase) {
@@ -5206,9 +5675,7 @@ fn color_range_pick(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map:
     {
         let n = map.norm(q);
         let add = ui.input(|i| i.modifiers.shift);
-        if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
-            app.toast_error(ui.ctx(), e);
-        }
+        app.run_reported(ui.ctx(), "mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add}));
     }
 }
 
@@ -5237,6 +5704,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         pins.set_invisible();
     }
+    // the new look: thin crisp lines with a dark edge, square handles, round pins with the kind's icon
+    let dense = crate::look::active(ui.ctx());
     for m in &d.masks {
         let sel = Some(m.id) == active;
         // (its coordinates on the photo, or an old mask's on the corrected frame)
@@ -5258,21 +5727,33 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1))
                         })
                         .collect();
-                    p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
+                    if dense {
+                        let mut closed = pts;
+                        closed.extend(closed.first().copied());
+                        super::mask_look::guide(p, &closed, false, f32::from(stroke_a) / 255.0);
+                    } else {
+                        p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
+                    }
 
                     if sel {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
-                        p.add(egui::Shape::dashed_line(
-                            &radial_ring(map, *center, *rx, *ry, *angle, inner),
-                            Stroke::new(1.0, Color32::from_white_alpha(170)),
-                            4.0,
-                            3.0,
-                        ));
+                        let ring = radial_ring(map, *center, *rx, *ry, *angle, inner);
+                        if dense {
+                            let mut closed = ring;
+                            closed.extend(closed.first().copied());
+                            super::mask_look::guide(p, &closed, true, 0.9);
+                        } else {
+                            p.add(egui::Shape::dashed_line(&ring, Stroke::new(1.0, Color32::from_white_alpha(170)), 4.0, 3.0));
+                        }
                         let fq = radial_point(map, *center, *rx, *ry, *angle, inner, FEATHER_HANDLE_DEG);
-                        p.circle_filled(fq, 4.0, Color32::from_black_alpha(90));
-                        p.circle_stroke(fq, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        if dense {
+                            super::mask_look::handle(p, fq);
+                        } else {
+                            p.circle_filled(fq, 4.0, Color32::from_black_alpha(90));
+                            p.circle_stroke(fq, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        }
                         register(ui.ctx(), format!("maskHandle:{}:{ci}:6", m.id), Rect::from_center_size(fq, vec2(14.0, 14.0)));
                         grips.push((m.id, ci, 6, fq));
                         let l = frame_long_norm(map);
@@ -5281,7 +5762,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             let (s, co) = angle.to_radians().sin_cos();
                             let (x, y) = (rx * a_local.cos(), ry * a_local.sin());
                             let q = map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1));
-                            p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            if dense {
+                                super::mask_look::handle(p, q);
+                            } else {
+                                p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            }
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{}", m.id, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
                             grips.push((m.id, ci, i as u8 + 1, q));
                         }
@@ -5290,8 +5775,13 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         let rot_r = rx + 0.08;
                         let rot_q = map.screen(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
                         let h1_q = map.screen(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
-                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
-                        p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        if dense {
+                            super::mask_look::guide(p, &[h1_q, rot_q], false, 0.8);
+                            super::mask_look::handle(p, rot_q);
+                        } else {
+                            p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                            p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        }
                         register(ui.ctx(), format!("maskHandle:{}:{ci}:5", m.id), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
                         grips.push((m.id, ci, 5, rot_q));
                     }
@@ -5302,14 +5792,23 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                     let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
                     // start (full effect), the middle (50 %, with the pin) and the end (no effect)
                     let middle = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
-                    for (at, alpha) in [(*start, a1), (middle, a1.saturating_sub(70).max(80)), (*end, a2)] {
+                    for (n, (at, alpha)) in [(*start, a1), (middle, a1.saturating_sub(70).max(80)), (*end, a2)].into_iter().enumerate() {
                         for run in linear_guide(map, *start, *end, at) {
-                            p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                            if dense {
+                                // the middle line (half the effect) is dashed
+                                super::mask_look::guide(p, &run, n == 1, if n == 1 { 1.0 } else { f32::from(alpha.max(150)) / 255.0 });
+                            } else {
+                                p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                            }
                         }
                     }
                     if sel {
                         for (i, q) in [a, b].iter().enumerate() {
-                            p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            if dense {
+                                super::mask_look::handle(p, *q);
+                            } else {
+                                p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            }
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
                             grips.push((m.id, ci, i as u8 + 1, *q));
                         }
@@ -5324,7 +5823,12 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 && let Some(at) = component_pin(&c.shape)
             {
                 let q = map.screen(at);
-                pin(&pins, q, sel);
+                if dense {
+                    let icon = super::masking::kind_label(&c.shape).1;
+                    super::mask_look::pin(&pins, q, icon, sel, app.ui.mask_pin_hover == Some(m.id), None);
+                } else {
+                    pin(&pins, q, sel);
+                }
                 register(ui.ctx(), format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
                 grips.push((m.id, ci, 0, q));
             }
@@ -5338,6 +5842,15 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if app.ui.mask_pin_hover != pin_hover {
         app.ui.mask_pin_hover = pin_hover;
         ui.ctx().request_repaint();
+    }
+    // its name, in a tag by the pin
+    if dense
+        && pins.is_visible()
+        && let Some(hovered) = pin_hover
+        && let Some(m) = d.masks.iter().find(|m| m.id == hovered)
+        && let Some(g) = grips.iter().find(|g| g.0 == hovered && g.2 == 0)
+    {
+        super::mask_look::name_tag(p, g.3, &super::masking::mask_title(m));
     }
     // a right-click on a pin: the photo's menu is that mask's (`masking::photo_mask_menu`)
     if resp.secondary_clicked() {
@@ -5375,9 +5888,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((mid, ci)) = pin_press
         && Some(mid) != active
         && app.ui.tool != "brush"
-        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "path" | "lasso" | "colorRange" | "lumRange"))
+        && (app.ui.mask_new.is_some() || crate::panels::masking::pin_press_puts_away(&app.ui.tool))
     {
-        let _ = app.run("mask.select", json!({"id": mid}));
+        app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         app.ui.active_mask_component = Some(ci);
         crate::panels::masking::disarm(app);
     }
@@ -5404,7 +5917,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             let dy = -resp.drag_delta().y;
             if dy != 0.0 {
                 let n = map.norm(q - resp.drag_delta());
-                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
+                app.run_reported(ui.ctx(), "mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
             }
         }
         return;
@@ -5419,7 +5932,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some(q) = resp.interact_pointer_pos()
         {
             let n = map.norm(q);
-            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
+            if let Some(r) = app.run_reported(ui.ctx(), "mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
                 app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
             }
             app.ui.tool.clear();
@@ -5443,9 +5956,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some(q) = resp.interact_pointer_pos()
         {
             let n = map.norm(q);
-            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
+            app.run_reported(ui.ctx(), "mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target}));
             app.ui.tool.clear();
         }
         return;
@@ -5462,7 +5973,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             Ok(_) => {
                 app.ui.mask_new = None;
                 // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
-                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
+                app.ui.tool = if kind == crate::panels::masking::LUM_ARM { crate::panels::masking::LUM_PICK.into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
@@ -5481,7 +5992,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
+    if crate::panels::masking::lum_picking(app) && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -5516,7 +6027,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         {
             if let Some(mid) = other_pin_at(&grips, app.session.active_mask, q) {
                 app.ui.mask_new = None;
-                let _ = app.run("mask.select", json!({"id": mid}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
                 let has_object =
                     d.masks.iter().find(|m| m.id == mid).is_some_and(|m| m.components.iter().any(|c| matches!(c.shape, MaskShape::Object { .. })));
                 if !has_object {
@@ -5589,7 +6100,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some((mid, ci)) = pin_target(q)
         {
             if app.session.active_mask != Some(mid) {
-                let _ = app.run("mask.select", json!({"id": mid}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
             }
             app.brush_live = None;
             app.ui.active_mask_component = Some(ci);
@@ -5600,7 +6111,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 app.ui.tool.clear();
             }
             if resp.drag_started() && d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some() {
-                let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+                app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
                 if let Some(original_shape) = current_shape(app, mid, ci)
                     .or_else(|| d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| c.shape.clone()))
                 {
@@ -5615,7 +6126,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         let dn = Point::new(n.x - n0.x, n.y - n0.y);
                         let alt = ui.input(|i| i.modifiers.alt);
                         let new_shape = moved_shape(&original_shape, 0, dn, n, map, alt);
-                        let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
+                        app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
                     }
                 }
             }
@@ -5670,11 +6181,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
-                let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
+                app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Brush"}));
             }
             let params = brush_params(app, d, &points, &pressure, &erase, sent, false, long);
             let n = params.field("runs").as_array().map_or(1, Vec::len);
-            if app.run("mask.brushStroke", params).is_ok()
+            if app.run_reported(ui.ctx(), "mask.brushStroke", params).is_some()
                 && let Some(Gesture::Brush { sent, .. }) = &mut app.gesture
             {
                 *sent = n;
@@ -5754,7 +6265,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some(h) = resp.hover_pos().or_else(|| held.and_then(|_| ui.input(|i| i.pointer.latest_pos())))
         && let Some((mid, ci, handle)) = held.or_else(|| grab(h))
         && let Some(shape) = d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| &c.shape)
-        && !app.ui.mask_adjusting_until.is_some_and(|t| std::time::Instant::now() < t)
+        && !app.ui.mask_adjusting_until.is_some_and(|t| web_time::Instant::now() < t)
         && app.ui.mask_new.is_none()
     {
         let mmap = map.for_mask_id(d, Some(mid));
@@ -5777,7 +6288,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     let clicked_grip = resp.clicked().then(|| resp.interact_pointer_pos().and_then(hit)).flatten();
     if let Some((mid, ci, ..)) = clicked_grip {
         if Some(mid) != active {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
         app.ui.active_mask_component = Some(ci);
     }
@@ -5798,10 +6309,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).is_some()
         {
             if Some(mask) != active {
-                let _ = app.run("mask.select", json!({"id": mask}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mask}));
             }
             app.ui.active_mask_component = Some(comp);
-            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+            app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -5840,11 +6351,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         let dn = Point::new(n.x - n0.x, n.y - n0.y);
         let alt = ui.input(|i| i.modifiers.alt);
         let new_shape = moved_shape(&original_shape, handle, dn, n, map, alt);
-        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::MaskHandle { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -5894,7 +6405,7 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
         } else {
             json!({"kind": kind, "center": [n.x, n.y]})
         };
-        if app.run("mask.add", params).is_ok() {
+        if app.run_reported(ui.ctx(), "mask.add", params).is_some() {
             app.ui.mask_new = None;
             app.ui.active_mask_component = Some(0);
         }
@@ -5910,17 +6421,17 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
         } else {
             json!({"kind": kind, "center": [o.x, o.y], "rx": 0.005, "ry": 0.005})
         };
-        let _ = app.run("develop.beginInteraction", json!({"label": "Add Mask"}));
-        match app.run("mask.add", params) {
-            Ok(_) => {
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Add Mask"}));
+        match app.run_reported(ui.ctx(), "mask.add", params) {
+            Some(_) => {
                 if let Some(mid) = app.session.active_mask {
                     app.ui.mask_drawing = Some((mid, 0, o));
                 }
                 app.ui.mask_new = None;
                 app.ui.active_mask_component = Some(0);
             }
-            Err(_) => {
-                let _ = app.run("develop.endInteraction", json!({}));
+            None => {
+                app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
             }
         }
         return;
@@ -5938,11 +6449,11 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
             _ => None,
         };
         if let Some(shape) = shape {
-            let _ = app.run("mask.update", json!({"id": mid, "component": comp, "shape": shape}));
+            app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": comp, "shape": shape}));
         }
     }
     if resp.drag_stopped() && app.ui.mask_drawing.take().is_some() {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -6065,13 +6576,13 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let name = mask_handle_name(&mask_name, shape, handle);
         let keys = crate::canvas_keys::handle(ui, &format!("mask:{mid}:{ci}:{handle}"), &name, crate::canvas_keys::position_text(at.x, at.y), q);
         if keys.activated && app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
         let Some((dx, dy)) = keys.delta else { continue };
         if app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, map) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -6080,8 +6591,8 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let at = map.norm(q);
         let to = Point::new(at.x + dx, at.y + dy);
         let new_shape = moved_shape(&shape, handle, Point::new(dx, dy), to, &map, false);
-        let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -6112,14 +6623,15 @@ fn brush_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopS
         let r = crate::state::brush_core_points(app.ui.brush_set(app.ui.brush_erasing()).size);
         ui.painter().circle_stroke(q, r, Stroke::new(if down { 2.0 } else { 1.0 }, Color32::WHITE));
     }
+    let ctx = ui.ctx().clone();
     let paint = |app: &mut LccApp, points: &[Point]| {
         let erase = vec![app.ui.brush_erase; points.len()];
         let params = brush_params(app, d, points, &[], &erase, 0, false, long);
-        let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
-        let made = app.run("mask.brushStroke", params);
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(&ctx, "develop.beginInteraction", json!({"label": "Brush"}));
+        let made = app.run_reported(&ctx, "mask.brushStroke", params);
+        app.run_reported(&ctx, "develop.endInteraction", json!({}));
         // the first stroke of a tool armed for a new mask made it: the brush paints on into it
-        if made.is_ok() && app.ui.mask_new.take().is_some() {
+        if made.is_some() && app.ui.mask_new.take().is_some() {
             app.ui.active_mask_component = Some(0);
         }
     };
@@ -6285,12 +6797,26 @@ fn spot_at(d: &DevelopSettings, map: &CanvasMap, long: f64, h: Pos2) -> Option<u
 }
 
 fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
+    if crate::look::active(p.ctx()) {
+        super::mask_look::pin(p, c, crate::icons::Icon::Stamp, sel, false, None);
+        return;
+    }
     p.circle_filled(c, 6.0, if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_gray(200) });
     p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
 }
 
 /// A spot's pin; `tint` replaces its background (Remove Dust's spots).
 fn spot_pin(p: &egui::Painter, c: Pos2, sel: bool, mode: lcc_develop::SpotMode, tint: Option<Color32>) {
+    if crate::look::active(p.ctx()) {
+        let icon = match mode {
+            lcc_develop::SpotMode::Heal | lcc_develop::SpotMode::Flat => crate::icons::Icon::Bandage,
+            lcc_develop::SpotMode::Clone => crate::icons::Icon::Stamp,
+            lcc_develop::SpotMode::Remove | lcc_develop::SpotMode::Cable => crate::icons::Icon::Eraser,
+            lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate => crate::icons::Icon::Sparkle,
+        };
+        super::mask_look::pin(p, c, icon, sel, false, tint);
+        return;
+    }
     let pin_r = 9.0;
     let bg = tint.unwrap_or(if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_rgba_unmultiplied(35, 35, 38, 225) });
     p.circle_filled(c, pin_r, bg);
@@ -7472,7 +7998,7 @@ pub(crate) fn film_rescroll(old_off: f32, old_w: f32, new_w: f32, at: Option<usi
 /// The filmstrip's top edge: dragged up or down, it resizes the strip (and its thumbnails) within
 /// [`crate::state::FILM_HEIGHT`]; a double click puts it back. The height is kept with the UI
 /// settings (widget `filmstrip:resize`; `film:` ids are the photos).
-fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+pub(crate) fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) -> egui::Response {
     let edge = Rect::from_min_size(r.min - vec2(0.0, 2.0), vec2(r.width(), 7.0));
     let resp = ui.interact(edge, egui::Id::new("filmstrip-resize"), Sense::click_and_drag());
     // a screen reader names the edge after what it resizes
@@ -7492,6 +8018,7 @@ fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if resp.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT.default;
     }
+    resp
 }
 
 fn film_label(name: &str) -> String {
@@ -7503,6 +8030,10 @@ pub(crate) fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
 }
 
 fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    // the new look draws its own strip (`panels/film.rs`)
+    if crate::look::dense(ui).is_some() && !super::film::old_strip() {
+        return super::film::strip(app, ui, r);
+    }
     let t = Tokens::get(ui.ctx());
     // Settings ▸ Interface ▸ Filmstrip Background (`view.filmstripBackground`)
     let strip_bg = crate::theme::filmstrip_shade(ui.ctx()).color(t.canvas);
@@ -7576,7 +8107,11 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             }
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
             app.film_scroll = Some(vp.left());
+            app.film_queue.strip(app.renderer.frame());
             for (i, id) in ids.iter().enumerate() {
+                if Some(*id) == active {
+                    app.film_queue.active(i);
+                }
                 let cr = Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
                 let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), cr.size());
                 // centred when it, or a neighbour beside it, is (partly) off screen, as in Lightroom Classic: the
@@ -7587,6 +8122,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if !local.intersects(vp.expand2(vec2(cell_w * 4.0, 0.0))) {
                     continue;
                 }
+                app.film_queue.cell(i, *id, local.intersects(vp));
                 // in the Map module photos are dragged from the strip onto the map to geotag them
                 let map = app.ui.module == crate::module::ModuleId::Map;
                 // in a regular album, or in a folder of the Folders panel shown on its own, they are dragged along
@@ -7602,8 +8138,15 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     Sense::click()
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
+                app.popup_shield.photo(&resp);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
-                super::grid::request_thumb(app, *id, thumb_px, 8);
+                // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
+                if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
+                    super::grid::request_thumb(app, *id, thumb_px, 8);
+                }
+                if let Some(photo) = app.session.catalog.photo(*id).cloned() {
+                    super::grid::show_tiny_first(app, ui.ctx(), &photo);
+                }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
@@ -7653,7 +8196,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     register(ui.ctx(), format!("filmmarks:{}", id.0), bar);
                     super::grid::paint_badges(p, &t, bar, ph, false, app.session.catalog.is_vignetting_reference(ph.id), ph.meta.gps.is_some());
                 }
-                let thumb = app.renderer.thumb(*id);
+                // (a failure shows as one, not as the tiny copy of an earlier thumbnail)
+                let thumb = if failed { None } else { app.renderer.thumb_or_tiny(*id) };
                 // the picture: a click outside it (on the frame) selects this photo alone
                 let mut picture = img_area;
                 if thumb.is_none() {
@@ -7709,6 +8253,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                         }
                     }
                 }
+                // the original is missing: a badge saying so, and where the photo was last seen
+                crate::auto_locate::badge(app, ui, *id, picture);
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
                     let compare = app.ui.view == crate::state::ViewMode::Compare;
@@ -7724,7 +8270,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     } else {
                         // on the picture: the active photo changes, the set stays; on the frame: this photo alone
                         let on_picture = resp.interact_pointer_pos().is_none_or(|at| picture.contains(at));
-                        app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
+                        app.run(
+                            "library.select",
+                            json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture || app.session.selection.active == Some(*id))}),
+                        )
                     };
                     if compare && let Err(e) = r {
                         app.toast_error(ui.ctx(), e);
@@ -7743,6 +8292,16 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted)
                 super::compare::activate_on_right_click(app, &resp, *id);
                 crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+            }
+            // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
+            // and below them have no click handler, so a stray click there keeps a culling selection
+            let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
+            if after.width() > 0.5 {
+                let resp = ui.interact(after, egui::Id::new("film-after-last"), Sense::click());
+                app.popup_shield.photo(&resp);
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+                }
             }
         },
     );
@@ -8280,11 +8839,12 @@ mod tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(42),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,
@@ -8292,16 +8852,20 @@ mod tests {
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
+                in_memory: None,
             },
             origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
             info: Default::default(),
             display_fit: None,
             hdr_texels: None,
             superseded: None,
+            latest_max_edge: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
             settings: Default::default(),
             request: lcc_pipeline::RenderRequest {
                 max_w: 100,
@@ -8348,6 +8912,27 @@ mod wheel_zoom_tests {
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Point, 40.0, m)]), 0.0);
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::CTRL)]), 0.0);
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Line, f32::NAN, m)]), 0.0);
+    }
+
+    #[test]
+    fn zoomed_about_keeps_the_point_under_the_pointer() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        let native = [4000, 3000];
+        let img = fit_rect(area, 4.0 / 3.0, Zoom::Fit, native, 1.0, (0.5, 0.5));
+        let anchor = pos2(100.0, 75.0);
+        let (zoom, pan) = zoomed_about(area, img, native, 1.0, Zoom::Fit, 5.0, egui::Vec2::ZERO, anchor);
+        assert_eq!(zoom, Zoom::Percent(50.0));
+        let after = fit_rect(area, 4.0 / 3.0, zoom, native, 1.0, pan);
+        let at = |r: Rect| (anchor - r.min) / r.size();
+        assert!((at(after) - at(img)).length() < 1e-3, "{:?} {:?}", at(after), at(img));
+        // back past the Fit
+        let (zoom, pan) = zoomed_about(area, after, native, 1.0, zoom, 0.01, egui::Vec2::ZERO, anchor);
+        assert_eq!((zoom, pan), (Zoom::Fit, (0.5, 0.5)));
+        // a scroll alone pans and keeps the zoom
+        let (zoom, pan) = zoomed_about(area, after, native, 1.0, Zoom::Percent(50.0), 1.0, vec2(-40.0, 0.0), anchor);
+        let moved = fit_rect(area, 4.0 / 3.0, zoom, native, 1.0, pan);
+        assert_eq!(zoom, Zoom::Percent(50.0));
+        assert!((moved.min.x - after.min.x + 40.0).abs() < 1e-2);
     }
 
     #[test]

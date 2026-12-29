@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::background::{Background, Candidate, Planned, WatchSpec};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
-use crate::permissions::{Permissions, Request, refused_root};
+use crate::permissions::{Group, Permissions, Request, refused_root};
 use crate::runtime::{Limits, LogLine, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
 use crate::signature::{Signature, Signer};
@@ -23,7 +23,13 @@ use crate::{Error, Result};
 
 const MAX_LOG: usize = 500;
 const MAX_PLUGINS: usize = 256;
-const MAX_BATCH: usize = 10_000;
+/// Most bytes `plugins.json` may have.
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// Most entries of the plug-ins folder that are looked at (the `.wasm` files among them are then limited to [`MAX_PLUGINS`]).
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+/// The most files, photos or selected ids one plug-in call is given. A caller with more says so (or refuses): the
+/// manager only cuts.
+pub const MAX_BATCH: usize = 10_000;
 const MAX_PREPARE_MESSAGE: usize = 4096;
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 
@@ -46,7 +52,11 @@ pub struct Installed {
     seen_secrets: Arc<Mutex<Vec<String>>>,
     path: Option<PathBuf>,
     pin: Pin,
-    check_updates: bool,
+    /// The user turned automatic updates on for it (off by default).
+    auto_update: bool,
+    /// The version the user went back from ([`Manager::rollback`]): never installed by the automatic
+    /// pass again (a later one can be).
+    declined: Option<String>,
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
@@ -94,7 +104,8 @@ impl Installed {
             grant: self.grant.clone(),
             denied: self.denied.clone(),
             signer: self.pin.stored(),
-            check_updates: self.check_updates,
+            auto_update: self.auto_update,
+            declined: self.declined.clone(),
             last_check: self.last_check.clone(),
             order: self.order,
             background: self.background(),
@@ -165,12 +176,29 @@ impl Installed {
         }
     }
 
-    /// Its update check as `plugin.list` gives it: whether the user turned it on, whether it can
-    /// have one (or why not), and the last result: the version offered, with the declared
-    /// permission groups it adds and the host features `features` lacks.
+    /// Whether automatic updates are on for it.
+    pub fn auto_update(&self) -> bool {
+        self.auto_update
+    }
+
+    /// The version the user went back from: the automatic pass never installs it again.
+    pub fn declined(&self) -> Option<&str> {
+        self.declined.as_deref()
+    }
+
+    /// The update its feed last offered, when it has a feed and the check was of the version
+    /// installed now.
+    pub fn feed_offer(&self) -> Option<&Offer> {
+        self.update_feed().ok()?;
+        self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version)?.offer.as_ref()
+    }
+
+    /// Its feed's last check as `plugin.list` gives it: whether it has a feed (or why not), and the
+    /// last result: the version offered, with the declared permission groups it adds and the host
+    /// features `features` lacks.
     pub fn updates_info(&self, features: &[String]) -> Value {
         let feed = self.update_feed();
-        let mut v = json!({"check": self.check_updates, "available": feed.is_ok(), "reason": feed.err()});
+        let mut v = json!({"auto": self.auto_update, "available": feed.is_ok(), "reason": feed.err()});
         let current = self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version);
         if let Some(c) = current {
             v["checkedAt"] = json!(c.at);
@@ -211,18 +239,37 @@ impl Installed {
         self.grant.with_chosen(&chosen).intersect(&requested).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
     }
 
+    /// Drops the trusted certificates and host keys of hosts that are no longer granted or chosen
+    /// ([`Permissions::without_unreachable`]), so a host chosen again is decided again. Whether
+    /// anything went, and so the grant needs saving.
+    fn forget_unreachable_trust(&mut self) -> bool {
+        let kept = self.grant.without_unreachable(&self.chosen());
+        let forgot = kept != self.grant;
+        self.grant = kept;
+        forgot
+    }
+
     /// Where `r` stands: allowed, denied (on a date), refused (a folder that can't be granted)
     /// or never asked.
     pub fn state(&self, r: &Request) -> RequestState {
         if let Some((_, why)) = self.refused.iter().find(|(p, _)| r.group == crate::Group::Fs && r.value.as_deref() == Some(p)) {
             RequestState::Refused(why.clone())
-        } else if self.effective().holds(r) {
+        } else if self.effective().holds(r) && self.write_allowed(r) {
             RequestState::Allowed
         } else if let Some(d) = self.denied.iter().find(|d| d.request == *r) {
             RequestState::Denied(d.on.clone())
         } else {
             RequestState::Never
         }
+    }
+
+    /// Whether a folder `r` that is held is held as asked: a root the manifest wants writable (an
+    /// update can turn a read-only one into that) only counts with its `write` granted. True for
+    /// every other request.
+    fn write_allowed(&self, r: &Request) -> bool {
+        let (crate::Group::Fs, Some(path)) = (r.group, r.value.as_deref()) else { return true };
+        let asked = self.requested().fs.iter().any(|f| f.path == path && f.write);
+        !asked || self.effective().fs.iter().any(|f| f.path == path && f.write)
     }
 
     /// Each request of the manifest with its state, as `plugin.list` gives them.
@@ -235,6 +282,12 @@ impl Installed {
                 let mut v = json!({"group": r.group, "value": r.value});
                 if r.group == crate::Group::Fs {
                     v["write"] = json!(requested.fs.iter().any(|f| Some(&f.path) == r.value.as_ref() && f.write));
+                    v["exists"] = json!(r.value.as_deref().is_none_or(crate::permissions::root_exists));
+                    // a folder granted for reading stays readable while the write an update added isn't
+                    // allowed: the request isn't `allowed`, yet the read is there to see and take back
+                    if !self.write_allowed(&r) && self.effective().holds(&r) {
+                        v["readHeld"] = json!(true);
+                    }
                 }
                 match self.state(&r) {
                     RequestState::Allowed => v["state"] = json!("allowed"),
@@ -304,6 +357,9 @@ impl Installed {
                 _ => continue,
             };
             row["setting"] = json!(f.key);
+            if let (crate::FieldKind::Folder { .. }, Some(path)) = (&f.kind, row["value"].as_str()) {
+                row["exists"] = json!(crate::permissions::root_exists(path));
+            }
             match self.refused.iter().find(|(p, _)| f.kind != crate::FieldKind::Host && Some(p.as_str()) == row["value"].as_str()) {
                 Some((_, why)) => {
                     row["state"] = json!("refused");
@@ -400,6 +456,26 @@ struct State {
     plugins: BTreeMap<String, Entry>,
 }
 
+/// The grants kept in `dir/plugins.json` of at most `max` bytes, and whether the file could be used: no file is a first run
+/// (usable); one that doesn't parse, is larger than `max`, or is not a plain file is not read, is said so in the log and
+/// is never written over.
+fn load_state(dir: &Path, max: u64) -> (State, bool) {
+    match lcc_readcap::read(&dir.join("plugins.json"), max) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(state) => (state, true),
+            Err(e) => {
+                log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
+                (State::default(), false)
+            }
+        },
+        Err(lcc_readcap::ReadError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => (State::default(), true),
+        Err(e) => {
+            log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
+            (State::default(), false)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     enabled: bool,
@@ -409,9 +485,13 @@ struct Entry {
     /// The pinned author key in standard base64 ([`Pin`]); none: unsigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signer: Option<String>,
-    /// The user turned its update check on.
-    #[serde(default, rename = "checkUpdates", skip_serializing_if = "std::ops::Not::not")]
-    check_updates: bool,
+    /// The user turned automatic updates on for it (off by default). The `checkUpdates` flag older
+    /// versions saved is read as an unknown field and dropped.
+    #[serde(default, rename = "autoUpdate", skip_serializing_if = "std::ops::Not::not")]
+    auto_update: bool,
+    /// The version the user went back from: the automatic pass leaves it alone ([`Installed::declined`]).
+    #[serde(default, rename = "declinedVersion", skip_serializing_if = "Option::is_none")]
+    declined: Option<String>,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Installed::order`]).
@@ -508,10 +588,14 @@ pub enum SignerAnswer {
 
 /// What `current` (`None`: not installed) becomes when a file signed as `file` installs over it,
 /// or why that needs the user's yes. `trusted`: a file the user had installed (a rollback).
-fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &SignerAnswer, trusted: bool) -> Result<Pin> {
+/// `by_user`: the install is the user's own (their file pick or click): a signed file over an
+/// unsigned plug-in is then pinned without asking, since they chose it; from a command it needs
+/// the user's yes to that signer ([`SignerAnswer::Signer`]), as a changed signer does.
+fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &SignerAnswer, trusted: bool, by_user: bool) -> Result<Pin> {
     let signer = file.signer();
     let current = match current {
-        None | Some(Pin::None) => return Ok(Pin::of(file)),
+        None => return Ok(Pin::of(file)),
+        Some(Pin::None) if signer.is_none() || by_user || trusted => return Ok(Pin::of(file)),
         Some(Pin::Key(k)) if signer == Some(*k) => return Ok(Pin::Key(*k)),
         Some(c) => c,
     };
@@ -523,6 +607,7 @@ fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &Sign
     }
     let was = match current {
         Pin::Key(k) => format!("was installed signed by {}", k.fingerprint()),
+        Pin::None => "was installed unsigned".to_string(),
         _ => "has a pinned signer in plugins.json that can't be read".to_string(),
     };
     Err(signer_error(name, &was, file))
@@ -541,6 +626,27 @@ fn answered(file: &Signature, answer: &SignerAnswer) -> Option<Pin> {
         (Signature::None, SignerAnswer::Unsigned) => Some(Pin::None),
         _ => None,
     }
+}
+
+/// Clears every `folder` and `host` setting of `fields` in `settings`: the folders and hosts the
+/// user chose for code that is gone. The lines say what was cleared, or why it couldn't be.
+fn clear_chosen(settings: &Mutex<SettingsStore>, fields: &[Field]) -> Vec<String> {
+    let mut s = settings.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lines = Vec::new();
+    for group in [Group::Fs, Group::Network] {
+        for key in s.chosen_keys(fields, group, None) {
+            match s.set(&key, None) {
+                Ok(()) => lines.push(format!("setting {key}: choice cleared, this version's code is different; choose it again in its settings")),
+                Err(e) => lines.push(format!("setting {key}: its choice couldn't be cleared ({e})")),
+            }
+        }
+    }
+    if !lines.is_empty()
+        && let Err(e) = s.save()
+    {
+        lines.push(format!("settings: {e}"));
+    }
+    lines
 }
 
 /// Why a file signed as `file` needs the user's yes: plug-in `name` `was` (how it was signed).
@@ -903,6 +1009,23 @@ fn pin_error(pin: &Pin, file: &Signature) -> String {
     }
 }
 
+/// Plug-in `id`'s data under `dir` (in memory without one), and a log note when its file isn't
+/// there: a plug-in starts empty then, and nothing is written until it saves something.
+fn open_store(dir: Option<&Path>, id: &str) -> Result<(NamespaceStore, Option<String>)> {
+    let Some(d) = dir else { return Ok((NamespaceStore::in_memory(), None)) };
+    let path = d.join("data").join(format!("{id}.json"));
+    let note = matches!(path.try_exists(), Ok(false)).then(|| format!("no data file yet ({}): starting with empty data", path.display()));
+    Ok((NamespaceStore::open(path)?, note))
+}
+
+/// Why a call of `id` finds nothing loaded: its module file is missing, or it isn't installed.
+fn not_loaded_error(failed: &[Failed], id: &str) -> Error {
+    match failed.iter().find(|f| f.id == id && f.file_missing()) {
+        Some(f) => Error::Failed(format!("{id:?} can't run: its module file {} is missing", f.file)),
+        None => Error::NotFound(id.into()),
+    }
+}
+
 /// A module in the plug-in folder that didn't load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -919,6 +1042,12 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// The plug-in has an entry in `plugins.json` but its module file is gone ([`Failed::file`] is
+    /// where it would be): nothing is loaded, and its grant is kept.
+    pub fn file_missing(&self) -> bool {
+        !self.id.is_empty() && self.path.is_none()
+    }
+
     /// A failure that isn't a module in the folder (the folder itself couldn't be opened).
     pub fn new(file: String, error: String) -> Failed {
         Failed { file, error, missing: Vec::new(), id: String::new(), path: None }
@@ -993,29 +1122,19 @@ impl Manager {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", dir.display()));
         std::fs::create_dir_all(dir).map_err(io)?;
         // unreadable: never written over by the pins set below, so the grants in it aren't lost
-        let mut readable = true;
-        let state: State = match std::fs::read(dir.join("plugins.json")) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
-                readable = false;
-                State::default()
-            }),
-            Err(e) => {
-                readable = e.kind() == std::io::ErrorKind::NotFound;
-                State::default()
-            }
-        };
+        let (state, readable) = load_state(dir, MAX_STATE_BYTES);
         let mut pinned_now = false;
         // run folders a program still used when the app last quit
         #[cfg(not(target_arch = "wasm32"))]
         crate::programs::sweep_old_runs(&crate::programs::runs_root(), crate::programs::STALE_RUN_AGE);
         let mut m = Manager { dir: Some(dir.to_path_buf()), ..Manager::default() };
         m.set_features(features);
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map_err(io)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm")))
-            .collect();
+        let listing = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES).map_err(io)?;
+        if listing.truncated {
+            log::warn!("{} holds more than {MAX_FOLDER_ENTRIES} entries; the rest are not looked at for plug-ins", dir.display());
+        }
+        let mut files: Vec<PathBuf> =
+            listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
         files.sort();
         m.skipped = files.split_off(files.len().min(MAX_PLUGINS));
         // the first module (by file name) with an id is the one that loads
@@ -1067,7 +1186,8 @@ impl Manager {
             // not in plugins.json (copied in by hand): disabled, nothing granted
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
-            let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
+            let (auto_update, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.auto_update, e.last_check.clone()));
+            let declined = state.plugins.get(&id).and_then(|e| e.declined.clone());
             // (0: installed before the order was kept, so before every plug-in that has one)
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
@@ -1077,6 +1197,7 @@ impl Manager {
             }
             let (settings, damaged) = m.open_settings(&id);
             log.extend(damaged.into_iter().map(LogLine::host));
+            log.extend(p.manifest().advice.iter().cloned().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
             let mut installed = Installed {
                 plugin: Arc::new(p),
@@ -1092,7 +1213,8 @@ impl Manager {
                 seen_secrets: Arc::default(),
                 path: Some(f),
                 pin,
-                check_updates,
+                auto_update,
+                declined,
                 last_check,
                 order,
                 data_gone: Arc::new(AtomicBool::new(false)),
@@ -1105,6 +1227,29 @@ impl Manager {
             }
             m.plugins.insert(id, installed);
         }
+        // an entry whose module file is gone: listed with its grant kept, never loaded
+        let known: std::collections::BTreeSet<String> =
+            m.plugins.keys().cloned().chain(m.failed.iter().map(|f| f.id.clone())).chain(m.kept.keys().cloned()).collect();
+        for id in state.plugins.keys().filter(|id| !known.contains(*id)) {
+            // an id that can't name a module file (hand-edited plugins.json) is never turned into a path
+            if !crate::manifest::valid_id(id) {
+                m.keep(&state, id);
+                log::warn!("plugins.json: an entry with the id {id:?} is kept as it is: it can't name a module file");
+                continue;
+            }
+            let file = dir.join(format!("{id}.wasm"));
+            // missing only when the folder says so: a file past the most it loads exists, and one that
+            // can't be looked at (no access) is not known to be gone
+            if !matches!(file.try_exists(), Ok(false)) || !m.skipped.is_empty() {
+                m.keep(&state, id);
+                continue;
+            }
+            m.keep(&state, id);
+            let granted = state.plugins.get(id).map(|e| e.grant.requests().iter().map(Request::describe).collect::<Vec<_>>()).unwrap_or_default();
+            let granted = if granted.is_empty() { "nothing granted".to_string() } else { format!("granted: {}", granted.join(", ")) };
+            let error = format!("its module file {} is missing ({granted}); put the file back, or remove the plug-in", file.display());
+            m.failed.push(Failed { file: file.display().to_string(), error, missing: Vec::new(), id: id.clone(), path: None });
+        }
         if pinned_now
             && readable
             && let Err(e) = m.save_over(&state)
@@ -1112,6 +1257,78 @@ impl Manager {
             log::warn!("plug-ins: the signers pinned at start-up couldn't be saved to plugins.json: {e}");
         }
         Ok(m)
+    }
+
+    /// A catalog was restored: every plug-in's values for `library`'s photos numbered `from` and up are moved aside under
+    /// `tag`, since those numbers will be given to other photos. → how many photos' values moved, and what couldn't be
+    /// done. ([`Manager::bring_back_photo_data`].)
+    pub fn set_aside_photo_data(&mut self, library: &str, from: u64, tag: &str) -> (usize, Vec<String>) {
+        self.each_data_store(|store| store.set_aside(library, from, tag))
+    }
+
+    /// The restore under `tag` was undone: what it moved aside is `library`'s again.
+    pub fn bring_back_photo_data(&mut self, library: &str, tag: &str) -> (usize, Vec<String>) {
+        self.each_data_store(|store| store.bring_back(library, tag))
+    }
+
+    /// Change and save the data of every plug-in, loaded or not.
+    fn each_data_store(&mut self, change: impl Fn(&mut NamespaceStore) -> usize) -> (usize, Vec<String>) {
+        /// The most entries of the data folder looked at.
+        const MAX_DATA_FILES: usize = 4_096;
+        let (mut moved, mut failed) = (0, Vec::new());
+        let mut done: std::collections::BTreeSet<String> = Default::default();
+        for (id, p) in &mut self.plugins {
+            if p.busy.is_some() {
+                failed.push(format!("{id} is running, so its values were not changed"));
+                done.insert(format!("{id}.json"));
+            } else if let Some(store) = p.store.as_mut() {
+                done.insert(format!("{id}.json"));
+                moved += change(store);
+                if let Err(e) = store.save() {
+                    failed.push(format!("{id}: {e}"));
+                }
+            }
+        }
+        let Some(data) = self.dir.as_ref().map(|d| d.join("data")) else { return (moved, failed) };
+        let entries = match std::fs::read_dir(&data) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (moved, failed),
+            Err(e) => {
+                failed.push(format!("{}: {e}", data.display()));
+                return (moved, failed);
+            }
+        };
+        for (n, entry) in entries.enumerate() {
+            if n >= MAX_DATA_FILES {
+                failed.push(format!("{}: too many files to look through", data.display()));
+                break;
+            }
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    failed.push(format!("{}: {e}", data.display()));
+                    continue;
+                }
+            };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let is_data = name.strip_suffix(".json").is_some_and(crate::manifest::valid_id);
+            if !is_data || done.contains(&name) {
+                continue;
+            }
+            let saved = NamespaceStore::open(path).and_then(|mut store| {
+                moved += change(&mut store);
+                store.save()
+            });
+            if let Err(e) = saved {
+                failed.push(format!("{name}: {e}"));
+            }
+        }
+        (moved, failed)
+    }
+
+    /// What plug-in `id` was granted, for a module that isn't loaded (its entry is kept).
+    pub fn kept_grant(&self, id: &str) -> Option<&Permissions> {
+        self.kept.get(id).map(|e| &e.grant)
     }
 
     /// Plug-in `id`'s settings: from its file, or in memory without a folder. A damaged file gives
@@ -1329,7 +1546,7 @@ impl Manager {
         }
         // before anything is written: a file not signed by the pinned key needs the user's yes
         let old_pin = self.pin(&id);
-        let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback)?;
+        let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback, by_user)?;
         let pin_line = match (&old_pin, &pin) {
             (_, Pin::Key(k)) if old_pin.as_ref().and_then(Pin::signer) == Some(*k) => None,
             (None | Some(Pin::None), Pin::Key(k)) => Some(format!("signed by {}: pinned as its signer", k.fingerprint())),
@@ -1343,16 +1560,26 @@ impl Manager {
         };
         // a module that stopped loading keeps its grant for the version that replaces it
         let mut previous = self.plugins.get(&id).map(|i| i.grant.clone()).or_else(|| self.kept.get(&id).map(|e| e.grant.clone())).unwrap_or_default();
-        // programs were allowed for the code the user saw: different code from a command keeps
-        // none (a module that stopped loading counts as different)
+        // every grant was given for the code the user saw: different code from a command (a
+        // module that stopped loading counts as different) starts with none of them, and the user
+        // allows again what it asks for in the Plug-in Manager
         let same_code = self.plugins.get(&id).is_some_and(|i| i.plugin.digest() == plugin.digest());
         let mut dropped = Vec::new();
+        let forget_chosen = !by_user && !same_code && !rollback;
         if !by_user && !same_code {
-            let declared = &plugin.manifest().permissions.programs;
-            dropped = std::mem::take(&mut previous.programs)
+            let asked = &plugin.manifest().permissions;
+            let had = std::mem::take(&mut previous);
+            dropped = had
+                .requests()
                 .into_iter()
-                .filter(|p| declared.iter().any(|d| d.id == p.id))
-                .map(|p| format!("{}: this version's code is different, so it may no longer start it; allow it again in the Plug-in Manager", p.name))
+                .filter(|r| asked.asks_for(r))
+                .map(|r| match (r.group, r.value.as_deref()) {
+                    (Group::Programs, Some(id)) => {
+                        let name = had.program(id).map_or(id, |p| p.name.as_str());
+                        format!("{name}: this version's code is different, so it may no longer start it; allow it again in the Plug-in Manager")
+                    }
+                    _ => format!("{r}: this version's code is different, so what you allowed is not kept; allow it again in the Plug-in Manager"),
+                })
                 .collect();
         }
         // a grant from a command never adds to what the plug-in had: a fresh install starts with
@@ -1371,14 +1598,19 @@ impl Manager {
             .or_else(|| self.kept.get(&id).map(|e| e.order))
             .filter(|o| *o > 0)
             .unwrap_or_else(|| self.next_order());
-        // the update check stays as the user set it; its last result only for the same version
-        let (check_updates, last_check) = self
+        // automatic updates stay as the user set them; the last check's result only for the same version
+        let (auto_update, last_check) = self
             .plugins
             .get(&id)
-            .map(|i| (i.check_updates, i.last_check.clone()))
-            .or_else(|| self.kept.get(&id).map(|e| (e.check_updates, e.last_check.clone())))
+            .map(|i| (i.auto_update, i.last_check.clone()))
+            .or_else(|| self.kept.get(&id).map(|e| (e.auto_update, e.last_check.clone())))
             .unwrap_or_default();
         let last_check = last_check.filter(|c| c.version == new);
+        // the version a rollback leaves is the one the user declined; any other install keeps what was recorded
+        let declined = match (rollback, self.plugins.get(&id).map(|i| i.plugin.manifest().version.clone())) {
+            (true, Some(left)) => Some(left),
+            _ => self.plugins.get(&id).map(|i| i.declined.clone()).or_else(|| self.kept.get(&id).map(|e| e.declined.clone())).flatten(),
+        };
         let grant = grant.unwrap_or_else(|| previous.clone()).intersect(&plugin.manifest().permissions);
         // a granted program whose entry the update widened is no longer allowed: say why
         let widened: Vec<String> = plugin
@@ -1480,6 +1712,11 @@ impl Manager {
         if let Err(e) = pruned {
             log.push_back(LogLine::host(format!("settings: {e}")));
         }
+        // a folder or host the user chose is a grant too: not for different code from a command
+        // (a rollback's settings come back after this, see `rollback_as`)
+        if forget_chosen {
+            log.extend(clear_chosen(&settings, &plugin.manifest().settings).into_iter().map(LogLine::host));
+        }
         let mut installed = Installed {
             plugin: Arc::new(plugin),
             enabled: true,
@@ -1494,7 +1731,8 @@ impl Manager {
             seen_secrets,
             path,
             pin,
-            check_updates,
+            auto_update,
+            declined,
             last_check,
             order,
             data_gone: Arc::new(AtomicBool::new(false)),
@@ -1516,7 +1754,8 @@ impl Manager {
                 let unknown = &i.plugin.manifest().unknown_fields;
                 let unknown = (!unknown.is_empty()).then(|| format!("unknown manifest fields: {}", unknown.join(", ")));
                 let ignored = i.plugin.manifest().dropped.iter().map(|d| format!("manifest value dropped: {d}")).collect::<Vec<_>>();
-                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored) {
+                let advice = i.plugin.manifest().advice.clone();
+                for line in pin_line.into_iter().chain(dropped).chain(widened).chain(unknown).chain(ignored).chain(advice) {
                     i.push_log(line);
                 }
                 &*i
@@ -1624,6 +1863,10 @@ impl Manager {
                 }
             }
         }
+        // the folders and hosts chosen for the version that went are no grant to this one, from a command
+        if !by_user && let Some(p) = self.plugins.get(id) {
+            lines.extend(clear_chosen(&p.settings, &p.plugin.manifest().settings));
+        }
         self.previous.remove(id);
         if let Err(e) = discard_previous(&dir, id) {
             lines.push(format!("the version gone back to couldn't be removed from previous/: {e}"));
@@ -1711,6 +1954,7 @@ impl Manager {
             }
         }
         self.failed.remove(at);
+        crate::background::bump();
         Ok(())
     }
 
@@ -1735,23 +1979,18 @@ impl Manager {
         self.fetcher.clone()
     }
 
-    /// Turns plug-in `id`'s update check on or off (off by default). Only a plug-in that can have
-    /// one ([`Installed::update_feed`]) can have it turned on.
-    pub fn set_update_check(&mut self, id: &str, on: bool) -> Result<()> {
+    /// Turns plug-in `id`'s automatic updates on or off (off by default).
+    pub fn set_auto_update(&mut self, id: &str, on: bool) -> Result<()> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
-        if on && let Err(why) = p.update_feed() {
-            return Err(Error::Update(format!("{} gets no update checks: {why}", p.plugin.manifest().name)));
-        }
-        if p.check_updates != on {
-            p.check_updates = on;
-            p.push_log(if on { "update check turned on".into() } else { "update check turned off".into() });
+        if p.auto_update != on {
+            p.auto_update = on;
+            p.push_log(if on { "automatic updates turned on".into() } else { "automatic updates turned off".into() });
         }
         self.save()
     }
 
-    /// The update checks to run: plug-in `id` whatever its setting and the age of its last
-    /// check (an error when it can't have one), or, with no `id`, every plug-in whose check the
-    /// user turned on; with `due_at` (now, in seconds since 1970) only those whose last check is
+    /// The update checks to run: plug-in `id` whatever the age of its last check (an error when
+    /// it can't have one), or, with no `id`, every plug-in that has a feed; with `due_at` (now, in seconds since 1970) only those whose last check is
     /// a day old or more (or from another version, or from the future).
     pub fn update_checks(&self, id: Option<&str>, due_at: Option<i64>) -> Result<Vec<UpdateCheck>> {
         let check = |p: &Installed, url: &str| UpdateCheck {
@@ -1768,7 +2007,7 @@ impl Manager {
             (None, _) | (_, None) => true,
             (Some(now), Some(c)) => c.version != p.plugin.manifest().version || c.at > now || now.saturating_sub(c.at) >= CHECK_INTERVAL_SECS,
         };
-        Ok(self.plugins.values().filter(|p| p.check_updates && due(p)).filter_map(|p| p.update_feed().ok().map(|url| check(p, url))).collect())
+        Ok(self.plugins.values().filter(|p| due(p)).filter_map(|p| p.update_feed().ok().map(|url| check(p, url))).collect())
     }
 
     /// Keeps the result of `check` made at `at` (seconds since 1970): the feed as fetched, or why
@@ -1780,12 +2019,16 @@ impl Manager {
         }
         let mut lines = Vec::new();
         let result = fetched.and_then(|feed| crate::updates::read_feed(&feed, &check.id, &check.version, &mut lines));
+        // a check that couldn't be made (no network, a feed that is down or unreadable) learned nothing: the update an
+        // earlier check of this version found stays on offer, with the error beside it. Only a feed that was read and
+        // no longer offers one takes it away.
+        let earlier = p.last_check.as_ref().filter(|c| c.version == check.version).and_then(|c| c.offer.clone());
         let (offer, error) = match result {
             Ok(offer) => (offer, None),
-            Err(e) => (None, Some(e)),
+            Err(e) => (earlier, Some(e)),
         };
         lines.extend(error.as_ref().map(|e| format!("update check failed: {e}")));
-        lines.extend(offer.as_ref().map(|o| format!("update check: version {} is available", o.version)));
+        lines.extend(offer.as_ref().filter(|_| error.is_none()).map(|o| format!("update check: version {} is available", o.version)));
         // a clean check leaves a record too; a feed entry that was ignored already has its own line
         if error.is_none() && offer.is_none() && lines.is_empty() {
             lines.push(format!("update check: up to date (version {})", check.version));
@@ -1823,6 +2066,13 @@ impl Manager {
     /// `accept_undeclared`, one whose manifest asks for permission groups the feed didn't declare
     /// ([`Error::Undeclared`]).
     pub fn install_update(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool) -> Result<&Installed> {
+        self.install_update_as(id, bytes, accept_undeclared, by_user, false)
+    }
+
+    /// [`Manager::install_update`], and with `auto` (the automatic pass) refused, installing
+    /// nothing, when the file asks for any permission, host, folder or program the installed
+    /// version doesn't: that update waits for the user.
+    pub fn install_update_as(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool, auto: bool) -> Result<&Installed> {
         use sha2::{Digest, Sha256};
         let offer = self.update_offer(id)?;
         let fail = |why: String| Err(Error::Update(why));
@@ -1846,6 +2096,17 @@ impl Manager {
             return fail(format!("the downloaded file's signature doesn't hold up: {why}"));
         }
         let installed = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if auto {
+            if let Some(why) = &installed.busy {
+                return Err(Error::Busy(id.into(), why.clone()));
+            }
+            if installed.declined.as_deref() == Some(offer.version.as_str()) {
+                return fail(format!(
+                    "you went back from version {}, so it isn't installed automatically; install it by hand to take it",
+                    offer.version
+                ));
+            }
+        }
         if !installed.pin.matches(&seen.signature) || seen.signature.signer().is_none() {
             return fail(match seen.signature.signer() {
                 Some(s) => {
@@ -1855,6 +2116,9 @@ impl Manager {
             });
         }
         let had = &installed.plugin.manifest().permissions;
+        if auto && let Some(more) = seen.manifest.permissions.more_than(had) {
+            return fail(format!("version {} asks for more than the installed version does ({more})", seen.manifest.version));
+        }
         let requests: Vec<Request> = seen.manifest.permissions.requests().into_iter().filter(|r| !had.holds(r)).collect();
         let mut groups: Vec<String> = requests
             .iter()
@@ -1937,7 +2201,7 @@ impl Manager {
         if !p.plugin.manifest().permissions.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.denied.retain(|d| d.request != *r);
         p.denied.push(Denial { request: r.clone(), on: on.to_string() });
         p.share_effective();
@@ -1960,7 +2224,7 @@ impl Manager {
                 s.save()?;
             }
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.share_effective();
         p.push_log(format!("revoked {r}"));
         let e = p.effective();
@@ -2021,9 +2285,14 @@ impl Manager {
         let refused = self.refused_roots(&p.requested());
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
         p.push_log(line);
-        Ok(p.effective())
+        let effective = p.effective();
+        if forgot {
+            self.save()?;
+        }
+        Ok(effective)
     }
 
     /// Notes a secret value of plug-in `id` that the user typed in its Settings, so its log hides
@@ -2065,6 +2334,11 @@ impl Manager {
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
         self.plugins.get(id)
+    }
+
+    /// Whether `id` is installed in some way: running, disabled, or with a module that is missing or didn't load.
+    pub fn knows(&self, id: &str) -> bool {
+        self.plugins.contains_key(id) || self.kept.contains_key(id) || self.failed.iter().any(|f| f.id == id)
     }
 
     /// Installed plug-ins, by id.
@@ -2122,7 +2396,7 @@ impl Manager {
         let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
-        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let Some(p) = self.plugins.get_mut(id) else { return Err(not_loaded_error(&self.failed, id)) };
         if !p.enabled {
             return Err(Error::Disabled(id.into()));
         }
@@ -2130,10 +2404,11 @@ impl Manager {
             return Err(Error::Busy(id.into(), why.clone()));
         }
         if p.store.is_none() {
-            p.store = Some(match &dir {
-                Some(d) => NamespaceStore::open(d.join("data").join(format!("{id}.json")))?,
-                None => NamespaceStore::in_memory(),
-            });
+            let (store, note) = open_store(dir.as_deref(), id)?;
+            p.store = Some(store);
+            if let Some(note) = note {
+                p.push_log(note);
+            }
         }
         if let Some(store) = p.store.as_mut() {
             scope(store, &library);
@@ -2317,10 +2592,13 @@ impl Manager {
         p.store = Some(store);
         p.busy = None;
         // the watches and timers it started or stopped are kept for the next start
-        if background_changed && let Err(e) = self.save() {
-            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
-        }
+        let unsaved = if background_changed { self.save().err() } else { None };
         let Some(p) = self.plugins.get_mut(&id) else { return Err(Error::NotFound(id)) };
+        if let Some(e) = unsaved {
+            // the call already answered that they started: the plug-in's log, not only the app's, says they won't resume
+            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
+            p.push_log(format!("its watches and timers couldn't be saved to plugins.json ({e}): they stop when the app quits"));
+        }
         let Some(outcome) = outcome else {
             saved?;
             return Err(Error::Failed("cancelled".into()));
@@ -2533,7 +2811,7 @@ impl Manager {
         host: &mut dyn HostApi,
         needs: Option<&mut Vec<Request>>,
     ) -> Result<Prepared> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?.clone();
         if !decl.prepare {
             return Ok(Prepared::Dialog { fields: decl.dialog, error: None });
@@ -2616,7 +2894,7 @@ impl Manager {
         source: &Value,
         host: &mut dyn HostApi,
     ) -> Result<Begun> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?;
         let declared = decl.dialog.clone();
         let job = decl.job.then(|| decl.label.clone());
@@ -2715,7 +2993,11 @@ impl Manager {
         let refused = self.refused_roots(&requested);
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
+        if forgot {
+            self.save()?;
+        }
         Ok(values)
     }
 
@@ -2765,10 +3047,11 @@ impl Manager {
             return Err(Error::Busy(id.into(), why.clone()));
         }
         if p.store.is_none() {
-            p.store = Some(match &dir {
-                Some(d) => NamespaceStore::open(d.join("data").join(format!("{id}.json")))?,
-                None => NamespaceStore::in_memory(),
-            });
+            let (store, note) = open_store(dir.as_deref(), id)?;
+            p.store = Some(store);
+            if let Some(note) = note {
+                p.push_log(note);
+            }
         }
         if let Some(store) = p.store.as_mut() {
             scope(store, &library);
@@ -3009,16 +3292,69 @@ pub fn duplicate_error(first: &str) -> String {
 
 /// Reads a module file: a regular file within the size limit (refused before it is read).
 pub fn read_module(path: &Path, limits: &Limits) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let meta = std::fs::metadata(path).map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Io(format!("{} is not a file", path.display())));
+    // (a FIFO or a device named `.wasm` is not opened, and a file that grew past the limit is refused, not cut)
+    lcc_readcap::read(path, limits.max_module_bytes as u64).map_err(|e| match e {
+        lcc_readcap::ReadError::NotAFile => Error::Io(format!("{} is not a file", path.display())),
+        lcc_readcap::ReadError::TooLarge(n) => Error::Module(format!("{} is {} bytes (limit {})", path.display(), n, limits.max_module_bytes)),
+        lcc_readcap::ReadError::Io(e) => Error::Io(format!("{}: {e}", path.display())),
+    })
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_state_file_is_usable_at_its_cap_and_not_past_it_and_missing_is_a_first_run() {
+        let dir = lcc_testkit::TempDir::new("lc-plugins-state");
+        let file = dir.join("plugins.json");
+        assert!(load_state(&dir, 20).1, "no file is a first run");
+        let padded = |len: usize| {
+            let mut text = String::from("{\"plugins\":{}}");
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        };
+        for (len, usable) in [(19, true), (20, true), (21, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(load_state(&dir, 20).1, usable, "{len} bytes under a cap of 20");
+        }
+        std::fs::write(&file, "not json").unwrap();
+        assert!(!load_state(&dir, 20).1, "a file that does not parse is never written over");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!load_state(&dir, 20).1, "a folder in its place");
     }
-    if meta.len() > limits.max_module_bytes as u64 {
-        return Err(Error::Module(format!("{} is {} bytes (limit {})", path.display(), meta.len(), limits.max_module_bytes)));
+
+    #[test]
+    fn a_fifo_for_the_state_file_is_not_opened_and_is_not_usable() {
+        let dir = lcc_testkit::TempDir::new("lc-plugins-state-fifo");
+        if !lcc_testkit::make_fifo(&dir.join("plugins.json")) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(!lcc_testkit::within(10, move || load_state(&d, 1000).1).expect("a FIFO must not be opened"));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(io)?.take(limits.max_module_bytes as u64 + 1).read_to_end(&mut bytes).map_err(io)?;
-    Ok(bytes)
+}
+
+#[cfg(test)]
+mod photo_data_tests {
+    use super::*;
+
+    /// The data of a plug-in that isn't loaded is changed in its file; what can't be read is said, and the rest go on.
+    #[test]
+    fn the_data_of_every_plug_in_is_set_aside_loaded_or_not() {
+        let dir = lcc_testkit::TempDir::new("lcc-plugin-aside");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/a.json"), r#"{"format":2,"libraries":{"L":{"5":{"k":1}}}}"#).unwrap();
+        std::fs::write(dir.join("data/b.json"), "not json").unwrap();
+        std::fs::write(dir.join("data/notes.txt"), "left alone").unwrap();
+        let mut m = Manager::open(dir.path()).unwrap();
+        let (moved, failed) = m.set_aside_photo_data("L", 5, "t");
+        assert_eq!(moved, 1);
+        assert!(failed.len() == 1 && failed[0].starts_with("b.json"), "{failed:?}");
+        assert!(std::fs::read_to_string(dir.join("data/a.json")).unwrap().contains("L before-restore t"));
+        assert_eq!(m.bring_back_photo_data("L", "t").0, 1);
+        assert!(!std::fs::read_to_string(dir.join("data/a.json")).unwrap().contains("before-restore"));
+    }
 }

@@ -59,6 +59,16 @@ pub enum WindowRead {
 }
 
 impl WindowRead {
+    /// Whether the file states an image area smaller than the sensor, or states one that can't be read: a frame that
+    /// may not be the camera's normal image area. A file that states nothing is taken as whole.
+    pub fn may_be_a_smaller_area(self) -> bool {
+        match self {
+            WindowRead::Window(w) | WindowRead::DoesNotMatchTheActiveArea(w) => !w.is_full(),
+            WindowRead::Unparsed => true,
+            WindowRead::NotStated => false,
+        }
+    }
+
     /// The window, when the file states one that is the active area's.
     pub fn window(self) -> Option<SensorWindow> {
         match self {
@@ -99,6 +109,22 @@ pub fn sensor_window(bytes: &[u8], active: [usize; 2]) -> Option<SensorWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_stated_part_or_an_unreadable_statement_may_be_a_smaller_area() {
+        let full = SensorWindow { sensor: [8288, 5520], origin: [0, 0], size: [8288, 5520] };
+        let part = SensorWindow { sensor: [8288, 5520], origin: [1440, 960], size: [5408, 3600] };
+        for (read, smaller) in [
+            (WindowRead::NotStated, false),
+            (WindowRead::Window(full), false),
+            (WindowRead::Window(part), true),
+            (WindowRead::DoesNotMatchTheActiveArea(full), false),
+            (WindowRead::DoesNotMatchTheActiveArea(part), true),
+            (WindowRead::Unparsed, true),
+        ] {
+            assert_eq!(read.may_be_a_smaller_area(), smaller, "{read:?}");
+        }
+    }
 
     #[test]
     fn windows_know_whether_they_are_whole_or_inside() {

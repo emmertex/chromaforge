@@ -494,7 +494,7 @@ impl AppStore {
 /// under the library's name).
 fn backup_roots(dir: &Path) -> Vec<PathBuf> {
     #[allow(unused_mut)]
-    let mut roots = vec![dir.join("Backups"), dir.join("backups")];
+    let mut roots: Vec<PathBuf> = lcc_catalog::library_files::backup_root_names().map(|name| dir.join(name)).collect();
     // (the catalog's backup settings exist natively only; the web build has no folders to read)
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -517,6 +517,16 @@ fn unix_secs() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// `settings` with its camera profile id moved through `remap` (old id to new id, [`Session::library_profile_remap_since`]): `None`
+/// when it names none of the ids the store renamed. The one place that moves a profile id, for the photos of a library and for
+/// a record put back from an older copy.
+pub(crate) fn moved_profile(settings: &lcc_develop::DevelopSettings, remap: &BTreeMap<String, String>) -> Option<lcc_develop::DevelopSettings> {
+    let to = remap.get(&settings.profile.id)?;
+    let mut d = settings.clone();
+    d.profile.id = to.clone();
+    Some(d)
+}
+
 /// `a` and `b` name the same folder.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -533,11 +543,11 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// A file of at most `max` bytes (`None` when missing).
 fn read_capped(path: &Path, max: u64) -> std::result::Result<Option<Vec<u8>>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.is_file() => Err(format!("{}: not a regular file", path.display())),
-        Ok(m) if m.len() > max => Err(format!("{}: {} bytes is too large", path.display(), m.len())),
-        Ok(_) => std::fs::read(path).map(Some).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    use lcc_readcap::ReadError;
+    // (an old install's files are read as they are: a link in their place is not one of them)
+    match lcc_readcap::read_no_follow(path, max) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -1521,6 +1531,9 @@ impl Session {
                 r.skipped = true;
             } else if !crate::library::is_library(dir) {
                 r.problems.push(format!("{} is not a catalog folder", dir.display()));
+            } else if crate::library::restore_unfinished(dir) {
+                // (a half restored library's presets are two libraries' mixed: merged once, they would stay in the store)
+                r.problems.push(format!("{} is a library whose restore did not finish, so it was not merged", dir.display()));
             } else {
                 match read_library(dir) {
                     Ok(theirs) => {
@@ -1740,13 +1753,29 @@ impl Session {
         )
     }
 
+    /// The record of the merge of the open library into the shared store, when the library uses the store.
+    fn library_merge(&self) -> Option<Merged> {
+        let dir = self.library.as_ref().filter(|_| self.uses_app_store()).map(|l| l.dir.clone())?;
+        self.app_store.as_ref().and_then(|s| s.merged.iter().find(|m| same_path(Path::new(&m.library), &dir)).cloned())
+    }
+
+    /// The profile ids that the shared store renamed when the open library was merged into it, old id to new id, for a record
+    /// that was copied at `copied` or later (ISO 8601) and is put back now ([`moved_profile`]; the photos of the library were
+    /// moved once, by [`Session::apply_store_remap`]). `None`: the library keeps its own store, the merge renamed none, or
+    /// **the library was merged at `copied` or before it**. The store gives an id away only because it has a profile of its own
+    /// under it, so a record copied after the merge that names the old id means the store's profile, and moving it would
+    /// change how the photo looks. `None` too when a time cannot be read: the record is put back as it was.
+    pub(crate) fn library_profile_remap_since(&self, copied: &str) -> Option<BTreeMap<String, String>> {
+        let m = self.library_merge()?;
+        let after = lcc_catalog::dates::instant(&m.at)? > lcc_catalog::dates::instant(copied)?;
+        (after && !m.remap.is_empty()).then_some(m.remap)
+    }
+
     /// The open library's photos that name a profile id the store changed when it was merged move to
     /// the new id (once; not an undo step, saved with the library).
     pub(crate) fn apply_store_remap(&mut self) {
         let Some(dir) = self.library.as_ref().filter(|_| self.uses_app_store()).map(|l| l.dir.clone()) else { return };
-        let Some(m) = self.app_store.as_ref().and_then(|s| s.merged.iter().find(|m| same_path(Path::new(&m.library), &dir)).cloned()) else {
-            return;
-        };
+        let Some(m) = self.library_merge() else { return };
         if m.remapped || m.remap.is_empty() {
             return;
         }
@@ -1754,9 +1783,7 @@ impl Session {
             .catalog
             .photos()
             .filter_map(|p| {
-                let to = m.remap.get(&p.develop.profile.id)?;
-                let mut d = (*p.develop).clone();
-                d.profile.id = to.clone();
+                let d = moved_profile(&p.develop, &m.remap)?;
                 Some(lcc_catalog::Op::SetDevelop {
                     id: p.id,
                     settings: std::sync::Arc::new(d),
@@ -2028,7 +2055,7 @@ mod tests {
         (m, r)
     }
 
-    /// What merging by name does, rule by rule (the sentence in docs/whats-new/2026-12-12-old-print-templates-merge-by-name.md).
+    /// What merging by name does, rule by rule.
     #[test]
     fn print_templates_merge_by_name_rules_are_pinned() {
         use serde_json::json;

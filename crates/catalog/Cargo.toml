@@ -8,16 +8,22 @@ description = "Library: photos, albums, ratings/flags, search/filter/sort, op-lo
 [lints]
 workspace = true
 
+[features]
+# fault points for tests of other crates (a torn batch, a panic in an apply); never in a build of the app
+test-support = []
+
 [dependencies]
 lcc-brand = { workspace = true }
 lcc-camdb = { workspace = true }
 lcc-develop = { workspace = true }
 lcc-raw = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-geo = { workspace = true }
 lcc-sysmem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = { workspace = true }
 thiserror = { workspace = true }
 crc32fast = { workspace = true }
 log = { workspace = true }
@@ -29,6 +35,9 @@ unicode-normalization = { workspace = true }
 # catalog storage v4 (pure Rust, MIT OR Apache-2.0); the web app keeps the JSON snapshot
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 redb = { workspace = true }
+# a backup's manifest checksums every file it holds, and a library's lineage has random ids
+sha2 = { workspace = true }
+getrandom = { workspace = true }
 
 # a replaced file keeps its extended attributes (Finder tags, POSIX ACLs on Linux; issue #1638 entry 10)
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]

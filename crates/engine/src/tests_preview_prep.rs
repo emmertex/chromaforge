@@ -158,7 +158,7 @@ fn the_background_build_waits_for_the_photo_on_screen_and_gives_way() {
     assert!(bg.background && bg.running());
     std::thread::sleep(std::time::Duration::from_millis(600));
     assert_eq!(bg.done.load(Ordering::Relaxed), 0, "nothing built while the photo on screen is being made");
-    let row = s.activity.list().into_iter().find(|t| t.label == "Preparing photos in the background").expect("its row");
+    let row = s.activity.list().into_iter().find(|t| t.label == "Building previews in the background").expect("its row");
     assert!(row.cancellable, "{row:?}");
     // a second background build is refused; one that is asked for replaces it
     assert!(s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "background": true})).is_err());
@@ -171,7 +171,7 @@ fn the_background_build_waits_for_the_photo_on_screen_and_gives_way() {
     // its row's ✕ stops it: the same flag
     s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 400, "background": true})).unwrap();
     let bg = s.preview_build.clone().unwrap();
-    let row = s.activity.list().into_iter().find(|t| t.label == "Preparing photos in the background").expect("its row");
+    let row = s.activity.list().into_iter().find(|t| t.label == "Building previews in the background").expect("its row");
     assert!(s.activity.cancel(row.id).is_ok(), "the row can be stopped");
     assert!(bg.cancel.load(Ordering::Relaxed));
     assert!(wait_done(&bg));
@@ -418,7 +418,7 @@ fn the_background_build_pauses_while_an_export_runs() {
     let b = s.preview_build.clone().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert_eq!(b.done.load(Ordering::Relaxed), 0, "nothing prepared while the export runs");
-    let row = s.activity.list().into_iter().find(|t| t.label == "Preparing photos in the background").expect("its row");
+    let row = s.activity.list().into_iter().find(|t| t.label == "Building previews in the background").expect("its row");
     assert_eq!(row.detail, "Paused while exporting");
     drop(export);
     assert_eq!(s.activity.user_work(), None);

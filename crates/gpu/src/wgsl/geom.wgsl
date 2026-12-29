@@ -1,5 +1,5 @@
-// Geometry (`lcc_pipeline::geometry::Frame::sample`): orientation, and the single bilinear
-// resample through the crop/straighten/flip affine or the full lens + perspective warp.
+// Geometry (`lcc_pipeline::geometry::Frame::sample`): orientation, and the single resample (bilinear, or from process V15 the
+// clamped Catmull-Rom of `sample_kind`) through the crop/straighten/flip affine or the full lens + perspective warp.
 // Bindings: src (rgb), dst (rgb), coverage (the warp's framing bits), field (the flat-field EV grid).
 
 fn src_px(w: u32, h: u32, x: i32, y: i32) -> vec3<f32> {
@@ -26,6 +26,52 @@ fn bilinear(w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
     let top = a + (b - a) * tx;
     let bot = c + (d - c) * tx;
     return top + (bot - top) * ty;
+}
+
+// `lcc_raster::sample::catmull_rom_taps`: the four Catmull-Rom weights at phase t (taps one before to two after the pixel
+// the sample is past).
+fn catmull_rom_taps(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>((-t3 + 2.0 * t2 - t) * 0.5, (3.0 * t3 - 5.0 * t2 + 2.0) * 0.5, (-3.0 * t3 + 4.0 * t2 + t) * 0.5, (t3 - t2) * 0.5);
+}
+
+// `Rgb32f::sample_catmull_rom_clamped` (process V15): the Catmull-Rom sample, held to the range of the 2 x 2 pixels that
+// bracket it, channel by channel. Pixel centres at +0.5, clamped edges.
+fn catmull_rom_clamped(w: u32, h: u32, x: f32, y: f32) -> vec3<f32> {
+    let fx = x - 0.5;
+    let fy = y - 0.5;
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let wx = catmull_rom_taps(fx - x0);
+    let wy = catmull_rom_taps(fy - y0);
+    let ix = i32(x0);
+    let iy = i32(y0);
+    var acc = vec3<f32>(0.0);
+    var lo = vec3<f32>(3.4e38);
+    var hi = vec3<f32>(-3.4e38);
+    for (var j = 0; j < 4; j = j + 1) {
+        var line = vec3<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            let p = src_px(w, h, ix - 1 + i, iy - 1 + j);
+            line = line + p * wx[i];
+            if (i == 1 || i == 2) && (j == 1 || j == 2) {
+                lo = min(lo, p);
+                hi = max(hi, p);
+            }
+        }
+        acc = acc + line * wy[j];
+    }
+    return clamp(acc, lo, hi);
+}
+
+// The sample of a frame's filter (`lcc_pipeline::geometry::WarpFilter`): 0 bilinear (processes up to V14), 1 clamped
+// Catmull-Rom (V15).
+fn sample_kind(w: u32, h: u32, x: f32, y: f32, kind: u32) -> vec3<f32> {
+    if (kind == 1u) {
+        return catmull_rom_clamped(w, h, x, y);
+    }
+    return bilinear(w, h, x, y);
 }
 
 fn put(i: u32, v: vec3<f32>) {
@@ -65,7 +111,7 @@ fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
     let py = f32(g.y) + 0.5;
     let x = pf(4u) * px + pf(6u) * py + pf(8u);
     let y = pf(5u) * px + pf(7u) * py + pf(9u);
-    put(g.y * w + g.x, bilinear(pu(0u), pu(1u), x, y));
+    put(g.y * w + g.x, sample_kind(pu(0u), pu(1u), x, y, pu(10u)));
 }
 
 // --- the lens / perspective warp (`lcc_pipeline::optics::Warp`), in oriented-source px.
@@ -204,12 +250,12 @@ fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
         put(g.y * w + g.x, vec3<f32>(BLANK_R, BLANK_G, BLANK_B));
         return;
     }
-    var v = bilinear(bw, bh, s.x * sx, s.y * sy);
+    var v = sample_kind(bw, bh, s.x * sx, s.y * sy, pu(WP_KIND));
     if (pu(WP_PER_CHANNEL) != 0u) {
         let qr = corrected_to_source(c, 0u);
-        v.x = bilinear(bw, bh, qr.x * sx, qr.y * sy).x;
+        v.x = sample_kind(bw, bh, qr.x * sx, qr.y * sy, pu(WP_KIND)).x;
         let qb = corrected_to_source(c, 2u);
-        v.z = bilinear(bw, bh, qb.x * sx, qb.y * sy).z;
+        v.z = sample_kind(bw, bh, qb.x * sx, qb.y * sy, pu(WP_KIND)).z;
     }
     if (pu(WP_GAIN) != 0u) {
         v = v * warp_gain(s);

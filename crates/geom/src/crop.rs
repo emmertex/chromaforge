@@ -128,6 +128,46 @@ impl CropGeometry {
         crop_fit_angle(w, h, self.angle, aspect)
     }
 
+    /// Whether this is the largest centred crop of its own shape at its angle: an uncropped photo,
+    /// or one only fitted to a ratio or an angle.
+    pub fn is_largest(&self, w: f64, h: f64) -> bool {
+        let r = self.rect_px(w, h);
+        let aspect = Some(r.width() / r.height()).filter(|a| a.is_finite() && *a > 0.0);
+        let largest = crop_fit_angle(w, h, self.angle, aspect).rect;
+        [(self.rect.x0, largest.x0), (self.rect.y0, largest.y0), (self.rect.x1, largest.x1), (self.rect.y1, largest.y1)]
+            .iter()
+            .all(|(a, b)| (a - b).abs() < 1e-9)
+    }
+
+    /// This crop made `cw × ch` pixels about its own centre: the X key and a new aspect ratio. Where
+    /// that reaches past the rotated image it is moved, as little as it takes, and shrunk (keeping
+    /// its shape) only when no place would hold it. An uncropped photo ([`Self::is_largest`]) takes
+    /// the largest crop of the new shape.
+    pub fn reshaped(&self, cw: f64, ch: f64, w: f64, h: f64) -> CropGeometry {
+        let aspect = Some(cw / ch).filter(|a| a.is_finite() && *a > 0.0);
+        if aspect.is_none() || !(cw > 0.0 && ch > 0.0) || self.is_largest(w, h) {
+            return crop_fit_angle(w, h, self.angle, aspect);
+        }
+        // never below the smallest crop the drag tool makes
+        let up = (MIN_CROP_FRACTION * w.min(h) / cw.min(ch)).max(1.0);
+        let s = up * (max_inscribed_scale(w, h, self.angle, cw * up, ch * up)).min(1.0);
+        let (cw, ch) = (cw * s, ch * s);
+        // in the image's own frame the crop's centre has to stay half its bounding box from each edge
+        let mid = Point::new(w / 2.0, h / 2.0);
+        let centre = self.rect_px(w, h).center();
+        let at = Affine::rotate_about(-self.angle.to_radians(), mid).apply(centre);
+        let (sin, cos) = self.angle.to_radians().abs().sin_cos();
+        let (ex, ey) = ((cw * cos + ch * sin) / 2.0, (cw * sin + ch * cos) / 2.0);
+        let held = Point::new(at.x.max(ex).min((w - ex).max(ex)), at.y.max(ey).min((h - ey).max(ey)));
+        // (kept exactly where it was when nothing has to move: no rounding drift)
+        let centre = if (held.x - at.x).abs() < 1e-9 && (held.y - at.y).abs() < 1e-9 {
+            centre
+        } else {
+            Affine::rotate_about(self.angle.to_radians(), mid).apply(held)
+        };
+        CropGeometry { rect: Rect::from_center(centre, cw, ch).scale(1.0 / w, 1.0 / h), angle: self.angle }
+    }
+
     /// This crop turned to `angle_deg` on a `w × h` image: kept as it is when it still fits inside
     /// the rotated image, else shrunk about its own centre, keeping its aspect, until it fits
     /// (Lightroom's "Constrain to image"). Every way of setting the angle goes through here (the
@@ -141,10 +181,7 @@ impl CropGeometry {
         let r = self.rect_px(w, h);
         // a degenerate rect has no aspect to keep: fall back to the image's own
         let aspect = Some(r.width() / r.height()).filter(|a| a.is_finite() && *a > 0.0);
-        let largest = crop_fit_angle(w, h, self.angle, aspect).rect;
-        let is_largest = [(self.rect.x0, largest.x0), (self.rect.y0, largest.y0), (self.rect.x1, largest.x1), (self.rect.y1, largest.y1)]
-            .iter()
-            .all(|(a, b)| (a - b).abs() < 1e-9);
+        let is_largest = self.is_largest(w, h);
         let cand = CropGeometry { rect: self.rect, angle: angle_deg };
         if !is_largest && cand.is_within_image(w, h) {
             return cand;

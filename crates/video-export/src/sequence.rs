@@ -179,6 +179,7 @@ impl SequenceWriter {
             width: self.width,
             height: self.height,
             has_audio,
+            audio_note: None,
         })
     }
 }

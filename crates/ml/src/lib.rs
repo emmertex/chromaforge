@@ -57,4 +57,6 @@ pub use store::{Hit, Record, Store, StoreError, cosine, fingerprint, l2_normaliz
 pub use tokenizer::{EncodedText, Tokenizer, TokenizerError};
 
 #[cfg(test)]
+mod hostile_read_tests;
+#[cfg(test)]
 mod tests;

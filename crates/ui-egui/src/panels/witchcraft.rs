@@ -15,6 +15,17 @@ const LOG_WHEELS: [(&str, &str); 4] =
 
 pub(crate) fn primaries(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let log_view = app.ui.primaries_tab == "log";
+    // the new look: Color and Log are the tabs of the card that holds the wheels and their sliders
+    if crate::look::active(ui.ctx()) {
+        let tabs = [("Color", "color"), ("color wheels|Log", "log")];
+        let picked =
+            super::edit::look_rows::tabbed_card(ui, "primariesWheels", &tabs, usize::from(log_view), |ui| primaries_body(app, ui, d, log_view));
+        if let Some(i) = picked {
+            app.ui.primaries_tab = if i == 1 { "log".into() } else { "color".into() };
+        }
+        ui.add_space(crate::look::style_of(ui).grid.step);
+        return;
+    }
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 2 }, 3, 2)).show(ui, |ui| {
         ui.horizontal(|ui| {
             let active = usize::from(log_view);
@@ -23,6 +34,12 @@ pub(crate) fn primaries(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings
             }
         });
     });
+    primaries_body(app, ui, d, log_view);
+    ui.add_space(8.0);
+}
+
+/// The four wheels of the shown set with their master sliders (and the Log set's range boundaries).
+fn primaries_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, log_view: bool) {
     let wheels: &[(&str, &str)] = if log_view { &LOG_WHEELS } else { &COLOR_WHEELS };
     let w = ui.available_width();
     let rad = 44.0;
@@ -43,7 +60,6 @@ pub(crate) fn primaries(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings
         control_as(app, ui, d, "primaries.low", true, Some("Low Range"));
         control_as(app, ui, d, "primaries.high", true, Some("High Range"));
     }
-    ui.add_space(8.0);
 }
 
 fn wheel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, prefix: &str, label: &str, c: Pos2, rad: f32) {
@@ -126,9 +142,21 @@ fn wheel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, prefix: &str,
 }
 
 pub(crate) fn hsl_curves(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    let t = Tokens::get(ui.ctx());
     const CURVES: [(&str, &str); 3] = [("Hue vs Hue", "hue"), ("Hue vs Sat", "sat"), ("Hue vs Lum", "lum")];
     let channel = if CURVES.iter().any(|(_, k)| *k == app.ui.hsl_curve) { app.ui.hsl_curve.clone() } else { "hue".into() };
+    // the new look: the three curves are the tabs of the card that holds the picker row and the plot
+    if crate::look::active(ui.ctx()) {
+        let at = CURVES.iter().position(|(_, k)| *k == channel).unwrap_or(0);
+        let picked = super::edit::look_rows::tabbed_card(ui, "hslCurves", &CURVES, at, |ui| {
+            super::edit::look_rows::hsl_pick_row(app, ui);
+            hsl_plot(app, ui, d, &channel);
+        });
+        if let Some((_, k)) = picked.and_then(|i| CURVES.get(i)) {
+            app.ui.hsl_curve = k.to_string();
+        }
+        ui.add_space(crate::look::style_of(ui).grid.step);
+        return;
+    }
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 2 }, 3, 2)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
@@ -152,15 +180,31 @@ pub(crate) fn hsl_curves(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSetting
             }
         });
     });
+    hsl_plot(app, ui, d, &channel);
+}
+
+/// The HSL curve's plot with its hue strip: click to add a point, drag it, double-click to remove it.
+fn hsl_plot(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, channel: &str) {
+    let t = Tokens::get(ui.ctx());
+    let channel = channel.to_string();
     let points: Vec<lcc_geom::Point> = d.hsl_curves.channel(&channel).cloned().unwrap_or_default();
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 128.0), Sense::click_and_drag());
+    let look = crate::look::dense(ui);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, if look.is_some() { 136.0 } else { 128.0 }), Sense::click_and_drag());
     let resp = resp.on_hover_text(crate::i18n::tr("Click to add a point and drag it where the edit belongs. Double-click a point to remove it."));
     crate::widgets::announce(&resp, crate::i18n::tr("HSL Curves"));
     register(ui.ctx(), "curve:hsl", r);
     let p = ui.painter();
-    let plot = Rect::from_min_max(r.min + vec2(4.0, 4.0), r.max - vec2(4.0, 16.0));
-    p.rect_filled(plot, 4.0, t.button);
+    let plot = match look {
+        Some(s) => Rect::from_min_max(pos2(r.left() + s.grid.margin, r.top() + s.grid.step), pos2(r.right() - s.grid.margin, r.bottom() - 16.0)),
+        None => Rect::from_min_max(r.min + vec2(4.0, 4.0), r.max - vec2(4.0, 16.0)),
+    };
+    match look {
+        Some(s) => crate::look::Draw::new(p, s).face(plot, crate::look::Draw::new(p, s).round(), &s.well),
+        None => {
+            p.rect_filled(plot, 4.0, t.button);
+        }
+    }
     let at = |x: f32| lcc_pipeline::colorops::hsl_curve_at(&points, x as f64) as f32;
     let y_of = |v: f32| plot.bottom() - (v.clamp(-1.0, 1.0) + 1.0) / 2.0 * plot.height();
     let x_of = |x: f32| plot.left() + x * plot.width();

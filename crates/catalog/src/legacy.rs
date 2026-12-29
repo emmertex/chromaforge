@@ -1,6 +1,7 @@
 //! Read-only importer for LightCraft libraries (`lightcraft-catalog`, v10 and older).
 //! Converts `serial` -> `camera_serial`, folds `setImportState` onto photos, and drops unknown
-//! mask shapes (or all edits if unreadable) while preserving rating/flag/label/metadata.
+//! mask shapes (or an edit field that is unreadable, each on its own) while preserving rating/flag/label/metadata.
+//! Everything it leaves out is counted in [`LegacyReport`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,20 +24,27 @@ pub struct LegacyReport {
     pub version: Option<u32>,
     pub photos: usize,
     pub replayed: usize,
-    /// Log records that failed to parse/apply (whole failed batch counts once here + per-op in `skipped_batch_ops`).
+    /// Log records that failed to parse/apply (whole failed batch counts once here + per-op in `skipped_batch_ops`), a
+    /// torn last record, and the record at which a gap in the numbers stopped the replay (the ones after it are in
+    /// `records_after_damage`).
     pub skipped_records: usize,
     pub masks_left_out: usize,
+    /// Edit fields of photos that this app can't read (one count per field: the current edit, the History, its cursor,
+    /// the saved Versions, the import look and state, the Before settings): each is left out and the photo's other edit
+    /// fields are kept.
     pub edits_unreadable: usize,
     pub photos_unreadable: usize,
     pub albums_unreadable: usize,
     pub stacks_unreadable: usize,
     pub keywords_unreadable: usize,
     pub folders_unreadable: usize,
+    /// Other entries this app can't read: those of its other lists, and each top-level section of the catalog that
+    /// this app has no place for (the section is named in the log).
     pub other_unreadable: usize,
     pub skipped_batch_ops: usize,
-    /// Records after the first damaged log record (replay stops on damage).
+    /// Records after the first damaged log record, or after the gap in the numbers (replay stops there).
     pub records_after_damage: usize,
-    /// Repair lines from [`Catalog::repair`].
+    /// Repair lines from `Catalog::repair_structure` (the structure put right, not the History trimmed).
     pub repaired: usize,
 }
 
@@ -67,7 +75,8 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     let mut report = LegacyReport::default();
     let (mut cat, seq) = match snap {
         Some(bytes) => {
-            let v: Value = serde_json::from_slice(&bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+            let mut v: Value = serde_json::from_slice(&bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+            drop(bytes);
             let format = v.get("format").and_then(Value::as_str).unwrap_or("");
             if format != FORMAT {
                 return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {format:?}, not a LightCraft library")));
@@ -80,7 +89,8 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
             }
             report.version = Some(version);
             let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            let body = v.get("catalog").cloned().unwrap_or(Value::Null);
+            // (taken, not cloned: the catalog can be most of the file, and the snapshot is held as it is)
+            let body = v.get_mut("catalog").map(Value::take).unwrap_or(Value::Null);
             (catalog_of(body, &mut report)?, seq)
         }
         None => (Catalog::new(), 0),
@@ -88,7 +98,10 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     if let Some(log) = log {
         replay(&mut cat, &log, seq, &mut report);
     }
-    let repaired = cat.repair();
+    // (structure only, as the import from this app's own catalogs: the catalog read here keeps all of a photo's History.
+    // It is not what the import leaves: the plan adds each new photo with `Op::AddPhoto`, which trims the History to
+    // `HISTORY_LIMIT` as it is added)
+    let repaired = cat.repair_structure();
     for r in &repaired {
         log::warn!("LightCraft library: {r}");
     }
@@ -98,12 +111,62 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     Ok((cat, report))
 }
 
+/// The names of the top-level sections this app's [`Catalog`] reads: serde's own list of its fields, so there is no
+/// second copy of it here to drift.
+fn catalog_sections() -> &'static [&'static str] {
+    use serde::de::{self, Deserializer, Visitor};
+
+    /// A deserializer that asks for a struct, notes which fields it has, and fails.
+    struct Names<'a>(&'a std::cell::Cell<&'static [&'static str]>);
+    impl<'de> Deserializer<'de> for Names<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("only the names are wanted"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.set(fields);
+            Err(de::Error::custom("only the names are wanted"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct
+            newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let names = std::cell::Cell::new(&[][..]);
+    let _ = Catalog::deserialize(Names(&names));
+    names.get()
+}
+
+/// Whether a value holds nothing that could be lost: null, or a list or map with nothing in it.
+fn holds_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
 fn catalog_of(mut body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     let Some(obj) = body.as_object_mut() else {
         return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: no catalog")));
     };
+    // a section this app has no place for isn't read at all (the catalog ignores what it doesn't know): each that holds
+    // something is counted, and named, rather than dropped without a word
+    let known = catalog_sections();
+    for (section, value) in obj.iter() {
+        if !known.contains(&section.as_str()) && !holds_nothing(value) {
+            log::warn!("LightCraft library: the catalog section {section:?} is not one this app reads; it is left out");
+            report.other_unreadable += 1;
+        }
+    }
     if let Some(Value::Object(photos)) = obj.get_mut("photos") {
-        photos.retain(|_, p| match photo_value(p, report) {
+        photos.retain(|_, p| match photo_value(std::mem::take(p), report) {
             Some(fixed) => {
                 *p = fixed;
                 true
@@ -195,20 +258,35 @@ fn by_piece(body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     Catalog::deserialize(Value::Object(kept)).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))
 }
 
-fn photo_value(p: &Value, report: &mut LegacyReport) -> Option<Value> {
-    let mut fixed = p.clone();
+/// A photo record as this app's: converted, and when something in its edits can't be read, with that field left out and
+/// the rest kept (each edit field is tried on its own, and counted in `edits_unreadable` when it goes). `None` when the
+/// photo can't be read even without its edits.
+fn photo_value(p: Value, report: &mut LegacyReport) -> Option<Value> {
+    let mut fixed = p;
     convert(&mut fixed, 0, report);
-    if serde_json::from_value::<Photo>(fixed.clone()).is_ok() {
+    if Photo::deserialize(&fixed).is_ok() {
         return Some(fixed);
     }
-    // its edits are what this app can't read: it comes in unedited
+    // its edits are what this app can't read: it comes in unedited, then each edit field is put back that reads
     let obj = fixed.as_object_mut()?;
-    for f in EDIT_FIELDS {
-        obj.remove(f);
+    let saved: Vec<(&str, Value)> = EDIT_FIELDS.iter().filter_map(|f| obj.remove(*f).map(|v| (*f, v))).collect();
+    let unedited = serde_json::to_value(lcc_develop::DevelopSettings::default()).ok()?;
+    obj.insert("develop".into(), unedited.clone());
+    Photo::deserialize(&fixed).ok()?;
+    for (field, value) in saved {
+        let obj = fixed.as_object_mut()?;
+        obj.insert(field.into(), value);
+        if Photo::deserialize(&fixed).is_err() {
+            let obj = fixed.as_object_mut()?;
+            // (an unreadable current edit is the default one again, the others are absent)
+            if field == "develop" {
+                obj.insert(field.into(), unedited.clone());
+            } else {
+                obj.remove(field);
+            }
+            report.edits_unreadable += 1;
+        }
     }
-    obj.insert("develop".into(), serde_json::to_value(lcc_develop::DevelopSettings::default()).ok()?);
-    serde_json::from_value::<Photo>(fixed.clone()).ok()?;
-    report.edits_unreadable += 1;
     Some(fixed)
 }
 
@@ -245,11 +323,16 @@ fn convert(v: &mut Value, depth: usize, report: &mut LegacyReport) {
     }
 }
 
-/// Apply the log's records after the snapshot (`seq`), as LightCraft would on opening; a damaged record ends the
-/// replay there, as it does in LightCraft.
+/// Apply the log's records after the snapshot (`seq`) in order: the first must be the next number after it, then each
+/// the next after the one before. A damaged record, or a number that isn't the next (a record is missing), ends the
+/// replay there and is counted; a number already used is skipped. This is how this app's own `Journal` follows its log
+/// (LightCraft's, the app this one was forked from, is read as that one is: the repository holds no real LightCraft log
+/// to check the numbering against).
 fn replay(cat: &mut Catalog, log: &[u8], seq: u64, report: &mut LegacyReport) {
     let lines: Vec<&[u8]> = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).collect();
     let last = lines.len().saturating_sub(1);
+    // the number the next record must have: the one after the snapshot's, then each after the one applied
+    let mut next = seq.saturating_add(1);
     for (i, line) in lines.into_iter().enumerate() {
         let Some((s, op)) = std::str::from_utf8(line).ok().and_then(|l| record(l.trim_end_matches('\r'))) else {
             // a torn last record is dropped; damage earlier stops the replay
@@ -260,9 +343,18 @@ fn replay(cat: &mut Catalog, log: &[u8], seq: u64, report: &mut LegacyReport) {
             }
             continue;
         };
-        if s <= seq {
+        if s < next {
+            // already in the snapshot
             continue;
         }
+        if s != next {
+            // a record is missing (the log was cut, or belongs to another snapshot): what follows would be applied to a
+            // state that lacks it, so the replay stops here as it does at a damaged record, and says so
+            report.skipped_records += 1;
+            report.records_after_damage += last - i;
+            break;
+        }
+        next = next.saturating_add(1);
         let mut op = op;
         convert(&mut op, 0, report);
         if apply(cat, op, 0, report) {
@@ -287,8 +379,9 @@ fn record(line: &str) -> Option<(u64, Value)> {
 }
 
 /// Apply one converted LightCraft op. → whether it took.
-fn apply(cat: &mut Catalog, op: Value, depth: usize, report: &mut LegacyReport) -> bool {
-    match op.get("op").and_then(Value::as_str) {
+fn apply(cat: &mut Catalog, mut op: Value, depth: usize, report: &mut LegacyReport) -> bool {
+    let kind = op.get("op").and_then(Value::as_str).map(str::to_owned);
+    match kind.as_deref() {
         Some("setImportState") => {
             let Some(id) = op.get("id").and_then(Value::as_u64) else { return false };
             let state = match op.get("state") {
@@ -313,7 +406,7 @@ fn apply(cat: &mut Catalog, op: Value, depth: usize, report: &mut LegacyReport) 
             any
         }
         Some("addPhoto") => {
-            let Some(p) = op.get("photo") else { return false };
+            let Some(p) = op.get_mut("photo").map(Value::take) else { return false };
             let Some(photo) = photo_value(p, report).and_then(|v| serde_json::from_value::<Photo>(v).ok()) else { return false };
             cat.apply(Op::AddPhoto { photo: Box::new(photo) }).is_ok()
         }
@@ -678,6 +771,293 @@ mod tests {
         assert_eq!(cat.remote_of(PhotoId(1)).count(), 1, "the readable link comes in");
         assert_eq!(report.other_unreadable, 2, "{report:?}");
         assert_eq!(cat.photos().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One unreadable edit field costs that field only: a History step this app can't read loses the History, and the
+    /// current edit and the saved Versions come in; each field that went is counted.
+    #[test]
+    fn an_unreadable_edit_field_costs_only_that_field() {
+        let dir = temp("fields");
+        write_library(&dir, 10);
+        let mut snap: Value = serde_json::from_slice(&std::fs::read(dir.join("catalog.snap")).unwrap()).unwrap();
+        let p1 = &mut snap["catalog"]["photos"]["1"];
+        p1["history"] = json!([{"label": "Exposure", "settings": "not settings"}]);
+        p1["versions"] = json!([{"name": "Keeper", "created": "2026-10-04T09:00:00Z", "settings": develop()}]);
+        // a second field gone on another photo: its Before settings
+        let p2 = &mut snap["catalog"]["photos"]["2"];
+        p2["before"] = json!({"light": 7});
+        std::fs::write(dir.join("catalog.snap"), snapshot(10, &snap["catalog"])).unwrap();
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        let p1 = cat.photo(PhotoId(1)).unwrap();
+        assert_eq!(p1.develop.light.exposure, 0.7, "the current edit kept");
+        assert!(p1.history.is_empty(), "the History that can't be read is left out");
+        assert_eq!(p1.versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Keeper"], "the saved Version kept");
+        assert!(cat.photo(PhotoId(2)).unwrap().before.is_none());
+        assert_eq!(report.edits_unreadable, 2, "one for each field that went: {report:?}");
+        assert!(report.any_loss());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log is followed as it was written: the first record after the snapshot is the next number, then each the
+    /// next. A record that is missing stops the replay there (what follows would be applied to a state without it) and
+    /// is counted; a repeated number is skipped.
+    #[test]
+    fn a_log_that_skips_a_record_stops_there_and_says_so() {
+        let rating = |seq: u64, id: u64, r: u64| record(seq, &json!({"op": "setRating", "id": id, "rating": r}));
+        // snapshot at 6: (log, replayed, ratings of photos 1 and 2, skipped, after damage)
+        let cases: [(&str, Vec<String>, usize, (u8, u8), usize, usize); 6] = [
+            ("in order", vec![rating(7, 1, 2), rating(8, 2, 3)], 2, (2, 3), 0, 0),
+            ("a repeated number", vec![rating(7, 1, 2), rating(7, 2, 5), rating(8, 2, 3)], 2, (2, 3), 0, 0),
+            ("the first one skips", vec![rating(8, 1, 2), rating(9, 2, 3)], 0, (4, 0), 1, 1),
+            ("one in the middle skips", vec![rating(7, 1, 2), rating(9, 2, 3), rating(10, 1, 5)], 1, (2, 0), 1, 1),
+            ("the one just before the next", vec![rating(6, 1, 1), rating(7, 1, 2)], 1, (2, 0), 0, 0),
+            ("all already in the snapshot", vec![rating(5, 1, 1), rating(6, 2, 1)], 0, (4, 0), 0, 0),
+        ];
+        for (what, log, replayed, (r1, r2), skipped, after) in cases {
+            let dir = temp("continuity");
+            write_library(&dir, 10);
+            std::fs::write(dir.join("catalog.log"), log.concat()).unwrap();
+            let (cat, report) = lightcraft::load(&dir).unwrap();
+            let ratings = (cat.photo(PhotoId(1)).unwrap().rating, cat.photo(PhotoId(2)).unwrap().rating);
+            assert_eq!(
+                (report.replayed, ratings, report.skipped_records, report.records_after_damage),
+                (replayed, (r1, r2), skipped, after),
+                "{what}: {report:?}"
+            );
+            assert_eq!(report.any_loss(), skipped > 0, "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // a log without a snapshot starts at record 1
+        let dir = temp("continuity-log-only");
+        write_library(&dir, 10);
+        std::fs::remove_file(dir.join("catalog.snap")).unwrap();
+        std::fs::write(dir.join("catalog.log"), [rating(2, 1, 2)].concat()).unwrap();
+        let (_, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!((report.replayed, report.skipped_records), (0, 1), "{report:?}");
+        assert!(report.any_loss(), "a log that doesn't start at the beginning is not a clean read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reading a LightCraft library doesn't trim a photo's History to the limit this app keeps while editing: the catalog
+    /// `load` returns holds all of it, as the one read from this app's own catalogs does. (What the import leaves in the
+    /// library is not this: the plan adds each photo with `Op::AddPhoto`, which trims, and nothing counts the cut.)
+    #[test]
+    fn reading_a_lightcraft_library_does_not_trim_a_long_history() {
+        let dir = temp("history");
+        write_library(&dir, 10);
+        let mut snap: Value = serde_json::from_slice(&std::fs::read(dir.join("catalog.snap")).unwrap()).unwrap();
+        let steps: Vec<Value> = (0..250).map(|i| json!({"label": format!("step {i}"), "settings": develop()})).collect();
+        snap["catalog"]["photos"]["1"]["history"] = json!(steps);
+        std::fs::write(dir.join("catalog.snap"), snapshot(10, &snap["catalog"])).unwrap();
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!(cat.photo(PhotoId(1)).unwrap().history.len(), 250, "{report:?}");
+        assert_eq!(report.repaired, 0, "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A top-level section of the snapshot's catalog that this app has no place for is not read at all (the catalog
+    /// ignores what it doesn't know): each that holds something is counted, as an entry this app can't read, so the
+    /// report doesn't read clean. One that holds nothing loses nothing and isn't. The sections this app does read are
+    /// the catalog's own list.
+    #[test]
+    fn a_section_of_the_catalog_this_app_has_no_place_for_is_counted() {
+        for section in ["photos", "albums", "stacks", "keyword_list", "folder_records", "next_photo"] {
+            assert!(lightcraft::catalog_sections().contains(&section), "the catalog doesn't list {section:?} as a section");
+        }
+        assert!(!lightcraft::catalog_sections().contains(&"a_section_this_app_lacks"));
+        let dir = temp("sections");
+        write_rich_library(&dir, |_| {});
+        let (_, clean) = lightcraft::load(&dir).unwrap();
+        assert!(!clean.any_loss(), "{clean:?}");
+        for (what, value, counted) in [
+            ("a map", json!({"1": {"x": 1}}), 1),
+            ("a list", json!([1, 2]), 1),
+            ("a number", json!(7), 1),
+            ("a string", json!("x"), 1),
+            ("false", json!(false), 1),
+            ("an empty map", json!({}), 0),
+            ("an empty list", json!([]), 0),
+            ("null", Value::Null, 0),
+        ] {
+            write_rich_library(&dir, |c| {
+                c["a_section_this_app_lacks"] = value;
+                c["another_section_it_lacks"] = json!({"y": 2});
+            });
+            let (cat, report) = lightcraft::load(&dir).unwrap();
+            assert_eq!(report.other_unreadable, counted + 1, "{what}: {report:?}");
+            assert!(report.any_loss(), "{what}: {report:?}");
+            assert_eq!((cat.photos().count(), cat.albums().count(), cat.stacks().count()), (3, 2, 1), "{what}: the rest comes in");
+        }
+        // with an unreadable entry too (the catalog is then read piece by piece): each is counted by what it is
+        write_rich_library(&dir, |c| {
+            c["a_section_this_app_lacks"] = json!({"z": 3});
+            c["albums"]["9"] = json!({"id": 9, "name": "Odd", "smart": {"aFieldThisBuildLacks": true}});
+            c["next_album"] = json!(10);
+        });
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        assert_eq!((report.albums_unreadable, report.other_unreadable), (1, 1), "{report:?}");
+        assert_eq!(cat.albums().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every key of a LightCraft photo record lands somewhere in this app's `Photo`, with its value: a field renamed or
+    /// removed here would otherwise be dropped from every import without a word. The record is the one LightCraft's own
+    /// catalog code wrote for the tests above (so its keys are LightCraft's: the repository holds no other record to take
+    /// them from), with a value given to every key that has one of its own (nothing empty, zero or false, which would
+    /// look the same landed or lost), and the keys of the saved Versions and History steps.
+    #[test]
+    fn every_key_of_a_lightcraft_photo_lands_in_this_apps_photo() {
+        /// The keys whose value is a develop settings record: this app's settings are another crate's to check, and a
+        /// default value there isn't written back, so below them a key may be missing when its value is empty.
+        const SETTINGS: [&str; 5] = ["develop", "settings", "before", "import_state", "import_look"];
+
+        /// The paths of keys in `source` that `landed` lacks or holds another value of.
+        fn lost(source: &Value, landed: &Value, at: &str, in_settings: bool, out: &mut Vec<String>) {
+            match (source, landed) {
+                (Value::Object(s), Value::Object(l)) => {
+                    for (k, v) in s {
+                        // renamed by `convert`: LightCraft's `serial` is this app's `camera_serial`
+                        let k_here = if k == "serial" && l.contains_key("camera_serial") { "camera_serial" } else { k.as_str() };
+                        // dropped, with a reason: this app's Subject mask holds no segmentation (a segmenter evaluates it
+                        // per photo), so LightCraft's cached one has nowhere to go
+                        if k == "seg" && s.get("kind").and_then(Value::as_str) == Some("subject") {
+                            continue;
+                        }
+                        match l.get(k_here) {
+                            Some(lv) => lost(v, lv, &format!("{at}.{k}"), in_settings || SETTINGS.contains(&k.as_str()), out),
+                            None if in_settings && is_empty(v) => {}
+                            None => out.push(format!("{at}.{k}: gone")),
+                        }
+                    }
+                }
+                (Value::Array(s), Value::Array(l)) => {
+                    for (i, (sv, lv)) in s.iter().zip(l).enumerate() {
+                        lost(sv, lv, &format!("{at}[{i}]"), in_settings, out);
+                    }
+                    if s.len() != l.len() {
+                        out.push(format!("{at}: {} entries, {} landed", s.len(), l.len()));
+                    }
+                }
+                // (below the settings, which another crate holds to their own values, a number or text is the same one)
+                (Value::Number(s), Value::Number(l)) if !in_settings => {
+                    let (s, l) = (s.as_f64().unwrap_or(f64::NAN), l.as_f64().unwrap_or(f64::NAN));
+                    if (s - l).abs() > 1e-6 * s.abs().max(1.0) {
+                        out.push(format!("{at}: {s} landed as {l}"));
+                    }
+                }
+                (s, l) if !in_settings && s != l => out.push(format!("{at}: {s} landed as {l}")),
+                _ => {}
+            }
+        }
+        fn is_empty(v: &Value) -> bool {
+            match v {
+                Value::Null => true,
+                Value::Bool(b) => !b,
+                Value::Number(n) => n.as_f64() == Some(0.0),
+                Value::String(s) => s.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                Value::Object(o) => o.is_empty(),
+            }
+        }
+        /// The keys of `record` that have no value of their own (outside the settings).
+        fn unset(record: &Value, at: &str, out: &mut Vec<String>) {
+            match record {
+                Value::Object(o) => {
+                    for (k, v) in o {
+                        let here = format!("{at}.{k}");
+                        if is_empty(v) {
+                            out.push(here);
+                        } else if !SETTINGS.contains(&k.as_str()) {
+                            unset(v, &here, out);
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().enumerate().for_each(|(i, v)| unset(v, &format!("{at}[{i}]"), out)),
+                _ => {}
+            }
+        }
+        let with = |exposure: f64| {
+            let mut d = develop();
+            d["light"]["exposure"] = json!(exposure);
+            d
+        };
+        let mut record: Value = serde_json::from_str(FORK_PHOTO).unwrap();
+        record["develop"] = develop();
+        let meta = &mut record["meta"];
+        meta["focal_mm"] = json!(50.0);
+        meta["aperture"] = json!(2.5);
+        meta["shutter"] = json!("1/250");
+        meta["location"] = json!("The chapel");
+        meta["city"] = json!("Lyon");
+        meta["state"] = json!("Rhone");
+        meta["country"] = json!("France");
+        meta["gps"] = json!([45.5, 4.5]);
+        meta["title"] = json!("A title");
+        meta["caption"] = json!("A caption");
+        meta["alt_text"] = json!("Alt text");
+        meta["extended_description"] = json!("A long description");
+        meta["copyright"] = json!("(c) someone");
+        meta["creator"] = json!("A creator");
+        meta["keywords"] = json!(["Travel", "Italy"]);
+        record["file_size"] = json!(123_456);
+        record["captured"] = json!("2026-10-03T09:30:00");
+        record["label"] = json!("red");
+        record["deleted"] = json!(true);
+        record["duration"] = json!(12.5);
+        record["as_shot_wb"] = json!([5200.0, 10.0]);
+        record["versions"] = json!([{"name": "Keeper", "created": "2026-10-04T09:00:00Z", "settings": with(0.2), "auto": true}]);
+        record["history"] = json!([
+            {"label": "Exposure", "settings": with(0.1)},
+            {"label": "Contrast", "settings": with(0.4)},
+            {"label": "Crop", "settings": with(0.5)},
+        ]);
+        record["history_cursor"] = json!(1);
+        record["before"] = with(-0.4);
+        record["import_state"] = with(0.3);
+        record["import_look"] = with(0.6);
+        // (every key has a value: an empty one would look the same landed or lost)
+        let mut empty = Vec::new();
+        unset(&record, "photo", &mut empty);
+        assert!(empty.is_empty(), "keys of the record that hold nothing, so would not show a loss: {empty:?}");
+        // (the record as LightCraft wrote it: what `convert` renames or drops counts as not landed unless said above)
+        let mut converted = record.clone();
+        let mut report = LegacyReport::default();
+        lightcraft::convert(&mut converted, 0, &mut report);
+        let photo: crate::Photo = serde_json::from_value(converted).expect("the record reads");
+        let landed = serde_json::to_value(&photo).unwrap();
+        let mut gone = Vec::new();
+        lost(&record, &landed, "photo", false, &mut gone);
+        assert!(gone.is_empty(), "keys of a LightCraft photo that this app's Photo does not hold, or holds another value of: {gone:?}");
+        // and through the importer: the same record in a snapshot comes in with every edit field, and nothing counted
+        let dir = temp("every-key");
+        write_library(&dir, 10);
+        let mut snap: Value = serde_json::from_slice(&std::fs::read(dir.join("catalog.snap")).unwrap()).unwrap();
+        snap["catalog"]["photos"]["1"] = record;
+        std::fs::write(dir.join("catalog.snap"), snapshot(10, &snap["catalog"])).unwrap();
+        let (cat, report) = lightcraft::load(&dir).unwrap();
+        let p = cat.photo(PhotoId(1)).unwrap();
+        assert_eq!(
+            (
+                report.edits_unreadable,
+                p.history.len(),
+                p.history_cursor,
+                p.versions.len(),
+                p.before.is_some(),
+                p.import_state.is_some(),
+                p.import_look.is_some()
+            ),
+            (0, 3, Some(1), 1, true, true, true),
+            "{report:?}"
+        );
+        assert_eq!(
+            (
+                p.before.as_ref().map(|b| b.light.exposure),
+                p.import_state.as_ref().map(|b| b.light.exposure),
+                p.import_look.as_ref().map(|b| b.light.exposure)
+            ),
+            (Some(-0.4), Some(0.3), Some(0.6))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

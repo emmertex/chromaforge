@@ -6,7 +6,7 @@
 //! <cli> open-url [--library DIR | --connect [ADDR]] URL
 //! <cli> mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
 //! <cli> render <in> -o <out> [--set control=value]… [--settings FILE.json|PRESET-FILE] [--preset ID] [--size N] [--quality Q] [--trim IN,OUT]
-//! <cli> snapshot [--library DIR | --demo] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
+//! <cli> snapshot [--library DIR | --demo] [--example-machine] [--script FILE.jsonl|-] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! <cli> merge hdr|panorama|hdr-panorama|hdr-batch|focus|pixel-shift [OPTIONS] FILES…
 //! <cli> synth-merge hdr|panorama|focus -o DIR
 //! <cli> denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
@@ -17,7 +17,7 @@
 //! <cli> calibrate-lightroom preset|fit|add|list|verify …
 //! <cli> calibrate-chart --shot RAW --corners "x,y x,y x,y x,y" [--light L] [--shot …]… [--chart 2014|2005] [--dcp OUT] [--preview DIR]
 //! <cli> compare REFERENCE TEST [--size N] [--no-align] [--diff OUT.png] [--json]
-//! <cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw [--force]] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
+//! <cli> vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw] [--force] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
 //! <cli> camdb extract [--contributor NAME] NATIVE.dng…
 //! <cli> camdb show MAKE MODEL
 //! <cli> bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
@@ -39,9 +39,13 @@ mod calibrate_lightroom;
 mod catalog_migrate;
 mod compare;
 mod cull;
+mod outputs;
 mod quality_scan;
+mod restore_cmd;
 mod run_action;
+mod run_opts;
 mod sync_folder;
+mod targets;
 mod vignetting_calibration;
 
 use std::io::Write;
@@ -49,8 +53,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use lcc_engine::Session;
-use lcc_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
+use lcc_mcp::{Backend, BackendError, Headless, Remote, Server, expand_paths};
 use serde_json::{Value, json};
+
+use run_opts::RunOption;
 
 /// `--help` text; `{cli}`, `{bin}`, `{app}` and `{P}` are filled by [`usage`].
 const USAGE: &str = "\
@@ -79,7 +85,8 @@ USAGE:
       Play a saved action (actions.list) on the selection, or on `ids`; OPTIONS as for `run`.
   {cli} sync-folder [OPTIONS] FOLDER
       Synchronize a folder of the library now (folder.synchronize: import its new files, relink
-      moved ones): in the running app with --connect, else headless with --library DIR.
+      moved ones): in the running app with --connect, else headless with --library DIR (one of the
+      two is needed, or nothing would be kept). A relative FOLDER is under the current one.
   {cli} open-url [OPTIONS] URL
       Follow one of {app}'s links, e.g. {scheme}://sync?path=/Photos/Trip (synchronize that
       folder); OPTIONS as for `run`.
@@ -104,17 +111,32 @@ USAGE:
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
+                             --opt preset=NAME (an export preset; the other options override it)
+                             --opt conflict=skip|unique (leave an existing OUT and write nothing,
+                             or add -2, -3…; default: overwrite it)
+                             Options about which photos, the folder or the file name (ids, dir,
+                             naming, subfolder, destinationMode, startNumber…) are refused.
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
+                             --opt metadata=custom --opt 'metadataFields=[\"copyright\",\"gps\"]'
+                             (only those metadata groups; quoted for a POSIX shell and PowerShell 7.3
+                             or later. Windows PowerShell 5.1: 'metadataFields=[\\\"copyright\\\",\\\"gps\\\"]',
+                             cmd: \"metadataFields=[\\\"copyright\\\",\\\"gps\\\"]\". The groups: copyright
+                             creator creatorContact gps placeNames titleCaption categories keywords
+                             personKeywords captureTime camera exposure rating software
+                             developSettings)
   {cli} snapshot [OPTIONS] [FILES/FOLDERS…]
       Run the full app UI headlessly (no window, no GPU: CPU-rasterized egui) and write PNGs.
       Options:
         --demo            the procedural demo library (default unless --library or FILES)
         --library DIR     open (or create) a {app} library
+        --example-machine show a made-up computer (addresses, memory, graphics card, folders)
+                          instead of this one, for pictures that get published
         --script FILE     JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
-                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
+                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?, frames?}` waits for renders
+                          (after running `frames` frames, 60 to a second).
                           A failed request (\"ok\": false) does not stop the script, but the exit
                           status is non-zero when any request failed. `--script -` reads
                           stdin and answers each line as it arrives (until EOF).
@@ -137,8 +159,8 @@ USAGE:
       Write synthetic merge inputs (procedural scene; bracketed DNGs, overlapping PNG views or a
       focus bracket as PNGs).
   {cli} genfill-mock [--port N] [--key KEY] [--fill patchmatch|mean]
-      A local stand-in for the generative fill providers (OpenAI, Stability AI, Black Forest Labs,
-      fal.ai request shapes) on 127.0.0.1, for testing without an account: start {app} with
+      A local stand-in for the generative fill providers (OpenAI, Black Forest Labs and fal.ai
+      request shapes) on 127.0.0.1, for testing without an account: start {app} with
       {P}_GENFILL_MOCK=http://127.0.0.1:PORT and any key. It fills holes with {app}'s own
       content-aware fill (or a flat mean); nothing leaves this computer. Default port 18510.
   {cli} denoise-serve [OPTIONS]
@@ -164,15 +186,18 @@ USAGE:
   {cli} calibrate-lightroom preset -o FILE.xmp
       Write the baseline Lightroom preset to apply (on virtual copies) before exporting for a fit.
   {cli} calibrate-lightroom fit --raws DIR… --exports DIR… [-o OUTDIR] [--contributor NAME]
-          [--lens MODEL] [--dry-run]
+          [--lens MODEL] [--dry-run] [--base FILE [--replace-looks] [--since-process N]] [--hold-out NAME,…]
       Fit a camera's colour model and looks to Lightroom's exports of your own raws (16-bit TIFF, one export
       folder per Lightroom profile). Writes <Make>_<Model>.json (the file to send: numbers only, no images) and
       one .dcp per look for your own testing. --lens: the fit is for that lens only (Exif lens model, e.g. one
       of a phone's cameras). --dry-run pairs and reports coverage without fitting.
+      --base FILE keeps that calibration's camera model and looks and fits only the other looks the exports name
+      (--replace-looks refits one it has too; --since-process N adds them as entries for process N and newer only,
+      so older edits keep the file's looks); --hold-out NAME,… holds out the raws whose file names contain a name.
   {cli} calibrate-lightroom add FILE [--repo DIR] [--contributor NAME] [--lens MODEL] [--replace]
       Developers: validate a contributed calibration, write it to crates/camdb/data/calibrations/ and add its
       assets/ATTRIBUTION.md row (DIR: the repository root, default .). A calibration already there for the
-      same camera, lens and editor is kept unless --replace.
+      same camera, lens and editor is kept unless --replace, as is a file there that does not read as one.
   {cli} calibrate-lightroom list
       The calibrations built into this binary, with their looks and held-out colour error.
   {cli} calibrate-lightroom verify --raws DIR… --exports DIR… [--report DIR] [--json] [--size N] [--max N]
@@ -184,13 +209,14 @@ USAGE:
       …, read through their embedded colour profiles). Lines them up, then prints CIEDE2000 (mean, median, p95,
       p99) overall, by tone band and by hue, with the lightness, saturation and hue bias. --size: long edge
       compared (default 512); --no-align: compare pixel for pixel; --diff: write a false-colour ΔE00 map.
-  {cli} vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw [--force]] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
+  {cli} vignetting-calibration REFERENCE.raw [--grid N] [--smooth S] [--check B.raw] [--force] [--save MAP.json] [--save-settings PARTIAL.json] [--json]
       Measure a flat-field reference (a raw shot through a diffuser): its light fall-off in EV at the corners and
       along the radius, its optical centre, and the lens database's vignetting for the same lens, focal length and
       aperture. --check applies the map to a second reference of the same camera, lens, focal length and aperture
       (--force: of another) and reports the fall-off left; --save writes the map as JSON; --save-settings writes
-      it as partial develop settings (render --settings, develop.merge) that apply it at amount 100. --grid: cells
-      along the long side (default 96); --smooth: smoothing in cells (default 1).
+      it as partial develop settings (render --settings, develop.merge) that apply it at amount 100. Neither is
+      written for a photo that is not a flat field (--force keeps a borderline one). --grid: cells along the long
+      side (default 96); --smooth: smoothing in cells (default 1).
   {cli} calibrate-lightroom probe -o DIR (--like RAW | --make MAKE --model MODEL) [--unique-model NAME] [--base-only]
       Write synthetic probe DNGs for a camera: colour patches spread through camera RGB, and one copy per
       slider-sweep step with that Lightroom setting embedded (applied when Lightroom imports it). Export them all
@@ -215,7 +241,20 @@ USAGE:
       eyes, misfires, under/overexposure, documents/receipts, and burst similarity; cache reports in the
       catalog, re-evaluate thresholds (--reevaluate), stack bursts (--stack-only / --stack-bursts),
       override badges (--set-badge select|reject|clear|auto), inspect (--report), or batch-apply Pick
-      Flags, Star Ratings, Color Labels, and collections (--apply-only).
+      Flags, Star Ratings, Color Labels, and collections (--apply-only). Name the photos one way:
+      FOLDER, --scope, --collection or --ids (default: all of them; for a badge, the selected ones).
+      Needs photos to look at: --library DIR, --connect [ADDR], --import PATH or --demo.
+  {cli} restore [--library DIR] [--list] [--backup PATH] [--caches auto|setAside|keep] [--confirm] [--expect DIGEST]
+  {cli} restore --undo [--library DIR] [--stamp S]
+  {cli} restore --finish|--rollback --library DIR [--no-open]
+      Put a library back as one of its backups holds it. Without --confirm it only shows the plan (every path and what is done
+      to it, how the library and the backup are related, a digest of the plan) and changes nothing; with --confirm (and --expect
+      DIGEST, to be sure it is the plan that was shown) it restores: what the library has is set aside under before-restore
+      <time>/ (nothing is deleted), the backup's files go in, and the caches tied to photo ids are cut down to what the backup's
+      catalog backs (--caches setAside sets them aside whole). --list shows the backups; --backup defaults to the newest.
+      --undo undoes the newest restore, if the library has not changed since. A restore that stopped (the library will not
+      open: it holds a restore.journal) is carried on with --finish or put back with --rollback. An option that does nothing
+      with what was asked (--confirm with --list, --connect with --finish) is refused.
   {cli} quality-scan [OPTIONS] [FOLDER]
       Score the library's photos for technical quality (sharpness, noise, exposure, JPEG
       artifacts), store each score on the photo, map it to star ratings and Pick / Reject flags.
@@ -225,6 +264,7 @@ USAGE:
         --import PATH     headless: import a file or folder first (repeatable)
         --connect [ADDR]  scan in the running app instead (`{bin} --control 7980`)
         --scope S         selection | view | folder | catalog (default: the whole catalog)
+        --ids 1,2,3       only these photos (not with --scope or FOLDER)
         --accepted N      the score at or above which a photo is a pick (default 70)
         --rejected N      the score at or below which a photo is a reject (default 25)
         --apply-flags     write the flags the scores ask for (photos you flagged are left alone)
@@ -392,6 +432,7 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         Some("bench-cull") => bench_cull::run(args.get(1..).unwrap_or_default()),
         Some("bench-tiers") => bench_tiers::run(args.get(1..).unwrap_or_default()),
         Some("cull") => cull::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
+        Some("restore") => restore_cmd::run(args.get(1..).unwrap_or_default()),
         Some("quality-scan") => quality_scan::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("commands") => commands(args.get(1..).unwrap_or_default()),
         Some("merge") => merge(args.get(1..).unwrap_or_default()),
@@ -431,11 +472,17 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
 /// parents made the old recursive walk re-read the same folders exponentially often before its depth limit cut it
 /// off (upstream #3643).
 fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let is_raw = |p: &Path| {
+    let by_extension = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| lcc_engine::camera_profiles::CALIBRATION_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
+    raws_under("calibrate", path, by_extension, out);
+}
+
+/// `path` if it is a raw, else the raws below it: the walk of both calibration commands (`is_raw` says what each
+/// takes as one).
+fn raws_under(command: &str, path: &Path, is_raw: impl Fn(&Path) -> bool, out: &mut Vec<std::path::PathBuf>) {
     if path.is_file() {
         if is_raw(path) {
             out.push(path.to_path_buf());
@@ -449,11 +496,11 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         path,
         None,
         lcc_engine::walk::Limits::default(),
-        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| !nas_metadata(p) && p.is_file() && is_raw(p),
         |p| !nas_metadata(p),
     );
     if walked.truncated {
-        eprintln!("calibrate: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
+        eprintln!("{command}: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
     }
     out.extend(walked.files);
 }
@@ -602,22 +649,13 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        // `--connect [ADDR]`, read as `run` reads it (#1178)
+        if let Some(addr) = run_opts::connect_option(args, &mut i)? {
+            connect = Some(addr);
+            i += 1;
+            continue;
+        }
         match args.get(i).map_or("", String::as_str) {
-            "--connect" => {
-                // Optional address argument. A bare port (all digits) is taken as a port on the
-                // loopback default — matches the help's `--connect [ADDR]` hint alongside the
-                // `--control 7980` example. A non-numeric, non-`--`-prefixed token (e.g. a
-                // command id like `ui.inspect`) leaves the address at its default so the
-                // command is still consumed next. (#1178)
-                match args.get(i + 1).filter(|a| a.contains(':') || a.chars().all(|c| c.is_ascii_digit())) {
-                    Some(a) => {
-                        connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                        i += 1;
-                    }
-                    None => connect = Some(DEFAULT_ADDR.to_string()),
-                }
-            }
-            a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--headless" => connect = None,
             "--demo" => demo = true,
             "--compact" => compact = true,
@@ -706,7 +744,7 @@ fn merge(args: &[String]) -> Result<(), String> {
                 p.insert("projection".into(), json!(take_value(args, &mut i, "--projection")?));
             }
             "--boundary-warp" => {
-                p.insert("boundaryWarp".into(), json!(take_value(args, &mut i, "--boundary-warp")?.parse::<f64>().map_err(|e| e.to_string())?));
+                p.insert("boundaryWarp".into(), json!(finite_number("--boundary-warp", take_value(args, &mut i, "--boundary-warp")?)?));
             }
             "--auto-crop" => {
                 p.insert("autoCrop".into(), json!(true));
@@ -844,9 +882,9 @@ fn parse_steps(tokens: &[String]) -> Result<Vec<Step>, String> {
 
 /// Run one step: control-protocol methods (`ui.*`, `engine.*`) directly, everything else as a
 /// command through `engine.execute`.
-fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, String> {
+fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, BackendError> {
     let direct = s.id.starts_with("ui.") || s.id.starts_with("engine.") || s.id == "app.quit";
-    if direct { b.call(&s.id, s.params.clone()) } else { b.call("engine.execute", json!({"command": s.id, "params": s.params})) }
+    if direct { b.call_typed(&s.id, s.params.clone()) } else { b.call_typed("engine.execute", json!({"command": s.id, "params": s.params})) }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -859,26 +897,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut shared_settings = false;
     let mut i = 0;
     while i < args.len() && args.get(i).is_some_and(|a| a.starts_with("--")) {
-        match args.get(i).map_or("", String::as_str) {
-            "--" => {
-                i += 1;
-                break;
-            }
-            "--connect" => match args.get(i + 1).filter(|a| !a.contains('=') && (a.contains(':') || a.chars().all(|c| c.is_ascii_digit()))) {
-                Some(a) => {
-                    connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                    i += 1;
-                }
-                None => connect = Some(DEFAULT_ADDR.to_string()),
-            },
-            a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
-            "--demo" => demo = true,
-            "--library" => library = Some(library_arg(take_value(args, &mut i, "--library")?)?),
-            "--import" => imports.push(take_value(args, &mut i, "--import")?.to_string()),
-            "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
-            "--keep-going" => keep_going = true,
-            "--shared-settings" => shared_settings = true,
-            a => return Err(format!("unknown option `{a}`")),
+        let word = args.get(i).map_or("", String::as_str);
+        if word == "--" {
+            i += 1;
+            break;
+        }
+        match run_opts::run_option(args, &mut i)? {
+            Some(RunOption::Connect(addr)) => connect = Some(addr),
+            Some(RunOption::Demo) => demo = true,
+            Some(RunOption::Library(dir)) => library = Some(library_arg(&dir)?),
+            Some(RunOption::Import(path)) => imports.push(path),
+            Some(RunOption::Script(path)) => script = Some(path),
+            Some(RunOption::KeepGoing) => keep_going = true,
+            Some(RunOption::SharedSettings) => shared_settings = true,
+            None => return Err(format!("unknown option `{word}`")),
         }
         i += 1;
     }
@@ -972,10 +1004,15 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(r) => json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0}),
             Err(e) => {
                 failed += 1;
-                json!({"command": s.id, "ok": false, "error": e})
+                let mut line = json!({"command": s.id, "ok": false, "error": e.message});
+                lcc_engine::add_error_fields(&mut line, e.kind.as_deref(), e.data.as_ref());
+                line
             }
         };
         writeln!(out, "{line}").map_err(|e| e.to_string())?;
+        for warning in backend.take_warnings() {
+            eprintln!("lcc-cli: warning: {warning}");
+        }
         if failed > 0 && !keep_going {
             break;
         }
@@ -993,6 +1030,12 @@ pub(crate) fn set_key(value: &mut Value, key: impl Into<String>, field: Value) {
     if let Some(o) = value.as_object_mut() {
         o.insert(key.into(), field);
     }
+}
+
+/// `v` as a finite number. `nan` and `inf` read as numbers, but in a command's JSON params they become `null`, which
+/// means "the default": the run would go ahead with a value nobody gave.
+pub(crate) fn finite_number(flag: &str, v: &str) -> Result<f64, String> {
+    v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| format!("{flag}: `{v}` is not a number"))
 }
 
 fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -1037,12 +1080,82 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
     }
 }
 
-/// Why `library.import` (its result `r`) brought in nothing from `input`.
+/// Why `library.import` (report `r`) gave no photo for `input`: a file still being copied, else the reason it gives
+/// for the file, else what it did instead (a skipped file, say), so a render that fails says what to fix rather than
+/// only that it failed.
 fn not_imported(input: &str, r: &Value) -> String {
     if r["still_copying"].as_array().is_some_and(|a| !a.is_empty()) {
         return format!("{input}: still being copied, try again shortly");
     }
-    format!("{input}: not a readable photo")
+    let reason = r["failed"].as_array().and_then(|f| f.iter().find_map(|e| e.get(1).and_then(Value::as_str)));
+    match reason {
+        Some(why) => format!("{input}: not imported: {why}"),
+        None => format!("{input}: not a readable photo (the import added nothing: {r})"),
+    }
+}
+
+/// The `app.export` targets `render` takes: `preset` starts from an export preset. Every other target says which
+/// photos or where to, and `render` writes its one input to `-o`.
+const RENDER_TAKES_TARGETS: &[&str] = &["preset"];
+
+/// Whether `render --opt key=…` has no use for `key`: a target that is not [`RENDER_TAKES_TARGETS`], or one of the
+/// options that choose a batch's folder and file names ([`PLACEMENT_PARAMS`](lcc_engine::export::PLACEMENT_PARAMS)).
+/// Both come from the engine's own lists, so an option or target the engine gains is refused or taken by rule, not
+/// by a copy that drifts: a picture option is taken, a new target or placement option is refused.
+fn render_cannot_take(key: &str) -> bool {
+    use lcc_engine::export::{PLACEMENT_PARAMS, TARGET_PARAMS};
+    (TARGET_PARAMS.contains(&key) && !RENDER_TAKES_TARGETS.contains(&key)) || PLACEMENT_PARAMS.contains(&key)
+}
+
+/// The export options of `render … -o output` from `given` (`--size`, `--quality`, `--opt`): an export preset
+/// (`preset=NAME`) is expanded under them, the format follows `output`'s extension when neither names one, an
+/// existing `output` is replaced unless `conflict` is given on the command line (a preset saved from the Export
+/// dialog carries its own, usually Add number, which does not decide here), and a movie name's extension picks the
+/// movie format over a preset's unless `videoFormat` is given.
+fn render_options(s: &Session, given: Value, output: &str) -> Result<lcc_engine::export::ExportOptions, String> {
+    use lcc_engine::export::{ExportOptions, ExtensionPick};
+    let mut p = given;
+    // (the preset's format is checked against the file written)
+    crate::set_key(&mut p, "path", json!(output));
+    let own_video_format = p.get("videoFormat").is_some_and(|v| !v.is_null());
+    // given before the preset is expanded, so it beats the preset's: `render … -o out.jpg` replaces `out.jpg` every time
+    if p.get("conflict").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "conflict", json!("overwrite"));
+    }
+    let mut p = s.export_params(&p)?;
+    let pick = ExtensionPick::of(output);
+    if p.get("format").is_none_or(Value::is_null) {
+        match pick {
+            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
+            Some(ExtensionPick::Still(f)) => crate::set_key(&mut p, "format", json!(f.name())),
+            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
+            Some(ExtensionPick::Movie(_)) => {}
+            None => return Err(ExtensionPick::refusal(output, "--opt format=…")),
+        }
+    }
+    if p.get("quality").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "quality", json!(92));
+    }
+    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    if let Some(ExtensionPick::Movie(v)) = pick.filter(|_| !own_video_format) {
+        o.video_format = v;
+    }
+    Ok(o)
+}
+
+/// A name that says what the file is not: a movie name for a still photo, or a still picture's name for a video clip
+/// written as a movie, is refused before anything is written.
+fn render_name_fits(input: &str, output: &str, clip: bool, o: &lcc_engine::export::ExportOptions) -> Result<(), String> {
+    use lcc_engine::export::ExtensionPick;
+    match ExtensionPick::of(output) {
+        Some(ExtensionPick::Movie(_)) if !clip => {
+            Err(format!("render: {output} is a movie name, but {input} is a still photo (use .jpg .png .tif …)"))
+        }
+        Some(ExtensionPick::Still(_)) if clip && o.format.is_rendered() => {
+            Err(format!("render: {input} is a video clip, which is written as a movie: use .mp4 or .mov, not {output}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn render(args: &[String]) -> Result<(), String> {
@@ -1052,7 +1165,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let mut settings = None;
     let mut preset = None;
     let mut size: Option<u64> = None;
-    let mut quality = 92u8;
+    let mut quality: Option<u8> = None;
     let mut opts = serde_json::Map::new();
     let mut trim: Option<Value> = None;
     let mut i = 0;
@@ -1080,10 +1193,13 @@ fn render(args: &[String]) -> Result<(), String> {
             "--settings" => settings = Some(read_settings(take_value(args, &mut i, "--settings")?)?),
             "--preset" => preset = Some(take_value(args, &mut i, "--preset")?.to_string()),
             "--size" => size = Some(take_value(args, &mut i, "--size")?.parse().map_err(|_| "--size expects a number")?),
-            "--quality" => quality = take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?,
+            "--quality" => quality = Some(take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?),
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
+                if render_cannot_take(k.trim()) {
+                    return Err(format!("--opt {}: render writes its one input to -o OUTPUT and has no use for it", k.trim()));
+                }
                 opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
@@ -1118,53 +1234,72 @@ fn render(args: &[String]) -> Result<(), String> {
     if let Some(t) = trim {
         run(&mut s, "video.setTrim", t).map_err(|e| format!("--trim: {e}"))?;
     }
-    use lcc_engine::export::{ExportFormat, ExportOptions, export_photo};
-    let mut p = json!({"quality": quality});
+    use lcc_engine::export::{BatchStop, Destination, prepare_batch, run_batch_outcome};
+    let mut p = json!({});
+    if let Some(q) = quality {
+        crate::set_key(&mut p, "quality", json!(q));
+    }
     if let Some(n) = size {
         crate::set_key(&mut p, "longEdge", json!(n));
     }
     for (k, v) in opts {
         crate::set_key(&mut p, k, v);
     }
-    let video = if p.get("format").is_none() {
-        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        let mut video = None;
-        match (ExportFormat::parse(&ext), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
-            (Some(_), _) => crate::set_key(&mut p, "format", json!(ext)),
-            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
-            (None, Some(v)) if p.get("videoFormat").is_none() => video = Some(v),
-            (None, Some(_)) => {}
-            (None, None) => {
-                return Err(format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .jxl .psd .dng .mp4 .mov or --opt format=…)"));
-            }
-        }
-        video
-    } else {
-        None
-    };
-    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
-    if let Some(v) = video {
-        o.video_format = v;
-    }
+    let o = render_options(&s, p, &output)?;
+    let id = lcc_engine::catalog::PhotoId(id);
+    render_name_fits(&input, &output, s.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)), &o)?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
-    let e = export_photo(&mut s, lcc_engine::catalog::PhotoId(id), &o, 1)?;
-    // never over the input (or its sidecar), however it is spelled (`render IMG.jpg -o IMG.jpg`), and the sidecars named as
-    // every export names them: the engine's one writer of an export to a path
-    for sc in e.save(&output, &s.original_guard()).map_err(|err| format!("render: {err}"))? {
+    // the engine's one writer of a batch: the conflict policy, sidecars named as every export names them, and never over
+    // the input or its sidecar, however it is spelled (`render IMG.jpg -o IMG.jpg`)
+    let items = prepare_batch(&mut s, &[id], &o)?;
+    let outcome = run_batch_outcome(
+        items,
+        &o,
+        // (a name whose sidecar is another file's is refused: `OUT-2` is not what `-o OUT` asked for)
+        &Destination { exact_refuses_another_files_sidecar: true, ..Destination::on_disk(String::new(), Some(output)) },
+        &mut lcc_engine::export::write_file,
+        &|path| Path::new(path).exists(),
+        true,
+        &mut |_, _| true,
+    );
+    if let Some(BatchStop::Failed(e)) = &outcome.stopped {
+        return Err(format!("render: {e}"));
+    }
+    let file = outcome.files.first().ok_or("render: nothing was written")?;
+    let text = |k: &str| file.get(k).and_then(Value::as_str);
+    if let Some(path) = text("skipped") {
+        eprintln!("{CLI}: {path} is already there: not written (conflict=skip)");
+        return Ok(());
+    }
+    let written = text("path").ok_or("render: nothing was written")?;
+    for sc in file.get("sidecars").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("{CLI}: wrote {sc}");
     }
-    let limit =
-        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
-    eprintln!("{CLI}: wrote {output} ({}×{}{limit})", e.width, e.height);
-    if let Some(photos) = after.run(&[json!({"path": output})], false) {
+    let number = |k: &str| file.get(k).and_then(Value::as_u64);
+    let limit = number("quality")
+        .filter(|q| *q < u64::from(o.quality))
+        .zip(o.limit_kb)
+        .map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB"))
+        .unwrap_or_default();
+    eprintln!("{CLI}: wrote {written} ({}×{}{limit})", number("width").unwrap_or(0), number("height").unwrap_or(0));
+    // what was left out or skipped without failing (metadata that did not fit, a plug-in filter)
+    for line in warning_lines(file) {
+        eprintln!("{line}");
+    }
+    if let Some(photos) = after.run(&outcome.files, false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
-            return Err(format!("render: {output} was written, but {err}"));
+            return Err(format!("render: {written} was written, but {err}"));
         }
         eprintln!("{CLI}: added to Apple Photos: {photos}");
     }
     Ok(())
+}
+
+/// The lines `render` prints for the warnings of its file's result: every one, each on a line of its own (an export's
+/// whole set; the apps' notices show a count and the first, a line being all a notice holds).
+fn warning_lines(file: &Value) -> Vec<String> {
+    lcc_engine::export_warnings::warnings_of(file).into_iter().map(|w| format!("{CLI}: warning: {w}")).collect()
 }
 
 fn snapshot(args: &[String]) -> Result<(), String> {
@@ -1175,11 +1310,13 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let mut output: Option<String> = None;
     let mut size = [1600.0f32, 1000.0];
     let mut scale = 1.0f32;
+    let mut example_machine = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args.get(i).map_or("", String::as_str) {
             "--demo" => {}
+            "--example-machine" => example_machine = true,
             "--library" => library = Some(library_arg(take_value(args, &mut i, "--library")?)?),
             "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
             "-o" | "--output" => output = Some(take_value(args, &mut i, "-o")?.to_string()),
@@ -1259,6 +1396,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // before the first frame can start background adapter discovery.
     // This UI state is session-local: the CLI neither loads nor saves desktop ui.json.
     app.ui.settings.gpu = false;
+    app.example_machine = example_machine;
     // as the desktop app opens it: an empty library on the grid, where Import is offered
     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
     let mut h = Headless::new(app, size, scale);
@@ -1306,6 +1444,10 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             let mut reply = match method.as_str() {
                 "ui.settle" => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
+                    // `frames`: run this many first (60 a second), so timed things on screen have run out
+                    for _ in 0..params.get("frames").and_then(Value::as_u64).unwrap_or(0).min(36_000) {
+                        h.step();
+                    }
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
                 "ui.screenshot" => {
@@ -1522,6 +1664,19 @@ fn denoise_serve(_: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// `render` prints every warning of its file, one line each and in order (the apps' notices show a count and the first;
+    /// the whole set is for a person at a shell), and none for a file with none. Read from the result as every front end does
+    /// (`lcc_engine::export_warnings`); the apps' side is `one_exports_whole_warning_set_reaches_every_app_front_end`.
+    #[test]
+    fn render_prints_every_warning() {
+        let set = ["a.jpg: cut", "b.jpg: metadata left out", "c.jpg: image size"].map(String::from);
+        let file = lcc_engine::export_warnings::with_warnings(serde_json::json!({"path": "/x/a.jpg"}), &set);
+        let cli = super::CLI;
+        let want: Vec<String> = set.iter().map(|w| format!("{cli}: warning: {w}")).collect();
+        assert_eq!(super::warning_lines(&file), want);
+        assert!(super::warning_lines(&serde_json::json!({"path": "/x/a.jpg"})).is_empty());
+    }
+
     /// Settings saved with a UTF-8 BOM keep the same values as an ordinary JSON file.
     #[test]
     fn render_settings_accepts_a_utf8_bom() {
@@ -1544,6 +1699,62 @@ mod tests {
     }
 
     use super::*;
+
+    /// `render` takes or refuses each export param by the engine's own lists: every target but `preset` and every
+    /// option that chooses a batch's folder or file names is refused; every other option is taken. A param the engine
+    /// gains lands on one side of that rule (placement options are a list of their own in the engine) with no list here
+    /// to forget.
+    #[test]
+    fn render_takes_or_refuses_every_engine_param_by_rule() {
+        use lcc_engine::export::{OPTION_PARAMS, PLACEMENT_PARAMS, TARGET_PARAMS};
+        for key in TARGET_PARAMS {
+            assert_eq!(render_cannot_take(key), *key != "preset", "target {key}");
+        }
+        for key in OPTION_PARAMS {
+            assert_eq!(render_cannot_take(key), PLACEMENT_PARAMS.contains(key), "option {key}");
+        }
+        // what a caller can type that is no engine param at all is not this rule's to refuse (the engine's own check says so)
+        assert!(!render_cannot_take("nonsense"));
+        // a preset saved from the Export dialog holds every option: none of them is refused here but the placement ones
+        let saved = lcc_engine::export::ExportOptions::default().to_json();
+        for key in saved.as_object().into_iter().flat_map(|o| o.keys()) {
+            assert_eq!(render_cannot_take(key), PLACEMENT_PARAMS.contains(&key.as_str()), "{key}");
+        }
+    }
+
+    /// A preset saved from the Export dialog carries every option, `conflict: unique` and a movie format among them.
+    /// `render -o OUT` still replaces `OUT` (the default of the help and the manual) and a movie name still picks its
+    /// movie format, unless the person gave `conflict` / `videoFormat` on the command line; before, the preset's saved
+    /// value beat both and every re-run wrote `OUT-2`.
+    #[test]
+    fn render_defaults_beat_a_saved_presets_but_not_the_command_line() {
+        use lcc_engine::export::{Conflict, ExportOptions, ExportPreset};
+        use lcc_engine::export_video::VideoFormat;
+        let mut s = Session::new();
+        let saved = ExportOptions { conflict: Conflict::Unique, video_format: VideoFormat::ProRes, quality: 70, ..Default::default() };
+        let params = saved.to_json();
+        assert!(params.get("conflict").is_some() && params.get("videoFormat").is_some(), "a saved preset holds both: {params}");
+        s.export_presets.push(ExportPreset { name: "Mine".into(), params, unmapped: Vec::new(), group: String::new() });
+        let opts = |given: Value, out: &str| render_options(&s, given, out).unwrap();
+        // the conflict: the preset's Add number does not decide; the command line does
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.jpg").conflict, Conflict::Overwrite);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": "skip"}), "/x/out.jpg").conflict, Conflict::Skip);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": "unique"}), "/x/out.jpg").conflict, Conflict::Unique);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": null}), "/x/out.jpg").conflict, Conflict::Overwrite, "null is not given");
+        // the rest of the preset still applies
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.jpg").quality, 70);
+        // the movie format: the extension wins over the preset's, an explicit videoFormat over the extension
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.mp4").video_format, VideoFormat::H264);
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.MOV").video_format, VideoFormat::ProRes);
+        assert_eq!(opts(json!({"preset": "Mine", "videoFormat": "prores"}), "/x/out.mp4").video_format, VideoFormat::ProRes);
+        // without a preset: as before
+        assert_eq!(opts(json!({}), "/x/out.jpg").conflict, Conflict::Overwrite);
+        assert_eq!(opts(json!({}), "/x/out.mov").video_format, VideoFormat::ProRes);
+        // an extension that names nothing is refused with the ones that work, a preset's own format excepted
+        let why = render_options(&s, json!({}), "/x/out.bin").unwrap_err();
+        assert!(why.contains("unknown extension") && why.contains(".jpg") && why.contains(".mp4"), "{why}");
+        assert!(render_options(&s, json!({"preset": "Mine"}), "/x/out.bin").is_ok());
+    }
 
     // `--library @app` finds the library the app opens: its saved Settings → Open Library…
     // choice, unless the environment names one, else the default; anything else is passed through
@@ -1635,6 +1846,9 @@ mod raw_formats_tests {
 mod raw_files_tests {
     use super::raw_files;
 
+    /// Both calibration commands' walks.
+    type Walk = fn(&std::path::Path, &mut Vec<std::path::PathBuf>);
+
     /// Links back to their own folders are entered once, not once per path that reaches them: a
     /// handful of such links made the old walk list the same folders exponentially often.
     #[test]
@@ -1649,11 +1863,13 @@ mod raw_files_tests {
         for i in 0..8 {
             std::os::unix::fs::symlink(&dir, a.join(format!("up{i}"))).unwrap();
         }
-        let started = std::time::Instant::now();
-        let mut files = Vec::new();
-        raw_files(&dir, &mut files);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "walk took {:?}", started.elapsed());
-        assert_eq!(files, vec![a.join("one.NEF")]);
+        for (name, walk) in [("calibrate", raw_files as Walk), ("calibrate-lightroom", crate::calibrate_lightroom::raws_in)] {
+            let started = std::time::Instant::now();
+            let mut files = Vec::new();
+            walk(&dir, &mut files);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{name}: walk took {:?}", started.elapsed());
+            assert_eq!(files, vec![a.join("one.NEF")], "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,19 @@ fn render_a_clip_to_graded_mp4_and_mov() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A clip is written as a movie: a still picture's name for it would hold movie bytes.
+#[test]
+fn render_refuses_a_still_name_for_a_clip() {
+    let d = dir("still-name");
+    let clip = d.join("clip.mp4");
+    write_clip(&clip, 64, 48, 5, |_| 90, &[]);
+    let out = d.join("out.jpg");
+    let (ok, err) = render(&[clip.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(!ok && err.contains("video clip"), "{err}");
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn render_trims_a_clip() {
     let d = dir("trim");

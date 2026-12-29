@@ -191,6 +191,14 @@ fn view_menu_and_remove_panel_choose_the_tool_overlay() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.tool_overlay, ToolOverlay::Always);
 
+    // the box is at the end of the panel, under the footer: the wheel brings it up
+    let r = h.request("ui.hoverWidget", json!({"id": "button:removeMode-heal"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.scroll", json!({"dy": -200.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..40 {
+        h.step();
+    }
     let r = h.request("ui.clickWidget", json!({"id": "dropdown:toolOverlay"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.clickWidget", json!({"id": "toolOverlay:selected"}), T);

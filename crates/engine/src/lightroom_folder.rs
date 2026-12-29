@@ -64,9 +64,9 @@ pub fn find_lrcat(dir: &Path) -> Option<PathBuf> {
 
 /// [`find_lrcat`] looking at no more than `limit` entries.
 pub(crate) fn find_lrcat_among(dir: &Path, limit: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
+    let listing = lcc_readcap::list_dir_capped(dir, limit).ok()?;
     let mut found: Option<PathBuf> = None;
-    for entry in entries.take(limit).flatten() {
+    for entry in listing.entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if !is_lrcat_name(name) {
@@ -80,6 +80,10 @@ pub(crate) fn find_lrcat_among(dir: &Path, limit: usize) -> Option<PathBuf> {
         if found.as_ref().is_none_or(|f| path < *f) {
             found = Some(path);
         }
+    }
+    if listing.truncated {
+        // (the catalog chosen is the first by name of what was looked at: another one past the limit might sort before it)
+        log::warn!("Lightroom: {} holds more than {limit} entries; only the first of them were looked at for a catalog", dir.display());
     }
     found
 }

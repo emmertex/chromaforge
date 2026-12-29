@@ -189,7 +189,13 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
         s.remote.connecting = true;
         s.remote.connected = None;
         let tx = s.remote.sender();
+        let row = s.activity.start(
+            "immich",
+            "Connecting to Immich",
+            crate::activity::Cancel::Drop("a probe: nothing is stored until its answer is applied"),
+        );
         std::thread::spawn(move || {
+            let _row = row;
             let opts = lcc_immich::ServerOptions { pinned: pinned.clone(), ..lcc_immich::ServerOptions::default() };
             let key = Secret::new(key);
             let r = lcc_immich::Client::new(&url, key.clone(), &opts)
@@ -270,7 +276,13 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
                         s.remote.checking.insert(a.id.clone());
                         let tx = s.remote.sender();
                         let account = a.id.clone();
+                        let row = s.activity.start(
+                            "immich",
+                            "Checking the Immich server",
+                            crate::activity::Cancel::Drop("a status read that changes nothing"),
+                        );
                         std::thread::spawn(move || {
+                            let _row = row;
                             let _ = tx.send(Msg::Checked { account, result: c.status() });
                         });
                     }
@@ -382,7 +394,7 @@ fn account_file_name(account: &str) -> String {
 /// kept per machine: a second catalog then never saw the assets the first one's pass had listed.)
 /// `None`: no folder to keep it in; every pass then lists everything.
 fn link_cursor_path(s: &Session, account: &str) -> Option<PathBuf> {
-    s.immich_dir().map(|d| d.join("link").join(format!("{}.json", account_file_name(account))))
+    s.immich_dir().map(|d| d.join(lcc_catalog::library_files::IMMICH_LINK_SUBDIR).join(format!("{}.json", account_file_name(account))))
 }
 
 /// The newest `updatedAt` a complete link pass of this catalog has seen.

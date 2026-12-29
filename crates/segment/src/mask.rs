@@ -51,7 +51,7 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
                 }
             }
         }
-        let o = preprocess(&t, h, w, side)?;
+        let o = resample(&t, h, w, side, mean, std, round_mid)?;
         let mut out = vec![0f32; o.len()];
         for c in 0..3 {
             for oy in 0..side {
@@ -105,30 +105,6 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
     Ok(out)
 }
 
-pub fn alpha(logits: &[f32], side: usize, w: usize, h: usize) -> Vec<f32> {
-    let mut out = vec![0f32; w * h];
-    if side == 0 || logits.len() < side * side {
-        return out;
-    }
-    let sample = |x: usize, y: usize| logits.get(y.min(side - 1) * side + x.min(side - 1)).copied().unwrap_or(-20.0);
-    let (sx, sy) = (side as f32 / w.max(1) as f32, side as f32 / h.max(1) as f32);
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
-        let (y0, ty) = (fy.floor() as usize, fy.fract());
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
-            let (x0, tx) = (fx.floor() as usize, fx.fract());
-            let top = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
-            let bot = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
-            let l = top * (1.0 - ty) + bot * ty;
-            if let Some(o) = out.get_mut(y * w + x) {
-                *o = 1.0 / (1.0 + (-l).exp());
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,10 +150,100 @@ mod tests {
     }
 
     #[test]
-    fn alpha_follows_the_logits() {
-        let logits: Vec<f32> = (0..16).map(|i| if i % 4 < 2 { 10.0 } else { -10.0 }).collect();
-        let a = alpha(&logits, 4, 8, 2);
-        assert!(a[0] > 0.99 && a[7] < 0.01);
-        assert!(alpha(&[], 4, 3, 3).iter().all(|v| *v == 0.0));
+    fn tall_strips_keep_the_callers_mean_std_and_rounding() {
+        let h = 200_000usize;
+        let strip: Vec<u8> = (0..h * 3).map(|i| (i / 3 % 251) as u8).collect();
+        let tall = preprocess_normalized(&strip, 1, h, 8, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        let wide = preprocess_normalized(&strip, h, 1, 8, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        for c in 0..3 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(tall[(c * 8 + y) * 8 + x], wide[(c * 8 + x) * 8 + y]);
+                }
+            }
+        }
+        let plain = preprocess(&strip, 1, h, 8).unwrap();
+        assert_ne!(tall, plain, "ImageNet normalisation differs from the 0.5/0.5 variant");
+
+        let flat = vec![255u8; 4 * 40 * 3];
+        let p = preprocess_normalized(&flat, 4, 40, 4, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        for c in 0..3 {
+            let want = (1.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+            assert!(p[c * 16..c * 16 + 16].iter().all(|v| (v - want).abs() < 1e-5), "channel {c}");
+        }
+        let at_limit = vec![255u8; 4 * 16 * 3];
+        let p = preprocess_normalized(&at_limit, 4, 16, 2, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        assert!((p[0] - (1.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0]).abs() < 1e-5, "h = 4w stays on the normal path");
+    }
+
+    /// A `w` x `h` image with texture on every row and column, so the order of the two filter passes (and the 8-bit
+    /// rounding between them) changes the result.
+    fn textured(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h * 3).map(|i| ((i * 37 + (i / 3 / w) * 101 + (i / 3 % w) * 53) % 256) as u8).collect()
+    }
+
+    fn transposed(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut t = vec![0u8; rgb.len()];
+        for y in 0..h {
+            for x in 0..w {
+                t[(x * h + y) * 3..(x * h + y) * 3 + 3].copy_from_slice(&rgb[(y * w + x) * 3..(y * w + x) * 3 + 3]);
+            }
+        }
+        t
+    }
+
+    /// `h > 4w` is the contract: the strip is resampled transposed (columns first), `h <= 4w` on the normal path
+    /// (rows first). With 8-bit rounding between the passes the two orders give different pixels, so the result says
+    /// which path ran. Pins the threshold at, one below and one above, for the 0.5/0.5 and the ImageNet variants.
+    #[test]
+    fn the_tall_strip_threshold_is_h_greater_than_4w() {
+        let w = 4usize;
+        let side = 3usize;
+        let wide_of = |h: usize, img: &[u8]| {
+            // the same image with the axes swapped, resampled as a wide image (never the tall path)
+            let t = transposed(img, w, h);
+            let o = preprocess_normalized(&t, h, w, side, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+            let mut back = vec![0f32; o.len()];
+            for c in 0..3 {
+                for y in 0..side {
+                    for x in 0..side {
+                        back[(c * side + y) * side + x] = o[(c * side + x) * side + y];
+                    }
+                }
+            }
+            back
+        };
+        for h in [4 * w - 1, 4 * w, 4 * w + 1, 4 * w + 7] {
+            let img = textured(w, h);
+            let got = preprocess_normalized(&img, w, h, side, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+            let via_transpose = wide_of(h, &img);
+            if h > 4 * w {
+                assert_eq!(got, via_transpose, "h = {h} (> 4w) takes the transposed path");
+            } else {
+                assert_ne!(got, via_transpose, "h = {h} (<= 4w) takes the normal path, not the transposed one");
+            }
+        }
+    }
+
+    #[test]
+    fn the_triangle_filter_antialiases_and_follows_ramps() {
+        // an alternating pattern averages to mid-grey only if the support widens with the scale
+        let w = 64;
+        let row: Vec<u8> = (0..w * 3).map(|i| if (i / 3) % 2 == 0 { 0 } else { 254 }).collect();
+        let img: Vec<u8> = row.iter().cloned().cycle().take(w * 8 * 3).collect();
+        let out = preprocess(&img, w, 8, 8).unwrap();
+        let mid = 127.0 / 255.0 * 2.0 - 1.0;
+        for v in &out[8..56] {
+            assert!((v - mid).abs() < 0.05, "{v}");
+        }
+
+        // a symmetric kernel reproduces a linear ramp away from the edges
+        let ramp: Vec<u8> = (0..64 * 8).flat_map(|i| [(i % 64) as u8 * 4; 3]).collect();
+        let out = preprocess(&ramp, 64, 8, 16).unwrap();
+        for ox in 2..14 {
+            let centre = (ox as f32 + 0.5) * 4.0 - 0.5;
+            let want = (centre * 4.0).round() / 255.0 * 2.0 - 1.0;
+            assert!((out[ox] - want).abs() < 0.02, "x {ox}: {} vs {want}", out[ox]);
+        }
     }
 }

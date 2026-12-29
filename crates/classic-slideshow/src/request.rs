@@ -327,7 +327,14 @@ impl ExportRequest {
     }
 
     /// Prepare the export of `ids` (on the calling thread: renders are set up, nothing drawn yet).
-    pub fn prepare(&self, session: &mut Session, ids: &[PhotoId], settings: &Settings, plate: &str, default: &str) -> Result<Prepared, String> {
+    pub fn prepare(
+        &self,
+        session: &mut Session,
+        ids: &[PhotoId],
+        settings: &Settings,
+        plate: &str,
+        default: &str,
+    ) -> Result<Prepared, lcc_engine::creations::PrepareError> {
         let (w, h) = self.size.pixels(settings);
         // a name the request gave is used as it is (refused if it can't be); a default (a saved
         // slideshow's name) is made into one that can be, never refused

@@ -10,10 +10,12 @@ workspace = true
 
 [dependencies]
 lcc-meta = { workspace = true }
+# reads the dump files only if they are plain files, up to a size
+lcc-readcap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lcc-zipread = { workspace = true }
 
 # Native only: tile and geocoding requests (the web build talks to no servers).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -22,3 +24,6 @@ log = { workspace = true }
 
 [dev-dependencies]
 lcc-fuzzkit = { workspace = true }
+lcc-testkit = { workspace = true }
+# the test archives with extra fields, comments and odd methods are built by hand
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

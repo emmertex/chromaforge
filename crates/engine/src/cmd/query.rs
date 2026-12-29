@@ -117,6 +117,12 @@ fn pagination_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// The job pool as `app.jobMemory` reports it.
+fn job_memory(s: &crate::Session) -> Value {
+    let budget = crate::job_memory::JobBudget::here(s.job_memory_override, None);
+    serde_json::to_value(crate::job_memory::report(&budget.ledger, &budget.machine, budget.override_bytes)).unwrap_or_default()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?}: omit filter to list the current view", always, |s, p| {
@@ -149,6 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "library.state", "Library State", [], None, "{}", always, |s, _| {
             let label = match (s.source, s.library_folder.as_deref()) {
+                _ if s.union().is_some() => format!("{} sources", s.union().map_or(0, <[_]>::len)),
                 (LibrarySource::LibraryFolder, Some(path)) => lcc_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
@@ -157,6 +164,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
+                // the sources shown together (library.source {sources}), the first being `source`
+                "sources": s.union().map(|m| m.iter().map(crate::UnionMember::params).collect::<Vec<_>>()),
                 "memoriesDay": (s.source == LibrarySource::Memories).then(|| s.memories_day().to_string()),
                 "filter": s.filter,
                 "sort": s.sort,
@@ -354,7 +363,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"groups": groups, "cursor": ph.history_index(), "latest": ph.history_cursor.is_none()}))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced in the current run of losses: five, with failed attempts counted, stop the GPU until the app is started again; a replacement that worked for ten minutes is forgiven at the next loss, which starts the count again), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available (false, with no adapter, while the running app is still listing the graphics cards), adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced in the current run of losses: five, with failed attempts counted, stop the GPU until the app is started again; a replacement that worked for ten minutes is forgiven at the next loss, which starts the count again), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lcc_gpu::set_enabled(on);
             }
@@ -374,10 +383,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
             let b = lcc_gpu::batch_usage();
+            // the app's own thread answers this: no wait while the cards are still being listed
+            #[cfg(not(target_arch = "wasm32"))]
+            let listing = s.draws_a_window && lcc_gpu::enabled() && !lcc_gpu::ready() && lcc_gpu::adapters_or_list_later().is_none();
+            #[cfg(target_arch = "wasm32")]
+            let listing = false;
             Ok(json!({
                 "enabled": lcc_gpu::enabled(),
-                "available": lcc_gpu::available(),
-                "adapter": lcc_gpu::adapter_name(),
+                "available": !listing && lcc_gpu::available(),
+                "adapter": if listing { None } else { lcc_gpu::adapter_name() },
                 "reason": lcc_gpu::unavailable_reason(),
                 "lastFallback": lcc_gpu::last_fallback(),
                 "recoveries": lcc_gpu::recoveries(),
@@ -395,7 +409,37 @@ pub fn specs() -> Vec<CommandSpec> {
             }))
         }),
         cmd!(query "library.memory", "Memory Usage", [], None, "{}: bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
-            Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
+            let mut report = serde_json::to_value(s.memory_report()).unwrap_or_default();
+            if let Some(o) = report.as_object_mut() {
+                o.insert("jobs".into(), job_memory(s));
+            }
+            Ok(report)
+        }),
+        cmd!(query "app.jobMemory", "Job Memory", [], None, "{}: the memory pool large jobs share: its size, what the caches and running jobs hold, what a render would be granted and why, the figure set for renders, and the last refusal (bytes)", always, |s, _| {
+            Ok(job_memory(s))
+        }),
+        cmd!(query "app.jobMemoryOverride", "Job Memory Override", [], None, "{class: \"render\", gib: number|null}: grant every render (contact sheet) this much for the session, whatever else is in use; null goes back to the computed figure. Returns `app.jobMemory`", always, |s, p| {
+            const ID: &str = "app.jobMemoryOverride";
+            if p.get("class").and_then(Value::as_str).and_then(crate::job_memory::JobClass::parse).is_none() {
+                return Err(bad(ID, "`class` must be \"render\""));
+            }
+            s.job_memory_override = match p.get("gib") {
+                Some(Value::Null) => None,
+                v => Some(v.and_then(Value::as_f64).and_then(crate::job_memory::gib_bytes).ok_or_else(|| bad(ID, "`gib` must be a positive number, or null"))?),
+            };
+            Ok(job_memory(s))
+        }),
+        cmd!(query "app.printConfirmArea", "Print Confirmation Paper Area", [], None, "{m2?: square metres of paper a printer job may use before it is asked about (0.01..1000; null = the usual 7.7)}: returns {m2}", always, |s, p| {
+            const ID: &str = "app.printConfirmArea";
+            match p.get("m2") {
+                None => {}
+                Some(Value::Null) => s.print_confirm_area_mm2 = lcc_print::review::CONFIRM_AREA_MM2,
+                Some(v) => {
+                    let m2 = v.as_f64().filter(|m| (0.01..=1000.0).contains(m)).ok_or_else(|| bad(ID, "`m2` must be a number from 0.01 to 1000, or null"))?;
+                    s.print_confirm_area_mm2 = (m2 * 1e6).round() as u64;
+                }
+            }
+            Ok(serde_json::json!({"m2": s.print_confirm_area_mm2 as f64 / 1e6}))
         }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number (0 = automatic)}: set the memory budget shared by the caches (automatic: a quarter of the computer's memory, at most 16 GB; by hand at most three quarters of it, `maxBudget`); returns the report", always, |s, p| {
             // missing or null: the report only; anything else must be a number in range (upstream #3706)

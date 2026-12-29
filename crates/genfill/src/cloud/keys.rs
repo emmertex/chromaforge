@@ -69,10 +69,8 @@ impl KeyStore {
 
     fn read(&self) -> BTreeMap<String, String> {
         let Some(p) = &self.path else { return BTreeMap::new() };
-        if std::fs::metadata(p).map(|m| m.len() > MAX_FILE).unwrap_or(true) {
-            return BTreeMap::new();
-        }
-        std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        // (a missing file, a file past the size, or one that is not a plain file holds no keys)
+        lcc_readcap::read(p, MAX_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     /// `p`'s key and where it came from.
@@ -175,5 +173,38 @@ mod tests {
         assert_eq!(super::super::redact(&format!("bad key {k} given"), k), "bad key ••• given");
         assert_eq!(super::super::redact("Incorrect API key provided: sk-proj-abcd****mnop", k), "Incorrect API key provided: •••****mnop");
         assert_eq!(super::super::redact("short", "abc"), "short");
+    }
+
+    #[test]
+    fn a_key_file_is_read_to_its_size_limit_and_not_past_it() {
+        let dir = std::env::temp_dir().join(format!("lc-genfill-keys-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("genfill-keys.json");
+        let store = KeyStore::new(Some(file.clone()));
+        store.set(Provider::Bfl, Some("bfl-test-key-1234")).unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        let pad = |bytes: &mut Vec<u8>, to: u64| bytes.resize(usize::try_from(to).unwrap(), b' ');
+        pad(&mut bytes, MAX_FILE - 1);
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(store.status(Provider::Bfl), KeySource::Settings, "one under the limit");
+        pad(&mut bytes, MAX_FILE);
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(store.status(Provider::Bfl), KeySource::Settings, "at the limit");
+        pad(&mut bytes, MAX_FILE + 1);
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(store.status(Provider::Bfl), KeySource::None, "one over the limit is no key file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_key_file_holds_no_keys_and_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-keys-fifo");
+        let file = dir.join("genfill-keys.json");
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let status = lcc_testkit::within(10, move || KeyStore::new(Some(file)).status(Provider::Bfl)).expect("a FIFO must not be opened");
+        assert_eq!(status, KeySource::None);
     }
 }

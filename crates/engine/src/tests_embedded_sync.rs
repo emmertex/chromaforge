@@ -5,8 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lcc_catalog::PhotoId;
 use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, RATING, TITLE};
+use lcc_catalog::{ColorLabel, Op, PhotoId};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -189,6 +189,22 @@ fn differing_without_a_baseline_is_unknown() {
     assert_eq!(state(&check(&mut s)), "catalogNewer");
 }
 
+/// Renaming a colour label changes what the catalog says, not what the file says.
+#[test]
+fn renaming_a_label_reads_catalog_newer() {
+    let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { label: Some("To Do".into()), ..Default::default() }, None);
+    let (_src, _file, mut s, id) = imported("label-rename", Some(&xmp), None);
+    let name = |s: &mut Session, to: &str| {
+        s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Red, name: Some(to.to_string()) }).unwrap();
+    };
+    name(&mut s, "To Do");
+    s.commit("Label", Op::SetLabel { id, label: Some(ColorLabel::Red) }).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    name(&mut s, "Later");
+    let r = check(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["changed"]), ("catalogNewer", &json!(["label"])), "{r}");
+}
+
 #[test]
 fn a_sidecar_beside_the_file_is_ignored() {
     let (src, _file, mut s, id) = imported("sidecar", Some(&packet(2, "Embedded")), None);
@@ -233,8 +249,9 @@ fn png_virtual_copy_and_missing_file_are_explicit_states() {
     assert!(r["photos"][0]["why"].as_str().is_some_and(|why| why.contains("missing")), "{r}");
     let st = s.execute("photo.embeddedMetadataStatus", &json!({"ids": [id.0]})).unwrap();
     assert_eq!((st["photos"][0]["state"].as_str(), st["photos"][0]["problem"].as_str()), (Some("missing"), Some("missing")), "{st}");
-    // a virtual copy made now starts as its master is, and still has no file of its own to have a problem with
+    // a virtual copy made now has no file of its own to have a problem with
     let late = s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap();
+    assert!(s.catalog.photo(PhotoId(late)).unwrap().embedded.is_none(), "a copy takes no baseline along");
     let st = s.execute("photo.embeddedMetadataStatus", &json!({"ids": [late, id.0]})).unwrap();
     assert_eq!(
         (st["photos"][0]["state"].as_str(), st["photos"][0].get("problem"), st["photos"][0]["pending"].as_bool()),

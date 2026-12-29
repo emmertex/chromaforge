@@ -1150,7 +1150,7 @@ fn iptc_text_of(p: &Photo) -> String {
 /// The EXIF fields of `p` joined, for Any Searchable EXIF.
 fn exif_text_of(p: &Photo) -> String {
     let m = &p.meta;
-    [m.camera.as_str(), &m.lens, &m.camera_serial].join(" ")
+    [m.camera.as_str(), &m.lens, m.serial()].join(" ")
 }
 
 fn text_op(op: &str, have: &str, want: &str) -> bool {
@@ -1735,7 +1735,7 @@ impl Rule {
             "extension" => text_op(op, p.extension(), want.trim_start_matches('.')),
             "duration" => num_op(op, p.duration.filter(|d| d.is_finite()), value),
             // megabytes (10⁶ bytes); a photo whose size isn't known (0) has none
-            "fileSize" => num_op(op, (p.file_size > 0).then(|| p.file_size as f64 / 1e6), value),
+            "fileSize" => num_op(op, (p.file_size > 0).then_some(p.file_size as f64 / 1e6), value),
             "filePath" => {
                 // `/` and `\` both separate, whatever platform the catalog came from; demo photos have no path
                 let path = match &p.source {
@@ -1822,7 +1822,7 @@ impl Rule {
             "iso" => num_op(op, m.iso.map(|v| v as f64), value),
             "flash" => yes(m.flash.unwrap_or(false)),
             "exposureBias" => num_op32(op, m.exposure_bias, value),
-            "cameraSerial" => text(&m.camera_serial),
+            "cameraSerial" => text(m.serial()),
             "aperture" => num_op32(op, m.aperture, value),
             "focalLength" => num_op32(op, m.focal_mm, value),
             "longEdge" | "shortEdge" => {

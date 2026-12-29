@@ -1,6 +1,6 @@
 //! Local: browse a folder on disk without adding it to the library (Lightroom's Local tab).
 //! The folder's photos are probed in place as `local` photos — only folder views list them —
-//! and edits go to the files' XMP sidecars like any photo added in place. "Add to My Photos"
+//! and edits go to the files' XMP sidecars like any photo added in place. Importing them
 //! makes them ordinary library photos.
 //!
 //! Each browse records when the folders it listed were browsed. Untouched records of folders
@@ -81,6 +81,19 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The files [`forget_gone`] looked for on disk on this thread (tests).
+    pub(crate) static DISK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `p` exists on disk, counted for tests ([`DISK_CHECKS`]).
+fn on_disk(p: &Path) -> bool {
+    #[cfg(test)]
+    DISK_CHECKS.with(|c| c.set(c.get() + 1));
+    p.exists()
+}
+
 /// Local records in the browsed folder whose files are no longer on disk (deleted or moved by
 /// another app) and that nothing was changed on are forgotten, as `library.forgetLocal` forgets
 /// them: the folder shows what is on disk, not photos that fail to load (and log an error) on
@@ -91,18 +104,22 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
     let listed: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
     let held = held(s);
     let smart = s.media.smart_dir.clone();
+    // (the folder and the listing first, the disk only for a file the listing left out: a smart preview checked on
+    // disk for every Local photo of the library held the UI 0.75-1.2 s at each read of a folder in a 3,400-photo
+    // library, CULL-SPEED-FORGET-GONE)
     let gone: Vec<PhotoId> = s
         .catalog
         .photos()
         .filter(|p| p.local && !p.deleted && !held.contains(&p.id))
-        // a smart preview may be all that is left of the picture
-        .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
-            // a file left out of the listing is checked on disk: another spelling of its path, or
-            // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()),
             Source::Demo { .. } => false,
         })
+        // a file left out of the listing is checked on disk: another spelling of its path, or a listing that missed it,
+        // keeps it
+        .filter(|p| matches!(&p.source, Source::File { path } if !on_disk(Path::new(path))))
+        // a smart preview may be all that is left of the picture
+        .filter(|p| !smart.as_ref().is_some_and(|d| on_disk(&crate::smart::file_path(d, p))))
         .map(|p| p.id)
         .collect();
     if gone.is_empty() {
@@ -245,32 +262,11 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-/// The browsed photos among `ids` (default: the selection) become library photos.
-fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
-    if ids.is_empty() {
-        return Ok(json!({"added": 0}));
-    }
-    let n = ids.len();
-    let mut ops: Vec<Op> = Vec::new();
-    for id in ids {
-        ops.push(Op::SetLocal { id, local: false });
-        let Some(ph) = s.catalog.photo(id) else { continue };
-        // the Import panel's camera profile (else its body's) and the serial its file states, as an
-        // import gives them
-        if let Some(serial) = s.missing_serial(ph, true) {
-            let mut meta = ph.meta.clone();
-            meta.camera_serial = serial;
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
-        }
-        if let Some(camera) = s.import_profile_for(ph, &s.import_profile_choice, true) {
-            let mut d = (*ph.develop).clone();
-            d.profile.camera = camera;
-            ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Camera Profile".into(), edited: ph.edited.clone() });
-        }
-    }
-    s.commit("Add to My Photos", Op::Batch { ops })?;
-    Ok(json!({"added": n}))
+/// How many of `ids`, now library photos, have an original still to be read
+/// ([`crate::cmd::read_originals::is_unread`]): what a reply reports as `originalsToRead`, so the app
+/// wakes its background reader.
+pub(crate) fn originals_to_read(s: &Session, ids: &[PhotoId]) -> usize {
+    ids.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local && crate::cmd::read_originals::is_unread(p))).count()
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -346,15 +342,6 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dryRun?: bool, days?: n (default: the library preference, 0 = never)}: remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
             always,
             forget_local
-        ),
-        cmd!(
-            "photo.addToLibrary",
-            "Add to My Photos",
-            ["Photo", "File"],
-            None,
-            "{ids?}: browsed (Local) photos join the library",
-            always,
-            add_to_library
         ),
     ]
 }
@@ -517,10 +504,9 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
-    let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // each file once: a virtual copy goes with its photo
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut clashes: Vec<String> = Vec::new();
+    let mut photos = Vec::new();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
         if ph.local {
@@ -529,9 +515,18 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         let lcc_catalog::Source::File { path } = &ph.source else {
             return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
         };
-        if !moving.insert(path.as_str()) {
-            continue; // a virtual copy of a photo already moving
+        if moving.insert(path.as_str()) {
+            photos.push((id, ph, path));
         }
+    }
+    let companions = crate::rename::travelling_companions(&s.catalog, &moving);
+    let leaving: Vec<(String, String)> = photos.iter().map(|(_, _, path)| ((*path).clone(), (*path).clone())).collect();
+    let disk = crate::rename::ListedSources::new(&crate::rename::RealFs, &leaving);
+    let exists = |p: &Path| crate::rename::MoveFs::exists(&disk, p);
+    let mut claims = crate::rename::Claims::default();
+    let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
+    let mut clashes: Vec<String> = Vec::new();
+    for (id, ph, path) in photos {
         let src = Path::new(path);
         if !src.is_file() {
             return Err(bad(C, format!("{path} is missing or offline: find it first (Find Missing Photos)")));
@@ -542,24 +537,29 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let to = dir.join(file);
         let to_s = to.to_string_lossy().to_string();
-        if to.exists() || !taken.insert(to_s.to_lowercase()) {
-            clashes.push(file.to_string_lossy().to_string());
+        let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name; one that
+        // isn't on disk has nothing to move
+        let companion = crate::rename::Claims::companion_to_move(&disk, path, companions.get(path.as_str()).map(String::as_str))
+            .and_then(|from| Path::new(from).file_name().map(|n| (from.to_string(), dir.join(n).to_string_lossy().to_string())));
+        let pair = companion.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+        // what is taken in `folder`: the file's own name or the companion's, or a sidecar's (another file's packet,
+        // which this photo's own could not then follow it to). The same check a rename makes, so a move cannot leave
+        // the companion's names out of it; a name taken is reported here, where a rename numbers it until it is free.
+        if let Some(blocked) = claims.pair_blocker(&disk, &exists, (path.as_str(), to_s.as_str()), pair) {
+            clashes.push(match blocked {
+                crate::rename::Blocked::Photo(taken) => {
+                    let taken = name_of(&taken);
+                    if taken == name_of(&to) { taken } else { format!("{taken} (a sidecar name of {})", name_of(&to)) }
+                }
+                crate::rename::Blocked::Companion(taken) => {
+                    format!("{} (the companion JPEG of {}, or its sidecar)", name_of(&taken), name_of(&to))
+                }
+            });
             continue;
         }
+        claims.claim_pair(&disk, (path.as_str(), to_s.as_str()), pair);
         let name = ph.file_name.clone();
-        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name
-        let companion = match ph.companion_jpeg.as_deref() {
-            Some(from) => {
-                let Some(c_file) = Path::new(from).file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
-                let c_to = dir.join(&c_file).to_string_lossy().to_string();
-                if Path::new(from) != Path::new(&c_to) && (Path::new(&c_to).exists() || !taken.insert(c_to.to_lowercase())) {
-                    clashes.push(format!("{c_file} (the companion JPEG of {})", file.to_string_lossy()));
-                    continue;
-                }
-                Some((from.to_string(), c_to))
-            }
-            None => None,
-        };
         plans.push(crate::rename::RenamePlan {
             id: id.0,
             from: name.clone(),
@@ -567,6 +567,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             from_path: Some(path.clone()),
             to_path: Some(to_s),
             companion,
+            problem: None,
         });
     }
     if !clashes.is_empty() {
@@ -593,8 +594,12 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// After a folder moved from `from` to `to`: a browsed folder at or below it follows.
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
-    // a library folder chosen at or below it follows too, as a source or as a filter
+    // a library folder chosen at or below it follows too, as a source or as a filter, and so do the folders of
+    // several sources shown together
     follow_library_folder(&mut s.library_folder, from, to);
+    for m in &mut s.source_union {
+        follow_library_folder(&mut m.folder, from, to);
+    }
     follow_library_folder(&mut s.filter.library_folder, from, to);
     // and so does the filter's own folder criterion, or the photos that moved with it would stop matching
     follow_library_folder(&mut s.filter.folder, from, to);
@@ -659,6 +664,24 @@ fn case_only_rest(path: &Path, lib: &Path) -> Option<std::path::PathBuf> {
     Some(names.as_path().to_path_buf())
 }
 
+/// The companion JPEGs (issue #1692) of the photos `relinks` moves from folder `from` to `to`,
+/// where they are inside it too: each record is re-pointed beside its raw, in the same step. No
+/// file moves for these ([`crate::Session::file_moves`]).
+pub(crate) fn companions_follow(s: &Session, relinks: &[Op], from: &str, to: &Path) -> Vec<Op> {
+    relinks
+        .iter()
+        .filter_map(|op| {
+            let Op::Relink { id, .. } = op else { return None };
+            let companion = s.catalog.photo(*id)?.companion_jpeg.as_deref()?;
+            let rest = lcc_catalog::query::folder_rest(companion, from).filter(|r| !r.is_empty())?;
+            rest.iter().all(|name| super::folders::plain_name(name)).then(|| {
+                let moved = rest.iter().fold(to.to_path_buf(), |d, name| d.join(name));
+                Op::SetCompanion { id: *id, companion: Some(moved.to_string_lossy().to_string()) }
+            })
+        })
+        .collect()
+}
+
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
@@ -691,7 +714,14 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         .catalog
         .photos()
         .filter_map(|p| match &p.source {
-            lcc_catalog::Source::File { path } => Path::new(path).strip_prefix(src).ok().map(|rel| (p.id, p.file_name.clone(), dst.join(rel))),
+            // found the way the folder lists find a photo (either separator, any letter case on Windows): a path
+            // spelled differently from the folder's would otherwise stay behind, pointing at the old place
+            lcc_catalog::Source::File { path } => {
+                let rest = lcc_catalog::query::folder_rest(path, from).filter(|r| !r.is_empty())?;
+                rest.iter()
+                    .all(|name| super::folders::plain_name(name))
+                    .then(|| (p.id, p.file_name.clone(), rest.iter().fold(dst.to_path_buf(), |d, name| d.join(name))))
+            }
             _ => None,
         })
         .map(|(id, file_name, np)| Op::Relink {
@@ -702,6 +732,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         })
         .collect();
     let n = ops.len();
+    ops.extend(companions_follow(s, &ops, from, dst));
     // what the library knows about the folder (and those inside it) goes along, in the same step
     ops.extend(s.catalog.folder_records_follow(from, to));
     let name = Path::new(to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

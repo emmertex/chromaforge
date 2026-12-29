@@ -79,13 +79,22 @@ pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
-    let prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
+    let mut prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
+    // the privacy choices as the library has them as the run starts (FX-243)
+    prepared.refresh_privacy(&app.session);
     let total = prepared.len();
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
+    // a clip being encoded says how far it is where the photo's name shows
+    let clip = progress.clone();
+    let prepared = prepared.on_video_progress(Arc::new(move |name: &str, x: f64| {
+        if let Ok(mut g) = clip.lock() {
+            g.1 = format!("{name} {:.0}%", x.clamp(0.0, 1.0) * 100.0);
+        }
+    }));
     let work = move || {
         let report = prepared.run(&c, &mut |done, name| {
             if let Ok(mut g) = p.lock() {

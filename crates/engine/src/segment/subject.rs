@@ -26,6 +26,8 @@ pub struct Subject {
     download: super::download::Downloader,
     /// The folder the installed pipeline model was loaded from.
     installed_from: Option<PathBuf>,
+    /// Why that model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
 }
 
 impl Subject {
@@ -50,8 +52,9 @@ impl Subject {
         if want == self.installed_from {
             return;
         }
+        self.refusal.clear();
         match &want {
-            Some(dir) => install(dir, activity.clone()),
+            Some(dir) => install(dir, activity.clone(), self.refusal.clone()),
             None => lcc_pipeline::auto_mask::set_subject_model(None),
         }
         self.installed_from = want;
@@ -108,30 +111,46 @@ impl Subject {
 
 /// Install the model in `dir` as the pipeline's subject model (loaded on first use).
 #[cfg(feature = "sam")]
-fn install(dir: &Path, activity: Activity) {
+fn install(dir: &Path, activity: Activity, refusal: crate::notice::Refusal) {
     use std::sync::Arc;
 
+    let folder = dir.to_path_buf();
     let runner = Arc::new(runner::Runner::new(dir.to_path_buf()));
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_raster::Plane> {
         let _task = activity.start("segment", "Finding the subject", crate::activity::Cancel::Drop("one model run inside a render; writes nothing"));
         let started = std::time::Instant::now();
         match runner.predict(rgb, w, h) {
             Ok(m) => {
+                refusal.clear();
                 log::info!("subject model: {w}×{h} in {:?} on {}", started.elapsed(), m.on);
                 Some(lcc_raster::Plane { width: m.side, height: m.side, data: m.data })
             }
             Err(e) => {
                 log::warn!("subject model: {e}");
+                // (a model that loads and fails one run, out of memory say, is not refused)
+                if let Some(why) = runner.load_error() {
+                    refusal.set(crate::notice::RefusedModel::Subject, &why, &folder);
+                }
                 None
             }
         }
     };
-    lcc_pipeline::auto_mask::set_subject_model(Some(Arc::new(run)));
+    install_run(dir, lcc_segment::fetch::BIREFNET_FILES.iter().map(|f| f.name), Arc::new(run));
+}
+
+/// Install `run` as the pipeline's subject model, named for the render caches by the files of `files` in `dir` as they
+/// are now (taken here, once: [`super::identity::model_identity`]). The one place the subject model is installed from
+/// files, with or without the model code itself (the default build's tests call it with a stand-in).
+#[cfg(any(feature = "sam", test))]
+pub(crate) fn install_run<'a>(dir: &Path, files: impl IntoIterator<Item = &'a str>, run: std::sync::Arc<lcc_pipeline::auto_mask::SubjectModel>) {
+    let identity = super::identity::model_identity(dir, files);
+    lcc_pipeline::auto_mask::set_subject_model_identified(Some(run), identity);
 }
 
 /// Runs the subject model on the graphics cards — one model per card, each photo on the card that would finish it
 /// first by the cards' own measured run times, so a batch keeps both busy — and on the processor (candle: Metal on
-/// macOS) when no card can.
+/// macOS) when no card can. On macOS the candle model on Metal goes first, the cards only if it fails
+/// ([`runner::first_backend`]): the wgpu runner is 3 to 4 times slower on Apple GPUs.
 #[cfg(feature = "sam")]
 pub mod runner {
     use std::path::PathBuf;
@@ -320,16 +339,48 @@ pub mod runner {
         pub on: String,
     }
 
+    /// Which implementation takes a photo first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Backend {
+        /// The wgpu runner on the graphics cards ([`Cards`]); the candle model when no card can.
+        Cards,
+        /// The candle model (Metal on macOS, else the CPU); the cards only when it fails.
+        Candle,
+    }
+
+    /// The backend a photo goes to first. On macOS it is the candle model on Metal: measured on 2026-12-14 with this
+    /// model on an M4 (10-core GPU) 4.0 s a photo against 13.8 s on the wgpu runner, and on an M4 Max (40-core GPU)
+    /// 1.2 to 1.5 s against 4.4 s, 3 to 4 times faster on both. The runner's kernels are plain f32 tiles written
+    /// for desktop Vulkan and DX12 (where it takes 2.2 s against 14 s on the CPU), with no Apple-specific path. Elsewhere
+    /// the runner leads. `<PREFIX>_SUBJECT_BACKEND` = `wgpu` or `candle` overrides it (for benchmarks); any other value
+    /// is ignored with a warning, as is an empty one.
+    pub(crate) fn first_backend(macos: bool, over: Option<&str>) -> Backend {
+        let default = if macos { Backend::Candle } else { Backend::Cards };
+        match over.map(str::trim) {
+            None | Some("") => default,
+            Some(v) if v.eq_ignore_ascii_case("wgpu") => Backend::Cards,
+            Some(v) if v.eq_ignore_ascii_case("candle") => Backend::Candle,
+            Some(v) => {
+                log::warn!("subject model: ignoring the backend `{v}` (use `wgpu` or `candle`)");
+                default
+            }
+        }
+    }
+
     pub struct Runner {
         dir: PathBuf,
         cards: Cards<gpu::Subject>,
         checkpoint: Mutex<Option<Arc<Ck>>>,
         cpu: Mutex<Option<BiRefNet>>,
+        first: Backend,
+        /// Why the candle model last failed to load (`None` once it has loaded).
+        refused: Mutex<Option<String>>,
     }
 
     impl Runner {
         pub fn new(dir: PathBuf) -> Self {
-            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None) }
+            let first = first_backend(cfg!(target_os = "macos"), lcc_brand::env("SUBJECT_BACKEND").as_deref());
+            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None), first, refused: Mutex::new(None) }
         }
 
         fn load(&self, card: Card) -> Result<gpu::Subject, String> {
@@ -340,14 +391,21 @@ pub mod runner {
             Ok(m)
         }
 
-        /// The matte of an RGB image (8-bit, row-major, `w × h`): on a graphics card, else the CPU.
+        /// The matte of an RGB image (8-bit, row-major, `w × h`): by the first backend ([`first_backend`]), and by the
+        /// other when that one can't.
         pub fn predict(&self, rgb: &[u8], w: usize, h: usize) -> Result<Matte, String> {
             let side = cpu::DEFAULT_INPUT;
             let planar = cpu::preprocess(rgb, w, h, side).map_err(|e| e.to_string())?;
-            let ran = self.cards.run("subject model", |c| self.load(c), |m| Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() }));
-            match ran {
-                Some(m) => Ok(m),
-                None => self.on_cpu(rgb, w, h),
+            let on_cards = || self.cards.run("subject model", |c| self.load(c), |m| Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() }));
+            match self.first {
+                Backend::Cards => match on_cards() {
+                    Some(m) => Ok(m),
+                    None => self.on_cpu(rgb, w, h),
+                },
+                Backend::Candle => self.on_cpu(rgb, w, h).or_else(|e| {
+                    log::warn!("subject model on candle: {e}; trying the graphics cards");
+                    on_cards().ok_or(e)
+                }),
             }
         }
 
@@ -365,6 +423,11 @@ pub mod runner {
             Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() })
         }
 
+        /// Why the model's files couldn't be loaded at the last try; `None` when they could.
+        pub fn load_error(&self) -> Option<String> {
+            self.refused.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
         /// The candle model: Metal on macOS (when a GPU is there), else the CPU, one photo at a time.
         pub fn on_cpu(&self, rgb: &[u8], w: usize, h: usize) -> Result<Matte, String> {
             let mut m = self.cpu.lock().unwrap_or_else(PoisonError::into_inner);
@@ -374,8 +437,9 @@ pub mod runner {
                         log::warn!("subject model on the GPU: {e}; using the CPU");
                         BiRefNet::load_cpu(&self.dir)
                     })
-                    .map_err(|e| e.to_string())?;
-                *m = Some(b);
+                    .map_err(|e| e.to_string());
+                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = b.as_ref().err().cloned();
+                *m = Some(b?);
             }
             let model = m.as_ref().ok_or("no model")?;
             let mut result = model.predict(rgb, w, h);
@@ -398,6 +462,24 @@ pub mod runner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Mac: candle first; elsewhere: the cards first; the override wins either way, in any case and with
+        /// spaces around it. An empty or unknown value changes nothing (the unknown one is logged).
+        #[test]
+        fn the_first_backend_follows_the_platform_unless_overridden() {
+            assert_eq!(first_backend(true, None), Backend::Candle);
+            assert_eq!(first_backend(false, None), Backend::Cards);
+            for macos in [true, false] {
+                assert_eq!(first_backend(macos, Some("wgpu")), Backend::Cards);
+                assert_eq!(first_backend(macos, Some("candle")), Backend::Candle);
+                assert_eq!(first_backend(macos, Some(" WGPU ")), Backend::Cards, "case and spaces");
+                assert_eq!(first_backend(macos, Some("Candle\n")), Backend::Candle, "case and a newline");
+                let default = first_backend(macos, None);
+                for odd in ["", "   ", "gpu", "metal", "wgpu,candle", "0", "candles"] {
+                    assert_eq!(first_backend(macos, Some(odd)), default, "`{odd}` is ignored (macos {macos})");
+                }
+            }
+        }
 
         /// A model that takes `ms(card)` milliseconds a run and says which card it ran on.
         fn timed(cards: &Cards<Card>, ms: impl Fn(Card) -> u64) -> Card {
@@ -495,4 +577,4 @@ pub mod runner {
 }
 
 #[cfg(not(feature = "sam"))]
-fn install(_: &Path, _: Activity) {}
+fn install(_: &Path, _: Activity, _: crate::notice::Refusal) {}

@@ -9,7 +9,7 @@ Platform hardware support vs. Lightroom. Sources: [gpu-pipeline.md](gpu-pipeline
 | AI on GPU / neural engine | Metal / DirectML / Core ML | Denoise GPU/CPU; SAM 3 Metal (candle); faces CPU/GPU | Denoise CPU/GPU | Denoise CPU/GPU | — | 🟡 no Core ML / Neural Engine / DirectML |
 | HDR (EDR) display | ✅ macOS EDR, Win HDR | ⬜ (table predates 2026-10-14; see Remaining) | ⬜ | ⬜ | ⬜ | ⬜ (`LR-VIEW-HDR-DISPLAY`) |
 | Monitor profile | Auto per display, follows window | 🟡 manual/per-screen | 🟡 | 🟡 | — | 🟡 macOS & X11 (`_ICC_PROFILE_n`/colord) follow window; Wayland first colord only; Windows first WCS registry profile only |
-| Second window / monitor | ✅ Classic | ✅ (`⌘F11`) | ✅ | ✅ | — | ✅ (Classic secondary-window keys missing) |
+| Secondary Display | ✅ Classic | ✅ (`⌘F11`) | ✅ | ✅ | — | ✅ (Classic Secondary Display keys missing) |
 | Pen pressure / tilt | ✅ pressure size/flow | ⬜ winit lacks tablet pressure | 🟡 winit touch force (untested) | ⬜ winit lacks X11/Wayland tablet | 🟡 pointer force | 🟡 Brush ▸ Pen Pressure where winit reports force; no tilt |
 | Trackpad gestures | Pinch zoom, pan | ✅ pinch, 2-finger pan | 🟡 winit | 🟡 | 🟡 | ✅ macOS |
 | Card readers / cameras | ✅ eject after import | ✅ mounted DCIM volumes | ✅ | ✅ | — | 🟡 no eject-after-import check, no MTP/PTP phones |
@@ -26,7 +26,7 @@ Platform hardware support vs. Lightroom. Sources: [gpu-pipeline.md](gpu-pipeline
 | Work | Hours | Notes / status |
 |---|---:|---|
 | HDR display (EDR / Windows HDR / Wayland) | done (2026-10-14, #47; GPU HDR 2026-10-21) | Vendored `egui-wgpu` (`vendor/egui-wgpu`) `Rgba16Float` scRGB/EDR (`wgpu::DisplayHdrInfo`), paper-white UI, GPU float loupe; X11/XWayland stays SDR (no protocol). Wayland (`apps/app/src/wayland_hdr.rs`, `crates/hdrmeta`) reads compositor headroom (`extended_target_volume`) or falls back to `Rgba16Float` BT.2100 PQ (`CHROMAFORGE_HDR_HEADROOM`, `CHROMAFORGE_HDR_PAPER_WHITE`, default 203 cd/m²). `chromaforge --hdr-probe`. Verified: Win11 RTX 4090 (12.9×), KDE KWin 6.7.5 RADV (1.4×), GNOME 50.1 / Mesa 26.2.6 RX 7900 XTX PQ (700 cd/m²), macOS M1 Max XDR. |
-| Per-monitor profile (Windows & Wayland) | 2–4 | Needs multi-monitor setup |
+| Per-monitor profile (Wayland) | 2–4 | Needs multi-monitor setup |
 | Pen pressure (macOS & Linux tablets) | 3–8 | Needs winit tablet events or pure-Rust tablet layer + hardware |
 | Remaining GPU stages (defringe, spots, masks) | 10–20 | |
 | Tethered capture hardware verification | 5–15 | Pure-Rust PTP (`nusb` USB, PTP/IP, sim) built; needs Canon/Nikon/Sony bodies |

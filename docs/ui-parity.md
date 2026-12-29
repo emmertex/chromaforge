@@ -14,12 +14,12 @@ Assessment of UI/UX vs Lightroom Classic / Lightroom desktop. Menu/shortcut rows
 
 | Area | Target | App | Ready | Gaps |
 |---|---|---|---:|---|
-| Layout & views | Lr grid/detail/edit; Classic modules | Photo Grid, Square Grid, Detail, Compare, Survey (≤48), Before/After, People, quick slideshow, second window, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
+| Layout & views | Lr grid/detail/edit; Classic modules | Photo Grid, Square Grid, Detail, Compare, Survey (≤48), Before/After, People, quick slideshow, Secondary Display, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
 | Develop panels & sliders | Light, Color, Effects, Detail, Optics, Geometry, Lens Blur, Calibration | all global sliders; scrub, double-click reset, Alt-drag previews | 80% | Lens Blur, Calibration depth; slider feel/Shift-drag unmeasured |
 | Crop, Upright, handles | handles, aspect lock, angle, overlays (`O`/`⇧O`), guided Upright | all implemented; overlay cycle on `⇧O` | 85% | crop cutout opacity (15.5) |
 | Masking tools | brush (A/B, flow, density, auto mask, pressure), linear/radial, range, AI, pins | brush, linear, radial, colour/luma range, add/subtract/intersect/invert, masks panel, pins | 65% | no pen pressure, depth range, AI masks |
 | Remove / heal | content-aware, heal, clone, visualize spots | heal, clone, auto source, visualize spots, red/pet eye | 65% | generative remove, detect distractions |
-| Zoom & navigation | Fit/Fill/1:1..11:1, Navigator, Space pan | Fit–800%, pinch, pan, Navigator-like, Space-held hand | 90% | `LR-VIEW-ZOOM` tiled zoom windows everywhere; diagnostic overlays (Visualize Spots, Point Color range, HDR range) still render whole frame |
+| Zoom & navigation | Fit/Fill, 1:16..16:1 (6%–1600%), Navigator, Space pan | Fit/Fill, 6%–1600%, pinch, pan, Navigator-like, Space-held hand | 90% | `LR-VIEW-ZOOM` tiled zoom windows everywhere; diagnostic overlays (Visualize Spots, Point Color range, HDR range) still render whole frame |
 | Library culling & metadata | ratings, flags, labels, painter, keywording, metadata, filter bar | ratings/flags/labels + advance, keyword list/sets/box, metadata, smart albums, filter bar | 85% | painter tool, quick collection, some Classic keys |
 | Shortcuts | Lightroom desktop & Classic keymaps | desktop keymap + Classic additions, editable | 85% | deliberate conflicts below; no Classic keymap layer |
 | Context menus | everywhere | 31 sites via `widgets::context_menu` (`crates/ui-egui/src/widgets.rs`); right-click while open closes & reopens at new spot incl. same widget (#1877 fixed) | 70% | unaudited item-by-item |
@@ -42,7 +42,7 @@ Remaining breakdown: zoom detail 8–15 h, brush pen pressure 3–6 h, accessibi
 |---|---|---|---|
 | Pick flag | `P` | `Z` | `Z` = zoom toggle (Classic) |
 | Photos panel (left) | `⌘⇧L` | `P` | `P` = Pick |
-| Expand/collapse edit sections | `⌘⌥1–5` | `⌘1–6` | `⌘0` Fit, `⌘1` 100%; Geometry inside Crop |
+| Expand/collapse edit sections | `⌘1–⌘9`, by position | `⌘1–6`, fixed | the keys follow your section order, in every module |
 | Histogram | `⌘⇧H` | `⌘0` | `⌘0` = Fit |
 | Square Grid | `⇧G` | — (`⇧G` = Guided Upright) | Guided Upright is a button in Crop |
 | Tool Overlay cycle | `⇧H` (Auto/Always/Selected/Never) | `H` (Classic) | `H` = Remove |
@@ -55,7 +55,7 @@ Remaining breakdown: zoom detail 8–15 h, brush pen pressure 3–6 h, accessibi
 
 - **Culling (`KEYC-RATING`)**: `0–5`, `6–9`, `P/X/U` reach egui on macOS despite native menu (PR #261, #283); `Shift+` applies and advances once (#1707); `[`/`]` rating in grids; `` ` `` flag cycle (`photo.cycleFlag`); `⌘↑`/`⌘↓` raise/lower flag; `\` filter bar; `⌘L` `library.toggleFilters` (G28). Details: [library-shortcuts.md](library-shortcuts.md).
 - **Keywords (`KEYC-METADATA`)**: `⌘⇧K` (`Ctrl+Shift+K` Win/Linux) runs `panel.editKeywords` (opens Keywords panel/Keyword List and Edit Keyword Tag dialog for selected keyword; no-op if none). Tests: `crates/ui-egui/src/tests_keyword_list.rs`.
-- **Grid thumbnail size (`KEYC-COMPARE`)**: `=`/`-`/`+` adjust thumbnail slider (90–480 pt; 1 col in Square Grid, next row-count step in Photo Grid, 30 pt in People; switches from Loupe to last grid). `⌘=` opens active photo in Loupe at Fit (`⌘=`/`⌘-` stay Zoom In/Out in Loupe).
+- **Grid thumbnail size (`KEYC-COMPARE`)**: `=`/`-`/`+` adjust thumbnail slider (90–480 pt; 1 col in Square Grid, next row-count step in Photo Grid, 30 pt in People; switches from Loupe to last grid). `Ctrl`/`⌘` + wheel and the slider go in fixed steps in the two library grids (20% in Photo Grid, 1 col in Square Grid) and keep one photo in place. `⌘=` opens active photo in Loupe at Fit (`⌘=`/`⌘-` stay Zoom In/Out in Loupe).
 - **Grid navigation (`KEYC-COMPARE`)**: `Home`/`End` jump to first/last; `Shift+Arrow` / `Ctrl+Shift+Arrow` extend selection without deselecting (disabled outside grids, in fullscreen/text fields/dialogs, or if overridden). `Cmd+O`/`Ctrl+O` opens Catalog. `Shift+H` cycles Tool Overlay (#224); Histogram moved to `Cmd+Alt+Shift+H` in Alternative set (`Cmd+Shift+H` Always-show Tool Overlay, `Ctrl+Shift+H` HDR with Last Settings on Win/Linux). Tests: `crates/ui-egui/src/tests_keymap.rs` (macOS native `Cmd+O` untested headless).
 - **Missing**: `Tab`/`⇧Tab` (Tab reserved for focus nav), `F5`, unverified platform defaults (`⌘M`/`⌘H`/`⌘Q`/`⌘W`).
 

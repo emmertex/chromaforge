@@ -226,9 +226,27 @@ fn an_unfinished_import_is_taken_up_after_a_restart() {
         s.close_library().unwrap();
     }
     {
+        // a plan is read as hostile input: only the catalog's photos, each once, in the order kept
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let named = serde_json::json!({"ids": [ids[2], 999_999_999u64, ids[0], ids[2], ids[1], ids[0]], "previews": "none"});
+        s.library.as_mut().unwrap().files.write_atomic(crate::finishing::FILE, named.to_string().as_bytes()).unwrap();
+        s.close_library().unwrap();
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.finish_pending.as_ref().map(|p| p.ids.clone()), Some(vec![ids[2], ids[0], ids[1]]));
+        // none of them in the catalog: nothing to finish
+        let gone = br#"{"ids": [999999998, 999999999], "previews": "none"}"#;
+        s.library.as_mut().unwrap().files.write_atomic(crate::finishing::FILE, gone).unwrap();
+        s.close_library().unwrap();
+    }
+    {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         assert!(s.finish_pending.is_none(), "nothing left to take up");
+        assert_eq!(kept_plan(&mut s).map(|p| p.ids), Some(vec![999_999_998, 999_999_999]), "opening doesn't rewrite it");
         s.library.as_mut().unwrap().files.write_atomic(crate::finishing::FILE, b"{not json").unwrap();
         s.close_library().unwrap();
     }

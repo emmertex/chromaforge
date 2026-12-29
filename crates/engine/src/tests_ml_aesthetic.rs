@@ -62,6 +62,8 @@ fn write_png(path: &Path, v: u8) {
 /// A library of photos `p00.png`… of brightness `shades`, the synthetic CLIP installed and [`BrightEncoder`] standing
 /// in for it.
 fn session_with(tag: &str, shades: &[u8]) -> (Session, PathBuf) {
+    // (the scores are made by the background pump, which would pause for another test's screen)
+    crate::sched::dont_wait_for_other_screens();
     let d = temp_dir(tag);
     let models_dir = d.join("ml-models");
     let src = d.join("clip-src");

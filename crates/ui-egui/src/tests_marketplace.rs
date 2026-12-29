@@ -19,8 +19,11 @@ const LOOK: &str = "test.uimarket.look";
 const ELSEWHERE: &str = "test.uimarket.elsewhere";
 
 fn plugin(id: &str, version: &str) -> Vec<u8> {
-    let manifest =
-        json!({"id": id, "name": "Market Tools", "version": version, "permissions": {"catalog": true, "network": ["api.example.org"]}}).to_string();
+    plugin_asking(id, version, json!({"catalog": true, "network": ["api.example.org"]}))
+}
+
+fn plugin_asking(id: &str, version: &str, permissions: Value) -> Vec<u8> {
+    let manifest = json!({"id": id, "name": "Market Tools", "version": version, "permissions": permissions}).to_string();
     let esc = manifest.replace('"', "\\\"");
     let src = format!(
         r#"(module (memory (export "memory") 2)
@@ -122,6 +125,7 @@ fn the_marketplace_lists_installs_and_updates() {
     window::LIVE.set(true);
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.startup_update_check = true;
     h.settle(T);
 
     open(&mut h, true, None);
@@ -158,15 +162,33 @@ fn the_marketplace_lists_installs_and_updates() {
     assert!(granted.is_empty(), "installing grants nothing: {granted:?}");
     assert!(has(&h, &format!("pluginEnabled:{TOOLS}")), "the new plug-in shows on the Installed tab");
 
+    // an update of an installed plug-in is the Installed tab's. The Marketplace tab draws no
+    // update control for it, no Refresh, and no automatic-update box
+    let installed_page = |h: &mut Headless| {
+        let r = h.request("engine.execute", json!({"command": "plugins.page", "params": {"id": TOOLS, "tab": "about", "open": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        finish(h);
+    };
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     open(&mut h, false, None);
     open(&mut h, true, Some(TOOLS));
     assert_eq!(version().as_deref(), Some("1.0.0"));
-    assert!(has(&h, "button:marketplaceUpdateAll") && has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "{:?}", h.painted_text());
-    assert!(h.click_as_user(&format!("button:marketplaceUpdate:{TOOLS}")));
+    for gone in ["button:marketplaceUpdateAll", "button:marketplaceRefresh", "marketplaceAutoUpdate"] {
+        assert!(!has(&h, gone), "{gone} isn't drawn: {:?}", h.painted_text());
+    }
+    for gone in [format!("button:marketplaceUpdate:{TOOLS}"), format!("marketplaceAuto:{TOOLS}"), format!("button:marketplaceInstall:{TOOLS}")] {
+        assert!(!has(&h, &gone), "{gone} isn't drawn on an installed plug-in's entry");
+    }
+    assert!(!shown(&h, "Update"), "no update label on the Marketplace tab: {:?}", h.painted_text());
+    // the Installed tab has them: Update, Update All, and the automatic-update box
+    installed_page(&mut h);
+    assert!(has(&h, "button:pluginUpdateAll") && has(&h, &format!("button:pluginUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(shown(&h, "Version 1.1.0 is available") && has(&h, &format!("pluginAutoUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(h.click_as_user(&format!("button:pluginUpdate:{TOOLS}")));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")));
+    assert!(!has(&h, &format!("button:pluginUpdate:{TOOLS}")) && !has(&h, "button:pluginUpdateAll"));
 
     market.list(TOOLS, "1.2.0", "vetted", &plugin(TOOLS, "1.2.0"), json!({}));
     open(&mut h, false, None);
@@ -174,18 +196,154 @@ fn the_marketplace_lists_installs_and_updates() {
     h.settle(T);
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"), "off by default");
+    // Update All, from the Installed tab
     open(&mut h, true, Some(TOOLS));
-    assert!(h.click_as_user("marketplaceAutoUpdate"));
+    installed_page(&mut h);
+    assert!(h.click_as_user("button:pluginUpdateAll"));
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    market.list(TOOLS, "1.3.0", "vetted", &plugin(TOOLS, "1.3.0"), json!({}));
+    open(&mut h, false, None);
+    open(&mut h, true, Some(TOOLS));
+    installed_page(&mut h);
+    assert!(h.click_as_user(&format!("pluginAutoUpdate:{TOOLS}")));
+    h.settle(T);
     open(&mut h, false, None);
     window::look_again();
     h.settle(T);
     finish(&mut h);
-    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    assert_eq!(version().as_deref(), Some("1.3.0"), "{:?}", h.painted_text());
 
     // Remove lives on the Installed tab
     open(&mut h, true, Some(TOOLS));
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
 }
+/// The shared manager swapped for one with a folder of its own; dropping puts the old one back.
+struct OnDisk {
+    before: Option<lcc_plugins::Manager>,
+    dir: std::path::PathBuf,
+}
+
+impl OnDisk {
+    fn new(fetcher: Arc<Counting>) -> OnDisk {
+        let dir = std::env::temp_dir().join(format!("lcc-ui-go-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = lcc_plugins::Manager::open(&dir).unwrap();
+        m.set_fetcher(fetcher);
+        let before = lcc_engine::cmd::plugins::manager().replace(m);
+        OnDisk { before, dir }
+    }
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        *lcc_engine::cmd::plugins::manager() = self.before.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Go Back on the automatic update's notice is the user's click: what they allowed stays allowed,
+/// though the code it goes back to differs (a command's rollback would drop it).
+#[test]
+fn go_back_on_the_update_notice_keeps_what_the_user_allowed() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    // going back needs a plug-in folder, where the version before is kept
+    let _folder = OnDisk::new(counting);
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    lcc_engine::cmd::plugins::allow_by_user(&mut h.app.session, &json!({"id": TOOLS, "group": "catalog"})).unwrap();
+    click(&mut h, "button:toastAction");
+    assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
+    let allowed = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
+    assert!(allowed.catalog, "{allowed:?}");
+}
+
+/// A script can put a button that runs `plugin.rollback` on screen (`ui.toast`), with whatever label it likes. The user's
+/// click on it is not their Go Back: it is the command, which keeps no grant for different code.
+#[test]
+fn a_scripts_rollback_button_is_not_the_users_go_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    let _folder = OnDisk::new(counting);
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    lcc_engine::cmd::plugins::allow_by_user(&mut h.app.session, &json!({"id": TOOLS, "group": "catalog"})).unwrap();
+    h.app.ui.toast_action = None;
+    let shown = h.request(
+        "ui.toast",
+        json!({"kind": "action", "text": "All done", "button": "OK", "command": "plugin.rollback", "params": {"id": TOOLS}}),
+        T,
+    );
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.settle(T);
+    click(&mut h, "button:toastAction");
+    assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
+    let allowed = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
+    assert!(!allowed.catalog, "the grant was kept by a button a script made: {allowed:?}");
+}
+
+/// The automatic pass starts only where the app may do network work by itself and keeps its settings: a
+/// headless session, `--memory` or `NO_PREFS` run (the host flag is off) installs nothing. Where it runs, an
+/// installed update says so with both versions and a button that goes back.
+#[test]
+fn the_automatic_pass_runs_only_on_a_host_that_may_and_says_what_it_installed_with_a_way_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    let fetched = counting.fetches();
+
+    assert!(!h.app.startup_update_check, "a headless session is not a host that may");
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "no automatic pass without the host's say-so");
+    assert_eq!(counting.fetches(), fetched, "and nothing fetched");
+    assert!(h.app.ui.toast_action.is_none());
+
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    let notice = h.app.ui.toast_action.clone().expect("the install is announced with a way back");
+    assert_eq!((notice.command.as_str(), &notice.params), ("plugin.rollback", &json!({"id": TOOLS})), "{notice:?}");
+    for part in [format!("Name of {TOOLS}"), "1.0.0".to_string(), "1.1.0".to_string()] {
+        assert!(notice.text.contains(&part), "{part}: {}", notice.text);
+    }
+
+    // an update that asks for more is left for the user, and the notice says why
+    h.app.ui.toast_action = None;
+    let more = json!({"catalog": true, "network": ["api.example.org", "evil.example"]});
+    market.list(TOOLS, "1.2.0", "vetted", &plugin_asking(TOOLS, "1.2.0", more), json!({}));
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"), "it stays as it is");
+    let said: Vec<String> = h.app.ui.toasts_shown().iter().map(|t| t.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Not updated automatically") && t.contains("evil.example")), "the notice says why: {said:?}");
+}
+
 // ---- One dialog: the Plug-in Manager's Installed and Marketplace tabs ----
 
 /// Counts fetches of the marketplace index, serving what `inner` serves.
@@ -208,6 +366,74 @@ impl Counting {
     fn fetches(&self) -> usize {
         self.index.load(std::sync::atomic::Ordering::SeqCst)
     }
+}
+
+/// A fetcher whose network can be switched off: `fail` makes every fetch end as "couldn't connect", and `down` is
+/// what the shared reachability check would say after such failures. Counts the index fetches it was asked for.
+#[derive(Debug)]
+struct Offline {
+    inner: Arc<Counting>,
+    fail: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl lcc_plugins::Fetch for Offline {
+    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>, String> {
+        self.get_checked(url, max).map_err(|e| e.message)
+    }
+
+    fn get_checked(&self, url: &str, max: u64) -> Result<Vec<u8>, lcc_plugins::updates::FetchError> {
+        if Some(url) == lcc_engine::cmd::marketplace::index_url().as_deref() {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lcc_plugins::updates::FetchError { message: "could not connect: no route to host".into(), unreachable: true });
+        }
+        self.inner.get(url, max).map_err(Into::into)
+    }
+
+    fn network_unreachable(&self) -> bool {
+        self.down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn an_unreachable_network_skips_the_fetch_on_opening_says_so_on_installed_and_the_next_opening_after_recovery_fetches() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, counting) = served_app();
+    let offline = Arc::new(Offline { inner: counting, fail: true.into(), down: false.into(), attempts: 0.into() });
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_fetcher(offline.clone());
+
+    // the network is down but nothing has said so yet: opening tries, fails, and the failure is not the day's fetch
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 1, "opening tried the fetch");
+    assert!(lcc_engine::cmd::marketplace::refresh_due(), "a fetch that never got through leaves the index due");
+    assert_eq!(tab(&h), "installed");
+    assert!(
+        h.painted_text().iter().any(|t| t.contains("Updates from the marketplace may be out of date: could not connect")),
+        "the Installed tab says why: {:?}",
+        h.painted_text()
+    );
+
+    // now the shared check knows: the next opening uses what is saved and starts no fetch
+    offline.down.store(true, SeqCst);
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 1, "no fetch while the network is known to be down");
+
+    // recovered: the next opening fetches and the notice goes
+    offline.down.store(false, SeqCst);
+    offline.fail.store(false, SeqCst);
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 2, "the opening after recovery fetches");
+    assert!(!h.painted_text().iter().any(|t| t.contains("may be out of date")), "the notice is gone once the index is fetched");
 }
 
 /// Demo app on a served marketplace listing [`TOOLS`] and [`LOOK`] (both vetted), counting fetches.
@@ -262,8 +488,12 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
     assert_eq!(tab(&h), "marketplace");
-    for w in ["button:marketplaceRefresh", "marketplaceCommunity", "marketplaceAutoUpdate", &format!("marketplaceEntry:{TOOLS}")] {
+    for w in ["marketplaceCommunity", &format!("marketplaceEntry:{TOOLS}")] {
         assert!(has(&h, w), "the Marketplace tab has {w}");
+    }
+    // the list is fetched when the window opens; neither tab draws a refresh control
+    for w in ["button:marketplaceRefresh", "marketplaceAutoUpdate", "button:marketplaceUpdateAll"] {
+        assert!(!has(&h, w), "the Marketplace tab has no {w}");
     }
     click(&mut h, "pluginsTab:installed");
     assert_eq!(tab(&h), "installed");
@@ -290,31 +520,26 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
 }
 
 #[test]
-fn the_marketplace_fetches_when_its_tab_is_first_shown_in_each_opening() {
+fn the_index_is_fetched_once_when_the_plug_in_manager_opens_whichever_tab_shows() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _restore = Restore;
     let (mut h, _market, counting) = served_app();
 
+    // the Installed tab shows updates from the index too, so opening fetches it
     exec(&mut h, "plugins.manager", json!({"open": true}));
-    for _ in 0..5 {
-        h.step();
-    }
-    assert_eq!(counting.fetches(), 0, "the Installed tab doesn't touch the network");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "opening fetches the list");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "the first look at the Marketplace fetches its list");
     click(&mut h, "pluginsTab:installed");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "once per opening");
+    assert_eq!(counting.fetches(), 1, "once per opening, with no refresh control on either tab");
 
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.manager", json!({"open": true}));
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "reopened on Installed: no fetch yet");
-    click(&mut h, "pluginsTab:marketplace");
-    finish(&mut h);
-    assert_eq!(counting.fetches(), 2, "the next opening fetches again on its first Marketplace view");
+    assert_eq!(counting.fetches(), 2, "the next opening fetches again");
 }
 
 #[test]
@@ -355,15 +580,41 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     assert_eq!(tab(&h), "installed");
     assert!(has(&h, &format!("pluginEnabled:{LOOK}")));
 
-    // an update stays on the Marketplace
+    // an update is made on the Installed tab
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
     finish(&mut h);
-    click(&mut h, &format!("button:marketplaceUpdate:{TOOLS}"));
+    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "no update button on the Marketplace tab");
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    assert!(!has(&h, "button:pluginRefresh") && !has(&h, "button:marketplaceRefresh"), "the Installed tab has no refresh control either");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert_eq!(tab(&h), "marketplace", "an update leaves the tab where it is");
+    assert_eq!(tab(&h), "installed", "an update leaves the tab where it is");
+}
+
+/// An update from the index that can't be installed says why on the Installed tab, where it was asked for: the
+/// Marketplace tab's own message line isn't up to show it.
+#[test]
+fn an_index_update_that_fails_says_why_on_the_installed_tab() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, _) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    // the index names a file whose hash isn't the one served
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({"sha256": "0".repeat(64)}));
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
+    finish(&mut h);
+    h.settle(T);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "nothing was installed");
+    assert!(shown(&h, "the downloaded file isn't the one the marketplace lists"), "it says why: {:?}", h.painted_text());
 }
 
 fn window_rect(h: &Headless) -> egui::Rect {
@@ -454,4 +705,20 @@ fn the_installed_tab_doesnt_grow_by_itself_with_large_interface_text() {
         (size.y - OPENS_HIGH).abs() < 10.0,
         "the window stays about {OPENS_HIGH} high (large text adds a few pixels), not growing frame by frame: {size:?}"
     );
+}
+
+/// A published picture of the Plug-in Manager names a made-up folder, never one of the computer it is taken on.
+#[test]
+fn the_plugin_manager_shows_a_made_up_folder_only_for_a_picture() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _counting) = served_app();
+    for example in [true, false] {
+        h.app.example_machine = example;
+        open(&mut h, true, None);
+        exec(&mut h, "plugins.manager", json!({"open": true}));
+        finish(&mut h);
+        assert_eq!(shown(&h, crate::example_machine::PLUGINS_DIR), example, "{:?}", h.painted_text());
+        open(&mut h, false, None);
+    }
 }

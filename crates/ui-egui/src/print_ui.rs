@@ -1,8 +1,13 @@
 use crate::json_ext::JsonExt as _;
+use lcc_engine::creations::JobOutput;
+use lcc_engine::job_memory::JobBudget;
+use lcc_print::review::SelectionBasis;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_layout::tokens::{PhotoInfo, expand};
+use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
 use lcc_print::{Destination, LayoutStyle, PrintSettings};
@@ -14,6 +19,13 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 const MAX_JOB_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
+
+/// The ids a print command names (`ids`), if it does.
+fn named_ids(p: &Value) -> Result<Option<Vec<PhotoId>>, String> {
+    let Some(v) = p.get("ids").filter(|v| !v.is_null()) else { return Ok(None) };
+    let list = v.as_array().ok_or("ids must be an array of photo ids")?;
+    list.iter().map(|v| v.as_u64().map(PhotoId).ok_or_else(|| format!("ids must be photo ids, not {v}"))).collect::<Result<_, _>>().map(Some)
+}
 const RULER: f32 = 18.0;
 
 const RESIZE_HANDLE: f32 = 10.0;
@@ -227,6 +239,62 @@ fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
+/// `warnings`, and the one about the renders if there is one.
+fn with_warning(mut warnings: Vec<String>, renders: &Option<String>) -> Vec<String> {
+    warnings.extend(renders.clone());
+    warnings
+}
+
+/// How many photos a print would take, without listing them.
+fn job_count(app: &mut LccApp, one: bool) -> usize {
+    if one {
+        return usize::from(app.session.active().is_some());
+    }
+    let selected = app.session.selection.ids.len();
+    if selected > 0 { selected } else { app.session.visible().len() }
+}
+
+/// Most photos in a saved print: its pages are kept in the catalog, which holds a layout up to a set size.
+const MAX_SAVED_PHOTOS: usize = 5_000;
+
+/// Refuses a print or saved print of more photos than it holds (`max`), rather than leaving some out.
+fn check_job_count(count: usize, what: &str, max: usize) -> Result<(), String> {
+    if count > max {
+        return Err(format!("{count} photos are selected and {what} takes at most {max}: select fewer photos"));
+    }
+    Ok(())
+}
+
+/// The commands that start a print. They come here and not through the module's other commands so that a job too
+/// large for this computer keeps its figures. `None`: not one of them.
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    Some(match id {
+        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button (to the printer or
+        // file its Print Job panel names)
+        "dialog.print" if app.ui.module != crate::module::ModuleId::Print => app.run_typed("module.print", json!({})),
+        "dialog.print" => app.run_typed("printui.print", p.clone()),
+        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
+        "app.print" => {
+            let mut params = p.clone();
+            if !params.is_object() {
+                params = json!({});
+            }
+            *params.field_mut("destination") = json!("pdf");
+            app.run_typed("printui.print", params)
+        }
+        "printui.print" | "printui.printOne" => {
+            ensure_loaded(app);
+            let r = start(app, id, p);
+            if r.is_ok() {
+                persist_reported(app, None);
+            }
+            r
+        }
+        _ => return None,
+    })
+}
+
+/// The photos a print takes: the active one, else the selection, else everything shown.
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
@@ -234,9 +302,9 @@ pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
 
     let sel = app.session.selection.ids.clone();
     if !sel.is_empty() {
-        return sel.into_iter().take(MAX_JOB_PHOTOS).collect();
+        return sel;
     }
-    app.session.visible().iter().copied().take(MAX_JOB_PHOTOS).collect()
+    app.session.visible().to_vec()
 }
 
 fn ids_text(ids: &[PhotoId]) -> Vec<String> {
@@ -244,7 +312,33 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
 }
 
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+    crate::book::photo_info(app, id)
+}
+
+/// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
+/// listed, so a job of the whole catalog costs no more to preview than a short one.
+fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usize), String> {
+    let count = job_count(app, false);
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
+    let pages = app.print.settings.page_count(count).map_err(|e| e.to_string())?;
+    let page = page.min(pages.saturating_sub(1));
+    let settings = &app.print.settings;
+    let doc = if app.session.selection.ids.is_empty() {
+        let photos = app.session.visible();
+        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
+    } else {
+        let photos = &app.session.selection.ids;
+        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((doc, page, pages))
+}
+
+/// How many pages the job has, and how many photos.
+fn job_size(app: &mut LccApp) -> Result<(usize, usize), String> {
+    let count = job_count(app, false);
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
+    Ok((app.print.settings.page_count(count).map_err(|e| e.to_string())?, count))
 }
 
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
@@ -444,8 +538,8 @@ fn persist_reported(app: &mut LccApp, ctx: Option<&egui::Context>) {
 }
 
 fn state_json(app: &mut LccApp) -> Value {
-    let (pages, photos, err) = match document(app) {
-        Ok((d, ids)) => (d.pages.len(), ids.len(), None),
+    let (pages, photos, err) = match job_size(app) {
+        Ok((pages, photos)) => (pages, photos, None),
         Err(e) => (0, 0, Some(e)),
     };
     let pu = &app.print;
@@ -739,7 +833,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             s.validate().map_err(|e| e.to_string())?;
         }
         "printui.page" => {
-            let n = document(app).map(|d| d.0.pages.len()).unwrap_or(1).max(1);
+            let n = job_size(app).map(|s| s.0).unwrap_or(1).max(1);
             let want = match (p.get("page").and_then(Value::as_u64), p.get("delta").and_then(Value::as_i64)) {
                 (Some(pg), _) => (pg as usize).saturating_sub(1),
                 (None, Some(d)) => (app.print.page as i64 + d).clamp(0, n as i64 - 1) as usize,
@@ -988,8 +1082,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             #[cfg(target_arch = "wasm32")]
             return Err("printing is not available in the browser".into());
         }
-        "printui.print" | "printui.printOne" => return start(app, id, p),
         "printui.saveCreation" => {
+            let count = job_count(app, false);
+            check_job_count(count, "a saved print", MAX_SAVED_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let (mut doc, ids) = document(app)?;
             if ids.is_empty() {
@@ -1048,7 +1143,7 @@ fn write_checked(
     files.iter().try_for_each(|(path, bytes)| write(path, bytes))
 }
 
-fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
     }
@@ -1060,19 +1155,54 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if let Some(d) = p.get("destination") {
         settings.destination = serde_json::from_value(d.clone()).map_err(|e| format!("destination: {e}"))?;
     }
-    let ids = job_photos(app, one);
+    let named = named_ids(p)?;
+    check_job_count(named.as_ref().map_or_else(|| job_count(app, one), Vec::len), "a print", MAX_JOB_PHOTOS)?;
+    let basis = if one {
+        SelectionBasis::One
+    } else if named.is_some() || !app.session.selection.ids.is_empty() {
+        SelectionBasis::Selection
+    } else {
+        SelectionBasis::AllVisible
+    };
+    let ids = match named {
+        Some(ids) => ids,
+        None => job_photos(app, one),
+    };
     if ids.is_empty() {
         return Err("no photos to print".into());
     }
+    if let Some(gone) = ids.iter().find(|id| app.session.catalog.photo(**id).is_none()) {
+        return Err(format!("no photo {}", gone.0).into());
+    }
     let printer = p.get("printer").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
-    let path = match settings.destination {
-        Destination::Printer => {
-            if printer.trim().is_empty() {
-                return Err("choose a printer (Find Printers, or enter an ipp:// URI or, on Windows, the printer's name)".into());
-            }
-            lcc_print::send::check_printer(&printer).map_err(|e| e.to_string())?;
-            String::new()
+    let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
+    // what needs no file and no printer: the address's form, then whether this computer can hold the job, then
+    // whether a large one is wanted; only then is a file name asked for
+    if settings.destination == Destination::Printer {
+        if printer.trim().is_empty() {
+            return Err("choose a printer (Find Printers, or enter an ipp:// URI or, on Windows, the printer's name)".into());
         }
+        lcc_print::send::check_printer(&printer).map_err(|e| e.to_string())?;
+    }
+    let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
+    let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
+        lcc_pipeline::OutputDepth::U16
+    } else {
+        lcc_pipeline::OutputDepth::U8
+    };
+    // (pages are drawn at the job's own resolution even in a draft, and a printer may want them as pictures)
+    let output = if settings.destination == Destination::Pdf { JobOutput::Pdf } else { JobOutput::Paged { dpi: settings.job.dpi, bleed: false } };
+    let budget = JobBudget::here(app.session.job_memory_override, None);
+    let refused = |e: lcc_engine::creations::PrepareError| {
+        CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution"))
+    };
+    let root = app.session.scratch_dir.clone();
+    let asked = lcc_engine::creations::spill_asked(p).map_err(|e| e.to_string())?;
+    let spill = lcc_engine::creations::precheck_print(&doc, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
+    let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
+    lcc_engine::creations::confirmed(p, review)?;
+    let path = match settings.destination {
+        Destination::Printer => String::new(),
         Destination::Pdf | Destination::Jpeg => {
             let given = p.get("path").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
             match given {
@@ -1095,7 +1225,6 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     // every file this print writes, not only the one the user named: a JPEG print of several
     // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
     let targets = match settings.destination {
@@ -1108,15 +1237,11 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
     let guard = app.session.original_guard();
 
-    let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
-
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
-    let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
-        lcc_pipeline::OutputDepth::U16
-    } else {
-        lcc_pipeline::OutputDepth::U8
-    };
-    let (jobs, infos) = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth)?;
+    let mut prepared =
+        lcc_engine::creations::prepare_jobs_spilling(&mut app.session, &doc, dpi, depth, output, &budget, "print", spill).map_err(refused)?;
+    let finish = lcc_engine::creations::PrintFinish { sharpening: settings.job.sharpening, media: settings.job.media, color: color.clone() };
+    prepared.set_finish(finish);
     let pages = doc.pages.len();
     let title = app.print.template.clone().unwrap_or_else(|| "Print".into());
     let write = app.services.write_shared.clone();
@@ -1127,9 +1252,17 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
-        let mut src = lcc_engine::creations::run_jobs_until(jobs, infos, &|| stop.load(std::sync::atomic::Ordering::Relaxed))?;
-        src.sharpen_for_print(settings.job.sharpening, settings.job.media);
-        src.apply_print_color(&color);
+        // memory running short: the row says so, and critical memory pauses it (✕ ends the pause)
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+        let src = match lcc_engine::creations::run_jobs_on_row(prepared, &watch) {
+            Ok(src) => src,
+            // stopped for memory with nothing written: a result like any other, not an error
+            Err(lcc_engine::creations::RenderStop::Pressure(refusal)) => return Ok(json!({"stopped": "pressure", "held": refusal.needed})),
+            Err(e) => return Err(e.to_string()),
+        };
+        let small = src.warning().map(str::to_string);
         let text = lcc_print::text::ShapedText::with_system_fonts();
         let progress = &mut |page: usize, pages: usize| {
             if page.saturating_add(1) >= pages {
@@ -1156,10 +1289,11 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                         subtype: "GTS_PDFX".into(),
                         identifier: color.profile_name.clone().unwrap_or_else(|| "Printer profile".into()),
                         info: color.profile_name.clone(),
+                        components: lcc_print::color::profile_channels(&profile),
                         profile,
-                        components: 3,
                     }),
                     photo_profile: color.profile.clone(),
+                    page_counts: Vec::new(),
                 };
                 if dest == Destination::Printer {
                     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into());
@@ -1180,13 +1314,13 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                         "copies": sent.copies,
                         "state": sent.state.as_ref().map(|s| s.label()),
                         "pages": sent.pages,
-                        "warnings": sent.warnings,
+                        "warnings": with_warning(sent.warnings, &small),
                     }));
                 }
                 let out = lcc_print::output::to_pdf(&doc, &settings, &src, &text, &opt, progress).map_err(|e| e.to_string())?;
                 let bytes = out.files.into_iter().next().ok_or("the PDF was not written")?;
                 write_checked(&guard, &[(&path, &bytes)], &write_file)?;
-                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
+                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": with_warning(out.warnings, &small)}))
             }
             Destination::Jpeg => {
                 let out = lcc_print::output::to_jpeg_icc(&doc, &settings, &src, &text, color.profile.as_deref().map(Vec::as_slice), progress)
@@ -1195,7 +1329,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 let paths = lcc_engine::creations::page_paths(&path, out.files.len(), 1, Some("jpg"));
                 let files: Vec<(&str, &[u8])> = paths.iter().map(String::as_str).zip(out.files.iter().map(Vec::as_slice)).collect();
                 write_checked(&guard, &files, &write_file)?;
-                Ok(json!({"paths": paths, "pages": out.pages, "warnings": out.warnings}))
+                Ok(json!({"paths": paths, "pages": out.pages, "warnings": with_warning(out.warnings, &small)}))
             }
         }
     };
@@ -1209,12 +1343,18 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.print.busy = false;
             sync_trust(&mut app.print);
             match r {
+                Ok(v) if v.get("stopped").and_then(Value::as_str) == Some("pressure") => {
+                    let msg = crate::i18n::tr("Printing stopped: the computer ran short of memory. Nothing was written or sent.").to_string();
+                    app.print.last = Some(v);
+                    app.toast_error(ctx, msg);
+                }
                 Ok(v) => {
-                    let msg = if let Some(j) = v.get("job") {
+                    let mut msg = if let Some(j) = v.get("job") {
                         crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
                     } else {
                         crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
                     };
+                    msg += &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v));
                     app.print.last = Some(v);
                     app.toast(ctx, msg);
                 }
@@ -1245,10 +1385,14 @@ impl Module for PrintModule {
         ModuleId::Print
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::PRINT_LEFT
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::PRINT_RIGHT
+    }
+    // `center` places both columns itself
+    fn own_sides(&self) -> bool {
+        true
     }
     fn toolbar(&self, ui: &mut egui::Ui, app: &mut LccApp) {
         toolbar(ui, app);
@@ -1271,11 +1415,16 @@ fn cmd(app: &mut LccApp, ctx: &egui::Context, id: &str, p: Value) {
 
 fn toolbar(ui: &mut egui::Ui, app: &mut LccApp) {
     let t = Tokens::get(ui.ctx());
-    let n = document(app).map(|d| d.0.pages.len()).unwrap_or(0);
-    let photos = job_photos(app, false).len();
+    let n = job_size(app).map(|s| s.0).unwrap_or(0);
+    let photos = job_count(app, false);
     egui::Panel::bottom("print_toolbar")
-        .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .exact_size(crate::look::dense(ui).map_or(t.bottom_bar_h, |s| s.grid.footer_h))
+        .frame(egui::Frame::NONE.fill(crate::look::dense(ui).map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 0,
+        }))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let ctx = ui.ctx().clone();
@@ -1323,37 +1472,30 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
-    // the left column leaves the right one its minimum
-    let right_min = if crate::module::module_edge(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
-    if crate::module::module_edge(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
+    if crate::module::edge_visible(app, Edge::Left) {
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left));
         template_browser(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
-    if crate::module::module_edge(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+    if crate::module::edge_visible(app, Edge::Right) {
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right));
         settings_panels(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }
     app.canvas_rect = Some(area);
     canvas(ui, app, area);
-}
-
-fn heading(ui: &mut egui::Ui, title: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(13.0)).color(t.text));
-    ui.separator();
 }
 
 const TEMPLATE_CMDS: crate::template_browser::Cmds = crate::template_browser::Cmds {
@@ -1367,103 +1509,115 @@ const TEMPLATE_CMDS: crate::template_browser::Cmds = crate::template_browser::Cm
 
 fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
     let ctx = ui.ctx().clone();
-    egui::ScrollArea::vertical().id_salt("print-templates").show(ui, |ui| {
-        heading(ui, "Template Browser");
-        let current = app.print.template.clone();
-        let mut rows: Vec<crate::template_browser::Row> = builtin_templates()
-            .into_iter()
-            .map(|t| crate::template_browser::Row { shown: crate::i18n::tr(&t.0).to_string(), name: t.0, builtin: true, folder: None })
-            .collect();
-        rows.extend(app.print.user_templates.iter().map(|t| crate::template_browser::Row {
-            name: t.name.clone(),
-            shown: t.name.clone(),
-            builtin: false,
-            folder: t.folder.clone(),
-        }));
-        let ids = crate::template_browser::Ids { template: "print:template:", folder: "print:templateFolder:", salt: "print-template-folder" };
-        let actions = crate::template_browser::show(ui, &ids, &rows, &app.print.template_folders, current.as_deref());
-        crate::template_browser::dispatch(app, &ctx, actions, &TEMPLATE_CMDS);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let id = egui::Id::new("print-new-template");
-            let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Template name")).desired_width(120.0));
-            crate::access::label(&r, "Template name");
-            app.text_focus |= r.has_focus();
-            ui.data_mut(|d| d.insert_temp(id, name.clone()));
-            let b = ui.button("+");
-            register(&ctx, "print:saveTemplate", b.rect);
-            if b.clicked() && !name.trim().is_empty() {
-                cmd(app, &ctx, "printui.saveTemplate", json!({"name": name}));
-                ui.data_mut(|d| d.insert_temp(id, String::new()));
+    crate::panels::classic::stack(
+        app,
+        ui,
+        crate::module::PRINT_LEFT,
+        "print-templates",
+        |_, _| true,
+        |app, ui, p| match p {
+            PanelId::PrintTemplates => {
+                let current = app.print.template.clone();
+                let mut rows: Vec<crate::template_browser::Row> = builtin_templates()
+                    .into_iter()
+                    .map(|t| crate::template_browser::Row { shown: crate::i18n::tr(&t.0).to_string(), name: t.0, builtin: true, folder: None })
+                    .collect();
+                rows.extend(app.print.user_templates.iter().map(|t| crate::template_browser::Row {
+                    name: t.name.clone(),
+                    shown: t.name.clone(),
+                    builtin: false,
+                    folder: t.folder.clone(),
+                }));
+                let ids =
+                    crate::template_browser::Ids { template: "print:template:", folder: "print:templateFolder:", salt: "print-template-folder" };
+                let actions = crate::template_browser::show(ui, &ids, &rows, &app.print.template_folders, current.as_deref());
+                crate::template_browser::dispatch(app, &ctx, actions, &TEMPLATE_CMDS);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let id = egui::Id::new("print-new-template");
+                    let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Template name")).desired_width(120.0));
+                    crate::access::label(&r, "Template name");
+                    app.text_focus |= r.has_focus();
+                    ui.data_mut(|d| d.insert_temp(id, name.clone()));
+                    let b = ui.button("+");
+                    register(&ctx, "print:saveTemplate", b.rect);
+                    if b.clicked() && !name.trim().is_empty() {
+                        cmd(app, &ctx, "printui.saveTemplate", json!({"name": name}));
+                        ui.data_mut(|d| d.insert_temp(id, String::new()));
+                    }
+                });
             }
-        });
-        heading(ui, "Saved Prints");
-        let open = app.print.creation;
-        for c in lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Print)) {
-            let r = ui.pick_label(open == Some(c.id.0), format!("{} ({})", c.name, c.photos.len()));
-            register(&ctx, format!("print:creation:{}", c.id.0), r.rect);
-            if r.clicked() {
-                cmd(app, &ctx, "creation.open", json!({"id": c.id.0}));
+            PanelId::PrintSaved => {
+                let open = app.print.creation;
+                for c in lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Print)) {
+                    let r = ui.pick_label(open == Some(c.id.0), format!("{} ({})", c.name, c.photos.len()));
+                    register(&ctx, format!("print:creation:{}", c.id.0), r.rect);
+                    if r.clicked() {
+                        cmd(app, &ctx, "creation.open", json!({"id": c.id.0}));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let id = egui::Id::new("print-new-creation");
+                    let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Name")).desired_width(120.0));
+                    crate::access::label(&r, "Name");
+                    app.text_focus |= r.has_focus();
+                    ui.data_mut(|d| d.insert_temp(id, name.clone()));
+                    let b = ui.button(crate::i18n::tr("Create Saved Print"));
+                    register(&ctx, "print:saveCreation", b.rect);
+                    if b.clicked() && !name.trim().is_empty() {
+                        cmd(app, &ctx, "printui.saveCreation", json!({"name": name}));
+                        ui.data_mut(|d| d.insert_temp(id, String::new()));
+                    }
+                });
             }
-        }
-        ui.horizontal(|ui| {
-            let id = egui::Id::new("print-new-creation");
-            let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Name")).desired_width(120.0));
-            crate::access::label(&r, "Name");
-            app.text_focus |= r.has_focus();
-            ui.data_mut(|d| d.insert_temp(id, name.clone()));
-            let b = ui.button(crate::i18n::tr("Create Saved Print"));
-            register(&ctx, "print:saveCreation", b.rect);
-            if b.clicked() && !name.trim().is_empty() {
-                cmd(app, &ctx, "printui.saveCreation", json!({"name": name}));
-                ui.data_mut(|d| d.insert_temp(id, String::new()));
-            }
-        });
-        heading(ui, "Guides");
-        let g = &mut app.print;
-        for (k, label, v) in [
-            ("show", "Show Guides", &mut g.show),
-            ("rulers", "Rulers", &mut g.rulers),
-            ("margins", "Margins and Gutters", &mut g.margins),
-            ("cells", "Image Cells", &mut g.cells),
-            ("bleed", "Page Bleed", &mut g.bleed),
-            ("dimensions", "Dimensions", &mut g.dimensions),
-        ] {
-            let r = ui.checkbox(v, crate::i18n::tr(label));
-            register(&ctx, format!("print:guide:{k}"), r.rect);
-        }
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Units"));
-            for u in [Unit::Inches, Unit::Centimeters, Unit::Millimeters] {
-                let r = ui.pick_label(g.units == u, u.label());
-                register(&ctx, format!("print:units:{}", u.label()), r.rect);
-                if r.clicked() {
-                    g.units = u;
+            PanelId::PrintGuides => {
+                let g = &mut app.print;
+                for (k, label, v) in [
+                    ("show", "Show Guides", &mut g.show),
+                    ("rulers", "Rulers", &mut g.rulers),
+                    ("margins", "Margins and Gutters", &mut g.margins),
+                    ("cells", "Image Cells", &mut g.cells),
+                    ("bleed", "Page Bleed", &mut g.bleed),
+                    ("dimensions", "Dimensions", &mut g.dimensions),
+                ] {
+                    let r = ui.checkbox(v, crate::i18n::tr(label));
+                    register(&ctx, format!("print:guide:{k}"), r.rect);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::tr("Units"));
+                    for u in [Unit::Inches, Unit::Centimeters, Unit::Millimeters] {
+                        let r = ui.pick_label(g.units == u, u.label());
+                        register(&ctx, format!("print:units:{}", u.label()), r.rect);
+                        if r.clicked() {
+                            g.units = u;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::tr("Snap"));
+                    for (s, label) in [(Snap::Off, "Off"), (Snap::Cells, "Cells"), (Snap::Grid, "Grid")] {
+                        let r = ui.pick_label(g.snap == s, crate::i18n::tr(label));
+                        register(&ctx, format!("print:snap:{label}"), r.rect);
+                        if r.clicked() {
+                            g.snap = s;
+                        }
+                    }
+                });
+                if g.snap == Snap::Grid {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::tr("Grid Size"));
+                        if let Some(v) = len_field_in(ui, "print:gridSize", g.grid_size, g.units, (MIN_GRID_PT, MAX_GRID_PT)) {
+                            g.grid_size = v;
+                        }
+                        ui.label(g.units.label());
+                    });
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Snap"));
-            for (s, label) in [(Snap::Off, "Off"), (Snap::Cells, "Cells"), (Snap::Grid, "Grid")] {
-                let r = ui.pick_label(g.snap == s, crate::i18n::tr(label));
-                register(&ctx, format!("print:snap:{label}"), r.rect);
-                if r.clicked() {
-                    g.snap = s;
-                }
-            }
-        });
-        if g.snap == Snap::Grid {
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::tr("Grid Size"));
-                if let Some(v) = len_field_in(ui, "print:gridSize", g.grid_size, g.units, (MIN_GRID_PT, MAX_GRID_PT)) {
-                    g.grid_size = v;
-                }
-                ui.label(g.units.label());
-            });
-        }
-    });
+            _ => {}
+        },
+    );
 }
 
 fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
@@ -1472,312 +1626,329 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
     let unit = app.print.units;
     let mut selected = app.print.selected;
     let mut new_cell = app.print.new_cell;
-    egui::ScrollArea::vertical().id_salt("print-settings").show(ui, |ui| {
-        let s = &mut app.print.settings;
-        heading(ui, "Layout Style");
-        let style = match s.layout {
-            LayoutStyle::SingleImage { .. } => 0,
-            LayoutStyle::PicturePackage(_) => 1,
-            LayoutStyle::CustomPackage { .. } => 2,
-        };
-        for (i, label) in ["Single Image / Contact Sheet", "Picture Package", "Custom Package"].into_iter().enumerate() {
-            let r = ui.radio(style == i, crate::i18n::tr(label));
-            register(&ctx, format!("print:style:{i}"), r.rect);
-            if r.clicked() && style != i {
-                s.layout = match i {
-                    0 => LayoutStyle::SingleImage { grid: lcc_layout::grid::Grid::new(1, 1) },
-                    1 => LayoutStyle::PicturePackage(lcc_print::PackageSpec { cells: vec![lcc_layout::Size::inches(5.0, 7.0)], gap: 9.0 }),
-                    _ => {
-                        let c = s.page.content();
-                        LayoutStyle::CustomPackage {
-                            pages: vec![lcc_layout::PageLayout {
-                                cells: vec![lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, c.w / 2.0, c.h / 2.0))],
-                                guides: Vec::new(),
-                            }],
+    // (Layout or Cells: the one that doesn't apply to the layout style isn't drawn)
+    crate::panels::classic::stack(app, ui, crate::module::PRINT_RIGHT, "print-settings", crate::module::panel_applies, |app, ui, p| match p {
+        PanelId::PrintStyle => {
+            let s = &mut app.print.settings;
+            let style = match s.layout {
+                LayoutStyle::SingleImage { .. } => 0,
+                LayoutStyle::PicturePackage(_) => 1,
+                LayoutStyle::CustomPackage { .. } => 2,
+            };
+            for (i, label) in ["Single Image / Contact Sheet", "Picture Package", "Custom Package"].into_iter().enumerate() {
+                let r = ui.radio(style == i, crate::i18n::tr(label));
+                register(&ctx, format!("print:style:{i}"), r.rect);
+                if r.clicked() && style != i {
+                    s.layout = match i {
+                        0 => LayoutStyle::SingleImage { grid: lcc_layout::grid::Grid::new(1, 1) },
+                        1 => LayoutStyle::PicturePackage(lcc_print::PackageSpec { cells: vec![lcc_layout::Size::inches(5.0, 7.0)], gap: 9.0 }),
+                        _ => {
+                            let c = s.page.content();
+                            LayoutStyle::CustomPackage {
+                                pages: vec![lcc_layout::PageLayout {
+                                    cells: vec![lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, c.w / 2.0, c.h / 2.0))],
+                                    guides: Vec::new(),
+                                }],
+                            }
                         }
-                    }
-                };
+                    };
+                }
             }
         }
-        heading(ui, "Image Settings");
-        let im = &mut s.image;
-        ui.checkbox(&mut im.zoom_to_fill, crate::i18n::tr("Zoom to Fill"));
-        ui.checkbox(&mut im.rotate_to_fit, crate::i18n::tr("Rotate to Fit"));
-        ui.checkbox(&mut im.repeat_one, crate::i18n::tr("Repeat One Photo per Page"));
-        let mut stroke = im.stroke.is_some();
-        if ui.checkbox(&mut stroke, crate::i18n::tr("Stroke Border")).changed() {
-            im.stroke = stroke.then_some(lcc_layout::Stroke { width: 1.0, color: lcc_layout::BLACK });
-        }
-        if let Some(st) = &mut im.stroke {
-            ui.add(egui::Slider::new(&mut st.width, 0.25..=20.0).text(crate::i18n::tr("Width (pt)")));
-        }
-        match &mut s.layout {
-            LayoutStyle::SingleImage { grid } => {
-                heading(ui, "Layout");
-                ui.add(egui::Slider::new(&mut grid.rows, 1..=15).text(crate::i18n::tr("Rows")));
-                ui.add(egui::Slider::new(&mut grid.cols, 1..=15).text(crate::i18n::tr("Columns")));
-                ui.add(egui::Slider::new(&mut grid.gutter_y, 0.0..=72.0).text(crate::i18n::tr("Vertical Gutter (pt)")));
-                ui.add(egui::Slider::new(&mut grid.gutter_x, 0.0..=72.0).text(crate::i18n::tr("Horizontal Gutter (pt)")));
-                ui.checkbox(&mut grid.keep_square, crate::i18n::tr("Keep Square"));
+        PanelId::PrintImage => {
+            let s = &mut app.print.settings;
+            let im = &mut s.image;
+            ui.checkbox(&mut im.zoom_to_fill, crate::i18n::tr("Zoom to Fill"));
+            ui.checkbox(&mut im.rotate_to_fit, crate::i18n::tr("Rotate to Fit"));
+            ui.checkbox(&mut im.repeat_one, crate::i18n::tr("Repeat One Photo per Page"));
+            let mut stroke = im.stroke.is_some();
+            if ui.checkbox(&mut stroke, crate::i18n::tr("Stroke Border")).changed() {
+                im.stroke = stroke.then_some(lcc_layout::Stroke { width: 1.0, color: lcc_layout::BLACK });
             }
-            LayoutStyle::PicturePackage(spec) => {
-                heading(ui, "Cells");
-                ui.horizontal_wrapped(|ui| {
-                    for (w, h) in [(2.0, 2.5), (2.5, 3.5), (3.0, 7.0), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
-                        let r = ui.button(format!("{w}×{h}"));
-                        register(&ctx, format!("print:addCell:{w}x{h}"), r.rect);
-                        if r.clicked() && spec.cells.len() < 64 {
-                            spec.cells.push(lcc_layout::Size::inches(w, h));
-                        }
-                    }
-                });
-                let mut remove = None;
-                for (i, c) in spec.cells.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        if let Some(v) = len_field(ui, &format!("print:cellW:{i}"), c.w, unit) {
-                            c.w = v;
-                        }
-                        ui.label("×");
-                        if let Some(v) = len_field(ui, &format!("print:cellH:{i}"), c.h, unit) {
-                            c.h = v;
-                        }
-                        ui.label(unit.label());
-                        let r = ui.small_button("✕").on_hover_text(crate::i18n::tr("Remove Cell"));
-                        register(&ctx, format!("print:removeCell:{i}"), r.rect);
-                        if r.clicked() {
-                            remove = Some(i);
+            if let Some(st) = &mut im.stroke {
+                ui.add(egui::Slider::new(&mut st.width, 0.25..=20.0).text(crate::i18n::tr("Width (pt)")));
+            }
+        }
+        PanelId::PrintLayout => {
+            let s = &mut app.print.settings;
+            if let LayoutStyle::SingleImage { grid } = &mut s.layout {
+                {
+                    ui.add(egui::Slider::new(&mut grid.rows, 1..=15).text(crate::i18n::tr("Rows")));
+                    ui.add(egui::Slider::new(&mut grid.cols, 1..=15).text(crate::i18n::tr("Columns")));
+                    ui.add(egui::Slider::new(&mut grid.gutter_y, 0.0..=72.0).text(crate::i18n::tr("Vertical Gutter (pt)")));
+                    ui.add(egui::Slider::new(&mut grid.gutter_x, 0.0..=72.0).text(crate::i18n::tr("Horizontal Gutter (pt)")));
+                    ui.checkbox(&mut grid.keep_square, crate::i18n::tr("Keep Square"));
+                }
+            }
+        }
+        PanelId::PrintCells => {
+            let s = &mut app.print.settings;
+            match &mut s.layout {
+                LayoutStyle::SingleImage { .. } => {}
+                LayoutStyle::PicturePackage(spec) => {
+                    ui.horizontal_wrapped(|ui| {
+                        for (w, h) in [(2.0, 2.5), (2.5, 3.5), (3.0, 7.0), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
+                            let r = ui.button(format!("{w}×{h}"));
+                            register(&ctx, format!("print:addCell:{w}x{h}"), r.rect);
+                            if r.clicked() && spec.cells.len() < 64 {
+                                spec.cells.push(lcc_layout::Size::inches(w, h));
+                            }
                         }
                     });
+                    let mut remove = None;
+                    for (i, c) in spec.cells.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if let Some(v) = len_field(ui, &format!("print:cellW:{i}"), c.w, unit) {
+                                c.w = v;
+                            }
+                            ui.label("×");
+                            if let Some(v) = len_field(ui, &format!("print:cellH:{i}"), c.h, unit) {
+                                c.h = v;
+                            }
+                            ui.label(unit.label());
+                            let r = ui.small_button("✕").on_hover_text(crate::i18n::tr("Remove Cell"));
+                            register(&ctx, format!("print:removeCell:{i}"), r.rect);
+                            if r.clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove.filter(|i| *i < spec.cells.len()) {
+                        spec.cells.remove(i);
+                    }
+                    if new_cell_row(ui, &ctx, &mut new_cell, unit) && spec.cells.len() < MAX_CELLS {
+                        spec.cells.push(lcc_layout::Size::new(new_cell.0, new_cell.1));
+                    }
+                    if ui.button(crate::i18n::tr("Clear Layout")).clicked() {
+                        spec.cells.clear();
+                    }
+                    ui.add(egui::Slider::new(&mut spec.gap, 0.0..=36.0).text(crate::i18n::tr("Gap (pt)")));
                 }
-                if let Some(i) = remove.filter(|i| *i < spec.cells.len()) {
-                    spec.cells.remove(i);
-                }
-                if new_cell_row(ui, &ctx, &mut new_cell, unit) && spec.cells.len() < MAX_CELLS {
-                    spec.cells.push(lcc_layout::Size::new(new_cell.0, new_cell.1));
-                }
-                if ui.button(crate::i18n::tr("Clear Layout")).clicked() {
-                    spec.cells.clear();
-                }
-                ui.add(egui::Slider::new(&mut spec.gap, 0.0..=36.0).text(crate::i18n::tr("Gap (pt)")));
-            }
-            LayoutStyle::CustomPackage { pages } => {
-                heading(ui, "Cells");
-                ui.label(crate::i18n::tr("Drag cells on the page to move them."));
-                ui.label(crate::i18n::tr("Click a cell, then drag its corner to resize it."));
-                ui.horizontal_wrapped(|ui| {
-                    for (w, h) in [(2.5, 3.5), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
-                        if ui.button(format!("{w}×{h}")).clicked()
-                            && let Some(pg) = pages.first_mut()
-                        {
-                            let c = s.page.content();
-                            let sz = lcc_layout::Size::inches(w, h);
-                            pg.cells.push(lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, sz.w.min(c.w), sz.h.min(c.h))));
+                LayoutStyle::CustomPackage { pages } => {
+                    ui.label(crate::i18n::tr("Drag cells on the page to move them."));
+                    ui.label(crate::i18n::tr("Click a cell, then drag its corner to resize it."));
+                    ui.horizontal_wrapped(|ui| {
+                        for (w, h) in [(2.5, 3.5), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
+                            if ui.button(format!("{w}×{h}")).clicked()
+                                && let Some(pg) = pages.first_mut()
+                            {
+                                let c = s.page.content();
+                                let sz = lcc_layout::Size::inches(w, h);
+                                pg.cells.push(lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, sz.w.min(c.w), sz.h.min(c.h))));
+                            }
+                        }
+                    });
+                    if new_cell_row(ui, &ctx, &mut new_cell, unit)
+                        && let Some(pg) = pages.first_mut()
+                        && pg.cells.len() < MAX_CELLS
+                    {
+                        let c = s.page.content();
+                        pg.cells.push(lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, new_cell.0.min(c.w), new_cell.1.min(c.h))));
+                        selected = Some(pg.cells.len() - 1);
+                    }
+                    let size = s.page.size;
+                    if let Some(pg) = pages.first_mut()
+                        && let Some(i) = selected.filter(|i| *i < pg.cells.len())
+                    {
+                        ui.label(crate::i18n::tr_format!("Selected cell {n}", n = i + 1));
+                        let mut remove = false;
+                        if let Some(c) = pg.cells.get_mut(i) {
+                            let r = &mut c.rect;
+                            egui::Grid::new("print-selected-cell").num_columns(4).show(ui, |ui| {
+                                ui.label(crate::i18n::tr("W"));
+                                if let Some(v) = len_field(ui, "print:selW", r.w, unit) {
+                                    r.w = v.min(size.w);
+                                }
+                                ui.label(crate::i18n::tr("H"));
+                                if let Some(v) = len_field(ui, "print:selH", r.h, unit) {
+                                    r.h = v.min(size.h);
+                                }
+                                ui.end_row();
+
+                                ui.label(crate::i18n::tr("X"));
+                                if let Some(v) = pos_field(ui, "print:selX", r.x, unit) {
+                                    r.x = v.clamp(0.0, (size.w - r.w).max(0.0));
+                                }
+                                ui.label(crate::i18n::tr("Y"));
+                                if let Some(v) = pos_field(ui, "print:selY", r.y, unit) {
+                                    r.y = v.clamp(0.0, (size.h - r.h).max(0.0));
+                                }
+                                ui.end_row();
+                            });
+                            let b = ui.button(crate::i18n::tr("Remove Cell"));
+                            register(&ctx, "print:removeSelected", b.rect);
+                            remove = b.clicked();
+                        }
+                        if remove {
+                            pg.cells.remove(i);
+                            selected = None;
                         }
                     }
-                });
-                if new_cell_row(ui, &ctx, &mut new_cell, unit)
-                    && let Some(pg) = pages.first_mut()
-                    && pg.cells.len() < MAX_CELLS
-                {
-                    let c = s.page.content();
-                    pg.cells.push(lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, new_cell.0.min(c.w), new_cell.1.min(c.h))));
-                    selected = Some(pg.cells.len() - 1);
-                }
-                let size = s.page.size;
-                if let Some(pg) = pages.first_mut()
-                    && let Some(i) = selected.filter(|i| *i < pg.cells.len())
-                {
-                    ui.label(crate::i18n::tr_format!("Selected cell {n}", n = i + 1));
-                    let mut remove = false;
-                    if let Some(c) = pg.cells.get_mut(i) {
-                        let r = &mut c.rect;
-                        egui::Grid::new("print-selected-cell").num_columns(4).show(ui, |ui| {
-                            ui.label(crate::i18n::tr("W"));
-                            if let Some(v) = len_field(ui, "print:selW", r.w, unit) {
-                                r.w = v.min(size.w);
-                            }
-                            ui.label(crate::i18n::tr("H"));
-                            if let Some(v) = len_field(ui, "print:selH", r.h, unit) {
-                                r.h = v.min(size.h);
-                            }
-                            ui.end_row();
-
-                            ui.label(crate::i18n::tr("X"));
-                            if let Some(v) = pos_field(ui, "print:selX", r.x, unit) {
-                                r.x = v.clamp(0.0, (size.w - r.w).max(0.0));
-                            }
-                            ui.label(crate::i18n::tr("Y"));
-                            if let Some(v) = pos_field(ui, "print:selY", r.y, unit) {
-                                r.y = v.clamp(0.0, (size.h - r.h).max(0.0));
-                            }
-                            ui.end_row();
-                        });
-                        let b = ui.button(crate::i18n::tr("Remove Cell"));
-                        register(&ctx, "print:removeSelected", b.rect);
-                        remove = b.clicked();
-                    }
-                    if remove {
-                        pg.cells.remove(i);
+                    if ui.button(crate::i18n::tr("Clear Layout")).clicked()
+                        && let Some(pg) = pages.first_mut()
+                    {
+                        pg.cells.clear();
                         selected = None;
                     }
                 }
-                if ui.button(crate::i18n::tr("Clear Layout")).clicked()
-                    && let Some(pg) = pages.first_mut()
-                {
-                    pg.cells.clear();
-                    selected = None;
-                }
             }
         }
-        heading(ui, "Margins");
-        let m = &mut s.page.margins;
-        for (label, v) in [("Left", &mut m.left), ("Right", &mut m.right), ("Top", &mut m.top), ("Bottom", &mut m.bottom)] {
-            ui.add(egui::Slider::new(v, 0.0..=216.0).text(crate::i18n::tr(label)));
-        }
-        heading(ui, "Page");
-        let o = &mut s.options;
-        let mut bg = Color32::from_rgba_unmultiplied(o.background[0], o.background[1], o.background[2], 255);
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Page Background Color"));
-            let r = crate::color_readout::on_picker(ui.color_edit_button_srgba(&mut bg), [bg.r(), bg.g(), bg.b()]);
-            crate::access::label(&r, "Page Background Color");
-            if r.changed() {
-                o.background = [bg.r(), bg.g(), bg.b(), 255];
+        PanelId::PrintMargins => {
+            let s = &mut app.print.settings;
+            let m = &mut s.page.margins;
+            for (label, v) in [("Left", &mut m.left), ("Right", &mut m.right), ("Top", &mut m.top), ("Bottom", &mut m.bottom)] {
+                ui.add(egui::Slider::new(v, 0.0..=216.0).text(crate::i18n::tr(label)));
             }
-        });
-        let mut plate = o.identity_plate.is_some();
-        let r = ui.checkbox(&mut plate, crate::i18n::tr("Identity Plate"));
-        register(&ctx, "print:identityPlate", r.rect);
-        if r.changed() {
-            o.identity_plate = plate.then(|| lcc_print::job::IdentityPlate { text: lcc_brand::DISPLAY_NAME.to_string(), ..Default::default() });
         }
-        if let Some(pl) = &mut o.identity_plate {
-            let r = ui.text_edit_singleline(&mut pl.text);
-            app.text_focus |= r.has_focus();
-            ui.add(egui::Slider::new(&mut pl.opacity, 0.0..=1.0).text(crate::i18n::tr("Opacity")));
-            ui.add(egui::Slider::new(&mut pl.size, 6.0..=96.0).text(crate::i18n::tr("Size")));
-            ui.checkbox(&mut pl.every_image, crate::i18n::tr("Render on every image"));
-        }
-        let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
-        register(&ctx, "print:pageNumbers", r.rect);
-        ui.checkbox(&mut o.page_info, crate::i18n::tr("Page Info"));
-        if page_has_crop_marks(&s.layout) {
-            let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
-            register(&ctx, "print:cropMarks", r.rect);
-        } else {
-            // a package's photos are cut apart along its Cut Guides
+        PanelId::PrintPage => {
+            let s = &mut app.print.settings;
+            let o = &mut s.options;
+            let mut bg = Color32::from_rgba_unmultiplied(o.background[0], o.background[1], o.background[2], 255);
             ui.horizontal(|ui| {
-                use lcc_print::CutGuides;
-                ui.label(crate::i18n::tr("Cut Guides"));
-                for (v, label) in [(CutGuides::Off, "Off"), (CutGuides::Lines, "Lines"), (CutGuides::CropMarks, "Crop Marks")] {
-                    let r = ui.pick_label(o.cut_guides == v, crate::i18n::tr(label));
-                    register(&ctx, format!("print:cutGuides:{label}"), r.rect);
-                    if r.clicked() {
-                        o.cut_guides = v;
-                    }
+                ui.label(crate::i18n::tr("Page Background Color"));
+                let r = crate::color_readout::on_picker(ui.color_edit_button_srgba(&mut bg), [bg.r(), bg.g(), bg.b()]);
+                crate::access::label(&r, "Page Background Color");
+                if r.changed() {
+                    o.background = [bg.r(), bg.g(), bg.b(), 255];
                 }
             });
-        }
-        let mut info = o.photo_info.is_some();
-        let r = ui.checkbox(&mut info, crate::i18n::tr("Photo Info"));
-        register(&ctx, "print:photoInfo", r.rect);
-        if r.changed() {
-            o.photo_info = info.then(|| "{Filename}".to_string());
-        }
-        if let Some(tpl) = &mut o.photo_info {
-            egui::ComboBox::from_id_salt("print-photo-info").selected_text(tpl.as_str()).show_ui(ui, |ui| {
-                for tok in ["{Filename}", "{Title}", "{Caption}", "{Date}", "{Exposure}", "{Camera}", "{Filename} · {Exposure}"] {
-                    ui.pick_value(tpl, tok.to_string(), tok);
-                }
-            });
-        }
-        ui.add(egui::Slider::new(&mut o.font_size, 4.0..=24.0).text(crate::i18n::tr("Font Size")));
-        heading(ui, "Print Job");
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Print to:"));
-            for (d, label) in [(Destination::Printer, "Printer"), (Destination::Pdf, "PDF File"), (Destination::Jpeg, "JPEG File")] {
-                let r = ui.pick_label(s.destination == d, crate::i18n::tr(label));
-                register(&ctx, format!("print:dest:{label}"), r.rect);
-                if r.clicked() {
-                    s.destination = d;
-                }
-            }
-        });
-        ui.checkbox(&mut s.job.draft, crate::i18n::tr("Draft Mode Printing"));
-        ui.add(egui::Slider::new(&mut s.job.dpi, 72.0..=720.0).step_by(1.0).text(crate::i18n::tr("Print Resolution (ppi)")));
-        ui.horizontal(|ui| {
-            use lcc_print::PrintSharpening;
-            let mut on = s.job.sharpening != PrintSharpening::Off;
-            let r = ui.checkbox(&mut on, crate::i18n::tr("Print Sharpening"));
-            register(&ctx, "print:sharpening", r.rect);
+            let mut plate = o.identity_plate.is_some();
+            let r = ui.checkbox(&mut plate, crate::i18n::tr("Identity Plate"));
+            register(&ctx, "print:identityPlate", r.rect);
             if r.changed() {
-                s.job.sharpening = if on { PrintSharpening::Standard } else { PrintSharpening::Off };
+                o.identity_plate = plate.then(|| lcc_print::job::IdentityPlate { text: lcc_brand::DISPLAY_NAME.to_string(), ..Default::default() });
             }
-            if on {
-                let levels = [(PrintSharpening::Low, "Low"), (PrintSharpening::Standard, "Standard"), (PrintSharpening::High, "High")];
-                let cur = levels.iter().find(|l| l.0 == s.job.sharpening).map_or("Standard", |l| l.1);
-                egui::ComboBox::from_id_salt("print-sharpen-amount").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
-                    for (v, label) in levels {
-                        ui.pick_value(&mut s.job.sharpening, v, crate::i18n::tr(label));
+            if let Some(pl) = &mut o.identity_plate {
+                let r = ui.text_edit_singleline(&mut pl.text);
+                app.text_focus |= r.has_focus();
+                ui.add(egui::Slider::new(&mut pl.opacity, 0.0..=1.0).text(crate::i18n::tr("Opacity")));
+                ui.add(egui::Slider::new(&mut pl.size, 6.0..=96.0).text(crate::i18n::tr("Size")));
+                ui.checkbox(&mut pl.every_image, crate::i18n::tr("Render on every image"));
+            }
+            let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
+            register(&ctx, "print:pageNumbers", r.rect);
+            ui.checkbox(&mut o.page_info, crate::i18n::tr("Page Info"));
+            if page_has_crop_marks(&s.layout) {
+                let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
+                register(&ctx, "print:cropMarks", r.rect);
+            } else {
+                // a package's photos are cut apart along its Cut Guides
+                ui.horizontal(|ui| {
+                    use lcc_print::CutGuides;
+                    ui.label(crate::i18n::tr("Cut Guides"));
+                    for (v, label) in [(CutGuides::Off, "Off"), (CutGuides::Lines, "Lines"), (CutGuides::CropMarks, "Crop Marks")] {
+                        let r = ui.pick_label(o.cut_guides == v, crate::i18n::tr(label));
+                        register(&ctx, format!("print:cutGuides:{label}"), r.rect);
+                        if r.clicked() {
+                            o.cut_guides = v;
+                        }
                     }
                 });
             }
-        });
-        if s.job.sharpening != lcc_print::PrintSharpening::Off {
+            let mut info = o.photo_info.is_some();
+            let r = ui.checkbox(&mut info, crate::i18n::tr("Photo Info"));
+            register(&ctx, "print:photoInfo", r.rect);
+            if r.changed() {
+                o.photo_info = info.then(|| "{Filename}".to_string());
+            }
+            if let Some(tpl) = &mut o.photo_info {
+                egui::ComboBox::from_id_salt("print-photo-info").selected_text(tpl.as_str()).show_ui(ui, |ui| {
+                    for tok in ["{Filename}", "{Title}", "{Caption}", "{Date}", "{Exposure}", "{Camera}", "{Filename} · {Exposure}"] {
+                        ui.pick_value(tpl, tok.to_string(), tok);
+                    }
+                });
+            }
+            ui.add(egui::Slider::new(&mut o.font_size, 4.0..=24.0).text(crate::i18n::tr("Font Size")));
+        }
+        PanelId::PrintJob => {
+            let s = &mut app.print.settings;
             ui.horizontal(|ui| {
-                use lcc_print::PrintMedia;
-                ui.label(crate::i18n::tr("Media Type"));
-                for (v, label) in [(PrintMedia::Glossy, "Glossy"), (PrintMedia::Matte, "Matte")] {
-                    let r = ui.pick_label(s.job.media == v, crate::i18n::tr(label));
+                ui.label(crate::i18n::tr("Print to:"));
+                for (d, label) in [(Destination::Printer, "Printer"), (Destination::Pdf, "PDF File"), (Destination::Jpeg, "JPEG File")] {
+                    let r = ui.pick_label(s.destination == d, crate::i18n::tr(label));
+                    register(&ctx, format!("print:dest:{label}"), r.rect);
                     if r.clicked() {
-                        s.job.media = v;
+                        s.destination = d;
                     }
                 }
             });
-        }
-        color_management(ui, app, &ctx);
-        let s = &mut app.print.settings;
-        if s.destination == Destination::Jpeg {
-            ui.add(egui::Slider::new(&mut s.job.jpeg_quality, 10..=100).text(crate::i18n::tr("JPEG Quality")));
-        }
-        if s.destination == Destination::Printer {
-            ui.add(egui::Slider::new(&mut s.job.copies, 1..=99).text(crate::i18n::tr("Copies")));
+            ui.checkbox(&mut s.job.draft, crate::i18n::tr("Draft Mode Printing"));
+            ui.add(egui::Slider::new(&mut s.job.dpi, 72.0..=720.0).step_by(1.0).text(crate::i18n::tr("Print Resolution (ppi)")));
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut app.print.printer_uri).hint_text("ipp://host/printers/name").desired_width(190.0));
-                crate::access::label(&r, "Printer address");
-                app.text_focus |= r.has_focus();
-                let b = ui.button(crate::i18n::tr("Find"));
-                register(&ctx, "print:findPrinters", b.rect);
-                if b.clicked() {
-                    cmd(app, &ctx, "printui.printers", json!({}));
+                use lcc_print::PrintSharpening;
+                let mut on = s.job.sharpening != PrintSharpening::Off;
+                let r = ui.checkbox(&mut on, crate::i18n::tr("Print Sharpening"));
+                register(&ctx, "print:sharpening", r.rect);
+                if r.changed() {
+                    s.job.sharpening = if on { PrintSharpening::Standard } else { PrintSharpening::Off };
+                }
+                if on {
+                    let levels = [(PrintSharpening::Low, "Low"), (PrintSharpening::Standard, "Standard"), (PrintSharpening::High, "High")];
+                    let cur = levels.iter().find(|l| l.0 == s.job.sharpening).map_or("Standard", |l| l.1);
+                    egui::ComboBox::from_id_salt("print-sharpen-amount").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
+                        for (v, label) in levels {
+                            ui.pick_value(&mut s.job.sharpening, v, crate::i18n::tr(label));
+                        }
+                    });
                 }
             });
-            let printers = app.print.printers.clone();
-            for pr in printers {
-                if ui.pick_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
-                    app.print.printer_uri = pr.uri.clone();
+            if s.job.sharpening != lcc_print::PrintSharpening::Off {
+                ui.horizontal(|ui| {
+                    use lcc_print::PrintMedia;
+                    ui.label(crate::i18n::tr("Media Type"));
+                    for (v, label) in [(PrintMedia::Glossy, "Glossy"), (PrintMedia::Matte, "Matte")] {
+                        let r = ui.pick_label(s.job.media == v, crate::i18n::tr(label));
+                        if r.clicked() {
+                            s.job.media = v;
+                        }
+                    }
+                });
+            }
+            color_management(ui, app, &ctx);
+            let s = &mut app.print.settings;
+            if s.destination == Destination::Jpeg {
+                ui.add(egui::Slider::new(&mut s.job.jpeg_quality, 10..=100).text(crate::i18n::tr("JPEG Quality")));
+            }
+            if s.destination == Destination::Printer {
+                ui.add(egui::Slider::new(&mut s.job.copies, 1..=99).text(crate::i18n::tr("Copies")));
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut app.print.printer_uri).hint_text("ipp://host/printers/name").desired_width(190.0));
+                    crate::access::label(&r, "Printer address");
+                    app.text_focus |= r.has_focus();
+                    let b = ui.button(crate::i18n::tr("Find"));
+                    register(&ctx, "print:findPrinters", b.rect);
+                    if b.clicked() {
+                        cmd(app, &ctx, "printui.printers", json!({}));
+                    }
+                });
+                let printers = app.print.printers.clone();
+                for pr in printers {
+                    if ui.pick_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
+                        app.print.printer_uri = pr.uri.clone();
 
-                    cmd(app, &ctx, "printui.media", json!({"uri": pr.uri}));
+                        cmd(app, &ctx, "printui.media", json!({"uri": pr.uri}));
+                    }
                 }
+                printer_trust(ui, app, &ctx);
+                printer_options(ui, app, &ctx);
             }
-            printer_trust(ui, app, &ctx);
-            printer_options(ui, app, &ctx);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let busy = app.print.busy;
+                let label = if app.print.settings.destination == Destination::Printer { "Print…" } else { "Print to File…" };
+                let r = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tr(label)));
+                register(&ctx, "print:print", r.rect);
+                if r.clicked() {
+                    cmd(app, &ctx, "printui.print", json!({}));
+                }
+                let r = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tr("Print One")));
+                register(&ctx, "print:printOne", r.rect);
+                if r.clicked() {
+                    cmd(app, &ctx, "printui.printOne", json!({}));
+                }
+            });
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let busy = app.print.busy;
-            let label = if app.print.settings.destination == Destination::Printer { "Print…" } else { "Print to File…" };
-            let r = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tr(label)));
-            register(&ctx, "print:print", r.rect);
-            if r.clicked() {
-                cmd(app, &ctx, "printui.print", json!({}));
-            }
-            let r = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tr("Print One")));
-            register(&ctx, "print:printOne", r.rect);
-            if r.clicked() {
-                cmd(app, &ctx, "printui.printOne", json!({}));
-            }
-        });
+        _ => {}
     });
     app.print.selected = selected;
     app.print.new_cell = new_cell;
@@ -1951,9 +2122,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let s = app.print.settings.page.size;
     let landscape = s.w > s.h;
-    let cur = PAPERS
-        .iter()
-        .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
+    let cur = lcc_print::job::paper_for(s)
         .map(|p| crate::i18n::tr(p.label).to_string())
         .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
     child.label(crate::i18n::tr("Page Setup:"));
@@ -1995,16 +2164,15 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     p.rect_filled(area, 0.0, t.canvas);
     let bar = Rect::from_min_size(area.min + vec2(12.0, 6.0), vec2(area.width() - 24.0, 28.0));
     page_setup_bar(ui, app, bar);
-    let (doc, _) = match document(app) {
+    let (doc, shown, n) = match page_document(app, app.print.page) {
         Ok(d) => d,
         Err(e) => {
             p.text(area.center(), Align2::CENTER_CENTER, e, t.font(14.0), t.caution);
             return;
         }
     };
-    let n = doc.pages.len().max(1);
-    app.print.page = app.print.page.min(n - 1);
-    let Some(layout) = doc.pages.get(app.print.page) else { return };
+    app.print.page = shown;
+    let Some(layout) = doc.pages.first() else { return };
     let page = &doc.page;
     let rulers = app.print.rulers;
     let inner = Rect::from_min_max(
@@ -2028,8 +2196,24 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         let c = rect(&page.content());
         p.rect_stroke(c, 0.0, Stroke::new(1.0, guide.gamma_multiply(0.8)), StrokeKind::Inside);
     }
-    let infos: Vec<Option<PhotoInfo>> =
-        layout.cells.iter().map(|c| c.as_photo().and_then(|ph| ph.photo.as_deref()).map(|id| info_of(app, id))).collect();
+    // (a photo's number in the job is known only to the job: looked up when a text cell asks for it)
+    let numbers: Option<std::collections::HashMap<u64, usize>> = layout
+        .cells
+        .iter()
+        .any(|c| matches!(&c.kind, CellKind::Text(t) if lcc_layout::tokens::uses_token(&t.text, "seq")))
+        .then(|| lcc_engine::creations::first_appearance(job_photos(app, false).iter().map(|id| id.0)));
+    let infos = lcc_layout::tokens::page_infos(
+        layout,
+        &|id| {
+            let mut info = info_of(app, id);
+            if let Some(numbers) = &numbers {
+                info.seq = id.parse::<u64>().ok().and_then(|n| numbers.get(&n).copied()).unwrap_or(0);
+            }
+            info
+        },
+        app.print.page + 1,
+        n,
+    );
     let dimensions = app.print.show && app.print.dimensions;
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
@@ -2076,9 +2260,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Text(tc) => {
-                let src = tc.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = PhotoInfo { page: pi + 1, pages: n, ..src.unwrap_or_default() };
-                let s = expand(&tc.text, &info);
+                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
@@ -2150,9 +2332,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
 }
 
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
-    let near = |a: f32, b: f32| (a - b).abs() < 0.6;
-    if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
-    {
+    if let Some(p) = lcc_print::job::paper_for(size) {
         return crate::i18n::tr(p.label).to_string();
     }
     let per = unit.per_inch() as f32 / 72.0;
@@ -2181,10 +2361,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     };
     let [tw, th] = tex.size;
     let (mut iw, mut ih) = (tw as f32, th as f32);
-    let mut turns = ph.rotate % 4;
-    if ph.rotate_to_fit && tw != th && ((tw > th) != (r.width() > r.height())) {
-        turns = (turns + 1) % 4;
-    }
+    let turns = lcc_layout::render::quarter_turns(ph, tw, th, f64::from(r.width()), f64::from(r.height()));
     if turns % 2 == 1 {
         std::mem::swap(&mut iw, &mut ih);
     }
@@ -2201,12 +2378,8 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
 
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
-        match turns {
-            1 => pos2(v, 1.0 - u),
-            2 => pos2(1.0 - u, 1.0 - v),
-            3 => pos2(1.0 - v, u),
-            _ => pos2(u, v),
-        }
+        let (u, v) = lcc_layout::render::turn_uv(turns, u, v);
+        pos2(u, v)
     };
     let mut mesh = egui::Mesh::with_texture(tex.id());
     for q in [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()] {

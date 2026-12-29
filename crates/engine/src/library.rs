@@ -13,8 +13,11 @@
 //! Files live in [`Store`]s: a directory ([`FsStore`]) natively, or any implementation via [`Session::open_library_in`]
 //! (the browser build uses OPFS or IndexedDB).
 //!
-//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning: a crash loses at most
-//! the command in flight. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
+//! Every top-level [`Session::execute`] persists the ops it produced: with `wait_for_catalog_log` set (the control
+//! channel, the CLI) they are fsynced before it returns, so a crash loses at most the command in flight. Without it
+//! (the UI) `execute` returns once the log thread has the bytes, so a crash or power cut can lose what is still queued
+//! there; a failed write is learned at the next command or frame ([`Session::persist_if_dirty`]) and saved by a
+//! snapshot. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
 //! queued, every later save retries the queue ([`Session::unsaved`] reports it meanwhile). The log is compacted into a
 //! snapshot when it grows (see [`lcc_catalog::SnapshotPolicy`]; worker thread on native, see [`lcc_catalog::journal`])
 //! and on [`Session::close_library`].
@@ -56,6 +59,7 @@ pub fn needs_migration(dir: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn migrate_library(dir: &Path) -> Result<bool> {
     let _lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    lcc_catalog::restore_apply::guard(dir)?;
     Ok(lcc_catalog::library::migrate(dir)?)
 }
 
@@ -127,7 +131,12 @@ pub fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
 /// the lock is [`EngineError::LibraryInUse`].
 fn lock_library(dir: &Path) -> Result<LibraryLock> {
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("can't create the library folder {}: {e}", dir.display())))?;
-    LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))
+    let lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    // (after the lock, so that no other program finishes or starts a restore between the look and the open; the lock is
+    // let go with the error: a restore's own finish and roll back take theirs themselves)
+    #[cfg(not(target_arch = "wasm32"))]
+    lcc_catalog::restore_apply::guard(dir)?;
+    Ok(lock)
 }
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
@@ -151,8 +160,27 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// A restore of the library in `dir` did not finish (or left a record that can't be read): its files are part one catalog's and
+/// part another's, and nothing opens, reads or merges it until the restore is finished or rolled back. Never on the web.
+pub fn restore_unfinished(dir: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lcc_catalog::restore_journal::unfinished(dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
+    // (a folder a restore left half done holds neither file for a moment, and is still the library: the open says why it won't)
+    #[cfg(not(target_arch = "wasm32"))]
+    if lcc_catalog::restore_journal::exists(dir) {
+        return true;
+    }
     dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file()
 }
 
@@ -190,7 +218,7 @@ pub struct Library {
     /// The library is a real directory: photos can be copied into `Originals/` and thumbnails are
     /// cached in `thumbs/`.
     pub on_disk: bool,
-    journal: Journal,
+    pub(crate) journal: Journal,
     /// The activity-stack row of the background compaction in flight (issue #448): held exactly
     /// while [`Journal::snapshot_running`], by [`Session::sync_compaction_row`].
     compaction_row: Option<crate::activity::TaskGuard>,
@@ -374,6 +402,9 @@ struct ViewFile {
     /// Show Photos in Subfolders turned off (`false` is the default, so it is written only when off).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     folder_direct: bool,
+    /// The sources shown together (`library.source {sources}`), `source` first; absent for one source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    union: Vec<crate::UnionMember>,
     /// Lock Filters turned off (`true` is the default, so it is written only when off).
     #[serde(skip_serializing_if = "Option::is_none")]
     lock_filters: Option<bool>,
@@ -388,12 +419,46 @@ struct ViewFile {
     previous_export: Vec<lcc_catalog::PhotoId>,
 }
 
+/// The error of a save that failed: a full drive is told by the catalog error's kind, never by its text.
+fn not_saved(why: &lcc_catalog::CatalogError, reason: String) -> EngineError {
+    if matches!(why, lcc_catalog::CatalogError::StorageFull(_)) { EngineError::DiskFull(reason) } else { EngineError::NotSaved(reason) }
+}
+
 impl Library {
+    /// An import's chunk (or ending) is applied to the catalog and its checkpoint did not land: it counts as a lost change, which
+    /// the engine's rescue snapshot saves, the chunk and its journal rows together, and nothing else can save a part of it: an
+    /// append is refused while a change is lost ([`Journal::append`]), so an edit made meanwhile waits for that snapshot too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_unsaved_chunk(&mut self, why: &str) {
+        self.journal.note_unsaved(1);
+        self.last_error = Some(why.to_string());
+        self.unsaved_error = Some(why.to_string());
+        self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
+    /// An import's chunk is in the store: whatever was said of the last save no longer holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_chunk_saved(&mut self) {
+        self.last_error = None;
+        self.unsaved_error = None;
+        self.retry_at = None;
+    }
+
     /// A presets.json save failed (`why`): presets count as unsaved; the frame loop retries after a backoff. Arms both,
     /// for every writer of the file (saver thread, inline write).
     fn presets_failed(&mut self, why: impl std::fmt::Display) {
         self.presets_error = Some(format!("presets: {why}"));
         self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
+    /// Take in what the catalog's log thread made durable since, and keep a write it failed as the library's unsaved
+    /// error (the ops it lost count in [`Journal::lost`] until a snapshot saves them). Natively an append only hands
+    /// its bytes over, so this is where a full disk or a dropped share is learned.
+    fn poll_log(&mut self) {
+        if let Err(e) = self.journal.check_log() {
+            self.last_error = Some(e.to_string());
+            self.unsaved_error = Some(e.to_string());
+        }
     }
 
     /// A small file of the library's own (`people.json`): `None` when missing.
@@ -404,6 +469,12 @@ impl Library {
     /// Replace a small file of the library's own atomically.
     pub(crate) fn write_file(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.write_atomic(name, data)
+    }
+
+    /// Make what was appended to the catalog log durable (a closing of a library that is not saved: what was appended
+    /// before the tear is whole).
+    pub(crate) fn flush_log(&mut self) -> lcc_catalog::Result<()> {
+        self.journal.flush()
     }
 
     pub fn journal(&self) -> &Journal {
@@ -455,6 +526,11 @@ struct PrefsFile {
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     export_presets: Vec<crate::export::ExportPreset>,
+    /// The user's export preset groups, in order.
+    export_groups: Vec<String>,
+    /// What each naming box held when last used.
+    naming_memory: std::collections::BTreeMap<String, crate::cmd::manage::NamingMemory>,
+    /// Metadata presets.
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
@@ -562,7 +638,7 @@ fn poll_compaction(lib: &mut Library) {
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -570,7 +646,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// This program, for the lock owner note (the app's display name, or the executable's name).
-fn program_name() -> String {
+pub(crate) fn program_name() -> String {
     let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
     program_name_of(exe.as_deref(), marked_cli())
 }
@@ -667,7 +743,7 @@ fn edited_preview_keys(
     const STEP: usize = 4096;
     let mut keys = Vec::new();
     // (a camera is looked up by name once, not once per photo: most of the time this took)
-    let mut relative: std::collections::HashMap<(bool, &str, &str, &str), bool> = std::collections::HashMap::new();
+    let mut relative: std::collections::HashMap<(bool, &str, &str, &str, &str), bool> = std::collections::HashMap::new();
     for (i, p) in photos.iter().enumerate() {
         if i % STEP == 0 {
             if stop() {
@@ -720,6 +796,13 @@ impl OpenStages {
     }
 }
 
+/// A revision range of its own for each catalog the session holds: caches keyed on the revision must not take one library
+/// for the one before it.
+pub(crate) fn next_load_revision() -> u64 {
+    static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32
+}
+
 impl Session {
     /// A library was opened: it is a new identity for the jobs that remember which library they
     /// started in, and what the previous library's Immich downloads were doing is forgotten (their
@@ -729,10 +812,22 @@ impl Session {
         // The Immich download state lives in `remote`, which the web build does not have.
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // (a closed library takes no more chunks of the import that ran in it)
+            self.end_import_run();
             self.remote.fetching.clear();
             self.remote.fetch_errors.clear();
             self.remote.versions.clear();
         }
+    }
+
+    /// For a window that switches libraries or renames the catalog by closing it and opening it again: `Err` while an import
+    /// runs ([`crate::import_turn`]). The window asks before it closes anything, since closing is not refused and would stop
+    /// the import. Always `Ok` on the web, which has no import run.
+    pub fn library_change_refusal(&self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch);
+        #[cfg(target_arch = "wasm32")]
+        Ok(())
     }
 
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
@@ -789,6 +884,9 @@ impl Session {
         // staged for the open ([`Session::stage_catalog`]); any other must be free
         let current = self.library.as_ref().is_some_and(|l| l.on_disk && same_dir(&l.dir, &dir))
             || self.staged_catalog.as_ref().is_some_and(|s| same_dir(&s.dir, &dir));
+        // (and the library closed for a restore: the restore holds its lock, which a second take would find taken)
+        #[cfg(not(target_arch = "wasm32"))]
+        let current = current || self.restoring.as_deref().is_some_and(|r| same_dir(r, &dir));
         if !current && is_library(&dir) {
             drop(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?);
         }
@@ -807,6 +905,9 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a library of the app always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        // (an import's remaining chunks would be committed into the new library)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch)?;
         let dir = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
             return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
@@ -838,11 +939,13 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch)?;
         self.open_stores(stores, seed_demo, &mut None, None)?;
         self.loaded_report()
     }
 
-    fn loaded_report(&self) -> Result<&LoadReport> {
+    pub(crate) fn loaded_report(&self) -> Result<&LoadReport> {
         match &self.library {
             Some(lib) => Ok(&lib.report),
             None => Err(EngineError::Other("library closed while opening".into())),
@@ -857,17 +960,22 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `loaded`: its
     /// catalog, already read ([`load_catalog`]).
-    fn open_stores(
+    pub(crate) fn open_stores(
         &mut self,
         stores: LibraryStores,
         seed_demo: bool,
         lock: &mut Option<LibraryLock>,
         loaded: Option<(Journal, lcc_catalog::Catalog, LoadReport)>,
     ) -> Result<()> {
+        // (a restore under way has the library's files: nothing else opens in this session until it has ended)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restore.is_some() {
+            return Err(EngineError::Other("the catalog is being restored; another can be opened when it has finished".into()));
+        }
         // the old library's queued sidecar writes are made against its catalog; one still stuck (a share that stopped
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
-        self.settle_sidecar_writes()?;
+        self.settle_queued_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
@@ -902,11 +1010,15 @@ impl Session {
         // keyword tree, the grid's list…) are keyed on the revision, so give each library loaded
         // in this process its own range: otherwise an empty library opened after one that was
         // never edited this session would look unchanged and show the old library's numbers.
-        static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
+        catalog.revision = next_load_revision();
         // (a sidecar waiting for a retry is a photo of the old library)
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
+        self.torn.library_opened();
+        // (the run of an import belongs to the library it began in: a library opened under it, a reopen after a tear included,
+        // ends it)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_import_run();
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -923,6 +1035,9 @@ impl Session {
         self.previous_export.clear();
         self.source = LibrarySource::All;
         self.library_folder = None;
+        // (collections are numbered within one library: another library's would name others)
+        self.source_union.clear();
+        self.union_checked = None;
         // today for this library (the view file may name the day it was left on)
         self.memories_day = crate::cmd::library::today_month_day(self);
         // what names albums and photos by number means others in another library: no filter
@@ -962,6 +1077,8 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
+        self.export_groups = prefs.export_groups;
+        self.naming_memory = prefs.naming_memory;
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
@@ -1116,9 +1233,14 @@ impl Session {
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             self.folder_subfolders = !v.folder_direct;
+            // (only a union whose first member is the source saved: `union` drops any other)
+            self.source_union = crate::UnionMember::checked(v.union);
+            self.union_checked = None;
             self.lock_filters = v.lock_filters.unwrap_or(true);
             self.remember_filters = v.remember_filters;
-            if self.source == LibrarySource::LibraryFolder {
+            // a union's members that are gone go first: a gone first folder leaves the others shown
+            self.reconcile_union();
+            if self.source == LibrarySource::LibraryFolder && self.union().is_none() {
                 // a folder that is gone (or none): everything, not an empty grid
                 let f = lcc_catalog::Filter { library_folder: self.library_folder.clone(), ..Default::default() };
                 let any = self.library_folder.is_some() && !self.catalog.query(&f, &lcc_catalog::Sort::default()).is_empty();
@@ -1236,6 +1358,12 @@ impl Session {
         stages.mark("unfinished import");
         self.renew_library_identity();
         stages.report();
+        // a library is open: whatever the session was closed for is over
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.restoring = None;
+            self.restore_left_closed = false;
+        }
         Ok(())
     }
 
@@ -1276,9 +1404,19 @@ impl Session {
     }
 
     fn persist_inner(&mut self) -> Result<()> {
+        // (a backup is copying the catalog's files: what changes meanwhile stays queued and is written when it has ended,
+        // whatever made the change; closing the library stops the backup first, then writes)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some() {
+            return Ok(());
+        }
+        // (a catalog an internal error left half changed is not saved; the library is opened again from what is on disk)
+        if self.catalog.is_suspect() {
+            return Err(self.torn_error(self.pending_state(), "it was not saved"));
+        }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            let mut appended = lib.journal.append(&self.pending_log);
+            let mut appended = lib.journal.append(&self.catalog, &self.pending_log);
             if appended.is_err() && lib.journal.lost() > 0 && self.interaction.is_none() {
                 // a log write failed after earlier changes were handed over (natively the log is
                 // written by a thread of its own): a snapshot now saves them and the queued ones
@@ -1306,7 +1444,7 @@ impl Session {
                 lib.last_error = Some(reason.clone());
                 lib.unsaved_error = Some(reason.clone());
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
-                return Err(EngineError::NotSaved(reason));
+                return Err(not_saved(&e, reason));
             }
             if lib.unsaved_error.take().is_some() {
                 log::info!("library: queued changes written to disk");
@@ -1316,12 +1454,9 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
-        if self.pending_log.is_empty()
-            && let Err(e) = lib.journal.check_log()
-        {
-            // a log write on its thread failed: the snapshot below saves what it lost
-            lib.last_error = Some(e.to_string());
-            lib.unsaved_error = Some(e.to_string());
+        if self.pending_log.is_empty() {
+            // a log write on its thread may have failed: the snapshot below saves what it lost
+            lib.poll_log();
         }
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
@@ -1427,11 +1562,41 @@ impl Session {
     /// Persist if commands left ops pending (cheap; frontends call it once per frame for state
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
+        // a catalog an internal error left half changed, whose reopen waited for a backup or for the command that was
+        // running (the window learns of it by `take_torn_end`)
+        if self.catalog.is_suspect() {
+            self.reopen_torn_library();
+            return;
+        }
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
+        // A log write that failed on the log thread after the last command is learned here, not only by the next
+        // command (after the user's last edit nothing else would poll it).
+        if !backing_off
+            && self.pending_log.is_empty()
+            && let Some(lib) = self.library.as_mut()
+        {
+            lib.poll_log();
+        }
+        // ops a failed log write lost wait for a snapshot (written by `persist`)
+        let log_lost = self.library.as_ref().is_some_and(|l| l.journal.lost() > 0);
         // (also when a background save has news: a failure must be seen without waiting for a command)
         let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some()) || self.presets_save_outcome_ready();
-        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved) && !backing_off {
+        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_lost) && !backing_off {
+            // (the pause of an earlier failed attempt at saving lost ops is over: a success must clear the error)
+            if log_lost
+                && self.pending_log.is_empty()
+                && let Some(lib) = self.library.as_mut().filter(|l| l.presets_error.is_none())
+            {
+                lib.retry_at = None;
+            }
             let _ = self.persist();
+            // lost ops the snapshot could not save: retry after a pause, not on every frame (a snapshot of the whole
+            // catalog)
+            if let Some(lib) = self.library.as_mut()
+                && lib.journal.lost() > 0
+            {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
@@ -1458,9 +1623,11 @@ impl Session {
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
     pub fn unsaved(&self) -> Option<(usize, &str)> {
         let lib = self.library.as_ref()?;
-        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        // ops a failed log write lost count too, until a snapshot saves them: their queue was already cleared
+        let lost = usize::try_from(lib.journal.lost()).unwrap_or(usize::MAX);
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty() || lost > 0);
         let presets = lib.presets_error.as_deref();
-        let n = ops.map_or(0, |_| self.pending_log.len()) + usize::from(presets.is_some());
+        let n = ops.map_or(0, |_| self.pending_log.len().saturating_add(lost)).saturating_add(usize::from(presets.is_some()));
         ops.or(presets).map(|why| (n, why))
     }
 
@@ -1475,6 +1642,13 @@ impl Session {
     pub fn close_library(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
+        }
+        // a backup in the making is of this library: it is stopped (a closing library is not held still for it)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.abort_backup();
+        // a catalog an internal error left half changed writes nothing (no sidecars, no replica, no checkpoint)
+        if self.catalog.is_suspect() {
+            return self.close_torn_library();
         }
         let _ = self.end_interaction();
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
@@ -1501,7 +1675,7 @@ impl Session {
             // log is only made durable, as for an error at quit.
             let why = "presets: the background save was still running when the library closed; the newest presets may not be on disk";
             let mut text = why.to_string();
-            if let Err(EngineError::NotSaved(e)) = &persisted {
+            if let Err(EngineError::NotSaved(e) | EngineError::DiskFull(e)) = &persisted {
                 text = format!("{e}; {why}");
             }
             if let Some(lib) = self.library.as_mut() {
@@ -1538,8 +1712,8 @@ impl Session {
         let result = match (persisted, snapshot) {
             (_, Ok(())) => Ok(()),
             // neither the log nor the snapshot took the queued ops
-            (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq().saturating_add(lib.journal.lost()) == before => {
-                Err(EngineError::NotSaved(format!("{e}; snapshot: {s}")))
+            (Err(EngineError::NotSaved(e) | EngineError::DiskFull(e)), Err(s)) if lib.journal.seq().saturating_add(lib.journal.lost()) == before => {
+                Err(not_saved(&s, format!("{e}; snapshot: {s}")))
             }
             (_, Err(s)) => Err(s.into()),
         };
@@ -1547,6 +1721,13 @@ impl Session {
             self.renew_library_identity();
         }
         result
+    }
+
+    /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live_seq(&self) -> Option<u64> {
+        let lib = self.library.as_ref()?;
+        Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written
@@ -1565,7 +1746,7 @@ impl Session {
             let reason = e.to_string();
             lib.last_error = Some(reason.clone());
             lib.unsaved_error = Some(reason.clone());
-            EngineError::NotSaved(reason)
+            not_saved(&e, reason)
         })
     }
 
@@ -1576,7 +1757,19 @@ impl Session {
     /// protected after this, so call it only when the process is about to end. A no-op without a
     /// library or a lock.
     pub fn release_library_lock(&mut self) {
-        drop(self.library.as_mut().and_then(|l| l.lock.take()));
+        drop(self.take_library_lock());
+    }
+
+    /// The open library's folder is on a file system that could not lock it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn library_lock_unsupported(&self) -> bool {
+        self.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|l| !l.held())
+    }
+
+    /// The open library's lock, taken out of it (`None` without a library or a lock): a restore holds it while the library
+    /// is closed, and the library is opened again with it ([`Session::close_for_restore`]).
+    pub(crate) fn take_library_lock(&mut self) -> Option<LibraryLock> {
+        self.library.as_mut().and_then(|l| l.lock.take())
     }
 
     fn view_json(&self) -> Vec<u8> {
@@ -1588,6 +1781,7 @@ impl Session {
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),
             folder_direct: !self.folder_subfolders,
+            union: self.union().map(<[crate::UnionMember]>::to_vec).unwrap_or_default(),
             lock_filters: (!self.lock_filters).then_some(false),
             remember_filters: self.remember_filters,
             sort: self.sort,
@@ -1644,6 +1838,8 @@ impl Session {
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
+            export_groups: self.export_groups.clone(),
+            naming_memory: self.naming_memory.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),
@@ -1934,6 +2130,7 @@ impl Session {
         let settings = self.catalog_settings();
         let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
         let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup(c, &root, settings.keep_backups))
     }
 
@@ -1970,7 +2167,129 @@ impl Session {
             return Ok(None);
         }
         let _ = self.end_interaction();
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup_if_due(c))
+    }
+
+    /// Start a backup of the open library (into `root`, default the catalog settings' backup folder) on a thread of its own,
+    /// with a row in the activity stack that shows the bytes and stops it. It returns at once; the app calls
+    /// [`Session::poll_backup`] every frame and the backup is over when that says so. Until then the library holds still
+    /// ([`Session::backup_running`]): a command that changes it is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_backup(&mut self, root: Option<&Path>, reason: lcc_catalog::manifest::Reason) -> Result<()> {
+        if self.backup.is_some() {
+            return Err(EngineError::Other("a backup of the catalog is already being made".into()));
+        }
+        let settings = self.catalog_settings();
+        let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
+        let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
+        self.quiesce_for_backup()?;
+        // (the backup made when the app quits is preceded by the integrity test, as `catalog.backupIfDue` is)
+        if reason == lcc_catalog::manifest::Reason::Exit {
+            self.with_catalog_journal(|j, c| j.test_records_before_backup(c, &settings))?;
+        }
+        let keep = settings.keep_backups;
+        let job = self.with_catalog_journal(|j, c| j.backup_prepare(c, &root, keep, reason))?;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = self.activity.start("backup", "Backing up the catalog", crate::activity::Cancel::Flag(cancel.clone()));
+        match crate::backup_task::BackupTask::start(job, reason, guard, cancel, std::sync::Arc::clone(&self.backup_start_held)) {
+            Ok(task) => {
+                self.backup = Some(task);
+                Ok(())
+            }
+            Err(why) => Err(EngineError::Other(why)),
+        }
+    }
+
+    /// For tests: while held, the thread of a backup started from now on waits before it begins, so that the test can act
+    /// (cancel, read the status) with the backup certain to be running. Release it, or cancel, and the thread goes on.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hold_backup_start(&self, held: bool) {
+        self.backup_start_held.store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A backup is being built: the library holds still.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn backup_running(&self) -> bool {
+        self.backup.is_some()
+    }
+
+    /// How far the running backup is, if one is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn backup_status(&self) -> Option<crate::backup_task::BackupStatus> {
+        self.backup.as_ref().map(crate::backup_task::BackupTask::status)
+    }
+
+    /// Stop the running backup: nothing is published and nothing is left hidden. It ends within a chunk; the app sees it
+    /// in [`Session::poll_backup`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cancel_backup(&self) {
+        if let Some(task) = &self.backup {
+            task.cancel();
+        }
+    }
+
+    /// Once a frame while a backup runs: keeps its row in the activity stack up to date and, when the thread is done,
+    /// ends the task (a built backup is finished: older ones pruned, the library told when it was made) and says how it
+    /// ended. `None` while it runs and when none does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_backup(&mut self) -> Option<crate::backup_task::BackupEvent> {
+        let task = self.backup.as_ref()?;
+        task.report();
+        if !task.finished() {
+            return None;
+        }
+        let reason = task.status().reason;
+        let event = self.backup.take().map(crate::backup_task::BackupTask::end)?;
+        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(..)) {
+            let settings = self.catalog_settings();
+            // (the backup is made whatever becomes of the optimise: a failure is logged, as at the exit hook)
+            if let Err(e) = self.with_catalog_journal(|j, c| j.optimize_after_backup(c, &settings)) {
+                log::warn!("catalog: the backup was made, but the catalog could not be optimised: {e}");
+            }
+        }
+        Some(event)
+    }
+
+    /// Stop a running backup and wait for its thread (the library is closing or being replaced).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn abort_backup(&mut self) {
+        if let Some(task) = self.backup.take() {
+            task.cancel();
+            // (dropping it joins the thread, which stops within a chunk, and removes its hidden folder)
+            drop(task);
+        }
+    }
+
+    /// What a copy of the library takes from the engine's stores is on disk, and stays as it is while the copy is read back.
+    ///
+    /// A copy is checked by reading each file back against the source: a file that changes between the two fails the
+    /// check and the whole backup is discarded. The stores that write their own files are therefore settled first:
+    /// - a `presets.json` save on its way finishes (an error if it is still running after the wait: a copy would be of a
+    ///   file being replaced);
+    /// - the face scan's and the focus scan's records of the photos they have been through are appended to in place, from
+    ///   what the scan holds in memory; they are written now, so the copy holds every photo the catalog's results are for.
+    ///
+    /// The copy runs on this thread and so does everything that writes these files, so nothing writes them while it runs.
+    pub(crate) fn quiesce_for_backup(&mut self) -> Result<()> {
+        if !self.flush_presets() {
+            return Err(EngineError::Other(
+                "the presets are still being saved; the backup would copy a file that is being replaced. Try again in a moment".into(),
+            ));
+        }
+        if let Err(e) = self.faces.scanned.save() {
+            // (the ids stay pending: the copy then holds the record as it was last saved, which is behind, never ahead)
+            log::warn!("backup: the face scan's record could not be saved first: {e}");
+        }
+        crate::focus_scan::save_record(self);
+        // the face embeddings and the search index are held in memory between saves (a failed save leaves the file as
+        // it was, so the copy is behind, never wrong)
+        if let Err(e) = self.faces.index.save() {
+            log::warn!("backup: the face embeddings could not be saved first: {e}");
+        }
+        self.ml.save_store_now();
+        Ok(())
     }
 }
 
@@ -1986,9 +2305,9 @@ fn upgrade_notice(report: &LoadReport) -> Option<String> {
     let (from, kept) = (report.upgraded_from?, report.upgrade_backup.as_ref()?);
     Some(format!(
         "{UPGRADE_NOTICE_START} from format v{from} to v{}, so older versions of the app can't open the library \
-         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit, copy the files \
-         in that folder over the library's own (or open the folder in the older version). Changes made since the upgrade are \
-         not in the copy.",
+         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit and open that \
+         folder in the older version. Don't copy its files over the library's own: what you then did in the older version would be \
+         lost when this one next opened the library. Changes made since the upgrade are not in the copy.",
         lcc_catalog::journal::VERSION,
         kept.display()
     ))
@@ -2018,6 +2337,18 @@ fn torn_notice(report: &LoadReport) -> Option<String> {
 /// edits: closing a library no longer rewrites it). Always worth a word, however few records follow.
 fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<String> {
     let name = report.damaged.as_deref()?;
+    // changes that were read but refused (`failed` counts the unreadable records too)
+    let refused = report.failed.saturating_sub(report.unreadable);
+    if refused > 0 {
+        let what = if refused == 1 { "1 of the recent changes".to_string() } else { format!("{refused} of the recent changes") };
+        return Some(format!(
+            "{what} to this catalog could not be applied, so the library does not show all that was done. Nothing was \
+             deleted: the list of recent changes is kept in the file {name} in {}. Keep that file. To get those changes \
+             back, restore the library's catalog files from a backup made before this happened, or report the problem and \
+             attach that file. If you only want to carry on, nothing needs to be done.",
+            dir.display()
+        ));
+    }
     Some(format!(
         "The library's list of recent changes was damaged part-way, so only the changes made before the damage are in the \
          library now. The changes made after it (ratings, flags, keywords, collections and other edits) are not in what \
@@ -2132,6 +2463,11 @@ mod resolve_tests {
         let r = LoadReport { damaged: Some("catalog.log.damaged-119".into()), ..Default::default() };
         let n = damaged_log_notice(&r, dir).unwrap();
         assert!(n.contains("catalog.log.damaged-119") && n.contains("/lib") && n.contains("nothing was deleted") && n.contains("backup"), "{n}");
+        // changes that were read and refused are said as that; unreadable records are counted apart
+        let said = |failed, unreadable| damaged_log_notice(&LoadReport { failed, unreadable, ..r.clone() }, dir).unwrap();
+        let n = said(3, 1);
+        assert!(n.contains("2 of the recent changes") && n.contains("could not be applied") && n.contains("catalog.log.damaged-119"), "{n}");
+        assert!(said(1, 1).contains("damaged part-way"));
     }
 
     /// Records the catalog store could not decode are said in plain words at open; a library read whole says nothing.

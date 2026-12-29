@@ -79,7 +79,8 @@ pub struct Tokens {
     pub dense: bool,
 }
 
-pub const DENSE_RADIUS: f32 = 2.0;
+/// The largest corner radius (points) anything has in the Compact layout.
+pub const DENSE_RADIUS: f32 = 3.0;
 
 impl Tokens {
     pub fn radius(&self, classic: f32) -> f32 {
@@ -586,6 +587,10 @@ pub fn set_compact(ctx: &egui::Context, on: bool) {
 }
 
 fn apply_compact(ctx: &egui::Context) {
+    // egui's own checkboxes, selectable labels, combo boxes, menus and fields take the look's faces
+    let look = crate::look::style_ctx(ctx);
+    let [key, key_hover, key_pressed] = crate::look::rows::widget_fills(&look.key);
+    let field = look.field.normal.top.lerp_to_gamma(look.field.normal.bottom, 0.5);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         ctx.style_mut_of(theme, |s| {
             let v = &mut s.visuals;
@@ -595,6 +600,46 @@ fn apply_compact(ctx: &egui::Context) {
             {
                 state.corner_radius = CornerRadius::same(DENSE_RADIUS as u8);
             }
+            v.panel_fill = look.panel;
+            v.window_fill = look.window.bottom;
+            v.window_stroke = Stroke::new(look.grid.line, look.window.edge);
+            v.extreme_bg_color = field;
+            v.override_text_color = Some(look.ink);
+            v.selection.bg_fill = look.accent.gamma_multiply(0.6);
+            v.selection.stroke = Stroke::new(look.grid.line, look.focus);
+            for (state, fill, edge) in [
+                (&mut v.widgets.inactive, key, look.key.normal.edge),
+                (&mut v.widgets.hovered, key_hover, look.key.hover.edge),
+                (&mut v.widgets.active, key_pressed, look.key.pressed.edge),
+                (&mut v.widgets.open, key_hover, look.key.hover.edge),
+            ] {
+                state.bg_fill = fill;
+                state.weak_bg_fill = fill;
+                state.bg_stroke = Stroke::new(look.grid.line, edge);
+                state.fg_stroke.color = look.ink;
+            }
+            v.widgets.noninteractive.bg_fill = look.panel;
+            v.widgets.noninteractive.bg_stroke = Stroke::new(look.grid.line, look.rule);
+            s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(look.text.body));
+            s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(look.text.body));
+            s.animation_time = 0.0;
+            // every scroll area: a thin solid bar with a grey handle (the filmstrip's)
+            let scroll = &mut s.spacing.scroll;
+            // drawn over the content, taking no room of its own (rows keep their widths), always visible
+            *scroll = egui::style::ScrollStyle::solid();
+            scroll.floating = true;
+            scroll.bar_width = 6.0;
+            scroll.floating_width = 6.0;
+            scroll.floating_allocated_width = 0.0;
+            scroll.handle_min_length = 32.0;
+            scroll.bar_inner_margin = 2.0;
+            scroll.foreground_color = false;
+            scroll.dormant_background_opacity = 1.0;
+            scroll.active_background_opacity = 1.0;
+            scroll.interact_background_opacity = 1.0;
+            scroll.dormant_handle_opacity = 1.0;
+            scroll.active_handle_opacity = 1.0;
+            scroll.interact_handle_opacity = 1.0;
             s.spacing.item_spacing = egui::vec2(4.0, 2.0);
             s.spacing.button_padding = egui::vec2(6.0, 2.0);
             s.spacing.interact_size.y = 18.0;
@@ -606,9 +651,10 @@ fn apply_compact(ctx: &egui::Context) {
     }
 }
 
-pub const COMPACT_SLIDER_ROW_H: f32 = 19.0;
-
-pub const COMPACT_SECTION_H: f32 = 26.0;
+/// A panel slider row's height in the Compact layout.
+pub const COMPACT_SLIDER_ROW_H: f32 = 21.0;
+/// A panel section header's height in the Compact layout (Classic: 40).
+pub const COMPACT_SECTION_H: f32 = 32.0;
 
 fn slider_layout_id() -> egui::Id {
     egui::Id::new("app-slider-layout")
@@ -709,7 +755,12 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         o.input_options.line_scroll_speed = WHEEL_LINE_POINTS;
         o.input_options.scroll_zoom_speed = WHEEL_ZOOM_PER_POINT;
     });
-    let t = Tokens { dense: compact(ctx), ..Tokens::for_kind(kind) };
+    let mut t = Tokens { dense: compact(ctx), ..Tokens::for_kind(kind) };
+    crate::look::set_theme(ctx, kind);
+    if t.dense && kind == ThemeKind::Charcoal {
+        // the new look's panel grey: Charcoal takes the design's own value
+        t.chrome = crate::look::style::of(kind).panel;
+    }
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::NULL, t);
         d.insert_temp(theme_id(), kind);
@@ -764,8 +815,90 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
                 s.spacing.icon_width = d.icon_width;
                 s.spacing.icon_width_inner = d.icon_width_inner;
                 s.spacing.icon_spacing = d.icon_spacing;
+                s.spacing.scroll = d.scroll;
             });
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CanvasShade {
+    #[default]
+    Theme,
+    Black,
+    DarkGray,
+    MediumGray,
+    LightGray,
+    White,
+}
+
+impl CanvasShade {
+    pub const ALL: [CanvasShade; 6] =
+        [CanvasShade::Theme, CanvasShade::Black, CanvasShade::DarkGray, CanvasShade::MediumGray, CanvasShade::LightGray, CanvasShade::White];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            CanvasShade::Theme => "theme",
+            CanvasShade::Black => "black",
+            CanvasShade::DarkGray => "darkGray",
+            CanvasShade::MediumGray => "mediumGray",
+            CanvasShade::LightGray => "lightGray",
+            CanvasShade::White => "white",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CanvasShade::Theme => "Theme Default",
+            CanvasShade::Black => "Black",
+            CanvasShade::DarkGray => "Dark Gray",
+            CanvasShade::MediumGray => "Medium Gray",
+            CanvasShade::LightGray => "Light Gray",
+            CanvasShade::White => "White",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<CanvasShade> {
+        CanvasShade::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn next(self) -> CanvasShade {
+        let i = CanvasShade::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        CanvasShade::ALL.get(i + 1).copied().unwrap_or(CanvasShade::Theme)
+    }
+
+    pub fn color(self, theme: Color32) -> Color32 {
+        match self {
+            CanvasShade::Theme => theme,
+            CanvasShade::Black => Color32::BLACK,
+            CanvasShade::DarkGray => Color32::from_gray(64),
+            CanvasShade::MediumGray => Color32::from_gray(128),
+            CanvasShade::LightGray => Color32::from_gray(192),
+            CanvasShade::White => Color32::WHITE,
+        }
+    }
+}
+
+fn shade_id(filmstrip: bool) -> egui::Id {
+    egui::Id::new(("app-canvas-shade", filmstrip))
+}
+
+pub fn loupe_shade(ctx: &egui::Context) -> CanvasShade {
+    ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(false))).unwrap_or_default()
+}
+
+pub fn filmstrip_shade(ctx: &egui::Context) -> CanvasShade {
+    ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(true))).unwrap_or_default()
+}
+
+pub fn set_canvas_shades(ctx: &egui::Context, loupe: CanvasShade, filmstrip: CanvasShade) {
+    if loupe_shade(ctx) != loupe || filmstrip_shade(ctx) != filmstrip {
+        ctx.data_mut(|d| {
+            d.insert_temp(shade_id(false), loupe);
+            d.insert_temp(shade_id(true), filmstrip);
+        });
+        ctx.request_repaint();
     }
 }
 
@@ -1158,86 +1291,5 @@ mod tests {
         frame.textures_delta.clear();
         assert!(active_semibold, "custom UI fonts should remain active after first-frame size change");
         assert!((large_scale - UiFontSize::Large.scale()).abs() < 1e-4);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CanvasShade {
-    #[default]
-    Theme,
-    Black,
-    DarkGray,
-    MediumGray,
-    LightGray,
-    White,
-}
-
-impl CanvasShade {
-    pub const ALL: [CanvasShade; 6] =
-        [CanvasShade::Theme, CanvasShade::Black, CanvasShade::DarkGray, CanvasShade::MediumGray, CanvasShade::LightGray, CanvasShade::White];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            CanvasShade::Theme => "theme",
-            CanvasShade::Black => "black",
-            CanvasShade::DarkGray => "darkGray",
-            CanvasShade::MediumGray => "mediumGray",
-            CanvasShade::LightGray => "lightGray",
-            CanvasShade::White => "white",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CanvasShade::Theme => "Theme Default",
-            CanvasShade::Black => "Black",
-            CanvasShade::DarkGray => "Dark Gray",
-            CanvasShade::MediumGray => "Medium Gray",
-            CanvasShade::LightGray => "Light Gray",
-            CanvasShade::White => "White",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<CanvasShade> {
-        CanvasShade::ALL.into_iter().find(|s| s.id() == id)
-    }
-
-    pub fn next(self) -> CanvasShade {
-        let i = CanvasShade::ALL.iter().position(|s| *s == self).unwrap_or(0);
-        CanvasShade::ALL.get(i + 1).copied().unwrap_or(CanvasShade::Theme)
-    }
-
-    pub fn color(self, theme: Color32) -> Color32 {
-        match self {
-            CanvasShade::Theme => theme,
-            CanvasShade::Black => Color32::BLACK,
-            CanvasShade::DarkGray => Color32::from_gray(64),
-            CanvasShade::MediumGray => Color32::from_gray(128),
-            CanvasShade::LightGray => Color32::from_gray(192),
-            CanvasShade::White => Color32::WHITE,
-        }
-    }
-}
-
-fn shade_id(filmstrip: bool) -> egui::Id {
-    egui::Id::new(("app-canvas-shade", filmstrip))
-}
-
-pub fn loupe_shade(ctx: &egui::Context) -> CanvasShade {
-    ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(false))).unwrap_or_default()
-}
-
-pub fn filmstrip_shade(ctx: &egui::Context) -> CanvasShade {
-    ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(true))).unwrap_or_default()
-}
-
-pub fn set_canvas_shades(ctx: &egui::Context, loupe: CanvasShade, filmstrip: CanvasShade) {
-    if loupe_shade(ctx) != loupe || filmstrip_shade(ctx) != filmstrip {
-        ctx.data_mut(|d| {
-            d.insert_temp(shade_id(false), loupe);
-            d.insert_temp(shade_id(true), filmstrip);
-        });
-        ctx.request_repaint();
     }
 }

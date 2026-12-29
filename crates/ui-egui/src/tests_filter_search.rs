@@ -355,6 +355,10 @@ fn semantic_search_toggle_filters_the_grid_and_shows_chip_and_ai_models_section(
         "Semantic search model controls shown in AI Models dialog: {:?}",
         h.app.widgets.iter().map(|(w, _)| w).filter(|w| w.starts_with("ml:")).collect::<Vec<_>>()
     );
+    // the index's own status row and buttons, where a problem with the index is said
+    for id in ["ml:status", "button:mlClear"] {
+        assert!(h.app.widgets.iter().any(|(w, _)| w == id), "{id} shown while a model is in use");
+    }
 
     let _ = std::fs::remove_dir_all(&d);
 }

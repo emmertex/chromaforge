@@ -1,7 +1,13 @@
 use crate::{LccApp, module, panels, state};
 
+/// The window's edges in Classic and Compact: the top bar and module bar over every module and the Import tab, then the
+/// module's own columns and toolbar. The Import tab lays out its columns and toolbar itself.
 pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) -> &'static dyn module::Module {
-    module::sync(app);
+    let importing = crate::import_tab::showing(app);
+    // in the Import tab the view and the right panel say nothing about the module: it is Library's until the tab is left
+    if !importing {
+        module::sync(app);
+    }
     // Visualize Spots is a view of the Remove tool in Develop: it goes with the tool or the module
     if app.ui.visualize_spots && !(app.ui.right == state::RightPanel::Remove && app.ui.module == module::ModuleId::Develop) {
         app.ui.visualize_spots = false;
@@ -15,15 +21,20 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
         module::module_bar(app, ui);
     }
     panels::library_problem::banner(app, ui);
-    if module::edge_visible(app, module::Edge::Right) && !m.own_sides() {
+    if importing {
+        return m;
+    }
+    let (has_left, has_right) = (left_shown(app, m), right_shown(app, m));
+    let pair = (has_left && has_right).then(|| ui.max_rect().width());
+    if has_right {
         if app.ui.module == module::ModuleId::Library && app.ui.right == state::RightPanel::None {
-            panels::classic::right_column(app, ui);
-        } else if app.ui.right != state::RightPanel::None {
-            right(app, ui);
+            panels::classic::right_column(app, ui, pair);
+        } else {
+            right(app, ui, pair);
         }
     }
-    if module::edge_visible(app, module::Edge::Left) && !m.own_sides() {
-        left(app, ui);
+    if has_left {
+        left(app, ui, pair);
     }
     if app.ui.toolbar && app.ui.screen_mode != module::ScreenMode::FullScreenHidePanels {
         m.toolbar(ui, app);
@@ -31,19 +42,29 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
     m
 }
 
-fn right(app: &mut LccApp, ui: &mut egui::Ui) {
-    let reserve = if app.ui.left_panel { state::LEFT_WIDTH.min } else { 0.0 };
+/// Whether the shell draws the module's left column.
+fn left_shown(app: &LccApp, m: &dyn module::Module) -> bool {
+    module::edge_visible(app, module::Edge::Left) && module::shell_column(m, module::Edge::Left)
+}
+
+/// Whether the shell draws the module's right column (Library's own Classic panels, or the open right panel).
+fn right_shown(app: &LccApp, m: &dyn module::Module) -> bool {
+    module::edge_visible(app, module::Edge::Right)
+        && module::shell_column(m, module::Edge::Right)
+        && (app.ui.right != state::RightPanel::None || app.ui.module == module::ModuleId::Library)
+}
+
+fn right(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
     let width = app.ui.right_width;
-    let drag =
-        panels::side_column(ui, false, "right_panel", egui::Frame::NONE, width, state::RIGHT_WIDTH, reserve, |ui| panels::right::show(app, ui));
+    let drag = panels::side_column(ui, false, "right_panel", egui::Frame::NONE, width, state::RIGHT_WIDTH, pair, |ui| panels::right::show(app, ui));
     if let Some(d) = drag {
         app.ui.set_side_width(false, d);
     }
 }
 
-fn left(app: &mut LccApp, ui: &mut egui::Ui) {
+fn left(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
     let width = app.ui.left_width;
-    let drag = panels::side_column(ui, true, "left_panel", egui::Frame::NONE, width, state::LEFT_WIDTH, 0.0, |ui| panels::left::show(app, ui));
+    let drag = panels::side_column(ui, true, "left_panel", egui::Frame::NONE, width, state::LEFT_WIDTH, pair, |ui| panels::left::show(app, ui));
     if let Some(d) = drag {
         app.ui.set_side_width(true, d);
     }

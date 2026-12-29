@@ -25,7 +25,7 @@ fn edit_panel(raw: bool) -> Headless {
     };
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T)["ok"], true);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
-    h.app.ui.open_sections = vec!["light".to_string(), "color".to_string()];
+    h.app.ui.only_sections_open(&["light", "color"]);
     h.settle(SETTLE);
     h
 }

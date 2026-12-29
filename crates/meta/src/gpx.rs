@@ -4,7 +4,7 @@
 //!
 //! What we use from the format: `<trk>` → `<trkseg>` → `<trkpt lat=… lon=…>` with optional `<ele>`
 //! (metres) and `<time>` (an `xsd:dateTime`, UTC per the schema — a time without a zone is read as
-//! UTC). Points without a time can't be matched to a photo and are left out; waypoints (`<wpt>`) and
+//! UTC). Points without a time can't be matched to a photo and are only part of the drawn path; waypoints (`<wpt>`) and
 //! routes (`<rte>`) carry no timeline and are ignored. The schema defines a track segment as one
 //! continuous span of logging, so positions are only interpolated *within* a segment, never across
 //! the gap where reception was lost or the logger was off.
@@ -39,10 +39,15 @@ pub enum Match {
     Nearest,
 }
 
-/// The timed points of a GPX file, sorted by time.
+/// How many points past a moment are searched for the other end of a segment whose log overlaps another's.
+const BRACKET_SEARCH: usize = 4096;
+
+/// The timed points of a GPX file, sorted by time, and its path as logged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tracklog {
     pub points: Vec<TrackPoint>,
+    /// Every track point's latitude and longitude, timed or not: one list per segment, in file order.
+    pub path: Vec<Vec<(f64, f64)>>,
     /// Tracks (`<trk>`) in the file.
     pub tracks: usize,
     /// Track points without a usable time (left out of `points`).
@@ -105,6 +110,7 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
     let mut seen_root = false;
     let mut log = Tracklog::default();
     let mut segment: u32 = 0;
+    let mut points_seen = 0usize;
     let mut pt: Option<Pending> = None;
     let mut text = String::new();
     loop {
@@ -122,8 +128,13 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
                 match name.as_slice() {
                     b"gpx" if path.is_empty() => seen_gpx = true,
                     b"trk" if parent == Some(b"gpx") => log.tracks = log.tracks.saturating_add(1),
-                    b"trkseg" if parent == Some(b"trk") && log.points.last().is_some_and(|p| p.segment == segment) => {
-                        segment = segment.saturating_add(1)
+                    b"trkseg" if parent == Some(b"trk") => {
+                        if log.points.last().is_some_and(|p| p.segment == segment) {
+                            segment = segment.saturating_add(1);
+                        }
+                        if log.path.last().is_none_or(|s| !s.is_empty()) {
+                            log.path.push(Vec::new());
+                        }
                     }
                     b"trkpt" if parent == Some(b"trkseg") => {
                         let mut p = Pending::default();
@@ -155,7 +166,7 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
                     }
                     path.push(name);
                 } else if name == b"trkpt" {
-                    finish_point(&mut log, pt.take(), segment)?;
+                    finish_point(&mut log, pt.take(), segment, &mut points_seen)?;
                 }
             }
             Event::Text(t) => text.push_str(&t.decode().map_err(|e| GpxError::Xml(e.to_string()))?),
@@ -184,7 +195,7 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
                             p.time = parse_time(text.trim());
                         }
                     }
-                    b"trkpt" => finish_point(&mut log, pt.take(), segment)?,
+                    b"trkpt" => finish_point(&mut log, pt.take(), segment, &mut points_seen)?,
                     _ => {}
                 }
                 text.clear();
@@ -199,24 +210,29 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
     if !path.is_empty() {
         return Err(GpxError::Xml("unclosed GPX elements".into()));
     }
+    log.path.retain(|s| !s.is_empty());
     // stable: points logged at the same second keep their file order
     log.points.sort_by(|a, b| a.time.total_cmp(&b.time));
     Ok(log)
 }
 
-fn finish_point(log: &mut Tracklog, p: Option<Pending>, segment: u32) -> Result<(), GpxError> {
+fn finish_point(log: &mut Tracklog, p: Option<Pending>, segment: u32, seen: &mut usize) -> Result<(), GpxError> {
     let Some(p) = p else { return Ok(()) };
     let (Some(lat), Some(lon)) = (p.lat, p.lon) else { return Ok(()) };
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    if !crate::Gps::within_globe(lat, lon) {
         return Ok(());
+    }
+    if *seen >= MAX_POINTS {
+        return Err(GpxError::TooComplex);
+    }
+    *seen = seen.saturating_add(1);
+    if let Some(s) = log.path.last_mut() {
+        s.push((lat, lon));
     }
     let Some(time) = p.time else {
         log.untimed = log.untimed.saturating_add(1);
         return Ok(());
     };
-    if log.points.len() >= MAX_POINTS {
-        return Err(GpxError::TooComplex);
-    }
     log.points.push(TrackPoint { time, latitude: lat, longitude: lon, elevation: p.ele, segment });
     Ok(())
 }
@@ -230,7 +246,7 @@ impl Tracklog {
     /// Where the logger was at `time` (seconds since the epoch, UTC).
     ///
     /// Between two points of the same segment that are at most `max_gap` seconds apart, the position
-    /// is interpolated linearly in time. Otherwise the nearest point counts if it is within `max_gap`
+    /// is interpolated linearly in time, also where another segment logged in between. Otherwise the nearest point counts if it is within `max_gap`
     /// seconds; beyond that there is no position (the photo was taken while nothing was logged).
     pub fn locate(&self, time: f64, max_gap: f64) -> Option<(Gps, Match)> {
         let pts = &self.points;
@@ -252,6 +268,13 @@ impl Tracklog {
             let t = (time - a.time) / (b.time - a.time);
             return Some((lerp(a, b, t), Match::Interpolated));
         }
+        if let (Some(a), Some(b)) = (prev, next)
+            && a.segment != b.segment
+            && let Some((a, b)) = bracket(pts, i, time, max_gap)
+        {
+            let t = (time - a.time) / (b.time - a.time);
+            return Some((lerp(a, b, t), Match::Interpolated));
+        }
         let near = match (prev, next) {
             (Some(a), Some(b)) => {
                 if time - a.time <= b.time - time {
@@ -266,6 +289,21 @@ impl Tracklog {
         };
         ((near.time - time).abs() <= max_gap).then(|| (gps(near), Match::Nearest))
     }
+}
+
+/// Where segments overlap in time, their points interleave: the two points either side of `time` (the first of them at
+/// `i`) may belong to different ones. The closest pair of one segment round `time`, for either of those two, at most
+/// `max_gap` seconds apart.
+fn bracket(pts: &[TrackPoint], i: usize, time: f64, max_gap: f64) -> Option<(&TrackPoint, &TrackPoint)> {
+    let (before, after) = pts.split_at_checked(i)?;
+    let (a, b) = (before.last()?, after.first()?);
+    let later = after.iter().take(BRACKET_SEARCH).take_while(|p| p.time - a.time <= max_gap).find(|p| p.segment == a.segment);
+    let earlier = before.iter().rev().take(BRACKET_SEARCH).take_while(|p| b.time - p.time <= max_gap).find(|p| p.segment == b.segment);
+    [later.map(|l| (a, l)), earlier.map(|e| (e, b))]
+        .into_iter()
+        .flatten()
+        .filter(|(from, to)| from.time < time && to.time > from.time)
+        .min_by(|x, y| (x.1.time - x.0.time).total_cmp(&(y.1.time - y.0.time)))
 }
 
 fn gps(p: &TrackPoint) -> Gps {
@@ -370,6 +408,33 @@ mod tests {
         assert!(log.locate(t("2026-05-01T09:59:00Z"), 300.0).is_some());
         assert!(log.locate(t("2026-05-01T09:50:00Z"), 300.0).is_none());
         assert!(log.locate(t("2026-05-01T12:10:00Z"), 300.0).is_none());
+    }
+
+    /// Two logs of the same hour in one file interleave when sorted by time; each still interpolates within itself.
+    #[test]
+    fn overlapping_segments_interpolate_within_themselves() {
+        let point =
+            |lat: u32, second: u32| format!(r#"<trkpt lat="{lat}" lon="7"><time>2026-05-01T10:0{}:{:02}Z</time></trkpt>"#, second / 60, second % 60);
+        let gpx = format!(
+            "<gpx><trk><trkseg>{}{}{}</trkseg><trkseg>{}{}</trkseg></trk></gpx>",
+            point(10, 0),
+            point(12, 60),
+            point(14, 120),
+            point(50, 30),
+            point(60, 100),
+        );
+        let log = parse_gpx(&gpx).unwrap();
+        // 10:00:45: the first segment brackets it over 60 s, the second over 70 s
+        let (g, m) = log.locate(t("2026-05-01T10:00:45Z"), 300.0).unwrap();
+        assert_eq!(m, Match::Interpolated);
+        assert!((g.latitude - 11.5).abs() < 1e-9, "{g:?}");
+        // 10:01:30: the first segment brackets it over 60 s, the second over 70 s
+        let (g, m) = log.locate(t("2026-05-01T10:01:30Z"), 300.0).unwrap();
+        assert_eq!(m, Match::Interpolated);
+        assert!((g.latitude - 13.0).abs() < 1e-9, "{g:?}");
+        // a bracket wider than the limit is no bracket
+        let (_, m) = log.locate(t("2026-05-01T10:00:45Z"), 50.0).unwrap();
+        assert_eq!(m, Match::Nearest);
     }
 
     #[test]

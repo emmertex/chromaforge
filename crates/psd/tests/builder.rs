@@ -274,3 +274,46 @@ fn psb_builder_large_canvas_header() {
     assert_eq!(f.header.width, 40_000);
     assert!(f.validate().is_ok());
 }
+
+/// Version 1 files hold at most 30,000 px a side: the builder refuses to write one over it.
+#[test]
+fn a_version_1_side_over_30000_is_refused() {
+    for (w, h) in [(30_001, 1), (1, 30_001)] {
+        assert!(matches!(PsdBuilder::new(w, h).build(), Err(PsdError::LimitExceeded(_))), "{w}x{h}");
+        assert!(PsdBuilder::new(w, h).version(Version::Psb).build().is_ok(), "{w}x{h}");
+    }
+    for (w, h) in [(30_000, 1), (1, 30_000), (29_999, 1)] {
+        assert!(PsdBuilder::new(w, h).build().is_ok(), "{w}x{h}");
+    }
+}
+
+/// Absurd canvas sizes are an error, not an arithmetic overflow or a huge allocation.
+#[test]
+fn absurd_canvas_sizes_are_errors() {
+    for (w, h) in [(u32::MAX, u32::MAX), (300_001, 1), (0, 1)] {
+        for version in [Version::Psd, Version::Psb] {
+            assert!(PsdBuilder::new(w, h).version(version).build().is_err(), "{w}x{h}");
+            let mut b = PsdBuilder::new(w, h).version(version);
+            b.composite(PixelData::Rgba8(Vec::new()));
+            assert!(b.build().is_err(), "{w}x{h}");
+        }
+    }
+}
+
+/// A layer whose rectangle cannot be stored is an error: a clamped rectangle would disagree
+/// with the channel data.
+#[test]
+fn a_layer_the_rectangle_cannot_hold_is_refused() {
+    let refused = |left: i32, top: i32, width: u32, height: u32| {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("big", left, top, width, height, PixelData::Rgba8(vec![0; width as usize * height as usize * 4])));
+        assert!(b.build().is_err(), "{left},{top} {width}x{height}");
+    };
+    refused(0, 0, 300_001, 0);
+    refused(0, 0, 0, 300_001);
+    refused(i32::MAX - 1, 0, 2, 1);
+    refused(0, i32::MAX - 1, 1, 2);
+    let mut b = PsdBuilder::new(4, 4);
+    b.push_layer(LayerSpec::new("edge", i32::MAX - 2, 0, 2, 1, PixelData::Rgba8(vec![0; 8])));
+    assert!(b.build().is_ok());
+}

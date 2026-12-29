@@ -11,6 +11,8 @@ workspace = true
 # sockets: native only (empty on the web)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-brand = { workspace = true }
+# reads the identity file as a plain file up to a size
+lcc-readcap = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

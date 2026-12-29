@@ -129,7 +129,7 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     super::settings::hint(ui, t, "Off: photos are not indexed and the AI search button is hidden.");
     ml_device_selector(app, ui, t, &status);
-    if enabled && list.field("selected").is_string() {
+    if enabled && list.field("selectedEmbedder").is_string() {
         let progress = app.session.execute("ml.indexStatus", &json!({})).unwrap_or(Value::Null);
         let indexer = super::index_controls::Indexer {
             key: "ml",
@@ -175,7 +175,7 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let status = cached_orientation_status(app, &ctx);
     let classifier = status.field("classifier");
     let available = classifier.field("available").as_bool() == Some(true);
-    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selected").is_string();
+    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selectedEmbedder").is_string();
     let origin = classifier.field("origin").as_str().unwrap_or("");
     let fitting = status.get("fitting").filter(|v| v.is_object());
     let orient_running = status.get("running").is_some_and(Value::is_object);
@@ -374,7 +374,7 @@ pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let status = cached_aesthetic_status(app, &ctx);
     let head = status.field("head");
-    let model_installed = status.field("modelInstalled") == true || list.field("selected").is_string();
+    let model_installed = status.field("modelInstalled") == true || list.field("selectedEmbedder").is_string();
     let fitting = status.field("fitting") == true;
     let fitted = head.field("origin").as_str() == Some("fitted");
     crate::dialog_frame::group_begin_help(ui, Some("AI aesthetic score"), Some("aiAesthetic"));
@@ -478,12 +478,20 @@ pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// Configure an optional, separately installed ONNX Runtime library without bundling it with the app.
+///
+/// The chosen path is always saved, even when ONNX Runtime is already loaded in this process (a shared library
+/// cannot be swapped once it is loaded): the saved path then waits for the next start, and the row says so.
 pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut choose_file = false;
     let mut choose_folder = false;
     let mut reset = false;
     let mut probe = false;
     let selected = app.ui.settings.onnx_runtime_library.clone();
+    // what the engine knows about the runtime: the path it runs on, and whether the saved path waits for a restart
+    let ml_status = cached_status(app, ui.ctx());
+    let runtime_status = ml_status.get("onnxRuntime").cloned().unwrap_or(Value::Null);
+    let active_library = runtime_status.get("library").and_then(Value::as_str).map(str::to_string);
+    let restart_required = runtime_status.get("restartRequired").and_then(Value::as_bool).unwrap_or(false);
     super::settings::row(ui, t, tr("External ONNX Runtime library or bundle folder"), |ui| {
         let shown = if selected.is_empty() { tr("Automatic").to_string() } else { selected.clone() };
         ui.add(egui::Label::new(egui::RichText::new(shown).size(11.0).color(t.text_dim)).truncate());
@@ -508,6 +516,32 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             reset = true;
         }
     });
+    // The path that is saved and the library this process runs on are told apart: the saved one is in force at the
+    // next start, the loaded one is what the AI features use now (#2330).
+    if !selected.is_empty() || active_library.is_some() {
+        let saved_line = if selected.is_empty() {
+            tr("Saved: Automatic (the library beside the app)").to_string()
+        } else {
+            tr_format!("Saved for the next start: {path}", path = selected.clone())
+        };
+        crate::dialog_frame::in_control_column(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&saved_line).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&saved_line);
+        });
+    }
+    if let Some(library) = active_library.as_deref() {
+        let loaded_line = tr_format!("In use now: {library}", library = library);
+        crate::dialog_frame::in_control_column(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&loaded_line).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&loaded_line);
+        });
+    }
+    if restart_required {
+        // the path is saved, but the library in this process cannot be swapped: say what has to happen
+        super::settings::hint(
+            ui,
+            t,
+            tr("Saved. Restart {app} to load this ONNX Runtime library: the library in use cannot be replaced while the app runs."),
+        );
+    }
     super::settings::hint(
         ui,
         t,
@@ -515,7 +549,6 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             "Select an ONNX Runtime library or a folder containing it and NVIDIA dependencies. Check Runtime & NVIDIA probes the runtime providers and detects NVIDIA adapters. Dependencies must be installed separately; folder search is subject to your operating system's dynamic-library rules.",
         ),
     );
-    let ml_status = cached_status(app, ui.ctx());
     let nvidia_name = ml_status
         .get("availableDevices")
         .and_then(Value::as_array)
@@ -557,24 +590,19 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             app.toast_error(ui.ctx(), e);
         }
     });
-    let apply_path = |app: &mut LccApp, ui: &egui::Ui, path: String| match app.run("ml.onnxRuntime.configure", json!({"path": path})) {
-        Ok(_) => {
-            app.ui.settings.onnx_runtime_library = path.clone();
-            app.onnx_runtime_library_applied = Some(path);
-        }
-        Err(e) => app.toast_error(ui.ctx(), e),
-    };
-    if choose_file && let Some(path) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next()) {
-        apply_path(app, ui, path);
-    }
-    if choose_folder && let Some(path) = app.services.pick_folder.as_mut().and_then(|pick| pick()) {
-        apply_path(app, ui, path);
+    // The path is saved whatever the runtime is doing; only the message differs.
+    if choose_file || choose_folder {
+        choose_runtime(app, ui.ctx(), choose_folder);
     }
     if reset {
         match app.run("ml.onnxRuntime.configure", json!({"path": ""})) {
-            Ok(_) => {
+            Ok(status) => {
                 app.ui.settings.onnx_runtime_library.clear();
                 app.onnx_runtime_library_applied = Some(String::new());
+                invalidate_ml_caches(ui.ctx());
+                if status.get("restartRequired").and_then(Value::as_bool).unwrap_or(false) {
+                    app.toast(ui.ctx(), tr("Saved. Restart {app} to go back to the library beside the app."));
+                }
             }
             Err(e) => app.toast_error(ui.ctx(), e),
         }
@@ -584,6 +612,7 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             Ok(status) => {
                 let tensor_rt_available = status.get("tensorRtAvailable").and_then(Value::as_bool).unwrap_or(false);
                 let nvidia_gpu_detected = status.get("nvidiaGpuDetected").and_then(Value::as_bool).unwrap_or(false);
+                let restart_required = status.get("restartRequired").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(error) = status.get("probeError").and_then(Value::as_str) {
                     app.toast_error(ui.ctx(), error);
                 } else if tensor_rt_available && nvidia_gpu_detected {
@@ -594,6 +623,13 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
                     app.toast(ui.ctx(), tr("NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider."));
                 } else {
                     app.toast(ui.ctx(), tr("No TensorRT provider or NVIDIA adapter was detected."));
+                }
+                if restart_required {
+                    // the check ran against the library in use, which is not the one just chosen
+                    app.toast(
+                        ui.ctx(),
+                        tr("The check above is about the library in use now; the one just saved is in use from the next start of {app}."),
+                    );
                 }
             }
             Err(e) => app.toast_error(ui.ctx(), e),
@@ -805,4 +841,32 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
             });
         });
     });
+}
+
+/// ONNX Runtime's Choose File… / Choose Folder…: the library, or the folder holding it, comes back
+/// as `ml.onnxRuntime.configure`.
+pub(crate) fn choose_runtime(app: &mut LccApp, ctx: &egui::Context, folder: bool) {
+    // the library (a file) or the folder holding it comes back once the chooser closes
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let path = p.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        match app.run(id, p) {
+            Ok(status) => {
+                app.ui.settings.onnx_runtime_library = path.clone();
+                app.onnx_runtime_library_applied = Some(path);
+                invalidate_ml_caches(ctx);
+                if status.get("restartRequired").and_then(Value::as_bool).unwrap_or(false) {
+                    app.toast(ctx, tr("Saved. Restart {app} to load this ONNX Runtime library."));
+                }
+            }
+            Err(e) => app.toast_error(ctx, e),
+        }
+    };
+    if !folder {
+        let req = crate::pick::PickRequest { kind: crate::pick::PickKind::File, ..crate::pick::PickRequest::folder(tr("Choose…")) };
+        let now = |s: &mut crate::Services| s.pick_files.as_mut().map(|pick| pick().into_iter().take(1).collect());
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, now, Some(answer));
+    } else {
+        let req = crate::pick::PickRequest::folder(tr("Choose…"));
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, crate::pick::folder_now, Some(answer));
+    }
 }

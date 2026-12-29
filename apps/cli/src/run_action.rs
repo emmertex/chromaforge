@@ -3,25 +3,19 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::run_opts::PassThrough;
+
 /// The `run` arguments that play action `NAME` with the given parameters.
 pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut opts = Vec::new();
+    let mut run = PassThrough::default();
     let mut name: Option<String> = None;
     let mut params = Map::new();
     let mut ids: Option<Value> = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
-        if a.starts_with("--") {
-            opts.push(a.clone());
-            let takes = matches!(a.as_str(), "--library" | "--import" | "--script")
-                || (a == "--connect"
-                    && args
-                        .get(i + 1)
-                        .is_some_and(|n| !n.is_empty() && !n.contains('=') && (n.contains(':') || n.chars().all(|c| c.is_ascii_digit()))));
-            if takes {
-                i += 1;
-                opts.push(args.get(i).cloned().ok_or_else(|| format!("{a} needs a value"))?);
-            }
+        if run.take(args, &mut i)? {
+        } else if a.starts_with("--") {
+            run.words.push(a.clone());
         } else if let Some((k, v)) = a.split_once('=') {
             let v = serde_json::from_str(v).unwrap_or_else(|_| json!(v));
             if k.trim() == "ids" {
@@ -41,9 +35,10 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
     if let Some(ids) = ids {
         crate::set_key(&mut p, "ids", ids);
     }
-    opts.push("actions.play".into());
-    opts.push(p.to_string());
-    Ok(opts)
+    let mut line = run.words;
+    line.push("actions.play".into());
+    line.push(p.to_string());
+    Ok(line)
 }
 
 #[cfg(test)]

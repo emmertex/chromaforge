@@ -807,31 +807,48 @@ fn face_card(
     selected: bool,
 ) -> egui::Response {
     let t = Tokens::get(ui.ctx());
-    let face = Rect::from_min_size(r.min, vec2(edge, edge));
+    let mut face = Rect::from_min_size(r.min, vec2(edge, edge));
     let resp = ui.interact(r, id.1, Sense::click());
     crate::widgets::announce(&resp, name.to_string());
     register(ui.ctx(), format!("{}:{}", id.0, name), r);
     let view = app.session.face_view(lcc_catalog::PhotoId(photo), face_rect);
+    // the new look: the grey of a grid cell round the face, the name under it, a white border on the open person
+    let framed = super::grid_look::face_frame(app, ui, r, 4.0, selected, resp.hovered());
+    if let Some(inner) = framed {
+        face = inner.with_max_y(inner.top() + inner.width());
+    }
     let p = ui.painter();
-    p.rect_filled(face, 3.0, t.canvas);
+    if framed.is_none() {
+        p.rect_filled(face, 3.0, t.canvas);
+    }
     if let Some(job) = app.session.face_job(lcc_catalog::PhotoId(photo), view, (edge * ppp).ceil() as usize)
         && let Some(tex) = app.renderer.variant(job)
     {
         p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture
-    let g = p.layout_no_wrap(badge(count), t.font(11.5), Color32::WHITE);
-    let pill = Rect::from_min_size(pos2(face.right() - g.size().x - 14.0, face.bottom() - g.size().y - 11.0), g.size() + vec2(10.0, 6.0));
-    p.rect_filled(pill, 4.0, Color32::from_black_alpha(175));
-    p.galley(pill.min + vec2(5.0, 3.0), g, Color32::WHITE);
-    if selected {
-        super::grid::selection_ring(p, &t, face, lcc_engine::SelectionState::Active);
-    } else if resp.hovered() {
-        p.rect_stroke(face, 3.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
+    if framed.is_some() {
+        let d = crate::look::Draw::of(ui);
+        let y = face.bottom() - d.s.grid.step - d.s.grid.badge_h / 2.0;
+        d.badge(face.right() - d.s.grid.step, y, &badge(count));
+        if selected {
+            super::grid_look::face_border(ui, face);
+        }
+    } else {
+        let g = p.layout_no_wrap(badge(count), t.font(11.5), Color32::WHITE);
+        let pill = Rect::from_min_size(pos2(face.right() - g.size().x - 14.0, face.bottom() - g.size().y - 11.0), g.size() + vec2(10.0, 6.0));
+        p.rect_filled(pill, 4.0, Color32::from_black_alpha(175));
+        p.galley(pill.min + vec2(5.0, 3.0), g, Color32::WHITE);
+        if selected {
+            super::grid::selection_ring(p, &t, face, lcc_engine::SelectionState::Active);
+        } else if resp.hovered() {
+            p.rect_stroke(face, 3.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
+        }
     }
     // a long name must not run past the card
+    let p = ui.painter();
     let shown = fit(p, name, t.semibold(13.0), edge);
-    p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, shown, t.semibold(13.0), t.text);
+    p.text(pos2(r.left() + if framed.is_some() { 6.0 } else { 2.0 }, face.bottom() + 14.0), Align2::LEFT_CENTER, shown, t.semibold(13.0), t.text);
     resp.on_hover_text(tooltip)
 }
 

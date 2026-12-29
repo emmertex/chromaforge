@@ -16,6 +16,16 @@ pub(crate) fn peek() -> Option<Result<&'static Runtime, Error>> {
     Some(Err(why()))
 }
 
+/// No library is ever in this process: there is none to load.
+pub(crate) fn library_in_use() -> bool {
+    false
+}
+
+/// No library is ever in this process: none came from a path the user chose.
+pub(crate) fn loaded_from_override() -> bool {
+    false
+}
+
 pub(crate) struct Session;
 
 type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>);

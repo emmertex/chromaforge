@@ -24,7 +24,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, people_of};
+use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, LABEL, people_of};
 use lcc_catalog::{AlbumId, Catalog, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Filter, Flag, Op, Photo, PhotoId, Sort};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -196,6 +196,12 @@ pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedPro
     }
 }
 
+/// Whether `name` is the label text the photo's file held at its baseline.
+fn is_baseline_label(p: &Photo, name: &str) -> bool {
+    let print = EmbeddedSnapshot { label: name.to_string(), ..Default::default() }.canonical().prints();
+    p.embedded.as_ref().and_then(|stamp| stamp.file.get(LABEL)).is_some_and(|base| print.get(LABEL) == Some(base))
+}
+
 /// The file's side from `bytes` (a header or the whole file), as an import would read it.
 pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::Result<FileSide, (EmbeddedProblem, String)> {
     let e = lcc_meta::embedded(bytes);
@@ -215,8 +221,15 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
         Some(r) => (u8::try_from(r.clamp(0, 5)).unwrap_or(0), Flag::None),
         None => (0, Flag::None),
     };
-    // a name the catalog's label set does not know reads as no label: never a mismatch, never removed
-    let label = m.label.as_deref().map(str::trim).filter(|name| cat.label_from_name(name).is_some()).unwrap_or_default().to_string();
+    // a name the catalog's label set does not know reads as no label: never a mismatch, never removed. The text the
+    // photo's baseline recorded stays a label when the set renames it since: the file did not change, the catalog did
+    let label = m
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| cat.label_from_name(name).is_some() || is_baseline_label(p, name))
+        .unwrap_or_default()
+        .to_string();
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let snapshot = EmbeddedSnapshot {
         rating: sc.rating.unwrap_or(exif.0),
@@ -489,7 +502,7 @@ impl Session {
         self.embedded_run.job.is_some()
     }
 
-    /// The app calls the pump (`photo.embeddedMetadataPump`) each frame while this is true.
+    /// A frontend calls the pump (`photo.embeddedMetadataPump`) while this is true (the caller repeats it).
     pub fn embedded_wants_pump(&self) -> bool {
         self.embedded_run.job.is_some()
     }

@@ -1,7 +1,8 @@
+use crate::dialog_window::HoldWidth as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::Session;
 use lcc_engine::activity::TaskHandle;
@@ -254,10 +255,14 @@ enum Action {
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    if !app.duplicates.as_ref().is_some_and(|f| f.open) {
+        return;
+    }
+    let id = egui::Id::new("find-duplicates");
+    let esc = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let LccApp { duplicates, session, renderer, .. } = app;
     let Some(finder) = duplicates.as_mut().filter(|f| f.open) else { return };
     let t = Tokens::get(ctx);
-    let id = egui::Id::new("find-duplicates");
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut action: Option<Action> = None;
     let mut close = false;
@@ -273,14 +278,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let marked = finder.marked();
     let stackable: Vec<Vec<PhotoId>> = finder.groups.iter().map(|g| g.members.iter().map(|m| m.id).collect()).collect();
     let shown = egui::Window::new(tr("Find Duplicates"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .default_width(820.0)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(crate::dialog_window::Kind::Content, id, 820.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Find Duplicates"), Some("find-duplicates:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
@@ -391,6 +392,26 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
             layout.footer(ui, |ui| {
                 ui.add_space(4.0);
+                if crate::look::dense(ui).is_some() {
+                    // the new look: keys of one size at the right, Close the blue one
+                    let n = marked.len();
+                    let remove = tr_format!("Remove {n} Photo{}", if n == 1 { "" } else { "s" }, n = n).to_string();
+                    let reject = tr_format!("Reject {n}", n = n).to_string();
+                    let keys = [
+                        (remove.as_str(), "button:duplicates.remove", n > 0),
+                        (reject.as_str(), "button:duplicates.reject", n > 0),
+                        ("Stack Groups", "button:duplicates.stack", true),
+                        ("Close", "button:duplicates.close", true),
+                    ];
+                    match crate::dialog_look::foot_keys(ui, &keys) {
+                        Some(0) => action = Some(Action::Remove(marked.clone())),
+                        Some(1) => action = Some(Action::Reject(marked.clone())),
+                        Some(2) => action = Some(Action::Stack(stackable.clone())),
+                        Some(_) => close = true,
+                        None => {}
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
                     let n = marked.len();
                     let r = ui.add_enabled(
@@ -424,7 +445,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
-    if closed || close {
+    if closed || close || esc {
         finder.open = false;
         forget = true;
     }
@@ -547,7 +568,7 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
             let p = ui.painter();
             p.rect_filled(rect, 3.0, t.skeleton);
             let slot = Slot::Duplicates(index);
-            if !renderer.textures.contains_key(&slot)
+            if !renderer.has_current(slot)
                 && let Some(job) = session.thumb_job(m.id, 384)
                 && let Some(quick) = session.quick_thumb_job(&job)
             {

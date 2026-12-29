@@ -3,18 +3,20 @@
 # Raise an entry with `cargo xtask package-size --update FILE…` and say why in the commit.
 # Seeded from the v26.48.0 release assets. 2026-11-27: desktop packages grew by ONNX Runtime and its WebGPU plug-in
 # (compressed: about 21 MB on Windows and Linux, 15 MB on macOS; docs/onnxruntime.md), estimated, not measured.
-"android-arm64-v8a-x86_64.aab" = 177116702
-"android-arm64-v8a.apk" = 197223112
-"android-x86_64.apk" = 216113861
-"linux-x86_64.AppImage" = 112179512
-"linux-x86_64.deb" = 120580990
-"linux-x86_64.flatpak" = 89682160
-"linux-x86_64.rpm" = 120115468
-"linux-x86_64.tar.gz" = 119859932
-"macos-arm64.dmg" = 107332039
-"macos-x64.dmg" = 97719205
-"web.zip" = 112072220
-"windows-arm64-portable.zip" = 116560800
-"windows-arm64.msi" = 96227424
-"windows-x64-portable.zip" = 121188669
-"windows-x64.msi" = 100114528
+# 2026-12-20: re-seeded from the v26.51.0 release assets (measured). The 26.48.0 seed had fallen 8-9 % behind
+# (26.49-26.51 grew every download), so 26.52.0's ~2 % growth put Windows x64 and Android past 10 %.
+"android-arm64-v8a.apk" = 214401736
+"android-arm64-v8a-x86_64.aab" = 190259242
+"android-x86_64.apk" = 236061381
+"linux-x86_64.AppImage" = 116566520
+"linux-x86_64.deb" = 127643352
+"linux-x86_64.flatpak" = 87007136
+"linux-x86_64.rpm" = 126907226
+"linux-x86_64.tar.gz" = 126335810
+"macos-arm64.dmg" = 112575766
+"macos-x64.dmg" = 105296113
+"web.zip" = 118613698
+"windows-arm64.msi" = 97832960
+"windows-arm64-portable.zip" = 126005316
+"windows-x64.msi" = 103813120
+"windows-x64-portable.zip" = 131224501

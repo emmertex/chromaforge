@@ -75,6 +75,19 @@ fn ab_cc(color: &ColorData, g: f64) -> Mat3 {
     ab.mul(&cc)
 }
 
+/// A `ColorMatrix` fitted to a file's samples, made the one DNG defines: the samples hold the file's `AnalogBalance`
+/// already, and the renderer puts it in front of the matrix again (DNG 1.7 §6.3), so it is taken out. (The
+/// `ForwardMatrix` path divides it out of the white, so a forward matrix stays.) A balance that is not three positive
+/// numbers is left alone.
+pub fn without_analog_balance(mut matrix: Mat3, analog_balance: Option<[f64; 3]>) -> Mat3 {
+    if let Some(ab) = analog_balance.filter(|ab| ab.iter().all(|v| v.is_finite() && *v > 0.0)) {
+        for (row, gain) in matrix.0.iter_mut().zip(ab) {
+            *row = row.map(|v| v / gain);
+        }
+    }
+    matrix
+}
+
 /// Whether the file carries a usable colour matrix.
 pub fn has_matrix(color: &ColorData) -> bool {
     color.color_matrix.iter().any(|m| m.is_some())
@@ -107,6 +120,32 @@ pub fn is_rendered_rgb(color: &ColorData) -> bool {
             v.is_finite() && (v - want).abs() < 2e-3
         })
     })
+}
+
+/// How closely `BaselineExposure` must state the largest white-balance multiplier for [`data_scale_ev`] (EV): the
+/// rounding of the two tags, far below any difference one can see.
+const DATA_SCALE_TOLERANCE_EV: f64 = 1e-3;
+
+/// By how many EV the samples of a linear (demosaiced) DNG are stored below the camera's own scale, 0 when they are not.
+///
+/// Linear camera RGB can be scaled down before it is stored, so that the white-balanced white (and highlights rebuilt
+/// above it) still fits the integer range: divided by the largest white-balance multiplier, with a `BaselineExposure`
+/// that takes it back. Sensor white then sits that far below the file's white level, and that part of the baseline
+/// exposure is the data's scale, not a rendering of the photo brighter than the sensor recorded it.
+///
+/// Told by the tags alone: three samples per pixel without a mosaic, and a `BaselineExposure` that is log2 of the
+/// largest multiplier (relative to green, from `AsShotNeutral`). Any other baseline exposure keeps its usual meaning.
+pub fn data_scale_ev(raw: &RawImage) -> f64 {
+    raw.linear_dng_color().map_or(0.0, data_scale_ev_of)
+}
+
+/// [`data_scale_ev`] from the colour tags of a file known to hold linear camera RGB ([`RawImage::linear_dng_color`]).
+pub fn data_scale_ev_of(color: &ColorData) -> f64 {
+    let Some(neutral) = color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) else { return 0.0 };
+    let largest = (neutral[1] / neutral.iter().copied().fold(f64::MAX, f64::min)).log2();
+    let baseline = color.baseline_exposure;
+    // (written so that a NaN is no match; a largest multiplier of 1 scales nothing)
+    if largest > 0.0 && (baseline - largest).abs() <= DATA_SCALE_TOLERANCE_EV { baseline } else { 0.0 }
 }
 
 /// `XYZtoCamera` for white `xy` (fallback: XYZ → linear sRGB).
@@ -169,8 +208,9 @@ pub fn as_shot_white_of(c: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Xy {
 }
 
 fn as_shot_white(c: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Xy {
-    if let Some(xy) = c.as_shot_white_xy {
-        return xy;
+    // held to the range the neutral path gives; a pair that is no chromaticity is not used
+    if let Some(xy) = c.as_shot_white_xy.filter(|w| w.x > 0.0 && w.y > 0.0 && w.x + w.y < 1.0) {
+        return Xy::new(xy.x.clamp(0.1, 0.7), xy.y.clamp(0.1, 0.7));
     }
     if let Some(n) = c.as_shot_neutral {
         return neutral_to_xy(c, n);
@@ -264,25 +304,6 @@ pub fn camera_to_rec2020(raw: &RawImage, wb_xy: Xy) -> (Mat3, [f32; 3]) {
     (t.matrix, t.wb)
 }
 
-/// Grey-world white balance estimate (multipliers, min 1) from camera RGB, ignoring clipped and very dark pixels.
-pub fn grey_world(img: &lcc_raster::Rgb32f) -> [f32; 3] {
-    let mut s = [0f64; 3];
-    let step = (img.data.len() / 200_000).max(1);
-    for p in img.data.iter().step_by(step) {
-        if p.iter().all(|&v| v > 0.02 && v < 0.95) {
-            for c in 0..3 {
-                s[c] += p[c] as f64;
-            }
-        }
-    }
-    if s.iter().any(|&v| v <= 0.0) {
-        return [1.0; 3];
-    }
-    let m = [s[1] / s[0], 1.0, s[1] / s[2]];
-    let mn = m.iter().cloned().fold(f64::MAX, f64::min);
-    m.map(|v| (v / mn) as f32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +346,47 @@ mod tests {
 
     fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < tol)
+    }
+
+    /// Data scaled down by the largest white-balance multiplier are told by the tags; near misses, mosaics, other
+    /// sample counts and damaged tags keep the baseline exposure's usual meaning.
+    #[test]
+    fn data_scaled_down_for_the_balanced_white_is_told_by_its_tags() {
+        let linear = |neutral: Option<[f64; 3]>, baseline: f64| {
+            let mut raw = raw_with(ColorData { as_shot_neutral: neutral, baseline_exposure: baseline, ..color_single(cam_a(), 21) });
+            raw.cpp = 3;
+            raw
+        };
+        let n = [0.5, 1.0, 0.7];
+        assert_eq!(data_scale_ev(&linear(Some(n), 1.0)), 1.0);
+        // blue the largest, and a neutral stated on another scale (only the ratios to green count)
+        let blue = (1.0f64 / 0.4).log2();
+        assert_eq!(data_scale_ev(&linear(Some([0.8, 1.0, 0.4]), blue)), blue);
+        assert_eq!(data_scale_ev(&linear(Some([1.6, 2.0, 0.8]), blue)), blue);
+        // the tags' rounding is let through, a real difference is not
+        assert_eq!(data_scale_ev(&linear(Some(n), 1.0005)), 1.0005);
+        for other in [0.0, 0.25, 0.998, 1.002, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(data_scale_ev(&linear(Some(n), other)), 0.0, "baseline {other}");
+        }
+        // nothing to scale by: a balanced neutral, or green the smallest
+        assert_eq!(data_scale_ev(&linear(Some([1.0; 3]), 0.0)), 0.0);
+        assert_eq!(data_scale_ev(&linear(Some([1.2, 1.0, 1.1]), 0.0)), 0.0);
+        for bad in [None, Some([0.0, 1.0, 0.7]), Some([f64::NAN, 1.0, 0.7]), Some([0.5, f64::INFINITY, 0.7]), Some([-0.5, 1.0, 0.7])] {
+            assert_eq!(data_scale_ev(&linear(bad, 1.0)), 0.0, "{bad:?}");
+        }
+        // the same tags on anything but linear RGB in a DNG
+        let mut mosaic = linear(Some(n), 1.0);
+        mosaic.cpp = 1;
+        mosaic.cfa = crate::Cfa::bayer("RGGB");
+        assert_eq!(data_scale_ev(&mosaic), 0.0);
+        for cpp in [1, 4] {
+            let mut raw = linear(Some(n), 1.0);
+            raw.cpp = cpp;
+            assert_eq!(data_scale_ev(&raw), 0.0, "{cpp} samples");
+        }
+        let mut other = linear(Some(n), 1.0);
+        other.format = crate::RawFormat::Nef;
+        assert_eq!(data_scale_ev(&other), 0.0);
     }
 
     /// Only a linear RGB space's tags count as rendered: a sensor's neutral, or a second matrix pair, keeps the profile.
@@ -465,6 +527,15 @@ mod tests {
     }
 
     #[test]
+    fn a_fitted_matrix_loses_the_balance_only_when_it_is_usable() {
+        let m = Mat3([[2.0, 4.0, 6.0], [1.0, 1.0, 1.0], [3.0, 3.0, 3.0]]);
+        assert_eq!(without_analog_balance(m, Some([2.0, 1.0, 0.5])), Mat3([[1.0, 2.0, 3.0], [1.0, 1.0, 1.0], [6.0, 6.0, 6.0]]));
+        for unusable in [None, Some([0.0, 1.0, 1.0]), Some([1.0, -1.0, 1.0]), Some([1.0, 1.0, f64::NAN]), Some([f64::INFINITY, 1.0, 1.0])] {
+            assert_eq!(without_analog_balance(m, unusable), m, "{unusable:?}");
+        }
+    }
+
+    #[test]
     fn camera_calibration_and_analog_balance_are_respected() {
         // AB · CC scales channels: the neutral must scale accordingly
         let mut c = color_single(cam_a(), 21);
@@ -472,6 +543,28 @@ mod tests {
         c.camera_calibration = [Some(Mat3::diag(1.0, 0.5, 1.0)), None];
         let n = camera_neutral(&c, D65);
         assert!((n[1] / n[0] - 0.5 * base[1] / base[0]).abs() < 1e-9);
+        c.analog_balance = Some([3.0, 1.0, 1.0]);
+        let n = camera_neutral(&c, D65);
+        assert!((n[1] / n[0] - 0.5 / 3.0 * base[1] / base[0]).abs() < 1e-9);
+    }
+
+    /// An `AsShotWhiteXY` is held to what the `AsShotNeutral` path can give; one that is no chromaticity is not used.
+    #[test]
+    fn an_implausible_as_shot_white_is_not_passed_through() {
+        let mut raw = raw_with(color_single(cam_a(), 21));
+        let neutral = camera_neutral(&raw.color, cct::temp_tint_to_xy(3300.0, 0.0));
+        raw.color.as_shot_neutral = Some(neutral);
+        let from_neutral = neutral_to_xy(&raw.color, neutral);
+        let mut of = |x: f64, y: f64| {
+            raw.color.as_shot_white_xy = Some(Xy::new(x, y));
+            as_shot_white_xy(&raw)
+        };
+        assert_eq!(of(0.44, 0.40), Xy::new(0.44, 0.40));
+        assert_eq!(of(0.33, 1e-9), Xy::new(0.33, 0.1));
+        assert_eq!(of(0.05, 0.3), Xy::new(0.1, 0.3));
+        for (x, y) in [(0.6, 0.6), (0.5, 0.5), (f64::NAN, 0.3), (0.3, f64::INFINITY), (0.0, 0.3), (-0.3, 0.3)] {
+            assert_eq!(of(x, y), from_neutral, "({x}, {y})");
+        }
     }
 
     #[test]
@@ -557,15 +650,5 @@ mod tests {
         assert!((white.x - to.x).abs() < 1e-6 && (white.y - to.y).abs() < 1e-6, "{white:?} vs {to:?}");
         assert!(neutral_white(&color, from, [-1.0, 0.5, 0.5]).is_none());
         assert!(neutral_white(&ColorData::default(), from, developed).is_none());
-    }
-
-    #[test]
-    fn grey_world_balances() {
-        let img = lcc_raster::Rgb32f::from_fn(20, 20, |x, _| {
-            let v = 0.2 + 0.02 * x as f32;
-            [v * 0.5, v, v * 0.8]
-        });
-        let m = grey_world(&img);
-        assert!((m[0] - 2.0).abs() < 1e-3 && (m[1] - 1.0).abs() < 1e-6 && (m[2] - 1.25).abs() < 1e-3, "{m:?}");
     }
 }

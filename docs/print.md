@@ -10,6 +10,7 @@ The Print module is the only print implementation; the File ▸ Print dialog tha
 |---|---|
 | `dialog.print` (File ▸ Print… / Printer…, Print ▸ Print…, ⌘P) | Outside the module: `module.print`. In it: `printui.print` (the Print button: printer or file per Print Job). |
 | `app.print` (Print to PDF) | `printui.print {destination: "pdf", path?}`; the module's own destination is left alone. |
+| `printui.print` / `printui.printOne` | `{destination?, printer?, path?, ids?, confirmReview?, spill?}`. In order: the job is laid out, a printer address is checked, the job is refused if this computer can't hold it (`resourceLimit`), a large one waits for `confirmReview` (`needsConfirmation`), and only then is a file name asked for. |
 | `print.render` (headless, `crates/engine/src/creations.rs`) | Built-in layout template or layout JSON → JPEG/PNG pages or vector PDF. `dpi` is a positive number: JPEG/PNG refuse more than 2400 before rendering anything, a PDF clamps it to 36–1200. A multi-page JPEG/PNG gets `-001`, `-002`… before the extension (`creations::numbered_page_path`, the one numbering rule; the Print module's JPEG destination uses it with `-1` and a default `.jpg`) and every page file is checked against the originals before the first is written. `cropMarks` (PDF only) always applies: the call has no print settings, so the page is a Single Image. Reply `{pages: [...], warnings}`. |
 | `export.contactSheet` (headless; File ▸ More Exports ▸ Contact Sheet PDF…) | `ContactSheetOptions` (`paper` = any `lcc_print::job::PAPERS` key or customary name, `landscape`, `columns` 1–8, `rows` 1–10, `captions`) → Single Image / Contact Sheet `PrintSettings` (9 pt gutters, `{Filename}` photo info, 150 ppi) → `lcc_print::output::to_pdf`. Any other parameter is refused with a pointer to the module. |
 | `print.template.import` | Always fails: `.lcprint` files (the old dialog's templates) are unsupported; dropping one on the window says the same and imports nothing. |
@@ -75,3 +76,13 @@ sudo lpadmin -p PDF -E -v cups-pdf:/ -m lsb/usr/cups-pdf/CUPS-PDF_opt.ppd
 CHROMAFORGE_CUPS_TEST_PRINTER=ipp://localhost:631/printers/PDF cargo test -p lcc-print cups_test_printer
 ls ~/PDF/ /var/spool/cups-pdf/*/
 ```
+
+## Renders on disk (`spill`)
+
+A job too large for memory is refused with `resourceLimit`. Where keeping its renders in scratch files would let this computer do it, `errorData.advice` carries `{kind: "useDisk", scratchBytes, freeBytes}`, and running the same call with `spill: true` does so (printing, the contact sheet and `print.render` to PDF). `spill` is ignored for a job that fits in memory. Asked for where the disk would do but hasn't the room, the refusal is the same `resourceLimit`, with `{kind: "freeDiskSpace", neededBytes, freeBytes}` in its advice.
+
+- **Offered only** for 8-bit output whose pages are made one at a time (PDF, JPEG, a printer), when the need on disk is below the need in memory and fits, and the cache folder's disk has the scratch space and 1 GiB besides. `lcc_engine::creations::spill_need` is the figure: the renders being made or read at once, each photo's picture as a PDF keeps it, and the pages.
+- **What is on disk:** one raw RGBA file a photo, already sharpened and colour-converted, in a folder for the job under `<cache>/spill` (`lcc_brand::cache_dir`), readable by this user only. Never in the library. Not in the system's temporary folder, which on many Linux systems is held in memory.
+- **Cleanup:** the folder is removed when the job returns: done, failed or cancelled. A process that exits or is killed while a job runs leaves its folder; the desktop app at its next start, and any later spill before it counts the free space, remove every folder no running job holds locked.
+- **Failure:** a file that can't be read back stops the job with nothing written or sent; it never prints as an empty slot.
+

@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -84,6 +85,7 @@ struct Look {
     font: crate::theme::UiFontSize,
     grading: crate::state::GradingMode,
     language: crate::i18n::Locale,
+    language_system: bool,
 }
 
 impl Look {
@@ -98,6 +100,7 @@ impl Look {
             font: s.ui_font_size,
             grading: s.grading_mode,
             language: app.ui.language,
+            language_system: app.ui.language_system,
         }
     }
 
@@ -112,6 +115,7 @@ impl Look {
         s.ui_font_size = self.font;
         s.grading_mode = self.grading;
         app.ui.language = self.language;
+        app.ui.language_system = self.language_system;
         crate::i18n::set_language(self.language);
     }
 }
@@ -234,16 +238,19 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     out
 }
 
-fn graphics() -> (Option<String>, bool) {
+fn graphics(example: bool) -> (Option<String>, bool) {
+    if example {
+        return (Some(crate::example_machine::GRAPHICS_CARD.to_string()), true);
+    }
     let on = lcc_engine::gpu::ready() && lcc_engine::gpu::available();
     let name = if on { lcc_engine::gpu::adapter_name() } else { None };
     (name, on && !lcc_engine::gpu::software_adapter())
 }
 
 pub fn open(app: &mut LccApp, step: usize) {
-    let ram = lcc_engine::memory::installed_ram().map(|b| b as u64);
+    let ram = if app.example_machine { Some(crate::example_machine::RAM_BYTES) } else { lcc_engine::memory::installed_ram().map(|b| b as u64) };
     let ram_gb = ram.map(|b| b as f64 / f64::from(1u32 << 30));
-    let (gpu, real_gpu) = graphics();
+    let (gpu, real_gpu) = graphics(app.example_machine);
     let rows = rows(app, ram_gb, real_gpu);
     let look = Look::of(app);
     app.onboarding.wizard = Some(Wizard { step: step.min(STEP_FINISH), rows, ram, gpu, slow_gpu: !real_gpu, look });
@@ -363,7 +370,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut w) = app.onboarding.wizard.take() else { return };
 
     if w.gpu.is_none() {
-        let (gpu, real) = graphics();
+        let (gpu, real) = graphics(app.example_machine);
         w.gpu = gpu;
         w.slow_gpu = !real;
     }
@@ -371,36 +378,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     let t = crate::theme::Tokens::get(ctx);
     let window_id = egui::Id::new("getting-started");
-    let width = (ctx.content_rect().width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN).clamp(240.0, 560.0);
     let mut nav: Option<&str> = None;
     let mut undo = false;
     let mut topic: Option<&'static str> = None;
     let shown = egui::Window::new(tr("Getting Started"))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(crate::dialog_frame::card_frame(ctx))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([width, 0.0])
+        .held(crate::dialog_window::Kind::Form, window_id, 596.0)
         .show(ctx, |ui| {
-            ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, tr(title_of(w.step)), None);
             ui.label(
                 RichText::new(crate::i18n::tr_format!("Step {n} of {total}", n = w.step + 1, total = STEP_FINISH + 1)).color(t.text_dim).small(),
             );
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
-            layout.body(ui, |ui| {
-                ui.set_width(width);
-                match w.step {
-                    STEP_AI => ai_page(ui, &t, &mut w),
-                    STEP_INTERFACE => undo = interface_page(app, ui),
-                    STEP_SETTINGS => settings_page(app, ui, &t),
-                    STEP_FINISH => finish_page(ui, &t, &w),
-                    s => topic = tour_page(ui, &t, s),
-                }
+            layout.body(ui, |ui| match w.step {
+                STEP_AI => ai_page(ui, &t, &mut w),
+                STEP_INTERFACE => undo = interface_page(app, ui),
+                STEP_SETTINGS => settings_page(app, ui, &t),
+                STEP_FINISH => finish_page(ui, &t, &w),
+                s => topic = tour_page(ui, &t, s),
             });
             layout.footer(ui, |ui| {
                 ui.separator();
@@ -430,6 +429,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|s| s.response.rect));
+    let own_layer = shown.as_ref().map(|s| s.response.layer_id);
     if let Some(s) = shown.as_ref() {
         ctx.memory_mut(|m| m.set_modal_layer(s.response.layer_id));
     }
@@ -438,7 +438,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     app.onboarding.wizard = Some(w);
 
-    if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !popup_open && crate::widgets::esc_for(own_layer, crate::widgets::top_modal(ctx)) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         nav = Some("skip");
     }
     if let Some(t) = topic
@@ -563,16 +563,8 @@ fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
         }
     });
     ui.label(RichText::new(tr("Language")).strong());
-    let current = crate::panels::settings::language_label(ui.ctx(), app.ui.language);
-    let combo = egui::ComboBox::from_id_salt("wizardLanguage").selected_text(current).width(220.0).height(320.0).show_ui(ui, |ui| {
-        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-            let label = crate::panels::settings::language_label(ui.ctx(), language);
-            let r = ui.pick_value(&mut app.ui.language, language, label);
-            register(ui.ctx(), format!("button:wizardLanguage-{i}"), r.rect);
-        }
-    });
-    register(ui.ctx(), "combo:wizardLanguage", combo.response.rect);
-    crate::i18n::set_language(app.ui.language);
+    let combo = crate::panels::settings::language_combo(ui, app, "wizardLanguage", 220.0, 320.0);
+    register(ui.ctx(), "combo:wizardLanguage", combo.rect);
     ui.label(RichText::new(tr("Grading Mode")).strong());
     ui.horizontal_wrapped(|ui| {
         for (m, label) in [(crate::state::GradingMode::Witchcraft, "Witchcraft"), (crate::state::GradingMode::Eboda, "Eboda")] {

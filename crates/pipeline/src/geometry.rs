@@ -30,6 +30,45 @@ pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
 /// catch (issue #3320).
 pub const MAX_RENDER_PIXELS: f64 = 512e6;
 
+/// How a frame's one resample reads the source ([`Frame::sample`], and the GPU's warp kernels follow it): chosen by the
+/// photo's rendering process so existing edits keep the look they were made with ([`WarpFilter::of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WarpFilter {
+    /// Bilinear (processes V1 to V14): two pixels on each axis. A sample between pixels averages them, so a picture
+    /// moved by a fraction of a pixel (every lens warp, perspective, a straightening, a crop on a fractional pixel) keeps
+    /// about 80 % of its fine detail.
+    #[default]
+    Bilinear,
+    /// Catmull-Rom held to the range of the four pixels that bracket the sample (V15): about 92 % of the fine detail, and no
+    /// halo at a hard edge ([`Rgb32f::sample_catmull_rom_clamped`]).
+    CatmullRomClamped,
+}
+
+impl WarpFilter {
+    /// The filter a photo of `process` is resampled with.
+    pub fn of(process: lcc_develop::Process) -> WarpFilter {
+        if process >= lcc_develop::Process::V15 { WarpFilter::CatmullRomClamped } else { WarpFilter::Bilinear }
+    }
+
+    /// The source's value at continuous pixel coordinates (pixel centres at +0.5).
+    #[inline]
+    pub fn sample(self, img: &Rgb32f, x: f32, y: f32) -> [f32; 3] {
+        match self {
+            WarpFilter::Bilinear => img.sample_bilinear(x, y),
+            WarpFilter::CatmullRomClamped => img.sample_catmull_rom_clamped(x, y),
+        }
+    }
+
+    /// One channel of [`WarpFilter::sample`], where only that channel is wanted (the lens warp's red and blue positions).
+    #[inline]
+    pub fn sample_channel(self, img: &Rgb32f, x: f32, y: f32, ch: usize) -> f32 {
+        match self {
+            WarpFilter::Bilinear => img.sample_bilinear(x, y).get(ch).copied().unwrap_or(0.0),
+            WarpFilter::CatmullRomClamped => img.sample_catmull_rom_clamped_channel(x, y, ch),
+        }
+    }
+}
+
 /// The geometric frame of a render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -54,6 +93,9 @@ pub struct Frame {
     /// Filter of the area downscale ahead of the bilinear resample ([`Frame::sample`]); see
     /// [`crate::Downscale`].
     pub downscale: Filter,
+    /// The filter of the one resample ([`WarpFilter::of`] the photo's process). Masks and alpha planes follow the pixels'
+    /// positions but always sample bilinearly ([`Frame::sample_alpha`]): a matte must not ring.
+    pub filter: WarpFilter,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -108,6 +150,7 @@ impl Frame {
             view: None,
             downscale: Filter::Mitchell,
             masks_on_photo: false,
+            filter: WarpFilter::of(s.process.process()),
         };
         // (an extended crop keeps the canvas the lens correction shows past the photo, for the fill)
         if Frame::keeps_crop_inside_photo(s, apply_crop) {
@@ -543,6 +586,43 @@ impl Frame {
         SamplePlan { ow, oh, prefilter, sx, sy, mode }
     }
 
+    /// The resamplings [`Self::sample`] takes a `src_w × src_h` source through to a `w × h` output, as the colour NR's
+    /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the sample (bilinear, or
+    /// Catmull-Rom from process V15: [`WarpFilter`]).
+    /// The sample is a [`Resample::Shift`](crate::sensor_noise::Resample::Shift) when the mapping only moves the picture
+    /// (each output pixel then reads its source at the same fraction of a pixel; a flip does too), otherwise a phase
+    /// spread over the pixel (a rotation, a scale, a lens warp, whose vignetting gain is not carried).
+    pub fn noise_steps(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> Vec<crate::sensor_noise::Resample> {
+        use crate::sensor_noise::Resample;
+        let plan = self.sample_plan(src_w, src_h, w, h);
+        let mut steps = Vec::new();
+        if self.orient != Orientation::Normal {
+            steps.push(Resample::Orient(self.orient));
+        }
+        if let Some(to) = plan.prefilter {
+            steps.push(Resample::Resize { from: (plan.ow, plan.oh), to, filter: self.downscale });
+        }
+        let cubic = self.filter == WarpFilter::CatmullRomClamped;
+        match plan.mode {
+            SampleMode::Copy => {}
+            SampleMode::Affine(xf) => {
+                let [a, b, c, d, e, f] = xf.0;
+                let unit = |v: f64| (v.abs() - 1.0).abs() < 1e-9;
+                if unit(a) && unit(d) && b.abs() < 1e-9 && c.abs() < 1e-9 {
+                    // output pixel x (centre x + 0.5) reads the source at ±(x + 0.5) + e, whose bilinear phase is the
+                    // fraction of that minus the half pixel
+                    let phase = |s: f64, t: f64| ((0.5 * s + t - 0.5).rem_euclid(1.0)) as f32;
+                    let (x, y) = (phase(a, e), phase(d, f));
+                    steps.push(if cubic { Resample::ShiftCatmullRom { x, y } } else { Resample::Shift { x, y } });
+                } else {
+                    steps.push(if cubic { Resample::CatmullRom } else { Resample::Bilinear });
+                }
+            }
+            SampleMode::Warp(_) => steps.push(if cubic { Resample::CatmullRom } else { Resample::Bilinear }),
+        }
+        steps
+    }
+
     /// Which pixels of a `w × h` output of a `src_w × src_h` source [`Self::sample`] fills from the photo,
     /// when some fall past its edge (lens corrections, perspective) and get [`BLANK`]. `None` when every
     /// pixel shows the photo.
@@ -641,19 +721,20 @@ impl Frame {
         h: usize,
         alloc: impl Fn(usize, usize) -> Result<Rgb32f, AllocError>,
     ) -> Result<Rgb32f, AllocError> {
+        let filter = self.filter;
         let affine = |xf: Affine| -> Result<Rgb32f, AllocError> {
             let mut out = alloc(w, h)?;
             par_rows(&mut out.data, w, |y, row| {
                 for (x, px) in row.iter_mut().enumerate() {
                     let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    *px = base.sample_bilinear(p.x as f32, p.y as f32);
+                    *px = filter.sample(&base, p.x as f32, p.y as f32);
                 }
             });
             Ok(out)
         };
         match (plan.mode, self.warp.as_ref()) {
             (SampleMode::Copy, _) => Ok(base.into_owned()),
-            (SampleMode::Warp(o2t), Some(warp)) => Ok(sample_warped(&base, plan.sx, plan.sy, warp, o2t, alloc(w, h)?)),
+            (SampleMode::Warp(o2t), Some(warp)) => Ok(sample_warped(&base, self.filter, plan.sx, plan.sy, warp, o2t, alloc(w, h)?)),
             // `sample_plan` plans a warp only when there is one; without it the same mapping is affine
             (SampleMode::Warp(o2t), None) => affine(Affine::scale(plan.sx, plan.sy) * o2t),
             (SampleMode::Affine(xf), _) => affine(xf),
@@ -755,7 +836,7 @@ fn infallible(r: Result<Rgb32f, AllocError>) -> Rgb32f {
 
 /// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
 /// (scaled by `sx, sy` into `base`). `out` is the `w × h` output buffer.
-fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
+fn sample_warped(base: &Rgb32f, filter: WarpFilter, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
     let w = out.width;
     let per_channel = wp.per_channel();
     let gain = wp.has_gain();
@@ -765,11 +846,11 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut ou
                 *px = BLANK;
                 continue;
             };
-            let mut v = base.sample_bilinear((g.x * sx) as f32, (g.y * sy) as f32);
+            let mut v = filter.sample(base, (g.x * sx) as f32, (g.y * sy) as f32);
             if per_channel {
                 for ch in [0usize, 2] {
                     let q = wp.corrected_to_source(c, ch);
-                    v[ch] = base.sample_bilinear((q.x * sx) as f32, (q.y * sy) as f32)[ch];
+                    v[ch] = filter.sample_channel(base, (q.x * sx) as f32, (q.y * sy) as f32, ch);
                 }
             }
             if gain {
@@ -818,6 +899,63 @@ pub(crate) fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     let top = at(x0, y0) + (at(x0 + 1.0, y0) - at(x0, y0)) * tx;
     let bot = at(x0, y0 + 1.0) + (at(x0 + 1.0, y0 + 1.0) - at(x0, y0 + 1.0)) * tx;
     top + (bot - top) * ty
+}
+
+/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
+pub fn photo_to_source(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// [`Frame::source_to_photo`] for the user orientation `o`.
+pub fn source_to_photo(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
+/// transformed coordinates. A point the warp can't invert (far outside a strong one) stays put.
+fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
+    match warp.and_then(|w| w.from_source(Point::new(n.x * ow, n.y * oh))) {
+        Some(t) => Point::new(t.x / ow, t.y / oh),
+        None => n,
+    }
+}
+
+/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
+pub const RECT_WALK_STEPS: usize = 24;
+
+/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MappedRect {
+    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
+    pub bounds: [f64; 4],
+    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
+    pub complete: bool,
+}
+
+/// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).
+#[derive(Clone, Debug)]
+pub struct MaskMap {
+    o2t: Affine,
+    to_norm: Affine,
+    ow: f64,
+    oh: f64,
+    warp: Option<Warp>,
+}
+
+impl MaskMap {
+    /// The mask coordinates at output position `p` (px; pixel centres at `x + 0.5`).
+    #[inline]
+    pub fn apply(&self, p: Point) -> Point {
+        match &self.warp {
+            Some(w) => {
+                let s = w.to_source(self.o2t.apply(p), 1);
+                Point::new(s.x / self.ow, s.y / self.oh)
+            }
+            None => self.to_norm.apply(p),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1307,62 +1445,5 @@ mod tests {
         s.geometry.horizontal = -100.0;
         let f = Frame::new(240, 160, &s, false);
         assert!(f.source_to_transformed(Point::new(f64::NAN, 0.5)).is_none());
-    }
-}
-
-/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
-pub fn photo_to_source(o: Orientation, p: Point) -> Point {
-    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
-    Point::new(x, y)
-}
-
-/// [`Frame::source_to_photo`] for the user orientation `o`.
-pub fn source_to_photo(o: Orientation, p: Point) -> Point {
-    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
-    Point::new(x, y)
-}
-
-/// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
-/// transformed coordinates. A point the warp can't invert (far outside a strong one) stays put.
-fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
-    match warp.and_then(|w| w.from_source(Point::new(n.x * ow, n.y * oh))) {
-        Some(t) => Point::new(t.x / ow, t.y / oh),
-        None => n,
-    }
-}
-
-/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
-pub const RECT_WALK_STEPS: usize = 24;
-
-/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MappedRect {
-    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
-    pub bounds: [f64; 4],
-    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
-    pub complete: bool,
-}
-
-/// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).
-#[derive(Clone, Debug)]
-pub struct MaskMap {
-    o2t: Affine,
-    to_norm: Affine,
-    ow: f64,
-    oh: f64,
-    warp: Option<Warp>,
-}
-
-impl MaskMap {
-    /// The mask coordinates at output position `p` (px; pixel centres at `x + 0.5`).
-    #[inline]
-    pub fn apply(&self, p: Point) -> Point {
-        match &self.warp {
-            Some(w) => {
-                let s = w.to_source(self.o2t.apply(p), 1);
-                Point::new(s.x / self.ow, s.y / self.oh)
-            }
-            None => self.to_norm.apply(p),
-        }
     }
 }

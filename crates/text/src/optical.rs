@@ -4,6 +4,8 @@ use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{GlyphId, MetadataProvider};
 
+use crate::raster::{LineSink, Pen, Xform};
+
 pub const SAMPLES: usize = 48;
 const Y_LO: f32 = -0.25;
 const Y_HI: f32 = 1.0;
@@ -25,50 +27,13 @@ pub fn sample_y(i: usize) -> f32 {
     Y_LO + (Y_HI - Y_LO) * (i as f32 + 0.5) / SAMPLES as f32
 }
 
+/// The outline as line segments, flattened by the same adaptive pen the glyph is drawn with.
 #[derive(Default)]
-struct Flatten {
-    segs: Vec<[f32; 4]>,
-    start: (f32, f32),
-    at: (f32, f32),
-}
+struct Segments(Vec<[f32; 4]>);
 
-impl Flatten {
-    fn line(&mut self, x: f32, y: f32) {
-        self.segs.push([self.at.0, self.at.1, x, y]);
-        self.at = (x, y);
-    }
-}
-
-impl OutlinePen for Flatten {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.start = (x, y);
-        self.at = (x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.line(x, y);
-    }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let (x0, y0) = self.at;
-        for i in 1..=8 {
-            let t = i as f32 / 8.0;
-            let u = 1.0 - t;
-            self.line(u * u * x0 + 2.0 * u * t * cx + t * t * x, u * u * y0 + 2.0 * u * t * cy + t * t * y);
-        }
-    }
-    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
-        let (x0, y0) = self.at;
-        for i in 1..=12 {
-            let t = i as f32 / 12.0;
-            let u = 1.0 - t;
-            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            self.line(a * x0 + b * c0x + c * c1x + d * x, a * y0 + b * c0y + c * c1y + d * y);
-        }
-    }
-    fn close(&mut self) {
-        let (x, y) = self.start;
-        if (x, y) != self.at {
-            self.line(x, y);
-        }
+impl LineSink for Segments {
+    fn line(&mut self, p0: (f64, f64), p1: (f64, f64)) {
+        self.0.push([p0.0 as f32, p0.1 as f32, p1.0 as f32, p1.1 as f32]);
     }
 }
 
@@ -79,15 +44,19 @@ pub fn profile(font: &skrifa::FontRef<'_>, coords: &[NormalizedCoord], gid: u32)
         return None;
     }
     let advance = font.glyph_metrics(Size::unscaled(), loc).advance_width(GlyphId::new(gid)).unwrap_or(0.0) / upem;
-    let mut pen = Flatten::default();
+    let mut segs = Segments::default();
     let outline = font.outline_glyphs().get(GlyphId::new(gid))?;
-    outline.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).ok()?;
+    {
+        let mut pen = Pen::new(&mut segs, Xform::IDENTITY);
+        outline.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen).ok()?;
+        OutlinePen::close(&mut pen);
+    }
     let mut left = [None; SAMPLES];
     let mut right = [None; SAMPLES];
     for i in 0..SAMPLES {
         let y = sample_y(i) * upem;
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &[x0, y0, x1, y1] in &pen.segs {
+        for &[x0, y0, x1, y1] in &segs.0 {
             if (y0 <= y && y < y1) || (y1 <= y && y < y0) {
                 let x = x0 + (x1 - x0) * (y - y0) / (y1 - y0);
                 lo = lo.min(x);
@@ -210,7 +179,13 @@ mod tests {
         let chars: Vec<char> = SAMPLE.chars().collect();
         let (mut sum, mut n) = (0.0f64, 0usize);
         for (name, path, ps) in PHOTOSHOP {
-            let Ok(data) = std::fs::read(path) else { continue };
+            let Ok(data) = std::fs::read(path) else {
+                lcc_testkit::skip!(
+                    System,
+                    "{name}: {path} not installed (the fitted optical-kerning model is only checked against macOS system fonts)"
+                );
+                continue;
+            };
             let mut cache = Cache::default();
             let font = skrifa::FontRef::from_index(&data, 0).unwrap();
             let (mut fs, mut fneg, mut fpos) = (0.0f64, 0usize, 0usize);
@@ -233,10 +208,12 @@ mod tests {
             sum += fs;
             n += ps.len();
         }
-        if n > 0 {
-            let rms = (sum / n as f64).sqrt();
-            eprintln!("all: rms {rms:.1}/1000 em");
-            assert!(rms < 12.5, "rms {rms}");
+        if n == 0 {
+            lcc_testkit::skip!(System, "none of the four macOS system fonts the optical-kerning fit is checked against is installed");
+            return;
         }
+        let rms = (sum / n as f64).sqrt();
+        eprintln!("all: rms {rms:.1}/1000 em");
+        assert!(rms < 12.5, "rms {rms}");
     }
 }

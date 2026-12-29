@@ -405,6 +405,7 @@ pub(crate) fn sha1_pending(s: &crate::Session, limit: usize) -> Vec<(PhotoId, St
 
 /// Hash `batch` on a worker thread.
 pub(crate) fn spawn_sha1(tx: Sender<Msg>, batch: Vec<(PhotoId, String)>) {
+    // (no row: batches follow each other while photos wait, so a row would never leave; this only reads files)
     std::thread::spawn(move || {
         let out = batch
             .into_iter()
@@ -553,7 +554,7 @@ impl crate::Session {
     /// Where Immich downloads go: `<library>/Immich` for a library on disk, else the cache folder.
     pub(crate) fn immich_dir(&self) -> Option<PathBuf> {
         match &self.library {
-            Some(l) if l.on_disk => Some(l.dir.join("Immich")),
+            Some(l) if l.on_disk => Some(l.dir.join(lcc_catalog::library_files::IMMICH_DIR)),
             _ => self.remote.cache_dir.clone(),
         }
     }

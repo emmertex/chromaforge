@@ -1607,7 +1607,7 @@ fn splitting_a_face_is_persistent_reversible_and_box_specific() {
     let faces = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
     s.execute("faces.splitUnknown", &json!({"faces": faces})).unwrap();
     let saved = s.people_store().to_bytes();
-    let restored = crate::people_store::PeopleStore::from_bytes(&saved).unwrap();
+    let restored = crate::people_store::PeopleStore::from_bytes(&saved, crate::memory::OWN_FILE_MIN).unwrap();
     assert_eq!(restored.cluster_exclusions.len(), 1);
     assert_eq!(s.execute("faces.unnamed", &json!({})).unwrap()["faces"][0]["split"], true);
     s.execute("faces.splitUnknown", &json!({"faces": faces, "split": false})).unwrap();
@@ -1731,6 +1731,16 @@ fn maintenance_trains_prototypes_and_renames_and_index_drops_keep_them_in_step()
     // a rebuild of every named face keeps the prototypes in step with the new embeddings
     s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
     assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 1);
+
+    // a pass whose training can't be saved says so instead of reporting it done
+    s.faces.prototypes.refuse_saves_for_test("the file couldn't be read");
+    let r = s.execute("faces.maintain", &json!({"mode": "trainPrototypes", "scope": "all", "recognizeAfter": false})).unwrap();
+    assert!(r["problem"].as_str().is_some_and(|p| p.contains("couldn't be read")), "{r} {:?}", s.faces.prototypes.problem());
+    assert!(r.get("trainedFaces").is_none(), "{r}");
+    assert!(s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).is_err());
+    assert!(s.execute("faces.clearPrototypes", &json!({"people": ["Bea"]})).is_err());
+    s.execute("faces.clearPrototypes", &json!({})).unwrap();
+    assert!(s.execute("faces.prototypes", &json!({})).unwrap()["problem"].is_null(), "clearing everyone starts again");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1887,5 +1897,51 @@ fn merging_adds_a_face_to_what_a_person_was_trained_on() {
     assert_eq!((again["selectedFaces"].clone(), again["prototypes"][0]["selected"].clone()), (json!(1), json!(1)), "{again}");
     assert_eq!(again["excludedFaces"], 1, "{again}");
     assert!(s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": 1})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The faces found on a photo are a change of it: while an import is not over nothing is searched, and what was being searched when
+/// it began is dropped and searched again when it is over.
+#[test]
+fn the_face_scan_waits_for_an_import_that_is_not_over() {
+    use lcc_catalog::imports::{ChunkRows, Cursor, ImportBegin, ImportChunk, ImportId, ImportKind, ImportStatus, Packed, SourceStamp};
+    let d = temp("import-holds");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.3, None)]);
+    s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    assert!(!s.faces.in_flight.is_empty(), "photos are being searched");
+    let import = ImportId(0xFACE);
+    let begin = ImportBegin {
+        source: "/lr/cat.lrcat".into(),
+        source_stamp: SourceStamp { len: 10, head: Packed(vec![1; 10]), wal: None },
+        update_existing: true,
+        started: "2026-12-22T10:00:00".into(),
+    };
+    let chunk = ImportChunk {
+        import,
+        begin: Some(begin),
+        kind: ImportKind::Import,
+        cursor: Cursor::Masters { after: Some(1) },
+        rows: ChunkRows::default(),
+        before: Default::default(),
+        exceptions: Default::default(),
+    };
+    s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
+    let photos: Vec<_> = s.catalog.photos().cloned().collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !s.faces.in_flight.is_empty() && std::time::Instant::now() < deadline {
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..5 {
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    }
+    assert_eq!((s.faces.index.len(), s.faces.in_flight.len(), s.faces.queue.len()), (0, 0, 0));
+    assert!(s.catalog.photos().eq(photos.iter()), "no photo changed");
+    s.catalog.apply(Op::ImportStatus { import, status: ImportStatus::Forgotten }).unwrap();
+    pump_until(&mut s, 3);
+    assert_eq!(s.faces.index.len(), 3, "searched once the import is over");
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -70,6 +70,11 @@ pub fn native_menu_delivers(sc: &str) -> bool {
     sc.split('+').any(|part| matches!(part, "Cmd" | "Ctrl") || part.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()))
 }
 
+/// The commands behind the panel tools' menu rows.
+fn is_tool_command(id: &str) -> bool {
+    matches!(id, "panel.crop" | "panel.remove" | "panel.masking" | "panel.redeye")
+}
+
 /// Native label and accelerator for a menu row. A grid row may borrow the cycle key as a
 /// hint, but must not consume a modified key and turn cycling into direct grid selection.
 /// AppKit has no separate shortcut-hint column: borrowed native-owned keys are appended to
@@ -83,7 +88,12 @@ pub fn native_item_presentation<'a>(
     shortcut: Option<&'a str>,
 ) -> (String, Option<&'a str>) {
     let label = display_item_label(id, params, label);
-    let borrowed = matches!(id, "view.photoGrid" | "view.squareGrid") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    // a Window row also shows the key of its section's position (`section_key_of`): that key runs `view.section<n>`,
+    // never the row's own click, so the menu must not take it
+    let hinted = matches!(id, "view.photoGrid" | "view.squareGrid" | "panel.show");
+    let borrowed = hinted && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    // a tool's row, clicked, shows its panel (`run_item`) and its key does not, so AppKit must not take the key
+    let borrowed = borrowed || is_tool_command(id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -165,7 +175,6 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "app.showInFinder",
             "app.showInFolders",
             "photo.reload",
-            "photo.addToLibrary",
             "---",
             "photo.duplicate",
             "photo.convertToDng",
@@ -188,6 +197,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "dialog.restoreCatalog",
             "---",
             "catalog.checkIntegrity",
             "library.compact",
@@ -278,24 +288,6 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.thumbSmaller",
         ],
     ),
-    ("Window", "Edit Panels", &["panel.edit", "panel.profiles", "panel.crop", "panel.remove", "panel.masking", "panel.redeye"]),
-    (
-        "Window",
-        "Panels",
-        &[
-            "view.leftPanel",
-            "view.photoCounts",
-            "view.filmstrip",
-            "panel.toolbar",
-            "view.navigator",
-            "view.histogram",
-            "view.histogram.mode",
-            "view.histogram.scale",
-            "view.histogram.float",
-            "---",
-        ],
-    ),
-    ("Window", "Screen Mode", &["view.fullScreenPreview", "view.enterFullScreen", "---"]),
 ];
 
 /// Items that always end their menu in their own separator group, after the entries appended
@@ -344,10 +336,12 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         // (the web build's download) shows that one instead
         "catalog.backup" => app.services.backup_library.is_none(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
+        "dialog.restoreCatalog" => app.services.restore_library.is_none(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => !selection_deleted(app),
-        // only in an album that holds its photos (not a smart one)
-        "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in an album that holds its photos (not a smart one), or with several sources shown and a collection among
+        // them (the command's enabled state then says whether they all allow it: source_rules)
+        "album.removePhotos" => (in_normal_album(app) || union_has_collection(app)) && !selection_deleted(app),
         // only in a published collection, as in Lightroom
         "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
@@ -367,9 +361,18 @@ pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     }
 }
 
-/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+/// Several sources are shown and a collection of any kind is among them.
+pub(crate) fn union_has_collection(app: &LccApp) -> bool {
+    app.session.union().is_some_and(|m| m.iter().any(|m| matches!(m.source, lcc_engine::LibrarySource::Album(_))))
+}
+
+/// The source is a published collection, shown alone (asked every frame: a lookup, no count; publishing is
+/// native-only). With several sources shown the view is theirs together, not the published collection's.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    if app.session.union().is_some() {
+        return false;
+    }
     match app.session.source {
         #[cfg(not(target_arch = "wasm32"))]
         lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
@@ -387,7 +390,10 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
     let panel = |p: RightPanel| Some(u.right == p);
     match id {
         // Every language's command is checked when it is the active one.
-        _ if crate::menus::language_from_command(id).is_some() => Some(crate::menus::language_from_command(id) == Some(u.language)),
+        crate::menus::SYSTEM_LANGUAGE_COMMAND => Some(u.language_system),
+        _ if crate::menus::language_from_command(id).is_some() => {
+            Some(!u.language_system && crate::menus::language_from_command(id) == Some(u.language))
+        }
         "develop.autoSync" => Some(app.session.auto_sync),
         "webui.guides" => Some(u.web.show_guides),
         "view.photoCounts" => Some(u.show_counts),
@@ -403,14 +409,18 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(u.left_panel),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),
         "view.focusPoint" => Some(u.settings.focus_point),
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
-        "view.filmstrip" => Some(u.filmstrip),
+        "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
+        "panel.top" => Some(crate::module::edge_shown(app, crate::module::Edge::Top)),
+        // a module with one panel has it on the right, and the left item acts on it
+        "panel.left" if crate::module::get(u.module).single_panel() => Some(crate::module::edge_shown(app, crate::module::Edge::Right)),
+        "panel.left" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
+        "panel.right" => Some(crate::module::edge_shown(app, crate::module::Edge::Right)),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
@@ -438,7 +448,8 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar_shown()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
-        "view.soloSections" => Some(u.single_panel),
+        "view.soloSections" => Some(u.solo(crate::module::DEVELOP_RIGHT_COLUMN)),
+        "panel.solo" => Some(crate::module::solo_here(app)),
         "mask.solo" => Some(u.mask_solo),
         "view.navigator" => Some(u.navigator),
         "view.layoutImage" => Some(u.layout_image.show && !u.layout_image.path.trim().is_empty()),
@@ -498,6 +509,89 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
         "module.help" => crate::i18n::tr_format!("{module} Shortcuts", module = crate::i18n::tr(app.ui.module.label())),
         _ => label.to_string(),
     }
+}
+
+/// The key that folds this section now: the one of its position among the numbered sections (`view.section<n>`).
+fn section_key_of(app: &LccApp, p: crate::module::PanelId) -> Option<&str> {
+    let n = crate::module::numbered_sections(app).iter().position(|q| *q == p)?.checked_add(1)?;
+    crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("view.section{n}"))
+}
+
+/// One row per panel that has something to show now, in the user's order, ticked while shown. It is the same
+/// `panel.show` the panels' header menu runs, so the two agree.
+fn panel_rows(app: &LccApp, panels: &'static [crate::module::PanelId]) -> Vec<MenuNode> {
+    crate::panels::classic::ordered_all(app, panels)
+        .into_iter()
+        .filter(|p| crate::module::panel_applies(app, *p) && (!p.is_edit_section() || crate::panels::edit::section_applies(app, *p)))
+        .map(|p| {
+            // a key the user gave the section itself, else the one of its position: it folds the panel, the click
+            // shows or hides it
+            let own = format!("section.{}", p.key());
+            let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &own).or_else(|| section_key_of(app, p));
+            let label = if p.is_edit_section() { crate::panels::edit::section_title(p) } else { crate::panels::classic::title(p) };
+            item("panel.show", json!({"panel": p.key()}), label, key, true, Some(!app.ui.hidden_panels.contains(&p)))
+        })
+        .collect()
+}
+
+/// A command's row outside the registry pass: its id, the name the menu gives it, its key and state.
+fn command_row(app: &LccApp, id: &str, label: &str) -> MenuNode {
+    let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id);
+    item(id, Value::Null, label, key, crate::menus::ui_enabled(app, id), checked(app, id))
+}
+
+/// Window ▸ Left Panels: the left column of the module on screen (none while the Import tab covers it).
+fn left_panel_rows(app: &LccApp) -> Vec<MenuNode> {
+    use crate::module::PanelId;
+    if crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    let left = crate::module::get(app.ui.module).left_panels();
+    let mut v = panel_rows(app, left);
+    // the counts are the ones beside the catalog's sources
+    if left.contains(&PanelId::Catalog) {
+        v.push(MenuNode::Separator);
+        v.push(command_row(app, "view.photoCounts", "Show Photo Counts"));
+    }
+    v
+}
+
+/// Window ▸ Right Panels: the right column of the module on screen. Develop's is the Edit panel and the Profile
+/// Browser, then a row per Edit section.
+fn right_panel_rows(app: &LccApp) -> Vec<MenuNode> {
+    if crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    if app.ui.module != crate::module::ModuleId::Develop {
+        return panel_rows(app, crate::module::get(app.ui.module).right_panels());
+    }
+    let mut v = vec![
+        command_row(app, "panel.edit", "Edit"),
+        command_row(app, "panel.profiles", "Profile Browser"),
+        command_row(app, "mask.solo", "Solo Mode in Masks"),
+        MenuNode::Separator,
+    ];
+    v.extend(panel_rows(app, crate::module::DEVELOP_EDIT));
+    v
+}
+
+/// Window ▸ Histogram, in the modules that draw one: its switches, then the second histogram's modes under
+/// their own title (menus stay two levels deep).
+fn histogram_rows(app: &LccApp) -> Vec<MenuNode> {
+    use crate::module::ModuleId;
+    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) || crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    let mut v = vec![
+        command_row(app, "view.histogram", "Histogram"),
+        command_row(app, "view.histogram.mode", "Histogram Mode"),
+        command_row(app, "view.histogram.scale", "Histogram Scale"),
+        command_row(app, "view.histogram.float", "Float Histogram"),
+        MenuNode::Separator,
+        item("view.histogram.second", Value::Null, "Second Histogram", None, false, None),
+    ];
+    v.extend(crate::menu_choices::expanded(app, "Second Histogram").unwrap_or_default());
+    v
 }
 
 /// The parameterized submenus.
@@ -658,19 +752,9 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             v.push(item("dialog.labelNames", Value::Null, "Edit Label Names…", None, true, None));
             v
         }
-        "Sidebar Sections" => {
-            // one checkable item per section, in the order the sidebar lists them
-            let layout = &app.ui.sidebar;
-            let mut v: Vec<MenuNode> = layout
-                .sections()
-                .iter()
-                .filter(|s| s.id.available())
-                .map(|s| item("view.sidebarSection", json!({"section": s.id.id()}), s.id.title(), None, true, Some(!s.hidden)))
-                .collect();
-            v.push(MenuNode::Separator);
-            v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !layout.is_default(), None));
-            v
-        }
+        "Left Panels" => left_panel_rows(app),
+        "Right Panels" => right_panel_rows(app),
+        "Histogram" => histogram_rows(app),
         "Appearance" => {
             use crate::state::AppearanceMode;
             use crate::theme::ThemeKind;
@@ -975,13 +1059,9 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Add to Collection" => {
             let targets = app.session.selected();
             let sel = !targets.is_empty();
-            // albums hold library photos (issue #684): a Local-only selection is told what to do first
+            // albums hold library photos (issue #684): a Local-only selection has the entries off
             let local_only = crate::panels::grid::local_only(app, &targets);
             let mut v: Vec<MenuNode> = vec![];
-            if local_only {
-                v.push(item("photo.addToLibrary", Value::Null, crate::i18n::tr("Add to My Photos First"), None, false, None));
-                v.push(MenuNode::Separator);
-            }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
             albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();
@@ -999,12 +1079,17 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
 /// Resolve a live menu row, including contextual keys and borrowed grid-cycle hints.
 fn node(app: &LccApp, e: &MenuEntry) -> MenuNode {
     let shortcut = e.shortcut.as_deref();
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805): the menu says so. What the key does comes from the
+    // sources shown (source_rules), only asked for the two rows it concerns
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
+    let key_deletes = || {
+        use lcc_engine::source_rules::{Decision, SourceAction, decide};
+        decide(&app.session, SourceAction::DeleteKey) == Decision::Photos
+    };
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
-        "album.removePhotos" => delete_key,
-        "photo.delete" if matches!(app.session.source, lcc_engine::LibrarySource::Album(_)) => None,
+        "album.removePhotos" => delete_key.filter(|_| !key_deletes()),
+        "photo.delete" if !key_deletes() => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
@@ -1154,8 +1239,7 @@ impl Build<'_> {
 
     /// The items of a submenu shown as `label` in menu `title`, gathering path `menu>path`.
     fn submenu(&mut self, title: &str, label: &str, menu: &str, path: &str) -> Vec<MenuNode> {
-        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their
-        // submenu's commands
+        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their submenu's commands
         let after = matches!(path, "Zoom" | "Edit In");
         let generated = expanded(self.app, path).unwrap_or_default();
         let mut children = if after { Vec::new() } else { generated.clone() };
@@ -1189,7 +1273,9 @@ impl Build<'_> {
             }
         }
         let mut dialogs = Vec::new();
-        for (l, used) in self.listed.iter().zip(self.used.iter_mut()) {
+        // Window's submenus hold what their layout names, the same in every module: nothing from the registry
+        let rest = if title == "Window" { 0 } else { self.listed.len() };
+        for (l, used) in self.listed.iter().zip(self.used.iter_mut()).take(rest) {
             let Some(e) = self.all.get(*l) else { continue };
             if !*used && here(e) {
                 *used = true;
@@ -1243,6 +1329,11 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
             match crate::lrc_menus::parse(slot) {
                 crate::lrc_menus::Slot::Separator => items.push(MenuNode::Separator),
                 crate::lrc_menus::Slot::Submenu(label, menu, path) => {
+                    // Develop alone picks a grading mode here
+                    if label == "Grading Mode" && module != crate::module::ModuleId::Develop {
+                        continue;
+                    }
+                    // (`tidy` leaves out a submenu with nothing for the module)
                     let children = b.submenu(title, label, menu.unwrap_or(title), path);
                     items.push(MenuNode::Submenu { label: label.to_string(), children });
                 }
@@ -1285,6 +1376,11 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
     bar
 }
 
+/// The items of the menu titled `title` (see [`menu_bar`]); built on demand, for the one menu that is open.
+fn menu_items(app: &LccApp, title: &str) -> Vec<MenuNode> {
+    menu_bar(app).into_iter().find(|(t, _)| t == title).map(|(_, items)| items).unwrap_or_default()
+}
+
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 /// The text-editing shortcuts a focused text field owns (⌘A / ⌘C / ⌘X / ⌘V / ⌘Z / ⇧⌘Z).
@@ -1314,6 +1410,13 @@ pub fn forward_to_text_field(app: &mut LccApp, ctx: &egui::Context, shortcut: Op
     true
 }
 
+/// Whether `id` starts a print, contact sheet or book export. Their refusals ("no photos to print", "choose a
+/// printer") are shown wherever they were run from: the menu bar, a shortcut and the system's own menu otherwise
+/// drop an error.
+pub fn is_print_job(id: &str) -> bool {
+    matches!(id, "printui.print" | "printui.printOne" | "app.print" | "dialog.print" | "app.contactSheet" | "book.export")
+}
+
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
     let culling_cmd = matches!(
@@ -1332,6 +1435,12 @@ pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, Stri
     if culling_cmd {
         crate::panels::compare::target_active(app, &mut params);
     }
+    // a menu item for a tool asks for its panel; a key, a surface or a script leaves the column as it is
+    if is_tool_command(id)
+        && let Some(o) = params.as_object_mut()
+    {
+        o.entry("show").or_insert(Value::Bool(true));
+    }
     if id == "library.deleteRejected" && params.get("files").is_none() {
         // always asked: it can move files to the trash
         return crate::menus::ask_delete_rejected(app);
@@ -1349,6 +1458,15 @@ pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, Stri
     {
         return Ok(Value::Null);
     }
+    // the Right Panels item does what its key (F8) does: in Library and Develop, `view.rightPanel`
+    let id = if id == "panel.right"
+        && params.get("show").is_none()
+        && matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop)
+    {
+        "view.rightPanel"
+    } else {
+        id
+    };
     let was = app.session.active();
     let r = app.run(id, params);
     if culling_cmd && r.is_ok() && app.auto_advance_on() {
@@ -1402,7 +1520,8 @@ const MENU_GAP: f32 = 2.0;
 /// knows whether its menu is open.
 fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::Color32) -> (egui::Response, std::sync::Arc<egui::Galley>) {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, TITLE_H);
+    let h = crate::look::dense(ui).map_or(TITLE_H, |s| s.grid.control_h);
+    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, h);
     let (_, r) = ui.allocate_exact_size(size, egui::Sense::click());
     crate::widgets::announce(&r, text);
     (r, galley)
@@ -1412,6 +1531,23 @@ fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::
 /// pressed, like the titles of a native menu bar.
 fn paint_title(ui: &egui::Ui, r: &egui::Response, galley: std::sync::Arc<egui::Galley>, open: bool) {
     let t = crate::theme::Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the title lights as a list row does
+        let [hover, pressed, _] = s.row;
+        let fill = if r.is_pointer_button_down_on() {
+            Some(pressed)
+        } else if open || r.hovered() {
+            Some(hover)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().add(crate::look::paint::plate(ui.painter(), r.rect, egui::CornerRadius::same(s.grid.radius), fill, fill));
+        }
+        let pos = r.rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, s.ink);
+        return;
+    }
     let fill = if r.is_pointer_button_down_on() {
         Some(t.pressed)
     } else if open || r.hovered() {
@@ -1431,7 +1567,10 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
     crate::lrc_menus::titles(module)
         .iter()
-        .map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP)
+        .map(|m| {
+            let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), font, t.text).size().x + TITLE_GAP
+        })
         .sum::<f32>()
 }
 
@@ -1439,10 +1578,12 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
 /// "Menu" button when the space is too narrow. Returns the width used.
 pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    let bar = menu_bar(app);
-    let font = t.font(13.0);
+    // Only the titles are needed to draw the closed bar; the items of every menu (a few ms to build) are made
+    // when a menu is open, inside its popup.
+    let names: &[&str] = crate::lrc_menus::titles(app.ui.module);
+    let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
     let widths: Vec<f32> =
-        bar.iter().map(|(title, _)| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
+        names.iter().map(|title| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
     let text: f32 = widths.iter().sum();
     let n = widths.len().max(1) as f32;
     let gap = ((max_width - text) / n).clamp(MIN_TITLE_GAP, TITLE_GAP);
@@ -1458,9 +1599,9 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         ui.spacing_mut().item_spacing.x = (gap - 2.0 * TITLE_PAD).max(0.0);
         // All titles first, then their popups, so a title the pointer moves onto can take over
         // from the open menu before either is drawn (no frame with two menus or none).
-        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = bar
+        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = names
             .iter()
-            .map(|(title, _)| {
+            .map(|title| {
                 let (r, g) = title_button(ui, crate::i18n::tr(title), font.clone(), t.text_label);
                 crate::widgets::register(ui.ctx(), format!("menu:{title}"), r.rect);
                 (r, g)
@@ -1471,7 +1612,8 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
         }
-        for ((_, items), r) in bar.iter().zip(&titles) {
+        let shared: &LccApp = app;
+        for (title, r) in names.iter().zip(&titles) {
             // (opening and closing by click is done in `switch_open_title`)
             // (the click confirming a menu a hover opened must not close it again)
             let close = if confirmed == Some(egui::Popup::default_response_id(r)) {
@@ -1479,21 +1621,23 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
             } else {
                 egui::PopupCloseBehavior::CloseOnClick
             };
-            egui::Popup::menu(r)
-                .gap(MENU_GAP)
-                .close_behavior(close)
-                .open_memory(None)
-                .show(|ui| crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 1, bar_bottom)));
+            egui::Popup::menu(r).gap(MENU_GAP).close_behavior(close).open_memory(None).show(|ui| {
+                let items = menu_items(shared, title);
+                crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, &items, mac, &mut clicked, 1, bar_bottom))
+            });
         }
         ui.spacing_mut().item_spacing.x = saved;
     } else {
         let (r, g) = title_button(ui, crate::i18n::tr("Menu"), font.clone(), t.text_label);
         crate::widgets::register(ui.ctx(), "menu:all", r.rect);
         paint_title(ui, &r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r)));
+        let shared: &LccApp = app;
         egui::Popup::menu(&r).gap(MENU_GAP).show(|ui| {
+            let bar = menu_bar(shared);
             crate::menu_level::level(ui, 1, bar_bottom, |ui| {
                 for (title, items) in &bar {
-                    submenu(ui, title, menu_text(crate::i18n::tr(title)), 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 2, bar_bottom));
+                    let text = menu_text(ui, crate::i18n::tr(title));
+                    submenu(ui, title, text, 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 2, bar_bottom));
                 }
             });
         });
@@ -1503,7 +1647,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && (matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary") || is_print_job(&id))
         {
             app.toast_error(ui.ctx(), e);
         }
@@ -1575,13 +1719,34 @@ pub const MENU_LETTER_SPACING: f32 = 0.3;
 /// Room kept between an item's name and its shortcut.
 const SHORTCUT_GAP: &str = "        ";
 
-fn menu_text(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(text).size(MENU_TEXT_SIZE).extra_letter_spacing(MENU_LETTER_SPACING)
+fn menu_text(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
+    match crate::look::dense(ui) {
+        Some(s) => egui::RichText::new(text).size(s.text.list),
+        None => egui::RichText::new(text).size(MENU_TEXT_SIZE).extra_letter_spacing(MENU_LETTER_SPACING),
+    }
 }
 
 /// A native menu's row: about 27 pt tall, the text inset from the highlight's edges.
 fn menu_text_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    menu_look(ui);
+}
+
+/// The new look's menu: rows one control tall with the check, the name, the shortcut and the submenu arrow in
+/// their own columns, in the body size. Classic and Modern keep their rows.
+pub(crate) fn menu_look(ui: &mut egui::Ui) {
+    let Some(s) = crate::look::dense(ui) else { return };
+    let g = &s.grid;
+    ui.set_min_width(220.0);
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(g.pad + 2.0, 2.0);
+    style.spacing.item_spacing.y = 0.0;
+    style.spacing.interact_size.y = g.control_h;
+    for id in [egui::TextStyle::Button, egui::TextStyle::Body] {
+        if let Some(f) = style.text_styles.get_mut(&id) {
+            f.size = s.text.list;
+        }
+    }
 }
 
 /// Screens narrower than this (an upright phone) keep wrapping long menu rows.
@@ -1610,16 +1775,15 @@ pub(crate) fn nodes_ui(
                 ui.separator();
             }
             MenuNode::Submenu { label, children } => {
-                submenu(ui, label, menu_text(format!("      {}", crate::i18n::tr(label))), depth, bar_bottom, |ui| {
-                    nodes_ui(ui, children, mac, clicked, depth + 1, bar_bottom)
-                });
+                let text = menu_text(ui, format!("      {}", crate::i18n::tr(label)));
+                submenu(ui, label, text, depth, bar_bottom, |ui| nodes_ui(ui, children, mac, clicked, depth + 1, bar_bottom));
             }
             MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
                 // a gutter for check marks, like native menus
-                let mut b = egui::Button::new(menu_text(format!("      {}", display_item_label(id, params, label))));
+                let mut b = egui::Button::new(menu_text(ui, format!("      {}", display_item_label(id, params, label))));
                 if let Some(sc) = shortcut {
                     // a native menu's gap between the name and its key
-                    b = b.shortcut_text(menu_text(format!("{SHORTCUT_GAP}{}", shortcut_text(sc, mac))));
+                    b = b.shortcut_text(menu_text(ui, format!("{SHORTCUT_GAP}{}", shortcut_text(sc, mac))));
                 }
                 let mut r = ui.add_enabled(*enabled, b);
                 // a Classic item still to build: greyed, and says so on hover
@@ -1633,7 +1797,8 @@ pub(crate) fn nodes_ui(
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
                 if *checked == Some(true) {
                     let t = crate::theme::Tokens::get(ui.ctx());
-                    let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(13.0, 13.0));
+                    let side = crate::look::dense(ui).map_or(13.0, |s| s.grid.tick);
+                    let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(side, side));
                     crate::icons::paint(ui.painter(), c, crate::icons::Icon::Check, if *enabled { t.text } else { t.text_disabled });
                 }
                 if r.clicked() {
@@ -1717,6 +1882,25 @@ mod tests {
         })
     }
 
+    /// Window ▸ Panels has one filmstrip item, `panel.bottom` (with its key); the older id `view.filmstrip` is a command only.
+    #[test]
+    fn the_panels_menu_lists_the_filmstrip_once() {
+        fn count(nodes: &[MenuNode], id: &str) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    MenuNode::Item { id: i, .. } => usize::from(i == id),
+                    MenuNode::Submenu { children, .. } => count(children, id),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let app = app();
+        let all: Vec<MenuNode> = menu_bar(&app).iter().flat_map(|(_, v)| v.clone()).collect();
+        assert_eq!(count(&all, "panel.bottom"), 1);
+        assert_eq!(count(&all, "view.filmstrip"), 0);
+    }
+
     /// View ▸ Zoom holds Space Zooms To: picking a choice checks it (and Zoom to Focus Point).
     #[test]
     fn space_zooms_to_lives_in_view_zoom() {
@@ -1762,6 +1946,20 @@ mod tests {
         assert_eq!(a.ui.view, ViewMode::SquareGrid);
         run_item(&mut a, "view.gridToggle", Value::Null).unwrap();
         assert_eq!(a.ui.view, ViewMode::PhotoGrid);
+    }
+
+    /// A tool row clicked in a menu shows its panel, so AppKit must not take a tool's key.
+    #[test]
+    fn a_rebound_tool_key_stays_with_egui() {
+        let keymap = crate::shortcuts::Keymap::new();
+        for id in ["panel.crop", "panel.remove", "panel.masking", "panel.redeye"] {
+            for key in ["Cmd+R", "Ctrl+R", "F4"] {
+                let (label, accelerator) = native_item_presentation(&keymap, id, &Value::Null, "Crop", Some(key));
+                assert_eq!(accelerator, None, "egui keeps {id} on {key}");
+                assert!(label.ends_with(&format!("({})", shortcut_text(key, true))), "{label}");
+            }
+            assert_eq!(native_item_presentation(&keymap, id, &Value::Null, "Crop", Some("R")).1, Some("R"));
+        }
     }
 
     /// #2500: native hints never install a borrowed modifier/function key as a direct-grid
@@ -2007,7 +2205,7 @@ mod tests {
             .filter(|n| matches!(n, MenuNode::Item { checked: Some(true), .. }))
             .collect();
         assert!(matches!(&rated[..], [MenuNode::Item { params, .. }] if params["rating"] == 3));
-        let Some(MenuNode::Item { checked, .. }) = find(&all, "view.filmstrip") else { panic!() };
+        let Some(MenuNode::Item { checked, .. }) = find(&all, "panel.bottom") else { panic!() };
         assert_eq!(*checked, Some(app.ui.filmstrip));
     }
 

@@ -47,7 +47,7 @@ fn develop() -> Headless {
     let r = h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     ok(&mut h, "view.gradingMode", json!({"mode": "eboda"}));
-    h.app.ui.open_sections = vec!["light".into()];
+    h.app.ui.only_sections_open(&["light"]);
     h.settle(SETTLE);
     h
 }

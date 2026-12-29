@@ -15,9 +15,10 @@
 //! "Checking…" (it can still be opened: opening says why if it can't), and File ▸ Open Recent
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
+use crate::dialog_window::HoldWidth as _;
 use std::path::{Path, PathBuf};
 
-use egui::{Align2, RichText, vec2};
+use egui::{RichText, vec2};
 use serde_json::json;
 
 use crate::LccApp;
@@ -114,6 +115,16 @@ pub struct LibraryProblem {
     /// The library remembered by the settings was not there at launch (an unmounted drive, say): Try Again
     /// opens it only once a library is found there again, and never creates an empty one.
     pub never_create: bool,
+    /// A restore of the library at `path` did not finish (read from its journal, by [`LibraryProblem::new`]: a typed fact, not
+    /// something found in the error's words).
+    pub restore_unfinished: bool,
+    /// The catalog at `path` has a restore that can be undone, and backups that can be restored: offered for one that
+    /// will not open.
+    pub can_undo_restore: bool,
+    pub has_backups: bool,
+    /// The engine closed the library at `path` after an internal error left the catalog in memory half changed, and did not
+    /// open it again (a typed fact from the session, not found in the error's words).
+    pub torn: Option<lcc_engine::torn::LeftClosedWhy>,
 }
 
 /// Why a library didn't open, from its error: each gets its own words and actions. Only a catalog
@@ -135,6 +146,10 @@ pub enum ProblemKind {
     Missing,
     /// Not allowed to read or write it.
     Permission,
+    /// A restore of it was begun and did not finish: its files are part the backup's and part its own.
+    RestoreUnfinished,
+    /// The engine closed it after an internal error left the catalog in memory half changed.
+    TornClosed,
     Other,
 }
 
@@ -171,6 +186,8 @@ impl ProblemKind {
             ProblemKind::Foreign => "foreign",
             ProblemKind::Missing => "missing",
             ProblemKind::Permission => "permission",
+            ProblemKind::RestoreUnfinished => "restoreUnfinished",
+            ProblemKind::TornClosed => "tornClosed",
             ProblemKind::Other => "other",
         }
     }
@@ -184,6 +201,8 @@ impl ProblemKind {
             ProblemKind::Foreign => "This catalog belongs to another app",
             ProblemKind::Missing => "Your catalog can't be found",
             ProblemKind::Permission => "Your catalog can't be accessed",
+            ProblemKind::RestoreUnfinished => "Your catalog's restore did not finish",
+            ProblemKind::TornClosed => "Your catalog was closed after an internal error",
             ProblemKind::NoLocation | ProblemKind::Other => "Your catalog couldn't be opened",
         }
     }
@@ -201,6 +220,12 @@ impl ProblemKind {
             }
             ProblemKind::Missing => "If it is on a drive that isn't connected, connect it and try again. Otherwise open or create another catalog.",
             ProblemKind::Permission => "{app} isn't allowed to read or write its folder. Check the folder's permissions, then try again.",
+            ProblemKind::RestoreUnfinished => {
+                "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. Finish the restore to carry it on to the end, or roll it back to put the catalog back as it was."
+            }
+            ProblemKind::TornClosed => {
+                "An internal error left the catalog in memory half changed, so {app} did not save it and closed it. Everything saved earlier is untouched. Try Again opens the catalog from what is on disk; if that fails, restore it from a backup or open another catalog."
+            }
             ProblemKind::NoLocation | ProblemKind::Other => {
                 "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open or reconnecting its drive), open a different catalog or create a new one, or continue without a catalog, though then nothing you do is saved."
             }
@@ -209,17 +234,45 @@ impl ProblemKind {
 
     /// Try Again can help.
     pub fn retryable(self) -> bool {
-        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation)
+        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation | ProblemKind::RestoreUnfinished)
     }
 }
 
 impl LibraryProblem {
     /// The window for a library at `path` that failed to open with `error`.
     pub fn new(path: impl Into<String>, error: impl Into<String>) -> LibraryProblem {
-        LibraryProblem { path: path.into(), error: error.into(), can_retry: true, ..Default::default() }
+        let mut problem = LibraryProblem { error: error.into(), can_retry: true, ..Default::default() };
+        problem.set_path(path.into());
+        problem
+    }
+
+    /// The folder the problem is about, with what its records say can be done for it.
+    pub(crate) fn set_path(&mut self, path: String) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = Path::new(&path);
+            let there = !path.is_empty() && dir.is_dir();
+            self.restore_unfinished = there && lcc_catalog::restore_journal::unfinished(dir);
+            self.can_undo_restore = there && lcc_catalog::restore_apply::latest_restore(dir).is_ok_and(|s| s.is_some());
+            self.has_backups = there && lcc_catalog::library::list_backups(dir).iter().any(|b| b.problem.is_none());
+        }
+        self.path = path;
+    }
+
+    /// The window for a library the engine closed after an internal error (`why`), whose folder is `path`.
+    pub fn torn(path: impl Into<String>, why: lcc_engine::torn::LeftClosedWhy) -> LibraryProblem {
+        let mut problem = LibraryProblem::new(path, crate::torn_notice::closed_reason(why));
+        problem.torn = Some(why);
+        problem
     }
 
     pub fn kind(&self) -> ProblemKind {
+        if self.restore_unfinished {
+            return ProblemKind::RestoreUnfinished;
+        }
+        if self.torn.is_some() {
+            return ProblemKind::TornClosed;
+        }
         ProblemKind::of(&self.path, &self.error)
     }
 
@@ -595,6 +648,12 @@ enum Choice {
     Keep,
     /// The problem window: the New Library dialog.
     NewCatalog,
+    /// A restore that stopped: carry it on to the end.
+    FinishRestore,
+    /// A restore that stopped: put the catalog back as it was before it.
+    RollBackRestore,
+    UndoRestore,
+    RestoreBackup,
 }
 
 /// Whether dropped photos wait for a library ([`hold_dropped`]): none is open and the window
@@ -632,6 +691,13 @@ pub fn hold_dropped(app: &mut LccApp, ctx: &egui::Context, photos: Vec<String>) 
     None
 }
 
+/// A catalog chosen in this window is open (at once, or after Switch Anyway): the problem is over, and photos held for
+/// it are imported, in the background like files dropped on the window (issue #374).
+pub(crate) fn opened(app: &mut LccApp) {
+    let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
+    app.waiting_import.extend(files);
+}
+
 /// Open `path` (`None`: ask for a folder) through `app.openLibrary`, seeding a library created
 /// by the open with the demo photos when `demo`; on success the problem is over (and
 /// command-line files are imported), else it shows the new error.
@@ -642,34 +708,53 @@ fn open(app: &mut LccApp, path: Option<String>, demo: bool) {
     };
     match app.run("app.openLibrary", params) {
         Ok(serde_json::Value::Null) => {} // folder dialog cancelled
-        Ok(_) => {
-            let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-            // in the background, like files dropped on the window (issue #374)
-            app.waiting_import.extend(files);
+        // tasks are running in the catalog open behind the list: the question about them is up, and the list stays
+        // until the switch is made ([`opened`]) or cancelled
+        Ok(v) if v.get("asking").and_then(serde_json::Value::as_bool) == Some(true) => {}
+        Ok(_) => opened(app),
+        Err(e) => open_failed(app, path, e),
+    }
+}
+
+/// [`open`] for the catalog a launch read (or upgraded) on a worker: no catalog is open, so there is none to close, and
+/// a row running meanwhile (the ML queue's indexing starts a moment after launch) must not turn the open into the
+/// question about closing one, which would leave the "couldn't be opened" window up with no error.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_at_launch(app: &mut LccApp, path: String, demo: bool) {
+    let before = std::mem::replace(&mut app.switch_answered, true);
+    // (a panic in the open must not leave later switches unasked: the flag is put back either way)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(app, Some(path), demo)));
+    app.switch_answered = before;
+    if r.is_err() {
+        log::error!("opening the catalog at launch failed unexpectedly");
+        if let Some(p) = app.library_problem.as_mut() {
+            p.error = crate::i18n::tr("Opening the catalog stopped unexpectedly. Try again, or choose another one.").to_string();
         }
-        Err(e) => {
-            // a failed switch reopens the library that was open behind the launch list
-            let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
-            if let Some(path) = path.as_deref() {
-                app.recent_checks.failed(path);
+    }
+}
+
+/// A catalog chosen in this window didn't open (at once, or after Switch Anyway): the window shows why, and marks its
+/// row. A failed switch reopens the library that was open behind the launch list, so the list stays over that one.
+pub(crate) fn open_failed(app: &mut LccApp, path: Option<String>, e: String) {
+    let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
+    if let Some(path) = path.as_deref() {
+        app.recent_checks.failed(path);
+    }
+    if let Some(p) = app.library_problem.as_mut() {
+        if let Some(c) = p.chooser.as_mut() {
+            if c.over.is_some() {
+                c.over = generation;
             }
-            if let Some(p) = app.library_problem.as_mut() {
-                if let Some(c) = p.chooser.as_mut() {
-                    if c.over.is_some() {
-                        c.over = generation;
-                    }
-                    if let Some(l) = c.libraries.iter_mut().find(|l| path.as_deref() == Some(l.path.as_str())) {
-                        l.unavailable = Some(e.clone());
-                        l.checking = false;
-                    }
-                }
-                if let Some(path) = path {
-                    p.path = path;
-                }
-                p.error = e;
-                p.dismissed = false;
+            if let Some(l) = c.libraries.iter_mut().find(|l| path.as_deref() == Some(l.path.as_str())) {
+                l.unavailable = Some(e.clone());
+                l.checking = false;
             }
         }
+        if let Some(path) = path {
+            p.set_path(path);
+        }
+        p.error = e;
+        p.dismissed = false;
     }
 }
 
@@ -785,9 +870,34 @@ pub fn offer_list(app: &mut LccApp) -> Result<(), String> {
     Ok(())
 }
 
-/// The launch list on screen (no dialog over it, e.g. New Library's name).
+/// Something the launch list gives way to: the window restoring a catalog, and the restore itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn restoring(app: &LccApp) -> bool {
+    app.session.restore_running() || matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::RestoreCatalog(_)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restoring(_: &LccApp) -> bool {
+    false
+}
+
+/// A card of [`crate::panels::notices::show`], the module's key list or Getting Started is over the launch list: the keys
+/// aren't the list's.
+fn card_over(app: &LccApp) -> bool {
+    app.help.open
+        || app.onboarding.wizard.is_some()
+        || app.quit_prompt.is_some()
+        || app.task_drain.is_some()
+        || !app.notices.is_empty()
+        || app.session.backup_running()
+}
+
+/// The launch list on screen with nothing over it (New Library's name, a quit question, a notice).
 fn chooser_shown(app: &LccApp) -> Option<&Chooser> {
-    let p = app.library_problem.as_ref().filter(|p| !p.dismissed)?;
+    let p = app.library_problem.as_ref().filter(|p| !p.dismissed && !p.opening && !p.upgrading)?;
+    if restoring(app) || card_over(app) {
+        return None;
+    }
     p.chooser.as_ref().filter(|_| app.ui.dialog.is_none())
 }
 
@@ -851,13 +961,15 @@ pub fn start_upgrade(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<Strin
         UPGRADE_LABEL,
         crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("upgrades the catalog's format on disk")),
         move || lcc_engine::library::migrate_library(&dir).map_err(|e| e.to_string()),
-        move |app, _ctx, res: Result<bool, String>| {
+        move |app, ctx, res: Result<bool, String>| {
+            // (the gated background readers start on the next frame)
+            ctx.request_repaint();
             if let Some(p) = app.library_problem.as_mut() {
                 p.upgrading = false;
             }
             match res {
                 Ok(_) => {
-                    open(app, Some(path), false);
+                    open_at_launch(app, path, false);
                     opened_start_view(app, empty_start);
                 }
                 Err(e) => {
@@ -903,12 +1015,16 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
         // was a frame of seconds once the worker was done (#979)
         move |task| {
             let open = move || {
+                // (asked before the read, which is what makes the catalog)
+                let new_catalog = lcc_engine::library::resolve_dir(&dir).is_ok_and(|d| crate::catalog_ui::is_new_catalog(&d));
                 lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
-                lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+                lcc_engine::library::load_catalog(&dir).map(|loaded| (loaded, new_catalog)).map_err(|e| e.to_string())
             };
             with_open_progress(&task, open)
         },
-        move |app, _ctx, res: Result<lcc_engine::library::LoadedCatalog, String>| {
+        move |app, ctx, res: Result<(lcc_engine::library::LoadedCatalog, bool), String>| {
+            // (the gated background readers start on the next frame)
+            ctx.request_repaint();
             if let Some(p) = app.library_problem.as_mut() {
                 p.opening = false;
             }
@@ -920,9 +1036,12 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
                 crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &previous);
             }
             match res {
-                Ok(loaded) => {
+                Ok((loaded, new_catalog)) => {
+                    if new_catalog {
+                        crate::catalog_ui::apply_new_catalog_defaults(app, loaded.dir());
+                    }
                     app.session.stage_catalog(loaded);
-                    open(app, Some(path), demo);
+                    open_at_launch(app, path, demo);
                     opened_start_view(app, empty_start);
                 }
                 Err(e) => {
@@ -1033,16 +1152,12 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
     let progress = lcc_engine::library::migration_progress();
     let frame = crate::dialog_frame::card_frame(ctx);
     egui::Window::new(crate::i18n::tr("Upgrading your catalog"))
-        .id(egui::Id::new("library-upgrade"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(460.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("library-upgrade"), 476.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 440.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Upgrading your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is moving the catalog at")).color(t.text_label));
@@ -1082,16 +1197,12 @@ fn opening_window(ctx: &egui::Context, path: &str) {
     let progress = lcc_engine::library::migration_progress();
     let frame = crate::dialog_frame::card_frame(ctx);
     egui::Window::new(crate::i18n::tr("Opening your catalog"))
-        .id(egui::Id::new("library-opening"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(460.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("library-opening"), 476.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 440.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Opening your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is opening the catalog at")).color(t.text_label));
@@ -1165,6 +1276,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if problem.dismissed {
         return;
     }
+    // (the restore window it opened, and the restore itself, go first; this comes back if the catalog still isn't open)
+    if restoring(app) {
+        return;
+    }
     if let Some(chooser) = &problem.chooser {
         // a dialog it opened (New Library's name) goes first; the list comes back after it
         if app.ui.dialog.is_none() {
@@ -1184,35 +1299,32 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let kind = problem.kind();
     let window_id = egui::Id::new("library-problem");
     let shown = egui::Window::new(crate::i18n::tr(kind.title()))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(480.0)
+        .held(crate::dialog_window::Kind::Question, window_id, 500.0)
+        .page(kind.title())
         .show(ctx, |ui| {
-            // a fixed width (narrower on a phone): a wrapped label in an auto-sized, centred window would move it every frame
-            let w = (ctx.content_rect().width() - 64.0).clamp(240.0, 460.0);
-            ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 8.0;
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                let h = ui.label(RichText::new(crate::i18n::tr(kind.title())).font(t.semibold(17.0)).color(t.text));
-                register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, RichText::new(crate::i18n::tr(kind.title())).font(t.semibold(17.0)).color(t.text));
                 ui.add_space(2.0);
                 if problem.path.is_empty() {
                     ui.label(RichText::new(crate::i18n::tr("{app} couldn't find where to keep your catalog.")).color(t.text_label));
                 } else {
-                    ui.label(RichText::new(crate::i18n::tr("{app} couldn't open the catalog at")).color(t.text_label));
+                    let said = if problem.torn.is_some() { "{app} closed the catalog at" } else { "{app} couldn't open the catalog at" };
+                    ui.label(RichText::new(crate::i18n::tr(said)).color(t.text_label));
                     ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(13.0)).color(t.text)).wrap());
                 }
                 // what went wrong, in a soft caution box
-                egui::Frame::NONE.fill(t.caution.gamma_multiply(0.12)).corner_radius(10.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
-                });
+                if !problem.error.is_empty() {
+                    egui::Frame::NONE.fill(t.caution.gamma_multiply(0.12)).corner_radius(10.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
+                    });
+                }
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tr(kind.advice())).color(t.text_dim)).wrap());
             });
             layout.footer(ui, |ui| {
@@ -1233,6 +1345,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if problem.restore_unfinished {
+                        button(ui, "libraryFinishRestore", "Finish the Restore", true, Kind::Primary, Choice::FinishRestore);
+                        button(ui, "libraryRollBackRestore", "Roll Back", true, Kind::Secondary, Choice::RollBackRestore);
+                    } else if app.session.library.is_none() {
+                        // a catalog that won't open: what a restore did to it can be undone, and a backup can be put back
+                        if problem.can_undo_restore {
+                            button(ui, "libraryUndoRestore", "Undo Last Restore", true, Kind::Secondary, Choice::UndoRestore);
+                        }
+                        if problem.has_backups {
+                            button(ui, "libraryRestoreBackup", "Restore Catalog from Backup…", true, Kind::Secondary, Choice::RestoreBackup);
+                        }
+                    }
                     button(ui, "libraryRetry", "Try Again", problem.can_retry && kind.retryable(), Kind::Primary, Choice::Retry);
                     button(ui, "libraryQuit", "Quit", true, Kind::Ghost, Choice::Quit);
                 });
@@ -1296,7 +1420,42 @@ fn act(app: &mut LccApp, choice: Choice) {
             new_catalog_dialog(app);
         }
         Choice::Keep => app.library_problem = None,
+        Choice::UndoRestore => match app.run("catalog.restoreUndo", json!({"library": problem.path})) {
+            Ok(_) => open(app, Some(problem.path), false),
+            Err(e) => {
+                if let Some(p) = app.library_problem.as_mut() {
+                    p.error = e;
+                }
+            }
+        },
+        Choice::RestoreBackup => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Err(e) = crate::restore_ui::open_dialog(app, Some(problem.path))
+                && let Some(p) = app.library_problem.as_mut()
+            {
+                p.error = e;
+            }
+        }
+        Choice::FinishRestore | Choice::RollBackRestore => {
+            let finish = choice == Choice::FinishRestore;
+            let dir = std::path::PathBuf::from(&problem.path);
+            #[cfg(not(target_arch = "wasm32"))]
+            let done = if finish { lcc_engine::restore_session::finish_restore(&dir) } else { lcc_engine::restore_session::roll_back_restore(&dir) };
+            #[cfg(target_arch = "wasm32")]
+            let done: Result<(), lcc_engine::EngineError> = Err(lcc_engine::EngineError::Other("not available here".into()));
+            match done {
+                // the library is whole again: open it as any other (a failure to open says why in this window)
+                Ok(_) => open(app, Some(problem.path), false),
+                Err(e) => {
+                    if let Some(p) = app.library_problem.as_mut() {
+                        p.error = e.to_string();
+                    }
+                }
+            }
+        }
         Choice::Temporary => {
+            #[cfg(not(target_arch = "wasm32"))]
+            app.session.abandon_stopped_restore();
             if let Some(p) = app.library_problem.as_mut() {
                 p.dismissed = true;
             }
@@ -1306,6 +1465,17 @@ fn act(app: &mut LccApp, choice: Choice) {
         }
         Choice::Quit => app.ui.quit = true,
     }
+}
+
+/// A button of the problem window, pressed by a test.
+#[cfg(test)]
+pub(crate) fn choose_for_test(app: &mut LccApp, which: &str) {
+    let choice = match which {
+        "finishRestore" => Choice::FinishRestore,
+        "rollBackRestore" => Choice::RollBackRestore,
+        other => panic!("no such choice {other}"),
+    };
+    act(app, choice);
 }
 
 /// New Library… from the problem window: the New Library dialog, under the Pictures folder by default.
@@ -1332,57 +1502,64 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
     let can_pick = app.services.pick_folder.is_some();
     let open_now = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let frame = crate::dialog_frame::card_frame(ctx);
-    egui::Window::new(crate::i18n::tr("Open a Catalog"))
-        .id(egui::Id::new("library-chooser"))
+    let window_id = egui::Id::new("library-chooser");
+    let shown = egui::Window::new(crate::i18n::tr("Open a Catalog"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(520.0)
+        .held(crate::dialog_window::Kind::Content, window_id, 536.0)
         .show(ctx, |ui| {
-            // a fixed width (narrower on a phone): a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 500.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Open a Catalog"), None);
             if chooser.libraries.is_empty() {
                 let r = ui.label(RichText::new(crate::i18n::tr("No recent catalogs. Open one from a folder, or make a new one.")).color(t.text_dim));
                 register(ui.ctx(), "indicator:noRecentLibraries", r.rect);
             }
-            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (i, library) in chooser.libraries.iter().enumerate() {
-                    let open = open_now.as_deref() == Some(Path::new(&library.path));
-                    let (r, remove) = recent_row(ui, &t, i, library, RowState { selected: chooser.selected == Some(i), open, touch, today });
-                    // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
-                    if remove.clicked() {
-                        removed_row = Some(i);
-                    } else if r.clicked() {
-                        clicked_row = Some(i);
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
+                let list_h = crate::panels::dialogs::list_height(ui, 300.0);
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (i, library) in chooser.libraries.iter().enumerate() {
+                        let open = open_now.as_deref() == Some(Path::new(&library.path));
+                        let (r, remove) = recent_row(ui, &t, i, library, RowState { selected: chooser.selected == Some(i), open, touch, today });
+                        // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
+                        if remove.clicked() {
+                            removed_row = Some(i);
+                        } else if r.clicked() {
+                            clicked_row = Some(i);
+                        }
                     }
-                }
+                });
             });
-            if !problem.error.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
-            }
-            let selected = chooser.selected.and_then(|i| chooser.libraries.get(i));
-            let mut button = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, c: Choice| {
-                let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
-                register(ui.ctx(), format!("button:{id}"), r.rect);
-                if r.clicked() {
-                    choice = Some(c);
+            layout.footer(ui, |ui| {
+                if !problem.error.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
                 }
-            };
-            ui.horizontal(|ui| {
-                button(ui, "libraryOpen", "Open", selected.is_some_and(|l| l.unavailable.is_none()), Choice::Open);
-                button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
-                button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    button(ui, "libraryQuit", "Quit", true, Choice::Quit);
+                let selected = chooser.selected.and_then(|i| chooser.libraries.get(i));
+                let mut button = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, c: Choice| {
+                    let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
+                    register(ui.ctx(), format!("button:{id}"), r.rect);
+                    if r.clicked() {
+                        choice = Some(c);
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    button(ui, "libraryOpen", "Open", selected.is_some_and(|l| l.unavailable.is_none()), Choice::Open);
+                    button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
+                    button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
+                    // (in a window made narrow it goes under the others)
+                    if ui.available_size_before_wrap().x < crate::dialog_frame::key_width(ui, "Quit") {
+                        ui.end_row();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        button(ui, "libraryQuit", "Quit", true, Choice::Quit);
+                    });
                 });
             });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
     if let Some(i) = removed_row {
         // the X forgets that row; the catalog's folder is not touched
         select(app, i);

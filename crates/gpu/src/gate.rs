@@ -359,7 +359,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(120);
 fn rate(s: &State, now: Instant) -> Option<f64> {
     let busy = s.busy.saturating_add(s.busy_since.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)));
     let secs = busy.as_secs_f64();
-    (s.done > 0 && secs > 0.001).then(|| s.done as f64 / secs).filter(|r| r.is_finite() && *r > 0.0)
+    (s.done > 0 && secs > 0.001).then_some(s.done as f64 / secs).filter(|r| r.is_finite() && *r > 0.0)
 }
 
 /// The cards to try, in order, for a batch photo needing `bytes` (`true`: the second card,

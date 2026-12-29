@@ -304,13 +304,24 @@ fn resolve<'h>(helpers: &'h [Helper], source: &Source, name: &str, at: usize) ->
         .collect()
 }
 
+/// Whether a literal given to a message helper is an id, a path or a file name (`view.photoGrid`, `a/b`, `x:y`) rather
+/// than a word shown to people. One word with a closing colon or full stop ("WB:", "Done.") is a label, not an id.
+fn looks_like_an_id(text: &str) -> bool {
+    !text.contains(char::is_whitespace) && text.trim_end_matches([':', '.']).contains(['.', '/', ':'])
+}
+
 pub fn translated_texts() -> BTreeMap<String, BTreeSet<String>> {
     let sources = sources();
     let helpers = helpers(&sources);
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // the words of the masks' names come from the develop crate's table, through the Masking panel's `tr`
+    // (`component_label`): no literal of the UI's own to find them by
+    for word in lcc_develop::recipe::SHAPE_WORDS {
+        found.entry((*word).to_string()).or_default().insert("lcc-develop recipe::SHAPE_WORDS".to_string());
+    }
     let mut add = |arg: &str, file: &str| {
         for text in literal_args(arg) {
-            let sample = !text.contains(char::is_whitespace) && text.contains(['.', '/', ':']);
+            let sample = looks_like_an_id(&text);
             if text.chars().any(char::is_alphabetic) && !sample {
                 found.entry(text).or_default().insert(file.to_string());
             }
@@ -386,4 +397,12 @@ fn the_scan_reads_calls_helpers_and_buttons() {
     assert!(texts.get(text).is_some_and(|files| files.contains(file)), "trf! in {file}: {text:?} not found");
 
     assert!(!texts.contains_key("previousExport"), "a path call resolves to its own module's helper");
+
+    // a label that is one word and a colon is text to translate; ids, paths and file names are not
+    assert!(!looks_like_an_id("WB:") && !looks_like_an_id("Done.") && !looks_like_an_id("Wi-Fi:"));
+    assert!(looks_like_an_id("view.photoGrid") && looks_like_an_id("a/b") && looks_like_an_id("tab:edit") && looks_like_an_id("photo.jpg"));
+    assert!(looks_like_an_id("a.b:") && !looks_like_an_id("Two words: here"));
+    for (text, why) in [("WB:", "a colon label"), ("Natural Ground", "a develop shape word")] {
+        assert!(texts.contains_key(text), "{why}: {text:?} not found");
+    }
 }

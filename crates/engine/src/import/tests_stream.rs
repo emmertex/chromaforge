@@ -114,7 +114,7 @@ fn options(root: &Path, mode: ImportMode) -> ImportOptions {
 /// An item as text, `root` written `<root>`.
 fn describe(item: &PreparedItem, root: &str) -> String {
     let s = match item {
-        PreparedItem::Promote(id) => format!("promote {}", id.0),
+        PreparedItem::Promote(id, _) => format!("promote {}", id.0),
         PreparedItem::Duplicate { path, existing, reason, .. } => format!("duplicate {path} {reason} {existing:?}"),
         PreparedItem::Failed(path, e) => format!("failed {path}: {e}"),
         PreparedItem::Interrupted(why, e) => format!("interrupted {:?} {}: {e}", why.why, why.path),

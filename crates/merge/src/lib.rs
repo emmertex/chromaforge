@@ -10,7 +10,7 @@
 //!   alignment, sharpness-weighted multi-band fusion, one frame in memory at a time).
 //! - [`output`]: results as linear DNGs (16-bit float for HDR) with the source's colour tags.
 //!
-//! Every algorithm here is our own implementation from published papers (cited in each module);
+//! Every algorithm here is our own implementation, from published papers (cited by the modules that follow one);
 //! no code from GPL projects was consulted.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -39,7 +39,7 @@ pub use frame::{
     Frame, FrameColor, RawColour, RawDecode, RawPrepare, load_frame, load_frame_full, load_frame_full_prepared, load_frame_prepared, load_frame_with,
 };
 pub use hdr::{AlignedFrame, Deghost, HdrFrame, HdrOptions, HdrResult, merge_hdr, merge_hdr_frames, merge_hdr_frames_aligned};
-pub use output::{DngSamples, write_linear_dng};
+pub use output::{DngSamples, write_linear_dng, write_photo_merge_dng};
 pub use pano::{PanoOptions, PanoResult, Projection, stitch};
 pub use superres::super_resolve;
 

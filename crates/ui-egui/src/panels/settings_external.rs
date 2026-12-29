@@ -23,6 +23,34 @@ fn page<R>(f: impl FnOnce(&mut Page) -> R) -> R {
     PAGE.with_borrow_mut(f)
 }
 
+/// An editor being edited, as Add Editor… starts one (tests).
+#[cfg(test)]
+pub(crate) fn start_draft() {
+    page(|pg| pg.draft = Some(Draft::default()));
+}
+
+/// The Application field of the editor being edited (tests).
+#[cfg(test)]
+pub(crate) fn draft_application() -> Option<String> {
+    page(|pg| pg.draft.as_ref().map(|d| d.app.clone()))
+}
+
+/// An external editor is being edited (`editors.chooseApplication` is enabled).
+pub(crate) fn has_draft() -> bool {
+    page(|pg| pg.draft.is_some())
+}
+
+/// `editors.chooseApplication`: the program of the editor being edited; false when none is.
+pub(crate) fn set_draft_application(path: &str) -> bool {
+    page(|pg| match pg.draft.as_mut() {
+        Some(d) => {
+            d.app = path.to_string();
+            true
+        }
+        None => false,
+    })
+}
+
 const FORMATS: &[(&str, &str)] =
     &[("tiff", "TIFF"), ("psd", "PSD (layered)"), ("png", "PNG"), ("exr", "OpenEXR"), ("dng", "DNG (+XMP)"), ("original", "Original (+XMP)")];
 
@@ -253,10 +281,8 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
         if app.services.pick_executable.is_some() {
             let r = ui.button(tr("Browse…"));
             crate::widgets::register(ui.ctx(), "button:editorBrowse", r.rect);
-            if r.clicked()
-                && let Some(path) = app.services.pick_executable.as_mut().and_then(|pick| pick().into_iter().next())
-            {
-                draft.app = path;
+            if r.clicked() {
+                choose_application(app, ui.ctx());
             }
         }
     });
@@ -426,4 +452,10 @@ fn xmp_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
             ui.checkbox(&mut draft.xmp, tr("write the edits beside the file"));
         });
     }
+}
+
+/// The editor's Browse…: the program comes back as `editors.chooseApplication`.
+pub(crate) fn choose_application(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest { kind: crate::pick::PickKind::File, ..crate::pick::PickRequest::folder(tr("Choose the Editor's Program")) };
+    crate::pick::choose(app, ctx, "editors.chooseApplication", &json!({}), "path", req, |s| s.pick_executable.as_mut().map(|f| f()), None);
 }

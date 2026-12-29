@@ -152,7 +152,11 @@ fn recheck_result_is_dropped_after_switching_libraries() {
     let (mut app, id) = app_with_stale_photo(&dir.0);
     let ctx = egui::Context::default();
     crate::recheck::tick(&mut app);
+    // A switch asks about running tasks first; skip the question, as if the recheck had outlived
+    // the wait, so the catalog check stays the one that drops its result.
+    app.switch_answered = true;
     app.run("app.openLibrary", json!({"path": dir.0.join("other").to_string_lossy()})).unwrap();
+    app.switch_answered = false;
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert!(app.ui.toast().is_none(), "{:?}", app.ui.toasts);
     assert!(app.session.catalog.photo(id).is_none(), "the other library is untouched");

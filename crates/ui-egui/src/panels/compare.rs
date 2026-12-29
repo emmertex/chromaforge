@@ -186,10 +186,21 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     let t = Tokens::get(ui.ctx());
     let ppp = ui.ctx().pixels_per_point();
     let resp = ui.interact(area, egui::Id::new(("cull-tile", slot_index(slot), id.0)), Sense::click_and_drag());
+    app.popup_shield.photo(&resp);
     crate::widgets::announce(&resp, app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, resp) };
-    let caption_h = 26.0;
-    let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
+    // the new look: the same frame, greys and foot as a cell of the grid
+    let look = if app.compact() { Some(crate::look::style_of(ui)) } else { None };
+    let active = app.session.selection.active == Some(id);
+    let caption_h = look.map_or(26.0, |s| s.grid.grid_marks + 2.0 * s.grid.step);
+    let img_area = match look {
+        Some(s) => {
+            let [_, _, chosen, top] = s.cell;
+            ui.painter().rect_filled(area, 0.0, if active { top } else { chosen });
+            Rect::from_min_max(area.min + vec2(s.grid.pad, s.grid.pad), pos2(area.right() - s.grid.pad, area.bottom() - caption_h))
+        }
+        None => Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h)),
+    };
     let frame = lcc_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,
         photo.height.max(1) as usize,
@@ -199,7 +210,11 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     );
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
-    let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
+    // Survey: each photo has its own zoom and place
+    let survey = app.ui.view == ViewMode::Survey;
+    let pan_of = |app: &LccApp| if survey { app.survey_zoom.view(id).pan } else { app.ui.pan };
+    let mut zoom = if survey { app.survey_zoom.view(id).zoom } else { zoom };
+    let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, pan_of(app));
     let side_by_side = matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference);
     let mut gesturing = false;
     if side_by_side {
@@ -209,8 +224,16 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         } else if resp.dragged() {
             super::detail::pan_image(app, img_area, img, resp.drag_delta());
         }
+    } else if survey {
+        gesturing = super::survey_zoom::interact(app, ui, &resp, id, img_area, img, native);
+        app.survey_zoom.gesturing |= gesturing;
+        zoom = app.survey_zoom.view(id).zoom;
+        img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, pan_of(app));
     }
-    let want = (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp)
+    // the whole-frame render is the size drawn; a Survey photo's stays at its Fit, with sharp
+    // detail over it when zoomed
+    let sized = if survey { super::detail::fit_rect(img_area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5)) } else { img };
+    let want = (sized.width().max(sized.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp)
         .min(2560.0_f32.min(super::detail::texture_side(ui.ctx()) as f32)) as usize;
     let (rw, rh) = if aspect >= 1.0 { (want, (want as f32 / aspect) as usize) } else { ((want as f32 * aspect) as usize, want) };
     let hdr_view = match slot {
@@ -219,7 +242,7 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     };
     let mut hdr_key = None;
     if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
-        if !gesturing {
+        if !gesturing || survey {
             hdr_key = super::detail::request_hdr(app, hdr_view, job.clone(), true, 58);
         }
         super::detail::upload_hdr_views(app);
@@ -229,16 +252,18 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         }
     }
     super::detail::upload_hdr_views(app);
-    if let Some(job) = app.session.thumb_job(id, 256) {
-        app.renderer.request(Slot::Thumb(id), job, 30);
-    }
+    // (the grid's own request: a bigger thumbnail of the filmstrip serves here, and the two don't replace each other's)
+    super::grid::request_thumb(app, id, 256, 30);
     let p = ui.painter_at(img_area);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let mut display = img;
     let mut own_aspect = None;
     if let Some(tex) = app.renderer.textures.get(&slot).filter(|x| x.photo == id) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
-        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
+        // a Survey photo's small render has a rounded shape: zoomed, its own pixels decide, or the sharp
+        // detail would be stretched by the difference (the loupe draws by the photo's shape too)
+        let drawn = if survey && crate::region::same_aspect(texture_aspect, aspect) { aspect } else { texture_aspect };
+        display = super::detail::fit_rect(img_area, drawn, zoom, native, ppp, pan_of(app));
         p.image(tex.id(), display, uv, Color32::WHITE);
         own_aspect = Some(texture_aspect);
         if let Some(h) = super::detail::hdr_texture(app, hdr_view, id, hdr_key) {
@@ -246,14 +271,34 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         }
     } else if let Some(tex) = app.renderer.textures.get(&Slot::Thumb(id)) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
-        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
+        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, pan_of(app));
         p.image(tex.id(), display, uv, Color32::WHITE);
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if side_by_side && let Slot::Compare(i) = slot {
         let pane = crate::render::PANE_COMPARE.saturating_add(i);
-        zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing);
+        zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing, None);
+    } else if survey
+        && let Slot::Compare(i) = slot
+        && let Some(d) = super::survey_zoom::detail(app, usize::from(i), id)
+    {
+        let detail = SurveyDetail { d, whole_long: want as f32, slot };
+        zoomed_tiles(
+            app,
+            ui.ctx(),
+            &p,
+            id,
+            detail.d.pane,
+            photo.develop.hash64(),
+            aspect,
+            native,
+            display,
+            img_area,
+            own_aspect,
+            gesturing,
+            Some(detail),
+        );
     }
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
@@ -261,8 +306,9 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
-    let active = app.session.selection.active == Some(id);
-    if active {
+    if active && look.is_some() {
+        crate::look::Draw::of(ui).thumb_over(display.intersect(img_area), None, true);
+    } else if active {
         super::grid::selection_ring(&p, &t, display.intersect(img_area.shrink(3.0)), lcc_engine::SelectionState::Active);
     }
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
@@ -287,6 +333,13 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
             super::detail::loupe_pill(ui, img_area, over, None, &format!("compare:rendering:{i}"), crate::i18n::tr("Rendering…"), false);
         }
     }
+    if let Some(s) = look {
+        look_caption(ui, s, &photo, label, area, active);
+        register(ui.ctx(), format!("cull:{}", id.0), display);
+        return (display, resp);
+    }
+    // caption: label · file name · stars · flag · colour label
+    // caption right under the image (at the bottom when zoomed in)
     let cap_top = (display.bottom() + 2.0).min(img_area.bottom());
     let cap = Rect::from_min_max(pos2(img.left().max(area.left()), cap_top), pos2(area.right(), cap_top + caption_h));
     let pt = ui.painter();
@@ -328,6 +381,62 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     (display, resp)
 }
 
+/// The foot of a Compare, Survey or Reference tile in the new look: the label and file name, then the
+/// stars, flag and colour label, on the same strip a grid cell has (white under a pick, black under a reject).
+fn look_caption(ui: &egui::Ui, s: &'static crate::look::Style, photo: &lcc_catalog::Photo, label: &str, area: Rect, active: bool) {
+    let d = crate::look::Draw::of(ui);
+    let g = &s.grid;
+    let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - g.grid_marks), area.max);
+    let (icon, ink) = match photo.flag {
+        Flag::Pick => {
+            d.p.add(crate::look::paint::block(d.p, foot, s.picked));
+            (Some(Icon::FlagPickFilled), s.picked_ink)
+        }
+        Flag::Reject => {
+            d.p.add(crate::look::paint::block(d.p, foot, s.rejected));
+            (Some(Icon::FlagReject), super::grid_look::on_foot(s.rejected, s.ink))
+        }
+        Flag::None => (None, s.ink),
+    };
+    let y = foot.center().y;
+    let mut x = foot.left() + g.pad;
+    let text = crate::look::parts::Text {
+        color: if photo.flag == Flag::Pick {
+            s.picked_ink
+        } else if active {
+            s.ink
+        } else {
+            s.ink_dim
+        },
+        ..d.body()
+    };
+    if !label.is_empty() {
+        let placed = d.text(
+            Rect::from_min_max(pos2(x, foot.top()), pos2(foot.right() - g.pad, foot.bottom())),
+            egui::Align::Min,
+            y,
+            crate::look::parts::Text { strong: true, ..text },
+            crate::i18n::tr(label),
+        );
+        x = placed.rect.right() + g.pad;
+    }
+    let name = photo.virtual_copy_name().map(|c| format!("{} ({c})", photo.file_name)).unwrap_or(photo.file_name.clone());
+    // the name only when the marks keep their room
+    let marks_w = 5.0 * g.tick + g.tick + 3.0 * g.step + 2.0 * g.tick;
+    let name_room = foot.right() - g.pad - marks_w - x;
+    if name_room > 60.0 {
+        let placed = d.text(
+            Rect::from_min_max(pos2(x, foot.top()), pos2(x + name_room, foot.bottom())),
+            egui::Align::Min,
+            y,
+            crate::look::parts::Text { color: if photo.flag == Flag::Pick { s.picked_ink } else { s.ink_dim }, ..d.body() },
+            &name,
+        );
+        x = placed.rect.right() + g.pad;
+    }
+    super::grid_look::foot_marks(&d, foot, x, foot.right() - g.pad, photo, icon, ink, 1.0, true);
+}
+
 fn slot_index(s: Slot) -> u8 {
     match s {
         Slot::Compare(i) => i,
@@ -343,7 +452,16 @@ pub fn prepare(app: &mut LccApp) {
         app.renderer.release(Slot::Compare(0));
         app.renderer.release(Slot::Compare(1));
     }
-    let n = if app.ui.view == ViewMode::Compare || (app.ui.view == ViewMode::Reference && reference_shown) { 2 } else { 1 };
+    if app.ui.view != ViewMode::Survey {
+        super::survey_zoom::leave(app);
+    }
+    let n = if app.ui.view == ViewMode::Compare || (app.ui.view == ViewMode::Reference && reference_shown) {
+        2
+    } else if app.ui.view == ViewMode::Survey {
+        super::survey_zoom::capacity(app)
+    } else {
+        1
+    };
     app.session.media.set_full_capacity(n);
 }
 
@@ -384,7 +502,9 @@ pub fn show_compare(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    if !app.compact() {
+        ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    }
 }
 
 pub fn survey_columns(n: usize, area: Rect) -> usize {
@@ -413,6 +533,7 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     let cols = survey_columns(photos.len(), area);
     let rows = photos.len().div_ceil(cols);
     let (cw, ch) = (area.width() / cols as f32, area.height() / rows as f32);
+    super::survey_zoom::begin(app, &photos);
     for (i, id) in photos.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
         let cell = Rect::from_min_size(pos2(area.left() + c as f32 * cw, area.top() + r as f32 * ch), vec2(cw, ch)).shrink(6.0);
@@ -423,12 +544,14 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         if resp.clicked() {
             app.session.navigating(|s| s.selection.active = Some(*id));
         }
-        if resp.double_clicked() {
-            let _ = app.run("library.select", json!({"ids": [id.0]}));
-            app.ui.view = ViewMode::Detail;
+        // the part of the picture inside its cell: a zoomed one reaches far past it
+        let shown = img.intersect(cell);
+        let shown = if shown.is_positive() { shown } else { cell };
+        if app.survey_zoom.zoomed(*id) && !app.survey_zoom.sharp(*id) {
+            soft_mark(ui, *id, shown);
         }
         if resp.contains_pointer() && photos.len() > 1 {
-            let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
+            let xr = Rect::from_min_size(pos2(shown.right() - 26.0, shown.top() + 6.0), vec2(20.0, 20.0));
             let xresp = ui.interact(xr, egui::Id::new(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
             crate::widgets::announce(&xresp, crate::i18n::tr("Remove from survey"));
             crate::widgets::register(ui.ctx(), format!("surveyRemove:{}", id.0), xr);
@@ -441,6 +564,11 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         activate_on_right_click(app, &resp, *id);
         crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
     }
+    if app.survey_zoom.any_zoomed() {
+        fit_all_button(app, ui, canvas);
+    }
+    super::survey_ahead::step(app, ui.ctx(), &photos);
+    super::survey_zoom::wake(app, ui.ctx());
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
         crate::i18n::tr_format!("Showing {n} of {}", app.session.selection.ids.len(), n = n)
@@ -449,6 +577,33 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     };
     if !msg.is_empty() {
         ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, t.font(12.0), t.text_dim);
+    }
+}
+
+/// The mark on a zoomed Survey photo that isn't drawn from its own pixels yet, so it isn't taken
+/// for a blurred one.
+fn soft_mark(ui: &mut egui::Ui, id: PhotoId, shown: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let text = ui.painter().layout_no_wrap(crate::i18n::tr("Preview").to_string(), t.font(11.0), Color32::from_white_alpha(220));
+    let r = Rect::from_min_size(shown.min + vec2(6.0, 6.0), text.size() + vec2(10.0, 4.0));
+    let why = "Sharp detail is not ready yet";
+    // (hover only: a click on it is a click on the photo)
+    let resp = ui.interact(r, egui::Id::new(("survey-soft", id.0)), Sense::hover()).on_hover_text(crate::i18n::tr(why));
+    crate::widgets::announce(&resp, crate::i18n::tr(why));
+    register(ui.ctx(), format!("surveySoft:{}", id.0), r);
+    ui.painter().rect_filled(r, 3.0, Color32::from_black_alpha(150));
+    ui.painter().galley(r.min + vec2(5.0, 2.0), text, Color32::from_white_alpha(220));
+}
+
+/// Fit All, over the top margin of Survey: it takes no room, so no photo moves when it comes and
+/// goes.
+fn fit_all_button(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) {
+    let r = Rect::from_center_size(pos2(canvas.center().x, canvas.top() + 13.0), vec2(72.0, 22.0));
+    let resp = ui.put(r, egui::Button::new(crate::i18n::tr("Fit All"))).on_hover_text(crate::i18n::tr("Show every photo whole again"));
+    register(ui.ctx(), "surveyFitAll".to_string(), r);
+    if resp.clicked() {
+        let _ = app.run("view.zoomFitAll", json!({}));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -479,7 +634,18 @@ pub fn show_reference(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     });
     let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    if !app.compact() {
+        ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    }
+}
+
+/// What [`zoomed_tiles`] is told about a zoomed Survey photo.
+struct SurveyDetail {
+    d: super::survey_zoom::Detail,
+    /// The long edge of its whole-frame render.
+    whole_long: f32,
+    /// The slot of that render.
+    slot: Slot,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -496,6 +662,7 @@ fn zoomed_tiles(
     area: Rect,
     shown_aspect: Option<f32>,
     holding: bool,
+    survey: Option<SurveyDetail>,
 ) {
     use super::detail::{WindowCtx, WindowView};
     let ppp = ctx.pixels_per_point();
@@ -509,12 +676,25 @@ fn zoomed_tiles(
         windows: true,
         fit_long: None,
     };
-    let frame_edge = crate::region::plan(&app.ui.settings, sizes)
-        .window_edge
+    // Survey's whole-frame render is only the Fit's size, so it needs detail as soon as it is drawn
+    // noticeably bigger than that, not only past the loupe's preview-sized frame
+    let edge = match &survey {
+        Some(s) => {
+            let edge = app.ui.settings.window_frame_edge(sizes.drawn_long, sizes.native_long);
+            (edge as f32 > s.whole_long * crate::region::WINDOW_RATIO).then_some(edge)
+        }
+        None => crate::region::plan(&app.ui.settings, sizes).window_edge,
+    };
+    let wanted_edge = edge;
+    let frame_edge = edge
         .filter(|edge| app.window_refused != Some((id, look, *edge)))
         .filter(|_| shown_aspect.is_some_and(|a| crate::region::same_aspect(a, aspect)));
     let memory_id = egui::Id::new(("cull-region", pane));
+    let visible = if survey.is_some() { super::survey_zoom::with_margin(area, ppp) } else { area };
     let c = WindowCtx {
+        boost: survey.as_ref().map_or(0, |s| u32::from(s.d.active) * 2),
+        may_render: survey.as_ref().map(|s| s.d.may_render),
+        hdr_waits: survey.as_ref().is_some_and(|s| !s.d.active),
         spot_base: None,
         id,
         frame_edge,
@@ -529,12 +709,27 @@ fn zoomed_tiles(
         proof: None,
         full_preview: None,
     };
-    let v = WindowView { pane, before: false, img, target: img, visible: area };
+    let v = WindowView { pane, before: false, img, target: img, visible };
     let prev = ctx.data(|d| d.get_temp::<crate::region::RegionView>(memory_id));
     let mut wanted = Vec::new();
     let view = super::detail::request_window(app, &c, &v, prev, &mut wanted, ctx);
     if !holding {
         app.renderer.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: q, .. } if q == pane) || wanted.contains(&s));
+    } else if survey.is_some() {
+        // a new zoom is on its way: what is still queued for the old one is not wanted
+        app.renderer.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: q, .. } if q == pane));
+    }
+    if let Some(s) = &survey
+        && !holding
+    {
+        // (a window refused or not drawable is not sharp, whatever the reason)
+        // an HDR edit shown in HDR draws its pane's HDR window in place of tiles
+        let hdr = super::detail::hdr_shown(app) && app.session.catalog.photo(id).is_some_and(|p| p.develop.hdr.enabled);
+        let sharp = if hdr { super::detail::hdr_pane_sharp } else { super::detail::pane_sharp };
+        let ready = shown_aspect.is_some() && view.as_ref().map_or(wanted_edge.is_none(), |view| sharp(app, id, pane, view, img, area));
+        // (without its whole frame there is nothing to draw over yet; a failed one is not waited for)
+        let waiting = app.renderer.pane_pending(pane) || (shown_aspect.is_none() && app.renderer.is_pending(s.slot));
+        super::survey_zoom::set_ready(app, id, ready, waiting);
     }
     match view {
         Some(view) => {

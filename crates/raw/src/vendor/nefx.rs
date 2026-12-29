@@ -43,7 +43,7 @@ fn is_nefx_ifd(ifd: &Ifd) -> bool {
 }
 
 /// The raw IFD of a NEFX (the largest with its signature).
-pub(super) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
+pub(crate) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
     tiff.all_ifds()
         .into_iter()
         .filter(|i| is_nefx_ifd(i))

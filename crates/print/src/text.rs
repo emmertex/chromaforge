@@ -54,8 +54,10 @@ impl Default for ShapedText {
 }
 
 impl ShapedText {
-    /// Bundled fonts (Inter, plus the craft-fonts CJK faces when built with them): the same
-    /// output everywhere.
+    /// The bundled font (Inter) only: text names no installed family and comes out the same
+    /// everywhere. The craft-fonts CJK faces are not wired into `lcc-text` (its registry has no
+    /// production caller), so Chinese and Japanese text needs [`ShapedText::with_system_fonts`] and a
+    /// font on the computer; without one it has no glyphs.
     pub fn new() -> Self {
         Self { engine: Mutex::new(TextEngine::new()) }
     }
@@ -86,6 +88,13 @@ impl TextRenderer for ShapedText {
             let b = block(text, style, w as f32, h as f32);
             e.render(&b, dpi, &Xform::IDENTITY).1
         };
+        if let Some(why) = r.refused {
+            // not an empty picture: the text has ink that was not drawn
+            return Err(match why {
+                lcc_text::render::Refusal::TooLarge => "the text is too large to draw".to_string(),
+                lcc_text::render::Refusal::OutOfMemory => "there is not enough memory to draw the text".to_string(),
+            });
+        }
         let mut out = Rgba8::new(w, h);
         let px = r.to_rgba8();
         for y in 0..r.height {
@@ -128,6 +137,19 @@ mod tests {
         let big = t.render("Hello", &style, 400, 80, 2.0).unwrap();
         let bink = (0..400).filter(|&x| (0..80).any(|y| big.get(x, y)[3] > 128)).count();
         assert!(bink > ink.len() * 3 / 2);
+    }
+
+    /// Text with ink that was not drawn (too much of it for one raster) is an error the renderer reports, not an
+    /// empty picture that looks like empty text.
+    #[test]
+    fn text_too_large_to_rasterize_is_an_error_not_a_blank() {
+        let t = ShapedText::new();
+        let style = TextStyle { size: 500.0, ..TextStyle::default() };
+        let text = "WWWWWWWWWWWW\n".repeat(30);
+        let e = t.render(&text, &style, 6000, 20000, 1.0).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        // the same text in a box it fits is drawn
+        assert!(t.render("WW", &style, 600, 600, 1.0).unwrap().data.iter().any(|p| p[3] > 0));
     }
 
     #[test]

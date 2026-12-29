@@ -66,7 +66,7 @@ fn tools_list_has_helpers_and_every_command() {
     for c in hl.session.commands() {
         assert!(!c.id.contains('_'), "command ids must not contain `_` ({})", c.id);
         let n = command_tool_name(c.id);
-        assert!(names.contains(&n.as_str()), "{n}");
+        assert_eq!(names.contains(&n.as_str()), !crate::ALWAYS_DENY.contains(&c.id), "{n}");
         assert!(n.len() <= 64 && n.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'), "{n}");
     }
     assert!(names.contains(&"cmd_app_export"));
@@ -236,7 +236,7 @@ fn export_tool_forwards_its_advertised_options() {
 fn export_tool_forwards_jpeg_xl_options() {
     for (lossless, effort, progressive) in [(true, "fast", true), (false, "normal", false)] {
         for id in [None, Some(17)] {
-            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive});
+            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive, "longEdge": 0});
             let mut args = params.clone();
             if let Some(id) = id {
                 args["id"] = json!(id);
@@ -252,6 +252,17 @@ fn export_tool_forwards_jpeg_xl_options() {
             assert_eq!(b.0, calls, "{args}");
         }
     }
+}
+
+/// A custom metadata selection reaches the export command whole: without its `metadataFields` the command refuses
+/// `metadata: "custom"`.
+#[test]
+fn export_tool_forwards_a_custom_metadata_selection() {
+    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"], "longEdge": 0});
+    let mut b = Recorder(vec![]);
+    let result = call_tool(&mut b, "export", &params);
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(b.0, vec![("engine.execute".to_string(), json!({"command": "app.export", "params": params}))]);
 }
 
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
@@ -514,6 +525,12 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
         for key in lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS) {
             assert!(export["inputSchema"]["properties"].get(*key).is_some(), "missing export argument {key}");
+        }
+        // the formats offered are the engine's list, spelled as it parses and writes them
+        let offered: Vec<&str> = export["inputSchema"]["properties"]["format"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(offered, lcc_engine::export::ExportFormat::NAMES);
+        for name in &offered {
+            assert!(lcc_engine::export::ExportFormat::parse(name).is_some_and(|f| f.name() == *name), "{name}");
         }
         let before = rpc(&mut s, 2, "resources/read", json!({"uri":"lcc://library"}));
         let image = rpc(&mut s, 2, "tools/call", json!({"name":"render_preview","arguments":{"max_side":64}}));
@@ -909,4 +926,383 @@ fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
         }
     }
     assert!(bad.is_empty(), "non-string enums: {bad:?}");
+}
+
+/// A typed error keeps its kind and figures through the headless backend and into the tool result; every other
+/// error is the message alone.
+#[test]
+fn a_typed_error_reaches_the_tool_result() {
+    let step = |kind: &str| json!({"command": "test.typedError", "params": {"kind": kind}});
+    let mut h = Headless::demo();
+    let e = h.call_typed("engine.execute", step("resourceLimit")).unwrap_err();
+    assert_eq!(e.kind.as_deref(), Some("resourceLimit"));
+    assert_eq!(e.data.as_ref().unwrap()["advice"][0]["kind"], "fewerPhotos");
+    assert_eq!(h.call("engine.execute", step("resourceLimit")), Err("too large for this computer".to_string()));
+    // as the app's control server: a menu click's reply has no kind
+    assert_eq!(h.call_typed("ui.menu.invoke", step("resourceLimit")).unwrap_err().kind, None);
+
+    let r = call_tool(&mut h, "command_run", &json!({"id": "test.typedError", "params": {"kind": "needsConfirmation"}}));
+    assert!(r.is_error, "{r:?}");
+    let fields = r.structured.clone().unwrap();
+    assert_eq!(fields["errorKind"], "needsConfirmation");
+    assert_eq!(fields["errorData"]["paperAreaMm2"], 7_484_400);
+    assert_eq!(fields["error"], "confirm this print");
+    assert_eq!(r.to_value()["structuredContent"], fields);
+    let r = call_tool(&mut h, "run_command", &json!({"command": "test.typedError", "params": {"kind": "modelMissing"}}));
+    assert_eq!(r.structured.unwrap()["errorData"], json!({"model": "sam3"}));
+
+    let plain = call_tool(&mut h, "command_run", &json!({"id": "test.typedError", "params": {"kind": "x"}}));
+    assert!(plain.is_error && plain.structured.is_none(), "{plain:?}");
+
+    let steps = json!({"stop_on_error": false, "steps": [
+        {"id": "test.typedError", "params": {"kind": "cancelled"}},
+        {"id": "test.typedError", "params": {"kind": "x"}},
+    ]});
+    let r = call_tool(&mut h, "command_batch", &steps).structured.unwrap();
+    assert_eq!(r["results"][0]["errorKind"], "cancelled");
+    assert!(r["results"][0].get("errorData").is_none(), "{r}");
+    assert!(r["results"][1].get("errorKind").is_none(), "{r}");
+}
+
+/// The `export` tool, its advertised schema and the engine agree on the keys, each read on its own: the keys the schema
+/// advertises, the keys the tool is seen to hand `app.export` when given all of them, and the keys the engine reads
+/// (`from_params` refusing the rest as unknown parameters). A key in one and not another fails: the schema offering what
+/// the tool drops (WebP lossless, the video options and the EXR primaries were dropped on the way, finding #016), the
+/// tool forwarding what the schema doesn't offer, an advertised key the engine would refuse, an engine key no caller
+/// of the tool can reach. (The expected sets were once built from the lists the tool forwards, so they held whatever
+/// those held.)
+#[test]
+fn the_export_tool_its_schema_and_the_engine_read_the_same_keys() {
+    let defs = crate::helper_tools(true);
+    let tool = defs.iter().find(|t| t["name"] == "export").expect("an export tool");
+    let schema = tool["inputSchema"]["properties"].as_object().expect("properties");
+    let advertised: std::collections::BTreeSet<&str> = schema.keys().map(String::as_str).collect();
+    // a value of the kind each key's own schema entry says it takes
+    let sample = |k: &str| -> Value {
+        let p = &schema[k];
+        if let Some(first) = p["enum"].get(0) {
+            return first.clone();
+        }
+        match p["type"].as_str() {
+            Some("integer") => json!(1),
+            Some("number") => json!(1.5),
+            Some("boolean") => json!(true),
+            Some("array") => json!([]),
+            Some("object") => json!({}),
+            _ => json!(format!("value of {k}")),
+        }
+    };
+    // what the tool hands `app.export` when it is given every advertised key (`id` is the photo it makes active)
+    let args: serde_json::Map<String, Value> = advertised.iter().map(|k| (k.to_string(), sample(k))).collect();
+    let mut b = Recorder(vec![]);
+    let r = call_tool(&mut b, "export", &Value::Object(args.clone()));
+    assert!(!r.is_error, "{r:?}");
+    let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"].as_object().expect("params").clone();
+    let forwarded: std::collections::BTreeSet<&str> = sent.keys().map(String::as_str).chain(["id"]).collect();
+    assert_eq!(forwarded, advertised, "the keys the tool hands on are the keys its schema offers (`id` goes to library.select)");
+    for (k, v) in &sent {
+        assert_eq!(v, &args[k], "{k} reaches app.export as it was given");
+    }
+    // what the engine reads: a key it does not know is refused by name as an unknown parameter
+    let engine_reads = |k: &str| {
+        // (only whether the key is refused as unknown is looked at, so the value need not be a good one)
+        let refused = lcc_engine::export::ExportOptions::from_params(&json!({ k: 1 })).err().map(|e| e.to_string());
+        !refused.is_some_and(|e| e.contains("unknown parameter"))
+    };
+    for k in advertised.iter().filter(|k| **k != "id") {
+        assert!(engine_reads(k), "the schema offers `{k}`, which the engine refuses as an unknown parameter");
+    }
+    assert!(!engine_reads("noSuchExportKey"), "the probe tells a key the engine does not read");
+    // every key the engine reads is offered by the tool, but the ones that only make sense inside the app
+    let engine_keys: std::collections::BTreeSet<&str> =
+        lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS).copied().collect();
+    let not_offered: Vec<&str> = engine_keys.difference(&advertised).copied().collect();
+    assert_eq!(not_offered, Vec::<&str>::new(), "the engine reads these, the tool does not offer them");
+    let unread: Vec<&str> = advertised.iter().copied().filter(|k| !engine_keys.contains(k)).collect();
+    assert_eq!(unread, Vec::<&str>::new(), "the tool offers these, the engine's lists do not hold them");
+}
+
+/// The documented size (long edge 3000) is in what the `export` tool sends, so a running app writes it too; a size of
+/// the call's or the preset's own is kept.
+#[test]
+fn the_export_tool_applies_its_default_size_on_every_backend() {
+    struct Presets(Vec<Value>);
+    impl Backend for Presets {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            match params["command"].as_str() {
+                Some("export.presets") => Ok(json!([{"name": "Sized", "params": {"longEdge": 0}}, {"name": "Unsized", "params": {"format": "png"}},
+                    {"name": "Raw", "params": {"format": "dng"}}])),
+                _ => {
+                    self.0.push(params["params"].clone());
+                    Ok(json!({}))
+                }
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "presets".into()
+        }
+    }
+    let sent = |args: Value| {
+        let mut b = Presets(vec![]);
+        let r = call_tool(&mut b, "export", &args);
+        assert!(!r.is_error, "{r:?}");
+        b.0.pop().expect("exported")
+    };
+    assert_eq!(sent(json!({"path": "a.png"}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": null}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": 0}))["longEdge"], 0);
+    for size in ["shortEdge", "width", "height", "megapixels", "percent", "resize"] {
+        let p = sent(json!({"path": "a.png", size: 5}));
+        assert!(p.get("longEdge").is_none(), "{size}: {p}");
+    }
+    assert!(sent(json!({"dir": "d", "preset": "sized"})).get("longEdge").is_none());
+    assert_eq!(sent(json!({"dir": "d", "preset": "Unsized"}))["longEdge"], 3000);
+    assert!(sent(json!({"dir": "d", "preset": "Nowhere"})).get("longEdge").is_none());
+    // a copy of the original, or a DNG, is not resized unless a size is asked for
+    for args in [
+        json!({"dir": "d", "format": "original"}),
+        json!({"dir": "d", "format": "dng"}),
+        json!({"path": "a.DNG"}),
+        json!({"dir": "d", "preset": "Raw"}),
+    ] {
+        assert!(sent(args.clone()).get("longEdge").is_none(), "{args}");
+    }
+    assert_eq!(sent(json!({"dir": "d", "preset": "Raw", "format": "jpeg"}))["longEdge"], 3000, "the call's format wins");
+    assert_eq!(sent(json!({"path": "a.dng", "format": "png"}))["longEdge"], 3000);
+    // a movie's path is a clip's: its size is the movie's, set under Video
+    for path in ["a.mp4", "a.MOV"] {
+        assert!(sent(json!({"path": path})).get("longEdge").is_none(), "{path}");
+    }
+}
+
+/// A window-less backend applies the default size itself (it knows which photos are clips), so the tool sends it none:
+/// a `longEdge` of the tool's would be a size the call named, and a clip would say it was written without it.
+#[test]
+fn the_export_tool_leaves_the_default_size_to_a_backend_with_no_window() {
+    struct NoWindow(Recorder);
+    impl Backend for NoWindow {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0.call(method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "no window".into()
+        }
+    }
+    let mut b = NoWindow(Recorder(vec![]));
+    let r = call_tool(&mut b, "export", &json!({"path": "a.png"}));
+    assert!(!r.is_error, "{r:?}");
+    let sent = &b.0.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"];
+    assert!(sent.get("longEdge").is_none(), "{sent}");
+}
+
+/// An app that writes screenshots of a set size and notes the render size asked of it.
+struct Sizes {
+    screen: (usize, usize),
+    asked: Vec<u64>,
+}
+
+impl Backend for Sizes {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let small = lcc_raster::Rgba8 { width: 1, height: 1, data: vec![[1, 2, 3, 255]] };
+        match method {
+            "ui.render" => {
+                self.asked.push(params["size"].as_u64().unwrap());
+                let png = crate::encode_image("png", &small, 92)?;
+                Ok(json!({"width": 1, "height": 1, "png": lcc_engine::base64::encode(&png)}))
+            }
+            "ui.screenshot" => {
+                let (width, height) = self.screen;
+                let img = lcc_raster::Rgba8 { width, height, data: vec![[1, 2, 3, 255]; width * height] };
+                crate::write_image(std::path::Path::new(params["path"].as_str().unwrap()), &img, 92)?;
+                Ok(json!({"width": width, "height": height}))
+            }
+            other => Err(format!("unexpected {other}")),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "sizes (test)".into()
+    }
+}
+
+/// `render_photo` and `render_preview` ask for 16..=4096 px, whatever they are asked.
+#[test]
+fn the_render_size_is_kept_between_16_and_4096() {
+    let mut b = Sizes { screen: (1, 1), asked: Vec::new() };
+    let cases = [(0, 16), (15, 16), (16, 16), (17, 17), (4095, 4095), (4096, 4096), (4097, 4096), (u64::MAX, 4096)];
+    for (asked, used) in cases {
+        for (tool, key) in [("render_photo", "size"), ("render_preview", "max_side")] {
+            let r = call_tool(&mut b, tool, &json!({"id": 1, key: asked}));
+            assert!(!r.is_error, "{r:?}");
+            assert_eq!(b.asked.pop(), Some(used), "{tool} {asked}");
+        }
+    }
+    assert!(!call_tool(&mut b, "render_photo", &json!({"id": 1})).is_error);
+    assert_eq!(b.asked.pop(), Some(1024), "the default");
+}
+
+/// `screenshot` shrinks to a `maxSize` of 64..=8192 px (default 1600).
+#[test]
+fn the_screenshot_size_is_kept_between_64_and_8192() {
+    let long_edge = |screen: usize, max: Option<u64>| {
+        let mut b = Sizes { screen: (screen, 2), asked: Vec::new() };
+        let args = max.map_or(json!({}), |m| json!({"maxSize": m}));
+        let r = call_tool(&mut b, "screenshot", &args);
+        assert!(!r.is_error, "{r:?}");
+        let info: Value = serde_json::from_str(r.content[1]["text"].as_str().unwrap()).unwrap();
+        info["width"].as_u64().unwrap()
+    };
+    for (max, width) in [(0, 64), (63, 64), (64, 64), (65, 65)] {
+        assert_eq!(long_edge(100, Some(max)), width, "{max}");
+    }
+    for (max, width) in [(8191, 8191), (8192, 8192), (8193, 8192), (u64::MAX, 8192)] {
+        assert_eq!(long_edge(8200, Some(max)), width, "{max}");
+    }
+    assert_eq!(long_edge(1700, None), 1600, "the default");
+}
+
+/// The window-less renderer draws 16..=16384 px on the long edge.
+#[test]
+fn the_headless_render_size_is_kept_between_16_and_16384() {
+    let dir = std::env::temp_dir().join(format!("lc-mcp-render-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // a strip wider than the upper bound, so that bound is what limits it
+    let wide = lcc_raster::Rgba8 { width: 16_400, height: 40, data: vec![[90, 90, 90, 255]; 16_400 * 40] };
+    crate::write_image(&dir.join("wide.png"), &wide, 92).unwrap();
+    let mut b = Headless::default();
+    let r = call_tool(&mut b, "import", &json!({"paths": [dir.join("wide.png").to_string_lossy()]}));
+    assert!(!r.is_error, "{r:?}");
+    for (size, width) in [(0, 16), (15, 16), (16, 16), (17, 17), (16_383, 16_383), (16_384, 16_384), (16_385, 16_384), (u64::MAX, 16_384)] {
+        assert_eq!(b.render(&json!({"size": size}), 1600).unwrap().width, width, "{size}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A quality outside 1..=100 encodes as the nearest of the two.
+#[test]
+fn the_encoding_quality_is_kept_between_1_and_100() {
+    let data = (0..64usize * 64).map(|i| [(i * 37) as u8, (i * 11) as u8, (i * 5) as u8, 255]).collect();
+    let img = lcc_raster::Rgba8 { width: 64, height: 64, data };
+    let jpeg = |q| crate::encode_image("jpg", &img, q).unwrap();
+    assert_eq!(jpeg(0), jpeg(1));
+    assert_ne!(jpeg(1), jpeg(2), "2 is inside the range");
+    assert_ne!(jpeg(99), jpeg(100), "99 is inside the range");
+    assert_eq!(jpeg(101), jpeg(100));
+    assert_eq!(jpeg(u8::MAX), jpeg(100));
+}
+
+/// The longest request line the app's control server reads.
+const APP_LINE_CAP: usize = 4 * 1024 * 1024;
+
+/// A stand-in for the app's control server, with its line limit: a longer line gets an error with
+/// no id and the connection is closed, as there. Answers `ok` otherwise and keeps each request.
+/// Ends when the client hangs up its first connection after `connections` of them.
+fn capped_app(connections: usize) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = Vec::new();
+                if (&mut reader).take(APP_LINE_CAP as u64 + 2).read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.strip_suffix(b"\n").unwrap_or(&line).len() > APP_LINE_CAP {
+                    let _ = writeln!(out, "{}", json!({"ok": false, "error": "request line longer than the limit; closing the connection"}));
+                    break;
+                }
+                let msg: Value = serde_json::from_slice(&line).unwrap();
+                writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {"imported": []}})).unwrap();
+                seen.push(msg);
+            }
+        }
+        seen
+    });
+    (addr, worker)
+}
+
+/// Photos with long names: `files` of them in one folder, about 200 bytes a path.
+fn long_named_photos(tag: &str, files: usize) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lc-mcp-long-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..files {
+        std::fs::write(dir.join(format!("{i:05}{}.jpg", "p".repeat(150))), b"x").unwrap();
+    }
+    dir
+}
+
+/// Over `--connect`, an `import` whose expanded file list would not fit on one request line sends
+/// the folders for the app to scan, instead of a line that makes the app drop the connection.
+#[test]
+fn a_large_folder_import_over_connect_sends_the_folder() {
+    let _serial = crate::serial_sockets_and_children();
+    let dir = long_named_photos("folder", 100);
+    let folder = dir.to_string_lossy().into_owned();
+    // the folder named many times over: 25,000 paths, well over 4 MiB, from 100 files on disk
+    let folders = vec![folder.clone(); 250];
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let r = call_tool(&mut remote, "import", &json!({"paths": folders, "mode": "add"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(r.structured.as_ref().unwrap()["files"], 25_000, "{r:?}");
+    drop(remote);
+    let seen = app.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    let sent = &seen[0]["params"]["params"];
+    assert_eq!(sent["paths"], json!(folders), "the folders, not their files");
+    assert_eq!(sent["mode"], "add");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Files named one by one that do not fit are refused before anything is sent, with what to do,
+/// and the connection stays good.
+#[test]
+fn an_import_of_too_many_named_files_over_connect_is_refused_unsent() {
+    let _serial = crate::serial_sockets_and_children();
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let files: Vec<String> = (0..25_000).map(|i| format!("/nowhere/{i:05}{}.jpg", "p".repeat(150))).collect();
+    let r = call_tool(&mut remote, "import", &json!({"paths": files}));
+    assert!(r.is_error, "{r:?}");
+    let why = r.content[0]["text"].as_str().unwrap();
+    assert!(why.contains("not sent") && why.contains("4 MiB"), "{why}");
+    let r = call_tool(&mut remote, "import", &json!({"paths": ["/nowhere/a.jpg"]}));
+    assert!(!r.is_error, "{r:?}");
+    drop(remote);
+    let seen = app.join().unwrap();
+    assert_eq!(seen.len(), 1, "only the small one arrived");
+}
+
+/// The request-line limit, at, below and above it: a longer request is never written.
+#[test]
+fn a_request_longer_than_the_apps_line_limit_is_not_sent() {
+    let _serial = crate::serial_sockets_and_children();
+    let (addr, app) = capped_app(1);
+    let mut remote = crate::Remote::lazy(&addr).with_token(None);
+    let mut id = 0;
+    for (length, sent) in [(APP_LINE_CAP - 1, true), (APP_LINE_CAP, true), (APP_LINE_CAP + 1, false), (16, true)] {
+        id += 1;
+        let bare = json!({"id": id, "method": "m", "params": {"pad": ""}}).to_string().len();
+        let result = remote.call("m", json!({"pad": "a".repeat(length.saturating_sub(bare))}));
+        assert_eq!(result.is_ok(), sent, "{length}: {result:?}");
+    }
+    drop(remote);
+    let lengths: Vec<usize> = app.join().unwrap().iter().map(|m| m.to_string().len()).collect();
+    assert_eq!(lengths.len(), 3);
+    assert_eq!(lengths[..2], [APP_LINE_CAP - 1, APP_LINE_CAP]);
 }

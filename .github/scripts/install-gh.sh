@@ -23,7 +23,16 @@ if [ "$ext" = tar.gz ]; then
   curl -fsSL "$url" | tar -xz -C "$dir"
 else
   curl -fsSL -o "$dir/gh.zip" "$url"
-  unzip -q -o "$dir/gh.zip" -d "$dir"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "$dir/gh.zip" -d "$dir"
+  elif command -v cygpath >/dev/null 2>&1; then
+    # Git Bash has no unzip (SNAPDRAGON, 26.52.0); Windows PowerShell 5.1 is on every Windows
+    powershell.exe -NoProfile -NonInteractive -Command \
+      "Expand-Archive -Force -LiteralPath '$(cygpath -w "$dir/gh.zip")' -DestinationPath '$(cygpath -w "$dir")'"
+  else
+    # macOS's tar is bsdtar, which reads zip
+    tar -xf "$dir/gh.zip" -C "$dir"
+  fi
 fi
 bin="$(dirname "$(find "$dir" -type f \( -name gh -o -name gh.exe \) -path '*bin*' | head -1)")"
 [ -x "$bin/gh" ] || [ -f "$bin/gh.exe" ] || { echo "::error::gh not found in $pkg"; exit 1; }

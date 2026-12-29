@@ -30,6 +30,7 @@ use lcc_segment::{
 };
 
 use super::{Input, Prompt, Tag};
+use crate::mask_coverage::MaskCoverageJob;
 use crate::media::RenderJob;
 
 /// Unload the model after this long without a request.
@@ -96,6 +97,8 @@ pub struct Job {
     pub key: u64,
     /// Renders the model input when the cache doesn't hold `key` (always for a detail pass).
     pub render: Option<RenderJob>,
+    /// [`Kind::Learn`] only: renders what its mask selects, over the frame of the model input.
+    pub coverage: Option<MaskCoverageJob>,
     /// The photo's file, when it is missing on disk (for a clearer error if rendering fails).
     pub missing: Option<String>,
     pub kind: Kind,
@@ -180,6 +183,25 @@ impl From<&str> for Failure {
 impl From<lcc_segment::Error> for Failure {
     fn from(e: lcc_segment::Error) -> Self {
         if matches!(e, lcc_segment::Error::Candle(_)) { Failure::Model(e.to_string()) } else { Failure::Other(e.to_string()) }
+    }
+}
+
+/// A model that didn't load: what to do about it, keeping whether another device may still run
+/// it ([`Failure::Model`]). Files that aren't there at all already say so.
+fn unloadable(e: lcc_segment::Error, name: &str, dir: &std::path::Path) -> Failure {
+    use lcc_segment::Error;
+    if matches!(e, Error::Missing(_) | Error::Sam2Missing(_)) {
+        return e.into();
+    }
+    let say = |why: String| {
+        format!(
+            "{name} couldn't be loaded ({why}). If the files are damaged, delete the model files in {} and download the model again in Settings ▸ AI Models, or copy fresh files there.",
+            dir.display()
+        )
+    };
+    match Failure::from(e) {
+        Failure::Model(why) => Failure::Model(say(why)),
+        Failure::Other(why) => Failure::Other(say(why)),
     }
 }
 
@@ -497,9 +519,10 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, place
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam3::load(dir)?,
-            Placement::Cpu => Sam3::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam3::load(dir),
+            Placement::Cpu => Sam3::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 3 model", dir))?;
         log::info!("SAM 3 loaded in {:?} ({})", t.elapsed(), if m.device().is_cpu() { "CPU" } else { "GPU" });
         state.model = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -553,9 +576,10 @@ fn sam2_model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, 
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam2::load(dir)?,
-            Placement::Cpu => Sam2::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam2::load(dir),
+            Placement::Cpu => Sam2::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 2.1 model", dir))?;
         log::info!("SAM 2.1 loaded in {:?}", t.elapsed());
         state.sam2 = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -569,7 +593,7 @@ fn owl_model(state: &mut State, shared: &Shared, dir: &std::path::Path) -> Resul
         (state.owl, state.owl_cache) = (None, None);
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
-        let m = Owl::load(dir)?;
+        let m = Owl::load(dir).map_err(|e| unloadable(e, "The OWLv2 object finder", dir))?;
         log::info!("OWLv2 loaded in {:?}", t.elapsed());
         state.owl = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -701,8 +725,8 @@ fn sam2_job(state: &mut State, shared: &Shared, job: &mut Job, placement: Placem
     let input = state.sam2_input.as_ref().ok_or("the photo is not available")?;
     match kind {
         Kind::Clicks(clicks) => Ok(Some(SegMask::from_logits(side, &m.segment_clicks(enc, &clicks)?.logits))),
-        Kind::Learn { mask } => {
-            let alpha = mask_alpha(&mask, input, 128);
+        Kind::Learn { .. } => {
+            let alpha = job.coverage.take().ok_or("the photo is not available")?.run_for_edits().alpha?;
             let (emb, es, dim) = enc.embedding()?;
             let (aw, ah) = (alpha.width.max(1), alpha.height.max(1));
             let at = |u: f32, v: f32| {
@@ -803,36 +827,6 @@ fn faces_job(
         })
         .collect();
     Ok(serde_json::Value::Array(out))
-}
-
-/// The alpha of `mask` over the model input, on a grid of about `edge` cells on the long side
-/// (the mask's coordinates are the uncropped photo's, which the input is).
-pub(crate) fn mask_alpha(mask: &lcc_develop::Mask, input: &Input, edge: usize) -> lcc_raster::Plane {
-    let (w, h) = (input.w.max(1), input.h.max(1));
-    let s = edge.max(8) as f64 / w.max(h) as f64;
-    let (gw, gh) = (((w as f64 * s).round() as usize).max(1), ((h as f64 * s).round() as usize).max(1));
-    let lin = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    let px = |x: usize, y: usize| -> [f32; 3] {
-        let (sx, sy) = ((x * w / gw).min(w - 1), (y * h / gh).min(h - 1));
-        let i = (sy * w + sx) * 3;
-        match input.rgb.get(i..i + 3) {
-            Some([r, g, b]) => [lin(*r), lin(*g), lin(*b)],
-            _ => [0.0; 3],
-        }
-    };
-    let img = lcc_raster::Rgb32f::from_fn(gw, gh, px);
-    let log_l = lcc_raster::Plane::from_fn(gw, gh, |x, y| {
-        let p = img.data.get(y * gw + x).copied().unwrap_or_default();
-        (0.2627 * p[0] + 0.678 * p[1] + 0.0593 * p[2]).max(1e-6).log2()
-    });
-    let frame = lcc_pipeline::geometry::Frame::new(gw, gh, &lcc_develop::DevelopSettings::default(), false);
-    let mut m = mask.clone();
-    m.visible = true;
-    m.adjust.amount = 100.0;
-    lcc_pipeline::masks::evaluate_one(&m, &frame, gw, gh, &img, &log_l, 0.0, None)
 }
 
 fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str) -> Result<Option<SegMask>, String> {
@@ -966,6 +960,32 @@ fn silhouettes(state: &mut State, shared: &Shared, dir: &std::path::Path, placem
     }
 }
 
+/// The clicks that pick out person `k` among faces at `centres` (`(x, y, height)`, normalized): up to
+/// three positive ones on their face, chest and middle (below the frame: left out), then a negative
+/// one on each other face. A photo with more other faces than the model takes clicks gets
+/// negatives only for the nearest ones (the people most likely to be mistaken for this one); the
+/// positives are always all kept, so the list never exceeds [`super::MAX_CLICKS`].
+fn person_clicks(centres: &[(f32, f32, f32)], k: usize) -> Vec<lcc_segment::Click> {
+    let Some(&(cx, cy, fh)) = centres.get(k) else { return Vec::new() };
+    let mut clicks: Vec<lcc_segment::Click> =
+        [0.0, 1.6, 3.2].iter().map(|d| cy + d * fh).filter(|y| *y < 0.98).map(|y| lcc_segment::Click { x: cx, y, positive: true }).collect();
+    let room = super::MAX_CLICKS.saturating_sub(clicks.len());
+    let mut others: Vec<(usize, f32)> =
+        centres.iter().enumerate().filter(|(j, _)| *j != k).map(|(j, &(ox, oy, _))| (j, (ox - cx).powi(2) + (oy - cy).powi(2))).collect();
+    if others.len() > room {
+        others.sort_by(|a, b| a.1.total_cmp(&b.1));
+        others.truncate(room);
+        // back in photo order: the same clicks in the same order as when nothing had to be left out
+        others.sort_by_key(|o| o.0);
+    }
+    for (j, _) in others {
+        if let Some(&(ox, oy, _)) = centres.get(j) {
+            clicks.push(lcc_segment::Click { x: ox, y: oy, positive: false });
+        }
+    }
+    clicks
+}
+
 /// Everyone's silhouette on an 8-bit RGB picture `w × h` with SAM 2.1 `m`: for each face, clicks
 /// on it and down its body, the other faces left out. People masks and Retouch share it, so one
 /// person of several is the same pixels in both.
@@ -977,26 +997,19 @@ pub(crate) fn person_silhouettes(
     faces: &[lcc_segment::people::Face],
 ) -> Result<lcc_segment::people::Instances, lcc_segment::Error> {
     let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
-    let centre = |f: &lcc_segment::people::Face| {
-        let d = &f.detection;
-        (((d.x0 + d.x1) / 2.0 / wf).clamp(0.0, 1.0), ((d.y0 + d.y1) / 2.0 / hf).clamp(0.0, 1.0), ((d.y1 - d.y0) / hf).max(0.0))
-    };
+    let centres: Vec<(f32, f32, f32)> = faces
+        .iter()
+        .map(|f| {
+            let d = &f.detection;
+            (((d.x0 + d.x1) / 2.0 / wf).clamp(0.0, 1.0), ((d.y0 + d.y1) / 2.0 / hf).clamp(0.0, 1.0), ((d.y1 - d.y0) / hf).max(0.0))
+        })
+        .collect();
     let enc = m.encode(rgb, w, h)?;
     let mut people = Vec::with_capacity(faces.len());
     let mut seeds = Vec::with_capacity(faces.len());
-    for (k, f) in faces.iter().enumerate() {
-        let (cx, cy, fh) = centre(f);
+    for (k, &(cx, cy, _)) in centres.iter().enumerate() {
         seeds.push([cx, cy]);
-        // their face, chest and middle (below the frame: left out); the others' faces out
-        let mut clicks: Vec<lcc_segment::Click> =
-            [0.0, 1.6, 3.2].iter().map(|d| cy + d * fh).filter(|y| *y < 0.98).map(|y| lcc_segment::Click { x: cx, y, positive: true }).collect();
-        for (j, o) in faces.iter().enumerate() {
-            if j != k {
-                let (ox, oy, _) = centre(o);
-                clicks.push(lcc_segment::Click { x: ox, y: oy, positive: false });
-            }
-        }
-        people.push(m.segment_clicks_with(&enc, &clicks, false)?.logits);
+        people.push(m.segment_clicks_with(&enc, &person_clicks(&centres, k), false)?.logits);
     }
     Ok(lcc_segment::people::Instances::new(lcc_segment::SAM2_MASK_SIDE, people, &seeds))
 }
@@ -1087,11 +1100,37 @@ mod tests {
     fn job(tag: Tag, reply: &mpsc::Sender<Outcome>) -> Job {
         // an empty folder: loading fails with an error (no model files)
         let dir = std::env::temp_dir().join(format!("lc-sam3-worker-none-{}", std::process::id()));
-        Job { dir, detector: None, key: 1, render: None, missing: None, kind: Kind::Prepare, tag, reply: reply.clone(), cancel: None, low: false }
+        Job {
+            dir,
+            detector: None,
+            key: 1,
+            render: None,
+            coverage: None,
+            missing: None,
+            kind: Kind::Prepare,
+            tag,
+            reply: reply.clone(),
+            cancel: None,
+            low: false,
+        }
     }
 
     /// OneSlips 9bb601286 (test notes 2026-10-25 note 6): a request the user makes is taken before the background work
     /// queued ahead of it (finishing an import), which goes on after it.
+    #[test]
+    fn a_model_that_does_not_load_says_how_to_fix_it() {
+        let dir = std::path::Path::new("/models/sam2");
+        let damaged = unloadable(lcc_segment::Error::Sam2("tensor x has the wrong shape".into()), "The SAM 2.1 model", dir);
+        assert!(matches!(damaged, Failure::Other(_)));
+        let text = damaged.message();
+        for part in ["The SAM 2.1 model", "wrong shape", "/models/sam2", "download the model again"] {
+            assert!(text.contains(part), "{part:?} is missing from {text}");
+        }
+        // files that aren't there keep their own message
+        let missing = unloadable(lcc_segment::Error::Sam2Missing(dir.to_path_buf()), "The SAM 2.1 model", dir);
+        assert!(!missing.message().contains("delete"));
+    }
+
     #[test]
     fn the_users_requests_go_before_background_work() {
         let shared = Shared::default();
@@ -1114,6 +1153,41 @@ mod tests {
         assert_eq!(order, [true, false, false, false], "the user's first, then the background's");
         assert_eq!(shared.low_pending.load(Ordering::SeqCst), 0);
         assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
+    }
+
+    /// Review 6ce2 D04: one negative per other face overran the model's click cap with 63+ faces.
+    #[test]
+    fn a_crowd_never_sends_more_clicks_than_the_model_takes() {
+        use super::super::MAX_CLICKS;
+        // a 10 x 8 grid of faces: 80 of them (the first positives of the one in the corner are all inside the frame)
+        let centres: Vec<(f32, f32, f32)> = (0..80).map(|i| (0.05 + 0.09 * (i % 10) as f32, 0.03 + 0.04 * (i / 10) as f32, 0.02)).collect();
+        for k in [0, 37, 79] {
+            let clicks = person_clicks(&centres, k);
+            assert_eq!(clicks.len(), MAX_CLICKS, "face {k}: as many as fit");
+            let positives = clicks.iter().filter(|c| c.positive).count();
+            assert_eq!(positives, 3, "face {k}: every positive click is kept");
+            let (cx, cy, _) = centres[k];
+            let farthest_kept = clicks.iter().filter(|c| !c.positive).map(|c| (c.x - cx).powi(2) + (c.y - cy).powi(2)).fold(0.0f32, f32::max);
+            let nearest_dropped = centres
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != k && !clicks.iter().any(|c| !c.positive && c.x == o.0 && c.y == o.1))
+                .map(|(_, o)| (o.0 - cx).powi(2) + (o.1 - cy).powi(2))
+                .fold(f32::INFINITY, f32::min);
+            assert!(farthest_kept <= nearest_dropped, "face {k}: the negatives are the nearest faces");
+        }
+        // 63 and 64 faces: the boundary where the old code first went over (3 positives + 62 others = 65)
+        for n in [MAX_CLICKS - 3, MAX_CLICKS - 2, MAX_CLICKS - 1, MAX_CLICKS, MAX_CLICKS + 1] {
+            let centres = &centres[..n];
+            let clicks = person_clicks(centres, 0);
+            assert!(clicks.len() <= MAX_CLICKS, "{n} faces: {} clicks", clicks.len());
+            assert_eq!(clicks.iter().filter(|c| !c.positive).count(), (n - 1).min(MAX_CLICKS - 3), "{n} faces");
+        }
+        // a few faces: a negative on each of the others, in photo order
+        let few = person_clicks(&centres[..4], 2);
+        let negatives: Vec<(f32, f32)> = few.iter().filter(|c| !c.positive).map(|c| (c.x, c.y)).collect();
+        assert_eq!(negatives, [(centres[0].0, centres[0].1), (centres[1].0, centres[1].1), (centres[3].0, centres[3].1)]);
+        assert!(person_clicks(&centres, 80).is_empty(), "no such face");
     }
 
     #[test]

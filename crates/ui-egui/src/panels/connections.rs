@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -67,7 +68,7 @@ pub struct ImmichUi {
     thumbs: HashMap<String, Thumb>,
     thumb_rx: Option<Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>>,
     fetch_tried: HashSet<u64>,
-    last_pump: f64,
+    pub(crate) last_pump: f64,
     last: Value,
     awaiting_connect: bool,
     passphrase: String,
@@ -172,13 +173,13 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     let Some(mut ask) = RESAVE.with_borrow(|q| q.first().cloned()) else { return };
-    let (mut go, mut open) = (false, !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx));
+    let (mut go, mut open) =
+        (false, !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("immich-resave")));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
-        .id(egui::Id::new("immich-resave"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("immich-resave"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Edited Version Saved Again"), Some("immich-resave:close")) {
                 open = false;
@@ -357,6 +358,10 @@ fn confirm_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &s
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     versions_ui(app, ctx);
     answers_ui(app, ctx);
+    // (the link work acts on the catalog by itself: not while the launch open is still reading it; the two dialogs above are answers)
+    if !app.catalog_ready() {
+        return;
+    }
     let now = ctx.input(|i| i.time);
     if now - app.immich.last_pump < 0.2 {
         return;
@@ -465,9 +470,10 @@ pub fn metadata_rows(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::Photo
     }
 }
 
+/// A page on an Immich server: its `http://` address opens too when it is a connected account's.
 fn open_url(app: &mut LccApp, url: &str) {
-    if let Some(f) = app.services.open_url.as_mut()
-        && let Err(e) = f(url)
+    if app.services.open_url.is_some()
+        && let Err(e) = crate::links::open_server_page(app, url)
     {
         log::warn!("open {url}: {e}");
     }
@@ -508,7 +514,10 @@ fn start_test(app: &mut LccApp, connect: bool) {
     let params = json!({"url": app.immich.url, "apiKey": app.immich.key, "pinned": app.immich.pinned});
     app.immich.pending = Some((connect, slot));
     app.immich.result = None;
+    let row =
+        app.session.activity.start("immich", "Testing the Immich connection", lcc_engine::activity::Cancel::Drop("a probe that stores nothing"));
     std::thread::spawn(move || {
+        let _row = row;
         let mut s = lcc_engine::Session::new();
         let v = s.execute("immich.test", &params).unwrap_or_else(|e| json!({"ok": false, "error": {"kind": "badParams", "message": e.to_string()}}));
         *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(v);
@@ -551,7 +560,11 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 
     super::settings::heading(ui, t, "Add Immich server");
     row(ui, t, "Server URL", |ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut app.immich.url).hint_text("https://photos.example.org").desired_width(300.0));
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut app.immich.url)
+                .hint_text("https://photos.example.org")
+                .desired_width(super::settings::combo_w(ui, 300.0)),
+        );
         crate::access::label(&r, "Server URL");
         register(ui.ctx(), "field:immichUrl", r.rect);
     });
@@ -563,7 +576,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
     }
     row(ui, t, "API key", |ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut app.immich.key).password(true).desired_width(300.0));
+        let r = ui.add(egui::TextEdit::singleline(&mut app.immich.key).password(true).desired_width(super::settings::combo_w(ui, 300.0)));
         crate::access::label(&r, "API key");
         register(ui.ctx(), "field:immichKey", r.rect);
     });
@@ -603,6 +616,37 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(r) = app.immich.result.clone() {
         result_box(app, ui, t, &r);
     }
+    external_control(app, ui, t);
+}
+
+/// Settings ▸ Connections ▸ External Control: the control port other programs find through its token file
+/// ([`crate::control_channel`]). Its text says who can use it; the status says which port is open.
+fn external_control(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    if app.services.control_listener.is_none() {
+        return;
+    }
+    super::settings::heading_help(ui, t, "External Control", "externalControl");
+    let by_command_line = app.control.by_command_line;
+    ui.add_enabled_ui(by_command_line.is_none(), |ui| {
+        super::settings::check(ui, "settings.externalControl", &mut app.ui.settings.external_control, "Allow other apps to take control");
+        row(ui, t, "Port", |ui| {
+            let r = ui.add(egui::DragValue::new(&mut app.ui.settings.external_control_port).range(1024..=65535).speed(0.0));
+            crate::access::label(&r, "Port");
+            register(ui.ctx(), "field:externalControlPort", r.rect);
+        });
+    });
+    let status = if let Some(port) = by_command_line {
+        crate::i18n::tr_format!("The control port was set on the command line ({port}); this setting is not used.", port = port)
+    } else if let Some(port) = app.control.listening {
+        crate::i18n::tr_format!("Listening on 127.0.0.1:{port}", port = port)
+    } else if let Some(e) = app.control.error.clone() {
+        crate::i18n::tr_format!("Could not open the control port: {e}", e = e)
+    } else {
+        crate::i18n::tr("Not listening").to_string()
+    };
+    let l = ui.label(RichText::new(status).size(11.0).color(t.text_dim));
+    register(ui.ctx(), "label:externalControlStatus", l.rect);
+    super::settings::hint(ui, t, "Any other program running as your user can control the app.");
 }
 
 fn cred_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
@@ -620,6 +664,17 @@ fn key_storage(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let system_ok = st.field("system").field("state") == "ok";
     let pref = st.field("preference").as_str().unwrap_or("system").to_string();
     row(ui, t, "Keep keys in", |ui| {
+        if crate::look::active(ui.ctx()) {
+            // the new look: joined keys (`button:credStore-System`, `button:credStore-File`)
+            let chosen = if pref == "file" { 1 } else { 0 };
+            let items = [("System Keychain", "System"), ("Encrypted File", "File")];
+            if let Some(i) = crate::widgets::segmented(ui, "credStore", &items, Some(chosen), 2).filter(|i| *i != chosen) {
+                let store = if i == 0 { "system" } else { "file" };
+                let _ = app.session.execute("credentials.useStore", &json!({"store": store}));
+                app.immich.cred = Value::Null;
+            }
+            return;
+        }
         ui.spacing_mut().item_spacing.x = 4.0;
         let sys = text_button(ui, "credStoreSystem", crate::i18n::tr("System Keychain"), pref == "system");
         if sys.clicked() {
@@ -676,25 +731,31 @@ fn key_storage(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 pub(crate) fn unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     let exists = st.field("file").field("exists") == true;
     let frame = egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.caution.gamma_multiply(0.5))).corner_radius(6.0).inner_margin(8);
+    let dense = crate::look::dense(ui).map(|s| s.text.body);
     let r = frame.show(ui, |ui| {
+        // (the new look: the card's whole width, in the body text size)
+        if dense.is_some() {
+            ui.set_width(ui.available_width());
+        }
         let title = if exists { "Unlock the key file" } else { "Create an encrypted key file" };
-        ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.5)).color(t.text));
+        ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(dense.unwrap_or(12.5))).color(t.text));
         let hint = if exists {
             "Your Immich keys are in a file encrypted with your passphrase. It is asked once per session."
         } else {
             "Choose a passphrase (at least 8 characters). Keys you add are encrypted with it; you give it once per session. It can't be recovered."
         };
-        ui.label(RichText::new(crate::i18n::tr(hint)).size(11.5).color(t.text_label));
+        ui.label(RichText::new(crate::i18n::tr(hint)).size(dense.unwrap_or(11.5)).color(t.text_label));
         let mut submit = false;
         row(ui, t, "Passphrase", |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut app.immich.passphrase).password(true).desired_width(240.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut app.immich.passphrase).password(true).desired_width(super::settings::combo_w(ui, 240.0)));
             crate::access::label(&r, "Passphrase");
             register(ui.ctx(), "field:credPassphrase", r.rect);
             submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         });
         if !exists {
             row(ui, t, "Repeat", |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut app.immich.passphrase2).password(true).desired_width(240.0));
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut app.immich.passphrase2).password(true).desired_width(super::settings::combo_w(ui, 240.0)));
                 crate::access::label(&r, "Repeat");
                 register(ui.ctx(), "field:credPassphrase2", r.rect);
                 submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -763,6 +824,16 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
             ui.label(RichText::new(crate::i18n::tr("The server uses a certificate no authority vouches for (common for home servers). Trust it only if this SHA-256 fingerprint matches your server's certificate:")).size(11.5).color(t.text_label));
             let f = ui.label(RichText::new(fp).monospace().size(11.0).color(t.text));
             register(ui.ctx(), "label:immichFingerprint", f.rect);
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:immichTrustCancel", true), ("Trust This Certificate", "button:immichTrust", true)]) {
+                    Some(0) => app.immich.result = None,
+                    Some(_) => {
+                        app.immich.pinned = Some(fp.to_string());
+                        start_test(app, false);
+                    }
+                    None => {}
+                }
+            } else {
             ui.horizontal(|ui| {
                 if text_button(ui, "immichTrust", crate::i18n::tr("Trust This Certificate"), false).clicked() {
                     app.immich.pinned = Some(fp.to_string());
@@ -772,6 +843,7 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
                     app.immich.result = None;
                 }
             });
+            }
         });
     } else if e["retryable"] == true && text_button(ui, "immichRetry", crate::i18n::tr("Retry"), false).clicked() {
         start_test(app, false);
@@ -1145,12 +1217,19 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
         );
         let field = crate::text_field::TextField::singleline("field:immichUnlockSecret", &mut app.immich.unlock_secret)
             .password(true)
-            .width(240.0)
+            .width(super::settings::combo_w(ui, 240.0))
             .label(crate::i18n::tr("PIN or password"))
             .hint(crate::i18n::tr("PIN or password"));
         let fr = field.show(ui);
         submit |= fr.ending == Some(crate::text_field::Ending::Return);
         close |= fr.ending == Some(crate::text_field::Ending::Escape);
+        if crate::look::dense(ui).is_some() {
+            match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:immichUnlockCancel", true), ("Unlock", "button:immichUnlockGo", true)]) {
+                Some(0) => close = true,
+                Some(_) => go = true,
+                None => {}
+            }
+        } else {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             go = crate::button::Button::new("Unlock")
@@ -1162,6 +1241,7 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
                 close = true;
             }
         });
+        }
         if let Some(e) = &app.immich.unlock_error {
             let l = ui.label(RichText::new(e).size(11.5).color(t.caution));
             register(ui.ctx(), format!("label:immichUnlockError-{i}"), l.rect);
@@ -1225,10 +1305,10 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
     let mut remove = None;
     for (n, (c, l)) in rows.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(c).hint_text("/mnt/photos").desired_width(170.0));
+            let r = ui.add(egui::TextEdit::singleline(c).hint_text("/mnt/photos").desired_width(super::settings::combo_w(ui, 170.0)));
             crate::access::label(&r, "Immich path");
             ui.label("↔");
-            let r = ui.add(egui::TextEdit::singleline(l).hint_text("/home/me/Photos").desired_width(220.0));
+            let r = ui.add(egui::TextEdit::singleline(l).hint_text("/home/me/Photos").desired_width(super::settings::combo_w(ui, 220.0)));
             crate::access::label(&r, "Local path");
             if text_button(ui, &format!("immichMapRemove-{n}"), "×", false).clicked() {
                 remove = Some(n);
@@ -1351,7 +1431,13 @@ fn list(app: &mut LccApp) {
     let catalog_sums: HashSet<String> = app.session.catalog.photos().filter_map(|p| p.sha1.clone()).collect();
     let linked: HashSet<String> =
         app.session.catalog.remote_links().iter().filter(|r| r.account_id == account).map(|r| r.remote_id.clone()).collect();
+    let row = app.session.activity.start(
+        "immich",
+        "Listing Immich photos",
+        lcc_engine::activity::Cancel::Drop("a read of the server's list; nothing is stored"),
+    );
     std::thread::spawn(move || {
+        let _row = row;
         let v = match client {
             Err(e) => json!({"ok": false, "error": {"message": e.to_string()}}),
             Ok((_, c)) => browse(&c, &params, &catalog_sums, &linked),
@@ -1415,7 +1501,13 @@ fn load_thumbs(app: &mut LccApp, ids: Vec<String>) {
     for i in &ids {
         app.immich.thumbs.insert(i.clone(), Thumb::Loading);
     }
+    let row = app.session.activity.start(
+        "immich",
+        "Loading Immich thumbnails",
+        lcc_engine::activity::Cancel::Drop("thumbnails shown on screen; nothing is stored"),
+    );
     std::thread::spawn(move || {
+        let _row = row;
         for id in ids {
             let img = client.thumbnail(&id, "thumbnail").ok().and_then(|b| {
                 let d = lcc_codecs::decode(&b, lcc_codecs::DecodeOptions { max_size: Some((256, 256)), ..Default::default() }).ok()?;
@@ -1615,7 +1707,7 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
         if !app.immich.link_only {
             ui.add_space(8.0);
             ui.label(RichText::new(crate::i18n::tr("Destination")).color(t.text_label));
-            let r = ui.add(egui::TextEdit::singleline(&mut app.immich.destination).desired_width(280.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut app.immich.destination).desired_width(super::settings::combo_w(ui, 280.0)));
             register(ui.ctx(), "field:immichDestination", r.rect);
             crate::access::label(&r, "Destination");
         }
@@ -1952,7 +2044,11 @@ pub fn smart_search_box(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let busy = app.immich.smart_pending.is_some();
-    let r = ui.add(egui::TextEdit::singleline(&mut app.immich.smart_query).hint_text(crate::i18n::tr("Immich smart search")).desired_width(170.0));
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut app.immich.smart_query)
+            .hint_text(crate::i18n::tr("Immich smart search"))
+            .desired_width(super::settings::combo_w(ui, 170.0)),
+    );
     crate::access::label(&r, "Immich smart search");
     register(ui.ctx(), "field:immichSmartSearch", r.rect);
     if busy {
@@ -1977,7 +2073,9 @@ pub fn smart_search_box(app: &mut LccApp, ui: &mut egui::Ui) {
         };
         let slot: Slot<Result<Vec<String>, String>> = Arc::new(Mutex::new(None));
         let out = slot.clone();
+        let row = app.session.activity.start("immich", "Searching Immich", lcc_engine::activity::Cancel::Drop("a search whose answer is only shown"));
         std::thread::spawn(move || {
+            let _row = row;
             let q = lcc_immich::types::SmartSearch { query: q, size: Some(250), kind: Some("IMAGE".into()), ..Default::default() };
             let r = client.smart_search(&q).map(|p| p.items.into_iter().map(|a| a.id).collect()).map_err(|e| e.to_string());
             *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);

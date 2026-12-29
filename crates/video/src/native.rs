@@ -183,9 +183,7 @@ impl Reader {
 
     fn finish(&self, p: Pic, max_side: Option<u32>) -> Result<Frame, VideoError> {
         let mut f = p.frame;
-        if f.width == 0 || f.height == 0 || !decode::complete(&f) {
-            return Err(VideoError::Decode("decoder returned an incomplete picture".into()));
-        }
+        decode::require_complete(&f)?;
         let info = &self.clip.info;
         let mut par = (info.par_num.max(1), info.par_den.max(1));
         let rot = info.rotation;
@@ -204,8 +202,10 @@ impl Reader {
             decode::deinterlace(&mut f, top_first);
         }
         let mut image = colour::to_rgb(&f, n);
-        if par.0 != par.1 {
-            let (tw, th) = fit(dw, dh, max_side);
+        // the box decimation is whole-number and never goes below `max_side`; scale the rest of the
+        // way (and apply the pixel aspect) to the size the caller asked for
+        let (tw, th) = fit(dw, dh, max_side);
+        if (image.width, image.height) != (tw as usize, th as usize) {
             image = lcc_raster::resample::resize(&image, tw as usize, th as usize, lcc_raster::resample::Filter::Bilinear);
         }
         let time = self.clip.table.seconds(p.pts.saturating_sub(self.origin()));
@@ -222,5 +222,29 @@ fn fit(w: u32, h: u32, max_side: Option<u32>) -> (u32, u32) {
             (((f64::from(w) * s).round() as u32).max(1), ((f64::from(h) * s).round() as u32).max(1))
         }
         _ => (w.max(1), h.max(1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `guarded` is the basis of the crate's "never panic" claim: a panic inside a FilmCraft call
+    /// is an `Internal` error naming the call and the panic, whatever the payload type.
+    #[test]
+    fn a_panicking_call_becomes_an_internal_error() {
+        let r: Result<u8, VideoError> = guarded("decode", || panic!("plane index 7 out of range"));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "decode: plane index 7 out of range"), "{r:?}");
+        // a formatted panic carries a String payload, not a &str
+        let n = 9;
+        let r: Result<u8, VideoError> = guarded("audio", || panic!("bad block {n}"));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "audio: bad block 9"), "{r:?}");
+        // a payload of neither type still gives an error, without a message
+        let r: Result<u8, VideoError> = guarded("demux", || std::panic::panic_any(7u32));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "demux: "), "{r:?}");
+        // results pass through untouched
+        assert_eq!(guarded("x", || Ok(5u8)).ok(), Some(5));
+        let r: Result<u8, VideoError> = guarded("x", || Err(VideoError::Decode("bad".into())));
+        assert!(matches!(r, Err(VideoError::Decode(m)) if m == "bad"));
     }
 }

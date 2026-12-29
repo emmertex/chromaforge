@@ -8,7 +8,7 @@ use crate::blend::BlendMode;
 use crate::compression::Compression;
 use crate::error::{PsdError, Result};
 use crate::file::{GlobalLayerMask, LayerInfoPlacement, PsdFile};
-use crate::header::{ColorMode, Header, Version};
+use crate::header::{ColorMode, Header, PSD_MAX_SIDE, Version};
 use crate::image_data::ImageData;
 use crate::io::encode_legacy_name;
 use crate::layer::{BlendingRanges, ChannelData, LayerFlags, LayerInfo, LayerMask, LayerRecord, MaskData, Rect};
@@ -46,11 +46,8 @@ impl PixelData {
     }
     /// Samples per pixel including alpha.
     fn spp(&self) -> usize {
-        match self.mode_depth().0 {
-            ColorMode::Rgb => 4,
-            ColorMode::Grayscale => 2,
-            _ => 5,
-        }
+        // every mode of a PixelData has a fixed number of colour channels
+        usize::from(self.mode_depth().0.color_channels().unwrap_or(4)) + 1
     }
     fn len(&self) -> usize {
         match self {
@@ -220,6 +217,9 @@ pub struct PsdBuilder {
     open_groups: Vec<GroupSpec>,
     composite: Option<PixelData>,
     resources: Vec<ImageResource>,
+    large_if_needed: bool,
+    /// Most bytes a version 1 layer and mask section can hold (lowered by tests).
+    section_limit: u64,
 }
 
 impl PsdBuilder {
@@ -236,6 +236,8 @@ impl PsdBuilder {
             open_groups: Vec::new(),
             composite: None,
             resources: Vec::new(),
+            large_if_needed: false,
+            section_limit: u64::from(u32::MAX),
         }
     }
     /// Sets the color mode (RGB, Grayscale or CMYK).
@@ -251,6 +253,13 @@ impl PsdBuilder {
     /// Sets PSD or PSB.
     pub fn version(mut self, v: Version) -> Self {
         self.version = v;
+        self
+    }
+    /// Writes a PSB instead of a PSD when version 1 cannot hold the document: a side of the
+    /// canvas, a layer or a mask over [`PSD_MAX_SIDE`], or layer data over the 4 GiB its
+    /// section length can count. Name the file after the built header's version.
+    pub fn large_document_if_needed(mut self) -> Self {
+        self.large_if_needed = true;
         self
     }
     /// Sets the compression used for all channels and the merged image.
@@ -291,7 +300,9 @@ impl PsdBuilder {
         Ok(self)
     }
     /// Supplies the merged composite (straight samples, same format as layers, full canvas).
-    /// Transparent RGB is stored against white, quantized at the document depth. Gray and CMYK
+    /// Partly transparent RGB is stored against white, quantized at the document depth; a fully
+    /// transparent pixel keeps its colour, so give it white for a reader that ignores alpha to
+    /// show white, as Photoshop's files do. Gray and CMYK
     /// composites with alpha are stored straight (not matted against white as Photoshop would):
     /// a test that reads them as a Photoshop merged image has to allow for that.
     pub fn composite(&mut self, pixels: PixelData) -> &mut Self {
@@ -300,11 +311,10 @@ impl PsdBuilder {
     }
 
     fn color_channels(&self) -> Result<usize> {
-        match self.color_mode {
-            ColorMode::Rgb => Ok(3),
-            ColorMode::Grayscale => Ok(1),
-            ColorMode::Cmyk => Ok(4),
-            m => Err(PsdError::Unsupported(format!("builder color mode {m:?}"))),
+        let supported = matches!(self.color_mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk);
+        match self.color_mode.color_channels().filter(|_| supported) {
+            Some(n) => Ok(usize::from(n)),
+            None => Err(PsdError::Unsupported(format!("builder color mode {:?}", self.color_mode))),
         }
     }
 
@@ -312,41 +322,49 @@ impl PsdBuilder {
         if p.mode_depth() != (self.color_mode, self.depth) {
             return Err(PsdError::invalid(format!("pixel format {:?} does not match document {:?}/{}", p.mode_depth(), self.color_mode, self.depth)));
         }
-        if p.len() != n * p.spp() {
-            return Err(PsdError::invalid(format!("pixel buffer has {} samples, expected {}", p.len(), n * p.spp())));
+        let samples = n.checked_mul(p.spp()).ok_or(PsdError::LimitExceeded("pixel buffer size overflow"))?;
+        if p.len() != samples {
+            return Err(PsdError::invalid(format!("pixel buffer has {} samples, expected {samples}", p.len())));
         }
         Ok(())
     }
 
-    fn channel(&self, id: i16, plane: &[u8], w: usize, h: usize) -> Result<ChannelData> {
-        ChannelData::encode(id, self.compression, plane, w, h, self.depth, self.version)
+    fn channel(&self, id: i16, plane: &[u8], w: usize, h: usize, version: Version) -> Result<ChannelData> {
+        ChannelData::encode(id, self.compression, plane, w, h, self.depth, version)
     }
 
-    fn empty_channels(&self, cc: usize) -> Result<Vec<ChannelData>> {
-        let mut v = vec![self.channel(-1, &[], 0, 0)?];
+    fn empty_channels(&self, cc: usize, version: Version) -> Result<Vec<ChannelData>> {
+        let mut v = vec![self.channel(-1, &[], 0, 0, version)?];
         for c in 0..cc {
-            v.push(self.channel(c as i16, &[], 0, 0)?);
+            v.push(self.channel(c as i16, &[], 0, 0, version)?);
         }
         Ok(v)
     }
 
-    fn layer_record(&self, spec: &LayerSpec, cc: usize, id: u32) -> Result<LayerRecord> {
-        let (w, h) = (spec.width as usize, spec.height as usize);
-        let n = w * h;
+    fn layer_record(&self, spec: &LayerSpec, cc: usize, id: u32, version: Version) -> Result<LayerRecord> {
+        if spec.extra_blocks.iter().any(TaggedBlock::is_foreign_order) {
+            return Err(PsdError::invalid(format!("layer {:?}: a little-endian block cannot go into a PSD", spec.name)));
+        }
+        let rect = Rect::from_xywh(spec.left, spec.top, spec.width, spec.height);
+        if rect.width() != i64::from(spec.width) || rect.height() != i64::from(spec.height) {
+            return Err(PsdError::LimitExceeded("layer rectangle does not fit in 32-bit coordinates"));
+        }
+        let (w, h) = rect.size()?;
+        let n = w.checked_mul(h).ok_or(PsdError::LimitExceeded("layer size overflow"))?;
         self.check_pixels(&spec.pixels, n)?;
-        let mut channels = vec![self.channel(-1, &spec.pixels.plane(cc, n), w, h)?];
+        let mut channels = vec![self.channel(-1, &spec.pixels.plane(cc, n), w, h, version)?];
         for c in 0..cc {
-            channels.push(self.channel(c as i16, &spec.pixels.plane(c, n), w, h)?);
+            channels.push(self.channel(c as i16, &spec.pixels.plane(c, n), w, h, version)?);
         }
         let mut mask = MaskData::None;
         if let Some(m) = &spec.mask {
             let (mw, mh) = m.rect.size()?;
-            if m.data.len() != mw * mh {
+            if mw.checked_mul(mh) != Some(m.data.len()) {
                 return Err(PsdError::invalid("mask buffer size mismatch"));
             }
             let plane: Vec<u8> =
                 if self.depth == 16 { m.data.iter().flat_map(|&v| (u16::from(v) * 257).to_be_bytes()).collect() } else { m.data.clone() };
-            channels.push(self.channel(-2, &plane, mw, mh)?);
+            channels.push(self.channel(-2, &plane, mw, mh, version)?);
             let flags = if m.disabled { LayerMask::FLAG_DISABLED } else { 0 };
             mask = MaskData::Mask(LayerMask::new(m.rect, m.default_color, flags));
         }
@@ -358,7 +376,7 @@ impl PsdBuilder {
         }
         blocks.extend(spec.extra_blocks.iter().cloned());
         Ok(LayerRecord {
-            rect: Rect::from_xywh(spec.left, spec.top, spec.width, spec.height),
+            rect,
             channels,
             blend_mode: spec.blend_mode,
             opacity: spec.opacity,
@@ -373,8 +391,47 @@ impl PsdBuilder {
         })
     }
 
+    /// Whether a canvas, layer or mask side is over what a version 1 file allows.
+    fn over_version_1_sides(&self) -> bool {
+        let over = |w: i64, h: i64| w > i64::from(PSD_MAX_SIDE) || h > i64::from(PSD_MAX_SIDE);
+        over(self.width.into(), self.height.into())
+            || self.entries.iter().any(|e| match e {
+                Entry::Layer(s) => over(s.width.into(), s.height.into()) || s.mask.as_ref().is_some_and(|m| over(m.rect.width(), m.rect.height())),
+                _ => false,
+            })
+    }
+
+    /// Whether the layer data of a version 1 `file` fits the section's 32-bit length.
+    fn fits_version_1(&self, file: &PsdFile) -> bool {
+        // (the length fields, mask field and block header around the layer info)
+        const AROUND: u64 = 32;
+        file.layer_info.as_ref().is_none_or(|info| info.unpadded_len(Version::Psd).is_ok_and(|n| n.saturating_add(AROUND) <= self.section_limit))
+    }
+
     /// Builds the file model.
     pub fn build(&self) -> Result<PsdFile> {
+        self.build_cancellable(&|| true)
+    }
+
+    /// [`Self::build`], asking `keep_going` before each layer and before the merged image are
+    /// encoded: `false` stops the build with [`PsdError::Cancelled`].
+    pub fn build_cancellable(&self, keep_going: &dyn Fn() -> bool) -> Result<PsdFile> {
+        // The canvas limits first: everything below is sized from them.
+        Header::new(self.version, self.width, self.height, 1, self.depth, self.color_mode).validate()?;
+        let version = if self.large_if_needed && self.over_version_1_sides() { Version::Psb } else { self.version };
+        if version == Version::Psd && (self.width > PSD_MAX_SIDE || self.height > PSD_MAX_SIDE) {
+            return Err(PsdError::LimitExceeded("PSD dimensions exceed 30000; use PSB"));
+        }
+        let file = self.assemble(version, keep_going)?;
+        if self.large_if_needed && version == Version::Psd && !self.fits_version_1(&file) {
+            drop(file);
+            return self.assemble(Version::Psb, keep_going);
+        }
+        Ok(file)
+    }
+
+    fn assemble(&self, version: Version, keep_going: &dyn Fn() -> bool) -> Result<PsdFile> {
+        let check = || if keep_going() { Ok(()) } else { Err(PsdError::Cancelled) };
         if !self.open_groups.is_empty() {
             return Err(PsdError::invalid("unclosed group"));
         }
@@ -384,10 +441,11 @@ impl PsdBuilder {
         let cc = self.color_channels()?;
         let mut layers = Vec::new();
         for (id, e) in (1u32..).zip(self.entries.iter()) {
+            check()?;
             match e {
-                Entry::Layer(spec) => layers.push(self.layer_record(spec, cc, id)?),
+                Entry::Layer(spec) => layers.push(self.layer_record(spec, cc, id, version)?),
                 Entry::GroupStart => layers.push(LayerRecord {
-                    channels: self.empty_channels(cc)?,
+                    channels: self.empty_channels(cc, version)?,
                     blending_ranges: BlendingRanges::full(cc),
                     name: b"</Layer group>".to_vec(),
                     blocks: vec![
@@ -402,7 +460,7 @@ impl PsdBuilder {
                     let mut flags = LayerFlags(0);
                     flags.set_hidden(!g.visible);
                     layers.push(LayerRecord {
-                        channels: self.empty_channels(cc)?,
+                        channels: self.empty_channels(cc, version)?,
                         blend_mode: g.blend_mode,
                         opacity: g.opacity,
                         flags,
@@ -420,7 +478,8 @@ impl PsdBuilder {
         }
 
         let (w, h) = (self.width as usize, self.height as usize);
-        let n = w * h;
+        check()?;
+        let n = w.checked_mul(h).ok_or(PsdError::LimitExceeded("image size overflow"))?;
         let (real, planes, with_alpha) = match &self.composite {
             Some(p) => {
                 self.check_pixels(p, n)?;
@@ -434,11 +493,16 @@ impl PsdBuilder {
             None => {
                 let bps = usize::from(self.depth / 8);
                 // White: 0xff in RGB/gray; no ink (stored inverted as 0xff) in CMYK.
-                (false, vec![0xff; n * bps * cc], false)
+                let len = n.checked_mul(bps).and_then(|v| v.checked_mul(cc)).ok_or(PsdError::LimitExceeded("image size overflow"))?;
+                let mut white = Vec::new();
+                white.try_reserve_exact(len).map_err(|_| PsdError::LimitExceeded("not enough memory for the merged image"))?;
+                white.resize(len, 0xff);
+                (false, white, false)
             }
         };
         let channels = (cc + usize::from(with_alpha)) as u16;
-        let header = Header::new(self.version, self.width, self.height, channels, self.depth, self.color_mode);
+        check()?;
+        let header = Header::new(version, self.width, self.height, channels, self.depth, self.color_mode);
         header.validate()?;
         let image_data = ImageData::encode(self.compression, &planes, &header)?;
         let mut resources = self.resources.clone();
@@ -457,6 +521,7 @@ impl PsdBuilder {
             resources,
             layer_info,
             layer_info_placement,
+            section_layer_info: None,
             global_layer_mask: has_layers.then(GlobalLayerMask::default),
             global_blocks: Vec::new(),
             layer_mask_trailing: Vec::new(),
@@ -467,5 +532,70 @@ impl PsdBuilder {
     /// Builds and serializes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.build()?.to_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layered(depth: u16) -> PsdBuilder {
+        let mut b = PsdBuilder::new(4, 4).depth(depth);
+        let px = if depth == 16 { PixelData::Rgba16((0..64).map(|i| i * 997).collect()) } else { PixelData::Rgba8((0..64).map(|i| i * 3).collect()) };
+        b.push_layer(LayerSpec::new("a", 0, 0, 4, 4, px));
+        b
+    }
+
+    /// Version 1 counts its layer section in 32 bits: with more layer data than that, a builder
+    /// asked to go large writes a PSB. (The limit is lowered here: 4 GiB of layers is no test.)
+    #[test]
+    fn layer_data_over_the_version_1_section_is_written_as_a_psb() {
+        for depth in [8, 16] {
+            let len = layered(depth).build().unwrap().layer_info.unwrap().unpadded_len(Version::Psd).unwrap();
+            for (limit, version) in [(len + 33, Version::Psd), (len + 32, Version::Psd), (len + 31, Version::Psb)] {
+                let mut b = layered(depth).large_document_if_needed();
+                b.section_limit = limit;
+                let f = b.build().unwrap();
+                assert_eq!(f.header.version, version, "depth {depth}, limit {limit}");
+                let bytes = f.to_bytes().unwrap();
+                assert_eq!(PsdFile::from_bytes(&bytes).unwrap(), f);
+            }
+            // Not asked: the version stays as set.
+            let mut b = layered(depth);
+            b.section_limit = 0;
+            assert_eq!(b.build().unwrap().header.version, Version::Psd);
+        }
+    }
+
+    #[test]
+    fn a_side_over_30000_is_written_as_a_psb_when_asked() {
+        let version = |b: PsdBuilder| b.large_document_if_needed().build().unwrap().header.version;
+        assert_eq!(version(PsdBuilder::new(30_000, 1)), Version::Psd);
+        assert_eq!(version(PsdBuilder::new(30_001, 1)), Version::Psb);
+        assert_eq!(version(PsdBuilder::new(1, 30_001)), Version::Psb);
+        let mut wide_layer = PsdBuilder::new(4, 4);
+        wide_layer.push_layer(LayerSpec::new("w", 0, 0, 30_001, 1, PixelData::Rgba8(vec![0; 30_001 * 4])));
+        assert_eq!(version(wide_layer), Version::Psb);
+        let mut tall_mask = PsdBuilder::new(4, 4);
+        let mut spec = LayerSpec::new("m", 0, 0, 1, 1, PixelData::Rgba8(vec![0; 4]));
+        spec.mask = Some(MaskSpec { rect: Rect::from_xywh(0, 0, 1, 30_001), data: vec![0; 30_001], default_color: 0, disabled: false });
+        tall_mask.push_layer(spec);
+        assert_eq!(version(tall_mask), Version::Psb);
+    }
+
+    #[test]
+    fn a_cancelled_build_stops_before_the_next_layer() {
+        let mut b = layered(8);
+        b.push_layer(LayerSpec::new("b", 0, 0, 1, 1, PixelData::Rgba8(vec![0; 4])));
+        for stop_at in 0..4 {
+            let asked = std::cell::Cell::new(0);
+            let r = b.build_cancellable(&|| {
+                asked.set(asked.get() + 1);
+                asked.get() <= stop_at
+            });
+            assert_eq!(r.unwrap_err(), PsdError::Cancelled, "{stop_at}");
+            assert_eq!(asked.get(), stop_at + 1, "nothing is asked after the refusal");
+        }
+        assert!(b.build_cancellable(&|| true).is_ok());
     }
 }

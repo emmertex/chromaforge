@@ -9,7 +9,7 @@ const MANIFEST: &str = r#"{
   "description": "Client, job and usage fields for commissioned work",
   "author": "the app's authors",
   "commands": [
-    {"id": "set", "label": "Set Job Fields", "dialog": [
+    {"id": "set", "label": "Set Job Fields", "dialogKeeps": "untilQuit", "dialog": [
       {"key": "client", "label": "Client", "type": "text"},
       {"key": "job", "label": "Job", "type": "text"},
       {"key": "usage", "label": "Usage", "type": "choice", "options": ["Editorial", "Commercial", "Personal"]}

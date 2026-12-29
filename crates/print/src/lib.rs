@@ -9,6 +9,7 @@ pub mod color;
 pub mod ipp;
 pub mod job;
 pub mod output;
+pub mod review;
 pub mod send;
 pub mod testprinter;
 pub mod text;

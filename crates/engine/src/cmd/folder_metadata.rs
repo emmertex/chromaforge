@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::activity::{Cancel, TaskGuard};
-use crate::sidecar::{SidecarNaming, StemOwners};
+use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarNaming, SidecarSaveOutcome, StemOwners};
 use crate::{Result, Session};
 
 /// What a job does with each photo's file.
@@ -96,6 +96,20 @@ struct Read {
     stat: Option<lcc_catalog::SidecarStat>,
 }
 
+/// Waits for the automatic writes queued so far before a photo is saved ([`Session::settle_sidecar_writes`]: they would land
+/// after it). A wait that fails (a write stuck on a share that stopped answering, after the limit) is remembered in `stuck`,
+/// and while writes are still queued the photos after it fail at once with the same reason: each would wait the whole
+/// limit again, and the job holds the session meanwhile.
+fn settled(stuck: &mut Option<String>, s: &mut Session) -> Result<()> {
+    if let Some(why) = stuck.as_ref() {
+        if s.sidecar_writes_pending() > 0 {
+            return Err(crate::EngineError::Other(why.clone()));
+        }
+        *stuck = None;
+    }
+    s.settle_sidecar_writes().inspect_err(|e| *stuck = Some(e.to_string()))
+}
+
 /// A folder's metadata save or read in progress: planned without touching the disk, advanced one
 /// photo per [`FolderMetadataJob::step`], ended by [`FolderMetadataJob::finish`]. Dropping it
 /// ends its row in the activity stack and abandons what a read had gathered.
@@ -114,6 +128,9 @@ pub struct FolderMetadataJob {
     reads: Vec<Read>,
     warnings: Vec<crate::import::ImportWarning>,
     failed: Vec<Value>,
+    /// Why the wait for the queued automatic writes failed at an earlier photo, while they are still queued: the rest of
+    /// a save fails at once for it instead of waiting out the limit again at every photo ([`settled`]).
+    stuck: Option<String>,
 }
 
 impl FolderMetadataJob {
@@ -167,6 +184,7 @@ impl FolderMetadataJob {
             reads: Vec::new(),
             warnings: Vec::new(),
             failed: Vec::new(),
+            stuck: None,
         })
     }
 
@@ -214,19 +232,23 @@ impl FolderMetadataJob {
             self.failed.push(json!({"id": id.0, "error": "the photo was deleted, moved or relinked while the folder was being done"}));
         } else {
             match &self.naming {
-                Naming::Save(owners) => match s.save_sidecar_with(id, owners) {
-                    Ok(r) => {
-                        let path = r.path.display().to_string();
-                        if r.merged {
-                            self.merged.push(path.clone());
+                // (recorded in step with the file just written, as `photo.saveMetadataToFile` leaves it)
+                Naming::Save(owners) => {
+                    match settled(&mut self.stuck, s).and_then(|()| s.save_sidecar_recorded(id, owners, ForeignChange::Overwrite)) {
+                        Ok(SidecarSaveOutcome::LeftAsIs) => self.failed.push(json!({"id": id.0, "error": LEFT_AS_IS_REASON})),
+                        Ok(SidecarSaveOutcome::Written(r)) => {
+                            let path = r.path.display().to_string();
+                            if r.merged {
+                                self.merged.push(path.clone());
+                            }
+                            if let Some(b) = r.backup {
+                                self.backups.push(json!({"path": path, "backup": b.display().to_string()}));
+                            }
+                            self.written.push(path);
                         }
-                        if let Some(b) = r.backup {
-                            self.backups.push(json!({"path": path, "backup": b.display().to_string()}));
-                        }
-                        self.written.push(path);
+                        Err(e) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
                     }
-                    Err(e) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
-                },
+                }
                 Naming::Read(namings) => {
                     let naming = namings.get(self.next).copied().unwrap_or(s.xmp.naming);
                     let photo = s.catalog.photo(id).cloned();
@@ -356,4 +378,89 @@ pub fn specs() -> Vec<CommandSpec> {
             pump
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use lcc_catalog::XmpStatus;
+    use serde_json::json;
+
+    use super::{Direction, FolderMetadataJob};
+    use crate::Session;
+
+    /// Issues #015 and #076: a folder read records each photo in step with its sidecar as it was when it was read, not as
+    /// it is when the job ends (the reads of a background job span many frames): a sidecar another app saves in between
+    /// shows as changed on disk, and the automatic read takes it, where a stat taken at the end would call it read.
+    #[test]
+    fn a_folder_read_stamps_a_sidecar_as_it_was_read_not_as_it_is_when_the_job_ends() {
+        let d = lcc_testkit::TempDir::new("lc-folderread-stamp");
+        let folder = d.join("shots");
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::tests_xmp::write_png(&folder.join("a.png"), 3);
+        crate::tests_xmp::write_png(&folder.join("b.png"), 4);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+        let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [a.0, b.0]})).unwrap();
+        let mut job = FolderMetadataJob::plan(&s, Direction::Read, &folder.to_string_lossy()).unwrap();
+        while job.step(&mut s) {}
+        // another app saves a's sidecar after the job read it, before the job ends
+        let side = folder.join("a.xmp");
+        let text = std::fs::read_to_string(&side).unwrap() + "\n<!-- saved again by another app -->\n";
+        std::fs::write(&side, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&side)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let r = s.execute_fn("folder.readMetadata", |s| job.finish(s)).unwrap();
+        assert_eq!(r["read"].as_array().map(Vec::len), Some(2), "{r}");
+        assert_eq!(s.xmp_status(a), XmpStatus::ChangedOnDisk, "the later save is not stamped away");
+        assert_eq!(s.xmp_status(b), XmpStatus::InSync);
+    }
+
+    /// Issue #016: a folder save made while an automatic write is stuck (a share that stopped answering; here a held write)
+    /// waits the limit once, at its first photo. The photos after it fail at once for the same reason, where one wait per
+    /// photo would hold the session for the limit times the photos. Once the write lands, the same save goes through.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_save_waits_once_for_a_stuck_write_not_once_per_photo() {
+        let d = lcc_testkit::TempDir::new("lc-foldersave-stuck");
+        let folder = d.join("shots");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (n, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            crate::tests_xmp::write_png(&folder.join(format!("{name}.png")), 3 + n as u8);
+        }
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.set_background_sidecar_writes(true);
+        s.flush_sidecar_writes();
+        let limit = std::time::Duration::from_millis(300);
+        s.set_sidecar_flush_limit(limit);
+        // the first photo's automatic write is held: it blocks the writer until released
+        let held = folder.join("a.xmp");
+        let _ = std::fs::remove_file(&held);
+        crate::sidecar_writer::stall::hold(&held);
+        let first = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+        s.execute("photo.rate", &json!({"ids": [first.0], "rating": 3})).unwrap();
+
+        let began = std::time::Instant::now();
+        let r = s.execute("folder.saveMetadata", &json!({"path": folder.to_string_lossy()})).unwrap();
+        let took = began.elapsed();
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 4, "{r}");
+        assert!(failed.iter().all(|f| f["error"].as_str().is_some_and(|e| e.contains("still running"))), "{r}");
+        assert_eq!(r["written"], json!([]), "{r}");
+        // (a wait per photo would take four times the limit)
+        assert!(took < limit * 3, "the save held the session for {took:?} with a limit of {limit:?}");
+
+        crate::sidecar_writer::stall::release(&held);
+        s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+        let r = s.execute("folder.saveMetadata", &json!({"path": folder.to_string_lossy()})).unwrap();
+        assert_eq!((r["written"].as_array().map(Vec::len), r["failed"].clone()), (Some(4), json!([])), "{r}");
+        s.set_background_sidecar_writes(false);
+    }
 }

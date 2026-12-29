@@ -1025,6 +1025,8 @@ struct TileEntry<T> {
     born: u64,
     /// Cut from a 1:1 preview, waiting for its render.
     placeholder: bool,
+    /// Made for a monitor profile no longer in use ([`TileCache::outdate`]).
+    outdated: bool,
 }
 
 /// Tile textures, least recently drawn out first once they hold more than the budget.
@@ -1120,7 +1122,7 @@ impl<T> TileCache<T> {
             return;
         }
         self.clock += 1;
-        if let Some(old) = self.map.insert(k, TileEntry { value, bytes, used: self.clock, born: self.clock, placeholder }) {
+        if let Some(old) = self.map.insert(k, TileEntry { value, bytes, used: self.clock, born: self.clock, placeholder, outdated: false }) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         self.bytes = self.bytes.saturating_add(bytes);
@@ -1130,6 +1132,20 @@ impl<T> TileCache<T> {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
             }
         }
+    }
+
+    /// Every tile held is in the colours of a monitor profile no longer in use: each is drawn until its render
+    /// arrives, as a placeholder is.
+    pub fn outdate(&mut self) {
+        for e in self.map.values_mut() {
+            e.placeholder = true;
+            e.outdated = true;
+        }
+    }
+
+    /// Whether the tile held for `k` is from before [`Self::outdate`].
+    pub fn is_outdated(&self, k: &TileKey) -> bool {
+        self.map.get(k).is_some_and(|e| e.outdated)
     }
 
     /// Drop the tiles `keep` says no to.
@@ -1878,25 +1894,27 @@ mod tests {
     }
 
     // Given the named zoom levels, each is found, Zoom In / Out walk them in order, and out of
-    // 1:4 is Fit
+    // 1:16 is Fit
     #[test]
-    fn zoom_levels_run_from_one_quarter_to_eleven_to_one() {
+    fn zoom_levels_run_from_one_sixteenth_to_sixteen_to_one() {
         use crate::state::{MAX_ZOOM, ZOOM_LEVELS, Zoom, zoom_level, zoom_step};
         assert_eq!(zoom_level("fit"), Some(Zoom::Fit));
         assert_eq!(zoom_level("fill"), Some(Zoom::Fill));
         assert_eq!(zoom_level("1:1"), Some(Zoom::Percent(100.0)));
-        assert_eq!(zoom_level("11:1"), Some(Zoom::Percent(MAX_ZOOM)));
+        assert_eq!(zoom_level("16:1"), Some(Zoom::Percent(MAX_ZOOM)));
+        assert_eq!(zoom_level("11:1"), None, "the old deepest level is gone");
         assert_eq!(zoom_level("5:1"), None);
         let mut up = vec![];
-        let mut cur = 20.0;
+        let mut cur = 1.0;
         while cur < MAX_ZOOM {
             cur = zoom_step(cur, true).unwrap();
             up.push(cur);
         }
         assert_eq!(up, ZOOM_LEVELS.map(|l| l.1).to_vec());
-        assert_eq!(zoom_step(MAX_ZOOM, true), Some(MAX_ZOOM), "11:1 is the deepest");
+        assert_eq!(zoom_step(MAX_ZOOM, true), Some(MAX_ZOOM), "16:1 is the deepest");
         assert_eq!(zoom_step(100.0 / 3.0, false), Some(25.0), "1:3 out is 1:4");
-        assert_eq!(zoom_step(25.0, false), None, "1:4 out is Fit");
+        assert_eq!(zoom_step(25.0, false), Some(12.5), "1:4 out is 1:8");
+        assert_eq!(zoom_step(6.25, false), None, "1:16 out is Fit");
     }
 
     fn key(col: u16, look: u64) -> TileKey {

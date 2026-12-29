@@ -60,6 +60,7 @@ impl TileCache {
             return None;
         }
         let bytes = std::fs::read(&p).ok()?;
+        #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
         let age = meta.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok()).unwrap_or_default();
         Some(Cached { bytes, stale: age > self.max_age })
     }

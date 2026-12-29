@@ -52,13 +52,7 @@ fn read_text(f: &Path) -> std::result::Result<String, String> {
 
 /// `f` as text, when it is at most [`MAX_CUBE_BYTES`].
 fn read_cube(f: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    std::fs::File::open(f).ok()?.take(MAX_CUBE_BYTES + 1).read_to_end(&mut b).ok()?;
-    if b.len() as u64 > MAX_CUBE_BYTES {
-        return None;
-    }
-    String::from_utf8(b).ok()
+    String::from_utf8(crate::bounded_read::read_bounded(f, MAX_CUBE_BYTES).ok()?).ok()
 }
 
 /// An imported profile whose table is not registered, and why: it stays listed, but applying it
@@ -163,6 +157,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
+            // (a zip that cannot be read adds no row here: the Import Presets & Profiles flow sends every zip to this import, to the
+            // camera profile import and to the preset import, and the preset import says why)
             for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
                 let text = String::from_utf8_lossy(&data);
                 if inner.to_ascii_lowercase().ends_with(".xmp") && crate::xmp_look::is_look(&text) {

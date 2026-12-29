@@ -1,13 +1,15 @@
 //! Plug-in Manager's Marketplace tab (File ▸ Plug-ins ▸ Plug-in Marketplace…): listed plug-ins and pixel filters,
-//! search + tier filter, platforms and requested permissions per entry, Install/Update/automatic updates. An
-//! installed entry's page links to the Installed tab (removal).
+//! search + tier filter, platforms and requested permissions per entry, Install. An installed entry's page links to the
+//! Installed tab (update, automatic updates, removal): no update control is drawn here.
 //!
 //! The window is the Plug-in Manager's ([`super::plugins`]): it draws this tab with [`begin`], [`body_ui`] and
 //! [`finish`]; state here outlives it. List = engine's `marketplace.list`, refetched the first time the tab shows in
 //! each window opening (newest releases). Network waits run on a worker with an activity-stack row; installing runs
 //! here, where the session is.
 
-use std::sync::Mutex;
+use crate::dialog_window::HoldWidth as _;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use lcc_engine::activity::{Cancel, TaskGuard};
 use lcc_engine::cmd::marketplace::{self as market, Download, InstallAs};
@@ -36,7 +38,7 @@ struct State {
 }
 
 /// Signer question's window id (under the Plug-in Manager's, like its other questions).
-fn signer_key() -> egui::Id {
+pub(super) fn signer_key() -> egui::Id {
     egui::Id::new("plugin-manager").with("signer")
 }
 
@@ -167,7 +169,7 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 enum Done {
     Refreshed(Result<(), String>),
     Downloaded { id: String, how: InstallAs, download: Result<Box<Download>, String> },
-    Updates { auto: bool, downloads: Vec<Result<Download, (String, String)>> },
+    Updates { auto: bool, by_user: bool, downloads: Vec<Result<market::Fetched, (String, String)>> },
 }
 
 struct Task {
@@ -195,7 +197,9 @@ pub fn running() -> bool {
     task_lock().is_some()
 }
 
-fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce() -> Done + Send + 'static) -> Result<(), String> {
+const DROP: Cancel = Cancel::Drop("one fetch or download; nothing is installed until the UI thread takes the result");
+
+fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, cancel: Cancel, work: impl FnOnce() -> Done + Send + 'static) -> Result<(), String> {
     let mut g = task_lock();
     if g.is_some() {
         return Err(tr("The marketplace is busy; try again in a moment").to_string());
@@ -209,33 +213,66 @@ fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce()
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
-    let guard = app.session.activity.start(
-        "plugins",
-        label,
-        Cancel::Drop("one fetch or download; nothing is installed until the UI thread takes the result"),
-    );
+    let guard = app.session.activity.start("plugins", label, cancel);
     *g = Some(Task { done, _guard: guard });
     Ok(())
 }
 
 fn start_refresh(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
-    start(app, ctx, "Fetching the plug-in marketplace", || Done::Refreshed(market::refresh()))
+    // the row's ✕ stops the fetch: it ends at once and the index stays as it was
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    start(app, ctx, "Fetching the plug-in marketplace", Cancel::Flag(stop), move || Done::Refreshed(market::refresh_until(&flag)))
 }
 
 fn start_install(app: &mut LccApp, ctx: &egui::Context, id: String, how: InstallAs) -> Result<(), String> {
-    start(app, ctx, "Downloading a plug-in", move || {
+    start(app, ctx, "Downloading a plug-in", DROP, move || {
         let download = market::download(&id).map(Box::new);
         Done::Downloaded { id, how, download }
     })
 }
 
+/// The Installed tab's **Update** for a plug-in or filter whose update comes from the index.
+pub(crate) fn update_one(app: &mut LccApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let how = InstallAs { by_user: !app.synthetic_frame, ..InstallAs::default() };
+    start_install(app, ctx, id.to_string(), how)
+}
+
+/// What a download or install said, when the Marketplace tab isn't up to show it: the Installed tab's Update
+/// (from the index) and Update All end here, so the Plug-in Manager shows it as a notice.
+pub(crate) fn take_message() -> Option<String> {
+    let mut s = state();
+    if s.message.is_empty() {
+        return None;
+    }
+    let text = std::mem::take(&mut s.message);
+    set_state(s);
+    Some(text)
+}
+
+/// The Installed tab's **Update All**: every update found, each from its own source. The user's own
+/// click keeps the programs they allowed; one the control channel made does not.
+pub(crate) fn update_all(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    let by_user = !app.synthetic_frame;
+    start(app, ctx, "Downloading plug-in updates", DROP, move || Done::Updates { auto: false, by_user, downloads: market::download_updates(false) })
+}
+
 fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
-    start(app, ctx, "Checking plug-ins for updates", || {
-        if let Err(e) = market::refresh() {
-            log::info!("marketplace: the automatic update pass fetched nothing: {e}");
-            return Done::Updates { auto: true, downloads: Vec::new() };
-        }
-        Done::Updates { auto: true, downloads: market::download_updates(true) }
+    start(app, ctx, "Checking plug-ins for updates", DROP, || {
+        // the index's updates are installed only from an index fetched in this pass: a saved one can be
+        // stale, and its host may be what is down. The feeds answer for themselves either way.
+        let index_fetched = match market::refresh() {
+            Ok(()) => true,
+            Err(e) => {
+                log::info!("marketplace: the automatic update pass fetched nothing: {e}");
+                false
+            }
+        };
+        // the plug-ins' own feeds too, each a day after its last check
+        market::check_feeds_due(&|| false);
+        // the automatic pass keeps what the user allowed: a feed file is always signed by the
+        // pinned key and refused when it asks for more than the installed version does
+        Done::Updates { auto: true, by_user: true, downloads: market::download_updates_with(true, index_fetched) }
     })
 }
 
@@ -244,10 +281,12 @@ const AUTO_LOOK: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state();
     let first = s.auto_looked.is_none();
-    if live() && s.auto_looked.is_none_or(|at| at.elapsed() >= AUTO_LOOK) && !running() {
+    // only where the app may do network work by itself and keeps its settings: not a headless session,
+    // `--memory` or a `<PREFIX>_NO_PREFS` run (the same host flag as the start-up update check)
+    if live() && app.startup_update_check && s.auto_looked.is_none_or(|at| at.elapsed() >= AUTO_LOOK) && !running() {
         s.auto_looked = Some(std::time::Instant::now());
         if market::auto_update_wanted()
-            && (first || market::refresh_due())
+            && (first || (market::refresh_due() && !market::last_fetch_offline()))
             && let Err(e) = start_auto(app, ctx)
         {
             log::info!("marketplace: the automatic update pass didn't start: {e}");
@@ -293,13 +332,19 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Ok(v) => s.ask = Some(SignerAsk { id, name: d.entry.name.clone(), reason: at(&v, "reason").as_str().unwrap_or_default().to_string() }),
             Err(e) => s.message = e.to_string(),
         },
-        Done::Updates { auto, downloads } => {
-            let r = market::install_updates(&mut app.session, &downloads, auto);
+        Done::Updates { auto, by_user, downloads } => {
+            let r = market::install_updates(&mut app.session, &downloads, auto, by_user);
             let updated = at(&r, "updated").as_array().map_or(0, Vec::len);
-            match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
-                (0, ..) => {}
-                (1, Some(name), Some(version)) => app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version)),
-                (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+            if auto {
+                auto_notice(app, ctx, &r, updated);
+            } else {
+                match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
+                    (0, ..) => {}
+                    (1, Some(name), Some(version)) => {
+                        app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version))
+                    }
+                    (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+                }
             }
             if !auto && let Some(why) = at(&r, "waiting").get(0).and_then(|w| w.get("why")).and_then(Value::as_str) {
                 s.message = why.to_string();
@@ -308,6 +353,34 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
     set_state(s);
     ctx.request_repaint();
+}
+
+/// What the automatic pass says when it installed something or left something for the user. One
+/// plug-in updated: its name and both versions, with a button that goes back to the version it
+/// replaced (`plugin.rollback`). Several: how many (each one's page has its own Go Back). Nothing
+/// installed but one left for the user: why (the Installed tab keeps the reason too).
+fn auto_notice(app: &mut LccApp, ctx: &egui::Context, r: &Value, updated: usize) {
+    let first = |key: &str| first_updated(r, key).map(str::to_string);
+    match (updated, first("id"), first("name"), first("version")) {
+        (0, ..) => {
+            let left = at(r, "waiting").as_array().and_then(|w| w.iter().find_map(|w| Some((w.get("name")?.as_str()?, w.get("why")?.as_str()?))));
+            if let Some((name, why)) = left {
+                app.toast(ctx, tr_format!("Not updated automatically: {reason}", reason = format!("{name}: {why}")));
+            }
+        }
+        (1, Some(id), Some(name), Some(version)) => {
+            let text = match first("was") {
+                Some(was) => tr_format!("Updated {name} from version {was} to {version} automatically", name = name, was = was, version = version),
+                None => tr_format!("Updated {name} to version {version}", name = name, version = version),
+            };
+            app.toast_with_action(ctx, text, tr("Go Back"), "plugin.rollback", json!({"id": id}));
+            // the one button whose click is the user's own Go Back
+            if let Some(a) = app.ui.toast_action.as_mut() {
+                a.users_go_back = true;
+            }
+        }
+        (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+    }
 }
 
 const LIST_W: f32 = 270.0;
@@ -338,14 +411,16 @@ pub(crate) enum Then {
 pub(crate) fn begin(showing: bool) -> View {
     let mut s = state();
     let mut actions = Vec::new();
-    let list = showing.then(|| {
-        if !s.fetched_open {
-            // every opening refetches: nothing pinned
-            s.fetched_open = true;
-            if live() {
-                actions.push(("market.refresh", Value::Null));
-            }
+    if !s.fetched_open {
+        // every opening refetches (whichever tab shows: the Installed tab's updates come from it too): nothing pinned
+        s.fetched_open = true;
+        // with the network known to be down the saved index is used: a fetch would only wait (the next
+        // opening tries again, and the answer expires by itself)
+        if live() && !market::network_unreachable() {
+            actions.push(("market.refresh", Value::Null));
         }
+    }
+    let list = showing.then(|| {
         let list = market::listing(&json!({"query": s.query}));
         let entries = at(&list, "entries").as_array().map(Vec::as_slice).unwrap_or_default();
         if !entries.iter().any(|e| s.selected.as_deref() == at(e, "id").as_str()) {
@@ -354,6 +429,11 @@ pub(crate) fn begin(showing: bool) -> View {
         list
     });
     View { s, list, actions }
+}
+
+/// The signer question is up over the Plug-in Manager: the manager answers its Esc (below).
+pub(crate) fn asking(v: &View) -> bool {
+    v.s.ask.is_some()
 }
 
 /// Esc on the open Plug-in Manager: cancels the signer question if up (and says so); otherwise closes the window.
@@ -373,7 +453,6 @@ pub(crate) fn closed() {
 
 /// Tab contents under the Plug-in Manager's header/tab strip; list and page fill the height down to the footer.
 pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
-    use crate::button::{Button, Kind};
     let Some(list) = v.list.as_ref() else { return };
     let (s, actions) = (&mut v.s, &mut v.actions);
     if !is(list, "available") {
@@ -386,15 +465,6 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     ui.horizontal(|ui| {
         let field = crate::text_field::TextField::singleline("marketplaceSearch", &mut s.query).hint(tr("Search plug-ins")).width(LIST_W - 8.0);
         field.show(ui);
-        let updates = at(list, "updates").as_u64().unwrap_or(0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if Button::new("Refresh").busy(busy).enabled(!busy).widget("button:marketplaceRefresh").show(ui).clicked() {
-                actions.push(("market.refresh", Value::Null));
-            }
-            if updates > 0 && Button::new("Update All").kind(Kind::Primary).enabled(!busy).widget("button:marketplaceUpdateAll").show(ui).clicked() {
-                actions.push(("market.updateAll", Value::Null));
-            }
-        });
     });
     ui.horizontal_wrapped(|ui| {
         let mut community = at(list, "community").as_bool().unwrap_or(false);
@@ -402,13 +472,6 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
         crate::widgets::register(ui.ctx(), "marketplaceCommunity", c.rect);
         if c.changed() {
             actions.push(("marketplace.setCommunity", json!({"on": community})));
-        }
-        ui.add_space(12.0);
-        let mut auto = at(list, "autoUpdate").as_bool().unwrap_or(false);
-        let a = ui.checkbox(&mut auto, tr("Update installed plug-ins automatically"));
-        crate::widgets::register(ui.ctx(), "marketplaceAutoUpdate", a.rect);
-        if a.changed() {
-            actions.push(("marketplace.setAutoUpdate", json!({"on": auto})));
         }
     });
     if is(list, "community") {
@@ -470,9 +533,6 @@ pub(crate) fn finish(app: &mut LccApp, ctx: &egui::Context, v: View) -> Option<T
                     InstallAs { by_user: !app.synthetic_frame, any_signer: is(&p, "anySigner") && !app.synthetic_frame, ..InstallAs::default() };
                 start_install(app, ctx, at(&p, "id").as_str().unwrap_or("").to_string(), how)
             }
-            "market.updateAll" => {
-                start(app, ctx, "Downloading plug-in updates", || Done::Updates { auto: false, downloads: market::download_updates(false) })
-            }
             "market.openInstalled" => {
                 then = at(&p, "id").as_str().map(|id| Then::OpenInstalled(id.to_string()));
                 Ok(())
@@ -492,7 +552,7 @@ fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option
     if entries.is_empty() {
         ui.add_space(8.0);
         let text = if at(list, "fetchedAt").is_null() {
-            if busy { tr("Fetching the list…") } else { tr("The list hasn't been fetched yet. Press Refresh.") }
+            if busy { tr("Fetching the list…") } else { tr("The list hasn't been fetched yet.") }
         } else if at(list, "total").as_u64() == Some(0) {
             tr("The marketplace lists nothing yet.")
         } else {
@@ -513,9 +573,7 @@ fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option
 }
 
 fn status(e: &Value) -> Option<&'static str> {
-    if is(e, "update") {
-        Some(tr("Update"))
-    } else if !at(e, "installed").is_null() {
+    if !at(e, "installed").is_null() {
         Some(tr("Installed"))
     } else if !is(e, "supported") {
         Some(tr("Not for this system"))
@@ -555,7 +613,7 @@ fn entry_row(ui: &mut egui::Ui, e: &Value, selected: bool) -> bool {
     paint_tier(ui.painter(), egui::pos2(icon.right() - 1.0, icon.bottom() - 1.0), vetted, &t);
     let left = icon.right() + 10.0;
     let right_text = status(e).unwrap_or_else(|| at(e, "version").as_str().unwrap_or(""));
-    let right_color = if is(e, "update") { t.accent } else { t.text_dim };
+    let right_color = t.text_dim;
     let right = ui.painter().text(
         egui::pos2(rect.right() - 6.0, rect.top() + 13.0),
         egui::Align2::RIGHT_CENTER,
@@ -663,55 +721,21 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, actions: &m
     };
     ui.label(egui::RichText::new(reviewed).color(if vetted { t.text_label } else { ui.visuals().warn_fg_color }));
     ui.add_space(6.0);
-    if let Some(w) = at(e, "waiting").as_object() {
-        let why = w.get("why").and_then(Value::as_str).unwrap_or("");
-        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Not updated automatically: {reason}", reason = why));
-    }
     if is(e, "conflict") {
         ui.colored_label(ui.visuals().warn_fg_color, tr("Another kind of module with this id is installed. Remove it in the Plug-in Manager first."));
     }
     ui.horizontal_wrapped(|ui| {
         let can = is(e, "installable") && !is(e, "conflict") && !busy;
-        match (installed, is(e, "update")) {
-            (None, _) => {
-                if Button::new("Install")
-                    .kind(Kind::Primary)
-                    .enabled(can)
-                    .busy(busy)
-                    .widget(format!("button:marketplaceInstall:{id}"))
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(("market.install", json!({"id": id})));
-                }
-            }
-            (Some(_), true) => {
-                if Button::new("Update")
-                    .kind(Kind::Primary)
-                    .enabled(can)
-                    .busy(busy)
-                    .widget(format!("button:marketplaceUpdate:{id}"))
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(("market.install", json!({"id": id})));
-                }
-            }
-            (Some(_), false) => {}
+        // an installed entry's update, automatic updates and removal are on its Installed-tab page
+        if installed.is_none()
+            && Button::new("Install").kind(Kind::Primary).enabled(can).busy(busy).widget(format!("button:marketplaceInstall:{id}")).show(ui).clicked()
+        {
+            actions.push(("market.install", json!({"id": id})));
         }
-        // version, Remove etc. are on its Installed-tab page
         if installed.is_some() && Button::new("Open installed plug-in").widget(format!("button:marketplaceOpenInstalled:{id}")).show(ui).clicked() {
             actions.push(("market.openInstalled", json!({"id": id})));
         }
     });
-    if installed.is_some() {
-        let mut auto = at(e, "autoUpdate").as_bool().unwrap_or(false);
-        let r = ui.checkbox(&mut auto, tr("Update this one automatically"));
-        crate::widgets::register(ui.ctx(), format!("marketplaceAuto:{id}"), r.rect);
-        if r.changed() {
-            actions.push(("marketplace.setAutoUpdate", json!({"id": id, "on": auto})));
-        }
-    }
     ui.add_space(8.0);
     let description = match text("description") {
         "" => text("summary"),
@@ -818,14 +842,11 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
     let Some(ask) = s.ask.clone() else { return };
     let mut keep = true;
     let shown = egui::Window::new(tr("A different signer"))
-        .id(signer_key())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .held(crate::dialog_window::Kind::Question, signer_key(), 420.0)
         .show(ctx, |ui| {
-            ui.set_max_width(440.0);
             crate::dialog_frame::card_header(ui, tr("A different signer"), None);
             ui.label(&ask.reason);
             ui.add_space(8.0);

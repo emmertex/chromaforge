@@ -254,7 +254,7 @@ fn screen_modes_and_lights_out() {
     assert_eq!(img.pixels.first().map(|c| (c.r(), c.g(), c.b())), Some((0, 0, 0)));
 }
 
-/// The secondary window's own controls (here in egui's embedded window, as on the web): the mode
+/// The Secondary Display's own controls (here in egui's embedded window, as on the web): the mode
 /// switcher and the filmstrip under the loupe; clicks select photos. It has no filter of its own.
 #[test]
 fn secondary_window_has_its_own_switcher_and_filmstrip() {
@@ -274,7 +274,7 @@ fn secondary_window_has_its_own_switcher_and_filmstrip() {
                 .widgets
                 .iter()
                 .any(|(w, _)| w.starts_with("field:secondFilter") || w.starts_with("secondFilterRating:") || w.starts_with("check:secondFilter")),
-            "the secondary window has no filter bar of its own ({m})"
+            "the Secondary Display has no filter bar of its own ({m})"
         );
     }
 
@@ -327,7 +327,7 @@ fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
     let shown: Vec<String> = h.app.session.visible_cloned().iter().map(|p| p.0.to_string()).collect();
     assert!(shown.contains(&star.0.to_string()) && shown.len() < everything.len(), "the filter narrows the main window: {shown:?}");
     assert_eq!(second_tiles(&h), shown, "the secondary grid follows the main window's filter");
-    // a module switch alone changes nothing in the secondary window
+    // a module switch alone changes nothing in the Secondary Display
     for m in ["module.develop", "module.map", "module.book", "module.slideshow", "module.print", "module.web", "module.library"] {
         run(&mut h, m, json!({}));
         h.step();
@@ -345,7 +345,7 @@ fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
     assert!(has_widget(&h, "view:secondWindow"));
 }
 
-/// A `ui.json` written before the secondary window lost its filter still loads: the old
+/// A `ui.json` written before the Secondary Display lost its filter still loads: the old
 /// `secondFilter` value is dropped and every other setting kept.
 #[test]
 fn an_old_secondary_filter_in_saved_settings_is_dropped_on_load() {
@@ -406,8 +406,12 @@ fn develops_tools_close_to_the_edit_panel_stay_in_develop_and_are_its_own() {
         assert_eq!((h.app.ui.module, h.app.ui.right), (ModuleId::Develop, panel), "{cmd} opens {panel:?} again");
     }
 
+    if h.app.ui.right != RightPanel::Edit {
+        run(&mut h, "panel.edit", json!({}));
+    }
+    // close the column, not back to the tool Edit was opened from
+    h.app.ui.toggle_return = None;
     run(&mut h, "panel.edit", json!({}));
-    run(&mut h, "panel.show", json!({"panel": "edit", "visible": false}));
     assert_eq!((h.app.ui.module, h.app.ui.right), (ModuleId::Develop, RightPanel::None));
 
     run(&mut h, "view.photoGrid", json!({}));
@@ -663,4 +667,98 @@ fn export_module_single_photo_preview_renders_full_quality() {
     assert!(main.is_some_and(|t| t.photo == id && t.quick.is_none()), "the preview has the loupe's render of the photo");
     let long = main.map(|t| t.size[0].max(t.size[1])).unwrap_or(0);
     assert!(long > 512, "the render is bigger than the thumbnail ladder's 512 px cap (got {long})");
+}
+
+/// Every way into Export opens the popup over Library and over Develop: the chord, File > Export,
+/// the commands and the Export button. Esc closes it.
+#[test]
+fn every_way_into_export_opens_the_popup_in_library_and_develop() {
+    crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
+    let mut h = demo();
+    h.app.ui.settings.compact_layout = true;
+    let open = |h: &Headless| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. }));
+    for module in ["module.library", "module.develop"] {
+        run(&mut h, module, json!({}));
+        let shown = h.app.ui.module;
+        let ways: [(&str, serde_json::Value); 6] = [
+            ("chord", json!({"key": "E", "cmd": true, "shift": true})),
+            ("file.export", json!({"command": "file.export"})),
+            ("module.export", json!({"command": "module.export"})),
+            ("dialog.export", json!({"command": "dialog.export"})),
+            ("menu", json!({"menu": "file.export"})),
+            ("button", json!({"widget": "button:leftBar-export"})),
+        ];
+        for (name, how) in ways {
+            if name == "button" && module == "module.develop" {
+                continue;
+            }
+            if let Some(cmd) = how.get("command").and_then(|c| c.as_str()) {
+                run(&mut h, cmd, json!({}));
+            } else if let Some(id) = how.get("menu").and_then(|c| c.as_str()) {
+                let r = h.request("ui.menu.invoke", json!({"id": id}), T);
+                assert_eq!(r["ok"], true, "{name}: {r}");
+            } else if let Some(w) = how.get("widget").and_then(|c| c.as_str()) {
+                let r = h.request("ui.set", json!({"leftPanel": true}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                for _ in 0..4 {
+                    h.step();
+                }
+                let r = h.request("ui.clickWidget", json!({"id": w}), T);
+                assert_eq!(r["ok"], true, "{name} ({module}): {r}");
+            } else {
+                let r = h.request("ui.key", how, T);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            h.step();
+            assert!(open(&h), "{name} opens Export from {module}: {:?}", h.app.ui.dialog);
+            assert_eq!(h.app.ui.module, shown, "{name} leaves the module");
+            let r = h.request("ui.key", json!({"key": "Escape"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.step();
+            assert!(h.app.ui.dialog.is_none(), "Esc closes it after {name}");
+        }
+    }
+}
+
+/// Compact Develop > Masking with no mask: no "Overlay on" chip over the photo (the overlay shows only when asked), and
+/// the empty note sits inside the Masks card.
+#[test]
+fn compact_masking_with_no_mask_shows_no_overlay_chip() {
+    crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
+    let mut h = demo();
+    h.app.ui.settings.compact_layout = true;
+    run(&mut h, "module.develop", json!({}));
+    h.app.ui.right = RightPanel::Masking;
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.ui.mask_overlay_pinned, "the overlay starts unpinned");
+    assert!(h.app.widgets.iter().all(|(w, _)| w != "canvas:overlayOn"), "no chip with no mask");
+    run(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.widgets.iter().all(|(w, _)| w != "canvas:overlayOn"), "no chip until O pins the overlay");
+    h.app.choose_overlay_on();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:overlayOn"), "the chip shows once the overlay is pinned");
+}
+
+/// Classic and Modern keep the Export module: `module.export` switches to it (no popup), and it
+/// stays listed under Window > Modules.
+#[test]
+fn classic_and_modern_keep_the_export_module() {
+    let mut h = demo();
+    assert!(!h.app.compact(), "the default layout is not Compact");
+    run(&mut h, "module.export", json!({}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Export, "module.export switches to the Export module");
+    assert!(h.app.ui.dialog.is_none(), "no popup opens over it");
+    assert!(
+        crate::module::SHELL_COMMANDS.iter().any(|(id, _, _, menu)| *id == "module.export" && *menu == "Window>Modules"),
+        "module.export is in the Window > Modules menu"
+    );
 }

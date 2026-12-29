@@ -35,6 +35,22 @@ pub const MAX_NATIVE_PIXELS: usize = if cfg!(target_arch = "wasm32") { 24_000_00
 /// The whole frame's size at the photo's full resolution ([`SourceInfo::native_long`], else the
 /// source buffer's), capped at [`MAX_NATIVE_PIXELS`].
 pub fn native_size(frame: &Frame, info: &SourceInfo) -> (usize, usize) {
+    let (nw, nh) = full_size(frame, info);
+    let k = (MAX_NATIVE_PIXELS as f64 / (nw * nh)).sqrt().min(1.0);
+    frame.fit(((nw * k).round() as usize).max(1), ((nh * k).round() as usize).max(1))
+}
+
+/// The pixels of the whole frame at the photo's full resolution, when that is more than a pixel-scale stack runs on
+/// ([`MAX_NATIVE_PIXELS`]): the stack then runs on a reduced copy, which the render says.
+pub(crate) fn reduced_from(frame: &Frame, info: &SourceInfo) -> Option<usize> {
+    let (nw, nh) = full_size(frame, info);
+    // (`as` saturates: a hostile size stays a number)
+    let pixels = (nw.round() * nh.round()) as usize;
+    (pixels > MAX_NATIVE_PIXELS).then_some(pixels)
+}
+
+/// The whole frame's size at the photo's full resolution, uncapped.
+fn full_size(frame: &Frame, info: &SourceInfo) -> (f64, f64) {
     let (nw, nh) = frame.native_size();
     // a reduced decode (a preview level) is scaled up to the photo's size; a decoder's buffer a few
     // pixels off the catalog's size is not
@@ -42,9 +58,7 @@ pub fn native_size(frame: &Frame, info: &SourceInfo) -> (usize, usize) {
     let up = info.native_long.unwrap_or(0) as f64 / src_long;
     let up = if up.is_finite() && up > 1.05 { up } else { 1.0 };
     let (nw, nh) = (nw * up, nh * up);
-    let (nw, nh) = (if nw.is_finite() { nw.max(1.0) } else { 1.0 }, if nh.is_finite() { nh.max(1.0) } else { 1.0 });
-    let k = (MAX_NATIVE_PIXELS as f64 / (nw * nh)).sqrt().min(1.0);
-    frame.fit(((nw * k).round() as usize).max(1), ((nh * k).round() as usize).max(1))
+    (if nw.is_finite() { nw.max(1.0) } else { 1.0 }, if nh.is_finite() { nh.max(1.0) } else { 1.0 })
 }
 
 struct Native {

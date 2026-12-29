@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const LOCK: &str = "catalog.lock";
 pub const OWNER: &str = "catalog.lock.owner";
-const MAX_OWNER_BYTES: u64 = 64 << 10;
+pub(crate) const MAX_OWNER_BYTES: u64 = 64 << 10;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -53,7 +53,10 @@ impl LockOwner {
 
 fn host_name() -> String {
     let env = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|h| !h.trim().is_empty()));
-    env.or_else(|| std::fs::read_to_string("/etc/hostname").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_default()
+    env.or_else(|| lcc_readcap::read_text(std::path::Path::new("/etc/hostname"), 4096, lcc_readcap::Follow::Links).ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,7 +125,7 @@ impl Drop for LibraryLock {
     fn drop(&mut self) {
         if self.held {
             let path = self.dir.join(OWNER);
-            let ours = crate::safe_file::read_no_follow(&path)
+            let ours = crate::safe_file::read_no_follow_max(&path, MAX_OWNER_BYTES)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok())
                 .is_some_and(|o| o == self.owner);

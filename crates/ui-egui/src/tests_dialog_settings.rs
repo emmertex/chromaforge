@@ -45,11 +45,16 @@ fn settings_rows_keep_their_controls_in_line_and_a_short_path_has_no_tooltip() {
     {
         show(&mut h, "general");
         assert!(h.painted_text().iter().any(|text| text == "In memory (nothing is saved)"), "it is all there");
-        let before = h.painted_text().len();
+        let before = h.painted_text();
+        // (a text painted now that wasn't before: the status line's message may go meanwhile, a refusal's after 5 s)
+        let new_text = |h: &Headless| {
+            let mut left = before.clone();
+            h.painted_text().into_iter().filter(|t| left.iter().position(|b| b == t).map(|i| left.swap_remove(i)).is_none()).collect::<Vec<_>>()
+        };
 
         assert_eq!(h.request("ui.hoverWidget", json!({"id": "text:settingsLocation"}), T)["ok"], true);
-        let _ = h.step_until(Duration::from_secs(2), |h| h.painted_text().len() > before);
+        let _ = h.step_until(Duration::from_secs(2), |h| !new_text(h).is_empty());
 
-        assert_eq!(h.painted_text().len(), before, "no tooltip for a path that is all there");
+        assert_eq!(new_text(&h), Vec::<String>::new(), "no tooltip for a path that is all there");
     }
 }

@@ -26,7 +26,7 @@ fn library(tag: &str, n: u64) -> (Scratch, AlbumId) {
     let id = album.id;
     let op = Op::AddAlbum { album };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     (s, id)
 }

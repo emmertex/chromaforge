@@ -34,6 +34,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         if app.startup_update_check
             && app.session.updater.prefs().check_at_startup
             && !app.session.updater.checking()
+            // the network is known to be down: the check would only wait, and Help ▸ Check for Updates… still tries
+            && !app.session.updater.network_unreachable()
             && app.session.execute("update.check", &json!({})).is_ok()
         {
             app.ui.startup_update_checking = true;
@@ -143,6 +145,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 );
             }
             let notes = a["notes"].as_str().unwrap_or("").trim().to_string();
+            // the short form What's New shows, of at most as much text as a release has
+            let notes = lcc_notes::app_view(&notes.lines().take(1000).collect::<Vec<_>>().join("\n"));
             if !notes.is_empty() {
                 ui.add_space(4.0);
                 let clicked = egui::ScrollArea::vertical()

@@ -75,3 +75,15 @@ fn compact_grid_cells_and_the_compact_filmstrip_carry_their_marks_in_a_strip() {
         assert!(marks.center().y > cell.center().y, "under the picture");
     }
 }
+
+#[test]
+fn find_similar_returns_before_the_grid_is_filtered() {
+    let mut h = demo();
+    let id = first(&mut h);
+    let started = h.app.run("library.findSimilar", json!({"id": id})).unwrap();
+    assert_eq!(started["active"], true);
+    assert!(h.app.session.filter.only.is_empty());
+    assert!(h.step_until(T, |h| h.app.session.similar.is_none()));
+    assert!(h.app.session.filter.only.iter().any(|p| p.0 == id));
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+}

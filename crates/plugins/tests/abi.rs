@@ -180,8 +180,12 @@ fn install_grants_only_what_was_approved_and_updates_gain_nothing() {
     m.set_grant_by_user("test.plugin", all()).unwrap();
     // an update without a new approval keeps the old grant, never more
     let v2 = module(&MANIFEST.replace(r#""catalog":true"#, r#""catalog":true,"metadataWrite":true"#), 1, "(i64.const 0)", "", "");
-    let g = m.install_bytes(&v2, None, false).unwrap().effective();
+    let g = m.install_bytes_by_user(&v2, None, false).unwrap().effective();
     assert_eq!(g, Permissions { catalog: true, ..Default::default() });
+    // the same update from a command is different code: nothing kept (until the user allows it again)
+    let v3 = module(&MANIFEST.replace(r#""catalog":true"#, r#""catalog":true,"metadataWrite":true"#), 1, "(nop) (i64.const 0)", "", "");
+    let g = m.install_bytes(&v3, None, false).unwrap().effective();
+    assert!(g.is_empty(), "{g:?}");
 }
 
 const PROGRAMS: &str = concat!(
@@ -510,8 +514,17 @@ fn an_update_from_a_command_keeps_programs_only_for_the_same_code() {
     m.install_bytes(&version("(nop) (i64.const 0)"), None, false).unwrap();
     assert_eq!(granted(&m), 0, "different code keeps no programs");
     let log = &m.get("test.plugin").unwrap().log;
-    assert_eq!(log.iter().filter(|l| l.text.contains("code is different")).count(), 2, "one line per program: {log:?}");
-    assert_eq!(m.get("test.plugin").unwrap().effective().catalog, kept.catalog, "the other permissions stay");
+    assert_eq!(log.iter().filter(|l| l.text.contains("may no longer start it")).count(), 2, "one line per program: {log:?}");
+    assert_eq!(
+        log.iter().filter(|l| l.text.starts_with("catalog: ") && l.text.contains("code is different")).count(),
+        1,
+        "and one for catalog: {log:?}"
+    );
+    assert!(
+        !m.get("test.plugin").unwrap().effective().catalog,
+        "every grant goes with the programs: {:?}",
+        m.get("test.plugin").unwrap().effective()
+    );
     // and a command can't name them again for other code
     let mut m = Manager::in_memory();
     m.install_bytes_by_user(&version("(i64.const 0)"), Some(programs_grant(&["conv"])), false).unwrap();

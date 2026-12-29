@@ -291,6 +291,12 @@ fn client() -> Result<Client, UpdateError> {
     .map_err(|e| UpdateError::Net(e.to_string()))
 }
 
+/// Whether recent requests of any feature say the internet can't be reached ([`lcc_net::reach`]):
+/// the automatic check at startup is then left for the user's own, since it would only wait.
+pub fn network_unreachable() -> bool {
+    lcc_net::reach::status() == lcc_net::reach::Reach::Unreachable
+}
+
 /// GET a small text body.
 fn get_text(url: &str, cancel: Option<Arc<AtomicBool>>) -> Result<String, UpdateError> {
     get_bytes(url, cancel).map(|body| String::from_utf8_lossy(&body).into_owned())
@@ -307,7 +313,10 @@ pub(crate) fn get_bytes(url: &str, cancel: Option<Arc<AtomicBool>>) -> Result<Ve
         lcc_net::NetError::Cancelled => UpdateError::Cancelled,
         e => e.into(),
     };
-    let resp = req.send().map_err(net)?;
+    let sent = req.send();
+    // how the request ended tells every feature whether the internet can be reached
+    lcc_net::reach::report(&sent);
+    let resp = sent.map_err(net)?;
     let status = resp.status;
     let body = resp.bytes().map_err(net)?;
     if status == 403 || status == 429 {

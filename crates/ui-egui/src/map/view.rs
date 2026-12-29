@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
@@ -39,12 +40,17 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     app.canvas_rect = Some(area);
     register(ui.ctx(), "view:module:map", area);
     super::side::poll_jobs(app, ui.ctx());
-    // the right column leaves the left its minimum
+    // both columns, when both are shown, have one maximum width
     let has_left = edge_visible(app, Edge::Left);
-    let left_min = if has_left { crate::state::LEFT_WIDTH.min } else { 0.0 };
-    let (side, side_max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+    let has_right = edge_visible(app, Edge::Right);
+    let pair = (has_left && has_right).then(|| area.width());
+    let (side, side_max) = if has_right {
+        crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair)
+    } else {
+        (Rect::from_min_max(area.right_top(), area.right_bottom()), 0.0)
+    };
     if has_left {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         register(ui.ctx(), "map:left", left);
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             ui.set_clip_rect(left.intersect(ui.clip_rect()));
@@ -55,16 +61,18 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
                 crate::panels::left::classic::show(app, ui, crate::module::MAP_LEFT, None);
             });
         });
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "map:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "map:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
     let bar = Rect::from_min_max(area.min, pos2(side.left(), area.top() + BAR_H));
     let map = Rect::from_min_max(pos2(area.left(), bar.bottom()), pos2(side.left(), area.bottom()));
     super::side::bar(app, ui, bar);
-    super::side::panel(app, ui, side);
-    if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max) {
-        app.ui.set_side_width(false, d);
+    if has_right {
+        super::side::panel(app, ui, side);
+        if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max, pair.is_some()) {
+            app.ui.set_side_width(false, d);
+        }
     }
     if map.width() > 10.0 && map.height() > 10.0 {
         canvas(app, ui, map);
@@ -588,13 +596,12 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
     let mut action: Option<&str> = None;
     let mut typing = false;
     egui::Window::new(title)
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
-        .default_width(300.0)
-        .fixed_pos(r.min + vec2(48.0, 12.0))
+        .default_pos(r.min + vec2(48.0, 12.0))
+        .held(crate::dialog_window::Kind::Palette, window_id, 300.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, title, Some("mapLocation:close")) {
                 action = Some("cancel");
@@ -641,8 +648,21 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
                 ui.colored_label(Tokens::get(ui.ctx()).caution, e);
             }
             ui.add_space(6.0);
+            let keys = [
+                crate::button::Button::new("Delete").danger().desired_size(ui).x,
+                crate::button::Button::new("Cancel").desired_size(ui).x,
+                crate::button::Button::new("Save").primary().desired_size(ui).x,
+            ];
+            let one_row = keys.iter().sum::<f32>() + 2.0 * ui.spacing().item_spacing.x <= ui.available_width();
+            let delete = |ui: &mut egui::Ui| {
+                ed.original.is_some() && crate::button::Button::new("Delete").danger().widget("button:mapLocationDelete").show(ui).clicked()
+            };
+            // (above the others where the three have no room side by side)
+            if !one_row && delete(ui) {
+                action = Some("delete");
+            }
             ui.horizontal(|ui| {
-                if ed.original.is_some() && crate::button::Button::new("Delete").danger().widget("button:mapLocationDelete").show(ui).clicked() {
+                if one_row && delete(ui) {
                     action = Some("delete");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

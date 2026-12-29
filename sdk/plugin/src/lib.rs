@@ -1,5 +1,6 @@
 //! Guest WASM plug-in SDK (ABI v1; see `docs/plugins.md`).
 //! `export_plugin!(package: MANIFEST, handle)` fills `version`, `description`, `author`, `homepage`, `repository`, `license` from `Cargo.toml` when absent in JSON.
+//! A command with a `dialog` says how its window behaves: `"dialogKeeps": "fixed"` (a short question), `"untilQuit"` or `"acrossRestarts"`.
 //! No `unsafe` blocks; only `#[unsafe(no_mangle)]` on the four ABI exports.
 
 use std::cell::RefCell;
@@ -470,7 +471,7 @@ pub mod host {
         Ok(std::hint::black_box(buf))
     }
 
-    fn parse_reply(buf: &[u8]) -> Result<Value, String> {
+    pub(crate) fn parse_reply(buf: &[u8]) -> Result<Value, String> {
         let mut reply: Value = serde_json::from_slice(buf).map_err(|e| format!("bad host reply: {e}"))?;
         if let Some(e) = reply.get("error") {
             return Err(e.as_str().map_or_else(|| e.to_string(), str::to_string));
@@ -678,7 +679,11 @@ pub mod host {
 
     /// `pixels` perm. Pre-crop frame (oriented/lens-corrected), 8-bit sRGB, long edge clamped to 64..=1536.
     pub fn photo_pixels(photo: &str, long_edge: u32) -> Result<crate::Pixels, String> {
-        let mut buf = call_raw("photo.pixels", json!({"photo": photo, "longEdge": long_edge}))?;
+        pixels_reply(call_raw("photo.pixels", json!({"photo": photo, "longEdge": long_edge}))?)
+    }
+
+    /// The host's reply to `photo.pixels`, checked to hold `width × height` RGB pixels.
+    pub(crate) fn pixels_reply(mut buf: Vec<u8>) -> Result<crate::Pixels, String> {
         // Decode & drain base64 before JSON parse to avoid double allocation in wasm interpreter.
         const KEY: &[u8] = b"\"data\":\"";
         let data = buf
@@ -1022,12 +1027,12 @@ pub mod job {
         let _ = host::call("job.itemFailed", json!({"why": why}));
     }
 
-    /// True if stopped by user or shutdown ([`stop_reason`]). Subsequent host calls fail; `continue` replies are ignored.
+    /// True if stopped by user, shutdown or catalog switch ([`stop_reason`]). Subsequent host calls fail; `continue` replies are ignored.
     pub fn cancelled() -> bool {
         host::call("job.cancelled", json!({})).ok().and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
-    /// `Some("user")` | `Some("shutdown")` (~2s grace) | `None`.
+    /// `Some("user")` | `Some("shutdown")` (quit, ~2s grace) | `Some("switch")` (catalog closing, same grace) | `None`.
     pub fn stop_reason() -> Option<String> {
         host::call("job.stopReason", json!({})).ok().and_then(|v| v.as_str().map(str::to_string))
     }
@@ -1246,5 +1251,130 @@ mod tests_background {
         let t = Request(json!({"hook": "timer", "timer": "tick", "everySeconds": 30}));
         assert_eq!(t.timer_id(), "tick");
         assert!(Request(json!({})).watched_files().is_empty() && Request(json!({})).timer_id().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_abi {
+    use super::*;
+
+    /// What the host does after `lcc_alloc`: write its bytes at the start of the buffer.
+    fn host_writes(len: i32, bytes: &[u8]) -> i32 {
+        let ptr = __alloc(len);
+        BUFFERS.with(|b| b.borrow_mut().get_mut(&(ptr as u32 as usize)).expect("allocated")[..bytes.len()].copy_from_slice(bytes));
+        ptr
+    }
+
+    /// The reply `__handle` packed, read as the host reads it.
+    fn reply(packed: i64) -> Value {
+        REPLY.with(|r| {
+            let r = r.borrow();
+            assert_eq!((packed >> 32) as usize, r.len(), "the high half is the length");
+            assert_eq!(packed as u32, addr(&r) as u32, "the low half is the address");
+            serde_json::from_slice(&r).expect("the reply is JSON")
+        })
+    }
+
+    fn echo(r: &Request) -> Result<Value, String> {
+        if r.hook() == "fail" { Err("it failed".into()) } else { Ok(json!({"hook": r.hook()})) }
+    }
+
+    fn call(alloc: i32, bytes: &[u8], len: i32) -> Value {
+        reply(__handle(host_writes(alloc, bytes), len, echo))
+    }
+
+    fn is_bad_request(v: &Value) -> bool {
+        v["error"].as_str().is_some_and(|e| e.starts_with("bad request: "))
+    }
+
+    #[test]
+    fn a_request_is_the_first_len_bytes_of_its_buffer() {
+        let req = br#"{"hook":"command"}"#;
+        let n = req.len() as i32;
+        // the buffer is larger than the request: what is past `len` is not part of it
+        let mut bytes = req.to_vec();
+        bytes.extend_from_slice(b"}}}garbage");
+        let all = bytes.len() as i32;
+        assert_eq!(call(all, &bytes, n), json!({"ok": {"hook": "command"}}));
+        assert!(is_bad_request(&call(all, &bytes, n - 1)), "one byte short");
+        assert!(is_bad_request(&call(all, &bytes, n + 1)), "one byte more");
+        // a length past the buffer reads the buffer, no further; a negative one reads nothing
+        assert_eq!(call(n, req, n + 1000), json!({"ok": {"hook": "command"}}));
+        assert!(is_bad_request(&call(n, req, -1)));
+        assert!(is_bad_request(&call(n, req, 0)));
+    }
+
+    #[test]
+    fn a_buffer_is_handled_once_and_an_unknown_address_is_an_error() {
+        let req = br#"{"hook":"command"}"#;
+        let ptr = host_writes(req.len() as i32, req);
+        assert_eq!(reply(__handle(ptr, req.len() as i32, echo))["ok"]["hook"], "command");
+        assert!(is_bad_request(&reply(__handle(ptr, req.len() as i32, echo))), "the buffer was given back");
+        assert!(is_bad_request(&reply(__handle(ptr.wrapping_add(1), 4, echo))));
+    }
+
+    #[test]
+    fn a_handlers_error_is_the_reply() {
+        let req = br#"{"hook":"fail"}"#;
+        assert_eq!(call(req.len() as i32, req, req.len() as i32), json!({"error": "it failed"}));
+    }
+
+    #[test]
+    fn alloc_gives_a_zeroed_buffer_of_at_least_one_byte() {
+        for (asked, got) in [(-5, 1), (0, 1), (1, 1), (2, 2), (4096, 4096)] {
+            let ptr = __alloc(asked);
+            let v = BUFFERS.with(|b| b.borrow_mut().remove(&(ptr as u32 as usize))).expect("kept until handled");
+            assert_eq!(v, vec![0u8; got], "asked {asked}");
+        }
+    }
+
+    #[test]
+    fn the_manifest_is_packed_as_length_and_address() {
+        for text in [r#"{"id":"x","name":"X"}"#, "", "é"] {
+            let packed = __manifest(text);
+            MANIFEST.with(|m| {
+                let m = m.borrow();
+                assert_eq!(m.as_slice(), text.as_bytes());
+                assert_eq!((packed >> 32) as usize, text.len());
+                assert_eq!(packed as u32, addr(&m) as u32);
+            });
+        }
+    }
+
+    #[test]
+    fn a_host_reply_is_ok_or_error() {
+        let parse = |s: &str| host::parse_reply(s.as_bytes());
+        assert_eq!(parse(r#"{"ok":{"a":1}}"#), Ok(json!({"a": 1})));
+        assert_eq!(parse(r#"{}"#), Ok(Value::Null), "neither: nothing");
+        assert_eq!(parse(r#"{"error":"no such photo"}"#), Err("no such photo".into()));
+        assert_eq!(parse(r#"{"error":{"code":3},"ok":1}"#), Err(r#"{"code":3}"#.into()), "an error wins over ok");
+        assert_eq!(parse(r#"{"error":null}"#), Err("null".into()), "any `error` member is an error");
+        assert!(parse("not json").is_err_and(|e| e.starts_with("bad host reply: ")));
+    }
+
+    #[test]
+    fn pixels_must_be_width_by_height_rgb() {
+        let rgb: Vec<u8> = (0..12).collect();
+        let data = crate::base64::encode(&rgb);
+        let get = |s: String| host::pixels_reply(s.into_bytes());
+        // the data is taken out before the JSON is parsed, or (spaced differently) read from the parsed reply
+        for sep in [":", ": "] {
+            let ok = get(format!(r#"{{"ok":{{"width":2,"height":2,"data"{sep}"{data}"}}}}"#));
+            assert_eq!(ok, Ok(Pixels { width: 2, height: 2, rgb: rgb.clone() }));
+            for (w, h) in [(2u64, 1u64), (2, 3), (3, 2), (1, 2), (0, 0), (4, 4), (u64::MAX, 2), (1 << 32, 1 << 32), ((1 << 63) + 2, 2)] {
+                let got = get(format!(r#"{{"ok":{{"width":{w},"height":{h},"data"{sep}"{data}"}}}}"#));
+                assert!(got.as_ref().is_err_and(|e| e.starts_with("photo.pixels: ")), "{w} x {h}: {got:?}");
+            }
+        }
+        // one byte short of, and one over, width x height x 3
+        for n in [11usize, 13] {
+            let data = crate::base64::encode(&vec![7u8; n]);
+            assert!(get(format!(r#"{{"ok":{{"width":2,"height":2,"data":"{data}"}}}}"#)).is_err(), "{n} bytes");
+        }
+        assert_eq!(get(format!(r#"{{"ok":{{"height":2,"data":"{data}"}}}}"#)), Err("photo.pixels: no `width`".into()));
+        assert_eq!(get(format!(r#"{{"ok":{{"width":2,"data":"{data}"}}}}"#)), Err("photo.pixels: no `height`".into()));
+        assert_eq!(get(r#"{"error":"not allowed"}"#.into()), Err("not allowed".into()));
+        assert!(get(r#"{"ok":{"width":2,"height":2,"data":"!!!!"}}"#.into()).is_err());
+        assert!(get(r#"{"ok":{"width":2,"height":2,"data":"unterminated"#.into()).is_err());
     }
 }

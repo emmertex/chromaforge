@@ -30,9 +30,23 @@ pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
             keep_alive = true;
         }
     }
+    if app.session.similar.is_some() {
+        match app.session.execute("library.findSimilar", &json!({"pump":true})) {
+            Ok(v) if v.field("active") == true => keep_alive = true,
+            Ok(v) => similar_summary(app, ctx, &v),
+            Err(e) => app.toast_error(ctx, e.to_string()),
+        }
+    }
     if keep_alive {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+}
+
+pub(crate) fn similar_summary(app: &mut LccApp, ctx: &egui::Context, result: &Value) {
+    let Some(photos) = result.field("photos").as_array() else { return };
+    let n = photos.len();
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    app.toast(ctx, crate::i18n::tr_format!("{n} similar photo{} · View ▸ Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n));
 }
 
 fn show_message_toast(app: &mut LccApp, text: String) {

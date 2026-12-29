@@ -126,7 +126,8 @@ fn listing(dir: &Path) -> Vec<String> {
 /// Divergences:
 /// - Symlink: store/log-thread replace link; `safe_file` writes through.
 /// - Leftover `<name>.tmp`: store/log-thread consume it; `safe_file` uses unique tmp and leaves it.
-/// - Dir at target: `safe_file` fails pre-write; log-thread removes tmp; store leaves `<name>.tmp`.
+/// - Dir at target: `safe_file` fails pre-write; the store and the log thread fail at the rename and remove their tmp (they
+///   share `store::stage_and_publish`; the store used to leave `<name>.tmp` behind).
 #[cfg(unix)]
 #[test]
 fn the_atomic_writers_agree_on_the_contract_and_differ_only_where_stated() {
@@ -185,11 +186,6 @@ fn the_atomic_writers_agree_on_the_contract_and_differ_only_where_stated() {
         std::fs::write(dir.join(NAME).join("inside"), b"x").unwrap();
         assert!(write(w, dir, b"no", false).is_err(), "{w:?}, folder");
         assert_eq!(std::fs::read(dir.join(NAME).join("inside")).unwrap(), b"x", "{w:?}, folder: untouched");
-        let left = listing(dir);
-        if matches!(w, Writer::StoreData | Writer::StoreWith) {
-            assert_eq!(left, [NAME.to_string(), leftover.clone(), "elsewhere".to_string()], "{w:?}, folder: the store leaves its temp file");
-        } else {
-            assert_eq!(left, [NAME, "elsewhere"], "{w:?}, folder: no temp file left");
-        }
+        assert_eq!(listing(dir), [NAME, "elsewhere"], "{w:?}, folder: no temp file left");
     }
 }

@@ -104,10 +104,7 @@ fn fitted_head_path(models_dir: &Path, model_id: &str) -> PathBuf {
 }
 
 fn read_head(path: &Path) -> Result<Head, String> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    f.take(aesthetic::MAX_HEAD_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = lcc_readcap::read(path, aesthetic::MAX_HEAD_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
     Head::from_json(&bytes)
 }
 
@@ -531,3 +528,22 @@ impl Session {
 #[cfg(test)]
 #[path = "tests_ml_aesthetic.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fitted_head_file_is_refused_past_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-mlaes-head");
+        let file = dir.join("aesthetic-x.json");
+        std::fs::write(&file, vec![b' '; usize::try_from(aesthetic::MAX_HEAD_BYTES).unwrap() + 1]).unwrap();
+        assert!(read_head(&file).is_err(), "one over the cap");
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_head(&file).map(|_| ())).expect("a FIFO must not be opened").is_err());
+    }
+}

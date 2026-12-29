@@ -31,11 +31,7 @@ const BATCH: usize = 8;
 
 /// The review dialog's first size (points). It can be resized; the photo grid takes the height.
 pub(crate) const DIALOG_SIZE: [f32; 2] = [960.0, 720.0];
-/// Memory keys: where the photo grid ended and where the dialog's content (its buttons) ended, last
-/// frame. Their difference is the room the grid leaves below it.
-const GRID_BOTTOM: &str = "import-grid-bottom";
-const CONTENT_BOTTOM: &str = "import-content-bottom";
-/// Room below the grid before it has been measured (more than the options and buttons take).
+/// Room below the grid (more than the options and buttons take).
 const DEFAULT_BELOW_GRID: f32 = 360.0;
 
 /// Height of the photo grid: what is `available` once `below` (options and buttons) is left free,
@@ -45,14 +41,8 @@ pub(crate) fn grid_height(available: f32, below: f32, row: f32) -> f32 {
     if h.is_finite() { h.max(row) } else { (DIALOG_SIZE[1] - DEFAULT_BELOW_GRID).max(row) }
 }
 
-/// Remember where the review dialog's content ends this frame (after its buttons), for
-/// [`grid_height`] on the next.
-pub(crate) fn note_dialog_bottom(ui: &egui::Ui) {
-    if !ui.is_sizing_pass() {
-        let y = ui.min_rect().bottom();
-        ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(CONTENT_BOTTOM), y));
-    }
-}
+/// The largest number the import dialog's "Start at" takes (as Rename Photos').
+pub(crate) const RENAME_START_MAX: u32 = 999_999;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -95,12 +85,20 @@ pub struct ImportDialog {
     pub keywords: String,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
+    /// Copy: a folder made inside the destination, the organized folders inside it (Lightroom
+    /// Classic's Into Subfolder): [`ImportDialog::subfolder`].
+    pub into_subfolder: bool,
+    /// Copy: the subfolder's name (kept while Into Subfolder is off).
+    pub subfolder: String,
     /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or `custom` ([`ImportDialog::folder_template`]).
     pub organize: String,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
     pub folder_template: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
+    /// Copy, with a rename template: the number `{seq}` starts at (0 = 1, the engine's default). The
+    /// last import with renaming leaves the next number here; an import preset does not keep it.
+    pub rename_start: u32,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// When true, an inline creator for a new metadata preset is shown.
@@ -381,18 +379,32 @@ impl ImportDialog {
             if !self.destination.trim().is_empty() {
                 *params.field_mut("destination") = json!(self.destination.trim());
             }
+            if let Some(sub) = self.subfolder_param()? {
+                *params.field_mut("subfolder") = json!(sub);
+            }
             if let Some(o) = self.organize_param()? {
                 *params.field_mut("organize") = json!(o);
             }
             if !self.rename.trim().is_empty() {
                 *params.field_mut("rename") = json!(self.rename.trim());
-                *params.field_mut("renameStart") = json!(1);
+                *params.field_mut("renameStart") = json!(self.rename_start.clamp(1, RENAME_START_MAX));
             }
             if self.dng && !self.move_files {
                 *params.field_mut("dng") = json!(true);
             }
         }
         Ok(params)
+    }
+
+    /// The `subfolder` param: the name, while Into Subfolder is on.
+    pub fn subfolder_param(&self) -> Result<Option<String>, String> {
+        if !self.into_subfolder {
+            return Ok(None);
+        }
+        if let Some(e) = lcc_engine::import::subfolder_error(&self.subfolder) {
+            return Err(e);
+        }
+        Ok(Some(self.subfolder.trim().to_string()))
     }
 
     pub fn organize_param(&self) -> Result<Option<String>, String> {
@@ -432,6 +444,9 @@ pub struct ImportTask {
     pub done: usize,
     params: Value,
     pub imported: usize,
+    /// With a rename template: the number the next file would get for `{seq}`, as the batches added so far
+    /// left it ([`lcc_engine::import::ImportReport::rename_next`]).
+    pub rename_next: Option<u32>,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
     pub duplicates: usize,
@@ -486,9 +501,26 @@ pub struct ImportTask {
     pub finish_previews: Option<String>,
     /// The photos this import added or restored, in order (for the finishing).
     ids: Vec<u64>,
+    /// The library the run was made for ([`lcc_engine::Session::library_generation`], taken when the run starts: the job
+    /// holds what that library knew). Another one open by the time a batch is committed (the engine opened the library
+    /// again after an internal error) ends the import: its batches are never committed into it.
+    library: Option<u64>,
 }
 
 impl ImportTask {
+    /// Stop the import: the worker ends at its next file, and nothing it readied is committed. (Dropping the run does
+    /// the same; this says it.)
+    pub(crate) fn stop(self) {
+        if let Some(run) = &self.run {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The library this import works on is not the open one any more.
+    fn library_changed(&self, app: &LccApp) -> bool {
+        self.library.is_some_and(|g| g != app.session.library_generation())
+    }
+
     /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
     pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
@@ -653,6 +685,10 @@ impl ImportRun {
 /// A folder scan running on a worker thread (a network share can take minutes to read; the
 /// window must keep answering meanwhile).
 pub struct ScanTask {
+    /// The library the scan was made in ([`lcc_engine::Session::library_generation`]): what it found (the files the
+    /// library has, the albums and stacks it names) is of that one. If the engine opened the library again meanwhile the
+    /// result is dropped.
+    library: u64,
     pub(crate) progress: std::sync::Arc<ScanProgress>,
     rx: std::sync::mpsc::Receiver<ScanOutput>,
     /// Open the review with "copy into the library" checked (a camera / card).
@@ -736,8 +772,19 @@ pub fn open_with_subfolders(app: &mut LccApp, paths: Vec<String>, subfolders: bo
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan =
-        Some(ScanTask { progress, rx, copy: false, destination: None, album: None, browse: false, sources, guard, subfolders, camera_roll: false });
+    app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
+        progress,
+        rx,
+        copy: false,
+        destination: None,
+        album: None,
+        browse: false,
+        sources,
+        guard,
+        subfolders,
+        camera_roll: false,
+    });
     Ok(json!({"scanning": true}))
 }
 
@@ -765,7 +812,19 @@ pub fn rescan_with_subfolders(app: &mut LccApp, d: &ImportDialog, subfolders: bo
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy, destination: None, album, browse: false, sources, guard, subfolders, camera_roll: false });
+    app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
+        progress,
+        rx,
+        copy,
+        destination: None,
+        album,
+        browse: false,
+        sources,
+        guard,
+        subfolders,
+        camera_roll: false,
+    });
     Ok(json!({"scanning": true}))
 }
 
@@ -864,6 +923,7 @@ pub fn browse(app: &mut LccApp, path: &str, subfolders: Option<bool>, show: Opti
     job();
     let guard = scan_guard(app, &progress, true);
     app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
         progress,
         rx,
         copy: false,
@@ -907,6 +967,11 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
     };
     let Some(task) = app.scan.take() else { return };
     if task.progress.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    // (the library was opened again after an internal error: what the scan found is about the one before)
+    if task.library != app.session.library_generation() {
+        crate::torn_notice::task_stopped(app, crate::torn_notice::StoppedTask::FolderScan);
         return;
     }
     app.session.import_probes = out.probes;
@@ -960,6 +1025,8 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             let mut d = ImportDialog::new(out.candidates);
             // the preset stack and camera profiles used last (the Import tab's, kept between sessions)
             d.take_stack_of(&app.ui.settings.import_tab.opts);
+            // and where the last import with renaming left the numbering
+            d.rename_start = app.ui.settings.import_tab.opts.rename_start;
             d
         }
     };
@@ -1039,6 +1106,7 @@ pub(crate) fn stall_scan_of(app: &mut LccApp, browse: bool) -> Box<dyn std::any:
     let (tx, rx) = std::sync::mpsc::channel::<ScanOutput>();
     let guard = scan_guard(app, &progress, false);
     app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
         progress,
         rx,
         copy: false,
@@ -1051,6 +1119,13 @@ pub(crate) fn stall_scan_of(app: &mut LccApp, browse: bool) -> Box<dyn std::any:
         camera_roll: false,
     });
     Box::new(tx)
+}
+
+/// An import of `paths` started the way a drop of photos starts one (tests).
+#[cfg(test)]
+pub(crate) fn start_paths_for_test(app: &mut LccApp, paths: Vec<String>) {
+    let undo0 = app.session.undo.len();
+    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), undo0, false));
 }
 
 /// Whether an import or any scan (the review's, or a Local folder browse) is running, or a finished scan's
@@ -1068,6 +1143,11 @@ pub fn can_open(app: &LccApp) -> bool {
 }
 
 impl ScanTask {
+    /// Stop the scan: its worker ends at its next file and what it found is not used.
+    pub(crate) fn stop(self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+
     /// `{done, total}` for `ui.inspect` (total is 0 while the folders are still being listed).
     pub fn status(&self) -> Value {
         json!({"done": self.progress.done.load(Ordering::Relaxed), "total": self.progress.total.load(Ordering::Relaxed)})
@@ -1233,6 +1313,39 @@ pub fn drop_paths(app: &mut LccApp, ctx: &egui::Context, paths: Vec<String>) {
     }
 }
 
+/// Photos or folders dropped while the import dialog is open: they replace its source, exactly as Choose Folder… /
+/// Choose Files… do (`file.addPhotos` with the paths, the dialog's Include subfolders setting), and always go through
+/// the review, since the dialog is already open. Returns false when the drop is not only photos (a preset, a face
+/// model), which the caller refuses like any other dialog's drop.
+pub fn take_drop_on_dialog(app: &mut LccApp, ctx: &egui::Context, dropped: &[String]) -> bool {
+    let drop = crate::drop_overlay::classify(dropped.to_vec());
+    if drop.photos.is_empty() || !drop.models.is_empty() || !drop.presets.is_empty() {
+        return false;
+    }
+    ctx.request_repaint();
+    if app.lightroom.is_some() {
+        app.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+        return true;
+    }
+    if running(app) {
+        app.toast(ctx, crate::i18n::tr("An import is running"));
+        return true;
+    }
+    // dropped files are shown under Files & folders, so the dialog leaves its Immich source
+    let subfolders = match &mut app.ui.dialog {
+        Some(crate::state::Dialog::Import { opts }) => {
+            opts.immich = false;
+            opts.subfolders
+        }
+        _ => true,
+    };
+    if let Err(e) = app.run("file.addPhotos", json!({"paths": drop.photos, "subfolders": subfolders})) {
+        log::warn!("drop: {e}");
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+    }
+    true
+}
+
 /// The activity kind of a browse's folder read (`library.browse` in the Import tab): a scan, not
 /// [`lcc_engine::activity::Activity::user_work`].
 pub(crate) const BROWSE_READ_KIND: &str = "scan";
@@ -1267,6 +1380,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         }
         match started {
             Ok(run) => {
+                task.library = Some(app.session.library_generation());
                 // (reading a folder to browse it is not the user's own work the way an import is:
                 // the photos being culled meanwhile are prepared, and their neighbours made ahead;
                 // as an "import" it held all of that back for the whole read, 90 s for a wedding)
@@ -1293,6 +1407,11 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         task.moved_on = true;
     }
     for prepared in batches.into_iter().flatten() {
+        // (a batch is never committed into a library other than the one its files were readied against: the one a
+        // command of this very frame, or the batch before, had the engine open again)
+        if task.library_changed(app) {
+            break;
+        }
         commit_batch(app, &mut task, prepared);
         // arriving photos don't take over the selection
         if let Some(sel) = &task.keep_selection {
@@ -1302,6 +1421,11 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         if task.browse && app.session.source == lcc_engine::LibrarySource::Folder {
             app.session.keep_active_in_view();
         }
+    }
+    if task.library_changed(app) {
+        crate::torn_notice::task_stopped(app, crate::torn_notice::StoppedTask::Import);
+        task.stop();
+        return;
     }
     task.left = Some((app.session.selection.clone(), app.session.source));
     if let Some(run) = &task.run {
@@ -1341,6 +1465,10 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
             }
             let len = |k: &str| v.field(k).as_array().map_or(0, Vec::len);
             task.imported += len("imported");
+            // the number the next file would get: the highest the import has given out, plus one
+            if let Some(next) = v.field("renameNext").as_u64().and_then(|n| u32::try_from(n).ok()) {
+                task.rename_next = task.rename_next.max(Some(next));
+            }
             task.restored += len("restored");
             task.duplicates += len("duplicates");
             task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
@@ -1456,6 +1584,16 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
         if gave_up > 0 {
             log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
         }
+    }
+    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing
+    // was added, nor for an Auto Import: its numbering is its own and starts at 1, so storing it
+    // would move the Import dialog's Start at, possibly backwards)
+    if !task.cancelled
+        && !task.auto
+        && task.imported > 0
+        && let Some(next) = task.rename_next
+    {
+        app.ui.settings.import_tab.opts.rename_start = next.clamp(1, RENAME_START_MAX);
     }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -1639,6 +1777,14 @@ pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Copy to / Move to's Choose…: the folder comes back as `import.chooseDestination` (the review's
+/// options, or the Import tab's with `tab`) once the chooser closes.
+pub(crate) fn choose_destination(app: &mut LccApp, ctx: &egui::Context, tab: bool) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+    let params = if tab { json!({"tab": true}) } else { json!({}) };
+    crate::pick::choose(app, ctx, "import.chooseDestination", &params, "path", req, crate::pick::folder_now, None);
+}
+
 /// The dialog body: options, then the candidate grid.
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let t = Tokens::get(ui.ctx());
@@ -1732,29 +1878,19 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let avail = ui.available_width();
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let rows = n.div_ceil(cols);
-    // as tall as the window leaves after the options and buttons below it (measured last frame),
-    // so resizing the dialog resizes the grid
-    let below = ui.ctx().data(|m| {
-        let y = |key: &str| m.get_temp::<f32>(egui::Id::new(key));
-        y(CONTENT_BOTTOM).zip(y(GRID_BOTTOM)).map(|(content, grid)| content - grid)
-    });
-    let grid_h = grid_height(ui.available_height(), below.unwrap_or(DEFAULT_BELOW_GRID), cell + 26.0);
-    let grid =
-        egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-            let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
-            for i in 0..n {
-                let (c, r) = (i % cols, i / cols);
-                let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + 26.0)), vec2(cell, cell + 20.0));
-                if !local.intersects(viewport.expand(cell)) {
-                    continue;
-                }
-                let rect = local.translate(area.min.to_vec2());
-                candidate_cell(app, ui, d, i, rect);
+    let grid_h = grid_height(ui.available_height(), DEFAULT_BELOW_GRID, cell + 26.0);
+    egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
+        for i in 0..n {
+            let (c, r) = (i % cols, i / cols);
+            let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + 26.0)), vec2(cell, cell + 20.0));
+            if !local.intersects(viewport.expand(cell)) {
+                continue;
             }
-        });
-    if !ui.is_sizing_pass() {
-        ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(GRID_BOTTOM), grid.inner_rect.bottom()));
-    }
+            let rect = local.translate(area.min.to_vec2());
+            candidate_cell(app, ui, d, i, rect);
+        }
+    });
     ui.add_space(4.0);
     // options
     if !d.sources.is_empty() {
@@ -1819,16 +1955,28 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             ui.spacing_mut().item_spacing.x = 4.0;
             let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
             ui.label(egui::RichText::new(shown).color(Tokens::get(ui.ctx()).text_label));
-            if app.services.pick_folder.is_some()
-                && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-            {
-                d.destination = f;
+            if app.services.pick_folder.is_some() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked() {
+                choose_destination(app, ui.ctx(), false);
             }
             if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDestReset", crate::i18n::tr("Library"), false).clicked() {
                 d.destination.clear();
             }
         });
+        // Lightroom Classic's Into Subfolder: one folder inside the destination, the Folders below inside it
+        field(ui, "Into Subfolder", |ui| {
+            let r = ui.checkbox(&mut d.into_subfolder, "");
+            register(ui.ctx(), "check:importSubfolder", r.rect);
+            let r = ui.add_enabled(
+                d.into_subfolder,
+                egui::TextEdit::singleline(&mut d.subfolder).hint_text(crate::i18n::tr("Subfolder name")).desired_width(220.0),
+            );
+            register(ui.ctx(), "field:importSubfolder", r.rect);
+        });
+        if d.into_subfolder
+            && let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder)
+        {
+            ui.label(egui::RichText::new(e).color(Tokens::get(ui.ctx()).caution).small());
+        }
         field(ui, "Folders", |ui| {
             let opts = [
                 ("date", "By day (YYYY/YYYY-MM-DD)"),
@@ -2205,6 +2353,95 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
     });
 }
 
+/// The Metadata rows in the new look's form: the preset's menu and, while a new one is made, its name, creator and
+/// copyright with Save Preset and Cancel (same widget ids as [`metadata_preset_picker`]).
+pub(crate) fn metadata_preset_dense(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    use crate::dialog_frame::form_row;
+    let cur = if d.creating_meta_preset {
+        crate::i18n::tr("New preset…").to_string()
+    } else if d.metadata_preset.is_empty() {
+        crate::i18n::tr("None").to_string()
+    } else {
+        d.metadata_preset.clone()
+    };
+    form_row(ui, "Metadata", |ui| {
+        crate::import_screen::menu_button(ui, "importMetadata", &cur, |ui| {
+            let none_btn = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
+            register(ui.ctx(), "button:importMetaNone", none_btn.rect);
+            if none_btn.clicked() {
+                d.metadata_preset.clear();
+                d.creating_meta_preset = false;
+            }
+            for m in &app.session.metadata_presets {
+                let r = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
+                register(ui.ctx(), format!("button:importMetaPreset-{}", m.name), r.rect);
+                if r.clicked() {
+                    d.metadata_preset = m.name.clone();
+                    d.creating_meta_preset = false;
+                }
+            }
+            ui.separator();
+            let new_btn = ui.selectable_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
+            register(ui.ctx(), "button:importMetaNewPreset", new_btn.rect);
+            if new_btn.clicked() {
+                d.creating_meta_preset = true;
+                if d.new_meta_creator.is_empty() {
+                    d.new_meta_creator = app.session.import_defaults.creator.clone();
+                }
+                if d.new_meta_copyright.is_empty() {
+                    d.new_meta_copyright = app.session.import_defaults.copyright.clone();
+                }
+            }
+            let import_btn = ui.button(crate::i18n::tr("Import Presets…"));
+            register(ui.ctx(), "button:importMetaImportPresets", import_btn.rect);
+            if import_btn.clicked() {
+                let _ = app.run("file.importPresets", json!({}));
+            }
+        });
+    });
+    if !d.creating_meta_preset {
+        return;
+    }
+    let fields: [(&str, &'static str, &str, &mut String); 3] = [
+        ("Name", "field:importMetaPresetName", "Preset name", &mut d.new_meta_name),
+        ("Creator", "field:importMetaPresetCreator", "Creator name", &mut d.new_meta_creator),
+        ("Copyright", "field:importMetaPresetCopyright", "© Year Name", &mut d.new_meta_copyright),
+    ];
+    for (label, widget, hint, text) in fields {
+        form_row(ui, label, |ui| {
+            let rect = ui.max_rect();
+            let tf = crate::text_field::TextField::singleline(widget, text).hint(crate::i18n::tr(hint));
+            crate::panels::lib_form::text_in(ui, rect, tf, widget, 1);
+        });
+    }
+    let can_save = !d.new_meta_name.trim().is_empty();
+    let (mut save, mut cancel) = (false, false);
+    form_row(ui, "", |ui| {
+        let rect = ui.max_rect();
+        let w = crate::look::style_of(ui).grid.number_w * 3.0;
+        let (c, rest) = crate::import_screen::key_at_end(ui, rect, "importMetaPresetCancel", "Cancel", w * 2.0 / 3.0, true);
+        cancel = c;
+        let (s, _) = crate::import_screen::key_at_end(ui, rest, "importMetaPresetSave", "Save Preset", w, can_save);
+        save = s;
+    });
+    if save && can_save {
+        let name = d.new_meta_name.trim().to_string();
+        let mut fields = serde_json::Map::new();
+        if !d.new_meta_creator.trim().is_empty() {
+            fields.insert("creator".into(), json!(d.new_meta_creator.trim()));
+        }
+        if !d.new_meta_copyright.trim().is_empty() {
+            fields.insert("copyright".into(), json!(d.new_meta_copyright.trim()));
+        }
+        let _ = app.session.execute("metadata.savePreset", &json!({ "name": name, "fields": fields }));
+        d.metadata_preset = name;
+        d.creating_meta_preset = false;
+    }
+    if cancel {
+        d.creating_meta_preset = false;
+    }
+}
+
 pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: usize, rect: Rect) {
     let t = Tokens::get(ui.ctx());
     let Some(c) = d.candidates.get(i).cloned() else { return };
@@ -2217,7 +2454,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
     p.rect_filled(img, 3.0, t.skeleton);
     // thumbnail (background job; the grid only asks for the cells in view)
     let slot = Slot::Import(i as u32);
-    if !app.renderer.textures.contains_key(&slot)
+    if !app.renderer.has_current(slot)
         && let Some(job) = app.session.candidate_thumb_job(&c, 192, i as u64)
     {
         app.renderer.request_quick(slot, job, 4);
@@ -2331,7 +2568,7 @@ pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str, kind: Temp
             if unknown.len() == 1 { "s" } else { "" },
             s = s
         );
-        ui.label(egui::RichText::new(text).color(Tokens::get(ui.ctx()).caution));
+        crate::import_screen::note(ui, egui::RichText::new(text).color(Tokens::get(ui.ctx()).caution));
     }
 }
 
@@ -2419,7 +2656,11 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lcc_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() {
+        c.name.clone()
+    } else {
+        lcc_engine::rename::expand(d.rename.trim(), &q, d.rename_start.clamp(1, RENAME_START_MAX) as usize)
+    };
     let root = if d.destination.trim().is_empty() {
         app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
     } else {
@@ -2427,6 +2668,7 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
+    parts.extend(d.subfolder_param().ok().flatten().and_then(|n| lcc_engine::import::subfolder_folder(&n)));
     parts.extend(organize.folders(&q));
     parts.push(name);
     Some(parts.join(sep))
@@ -2528,6 +2770,22 @@ fn camera_profile_options(camera: Option<&str>) -> Vec<(String, String)> {
 /// screen): a narrow menu cut "R5 C · 74 (4)"'s profiles to a few letters.
 fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], value: &mut String) {
     let cur = options.iter().find(|(o, _)| o == value).map(|(_, n)| n.clone()).unwrap_or_else(|| value.clone());
+    if crate::dialog_frame::lib_form(ui) {
+        // the new look: a drop-down across the control column, its profiles in a scrolling menu
+        let rect = ui.max_rect();
+        let r = crate::look::parts::dropdown(ui, rect, ("importProfile", id), &cur, crate::look::PLAIN);
+        register(ui.ctx(), format!("combo:{id}"), rect);
+        let width = rect.width();
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(width);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (o, name) in options {
+                    ui.selectable_value(value, o.clone(), name);
+                }
+            });
+        });
+        return;
+    }
     let list_w = combo_list_width(ui, options.iter().map(|(_, n)| n.as_str()));
     let width = ui.available_width().max(120.0);
     let combo = crate::widgets::combo_box(id.to_string()).selected_text(cur).width(width).height(300.0).show_ui(ui, |ui| {
@@ -2561,12 +2819,6 @@ pub(crate) fn camera_profile_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
         }
     };
     row(ui, "Camera Profile", &mut |ui| profile_combo(ui, "importCameraProfile", &camera_profile_options(None), &mut d.camera_profile));
-    // for Add to My Photos; browsed photos never render with it (`Session::browse_profile`)
-    app.session.import_profile_choice = if d.camera_profile.is_empty() {
-        lcc_engine::profile_bodies::ImportProfile::PerBody(d.per_body.clone())
-    } else {
-        lcc_engine::profile_bodies::ImportProfile::All(d.camera_profile.clone())
-    };
     if !d.camera_profile.is_empty() {
         return;
     }
@@ -2589,9 +2841,12 @@ pub(crate) fn camera_profile_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
     for body in rows {
         let label = format!("{} · {} ({})", body.camera, body.serial.trim_start_matches("file:"), body.photos);
         // (the body under the Camera Profile row: the label column is too narrow for it)
-        row(ui, "", &mut |ui: &mut egui::Ui| {
+        let dense = screen && crate::dialog_frame::lib_form(ui);
+        row(ui, if dense { label.as_str() } else { "" }, &mut |ui: &mut egui::Ui| {
             let mut body_row = |ui: &mut egui::Ui| {
-                ui.label(egui::RichText::new(label.as_str()).color(Tokens::get(ui.ctx()).text_dim));
+                if !dense {
+                    ui.label(egui::RichText::new(label.as_str()).color(Tokens::get(ui.ctx()).text_dim));
+                }
                 let mut v = d.per_body.get(&body.body).cloned().unwrap_or_default();
                 let mut options = camera_profile_options(Some(&body.camera));
                 if let Some(first) = options.first_mut() {
@@ -2606,13 +2861,48 @@ pub(crate) fn camera_profile_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                 }
             };
             // (a narrow settings column: the body's name above its menu)
-            if screen {
+            if screen && !dense {
                 ui.vertical(|ui| body_row(ui));
             } else {
                 body_row(ui);
             }
         });
     }
+}
+
+/// One preset of the stack in the new look's form: its place and name, and the keys that move or remove it at the
+/// right end (`button:importPresetUp-{i}` and its siblings).
+fn stack_row_dense(ui: &mut egui::Ui, i: usize, n: usize, name: &str, action: &mut Option<(usize, i32)>) {
+    use crate::look::{Draw, Is, Mark, parts};
+    let rect = ui.max_rect();
+    let g = crate::look::style_of(ui).grid;
+    let keys_w = 3.0 * g.control_h;
+    let keys = Rect::from_min_size(pos2(rect.right() - keys_w, rect.top()), vec2(keys_w, rect.height()));
+    let joints = Draw::of(ui).joined(keys, &[3]);
+    let items = [
+        (Icon::ChevronUp, "Apply earlier", "importPresetUp", i > 0, -1),
+        (Icon::ChevronDown, "Apply later", "importPresetDown", i + 1 < n, 1),
+        (Icon::Close, "Remove from the stack", "importPresetRemove", true, 0),
+    ];
+    for ((icon, tip, id, enabled, delta), j) in items.into_iter().zip(joints.iter()) {
+        let resp = ui.interact(j.content, ui.id().with((id, i)), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        register(ui.ctx(), format!("button:{id}-{i}"), j.content);
+        let d = Draw::of(ui);
+        d.joint(j, Mark::Icon(icon, crate::i18n::tr(tip)), parts::state_of(&resp, Is::when(enabled)));
+        if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+            *action = Some((i, delta));
+        }
+    }
+    let text = Rect::from_min_max(rect.min, pos2(keys.left() - g.step, rect.bottom()));
+    let d = Draw::of(ui);
+    let full = format!("{}. {name}", i + 1);
+    let shown = crate::panels::lib_form::cut_end(&full, text.width(), |t| d.wide(t));
+    d.text(text, egui::Align::Min, rect.center().y, d.body(), &shown);
+    let r = ui.interact(text, ui.id().with(("importPresetName", i)), egui::Sense::hover());
+    if shown != full {
+        r.on_hover_text(full);
+    }
+    register(ui.ctx(), format!("label:importPreset-{i}"), text);
 }
 
 /// The develop presets the import applies, in order (ported from OneSlips' Import panel stack,
@@ -2643,6 +2933,10 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
             .map(|p| crate::i18n::builtin_label(&p.name, p.builtin).to_string())
             .unwrap_or_else(|| crate::i18n::tr("(missing preset)").to_string());
         row(ui, if i == 0 { "Presets" } else { "" }, &mut |ui: &mut egui::Ui| {
+            if screen && crate::dialog_frame::lib_form(ui) {
+                stack_row_dense(ui, i, n, &name, &mut action);
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let sz = vec2(22.0, 22.0);
@@ -2676,6 +2970,30 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
     let mut added: Option<String> = None;
     let mut manage = false;
     row(ui, if n == 0 { "Presets" } else { "" }, &mut |ui: &mut egui::Ui| {
+        if screen && crate::dialog_frame::lib_form(ui) {
+            // the new look: the menu and Manage Presets… share the control column when it is wide enough, else two rows
+            let rect = ui.max_rect();
+            let narrow = rect.width() < 280.0;
+            let rest = if narrow {
+                rect
+            } else {
+                let w = (crate::look::style_of(ui).grid.number_w * 4.0).min((rect.width() / 2.0).floor());
+                let (clicked, rest) = crate::import_screen::key_at_end(ui, rect, "importPresetsManage", "Manage Presets…", w, true);
+                manage = clicked;
+                rest
+            };
+            let r = crate::look::parts::dropdown(ui, rest, "importPresetAdd", &add_label, crate::look::PLAIN);
+            register(ui.ctx(), "combo:importPresetAdd", rest);
+            let width = rest.width();
+            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(width);
+                if let Some(pid) = crate::panels::presets::picker_rows(ui, "import-preset", &app.session, None) {
+                    added = Some(pid);
+                    ui.close();
+                }
+            });
+            return;
+        }
         let manage_w =
             ui.painter().layout_no_wrap(crate::i18n::tr("Manage Presets…").to_string(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x
                 + ui.spacing().button_padding.x * 2.0;
@@ -2697,6 +3015,12 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
             manage = true;
         }
     });
+    if screen && crate::dialog_frame::lib_form(ui) && crate::panels::lib_form::Form::of(ui).cols.control_w < 280.0 {
+        crate::panels::lib_form::row(ui, "", crate::look::style_of(ui).grid.control_h, |ui, rect| {
+            let (clicked, _) = crate::import_screen::key_at_end(ui, rect, "importPresetsManage", "Manage Presets…", rect.width(), true);
+            manage = clicked;
+        });
+    }
     if manage && let Err(e) = app.run("dialog.presetsManager", serde_json::json!({})) {
         app.toast_error(ui.ctx(), e);
     }
@@ -2746,6 +3070,27 @@ pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Into Subfolder: the name goes to the import while the box is on, and the example path shows
+    /// it between the destination and the organized folders; a path is refused before anything runs.
+    #[test]
+    fn into_subfolder_goes_to_the_import_and_the_example() {
+        let app = crate::LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut d =
+            ImportDialog { copy: true, destination: "/dest".into(), organize: "flat".into(), subfolder: "Trip 2026".into(), ..Default::default() };
+        assert_eq!(d.subfolder_param(), Ok(None), "off: no subfolder, whatever name is kept");
+        d.into_subfolder = true;
+        assert_eq!(d.subfolder_param(), Ok(Some("Trip 2026".into())));
+        d.candidates = vec![lcc_engine::import::ImportCandidate { path: "/card/IMG_1.CR2".into(), name: "IMG_1.CR2".into(), ..Default::default() }];
+        d.checked = vec![true];
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let example = example_destination(&app, &d).expect("example");
+        assert_eq!(example, ["/dest", "Trip 2026", "IMG_1.CR2"].join(sep));
+        d.subfolder = "a/b".into();
+        assert!(d.subfolder_param().is_err());
+        d.subfolder = "  ".into();
+        assert!(d.subfolder_param().is_err(), "on with no name: said, not ignored");
+    }
 
     #[test]
     fn grid_height_follows_the_window() {
@@ -3055,6 +3400,7 @@ mod worker_died_tests {
         let progress = std::sync::Arc::new(ScanProgress::default());
         let guard = scan_guard(&app, &progress, false);
         app.scan = Some(ScanTask {
+            library: app.session.library_generation(),
             progress,
             rx,
             copy: false,

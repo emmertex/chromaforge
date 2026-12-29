@@ -526,7 +526,11 @@ impl NativeMenu {
             }
             if let Some(it) = self.items.get(&key) {
                 let (cmd, params) = (it.cmd.clone(), it.params.clone());
-                let _ = lcc_ui_egui::menubar::run_item(app, &cmd, params);
+                if let Err(e) = lcc_ui_egui::menubar::run_item(app, &cmd, params)
+                    && lcc_ui_egui::menubar::is_print_job(&cmd)
+                {
+                    app.toast_error(ctx, e);
+                }
             }
         }
         let bar = menu_bar(app);

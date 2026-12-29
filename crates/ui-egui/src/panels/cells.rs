@@ -49,8 +49,16 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
     let t = Tokens::get(ui.ctx());
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let expanded = square && app.ui.lib.cell_style == CellStyle::Expanded;
+    // the new look drew this photo's cell itself: its picture, and whether the virtual-copy tag is on it
+    let drawn = super::grid_look::shown(ui.ctx(), id.0);
     if app.ui.lib.cell_index && !expanded {
-        let at = if square { pos2(r.right() - 8.0, r.bottom() - 2.0) } else { pos2(r.left() + 6.0, r.top() + 4.0) };
+        let at = if let Some((pic, _)) = drawn.filter(|_| square) {
+            pos2(pic.right() - 8.0, pic.bottom() - 2.0)
+        } else if square {
+            pos2(r.right() - 8.0, r.bottom() - 2.0)
+        } else {
+            pos2(r.left() + 6.0, r.top() + 4.0)
+        };
         let (align, color, size) = if square {
             (Align2::RIGHT_BOTTOM, Color32::from_white_alpha(28), 26.0)
         } else {
@@ -59,7 +67,16 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         let g = ui.painter().text(at, align, (index + 1).to_string(), t.semibold(size), color);
         register(ui.ctx(), format!("cellIndex:{}", id.0), g);
     }
-    let img = if square { super::detail::fit_texture_rect(image_rect(app, r), shown_size(&p)) } else { r };
+    // on the photo itself, not the square around it (a portrait photo leaves bands at the sides)
+    let img = if let Some((pic, _)) = drawn {
+        pic
+    } else if square {
+        super::detail::fit_texture_rect(image_rect(app, r), shown_size(&p))
+    } else {
+        r
+    };
+    // the decorative badges follow the cell-badges setting (`albums` is what carries it); the
+    // In library badge is functional — a browsed file the library has already — and always shows
     let cell_badges = albums.is_some();
     let mut badges: Vec<(&str, Icon, String, Color32)> = Vec::new();
     if let Some(badge) = p.cull_report.as_deref().and_then(|r| r.effective_badge())
@@ -73,6 +90,10 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         badges.push(("cull", icon, super::metadata::cull_tooltip(report), color));
     }
     if cell_badges {
+        if let Some(at) = &p.exported {
+            let tip = crate::i18n::tr_format!("Exported {date}", date = at.get(..10).unwrap_or(at));
+            badges.push(("exported", Icon::Exported, tip, Color32::WHITE));
+        }
         if cropped(&p.develop) {
             badges.push(("cropped", Icon::Crop, crate::i18n::tr("Cropped").to_string(), Color32::WHITE));
         }
@@ -123,7 +144,8 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         return;
     }
     let size = 18.0;
-    let top = img.top() + if p.virtual_copy_name().is_some() { 30.0 } else { 6.0 };
+    let copy_on_photo = drawn.is_none_or(|(_, on_photo)| on_photo);
+    let top = img.top() + if p.virtual_copy_name().is_some() && copy_on_photo { 30.0 } else { 6.0 };
     let mut x = img.right() - 6.0;
     for (key, icon, tip, color) in badges {
         let br = Rect::from_min_size(pos2(x - size, top), vec2(size, size));
@@ -147,7 +169,8 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
                 _ => None,
             };
             if let Some(cmd) = panel {
-                let _ = app.run(cmd, json!({}));
+                // a click on the badge asks to see the panel it opens
+                let _ = app.run(cmd, json!({"show": true}));
             }
             if key == "gps" {
                 let _ = app.run("module.map", json!({}));
@@ -257,7 +280,8 @@ pub(crate) fn destination_label(d: &lcc_engine::cmd::publish::Destination) -> St
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_destination(app: &mut LccApp, d: &lcc_engine::cmd::publish::Destination) {
     let r = match (&d.url, &d.file) {
-        (Some(url), _) => app.services.open_url.as_mut().map(|f| f(url)),
+        // an Immich server at an http:// address opens too (only a connected account's)
+        (Some(url), _) if app.services.open_url.is_some() => Some(crate::links::open_server_page(app, url).map(|_| ())),
         (None, Some(file)) => app.services.reveal.as_mut().map(|f| f(&file.to_string_lossy())),
         _ => None,
     };
@@ -293,13 +317,32 @@ pub fn view_options(app: &mut LccApp, ui: &mut egui::Ui) {
     let lib = &app.ui.lib;
     let (mut expanded, mut index, mut badges) = (lib.cell_style == CellStyle::Expanded, lib.cell_index, lib.cell_badges);
     let mut names = app.ui.show_filenames;
-    ui.label(egui::RichText::new(crate::i18n::tr("Grid View Style")).strong());
-    ui.horizontal(|ui| {
-        let r = ui.radio_value(&mut expanded, false, crate::i18n::tr("Compact Cells"));
-        register(ui.ctx(), "radio:viewOptions.compact", r.rect);
-        let r = ui.radio_value(&mut expanded, true, crate::i18n::tr("Expanded Cells"));
-        register(ui.ctx(), "radio:viewOptions.expanded", r.rect);
-    });
+    if crate::dialog_frame::in_form(ui) && crate::look::dense(ui).is_some() {
+        // the new look: a card, and the two cell styles as joined keys
+        crate::dialog_frame::group_begin(ui, Some("Grid View Style"));
+        let style = crate::look::style_of(ui);
+        let g = style.grid;
+        let names = [crate::i18n::tr("Compact Cells").to_string(), crate::i18n::tr("Expanded Cells").to_string()];
+        let font = egui::FontId::proportional(style.text.body);
+        let wide = |n: &String| ui.painter().layout_no_wrap(n.clone(), font.clone(), style.ink).size().x.ceil() + 2.0 * (g.pad + g.line);
+        let each = names.iter().map(wide).fold(g.number_w, f32::max).min(ui.available_width() / 2.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(each * 2.0, g.control_h), egui::Sense::hover());
+        for (i, id) in ["radio:viewOptions.compact", "radio:viewOptions.expanded"].into_iter().enumerate() {
+            register(ui.ctx(), id, egui::Rect::from_min_size(rect.min + egui::vec2(each * i as f32, 0.0), egui::vec2(each, rect.height())));
+        }
+        let marks = [crate::look::parts::Mark::Text(&names[0]), crate::look::parts::Mark::Text(&names[1])];
+        if let Some(i) = crate::look::parts::segments(ui, rect, "viewOptionsCells", &marks, Some(usize::from(expanded)), true) {
+            expanded = i == 1;
+        }
+    } else {
+        ui.label(egui::RichText::new(crate::i18n::tr("Grid View Style")).strong());
+        ui.horizontal(|ui| {
+            let r = ui.radio_value(&mut expanded, false, crate::i18n::tr("Compact Cells"));
+            register(ui.ctx(), "radio:viewOptions.compact", r.rect);
+            let r = ui.radio_value(&mut expanded, true, crate::i18n::tr("Expanded Cells"));
+            register(ui.ctx(), "radio:viewOptions.expanded", r.rect);
+        });
+    }
     ui.add_space(6.0);
     let r = ui.checkbox(&mut index, crate::i18n::tr("Show Index Numbers"));
     register(ui.ctx(), "check:viewOptions.index", r.rect);
@@ -379,7 +422,7 @@ pub fn auto_read(app: &mut LccApp) {
 }
 
 fn stat_of(path: &str, naming: lcc_engine::sidecar::SidecarNaming) -> Option<SidecarStat> {
-    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| std::fs::metadata(f).ok()).map(|m| SidecarStat { mtime: mtime(&m), size: m.len() })
+    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| SidecarStat::at(&f))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -448,13 +491,34 @@ mod stat_worker {
     }
 }
 
-fn mtime(m: &std::fs::Metadata) -> i64 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The badge compares the grid's look at a sidecar with the stamp the engine wrote (`SidecarStat::at`): they must be
+    /// the same value for the same file, including a modification time with a fraction of a second.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_grids_look_at_a_sidecar_is_the_one_the_engine_stamps() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let d = lcc_testkit::TempDir::new("cells-stat-parity");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("DSC_0002.NEF");
+        std::fs::write(&original, b"raw").unwrap();
+        let sidecar = d.join("DSC_0002.xmp");
+        std::fs::write(&sidecar, b"<x:xmpmeta/>").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&sidecar).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.75)).unwrap();
+        drop(file);
+        let engine = SidecarStat::at(&sidecar);
+        assert_eq!(engine, Some(SidecarStat { mtime: 1_700_000_000, size: 12 }));
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), engine);
+        // no sidecar: no look, on both sides
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

@@ -613,6 +613,23 @@ impl LightTheme {
     }
 }
 
+/// What the Export popup keeps between openings.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportPopupMemory {
+    /// The loaded preset (empty: none loaded).
+    pub loaded: String,
+    /// Whether "Last export" is what was loaded.
+    pub last: bool,
+    /// The presets ticked to run together.
+    pub ticked: Vec<String>,
+    /// Whether a preset saved from the popup keeps its folder.
+    pub remember_folder: bool,
+    /// The settings on screen as `app.export` params, with `dir`; opens the popup again as it was left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<serde_json::Value>,
+}
+
 /// App-level preferences (Settings dialog). They belong to the app, not a library, and are
 /// saved with the UI state in the app's config folder (`ui.json`, key `settings`); library
 /// preferences (import defaults, XMP, cache size) live in the library's `prefs.json`.
@@ -635,6 +652,10 @@ pub struct AppSettings {
     /// default).
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
+    /// The backup schedule a catalog gets when it is made (never applied to one that already
+    /// exists). A value this version doesn't know reads as the default, once a week.
+    #[serde(deserialize_with = "lenient")]
+    pub new_catalog_backup: lcc_catalog::backup_schedule::BackupSchedule,
     pub startup_view: StartupView,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
@@ -643,24 +664,36 @@ pub struct AppSettings {
     /// Ask before photos dropped on a Folders row move there on disk (the dialog's "Don't ask
     /// again" turns it off).
     pub ask_before_move: bool,
+    /// The Export popup as it was left: the loaded preset, the ticked ones and the settings
+    /// on screen, so it opens again "like you never left", also after Cancel or a restart.
+    pub export_popup: ExportPopupMemory,
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
+    /// macOS: ⌘W and the window's close button quit the app, as the close button does elsewhere (off: they open
+    /// Open Catalog over the current catalog and leave the app running).
+    pub close_window_quits: bool,
+    /// Settings ▸ Connections ▸ External Control: other programs on this machine may control the app through the
+    /// control port (a token in the settings folder lets them find and use it). Off by default; `--control` and
+    /// `<PREFIX>_CONTROL_PORT` take precedence ([`crate::control_channel`]).
+    pub external_control: bool,
+    /// The port External Control asks for (a free one is used when it is taken).
+    pub external_control_port: u16,
     /// Settings ▸ Import ▸ "Import dropped photos without review": photos and folders dropped on the
     /// window are added at once with the library's import settings (Settings ▸ Import) instead of
     /// opening the import review. Off by default: a drop opens the review, as Lightroom does.
     pub import_dropped_directly: bool,
-    /// Settings ▸ Import ▸ "Import as a tab" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
-    /// beside Library, where a browsed folder or card is culled and then imported. On by default;
-    /// off, Import… opens the import review (the dialog) as before.
+    /// Settings ▸ Import ▸ "Cull before import" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
+    /// beside Library, where a browsed folder or card is culled and then imported. Off by default,
+    /// when Import… opens the import review (the dialog). A settings file that holds a value keeps it.
     pub import_as_tab: bool,
     /// The Import tab's settings, kept between sessions ([`crate::import_tab::ImportSettings`]).
     pub import_tab: crate::import_tab::ImportSettings,
     /// The Settings section shown last: Settings… opens there again (LR-PREF-WINDOW).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub settings_tab: String,
-    /// The Settings window's size in points as the user left it (`None`: the default size; fitted
-    /// to the screen when the window opens; OneSlips, LR-PREF-WINDOW).
+    /// The Settings window's size as an earlier version saved it, without its frame: moved to
+    /// `UiState::kept_windows` at the start.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub settings_size: Option<[f32; 2]>,
     /// Where the Settings window lists its categories in the Classic layout (Settings ▸ General ▸
@@ -710,6 +743,9 @@ pub struct AppSettings {
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
     pub preview_limit: u32,
+    /// Settings ▸ Interface: what a drag inside the crop box moves.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_drag_moves: CropDragMoves,
     /// Keep settled rendering quality during adjustments instead of adaptive drafts.
     pub high_quality_adjustment_previews: bool,
     /// Zoomed HDR views keep their last few windows in GPU memory, so panning back or zooming in
@@ -733,6 +769,8 @@ pub struct AppSettings {
     pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Paper a print may use before it is asked about, in mm² (0 = the usual; `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
     /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
     /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
     pub sync_preview_after_s: u32,
@@ -812,7 +850,7 @@ pub struct AppSettings {
     pub ui_font_size: UiFontSize,
     /// Panel sliders on one row or two (Settings ▸ Interface).
     pub slider_layout: crate::theme::SliderLayout,
-    /// The Compact layout (Settings ▸ General ▸ Layout, `view.compactLayout`): Classic's panels
+    /// The Compact layout (Settings ▸ Interface ▸ Layout, `view.compactLayout`): Classic's panels
     /// drawn denser (one-line slider rows, short section headers, sharper corners). Off: Classic
     /// as it always was. The Modern layout overrides it.
     pub compact_layout: bool,
@@ -853,6 +891,9 @@ pub struct AppSettings {
     /// View ▸ Zoom to Focus Point: Toggle Zoom (Z) centres the zoomed view on the camera's focus point
     /// when the photo has one (`view.zoomToFocus`).
     pub zoom_to_focus: bool,
+    /// The zoom control names its levels as ratios (`1:1`) instead of percentages (`100%`)
+    /// (`view.zoomLabels`).
+    pub zoom_ratio_labels: bool,
     /// View ▸ Space Zooms To: where Toggle Zoom (Space / Z) centres the zoomed photo while Zoom to
     /// Focus Point is on (`view.spaceZoomsTo`).
     #[serde(deserialize_with = "lenient")]
@@ -978,12 +1019,17 @@ impl Default for AppSettings {
             sam3_dir: String::new(),
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
+            new_catalog_backup: Default::default(),
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
+            export_popup: ExportPopupMemory::default(),
             close_dialogs_outside: false,
+            close_window_quits: false,
+            external_control: false,
+            external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
-            import_as_tab: true,
+            import_as_tab: false,
             import_tab: Default::default(),
             settings_tab: String::new(),
             settings_size: None,
@@ -1000,6 +1046,7 @@ impl Default for AppSettings {
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
+            crop_drag_moves: CropDragMoves::default(),
             high_quality_adjustment_previews: false,
             hdr_zoom_cache: true,
             messages: crate::toast::MessageSettings::default(),
@@ -1009,6 +1056,7 @@ impl Default for AppSettings {
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             default_file: EditFile::default(),
             memory_mb: 0,
+            print_confirm_area_mm2: 0,
             sync_preview_after_s: 2,
             sync_preview_keep_mb: 0,
             export_lanes: 0,
@@ -1053,6 +1101,7 @@ impl Default for AppSettings {
             keyword_chips: KeywordChips::default(),
             focus_point: false,
             zoom_to_focus: true,
+            zoom_ratio_labels: false,
             space_zoom: SpaceZoom::default(),
             double_click_develop: false,
             hide_filter_in_develop: false,
@@ -1135,7 +1184,7 @@ pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
 pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
+pub const LOUPE_EDGE_CEILING: u32 = lcc_engine::media::MAX_VIEW_EDGE as u32;
 
 /// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
 /// than the photos there are (a window holds only what is on screen, so the frame costs nothing).
@@ -1215,25 +1264,100 @@ impl AppSettings {
     }
 }
 
-/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1, 11:1.
-pub const CLICK_ZOOMS: [u32; 6] = [100, 200, 300, 400, 800, 1100];
+/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1, 16:1 — the levels of [`ZOOM_LEVELS`] at or
+/// above 100 %. The Classic bottom bar's zoom control shows the same levels; this list is what the Compact
+/// layout's bottom bar offers.
+pub const CLICK_ZOOMS: [u32; 6] = [100, 200, 300, 400, 800, 1600];
 
-/// The deepest zoom (percent): 11:1.
-pub const MAX_ZOOM: f32 = 1100.0;
+/// The deepest zoom (percent): 16:1.
+pub const MAX_ZOOM: f32 = 1600.0;
 
-/// The fixed zoom levels below Fit and Fill, as (name, percent): what Zoom In / Out step through
+/// The fixed zoom levels below Fit and Fill, as (name, percent): the same twelve Lightroom Classic's
+/// level list has. What Zoom In / Out step through, the Navigator's and the footer's level lists show,
 /// and `view.zoomLevel` names.
-pub const ZOOM_LEVELS: [(&str, f32); 9] = [
+pub const ZOOM_LEVELS: [(&str, f32); 12] = [
+    ("1:16", 6.25),
+    ("1:8", 12.5),
     ("1:4", 25.0),
     ("1:3", 100.0 / 3.0),
     ("1:2", 50.0),
+    ("2:3", 200.0 / 3.0),
     ("1:1", 100.0),
     ("2:1", 200.0),
     ("3:1", 300.0),
     ("4:1", 400.0),
     ("8:1", 800.0),
-    ("11:1", 1100.0),
+    ("16:1", 1600.0),
 ];
+
+/// The level `ZOOM_LEVELS` holds for 100 %: the control's own button, outside its list.
+pub const HUNDRED_LEVEL: &str = "1:1";
+
+/// The level the list remembers until one is chosen.
+pub const DEFAULT_LIST_LEVEL: &str = "3:1";
+
+/// The level of [`ZOOM_LEVELS`] nearest to `percent` (not a number: 100 %).
+pub fn nearest_level(percent: f32) -> (&'static str, f32) {
+    if !percent.is_finite() {
+        return (HUNDRED_LEVEL, 100.0);
+    }
+    ZOOM_LEVELS.iter().copied().min_by(|a, b| (a.1 - percent).abs().total_cmp(&(b.1 - percent).abs())).unwrap_or((HUNDRED_LEVEL, 100.0))
+}
+
+/// How the zoom control names a level: as percentages (`100%`) or as ratios (`1:1`), the setting
+/// `view.zoomLabels`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZoomLabels {
+    #[default]
+    Percent,
+    Ratio,
+}
+
+impl ZoomLabels {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "percent" => Some(Self::Percent),
+            "ratio" => Some(Self::Ratio),
+            _ => None,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Ratio => "ratio",
+        }
+    }
+}
+
+/// A level of [`ZOOM_LEVELS`] named for a list: a ratio (`1:3`), or a whole percentage (`33%`, 66%
+/// where the level is two thirds, as Lightroom's list reads).
+pub fn level_name(name: &str, labels: ZoomLabels) -> String {
+    match labels {
+        ZoomLabels::Ratio => name.to_string(),
+        ZoomLabels::Percent => match ZOOM_LEVELS.iter().find(|l| l.0 == name) {
+            Some((_, p)) if *p == 100.0 => crate::i18n::tr("100%").to_string(),
+            Some((_, p)) => format!("{}%", p.floor()),
+            None => name.to_string(),
+        },
+    }
+}
+
+/// A zoom as a value beside a control: the exact percentage (`66.7%`), or the nearest level's ratio
+/// when `labels` is [`ZoomLabels::Ratio`] and `percent` is a level (otherwise the percentage).
+pub fn zoom_text(percent: f32, labels: ZoomLabels) -> String {
+    if labels == ZoomLabels::Ratio
+        && let Some((name, _)) = ZOOM_LEVELS.iter().find(|l| (l.1 - percent).abs() < 0.01)
+    {
+        return (*name).to_string();
+    }
+    if percent == 100.0 {
+        crate::i18n::tr("100%").to_string()
+    } else if (percent - percent.round()).abs() < 0.05 {
+        format!("{percent:.0}%")
+    } else {
+        format!("{percent:.1}%")
+    }
+}
 
 /// The zoom a level name stands for: `fit`, `fill` or one of [`ZOOM_LEVELS`].
 pub fn zoom_level(name: &str) -> Option<Zoom> {
@@ -1471,12 +1595,25 @@ pub struct ToastAction {
     pub command: String,
     pub params: serde_json::Value,
     pub until: f64,
+    /// The app itself put up this Go Back after updating a plug-in, so a click on it is the user's own Go Back and keeps
+    /// what they allowed. Never set for a button a script describes (`ui.toast`): that runs its command and no more.
+    pub users_go_back: bool,
 }
 
 /// The crop-mask strengths (percent) the Crop panel and `view.cropMaskOpacity` offer; 0 is Off.
 pub const CROP_MASK_OPACITY_LEVELS: [u8; 6] = [0, 20, 50, 60, 80, 100];
 /// The strength a fresh settings file starts with (close to the former fixed alpha of 150).
 pub const DEFAULT_CROP_MASK_OPACITY: u8 = 60;
+
+/// What a drag inside the crop box moves: the photo under a still box (as in Lightroom, the default),
+/// or the box over a still photo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CropDragMoves {
+    #[default]
+    Photo,
+    Box,
+}
 
 /// The mask colour alpha (0..=255) for a strength in percent; anything above 100 counts as 100.
 pub fn crop_mask_alpha(percent: u8) -> u8 {
@@ -1489,6 +1626,11 @@ pub const MAX_TOASTS: usize = 3;
 
 /// The Masking panel's folding sections, top to bottom (`section:mask:<key>`).
 pub const MASK_SECTIONS: [&str; 5] = ["light", "color", "grading", "effects", "detail"];
+
+/// `UiState::click_zoom` when the file has no `clickPercent`: unsaved (see `UiState::sanitized`).
+fn unsaved_percent() -> f32 {
+    0.0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1506,6 +1648,12 @@ pub struct UiState {
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
+    /// Settings ▸ General ▸ Language is System default: `language` is what that resolved to
+    /// ([`Self::follow_system_language`]). On for a new install. A settings file without it was
+    /// written by someone who already had a language, which is kept: hence the field's own default,
+    /// off, over the struct's.
+    #[serde(default)]
+    pub language_system: bool,
     /// The eye focus strip across the top of the loupe (`view.eyeFocus`): each person's sharper
     /// eye at 100 %, with how sharp it is. On and off apart while browsing a folder to cull it (on
     /// at first) and in the library (off at first); see `LccApp::eye_focus_on`.
@@ -1538,12 +1686,15 @@ pub struct UiState {
     /// The Modern layout (fork-owned; see [`crate::modern`]). Saved as `touch` before it replaced the touch layout.
     #[serde(alias = "touch")]
     pub modern: crate::modern::ModernUi,
-    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Import as a tab).
+    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Cull before import).
     #[serde(skip)]
     pub tab: crate::import_tab::Tab,
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -1579,12 +1730,14 @@ pub struct UiState {
     /// Widths of the left sidebar and of the right panel in points (dragging their inner edge
     /// resizes them; within [`LEFT_WIDTH`] / [`RIGHT_WIDTH`]).
     pub left_width: f32,
-    /// The Presets Manager's size as the user left it (its content, in points); opened at it
-    /// again, capped to the screen (`panels::presets_manager::window_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The sizes and places of the windows that keep them across restarts ([`crate::window_memory`]).
+    #[serde(skip_serializing_if = "crate::window_memory::KeptWindows::is_empty")]
+    pub kept_windows: crate::window_memory::KeptWindows,
+    /// The Presets Manager's size as an earlier version saved it: moved to `kept_windows` at the start.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub presets_manager_size: Option<[f32; 2]>,
-    /// The Profile Manager's size as the user left it (as `presets_manager_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The Profile Manager's, likewise.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub profile_manager_size: Option<[f32; 2]>,
     pub right_width: f32,
     /// Width of the Import tab's settings column in points (its left edge is dragged to resize
@@ -1593,6 +1746,9 @@ pub struct UiState {
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
     /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
+    /// Whether the Import tab shows its Folders column, and its settings column (F7, F8 and Tab there).
+    pub import_sources_shown: bool,
+    pub import_settings_shown: bool,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
@@ -1605,27 +1761,53 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
-    pub click_zoom: u32,
+    /// The zoom control's percentage component (percent; 100 = 1:1): what a click on the image (and
+    /// Z / Space) zooms to from Fit or Fill. Either 100, the control's own button, or the level the
+    /// list remembers ([`UiState::zoom_list`]); one of [`ZOOM_LEVELS`]. Saved as `clickPercent`; 0 there
+    /// means "not saved" (a file from before it), and [`UiState::sanitized`] then reads `clickZoom`.
+    #[serde(rename = "clickPercent", default = "unsaved_percent")]
+    pub click_zoom: f32,
+    /// The same choice as the whole percent an older version saved as `clickZoom` (a `u32`): kept so a
+    /// settings file this version writes still loads in that version, which refuses a fractional number
+    /// there and sets the whole file aside.
+    #[serde(rename = "clickZoom")]
+    pub click_zoom_whole: u32,
+    /// The level the control's list remembers, a name from [`ZOOM_LEVELS`]; choosing 100 % does not change it.
+    pub zoom_list: String,
+    /// The control's Fit/Fill component: Fill when set, Fit otherwise (what a click zooms back to).
+    pub zoom_fill: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
+    /// The loupe was opened from a grid by Z (`view.zoomToggle`): the next Z goes back to the grid, as in
+    /// Lightroom, instead of toggling the zoom. Cleared when the loupe is left.
+    #[serde(skip)]
+    pub z_opened: bool,
     /// A momentary before/after layout (`\`, the Original Photo box): a view mode, not a
     /// workspace, so it never comes back after a restart looking like edits not showing (#1110).
     #[serde(skip)]
     pub before_after: BeforeAfter,
     pub thumb_size: f32,
-    /// Open Edit sections by id.
+    /// The open Edit sections in the order they were opened, the last opened last (a control surface follows
+    /// it; Solo Mode keeps it). Whether a section is open is the panel store's (`sectionOpen`'s `panel:<id>`,
+    /// [`Self::section_open`]), and this list follows it.
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
-    /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
+    /// Solo Mode as settings files held it before it was kept per column: one switch for the module on show.
+    /// [`Self::adopt_panel_folds`] moves it to [`Self::columns`]; always false after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub single_panel: bool,
+    /// Solo Mode and the folded panels of each side column, by its name (`library.left`,
+    /// [`crate::module::columns`]). The Edit panels' folds (`develop.right`) are in [`Self::section_open`].
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "lenient_columns")]
+    pub columns: std::collections::BTreeMap<String, ColumnFolds>,
     /// Solo Mode for the Masking panel's sections (`mask.solo`, issue #1305): opening one of
     /// [`MASK_SECTIONS`] folds the others.
     pub mask_solo: bool,
     pub show_clipping: bool,
+    /// Whether the histogram at the top of the right column is unfolded, in the module on show. Library and Develop each
+    /// keep their own ([`Self::histogram_open`]).
     pub histogram: bool,
     /// Which distribution the Histogram panel draws and how tall its bins are, as the *names* of a
     /// [`lcc_raster::HistogramMode`] / [`lcc_raster::HistogramScale`]
@@ -1694,12 +1876,12 @@ pub struct UiState {
     pub mask_overlay_pinned: bool,
     /// A mask slider is at work until then: no mask overlay covers the photo.
     #[serde(skip)]
-    pub mask_adjusting_until: Option<std::time::Instant>,
+    pub mask_adjusting_until: Option<web_time::Instant>,
     /// A mask was picked (created, selected, an AI click) until then: its overlay shows for a
     /// moment even when it has settings (issue #1109), so the user sees which mask is on; then
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
-    pub mask_peek_until: Option<std::time::Instant>,
+    pub mask_peek_until: Option<web_time::Instant>,
     /// The (photo, mask) the peek is for: another photo or mask ends it.
     #[serde(skip)]
     pub mask_peek_for: Option<(u64, u32)>,
@@ -1780,11 +1962,8 @@ pub struct UiState {
     /// kept for the session (`export.previewMode`).
     #[serde(skip)]
     pub export_preview_hdr: bool,
-    /// The left sidebar's sections: their order, which are hidden and which are folded shut.
-    pub sidebar: crate::sidebar::SidebarLayout,
-    /// The ids of other folded panels (the Classic modules' `panel:<key>` panels), saved here. Settings files
-    /// from before [`UiState::sidebar`] listed the folded sidebar sections here too: [`UiState::sanitized`]
-    /// moves those over, so only the `panel:<key>` ids stay (unknown ids are dropped).
+    /// The folded sidebar sections and side panels (`panel:<key>`) as older settings files listed them.
+    /// [`UiState::sanitized`] moves the panels' to [`UiState::columns`]; always empty after.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_sidebar: Vec<String>,
     /// Preset and profile groups the user folded or unfolded (`preset:<group>`, `profile:<group>`,
@@ -1972,9 +2151,6 @@ pub struct UiState {
     /// An album just made: the Albums tree opens the folders down to it, once.
     #[serde(skip)]
     pub reveal_album: Option<u64>,
-    /// A keyword just made from the sidebar: Keywords opens down to it, once.
-    #[serde(skip)]
-    pub reveal_keyword: Option<String>,
     /// A folder Photo ▸ Show in Folders went to (its Folders row's path): the sidebar's Folders
     /// section opens down to it and scrolls to it, once.
     #[serde(skip)]
@@ -1985,9 +2161,6 @@ pub struct UiState {
     /// A Folders row being dragged (its path): dropped on another folder, it moves there on disk.
     #[serde(skip)]
     pub dragging_folder: Option<String>,
-    /// A sidebar section being dragged by its header (dropped between sections to move it there).
-    #[serde(skip)]
-    pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
     /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
@@ -2154,6 +2327,10 @@ pub struct UiState {
     /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
     #[serde(skip)]
     pub export_module_folder: Option<String>,
+    /// A watermark graphic chosen for the Export module's settings column (its Graphic Choose…,
+    /// answered off the UI thread): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_watermark: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -2165,7 +2342,7 @@ pub struct UiState {
     pub alternatives_same_edit: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
-    /// Window ▸ Second Window.
+    /// Window ▸ Show Secondary Display.
     pub second_window: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
@@ -2189,25 +2366,22 @@ pub struct UiState {
     #[serde(skip)]
     pub peek: crate::module::EdgeFlags,
     /// The right group's order and hidden panels for the module on screen.
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub panel_order: Vec<crate::module::PanelId>,
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub hidden_panels: Vec<crate::module::PanelId>,
-    /// Whether these settings know the Develop module's Classic left column. An older file has
-    /// never seen the optional "My Photos" panel that column offers, so [`Self::sanitized`] keeps
-    /// that panel hidden rather than letting it appear beside the column it works with.
-    #[serde(default)]
-    pub develop_classic: bool,
     pub screen_mode: crate::module::ScreenMode,
     #[serde(skip)]
     pub lights_out: crate::module::LightsOut,
     pub identity_plate: crate::module::IdentityPlate,
     /// The Book module's book and view (Phase 3, `crate::book`).
     pub book: crate::book::BookUi,
-    /// What the secondary window shows, and the photo a locked loupe holds.
+    /// What the Secondary Display shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's filmstrip.
+    /// The Secondary Display's filmstrip.
     pub second_filmstrip: bool,
-    /// The grid cell under the pointer (the secondary window's Live loupe).
+    /// The grid cell under the pointer (the Secondary Display's Live loupe).
     #[serde(skip)]
     pub hovered_photo: Option<u64>,
     /// Painter, grid cell style, Metadata panel preset ([`crate::libtools`]).
@@ -2296,8 +2470,15 @@ pub struct UiState {
     pub originals: crate::read_originals::OriginalsState,
     #[serde(skip)]
     pub status: String,
+    /// The last refused command's message and how many refusals there have been: the status line keeps such a
+    /// message for [`crate::module::REFUSAL_STATUS_SECS`], and a new identical one restarts that time.
+    #[serde(skip)]
+    pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
+    /// A naming box holds something the library's preferences file doesn't have yet.
+    #[serde(skip)]
+    pub naming_dirty: bool,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
     #[serde(skip)]
     pub settings_section: Option<String>,
@@ -2308,15 +2489,15 @@ pub struct UiState {
     #[serde(skip)]
     pub lens_pick_make: Option<String>,
     /// Develop ▸ Lens Corrections ▸ Vignetting Calibration: `vignettingCalibration.photo` for (photo, settings hash), so the panel
-    /// reads the raw's header once per change, not every frame.
+    /// reads the raw's header once per change, not every frame; `None` for a reply that was an error (told once).
     #[serde(skip)]
-    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, serde_json::Value)>,
+    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, Option<crate::panels::edit::CalibrationInfo>)>,
     /// The photo whose raw Create is measuring on a worker thread (its button waits meanwhile).
     #[serde(skip)]
     pub vignetting_calibration_creating: Option<lcc_catalog::PhotoId>,
     /// What the last Create said about its reference (`vignettingCalibration.create`'s result: exposure, fall-off), for that photo.
     #[serde(skip)]
-    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, serde_json::Value)>,
+    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, crate::panels::edit::CalibrationReport)>,
     /// A Borderline reference Create measured, kept while the Create Anyway question is open (confirming doesn't
     /// measure again).
     #[serde(skip)]
@@ -2371,8 +2552,12 @@ impl Dialog {
     }
     /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
     pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        // several sources shown: the view's photos (no one album or folder is the view)
+        let several = s.union().is_some();
         let scope = if !s.selected().is_empty() {
             "selected"
+        } else if several {
+            "visible"
         } else {
             match s.source {
                 lcc_engine::LibrarySource::Album(_) => "album",
@@ -2381,6 +2566,7 @@ impl Dialog {
             }
         };
         let (folders, album_ids) = match s.source {
+            _ if several => (String::new(), Vec::new()),
             lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),
@@ -2433,6 +2619,14 @@ pub struct KeywordCategoryProposal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// A large print or sheet waits for a yes; OK runs the command again with the review.
+    PrintReview {
+        review: lcc_print::review::Review,
+    },
+    /// A job too large for this computer: what it needs, what it could have, and what to do.
+    JobRefusal {
+        refusal: lcc_engine::refusal::Refusal,
+    },
     /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
     /// settings of what it sends (Lightroom Classic's Publishing Manager).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2489,6 +2683,24 @@ pub enum Dialog {
         first: Option<u64>,
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
+    },
+    /// What a catalog import asks before it goes on (`crate::lightroom_ask`).
+    LightroomQuestion {
+        question: Box<lcc_engine::import_question::ImportQuestion>,
+        /// Its figures are being worked out: it can't be answered yet.
+        counting: bool,
+        /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
+        command: String,
+        params: serde_json::Value,
+    },
+    /// A catalog import that began and stopped, with the ways to go on.
+    LightroomStopped {
+        summary: String,
+        details: Vec<String>,
+        /// The command that goes on with it.
+        goes_on: Option<(String, serde_json::Value)>,
+        /// The record it stopped at (`skipRecord`).
+        rejected: Option<serde_json::Value>,
     },
     ContactSheet {
         options: lcc_engine::creations::ContactSheetOptions,
@@ -2554,11 +2766,6 @@ pub enum Dialog {
         #[serde(default)]
         texts: std::collections::BTreeMap<String, String>,
     },
-    /// Rename a keyword on every photo (children included).
-    RenameKeyword {
-        from: String,
-        to: String,
-    },
     /// Rename every face of `from` to `to`. `merge` is the user's yes to combining with the person
     /// `to` already names.
     RenamePerson {
@@ -2583,9 +2790,6 @@ pub enum Dialog {
         person: bool,
         /// A new keyword is given to the selected photos.
         add_to_selected: bool,
-        /// Opened from the sidebar's Keywords header: the new keyword is shown there once made.
-        #[serde(default)]
-        reveal: bool,
     },
     /// Edit Keyword Set: a set's name and its nine slots (an empty one is an empty slot). `replaces`:
     /// the set being edited (renamed when the name changes); `None` saves a new set (from Recent
@@ -2613,11 +2817,6 @@ pub enum Dialog {
         keyword: String,
         /// Photos that have it (or one below it).
         count: usize,
-    },
-    /// Merge keywords into another one on every photo.
-    MergeKeywords {
-        from: Vec<String>,
-        into: String,
     },
     /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds, and
     /// which file type goes on top of each stack.
@@ -3197,6 +3396,7 @@ impl Default for UiState {
             eye_focus: false,
             eye_focus_import: true,
             language: crate::i18n::default_language(),
+            language_system: true,
             camera_roll_asked: false,
             camera_roll_watch: false,
             preview_build_seen: None,
@@ -3225,16 +3425,20 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
+            kept_windows: Default::default(),
             presets_manager_size: None,
             profile_manager_size: None,
             right_width: RIGHT_WIDTH.default,
             import_settings_width: RIGHT_WIDTH.default,
             import_sources_width: LEFT_WIDTH.default,
+            import_sources_shown: true,
+            import_settings_shown: true,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
@@ -3248,8 +3452,12 @@ impl Default for UiState {
             shot_info: true,
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
-            click_zoom: 100,
+            click_zoom: 100.0,
+            click_zoom_whole: 100,
+            zoom_list: DEFAULT_LIST_LEVEL.to_string(),
+            zoom_fill: false,
             zoom_anim: false,
+            z_opened: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
             // "primaries" (the Witchcraft palette) opens with the app: in Eboda the section never
@@ -3257,6 +3465,7 @@ impl Default for UiState {
             open_sections: vec!["light".into(), "primaries".into()],
             open_flyouts: vec![],
             single_panel: false,
+            columns: Default::default(),
             mask_solo: false,
             show_clipping: false,
             histogram: true,
@@ -3292,7 +3501,6 @@ impl Default for UiState {
             draw_faces: false,
             hdr_preview: true,
             export_preview_hdr: false,
-            sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             group_open: Default::default(),
             section_open: Default::default(),
@@ -3354,11 +3562,9 @@ impl Default for UiState {
             quit: false,
             dragging_photos: None,
             reveal_album: None,
-            reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
             dragging_folder: None,
-            dragging_section: None,
             curve_channel: "parametric".into(),
             mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
@@ -3430,11 +3636,7 @@ impl Default for UiState {
             auto_hide: Default::default(),
             peek: Default::default(),
             panel_order: Vec::new(),
-            // Develop's Classic column offers upstream's My Photos sidebar as a panel of its own:
-            // there, but out of the way until it is asked for (the panel header's menu, or
-            // `panel.show {"panel": "sources", "visible": true}`)
-            hidden_panels: vec![crate::module::PanelId::Sources],
-            develop_classic: true,
+            hidden_panels: Vec::new(),
             screen_mode: Default::default(),
             lights_out: Default::default(),
             identity_plate: Default::default(),
@@ -3471,6 +3673,7 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             export_module_folder: None,
+            export_module_watermark: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),
@@ -3485,7 +3688,9 @@ impl Default for UiState {
             rechecked_library: None,
             originals: Default::default(),
             status: String::new(),
+            status_refusal: (String::new(), 0),
             dialog: None,
+            naming_dirty: false,
             settings_section: None,
             whats_new_opens: 0,
             lens_pick_make: None,
@@ -3681,11 +3886,12 @@ impl UiState {
     }
 
     /// The panel to show when the tool panel on show closes: the one shown before it, or none
-    /// when the panel was hidden (Edit when nothing is known).
+    /// (Edit when nothing is known, or when the sidebar was hidden: a tool never leaves it hidden).
     pub fn leave_tool(&mut self) -> RightPanel {
         self.note_right();
+        // (a tool never closes into a hidden sidebar: only the sidebar's own key and menu item hide it)
         let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
-        if back.is_tool() { RightPanel::Edit } else { back }
+        if back.is_tool() || back == RightPanel::None { RightPanel::Edit } else { back }
     }
 
     /// A right-panel section that folds by its title is folded shut.
@@ -3745,29 +3951,210 @@ impl UiState {
         }
     }
 
+    /// Whether the Edit section `id` is unfolded: its panel's fold (`panel:<id>`), else its default (Basic and
+    /// Primaries open, the others folded).
     pub fn section_open(&self, id: &str) -> bool {
-        self.open_sections.iter().any(|s| s == id)
+        self.section_open.get(&section_key(id)).copied().unwrap_or(SECTIONS_OPEN_AT_FIRST.contains(&id))
     }
-    pub fn toggle_section(&mut self, id: &str) {
-        if self.section_open(id) {
-            self.open_sections.retain(|s| s != id);
-        } else if self.single_panel {
-            self.solo_section(id);
-        } else {
+    /// Folds or unfolds the Edit section `id`. In Solo Mode, unfolding one folds the other sections.
+    pub fn set_section_open(&mut self, id: &str, open: bool) {
+        if open && self.solo(crate::module::DEVELOP_RIGHT_COLUMN) {
+            self.fold_sections_but(id);
+        }
+        self.section_open.insert(section_key(id), open);
+        self.open_sections.retain(|s| s != id);
+        if open {
             self.open_sections.push(id.to_string());
         }
     }
+    /// Opens the Edit section `id` and shows its panel if it is hidden: for a command that opens a section to put it
+    /// on screen.
+    pub fn show_section(&mut self, id: &str) {
+        if let Some(p) = crate::module::PanelId::parse(id) {
+            self.hidden_panels.retain(|h| *h != p);
+        }
+        if !self.section_open(id) {
+            self.set_section_open(id, true);
+        }
+    }
+    pub fn toggle_section(&mut self, id: &str) {
+        self.set_section_open(id, !self.section_open(id));
+    }
     /// Opens `id` and closes every other Edit section (⌥-click on a section header).
     pub fn solo_section(&mut self, id: &str) {
-        self.open_sections.clear();
-        self.open_sections.push(id.to_string());
+        self.fold_sections_but(id);
+        self.set_section_open(id, true);
     }
-    /// Turns Solo Mode on or off. Turning it on keeps only the section opened last.
-    pub fn set_single_panel(&mut self, on: bool) {
-        self.single_panel = on;
-        if on {
-            let keep = self.open_sections.len().saturating_sub(1);
-            self.open_sections.drain(..keep);
+    /// Opens `id` without making it the section opened last (a control surface keeps following the one it
+    /// follows): the Custom section a tool profile brings.
+    pub fn open_section_first(&mut self, id: &str) {
+        if !self.section_open(id) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.insert(0, id.to_string());
+        }
+    }
+    /// Exactly these Edit sections open, opened in this order (a test's or a script's starting point). An id no
+    /// section has is left out.
+    pub fn only_sections_open(&mut self, ids: &[&str]) {
+        self.fold_sections_but("");
+        for id in ids.iter().filter(|id| crate::module::DEVELOP_EDIT.iter().any(|p| p.key() == **id)) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.retain(|s| s != id);
+            self.open_sections.push(id.to_string());
+        }
+    }
+    /// The Edit section opened last that is still open and whose panel is shown.
+    pub fn last_opened_section(&self) -> Option<&str> {
+        let shown = |s: &str| !crate::module::PanelId::parse(s).is_some_and(|p| self.hidden_panels.contains(&p));
+        self.open_sections.iter().rev().map(String::as_str).find(|s| self.section_open(s) && shown(s))
+    }
+    fn fold_sections_but(&mut self, keep: &str) {
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if id != keep && self.section_open(&id) {
+                self.section_open.insert(section_key(&id), false);
+            }
+        }
+        // a section id no panel has (an old file's, a script's) is dropped from the list, with no fold saved for it
+        self.open_sections.retain(|s| s == keep);
+    }
+    /// The open-order list after a load: an older file's list of open sections (from before the sections were
+    /// panels) becomes the panels' folds, once; then the list keeps only the open ones, and gains any open one
+    /// it lacks, at the end.
+    fn adopt_open_sections(&mut self) {
+        let has_folds = crate::module::DEVELOP_EDIT.iter().any(|p| self.section_open.contains_key(&section_key(&p.key())));
+        if !has_folds {
+            for p in crate::module::DEVELOP_EDIT {
+                let id = p.key();
+                let open = self.open_sections.contains(&id);
+                if open != SECTIONS_OPEN_AT_FIRST.contains(&id.as_str()) {
+                    self.section_open.insert(section_key(&id), open);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let list = std::mem::take(&mut self.open_sections);
+        self.open_sections = list.into_iter().filter(|s| self.section_open(s) && seen.insert(s.clone())).take(64).collect();
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if self.section_open(&id) && !self.open_sections.contains(&id) {
+                self.open_sections.push(id);
+            }
+        }
+    }
+    /// Whether Solo Mode is on in the side column named `column` ([`crate::module::Column::name`]).
+    pub fn solo(&self, column: &str) -> bool {
+        self.columns.get(column).is_some_and(|c| c.solo)
+    }
+    /// Turns Solo Mode on or off in one side column. Turning it on for the Edit panels keeps only the one opened last.
+    pub fn set_solo(&mut self, column: &str, on: bool) {
+        self.columns.entry(column.to_string()).or_default().solo = on;
+        if on && column == crate::module::DEVELOP_RIGHT_COLUMN {
+            let keep = self.last_opened_section().unwrap_or_default().to_string();
+            self.fold_sections_but(&keep);
+        }
+    }
+    /// Whether panel `p` is unfolded in `module`'s side column (a panel of no column: yes).
+    pub fn panel_open(&self, module: crate::module::ModuleId, p: crate::module::PanelId) -> bool {
+        if p.is_edit_section() {
+            return self.section_open(&p.key());
+        }
+        !crate::module::column_of(module, p).and_then(|c| self.columns.get(c.name)).is_some_and(|c| c.folded.contains(&p))
+    }
+    /// Folds or unfolds panel `p` in `module`'s side column. In the column's Solo Mode, unfolding one folds the others.
+    pub fn set_panel_open(&mut self, module: crate::module::ModuleId, p: crate::module::PanelId, open: bool) {
+        if open == self.panel_open(module, p) {
+            return;
+        }
+        if p.is_edit_section() {
+            return self.set_section_open(&p.key(), open);
+        }
+        let Some(column) = crate::module::column_of(module, p) else { return };
+        if open && self.solo(column.name) {
+            self.fold_column(&column, false);
+        }
+        self.fold_panel(&column, p, open);
+    }
+    /// Folds or unfolds every panel of a side column, Solo Mode or not. The folds inside a panel stay as they are.
+    pub fn fold_column(&mut self, column: &crate::module::Column, open: bool) {
+        for p in column.panels {
+            self.fold_panel(column, *p, open);
+        }
+    }
+    /// Folds or unfolds one panel and leaves the rest of its column alone, Solo Mode or not.
+    pub fn fold_panel(&mut self, column: &crate::module::Column, p: crate::module::PanelId, open: bool) {
+        if p.is_edit_section() {
+            let id = p.key();
+            if open {
+                self.open_section_first(&id);
+            } else {
+                self.section_open.insert(section_key(&id), false);
+                self.open_sections.retain(|s| *s != id);
+            }
+            return;
+        }
+        let folded = &mut self.columns.entry(column.name.to_string()).or_default().folded;
+        folded.retain(|q| *q != p);
+        if !open {
+            folded.push(p);
+        }
+    }
+    /// Whether the histogram is unfolded in `module` (Library or Develop: no other has one).
+    pub fn histogram_open(&self, module: crate::module::ModuleId) -> bool {
+        if module == self.module {
+            return self.histogram;
+        }
+        let column = crate::module::columns().find(|c| c.module == module && c.has_histogram());
+        column.and_then(|c| self.columns.get(c.name)?.histogram).unwrap_or(self.histogram)
+    }
+    /// Folds or unfolds the histogram in `module` and leaves the other module's as it is. A module that has none folds or
+    /// unfolds both.
+    pub fn set_histogram_open(&mut self, module: crate::module::ModuleId, open: bool) {
+        let with: Vec<_> = crate::module::columns().filter(crate::module::Column::has_histogram).collect();
+        let both = !with.iter().any(|c| c.module == module);
+        for column in with {
+            let now = if both || column.module == module { open } else { self.histogram_open(column.module) };
+            self.columns.entry(column.name.to_string()).or_default().histogram = Some(now);
+        }
+        if both || module == self.module {
+            self.histogram = open;
+        }
+    }
+    /// The module on show is being left for `to`: it keeps its histogram's fold, and what shows is `to`'s.
+    pub fn swap_histogram(&mut self, to: crate::module::ModuleId) {
+        if crate::module::columns().any(|c| c.module == self.module && c.has_histogram()) {
+            self.set_histogram_open(self.module, self.histogram);
+        }
+        self.histogram = self.histogram_open(to);
+    }
+    /// Moves what older settings held for every module at once into the columns: a folded panel is folded in every
+    /// module that shows it, and a module's Solo Mode is on in both its columns.
+    pub fn adopt_panel_folds(&mut self) {
+        use crate::module::{ModuleId, PanelId, columns};
+        let mut solo: Vec<ModuleId> = Vec::new();
+        if std::mem::take(&mut self.single_panel) {
+            solo.push(self.module);
+        }
+        for (module, layout) in &mut self.layouts {
+            // (the module on show's layout is from when it was last left: the switch above is newer)
+            if std::mem::take(&mut layout.solo) && *module != self.module {
+                solo.push(*module);
+            }
+        }
+        for column in columns().filter(|c| solo.contains(&c.module)) {
+            self.columns.entry(column.name.to_string()).or_default().solo = true;
+        }
+        for id in std::mem::take(&mut self.collapsed_sidebar) {
+            // Develop's Presets folded under a key of its own; one folded under the usual key never showed
+            let p = match id.strip_prefix("panel:") {
+                Some("presets-inline") => Some(PanelId::Presets),
+                Some("presets") | None => None,
+                Some(key) => PanelId::parse(key).filter(|p| !p.is_edit_section()),
+            };
+            let Some(p) = p else { continue };
+            for column in columns().filter(|c| c.panels.contains(&p)) {
+                self.fold_panel(&column, p, false);
+            }
         }
     }
     /// Whether the preset / profile group `key` is unfolded: as the user left it, else open only
@@ -3786,23 +4173,6 @@ impl UiState {
         self.tree_open.insert(key.to_string(), open);
     }
 
-    /// Whether the sidebar section or panel with this id is folded shut (one never folded: no).
-    pub fn sidebar_section_collapsed(&self, id: &str) -> bool {
-        match crate::sidebar::SidebarSection::from_id(id) {
-            Some(s) => self.sidebar.is_collapsed(s),
-            None => self.collapsed_sidebar.iter().any(|c| c == id),
-        }
-    }
-    /// Fold or unfold the sidebar section or panel with this id.
-    pub fn toggle_sidebar_section(&mut self, id: &str) {
-        if let Some(s) = crate::sidebar::SidebarSection::from_id(id) {
-            self.sidebar.toggle_collapsed(s);
-        } else if self.collapsed_sidebar.iter().any(|c| c == id) {
-            self.collapsed_sidebar.retain(|c| c != id);
-        } else {
-            self.collapsed_sidebar.push(id.to_string());
-        }
-    }
     pub fn flyout_open(&self, id: &str) -> bool {
         self.open_flyouts.iter().any(|s| s == id)
     }
@@ -3813,25 +4183,75 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// The zoom a click on the photo (and Z / Space) goes to from Fit or Fill: the control's percentage component.
+    pub fn click_zoom_target(&self) -> Zoom {
+        Zoom::Percent(self.click_zoom)
+    }
+
+    /// The zoom a click goes to from a zoomed photo: the control's Fit/Fill component.
+    pub fn fit_fill_target(&self) -> Zoom {
+        if self.zoom_fill { Zoom::Fill } else { Zoom::Fit }
+    }
+
+    /// Where a click on the photo (and Z / Space) zooms next: from Fit or Fill to the percentage
+    /// component, from a percentage to the Fit/Fill component (Lightroom's toggle).
+    pub fn click_zoom_next(&self) -> Zoom {
+        if matches!(self.zoom, Zoom::Fit | Zoom::Fill) { self.click_zoom_target() } else { self.fit_fill_target() }
+    }
+
+    /// The level names the control's choices stand for now (for `view.zoomLevel` results).
+    pub fn zoom_labels(&self) -> ZoomLabels {
+        if self.settings.zoom_ratio_labels { ZoomLabels::Ratio } else { ZoomLabels::Percent }
+    }
+
+    /// Choose a level in the zoom control, as its dropdown and buttons do: `fit` / `fill` set the Fit/Fill
+    /// component, the 100 % level the control's 100 % button, any other level the list's remembered
+    /// level (the percentage component). Returns the zoom chosen; `None` for a name that is no level.
+    pub fn choose_zoom_level(&mut self, name: &str) -> Option<Zoom> {
+        let z = zoom_level(name)?;
+        match z {
+            Zoom::Fit => self.zoom_fill = false,
+            Zoom::Fill => self.zoom_fill = true,
+            Zoom::Percent(p) if name == HUNDRED_LEVEL => self.click_zoom = p,
+            Zoom::Percent(p) => {
+                self.click_zoom = p;
+                self.zoom_list = name.to_string();
+            }
+        }
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
+        Some(z)
+    }
+
+    /// Choose System default.
+    pub fn follow_system_language(&mut self) {
+        self.language_system = true;
+        self.language = crate::i18n::default_language();
+    }
+
+    /// Choose a language, or System default with None. A language this build left out is English.
+    pub fn choose_language(&mut self, choice: Option<crate::i18n::Locale>) {
+        match choice {
+            Some(language) => {
+                self.language_system = false;
+                self.language = language.or_english();
+            }
+            None => self.follow_system_language(),
+        }
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        // the system's language may have changed since the last run
+        if self.language_system {
+            self.follow_system_language();
+        }
         self.clamp_ranges();
-        self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
-        self.collapsed_sidebar.retain(|id| id.starts_with("panel:"));
-        // A settings file written before Develop had its Classic column knows nothing of the
-        // "My Photos" panel that column offers (upstream's sidebar, kept for upstream pulls): it
-        // starts hidden there, so the column is what Develop shows, as for a fresh install.
-        if !self.develop_classic {
-            self.develop_classic = true;
-            let hide = |hidden: &mut Vec<crate::module::PanelId>| {
-                if !hidden.contains(&crate::module::PanelId::Sources) {
-                    hidden.push(crate::module::PanelId::Sources);
-                }
-            };
-            hide(&mut self.hidden_panels);
-            for layout in self.layouts.values_mut() {
-                hide(&mut layout.hidden);
-            }
+        self.adopt_open_sections();
+        self.adopt_panel_folds();
+        // the zoom control's choices: a level of the list, as Lightroom's; a click ratio saved by an older
+        // version (1100 %, or any other) becomes the nearest level
+        if !ZOOM_LEVELS.iter().any(|l| l.0 == self.zoom_list) {
+            self.zoom_list = DEFAULT_LIST_LEVEL.to_string();
         }
         self.dialog = None;
         self.fullscreen = false;
@@ -3886,14 +4306,29 @@ impl UiState {
         FILM_HEIGHT.clamp(self.film_height)
     }
 
-    /// Store a drag of the left or right side column's edge: the column takes the width.
+    /// Store a drag of the left or right side column's edge: the column takes the width, and so does the other one
+    /// while Shift is held and it is shown too. Releasing Shift leaves both at the last width they reached.
     pub fn set_side_width(&mut self, left: bool, drag: crate::panels::SideDrag) {
-        if left { self.left_width = drag.width } else { self.right_width = drag.width }
+        if drag.shift && drag.both {
+            self.left_width = LEFT_WIDTH.clamp(drag.width);
+            self.right_width = RIGHT_WIDTH.clamp(drag.width);
+        } else if left {
+            self.left_width = drag.width;
+        } else {
+            self.right_width = drag.width;
+        }
     }
 
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
+        // the zoom control's percentage choice is a level (a script's or an older file's value snaps to one),
+        // and its whole-number copy for the older version follows it
+        if self.click_zoom <= 0.0 {
+            self.click_zoom = self.click_zoom_whole as f32;
+        }
+        self.click_zoom = nearest_level(self.click_zoom).1;
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
         self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
@@ -3927,11 +4362,47 @@ impl UiState {
     }
 }
 
+/// The Edit sections unfolded when nothing says otherwise.
+const SECTIONS_OPEN_AT_FIRST: [&str; 2] = ["light", "primaries"];
+
+/// Where an Edit section's fold is kept: its panel's (`panel:<id>`, as `panels::classic` names it).
+fn section_key(id: &str) -> String {
+    format!("panel:{id}")
+}
+
 /// The `sectionOpen` map, keeping only `name: true|false` entries (anything else is ignored).
 fn deserialize_section_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, bool>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     let Some(map) = value.as_object() else { return Ok(Default::default()) };
     Ok(map.iter().filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b))).take(1024).collect())
+}
+
+/// One side column's Solo Mode and folded panels ([`UiState::columns`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ColumnFolds {
+    pub solo: bool,
+    pub folded: Vec<crate::module::PanelId>,
+    /// Whether the histogram above the panels is unfolded ([`UiState::histogram_open`]); `None`: as the module on show has
+    /// it, for settings from before each module kept its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<bool>,
+}
+
+/// The `columns` map, read leniently: a column that exists, with the panels it has; the rest is ignored.
+fn lenient_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, ColumnFolds>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let mut out = std::collections::BTreeMap::new();
+    for column in crate::module::columns() {
+        let Some(saved) = value.get(column.name).and_then(serde_json::Value::as_object) else { continue };
+        let named = |p: &crate::module::PanelId| {
+            saved.get("folded").and_then(serde_json::Value::as_array).is_some_and(|l| l.iter().any(|v| v.as_str() == Some(p.key().as_str())))
+        };
+        let folded = column.panels.iter().copied().filter(|p| !p.is_edit_section() && named(p)).collect();
+        let solo = saved.get("solo").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let histogram = saved.get("histogram").and_then(serde_json::Value::as_bool).filter(|_| column.has_histogram());
+        out.insert(column.name.to_string(), ColumnFolds { solo, folded, histogram });
+    }
+    Ok(out)
 }
 
 /// A setting read leniently: a value that isn't one of its own (a hand-edited file, a newer

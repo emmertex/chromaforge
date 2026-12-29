@@ -448,7 +448,7 @@ fn library_import_needs_its_group_and_readable_paths() {
     std::fs::write(other.join("c.jpg"), "x").unwrap();
     let roots = [(root.as_path(), true), (ro.as_path(), false)];
     let call = |m: &mut Manager, params: Value, host: &mut Host| {
-        m.install_bytes(&module(&manifest(&roots), &json!({"method": "library.import", "params": params}).to_string()), None, false).unwrap();
+        m.install_bytes_by_user(&module(&manifest(&roots), &json!({"method": "library.import", "params": params}).to_string()), None, false).unwrap();
         run_asking(m, "go", host)
     };
     let mut m = Manager::in_memory();
@@ -661,7 +661,7 @@ fn background_work_needs_its_folder_and_nothing_else() {
     })
     .to_string();
     let start = |m: &mut Manager, request: Value, host: &mut Host| {
-        m.install_bytes(&module(&manifest, &request.to_string()), None, false).unwrap();
+        m.install_bytes_by_user(&module(&manifest, &request.to_string()), None, false).unwrap();
         run_asking(m, "go", host)
     };
     let watch = |path: &Path| json!({"method": "watch.start", "params": {"id": "in", "path": path.display().to_string()}});

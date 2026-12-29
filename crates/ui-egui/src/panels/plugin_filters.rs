@@ -1,7 +1,7 @@
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, RichText};
 use lcc_develop::controls::{ControlSpec, Section, Track};
-use lcc_develop::{DevelopSettings, FilterStage, PLUGIN_FILTERS_SECTION, PluginFilter};
+use lcc_develop::{DevelopSettings, FilterStage, PluginFilter};
 use serde_json::{Map, Value, json};
 
 use crate::LccApp;
@@ -104,8 +104,13 @@ enum Action {
     End,
 }
 
-pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    super::edit::section(app, ui, d, PLUGIN_FILTERS_SECTION, "Plug-in Filters", body);
+/// The Plug-in Filters section's body; the new look puts the filters in a card.
+pub(crate) fn section_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    if crate::look::active(ui.ctx()) {
+        super::edit::plain_card(ui, |ui| body(app, ui, d));
+    } else {
+        body(app, ui, d);
+    }
 }
 
 pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
@@ -142,7 +147,11 @@ fn header_texture(app: &mut LccApp, ctx: &egui::Context, plugin: &FilterPlugin, 
 }
 
 fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 2, bottom: 2 }).show(ui, add).inner
+    let margin = match crate::look::dense(ui) {
+        Some(s) => egui::Margin { left: s.grid.margin as i8, right: s.grid.margin as i8, top: 2, bottom: s.grid.step as i8 },
+        None => egui::Margin { left: 12, right: 16, top: 2, bottom: 2 },
+    };
+    egui::Frame::NONE.inner_margin(margin).show(ui, add).inner
 }
 
 struct RowState<'a> {
@@ -464,42 +473,7 @@ fn lcc_filters_label(key: &str, spec: Option<&Value>) -> String {
 }
 
 pub(crate) fn humanise(key: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in key.chars() {
-        if matches!(c, '_' | '-' | ' ') {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_uppercase() && prev_lower {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut out = String::new();
-    for (i, w) in words.iter().enumerate() {
-        let acronym = w.chars().count() > 1 && w.chars().all(|c| !c.is_lowercase());
-        let w = if acronym { w.clone() } else { w.to_lowercase() };
-        if i == 0 {
-            let mut cs = w.chars();
-            if let Some(f) = cs.next() {
-                out.extend(f.to_uppercase());
-                out.push_str(cs.as_str());
-            }
-        } else {
-            out.push(' ');
-            out.push_str(&w);
-        }
-    }
-    if out.is_empty() { key.to_string() } else { out }
+    lcc_engine::plugin_param_label(key)
 }
 
 fn slider_id(uid: u32, key: &str) -> &'static str {

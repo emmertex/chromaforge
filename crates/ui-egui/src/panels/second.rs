@@ -54,6 +54,32 @@ fn tile_columns(mode: SecondMode, n: usize, area: Rect) -> usize {
     }
 }
 
+/// The grid the Secondary Display drew at its last frame, if it shows the Grid.
+pub(crate) fn grid_shape(app: &LccApp) -> Option<GridShape> {
+    app.second_host.grid.filter(|_| app.ui.second_window && app.ui.second_mode == SecondMode::Grid)
+}
+
+/// How many photos apart the cell above (`down` false) or below tile `i` is in a grid of `tiles` photos in rows of
+/// `cols`, as the tiles are drawn: a full row up; a full row down, or only as far as the last tile when the last row
+/// is short. 0 in the top / bottom row, and for a photo that is not among the tiles.
+pub(crate) fn rows_apart(shape: GridShape, i: usize, down: bool) -> usize {
+    let GridShape { cols, tiles } = shape;
+    let (Some(last), Some(row)) = (tiles.checked_sub(1), i.checked_div(cols)) else {
+        return 0;
+    };
+    if i > last {
+        return 0;
+    }
+    if down {
+        let last_row = last.checked_div(cols).unwrap_or(0);
+        if row >= last_row { 0 } else { i.saturating_add(cols).min(last).saturating_sub(i) }
+    } else if row == 0 {
+        0
+    } else {
+        cols
+    }
+}
+
 /// Runs a command from this window's controls; a refusal is shown, not dropped.
 fn run(app: &mut LccApp, ctx: &egui::Context, command: &str, params: Value) {
     let r = app.run(command, params);
@@ -80,11 +106,30 @@ pub struct Host {
     pub(crate) move_to: Option<crate::window_place::WindowPlace>,
     /// Clock time until which its frame is not taken (just moved).
     hold_until: Option<f64>,
+    /// The grid drawn at its last frame: None while it shows anything but the Grid (the keys read it).
+    grid: Option<GridShape>,
+}
+
+/// The Secondary Display's grid as drawn: `tiles` photos (the first of the main window's list) in rows of `cols`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridShape {
+    pub cols: usize,
+    pub tiles: usize,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Host { builder: None, painted: false, shown: false, focused: false, restored: false, watch: second_watch(), move_to: None, hold_until: None }
+        Host {
+            builder: None,
+            painted: false,
+            shown: false,
+            focused: false,
+            restored: false,
+            watch: second_watch(),
+            move_to: None,
+            hold_until: None,
+            grid: None,
+        }
     }
 }
 
@@ -114,7 +159,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.second_host = Host::default();
         return;
     }
-    let vid = egui::ViewportId::from_hash_of("app-second-window");
+    let vid = egui::ViewportId::from_hash_of("app-secondary-display");
     let place = app.ui.second_display;
     // builder sizes/place are interface points (zoom-scaled); the remembered frame is in system units
     let zoom = Some(ctx.zoom_factor()).filter(|z| z.is_finite() && *z > 0.0).unwrap_or(1.0);
@@ -124,14 +169,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             .with_inner_size(place.map_or([960.0, 640.0], |p| points(p.size)))
             .with_min_inner_size(points(crate::window_place::SECOND_MIN_SIZE))
             .with_visible(false);
-        let b = match place.and_then(|p| p.position) {
+        match place.and_then(|p| p.position) {
             Some(at) => b.with_position(points(at)),
             None => b,
-        };
-        if place.is_some_and(|p| p.zoomed) { b.with_maximized(true) } else { b }
+        }
     });
     // only the title follows the interface while open (language's; a changed title moves nothing)
-    builder.title = Some(crate::i18n::tr("{app}: Second Window").to_string());
+    builder.title = Some(crate::i18n::tr("{app}: Secondary Display").to_string());
     let builder = builder.clone();
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
@@ -165,7 +209,7 @@ fn follow(app: &mut LccApp, ctx: &egui::Context) {
     let zoom = ctx.zoom_factor();
     let (now, seen) = ctx.input(|i| (i.time, crate::window_place::Seen::of(i.viewport(), i.content_rect(), zoom)));
     if let Some(place) = host.move_to.take() {
-        for command in crate::window_place::moved_to(place, seen.zoomed, zoom) {
+        for command in crate::window_place::moved_to(place, zoom) {
             ctx.send_viewport_cmd(command);
         }
         host.watch = second_watch();
@@ -223,7 +267,8 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         let resp = ui.put(r, egui::Button::new(egui::RichText::new(text).size(12.0)).selected(on));
         register(ui.ctx(), format!("secondMode:{}", cmd.trim_start_matches("second.")), r);
         if resp.clicked() {
-            run(app, ui.ctx(), cmd, json!({}));
+            // a click on the mode already shown keeps it (only the commands and keys close the window)
+            run(app, ui.ctx(), cmd, json!({"toggle": false}));
         }
         x += w + 4.0;
         if *mode == SecondMode::Grid || *mode == SecondMode::Locked {
@@ -321,6 +366,7 @@ fn pair_without_pinning(app: &mut LccApp) -> Option<(PhotoId, PhotoId)> {
 }
 
 fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
+    app.second_host.grid = None;
     let now = ui.ctx().input(|i| i.time);
     let Shown { photos, total } = shown(app, ui.ctx(), now);
     let Some(first) = photos.first().copied() else {
@@ -335,6 +381,9 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     // tiles: Compare two side by side, Survey as the main window tiles it, Grid near-square
     let n = photos.len();
     let cols = tile_columns(app.ui.second_mode, n, area);
+    if app.ui.second_mode == SecondMode::Grid {
+        app.second_host.grid = Some(GridShape { cols, tiles: n });
+    }
     let rows = n.div_ceil(cols);
     let cw = area.width() / cols as f32;
     let ch = area.height() / rows.max(1) as f32;
@@ -377,7 +426,7 @@ fn loupe(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, id: PhotoId) {
     let hdr = super::detail::hdr_texture(app, crate::render::HDR_SECOND, id, hdr_key);
     if !(hdr.is_some() && super::detail::editing(app, id))
         && let Some(job) = app.session.loupe_job(id, w, h, true)
-        && app.renderer.textures.get(&Slot::Second).is_none_or(|t| t.key != job.key)
+        && app.renderer.textures.get(&Slot::Second).is_none_or(|t| t.stale || t.key != job.key)
         && !app.renderer.is_pending(Slot::Second)
     {
         app.renderer.request(Slot::Second, job, 95);
@@ -422,9 +471,9 @@ mod tests {
         (0..n as u64).map(PhotoId).collect()
     }
 
-    /// The second window lists the main window's own photo list, not a copy of it.
+    /// The Secondary Display lists the main window's own photo list, not a copy of it.
     #[test]
-    fn the_second_windows_list_is_the_main_windows_own() {
+    fn the_secondary_displays_list_is_the_main_windows_own() {
         let mut app = app();
         let own = app.session.visible_shared().1;
         assert!(Arc::ptr_eq(&passing(&mut app), &own), "the library's own list");
@@ -504,9 +553,9 @@ mod tests {
     }
 
     /// A pinned or hovered photo shows only while in the catalog and not Recently Deleted; Compare's pair is the main
-    /// window's: a deleted photo never appears in the second window.
+    /// window's: a deleted photo never appears in the Secondary Display.
     #[test]
-    fn a_deleted_photo_does_not_appear_in_the_second_window() {
+    fn a_deleted_photo_does_not_appear_on_the_secondary_display() {
         let mut app = app();
         let ctx = egui::Context::default();
         let all = app.session.visible_cloned();
@@ -563,10 +612,10 @@ mod tests {
         assert!(shown(&mut app, &ctx, 12.0).photos.is_empty(), "nothing passes the main window's filter: no slide");
     }
 
-    /// Second window's Compare follows the selection until the main window pins a pair; showing it writes nothing
+    /// The Secondary Display's Compare follows the selection until the main window pins a pair; showing it writes nothing
     /// into the main window's `compare`.
     #[test]
-    fn the_second_windows_compare_does_not_pin_the_main_windows_pair() {
+    fn the_secondary_displays_compare_does_not_pin_the_main_windows_pair() {
         let mut app = app();
         let ctx = egui::Context::default();
         let all = app.session.visible_cloned();
@@ -575,7 +624,7 @@ mod tests {
         app.ui.compare = None;
         exec(&mut app, "library.select", json!({"ids": [a.0, b.0], "active": a.0}));
         assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![a, b]);
-        assert_eq!(app.ui.compare, None, "drawing the second window leaves the main window's pair alone");
+        assert_eq!(app.ui.compare, None, "drawing the Secondary Display leaves the main window's pair alone");
         exec(&mut app, "library.select", json!({"ids": [a.0, c.0], "active": c.0}));
         assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![c, a], "and it follows the selection");
         // a pinned pair is shown and stays as it was
@@ -602,6 +651,7 @@ mod tests {
             warnings: Vec::new(),
             native: Some(egui::TextureId::User(7)),
             placement: None,
+            stale: false,
         };
         let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 300.0));
         let r = tex_rect(area, &tex);

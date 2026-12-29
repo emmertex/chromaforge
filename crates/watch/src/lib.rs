@@ -29,6 +29,20 @@ pub const QUIET: Duration = Duration::from_secs(2);
 
 const QUIET_NANOS: u64 = QUIET.as_secs() * 1_000_000_000;
 
+/// The wall clock as a [`SystemTime`] (the type file modification times come in). Use this instead of
+/// `SystemTime::now`, which panics on wasm32.
+pub fn system_now() -> SystemTime {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
+        UNIX_EPOCH.checked_add(since).unwrap_or(UNIX_EPOCH)
+    }
+}
+
 /// Nanoseconds since 1970; a time before 1970 or past `u64` nanoseconds is unknown.
 fn nanos(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_nanos()).ok())
@@ -77,7 +91,7 @@ impl<K: Eq + Hash + Clone> Settle<K> {
     /// ones that settled since the last look, in listing order. Those are forgotten, as are files
     /// that went away; the others are remembered for the next look.
     pub fn look<I: IntoIterator<Item = (K, Sig)>>(&mut self, listing: I) -> Vec<(K, Sig)> {
-        self.look_at(listing, SystemTime::now())
+        self.look_at(listing, system_now())
     }
 
     /// [`Settle::look`] as of `now` (the clock the files' modification times are held against).
@@ -169,7 +183,7 @@ impl<K: Eq + Hash + Clone> Retries<K> {
 
     /// [`Retries::failed_at`] now.
     pub fn failed(&mut self, key: &K) -> Retry {
-        self.failed_at(key, SystemTime::now())
+        self.failed_at(key, system_now())
     }
 
     /// Whether `key` may be looked at as of `now`: it never failed, or its wait is over. A file
@@ -210,6 +224,12 @@ mod tests {
     fn look(s: &mut Settle<&'static str>, l: &[(&'static str, u64)]) -> Vec<&'static str> {
         s.look(l.iter().map(|(k, n)| (*k, Sig::sized(*n)))).into_iter().map(|(k, _)| k).collect()
     }
+
+    /// The smallest gap a platform's `SystemTime` tells apart: 1 ns everywhere except Windows,
+    /// where `SystemTime` counts FILETIME's 100 ns intervals and a `Duration`'s sub-interval part
+    /// is truncated (`checked_dur2intervals`), so `t - 1 ns` is `t` itself there. The boundary
+    /// tests step by this tick, which is the same boundary on every platform.
+    const TICK: Duration = if cfg!(windows) { Duration::from_nanos(100) } else { Duration::from_nanos(1) };
 
     #[test]
     fn a_file_settles_once_two_looks_agree_and_is_not_empty() {
@@ -272,7 +292,7 @@ mod tests {
         assert!(s.look_at([("a", sig)], written).is_empty(), "first sight");
         assert!(s.look_at([("a", sig)], written).is_empty(), "a second look at once: written just now");
         assert!(s.pending(), "still waiting");
-        assert!(s.look_at([("a", sig)], written + QUIET - Duration::from_nanos(1)).is_empty(), "a nanosecond short");
+        assert!(s.look_at([("a", sig)], written + QUIET - TICK).is_empty(), "a tick short of the window");
         assert_eq!(s.look_at([("a", sig)], written + QUIET).len(), 1, "quiet for the whole window");
         assert!(!s.pending());
         // written again while it waited: the new time is a new signature
@@ -323,9 +343,9 @@ mod tests {
             let Retry::After(t) = r.failed_at(&"a", now) else { panic!("attempt {n} must retry") };
             waits.push(t.duration_since(now).unwrap().as_secs());
             assert!(!r.due(&"a", now), "waiting");
-            assert!(!r.due(&"a", t - Duration::from_nanos(1)), "a nanosecond short");
+            assert!(!r.due(&"a", t - TICK), "a tick short");
             assert!(r.due(&"a", t), "at the time");
-            assert!(r.due(&"a", t + Duration::from_nanos(1)), "past it");
+            assert!(r.due(&"a", t + TICK), "past it");
         }
         assert_eq!(waits, [4, 8, 16, 32, 64, 128], "doubling");
         assert_eq!(r.attempts(&"a"), MAX_ATTEMPTS - 1, "just below the bound");

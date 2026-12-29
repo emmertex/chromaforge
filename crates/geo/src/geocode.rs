@@ -92,16 +92,12 @@ fn field(s: &str) -> String {
 /// A dump file as text: a regular file of at most `max` bytes holding valid UTF-8 (a device, a
 /// huge file or a damaged one is refused rather than read lossily).
 fn read_capped(path: &Path, max: u64) -> std::io::Result<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MB", max >> 20)));
-    }
+    // (looked at before it is opened: a FIFO named for a dump file is not opened, which would block)
+    let bytes = lcc_readcap::read(path, max).map_err(|e| match e {
+        lcc_readcap::ReadError::NotAFile => std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        lcc_readcap::ReadError::TooLarge(_) => std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MB", max >> 20)),
+        lcc_readcap::ReadError::Io(e) => e,
+    })?;
     String::from_utf8(bytes).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not valid UTF-8 text"))
 }
 
@@ -895,5 +891,17 @@ mod tests {
             assert!(l.contains("/reverse?") && l.contains("lat=48.860000") && l.contains("format=jsonv2"), "{l}");
         }
         assert!(seen[2].starts_with("GET /search?format=jsonv2&limit=5&q=Paris+%26+co "), "{}", seen[2]);
+    }
+
+    #[test]
+    fn a_fifo_named_for_a_dump_file_is_refused_without_being_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-geo-fifo");
+        let fifo = dir.join("cities1000.txt");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || read_capped(&fifo, 1 << 20)).expect("a FIFO must not be opened");
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 }

@@ -24,6 +24,7 @@ fn photo(id: u64, path: &Path, camera: &str) -> Photo {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let mut p = Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into_owned() }, &name, "ARW", 8640, 5760, "2026-10-13T00:00:00");
     p.meta.camera = camera.into();
+    p.content_hash = Some(format!("hash {id}"));
     p
 }
 
@@ -66,6 +67,26 @@ fn the_header_read_reads_a_small_part_of_the_file() {
     assert!(read_focus(&dir.join("gone.ARW").to_string_lossy()).is_err());
 }
 
+/// An import from Lightroom names the cameras of photos whose originals were never read: opening the library doesn't open
+/// them all to look for a focus point (reading the original brings it), while a photo asked for by name is looked at.
+#[test]
+fn an_original_that_was_never_read_is_not_opened_for_its_focus_point() {
+    let dir = temp_dir("unread");
+    let af = dir.join("af.ARW");
+    std::fs::write(&af, sony_arw(3, 1000)).unwrap();
+    let mut unread = photo(1, &af, "SONY ILCE-1");
+    unread.content_hash = None;
+    let mut copy = photo(2, &af, "SONY ILCE-1");
+    (copy.content_hash, copy.copy_of) = (None, Some(PhotoId(1)));
+    let mut s = Session::new();
+    add(&mut s, vec![unread, copy, photo(3, &af, "SONY ILCE-1")]);
+    pump_until_idle(&mut s);
+    assert_eq!([1, 2, 3].map(|id| focus(&s, id).is_some()), [false, false, true]);
+    assert_eq!(s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap()["queued"], 0);
+    let r = s.execute("photo.readFocusPoints", &json!({"ids": [1], "wait": true})).unwrap();
+    assert_eq!((&r["queued"], focus(&s, 1).is_some()), (&json!(1), true), "{r}");
+}
+
 /// Fills the missing points; leaves other cameras, other formats and known points alone without opening them; records
 /// "looked, found nothing" (manual focus, garbage) but not a file it could not read; makes no undo step.
 #[test]
@@ -90,7 +111,7 @@ fn fills_missing_points_and_remembers_photos_without_one() {
             photo(1, &af, "SONY ILCE-1"),
             photo(2, &manual, "SONY ILCE-1"),
             // another body's photo is not opened, even when its file would have a point
-            photo(3, &af, "NIKON Z 8"),
+            photo(3, &af, "NIKON ZR"),
             with_point,
             photo(5, &dir.join("offline.ARW"), "SONY ILCE-7SM3"),
             photo(6, &garbage, "SONY ILCE-1"),
@@ -123,6 +144,25 @@ fn fills_missing_points_and_remembers_photos_without_one() {
     assert_eq!(s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap()["queued"], 1);
     // named photos are looked at again, even those recorded as having none
     assert_eq!(s.execute("photo.readFocusPoints", &json!({"ids": [2, 3, 4], "wait": true})).unwrap()["queued"], 1);
+}
+
+/// A Nikon Z NEF from before focus points were read gets its point from a header read, under the camera name the catalog
+/// gives it.
+#[test]
+fn a_nikon_z_photo_gets_its_point_from_the_header() {
+    let dir = temp_dir("nikon");
+    let order = lcc_tiff::ByteOrder::Little;
+    let info = lcc_meta::focus::synthetic_af_info(b"0400", 207, 1, [8000, 4000, 2000, 3000, 400, 200], order);
+    let file = lcc_meta::focus::synthetic_nef("NIKON Z 9", 1, "AF-C", &info, order, 40_000, 200_000);
+    let path = dir.join("a.NEF");
+    std::fs::write(&path, &file).unwrap();
+    let camera = lcc_catalog::camera_label("NIKON CORPORATION", "NIKON Z 9");
+    let mut s = Session::new();
+    add(&mut s, vec![photo(1, &path, &camera)]);
+    let r = s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap();
+    assert_eq!((r["queued"].as_u64(), r["last"]["found"].as_u64()), (Some(1), Some(1)), "{camera}: {r}");
+    assert_eq!(focus(&s, 1), lcc_meta::extract(&file).focus);
+    assert!(focus(&s, 1).is_some());
 }
 
 /// What was read survives a restart: the next session reads nothing again, and a photo whose file was offline is read

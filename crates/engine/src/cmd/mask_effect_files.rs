@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::mask_effects::MaskEffect;
 use super::{bad, str_param};
-use crate::preset_import::{Lua, group_from_dir, parse_lua, read_zip};
+use crate::preset_import::{Lua, group_from_dir, parse_lua};
 use crate::{Result, Session};
 
 /// File extension of exported effect presets (JSON).
@@ -305,7 +305,7 @@ fn effect_group_from_dir(dir: &str) -> Option<String> {
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
-        let Ok(entries) = read_zip(bytes) else { return false };
+        let Some(entries) = crate::preset_import::read_zip_noting(bytes) else { return false };
         let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
         let mut any = false;
         for (inner, data) in entries {
@@ -450,34 +450,71 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
     Ok((rows, div_rows))
 }
 
+/// Most entries of one folder, and most files in all, an effect import looks at.
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+const MAX_EFFECT_FILES: usize = 100_000;
+/// Most entries of all the folders walked together.
+const MAX_WALKED_ENTRIES: usize = 1_000_000;
+
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
 /// the group its folder gives and whether it was named (not found in a folder).
-fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
-    fn walk(dir: &std::path::Path, base: &std::path::Path, depth: usize, out: &mut Vec<(String, Option<String>, bool)>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+/// With the rows (folder, what was left out) for each limit a walk reached.
+fn effect_files(paths: &[String]) -> (Vec<(String, Option<String>, bool)>, Vec<(String, String)>) {
+    effect_files_within(paths, MAX_WALKED_ENTRIES)
+}
+
+/// [`effect_files`] looking at no more than `max_walked` entries of the folders in all (files, folders and links to
+/// folders alike: a link back to a folder above it is walked again to the depth limit, so the files found do not bound it).
+fn effect_files_within(paths: &[String], max_walked: usize) -> (Vec<(String, Option<String>, bool)>, Vec<(String, String)>) {
+    struct Walk {
+        out: Vec<(String, Option<String>, bool)>,
+        walked: usize,
+        max_walked: usize,
+        said: bool,
+        notes: Vec<(String, String)>,
+    }
+    fn walk(dir: &std::path::Path, base: &std::path::Path, depth: usize, w: &mut Walk) {
+        let Ok(listing) = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES) else { return };
+        if listing.truncated {
+            let why = format!("holds more than {MAX_FOLDER_ENTRIES} entries; the rest were not looked at");
+            log::warn!("local adjustment presets: {} {why}", dir.display());
+            w.notes.push((dir.display().to_string(), why));
+        }
+        let mut entries: Vec<_> = listing.entries.iter().map(std::fs::DirEntry::path).collect();
         entries.sort();
         for p in entries {
+            w.walked = w.walked.saturating_add(1);
+            if w.out.len() >= MAX_EFFECT_FILES || w.walked > w.max_walked {
+                if !std::mem::replace(&mut w.said, true) {
+                    let why = format!(
+                        "the folders named hold more than the {MAX_EFFECT_FILES} files or {} entries looked at; the rest were not looked at",
+                        w.max_walked
+                    );
+                    log::warn!("local adjustment presets: {why}");
+                    w.notes.push((dir.display().to_string(), why));
+                }
+                return;
+            }
             if p.is_dir() {
                 if depth < 8 {
-                    walk(&p, base, depth + 1, out);
+                    walk(&p, base, depth + 1, w);
                 }
             } else if p.extension().is_some_and(|e| ["lrtemplate", EFFECT_EXT, "xmp", "zip"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
                 let rel = p.parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string());
-                out.push((p.to_string_lossy().to_string(), rel.and_then(|d| effect_group_from_dir(&d)), false));
+                w.out.push((p.to_string_lossy().to_string(), rel.and_then(|d| effect_group_from_dir(&d)), false));
             }
         }
     }
-    let mut out = Vec::new();
+    let mut w = Walk { out: Vec::new(), walked: 0, max_walked, said: false, notes: Vec::new() };
     for x in paths {
         let p = std::path::Path::new(x);
         if p.is_dir() {
-            walk(p, p.parent().unwrap_or(std::path::Path::new("")), 0, &mut out);
+            walk(p, p.parent().unwrap_or(std::path::Path::new("")), 0, &mut w);
         } else {
-            out.push((x.clone(), None, true));
+            w.out.push((x.clone(), None, true));
         }
     }
-    out
+    (w.out, w.notes)
 }
 
 /// Read a regular file of at most [`MAX_FILE`] bytes (a pipe or a device is refused, not read).
@@ -501,11 +538,20 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
     let group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty());
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let (mut found, mut failed) = (Vec::new(), Vec::new());
-    for (f, dir_group, named) in effect_files(&paths) {
+    let (files, walk_notes) = effect_files(&paths);
+    // (a folder or a walk cut at a limit is a row, as the export preset import's walk says it)
+    failed.extend(walk_notes);
+    for (f, dir_group, named) in files {
         match read_capped(&f) {
             Ok(bytes) => {
-                if !found_in(&f, &bytes, dir_group, &mut found, &mut failed) && named {
-                    failed.push((f, "not a local adjustment preset".into()));
+                crate::preset_import::forget_unreadable_zip();
+                if !found_in(&f, &bytes, dir_group, &mut found, &mut failed) {
+                    // (a damaged zip says why, named or found in a folder: it is no more "not a preset" than it is nothing)
+                    match crate::preset_import::take_unreadable_zip() {
+                        Some(why) => failed.push((f, why)),
+                        None if named => failed.push((f, "not a local adjustment preset".into())),
+                        None => {}
+                    }
                 }
             }
             Err(e) => failed.push((f, e)),
@@ -767,5 +813,37 @@ mod tests {
             assert_eq!(effect_group_from_dir("Local Adjustment Presets/Portrait Brushes"), Some("Portrait Brushes".into()));
             assert_eq!(effect_group_from_dir("Skin Kit"), Some("Skin Kit".into()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_back_up_the_tree_do_not_make_the_walk_unbounded() {
+        let dir = lcc_testkit::TempDir::new("lc-effects-walk");
+        let top = dir.join("top");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join("a.lceffect"), b"x").unwrap();
+        // 40 links to the folder itself: walked to depth 8 that is 40^8 listings, whatever the files found
+        for k in 0..40 {
+            std::os::unix::fs::symlink(&top, top.join(format!("loop{k:02}"))).unwrap();
+        }
+        let path = top.to_string_lossy().to_string();
+        let found = lcc_testkit::within(30, move || effect_files_within(&[path], 5000)).expect("the walk must end");
+        assert!(found.0.len() <= 5000 && !found.0.is_empty(), "{} files", found.0.len());
+        assert_eq!(found.1.len(), 1, "the limit is said once: {:?}", found.1);
+    }
+
+    #[test]
+    fn a_walk_at_its_entry_limit_finds_everything_and_one_past_it_stops() {
+        let dir = lcc_testkit::TempDir::new("lc-effects-walk-limit");
+        let top = dir.join("top");
+        std::fs::create_dir_all(&top).unwrap();
+        for k in 0..6 {
+            std::fs::write(top.join(format!("e{k}.lceffect")), b"x").unwrap();
+        }
+        let path = top.to_string_lossy().to_string();
+        assert_eq!(effect_files_within(std::slice::from_ref(&path), 7).0.len(), 6, "limit above");
+        assert_eq!(effect_files_within(std::slice::from_ref(&path), 6).0.len(), 6, "limit at the six entries");
+        let (found, notes) = effect_files_within(&[path], 5);
+        assert_eq!((found.len(), notes.len()), (5, 1), "limit below: five are looked at, and it says so");
     }
 }

@@ -642,13 +642,29 @@ pub(crate) fn orient_map(o: Orientation, w: usize, h: usize) -> [i32; 6] {
     t
 }
 
+/// The word `geom.wgsl`'s `sample_kind` takes for a frame's filter: 0 bilinear, 1 clamped Catmull-Rom.
+fn filter_kind(filter: lcc_pipeline::geometry::WarpFilter) -> u32 {
+    match filter {
+        lcc_pipeline::geometry::WarpFilter::Bilinear => 0,
+        lcc_pipeline::geometry::WarpFilter::CatmullRomClamped => 1,
+    }
+}
+
 fn affine_bits(a: &lcc_geom::Affine) -> [u32; 6] {
     a.0.map(|v| (v as f32).to_bits())
 }
 
 /// The `sample_warp` kernel's parameters: the block of [`crate::layout::WARP`], filled by field name, so the kernel's
 /// offsets (`WP_*`, injected from the same table) and this writer cannot drift apart.
-fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usize, usize), o2t: &lcc_geom::Affine, sx: f64, sy: f64) -> Vec<u32> {
+fn warp_params(
+    wp: &lcc_pipeline::optics::Warp,
+    base: (usize, usize),
+    out: (usize, usize),
+    o2t: &lcc_geom::Affine,
+    sx: f64,
+    sy: f64,
+    filter: lcc_pipeline::geometry::WarpFilter,
+) -> Vec<u32> {
     let f = |v: f64| (v as f32).to_bits();
     let mut b = crate::layout::WARP.writer();
     b.put("BASE_W", &[base.0 as u32]).put("BASE_H", &[base.1 as u32]).put("W", &[out.0 as u32]).put("H", &[out.1 as u32]);
@@ -673,6 +689,7 @@ fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usiz
     let amount = wp.field_amount();
     b.put("FIELD", &[(amount != 0.0) as u32]).put("FIELD_AMOUNT", &[amount.to_bits()]);
     b.put("FIELD_NODES", &[lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
+    b.put("KIND", &[filter_kind(filter)]);
     b.finish()
 }
 
@@ -774,6 +791,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         let out = cx.gpu.buffer(w * h * 3);
         let mut p = vec![bw as u32, bh as u32, w as u32, h as u32];
         p.extend(affine_bits(xf));
+        p.push(filter_kind(fr.filter));
         cx.run("sample_affine", &p, &[Some(&base), Some(&out), None, None], groups2(w, h, [16, 16]));
         Arc::new(out)
     };
@@ -784,7 +802,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         (SampleMode::Warp(o2t), None) => affine(&(lcc_geom::Affine::scale(sp.sx, sp.sy) * *o2t)),
         (SampleMode::Warp(o2t), Some(wp)) => {
             let out = cx.gpu.buffer(w * h * 3);
-            let p = warp_params(wp, (bw, bh), (w, h), o2t, sp.sx, sp.sy);
+            let p = warp_params(wp, (bw, bh), (w, h), o2t, sp.sx, sp.sy, fr.filter);
             // f32 rounding can cross a source edge. Keep the reference f64
             // framing decision in a bit mask; color sampling stays on the GPU.
             let coverage = cx.gpu.upload(wp.coverage(o2t, w, h).words());
@@ -937,10 +955,12 @@ pub fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() && draft_col.is_none() {
-                colour_noise = frame_noise(src, plan.frame_lin_key)
+                // (kept under the frame and the model's own key: two processes may share a frame but not its model)
+                let frame_key = plan.frame_lin_key ^ plan.noise_key.rotate_left(29);
+                colour_noise = frame_noise(src, frame_key)
                     .or_else(|| {
                         let n = lcc_pipeline::colour_noise(src, info, plan)?;
-                        keep_frame_noise(src, plan.frame_lin_key, n);
+                        keep_frame_noise(src, frame_key, n);
                         Some(n)
                     })
                     .map(|n| (plan.noise_key, n));
@@ -977,6 +997,8 @@ pub fn render(
 
     // 5. per-pixel stage
     let mut fp = finish_params(plan, info, prep.air, req.space, deep);
+    fp.lift = plan.tone_lift.clone();
+    fp.edge_pull = plan.edge_pull.clone();
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
     // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
@@ -1044,6 +1066,8 @@ pub fn render(
         cx.gpu.buffer(per_pixel * rows.min(h) * w)
     });
     let band_at = (crate::params::index("MASK_N"), crate::params::index("MASK_I0"));
+    // the colours between the finish kernel's three parts (WARP only, #2550)
+    let mid = gpu.split_finish().then(|| [cx.gpu.buffer(3 * n), cx.gpu.buffer(3 * n)]);
     for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
         p[y0_at] = y0 as u32;
         if let (Some((planes, chroma)), Some(band), (Some(mn_at), Some(mi_at))) = (split, &band, band_at) {
@@ -1066,22 +1090,35 @@ pub fn render(
             Some(MaskAlpha::Split { .. }) => band.as_ref(),
             None => None,
         };
-        cx.run(
-            "main",
-            &p,
-            &[
-                Some(&lin),
-                Some(&prep.log_l),
-                Some(&prep.base),
-                prep.clarity.as_deref(),
-                tex_buf.as_deref(),
-                prep.dark.as_deref(),
-                mask_buf,
-                Some(&aux),
-                Some(&out),
-            ],
-            groups2(w, rows.min(h - y0), [16, 16]),
-        );
+        let mut bufs: [Option<&Buf>; 9] = [
+            Some(&lin),
+            Some(&prep.log_l),
+            Some(&prep.base),
+            prep.clarity.as_deref(),
+            tex_buf.as_deref(),
+            prep.dark.as_deref(),
+            mask_buf,
+            Some(&aux),
+            Some(&out),
+        ];
+        let groups = groups2(w, rows.min(h - y0), [16, 16]);
+        match &mid {
+            // WARP's three parts (#2550): each writes its colour to the out slot's buffer, the next reads it at the image's
+            Some([mid, mid2]) => {
+                let [.., to] = &mut bufs;
+                *to = Some(mid);
+                cx.run("finish_a", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid);
+                *to = Some(mid2);
+                cx.run("finish_a2", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid2);
+                *to = Some(&out);
+                cx.run("finish_b", &p, &bufs, groups);
+            }
+            None => cx.run("main", &p, &bufs, groups),
+        }
     }
     // (the plan's warnings: worked out once, for whichever way the render returns)
     let warnings = lcc_pipeline::plan_warnings(plan);
@@ -1379,7 +1416,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
 }
 
 /// The whole frame's colour noise model ([`lcc_pipeline::colour_noise`]) of the photos rendered
-/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] (the same for
+/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] with [`lcc_pipeline::Plan::noise_key`] (the same for
 /// every window of a frame). A zoomed view renders its window and each of its tiles as jobs of their
 /// own, the tiles with no stage cache: each measured the whole frame's noise again on the CPU, 270–450
 /// ms of a 45 MP raw's 700–900 ms render, so the sharp view after a slider was let go at 1:2 came
@@ -1458,7 +1495,9 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let s = &*plan.settings;
-    if lcc_pipeline::lin_needs_cpu(s, info) {
+    // (process V17: a camera profile's tables after the white balance; `None` inside when they don't fit the kernel)
+    let tables = local::deferred_tables(info, s).map(|(t, gain)| profile_table_words(&t, gain));
+    if lcc_pipeline::lin_needs_cpu(s, info) || matches!(tables, Some(None)) {
         // content-aware Fill spots / the camera's local tone map: the whole stage on the CPU
         let mut img = match host.sampled.take() {
             Some(i) => i,
@@ -1470,9 +1509,25 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         let m = local::wb_matrix_for(info, s);
         let mut p = vec![m.is_some() as u32];
         p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
-        p.push(local::wb_floors(s.process.process()) as u32);
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        // `wb_floor`: the clip at 0, after the matrix (P[11]) or after the tables (P[42])
+        let floor = local::prophoto_floor(info, s);
+        let floor_words = || {
+            // (the floor's kind, `wb_floor` in map.wgsl: 2 per ProPhoto channel, 1 per Rec.2020 channel, 0 none)
+            let kind = if floor.is_some() { 2 } else { u32::from(local::wb_floors(s.process.process())) };
+            let mut f = vec![kind];
+            f.extend(floor.unwrap_or_default().iter().flatten().flatten().map(|v| v.to_bits()));
+            f
+        };
+        if let Some(Some((words, entries))) = &tables {
+            p.extend_from_slice(words);
+            p.extend(floor_words());
+            let entries = cx.gpu.upload(entries);
+            map(cx, "wb_tables_k", n, &p, [Some(sampled), Some(&entries), None], &out);
+        } else {
+            p.extend(floor_words());
+            map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        }
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
         let out = defringe(cx, out, plan);
         let out = spots(cx, out, plan);
@@ -1516,6 +1571,33 @@ fn post_nr(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, host: &mut Host) -> Buf {
     let buf = cx.gpu.upload(rgb_words(&host_img));
     host.lin = Some(Arc::new(host_img));
     buf
+}
+
+/// The parameters of `wb_tables_k` after the white-balance matrix (P[11..42]: the matrices into and out of ProPhoto,
+/// the baseline gain, both tables' headers) and the tables' entries; `None` when a table's shape doesn't match its
+/// entries (the CPU applies the tables then).
+fn profile_table_words(t: &lcc_raw::profile::ProfileTables, gain: f32) -> Option<(Vec<u32>, Vec<f32>)> {
+    let (hue_sat, look, to, from) = t.parts();
+    let mut words: Vec<u32> = to.iter().chain(from).flatten().map(|v| v.to_bits()).collect();
+    words.push(gain.to_bits());
+    let mut entries: Vec<f32> = Vec::new();
+    for table in [hue_sat, look] {
+        let Some(table) = table else {
+            words.extend([0; 6]);
+            continue;
+        };
+        let (h, s, v) = (table.hue_divisions, table.sat_divisions, table.val_divisions);
+        let count = h.checked_mul(s)?.checked_mul(v)?;
+        if h == 0 || s == 0 || v == 0 || table.data.len() != count {
+            return None;
+        }
+        let first = u32::try_from(entries.len() / 3).ok()?;
+        let dims = [h, s, v].map(u32::try_from);
+        let [Ok(h), Ok(s), Ok(v)] = dims else { return None };
+        words.extend([1, h, s, v, u32::from(table.srgb_value), first]);
+        entries.extend(table.data.iter().flatten());
+    }
+    Some((words, entries))
 }
 
 /// Smooth Skin (`lcc_pipeline::skin`) on the device, in place on `img`, from the CPU's plan
@@ -1741,7 +1823,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     if local::joint_colour_nr_runs(&plan.settings, plan.detail_scale) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
-        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {
+        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, plan.settings.process.process(), None) {
             return out;
         }
         // too small for the noise samples, not even one band fits the device, or a batch render holds
@@ -1900,11 +1982,12 @@ fn color_nr_joint(
     detail: f32,
     amount: f32,
     frame_noise: Option<&JointNoise>,
+    process: lcc_develop::Process,
     budget: Option<usize>,
 ) -> Option<Buf> {
     use lcc_pipeline::nrc_joint;
     let strength = nrc_joint::strength(amount);
-    let brake = nrc_joint::speck_brake(amount);
+    let brake = nrc_joint::speck_brake_for(amount, process);
     if w < 3 || h < 3 {
         return None;
     }
@@ -2045,7 +2128,9 @@ fn joint_band(
     nrcj(cx, "nrcj_yuv", n, &[n as u32, (b0 * w) as u32], img, None, &yuv);
     if brake.share > 0.0 {
         let mut sp = np.clone();
-        sp.extend([brake.threshold.to_bits(), brake.share.to_bits()]);
+        // (no ceiling goes as 0: the kernel never compares with an infinity)
+        let ceiling = if brake.ceiling.is_finite() { brake.ceiling } else { 0.0 };
+        sp.extend([brake.threshold.to_bits(), brake.share.to_bits(), ceiling.to_bits()]);
         let despecked = cx.gpu.buffer(3 * n);
         nrcj(cx, "nrcj_speck", n, &sp, &yuv, None, &despecked);
         yuv = despecked;
@@ -2843,6 +2928,7 @@ mod tests {
 
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+    use lcc_pipeline::geometry::WarpFilter;
 
     /// `warp_params` fills the block of `layout::WARP` completely (the writer holds every field set once and the right
     /// length: a debug assertion in these tests), with a plain warp and with every optional part present, and each value
@@ -2852,9 +2938,9 @@ mod tests {
         use lcc_pipeline::optics::Warp;
         let o2t = lcc_geom::Affine::IDENTITY;
         let plain = Warp::identity(400.0, 300.0);
-        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), crate::layout::WARP.words());
+        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::Bilinear).len(), crate::layout::WARP.words());
         let busy = Warp { k1: 0.1, vig_stops: 1.0, ca: [0.001, 0.0, -0.001], lens_dist: 1.0, lens_vig: 1.0, ..Warp::identity(400.0, 300.0) };
-        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0);
+        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::CatmullRomClamped);
         assert_eq!(p.len(), crate::layout::WARP.words());
         let at = |name: &str, k: usize| crate::layout::WARP.span(name).and_then(|(i, _)| p.get(i + k)).copied();
         assert_eq!(at("BASE_W", 0), Some(400));
@@ -2864,6 +2950,13 @@ mod tests {
         assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
         assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
         assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
+        assert_eq!(at("KIND", 0), Some(1), "the busy warp is a V15 one");
+        assert_eq!(
+            crate::layout::WARP
+                .span("KIND")
+                .and_then(|(i, _)| warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::Bilinear).get(i).copied()),
+            Some(0)
+        );
     }
 
     /// A cap narrows the colour NR's bands, never below one band with its halo, never above the plan.
@@ -3214,6 +3307,7 @@ mod tests {
             warp: Some(EmbeddedWarp { planes: [[1.0, -0.03, 0.01, 0.0, 0.001, -0.002]; 3], center: lcc_geom::Point::new(0.52, 0.48), radius: 0.6 }),
             vignette: None,
             stages: Default::default(),
+            on_by_default: false,
         };
         let mut s = DevelopSettings::default();
         s.optics.lens_profile = true;
@@ -3399,7 +3493,9 @@ mod tests {
         local::denoise_with(&mut cpu, &s, 1.0, false, None);
         let mut cx = Cx::new(&gpu);
         let src = gpu.upload(rgb_words(&img));
-        let mut run = |budget: usize| color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, Some(budget)).map(|b| cx.read_rgb(&b, w, h));
+        let mut run = |budget: usize| {
+            color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, lcc_develop::Process::LATEST, Some(budget)).map(|b| cx.read_rgb(&b, w, h))
+        };
         let whole = run(1 << 30).expect("one piece fits 1 GB");
         // (the halo at Color 100 is 168 rows: a band of 420 rows holds 84 of its own, so 9 bands)
         let banded = run(12 * w * h + 48 * w * 420).expect("bands of 420 rows fit");

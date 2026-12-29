@@ -11,6 +11,9 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+pub mod auto_locate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_ui;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -22,12 +25,17 @@ pub mod catalog_ui;
 #[path = "catalog_ui_web.rs"]
 pub mod catalog_ui;
 pub mod chart_profile;
+pub mod choose;
 pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
+pub mod example_machine;
 mod json_ext;
 pub(crate) mod overlay_rule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_ui;
+pub mod tiny_tier;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -50,10 +58,15 @@ pub mod comments_ui {
     pub fn show(_: &mut crate::LccApp, _: &egui::Context) {}
 }
 pub mod control;
+pub mod control_channel;
 pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
+pub mod dialog_look;
+pub mod dialog_window;
+pub mod disk_delete;
+pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
 mod drop_overlay;
@@ -62,12 +75,18 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_detail;
+mod export_fit;
 pub mod export_module;
+mod export_picture;
+pub mod export_popup;
 mod export_preview;
 pub mod export_task;
+mod export_zoom;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
+mod film_queue;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -76,7 +95,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;
@@ -85,11 +103,15 @@ pub mod import_tab;
 pub mod keyboard;
 pub mod legacy;
 pub mod libtools;
+mod lightroom_ask;
 pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+#[cfg(not(target_arch = "wasm32"))]
+mod lightroom_streamed;
 pub mod links;
+pub mod look;
 pub mod loupe_timing;
 pub mod lrc_menus;
 pub mod machine_test;
@@ -112,21 +134,25 @@ mod modern_sources;
 mod modern_swipe;
 pub mod module;
 pub mod motion;
+pub mod naming_box;
 mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod overlay_commands;
+pub mod panel_widths;
 pub mod panels;
 pub mod pick;
 pub mod plate;
 mod pointer_repair;
+pub mod popup_guard;
 pub mod popup_typeahead;
 pub mod preset_order;
 pub mod print_ui;
 pub mod progress;
 mod quality_scan;
-pub mod quick_bar;
 pub mod rating;
+mod reach;
 pub mod read_originals;
 pub mod recheck;
 pub mod region;
@@ -134,17 +160,18 @@ pub mod reload;
 pub mod render;
 pub mod render_dng_task;
 pub mod run_presets_ui;
+pub mod second_swap;
 pub mod settings_screen;
 mod settings_search;
 mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
+mod source_pick;
 pub mod space_hand;
 pub mod speed_edit;
 pub mod stack;
@@ -158,10 +185,12 @@ pub mod tasks;
 pub mod template_browser;
 pub mod text_field;
 pub mod theme;
+pub mod thumb_first;
 pub mod timelapse_ui;
 pub mod titlebar;
 pub mod toast;
 pub mod tool_profiles;
+pub mod torn_notice;
 pub mod video_ui;
 pub mod video_view;
 pub mod view_state;
@@ -169,6 +198,7 @@ pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
 pub mod window_config;
+pub mod window_memory;
 pub mod window_place;
 
 #[cfg(test)]
@@ -186,6 +216,8 @@ mod tests_album_picker;
 #[cfg(test)]
 mod tests_album_remove;
 #[cfg(test)]
+mod tests_all_windows;
+#[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]
 mod tests_background_clicks;
@@ -193,6 +225,8 @@ mod tests_background_clicks;
 mod tests_background_prep;
 #[cfg(test)]
 mod tests_backgrounds;
+#[cfg(test)]
+mod tests_backup_ui;
 #[cfg(test)]
 mod tests_bar_buttons;
 #[cfg(test)]
@@ -204,9 +238,13 @@ mod tests_breadcrumb_more;
 #[cfg(test)]
 mod tests_browse_active;
 #[cfg(test)]
+mod tests_bulk_timing;
+#[cfg(test)]
 mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
+#[cfg(test)]
+mod tests_camera_profile_row;
 #[cfg(test)]
 mod tests_canvas_keys;
 #[cfg(test)]
@@ -214,11 +252,17 @@ mod tests_canvas_pan;
 #[cfg(test)]
 mod tests_capture_time;
 #[cfg(test)]
+mod tests_catalog_defaults;
+#[cfg(test)]
 mod tests_catalog_ui;
 #[cfg(test)]
 mod tests_chart_profile;
 #[cfg(test)]
+mod tests_choose_buttons;
+#[cfg(test)]
 mod tests_classic;
+#[cfg(test)]
+mod tests_click_away;
 #[cfg(test)]
 mod tests_clipping;
 #[cfg(test)]
@@ -230,21 +274,33 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
+mod tests_context_menus;
+#[cfg(test)]
 mod tests_context_targets;
 #[cfg(test)]
 mod tests_copy_paste_dialogs;
 #[cfg(test)]
 mod tests_crop_aspects;
 #[cfg(test)]
+mod tests_crop_corner_turn;
+#[cfg(test)]
+mod tests_crop_draw;
+#[cfg(test)]
 mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_move_box;
+#[cfg(test)]
 mod tests_crop_open_picture;
+#[cfg(test)]
+mod tests_crop_overlay_navigate;
 #[cfg(test)]
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
+#[cfg(test)]
+mod tests_cull_preview;
 #[cfg(test)]
 mod tests_cull_stand_ins;
 #[cfg(test)]
@@ -255,6 +311,8 @@ mod tests_curve;
 mod tests_date_picker;
 #[cfg(test)]
 mod tests_develop_panels;
+#[cfg(test)]
+mod tests_dialog_esc;
 #[cfg(test)]
 mod tests_dialog_fit;
 #[cfg(test)]
@@ -268,6 +326,8 @@ mod tests_dialog_width;
 #[cfg(test)]
 mod tests_dialogs;
 #[cfg(test)]
+mod tests_display_switch;
+#[cfg(test)]
 mod tests_drop_import;
 #[cfg(test)]
 mod tests_dropdown_keys;
@@ -275,6 +335,10 @@ mod tests_dropdown_keys;
 mod tests_duplicates_ui;
 #[cfg(test)]
 mod tests_edit_layout;
+#[cfg(test)]
+mod tests_edit_panels;
+#[cfg(test)]
+mod tests_edit_sections;
 #[cfg(test)]
 mod tests_empty_library;
 #[cfg(test)]
@@ -286,7 +350,23 @@ mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
+mod tests_example_machine;
+#[cfg(test)]
+mod tests_export_custom_metadata;
+#[cfg(test)]
+mod tests_export_popup;
+#[cfg(test)]
 mod tests_export_preview;
+#[cfg(test)]
+mod tests_export_preview_screen;
+#[cfg(test)]
+mod tests_extend_keys;
+#[cfg(test)]
+mod tests_eye_blink;
+#[cfg(test)]
+mod tests_film_queue;
+#[cfg(test)]
+mod tests_film_strip;
 #[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
@@ -302,6 +382,14 @@ mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
 #[cfg(test)]
+mod tests_follow_window;
+#[cfg(test)]
+mod tests_footer_switches;
+#[cfg(test)]
+mod tests_footer_tooltips;
+#[cfg(test)]
+mod tests_genfill_retired;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;
@@ -310,6 +398,8 @@ mod tests_grid;
 #[cfg(test)]
 mod tests_grid_style;
 #[cfg(test)]
+mod tests_grid_zoom;
+#[cfg(test)]
 mod tests_guided_guides;
 #[cfg(test)]
 mod tests_hdr_zoom_cache;
@@ -317,6 +407,8 @@ mod tests_hdr_zoom_cache;
 mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
+#[cfg(test)]
+mod tests_histogram_header;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
@@ -340,6 +432,8 @@ mod tests_import_metadata_preset;
 #[cfg(test)]
 mod tests_import_recipe;
 #[cfg(test)]
+mod tests_import_rename;
+#[cfg(test)]
 mod tests_import_report;
 #[cfg(test)]
 mod tests_import_scan_note;
@@ -358,8 +452,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -367,6 +459,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -382,7 +476,11 @@ mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
 #[cfg(test)]
+mod tests_lightroom_streamed;
+#[cfg(test)]
 mod tests_loading_cell;
+#[cfg(test)]
+mod tests_look_perf;
 #[cfg(test)]
 mod tests_loupe_area;
 #[cfg(test)]
@@ -414,6 +512,10 @@ mod tests_masking;
 #[cfg(test)]
 mod tests_masking_layout;
 #[cfg(test)]
+mod tests_masks_look;
+#[cfg(test)]
+mod tests_menu_keys;
+#[cfg(test)]
 mod tests_menu_toggles;
 #[cfg(test)]
 mod tests_menubar;
@@ -421,6 +523,8 @@ mod tests_menubar;
 mod tests_merge_preview;
 #[cfg(test)]
 mod tests_midi;
+#[cfg(test)]
+mod tests_missing_photos;
 #[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
@@ -430,7 +534,11 @@ mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
 #[cfg(test)]
+mod tests_new_grid;
+#[cfg(test)]
 mod tests_notes_view;
+#[cfg(test)]
+mod tests_nui_dialogs;
 #[cfg(test)]
 mod tests_offline;
 #[cfg(test)]
@@ -442,9 +550,23 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_folds;
+#[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
+mod tests_panel_keys;
+#[cfg(test)]
+mod tests_panel_order;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
+mod tests_panel_shown;
+#[cfg(test)]
+mod tests_panel_widths;
+#[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
@@ -453,6 +575,8 @@ mod tests_pickers;
 mod tests_pixel_shift;
 #[cfg(test)]
 mod tests_plugin_choose;
+#[cfg(test)]
+mod tests_plugin_guard;
 #[cfg(test)]
 mod tests_plugin_jobs;
 #[cfg(test)]
@@ -482,8 +606,6 @@ mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
 #[cfg(test)]
-mod tests_quick_bar;
-#[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_rating;
@@ -512,9 +634,17 @@ mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
+mod tests_second_swap;
+#[cfg(test)]
+mod tests_section_keys;
+#[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
+#[cfg(test)]
+mod tests_settings_display;
+#[cfg(test)]
+mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
 #[cfg(test)]
@@ -524,6 +654,10 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
+mod tests_side_column_panels;
+#[cfg(test)]
 mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
@@ -531,6 +665,10 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_rules_ui;
+#[cfg(test)]
+mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;
 #[cfg(test)]
@@ -540,7 +678,13 @@ mod tests_speed_edit;
 #[cfg(test)]
 mod tests_stand_in_crop;
 #[cfg(test)]
+mod tests_startup_graphics;
+#[cfg(test)]
 mod tests_surface;
+#[cfg(test)]
+mod tests_survey_zoom;
+#[cfg(test)]
+mod tests_switch_drain;
 #[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
@@ -549,6 +693,10 @@ mod tests_sync;
 mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
+#[cfg(test)]
+mod tests_sync_renders;
+#[cfg(test)]
+mod tests_system_language;
 #[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
@@ -560,6 +708,10 @@ mod tests_titlebar;
 #[cfg(test)]
 mod tests_toast_sites;
 #[cfg(test)]
+mod tests_tool_exit;
+#[cfg(test)]
+mod tests_tool_keys;
+#[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
 mod tests_tool_pan;
@@ -567,6 +719,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_torn_notice;
 #[cfg(test)]
 mod tests_touch_feel;
 #[cfg(test)]
@@ -590,9 +744,15 @@ mod tests_wb_selector;
 #[cfg(test)]
 mod tests_window_config;
 #[cfg(test)]
+mod tests_window_menu;
+#[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
+mod tests_wording;
+#[cfg(test)]
 mod tests_zoom;
+#[cfg(test)]
+mod tests_zoom_control;
 #[cfg(test)]
 mod tests_zoom_keys;
 
@@ -652,6 +812,12 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// The ICC profile of the screen showing the window, as the system colour-manages it (`None`:
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
+/// Which screen shows the window, as a value that changes when the window moves to another (`None`: not
+/// known). Cheap: asked every frame.
+pub type ScreenMonitorFn = Box<dyn FnMut() -> Option<u64>>;
+/// How long the window and its monitor must have been unchanged before previews take the new monitor's
+/// profile (seconds), so that dragging the window doesn't render the views again and again.
+const MONITOR_SETTLE_S: f64 = 0.3;
 /// Sets whether a click in a background window also acts (`true`) or only brings the window
 /// forward; an error says why it can't.
 pub type BackgroundClicksFn = Box<dyn FnMut(bool) -> Result<(), String>>;
@@ -685,6 +851,11 @@ pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
 /// Start or stop the control-surface listener (see [`Services::surface_listener`]).
 pub type SurfaceListenerFn = Box<dyn FnMut(Option<u16>) -> Result<(), String>>;
 
+/// Start (`Some(port)`) or stop (`None`) the token-guarded control channel Settings ▸ Connections ▸ External Control
+/// switches (see [`Services::control_listener`]). Starting answers with the port it is on (the one asked for, or a free
+/// one when that is taken) and stores the token where clients look; stopping closes the connections too and removes it.
+pub type ControlListenerFn = Box<dyn FnMut(Option<u16>) -> Result<u16, String>>;
+
 /// The system's dark/light appearance where egui doesn't report one (Linux desktops whose
 /// windowing layer says nothing, e.g. many Wayland compositors). The host answers from what it
 /// last heard and wakes the UI itself when that changes; it is never polled for changes.
@@ -717,11 +888,6 @@ pub trait HdrOutput {
     /// whether a zoomed view may keep its recent HDR windows ([`render::hdr_cache_fit`]).
     fn gpu_memory(&mut self) -> Option<u64> {
         None
-    }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
     }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.
@@ -771,6 +937,8 @@ pub struct Services {
     /// The profile of the screen showing the window, used while none is chosen in Settings ▸
     /// Display (macOS, whose windows aren't colour-managed: issue #787).
     pub screen_profile: Option<ScreenProfileFn>,
+    /// With it, `screen_profile` is read for a new screen only once the window rests there.
+    pub screen_monitor: Option<ScreenMonitorFn>,
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
@@ -865,6 +1033,9 @@ pub struct Services {
     /// Start (`Some(port)`) or stop (`None`) the loopback listener control surfaces connect to
     /// (desktop only); it serves `surface.*` methods only.
     pub surface_listener: Option<SurfaceListenerFn>,
+    /// Start or stop the control channel of Settings ▸ Connections ▸ External Control (desktop only; none: the setting
+    /// is not offered).
+    pub control_listener: Option<ControlListenerFn>,
     /// Installs a surface's plugin into its maker's app (the the app plugin for Logi
     /// Options+; desktop only): Settings ▸ Controls, `surface.installPlugin`.
     pub surface_plugin: Option<std::sync::Arc<dyn surface_plugin::PluginInstaller>>,
@@ -917,14 +1088,18 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
-/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
+/// Quit Anyway or Switch Anyway waiting for the tasks it asked to stop, and those that must finish
+/// (`panels::notices`): one wait, one card, and what comes after it ([`AfterDrain`]).
 #[derive(Clone, Debug)]
-pub struct QuitDrain {
+pub struct TaskDrain {
     /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
     pub started: f64,
-    /// The app's timer: the process ends when it runs out, whatever is still running.
+    /// The app's timer: when it runs out a quit ends the process, whatever is still running, and a switch is given up
+    /// (the catalog open stays open).
     pub timeout: std::time::Duration,
-    /// Stops the watchdog when the drain ends ([`QuitDrain::finish`]), or when the last copy goes.
+    /// What happens once the tasks have stopped.
+    pub then: AfterDrain,
+    /// Stops the watchdog when the drain ends ([`TaskDrain::finish`]), or when the last copy goes.
     watch: std::sync::Arc<DrainWatch>,
 }
 
@@ -956,11 +1131,32 @@ pub(crate) fn end_process() {
     std::process::exit(0);
 }
 
-impl QuitDrain {
+impl TaskDrain {
     /// The wait is over (the frame loop is ending it): the watchdog stands down now, not when the last clone of this
     /// drain is dropped, which is after the quit's saves, where the watchdog could end the process in the middle of them.
     pub fn finish(&self) {
         self.watch.finish();
+    }
+
+    /// The wait after Switch Anyway: once the tasks have stopped, `switch` runs. No watchdog: the process doesn't end
+    /// on it, and a window that draws no frames meanwhile ends the wait when it draws again.
+    pub fn for_switch(now: f64, switch: PendingSwitch) -> Self {
+        Self::for_switch_with(now, switch, lcc_engine::activity::QUIT_DRAIN)
+    }
+
+    /// [`for_switch`](Self::for_switch) with its own timer (a test's).
+    pub(crate) fn for_switch_with(now: f64, switch: PendingSwitch, timeout: std::time::Duration) -> Self {
+        Self { started: now, timeout, then: AfterDrain::Switch(switch), watch: std::sync::Arc::new(DrainWatch::default()) }
+    }
+
+    /// The wait is a catalog switch's.
+    pub fn is_switch(&self) -> bool {
+        matches!(self.then, AfterDrain::Switch(_))
+    }
+
+    /// What a request refused while the app waits is told.
+    pub fn refusal(&self) -> &'static str {
+        if self.is_switch() { "the app is switching catalogs" } else { "the app is shutting down" }
     }
 
     pub fn start(now: f64, ctx: &egui::Context, activity: &lcc_engine::activity::Activity) -> Self {
@@ -1009,8 +1205,26 @@ impl QuitDrain {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (ctx, activity, ends_process, grace);
-        Self { started: now, timeout, watch }
+        Self { started: now, timeout, then: AfterDrain::Quit, watch }
     }
+}
+
+/// What a [`TaskDrain`] leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterDrain {
+    /// The app ends (Quit Anyway).
+    Quit,
+    /// Another catalog opens (Switch Anyway).
+    Switch(PendingSwitch),
+}
+
+/// A command that closes the catalog open (Open Catalog, New Catalog, Rename Catalog, a Lightroom import into a new
+/// catalog), held while the user is asked about the tasks running and while they stop; it runs again, with
+/// everything already chosen in `params`, once they have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSwitch {
+    pub command: &'static str,
+    pub params: Value,
 }
 
 /// Why quitting stopped to ask first (`panels::notices`).
@@ -1022,13 +1236,24 @@ pub enum QuitPrompt {
     Tasks(String),
     /// A library backup is due (Library Settings ▸ Back up library): Back Up and Quit, or Skip This Time.
     Backup(String),
+    /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
+    BackupFailed(String),
+    /// Not a quit: opening another catalog (`then`) would cut short the tasks running: Switch Anyway, or Cancel.
+    Switch { text: String, then: PendingSwitch },
+    /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
+    BackupIncomplete(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) => text,
+            QuitPrompt::Unsaved(text)
+            | QuitPrompt::Tasks(text)
+            | QuitPrompt::Backup(text)
+            | QuitPrompt::BackupFailed(text)
+            | QuitPrompt::Switch { text, .. } => text,
+            QuitPrompt::BackupIncomplete(text) => text,
         }
     }
 }
@@ -1045,6 +1270,8 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 }
 
 pub struct LccApp {
+    /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
+    pub example_machine: bool,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1073,18 +1300,26 @@ pub struct LccApp {
     pub recording_shortcut: Option<String>,
     /// A text field had the keyboard last frame (Tab then moves focus as usual).
     pub text_focus: bool,
+    /// The custom metadata window was up last frame (the keys stay with it: [`keyboard::modal_open`]).
+    pub custom_metadata_up: bool,
     /// Tab presses held back from egui's focus navigation (their shift state): they toggle panels.
     pub deferred_tabs: Vec<egui::Modifiers>,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
-    /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
+    /// Those of [`LccApp::notices`] that are about an AI model, so their window is titled for it.
+    pub model_notices: Vec<String>,
+    /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
-    /// Quit Anyway asked running tasks to stop and is waiting for them: input is refused until the process ends.
-    pub quit_drain: Option<QuitDrain>,
+    /// Quit Anyway (or Switch Anyway) asked running tasks to stop and is waiting for them: input is refused until the
+    /// process ends (or the switch is made or given up).
+    pub task_drain: Option<TaskDrain>,
+    /// Switch Anyway was chosen and the tasks have stopped: the held command runs now without asking again (nor its
+    /// own nested switch, a Lightroom import's New Catalog).
+    pub switch_answered: bool,
     /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
     /// questions without asking about tasks again, whatever started during the wait.
     pub quit_tasks_answered: bool,
@@ -1102,6 +1337,11 @@ pub struct LccApp {
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
+    /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub backup_after: Option<backup_ui::After>,
+    /// A quit was asked for while a restore ran: it goes ahead when the restore has ended.
+    pub quit_after_restore: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1118,6 +1358,8 @@ pub struct LccApp {
     pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// True while rendering a headless (CPU) screenshot: don't use GPU-only textures.
     headless_screenshotting: bool,
+    /// The plug-ins as they were when [`window_memory`] last looked for removed ones.
+    plugins_seen: Option<u64>,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
@@ -1138,6 +1380,26 @@ pub struct LccApp {
     /// The op (`add`, `subtract`, `intersect`) a People or Remembered picker opened from the selected mask's menu
     /// combines its selection by (`None`: a new mask).
     pub(crate) mask_pick_op: Option<String>,
+    /// While Auto Sync carries a slider's edits to the other selected photos (a drag in progress, and
+    /// [`panels::grid::SYNC_SETTLE_SECS`] after a click, a typed value or a key step), their
+    /// thumbnails keep the picture they have: one render each once the edits pause, never one per
+    /// tick. See [`panels::grid::synced_hold`].
+    pub(crate) sync_hold: bool,
+    /// When the pause after the last click-style synced edit ends (`ctx` time).
+    pub(crate) sync_hold_until: f64,
+    /// A slider drag carried its edits to other photos in the last frame (the release of it ends the hold at once).
+    pub(crate) sync_dragging: bool,
+    /// When the last click-style synced edit was seen (`ctx` time): the first edit of a burst is not held.
+    pub(crate) sync_last_edit: f64,
+    /// [`lcc_engine::Session::synced_edits`] as of the last frame.
+    pub(crate) sync_edits_seen: u64,
+    /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
+    /// yet (the rows off screen): asked for, [`panels::grid::SYNC_THUMBS_PER_FRAME`] a frame, once the edits settle.
+    pub(crate) sync_catchup: std::collections::VecDeque<lcc_catalog::PhotoId>,
+    /// Synced edits happened and the catch-up queue is not built yet (it is, once they settle).
+    pub(crate) sync_catchup_armed: bool,
+    /// The thumbnail size (px) of the last grid cell drawn: what the catch-up asks for.
+    pub(crate) sync_thumb_px: usize,
     /// Files the control channel (`ui.dropFiles`) holds over the window: every frame reports them
     /// as hovered, as the OS does while a drag is over the window.
     drop_hover: Vec<String>,
@@ -1147,6 +1409,12 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
+    /// Not in the dialog, which is copied every frame and this may name very many photos.
+    pub(crate) pending_job: Option<(String, Value)>,
+    /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
+    /// drag that runs several commands is one interaction, and tells of its first failure once.
+    reported_pass: Option<u64>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1164,6 +1432,9 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Takes a click away from an open popup, or from a text field onto a photo, out of the events, so it only
+    /// dismisses what was open (`popup_guard`).
+    pub(crate) popup_shield: popup_guard::Shield,
     /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
     touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
@@ -1181,6 +1452,10 @@ pub struct LccApp {
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
+    /// Thumbnail size changes in the library grids ([`panels::grid_zoom`]).
+    pub grid_zoom: panels::grid_zoom::GridZoom,
+    /// How much wider the grid cell being drawn ends up than it is now (1 unless it is gliding).
+    pub(crate) thumb_scale: f32,
     /// Per-photo zoom memory and the mirror mode's pointer rects ([`view_state`]).
     pub view_state: view_state::ViewState,
     pub film_scroll: Option<f32>,
@@ -1199,6 +1474,8 @@ pub struct LccApp {
     pub gesture: Option<panels::detail::Gesture>,
     /// The crop tool's view held still while the crop is dragged, rotated or straightened (issue #60).
     pub crop_layout: Option<panels::detail::CropLayout>,
+    /// Where the crop tool holds the photo with the crop box mode.
+    pub crop_hold: Option<panels::detail::CropHold>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -1210,12 +1487,16 @@ pub struct LccApp {
     pub loupe_shown: Option<(lcc_catalog::PhotoId, &'static str)>,
     /// When each photo stepped to in the loupe first showed (`ui.inspect` → `perf.loupeSteps`).
     pub loupe_timing: loupe_timing::LoupeTiming,
+    /// How long grid and filmstrip cells wait for their first pixels (`ui.inspect` → `perf.thumbFirst`).
+    pub thumb_first: thumb_first::ThumbFirst,
     /// How the loupe drew its picture last frame ([`panels::detail::LoupeDrawn`]): where the
     /// picture's corners went and the rect it fills (tests check that no part of it is empty).
     pub loupe_drawn: Option<panels::detail::LoupeDrawn>,
     /// What the loupe's look-ahead was made for last (photo, stepping back, catalog revision,
     /// edge), so it is worked out again only when one of them changes ([`panels::detail`]).
     pub(crate) look_ahead_made_for: Option<(lcc_catalog::PhotoId, bool, u64, usize)>,
+    /// The order the loupe's filmstrip gets its thumbnails in ([`film_queue`]).
+    pub(crate) film_queue: film_queue::FilmQueue,
     /// The frame ([`render::Renderer::frame`]) in which a cell on screen or the loupe last lacked
     /// its first picture ([`LccApp::pictures_missing`]).
     pub pictures_missing_pass: Option<u64>,
@@ -1246,8 +1527,8 @@ pub struct LccApp {
     pub(crate) hq_drag: region::HqDrag,
     /// The eye focus strip's results and crops (`view.eyeFocus`).
     pub(crate) eye_strip: eye_strip::EyeStrip,
-    /// The quick settings bar in the module bar (`quick_bar`): its fade and the entry it flashes.
-    pub(crate) quick_bar: quick_bar::QuickBar,
+    /// The footer switch that blinks (the Eye Focus switch after the strip's ✕ hides the strip).
+    pub(crate) footer_flash: panels::footer_table::Flash,
     /// Where the activity stack ended last frame (None: not shown), so overlays under it keep clear.
     pub(crate) activity_bottom: Option<f32>,
     /// The eye job key of the photo the strip shows (for `ui.inspect`).
@@ -1257,6 +1538,8 @@ pub struct LccApp {
     pub(crate) whole_since: Option<(lcc_catalog::PhotoId, f64)>,
     /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
     pub(crate) window_refused: Option<(lcc_catalog::PhotoId, u64, usize)>,
+    /// Each surveyed photo's own zoom ([`panels::survey_zoom`]), never saved.
+    pub(crate) survey_zoom: panels::survey_zoom::SurveyZoom,
     /// (photo, look) whose 1:1 preview was last asked to be read from disk (see `detail`).
     pub(crate) full_preview_loaded: Option<(lcc_catalog::PhotoId, u64)>,
     /// Photo Merge dialog previews and background merges.
@@ -1270,6 +1553,11 @@ pub struct LccApp {
     pub import: Option<import::ImportTask>,
     /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
     pub import_report: Option<import_report::Report>,
+    /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
+    /// ([`torn_notice`]).
+    pub torn_notice: Option<torn_notice::TornNotice>,
+    /// Tasks that were stopped by such a reopen before its notice was up.
+    pub(crate) torn_stopped: Vec<torn_notice::StoppedTask>,
     /// The Find Duplicates window (Library ▸ Find Duplicates…).
     pub duplicates: Option<duplicates_ui::Finder>,
     /// Library ▸ Review Comments.
@@ -1294,6 +1582,10 @@ pub struct LccApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Why it did not come to its end, typed, for a command that waits for it.
+    pub(crate) lightroom_error: Option<CommandError>,
+    /// The library (its generation) whose unfinished import was asked about when it opened, or found to be none.
+    pub(crate) unfinished_offered: Option<u64>,
     /// Catalog dialogs and the Open Recent list (`catalog_ui`).
     pub catalog_ui: catalog_ui::CatalogUi,
     /// Getting Started, the guide after a first start (`onboarding`).
@@ -1324,6 +1616,10 @@ pub struct LccApp {
     /// The look the loupe shows while the pointer rests on a preset or profile (set by the
     /// panels each frame; nothing is committed, no history entry).
     pub hover_preview: Option<HoverPreview>,
+    /// The White Balance Selector hovering the photo: the spot and what a click there would set, for the
+    /// Navigator's preview (as Lightroom Classic's). Kept by the loupe while it hovers (the Navigator, drawn first,
+    /// reads the last frame's), gone when the pointer leaves the photo or the selector is put away.
+    pub wb_hover: Option<WbHover>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
@@ -1331,8 +1627,14 @@ pub struct LccApp {
     preview_window: Option<bool>,
     /// The open catalog's window records, saved with it and applied when it opens.
     pub catalog_windows: window_config::CatalogWindows,
+    /// The open catalog's side column widths, per module, saved with it ([`panel_widths`]).
+    pub panel_widths: panel_widths::PanelWidths,
     /// The Secondary Display's window between frames.
     pub(crate) second_host: panels::second::Host,
+    /// What the two displays showed at the last frame's start, to settle a Grid on both (`second_swap`).
+    displays_seen: Option<second_swap::Seen>,
+    /// `second_swap::reconcile` is running: the commands it runs don't settle a Grid of their own.
+    swapping: bool,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// The GPU device is to be made in the background once the window has drawn
@@ -1350,7 +1652,8 @@ pub struct LccApp {
     /// ([`panels::notices::font_notice`]). The desktop app sets it from
     /// [`lcc_engine::fonts::craft_font_problems`]; headless sessions don't.
     pub font_problems: Option<&'static [lcc_engine::fonts::FontProblem]>,
-    /// This host may run the start-up update check (when the user turned it on): the desktop app
+    /// This host may run the start-up update check (when the user turned it on) and the plug-ins'
+    /// automatic update pass ([`panels::marketplace::poll`]): the desktop app
     /// with a settings folder of its own sets it. Headless sessions (the test harness, `snapshot`,
     /// MCP), `--memory` and `<PREFIX>_NO_PREFS` runs don't, so they never check at start.
     pub startup_update_check: bool,
@@ -1363,6 +1666,10 @@ pub struct LccApp {
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
+    /// The Export tab's picture ([`export_picture`]).
+    pub(crate) export_picture: export_picture::Picture,
+    /// Its zoom and pan ([`export_zoom`]).
+    pub(crate) export_zoom: export_zoom::Zoom,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1385,6 +1692,10 @@ pub struct LccApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// The screen ([`Services::screen_monitor`]) whose profile is in use.
+    pub(crate) screen_monitor: Option<u64>,
+    /// A screen the window is on its way to: (screen, where the window is, since when).
+    screen_monitor_moving: Option<(u64, Option<egui::Rect>, f64)>,
     /// The background-click choice last passed to `services.background_clicks`.
     pub(crate) background_clicks_applied: Option<bool>,
     /// The choice that failed to reach the host, and when (egui time, s) it first failed and last did (see `apply_background_clicks`).
@@ -1429,17 +1740,37 @@ pub struct LccApp {
     pub close_dialog: bool,
     /// Control surfaces: their engine, pairing and subscribers (`surface`).
     pub surface: surface::SurfaceHost,
+    /// The control channel External Control switches: its port and status.
+    pub control: control_channel::ControlChannel,
 }
 
 impl LccApp {
+    /// Whether work that starts by itself may begin: not while the launch's catalog read or format upgrade is still in
+    /// flight, when there is no catalog yet to start it on. True with a catalog open, with a problem window waiting
+    /// for a choice, and in a session that has no catalog.
+    pub fn catalog_ready(&self) -> bool {
+        !self.library_problem.as_ref().is_some_and(|p| p.opening || p.upgrading)
+    }
+
     /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
     /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
     /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
     /// the close then goes on as a quit. On macOS only: elsewhere the window's × is how the app is quit, and a
-    /// cancelled close would also stand in the way of a logoff or shutdown.
+    /// cancelled close would also stand in the way of a logoff or shutdown. The setting "Closing the window quits the
+    /// app" turns it off here too.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
-        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+        // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
+        if self.session.restore_running() {
+            return true;
+        }
+        if self.ui.settings.close_window_quits
+            || self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.task_drain.is_some()
+            || self.session.backup_running()
+            || self.session.library.is_none()
+        {
             return false;
         }
         // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
@@ -1448,6 +1779,37 @@ impl LccApp {
             return false;
         }
         panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// A close the host started (⌘W, the close button) with a dialog or window over the photos open is Esc for the one
+    /// on top: the close is cancelled and the dialog gets the Esc, so it is cancelled exactly as Esc would, or stays
+    /// up when it can't be (one waiting for a running task). The catalog and the window are left alone. Not while the
+    /// quit is under way, with Open Catalog's list up (its own ⌘W rule, [`Self::close_opens_catalogs`]), or off macOS,
+    /// where the window's × is how the app is quit.
+    fn close_goes_to_dialog(&mut self) -> bool {
+        // (the quit questions, the tasks being stopped and the settings-file notice take no Esc: the close is theirs as before)
+        if !cfg!(target_os = "macos")
+            || self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.task_drain.is_some()
+            || !self.notices.is_empty()
+            || self.session.restore_running()
+        {
+            return false;
+        }
+        if self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()) || !keyboard::modal_open(self) {
+            return false;
+        }
+        for pressed in [true, false] {
+            self.synthetic.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        true
     }
 
     /// (other systems: the close is a quit, as it always was)
@@ -1495,6 +1857,33 @@ impl LccApp {
         }
     }
 
+    /// Auto Sync changed other selected photos: once the edits settle their thumbnails are asked for (the ones on
+    /// screen ask for their own as the grid draws them, first), then every other selected photo's, a few a frame, after
+    /// the cells on screen and before every other background job, so a bulk edit reaches the whole selection in seconds
+    /// whichever rows are in view. A new edit starts the list again (one pending render per photo: the newest settings).
+    fn sync_catchup_step(&mut self, ctx: &egui::Context, edited: bool) {
+        if edited {
+            self.sync_catchup.clear();
+            self.sync_catchup_armed = true;
+        }
+        if self.sync_hold || self.sync_thumb_px == 0 {
+            return;
+        }
+        if self.sync_catchup_armed {
+            self.sync_catchup_armed = false;
+            self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+            self.renderer.sync_asked_settle();
+        }
+        for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
+            let Some(id) = self.sync_catchup.pop_front() else { return };
+            panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+            self.renderer.note_sync_asked(id);
+        }
+        if !self.sync_catchup.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether a picture was missing in frame `pass` or the one before.
     pub fn pictures_busy(&self, pass: u64) -> bool {
         self.pictures_missing_pass.is_some_and(|p| pass.saturating_sub(p) <= 1)
@@ -1526,6 +1915,8 @@ impl LccApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // the window shows the notice of a reopen after an internal error, and says when it is dismissed
+        session.set_torn_notice_by_window(true);
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
             session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
@@ -1544,6 +1935,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
+            example_machine: false,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),
@@ -1561,18 +1953,24 @@ impl LccApp {
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
+            custom_metadata_up: false,
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
+            model_notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
-            quit_drain: None,
+            task_drain: None,
+            switch_answered: false,
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
             system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_after: None,
+            quit_after_restore: false,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -1583,17 +1981,28 @@ impl LccApp {
             missing_count_test_delay: None,
             shadow: None,
             headless_screenshotting: false,
+            plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
+            sync_hold: false,
+            sync_hold_until: f64::NEG_INFINITY,
+            sync_dragging: false,
+            sync_last_edit: f64::NEG_INFINITY,
+            sync_edits_seen: 0,
+            sync_catchup: std::collections::VecDeque::new(),
+            sync_catchup_armed: false,
+            sync_thumb_px: 0,
             mask_landing: Default::default(),
             mask_pick_op: None,
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            pending_job: None,
+            reported_pass: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1602,6 +2011,7 @@ impl LccApp {
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
             touch_cancel: pointer_repair::TouchCancel::default(),
+            popup_shield: popup_guard::Shield::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -1611,18 +2021,23 @@ impl LccApp {
             image_rect: None,
             right_panel_rect: None,
             grid_scroll: None,
+            grid_zoom: Default::default(),
+            thumb_scale: 1.0,
             view_state: Default::default(),
             film_scroll: None,
             widgets: vec![],
             gesture: None,
             crop_layout: None,
+            crop_hold: None,
             space_hand: None,
             speed_edit: None,
             brush_live: None,
             loupe_shown: None,
             loupe_timing: Default::default(),
+            thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
+            film_queue: film_queue::FilmQueue::default(),
             pictures_missing_pass: None,
             prep_at: None,
             prep_backward: false,
@@ -1637,11 +2052,12 @@ impl LccApp {
             still_refine: Default::default(),
             hq_drag: Default::default(),
             eye_strip: Default::default(),
-            quick_bar: Default::default(),
+            footer_flash: Default::default(),
             activity_bottom: None,
             eye_key: None,
             whole_since: None,
             window_refused: None,
+            survey_zoom: Default::default(),
             full_preview_loaded: None,
             merge: merge::MergeState::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1649,6 +2065,8 @@ impl LccApp {
             enhance: enhance_ui::EnhanceUi::default(),
             import: None,
             import_report: None,
+            torn_notice: None,
+            torn_stopped: Vec::new(),
             duplicates: None,
             review_comments: comments_ui::View::default(),
             scan: None,
@@ -1661,6 +2079,8 @@ impl LccApp {
             handoff: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_error: None,
+            unfinished_offered: None,
             catalog_ui: Default::default(),
             onboarding: Default::default(),
             lightroom_result: None,
@@ -1677,12 +2097,16 @@ impl LccApp {
             last_export_result: None,
             modern_sheets: Default::default(),
             hover_preview: None,
+            wb_hover: None,
             clipping_preview: false,
             clipping_hover: None,
             window_is_fullscreen: false,
             preview_window: None,
             catalog_windows: Default::default(),
+            panel_widths: Default::default(),
             second_host: Default::default(),
+            displays_seen: None,
+            swapping: false,
             gpu_applied: None,
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
@@ -1694,6 +2118,8 @@ impl LccApp {
             startup_update_check: false,
             hdr_display_sdr: false,
             export_preview_hdr: None,
+            export_picture: Default::default(),
+            export_zoom: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -1705,6 +2131,8 @@ impl LccApp {
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            screen_monitor: None,
+            screen_monitor_moving: None,
             background_clicks_applied: None,
             background_clicks_failed: None,
             library_problem: None,
@@ -1718,6 +2146,7 @@ impl LccApp {
             activity_plate_drawn: None,
             activity_plate: None,
             surface: Default::default(),
+            control: Default::default(),
         }
     }
 
@@ -1787,8 +2216,115 @@ impl LccApp {
         }
     }
 
+    /// What a person's command says beyond a script's: Save Quick Collection, which has no dialog to say it,
+    /// shows the collection it made. ([`LccApp::run_typed`], an agent's way in, adds nothing.)
+    fn as_a_person(id: &str, mut params: Value) -> Value {
+        if id == "album.saveQuick" {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
+        params
+    }
+
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).map_err(|e| e.message)
+        let params = Self::as_a_person(id, params);
+        let again = Self::asked_again(id, &params);
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
+    fn asked_again(id: &str, params: &Value) -> Option<Value> {
+        let asks = |id| {
+            matches!(
+                id,
+                "export.contactSheet"
+                    | "print.render"
+                    | lcc_engine::lightroom_import::IMPORT
+                    | lcc_engine::lightroom_import::START_OVER
+                    | lcc_engine::lightroom_import::FORGET
+            )
+        };
+        (menubar::is_print_job(id) || asks(id)).then(|| params.clone())
+    }
+
+    /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
+    /// error as an error toast (one per interaction, see [`LccApp::report_once`]) and `None`. A cancelled command is not a
+    /// failure and says nothing. The one way a panel runs a command whose failure the person has to hear of: a site that used
+    /// to be `let _ = app.run(id, params);` is `app.run_reported(ctx, id, params);`, and one that goes on with the reply
+    /// (`if let Ok(v) = app.run(..)`) is `if let Some(v) = app.run_reported(ctx, ..)`.
+    ///
+    /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
+    /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
+    pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let params = Self::as_a_person(id, params);
+        let again = Self::asked_again(id, &params);
+        match self.run_typed(id, params) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.kind == ErrorKind::Cancelled => None,
+            Err(e) => match self.ask_about(id, again, e) {
+                Ok(reply) => Some(reply),
+                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+            },
+        }
+    }
+
+    /// Commands that make one change in steps, run in order: the replies when every step worked; at the first failure the
+    /// error is reported (once) and the later steps are not run. (`develop.beginInteraction` … `develop.endInteraction` is
+    /// not one: the end is sent whether or not the middle worked, so it is a [`LccApp::run_reported`] of its own.)
+    pub fn run_sequence_reported(&mut self, ctx: &egui::Context, steps: Vec<(&str, Value)>) -> Option<Vec<Value>> {
+        let mut replies = Vec::with_capacity(steps.len());
+        for (id, params) in steps {
+            replies.push(self.run_reported(ctx, id, params)?);
+        }
+        Some(replies)
+    }
+
+    /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
+    /// when the person gives it.
+    fn pin_photos(&mut self, id: &str, params: &mut Value) {
+        if params.get("ids").is_none() && params.get("document").is_none() {
+            let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.insert("ids".into(), serde_json::json!(ids));
+            *params = Value::Object(object);
+        }
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a large job asks, and one too large
+    /// for this computer opens a dialog with its figures (and the disk, where that would do), so no menu, key or
+    /// button drops it. Every other error is its message.
+    fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::NeedsConfirmation
+            && let Some(mut params) = again.clone()
+        {
+            use lcc_engine::import_question::Question;
+            match e.data.as_ref().and_then(Question::from_wire) {
+                Some(Question::Print(review)) => {
+                    self.pin_photos(id, &mut params);
+                    self.pending_job = Some((id.to_string(), params));
+                    self.ui.dialog = Some(state::Dialog::PrintReview { review });
+                    return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+                }
+                Some(Question::Import(question)) => {
+                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
+                }
+                None => {}
+            }
+        }
+        if e.kind == ErrorKind::ResourceLimit
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
+        {
+            // kept only where the refusal offers another way to run it
+            self.pending_job = again.filter(|_| refusal.disk_offer().is_some()).map(|mut params| {
+                self.pin_photos(id, &mut params);
+                (id.to_string(), params)
+            });
+            self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
+            return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
+        }
+        Err(e.message)
     }
 
     /// Run `f`, in which the app moves the view by itself (an import showing what it brought in, the Import tab
@@ -1803,6 +2339,14 @@ impl LccApp {
     /// [`LccApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        let before = second_swap::Seen::of(self);
+        let result = self.run_typed_inner(id, params);
+        // Grid is in one place: a command that put it on both displays hands it to whoever asked
+        second_swap::reconcile(self, before);
+        result
+    }
+
+    fn run_typed_inner(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         let id = &*lcc_engine::canonical_id(id);
         self.note_ran(id);
         if matches!(id, "faces.splitUnknown" | "faces.maintain" | "faces.rejectSuggestions" | "faces.undoSuggestionDecision") {
@@ -1831,6 +2375,32 @@ impl LccApp {
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
         }
+        // the commands that render many photos at once have their own functions, which keep a refusal's figures
+        let job = match id {
+            "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
+            "book.export" => Some(book::export_command(self, id, &params)),
+            "slideshow.export" | "slideshow.exportJpeg" | "slideshow.exportPdf" | "slideshow.exportVideo" => {
+                slideshow_ui::job_command(self, id, &params)
+            }
+            "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            // (what it asks keeps its figures, as theirs do)
+            "library.inspectLightroom"
+            | lcc_engine::lightroom_import::IMPORT
+            | lcc_engine::lightroom_import::START_OVER
+            | lcc_engine::lightroom_import::FORGET => {
+                // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
+                let ctx = self.tasks.repaint.clone().unwrap_or_default();
+                Some(lightroom_import::command(self, id, &params, &ctx))
+            }
+            "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
+            _ => print_ui::job_command(self, id, &params),
+        };
+        if let Some(r) = job {
+            if r.is_ok() {
+                docking::reveal_command(self, id)?;
+            }
+            return r;
+        }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if r.is_ok() {
                 docking::reveal_command(self, id)?;
@@ -1849,6 +2419,12 @@ impl LccApp {
         // an edit of the crop on an untouched photo keeps the lock the tool shows
         let commits = self.session.commits();
         let stored_lock = touches_crop(id, &params, self.session.active()) && self.store_shown_crop_lock();
+        let mut params = params;
+        if id == "library.findSimilar"
+            && let Some(args) = params.as_object_mut()
+        {
+            args.entry("wait").or_insert(Value::Bool(false));
+        }
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         if stored_lock && self.session.interaction.is_none() {
             let steps = usize::try_from(self.session.commits().wrapping_sub(commits)).unwrap_or(0);
@@ -1867,6 +2443,11 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+            // a command that brought photos in without reading them (Import
+            // Alternatives): the background reader reads their originals now, not at the next launch
+            if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                read_originals::wake(self);
+            }
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
@@ -1907,6 +2488,14 @@ impl LccApp {
                     .and_then(|photo| self.session.develop_of(photo))
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
+        }
+        // the paper area a print is asked about is the person's: kept with their settings
+        if let Ok(v) = &r
+            && id == "app.printConfirmArea"
+            && params.get("m2").is_some()
+        {
+            let mm2 = (v.get("m2").and_then(Value::as_f64).unwrap_or(0.0) * 1e6).round() as u64;
+            self.ui.settings.print_confirm_area_mm2 = if params.get("m2").is_some_and(Value::is_null) { 0 } else { mm2 };
         }
         if r.is_ok() && id == "library.toggleFilters" {
             // the search field shows the active text or semantic filter: empty while the filters are off, back with them
@@ -1958,7 +2547,7 @@ impl LccApp {
         if r.is_ok() && id == "mask.adjust" && self.ui.mask_overlay_auto {
             // Judge local adjustments on the photo: while a slider is at work nothing covers it, not even
             // an overlay switched on with O (it comes back when the slider rests)
-            self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
+            self.ui.mask_adjusting_until = Some(web_time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
@@ -1982,6 +2571,8 @@ impl LccApp {
                     Some(i18n::tr("Queued: it starts when the running preview build finishes").to_string())
                 }
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
+                // Find Film Dust takes only so many marks: say when some were left out
+                "spot.findFilmDust" => r.as_ref().ok().and_then(film_dust_left_out),
                 // a vignetting calibration left off photos without a fitting reference (Apply, Sync, Paste)
                 "vignettingCalibration.apply" | "develop.sync" | "develop.paste" => {
                     let skipped = r
@@ -2007,12 +2598,23 @@ impl LccApp {
                 // Menu clicks can arrive before the next frame updates last_time.
                 let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
                 self.ui.show_toast(Toast::new(ToastKind::Message, message, now));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(v) = &r
+                    && id == "catalog.backup"
+                {
+                    let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
+                        self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
+                    }
+                }
             }
         }
         match &r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
+                self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
@@ -2030,6 +2632,7 @@ impl LccApp {
                             command: "ml.captions.download".into(),
                             params: serde_json::json!({"acknowledged": true}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2048,6 +2651,7 @@ impl LccApp {
                             command: "app.settings".into(),
                             params: serde_json::json!({"section": "semanticSearch"}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2070,6 +2674,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "autoOrient"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2084,6 +2689,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "semanticSearch"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2304,7 +2910,8 @@ impl LccApp {
     pub fn toast_with_action(&mut self, ctx: &egui::Context, text: impl Into<String>, button: impl Into<String>, command: &str, params: Value) {
         let text = text.into();
         let until = ctx.input(|i| i.time) + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
-        self.ui.toast_action = Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until });
+        self.ui.toast_action =
+            Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until, users_go_back: false });
         ctx.request_repaint();
     }
 
@@ -2470,6 +3077,27 @@ impl LccApp {
         self.toast_as(ctx, ToastKind::Error, text);
     }
 
+    /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
+    /// otherwise tell of every other failure it causes too (each a toast of its own, with another wording). The first failure of a
+    /// pass tells; later ones in the same pass are logged only, and the same text again in a later pass (a drag that goes on
+    /// failing) is the toast already there, kept.
+    pub fn report_once<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                let text: String = e.into();
+                let pass = ctx.cumulative_pass_nr();
+                if self.reported_pass == Some(pass) {
+                    log::info!("also failed in this interaction: {text}");
+                } else {
+                    self.reported_pass = Some(pass);
+                    self.toast_error(ctx, text);
+                }
+                None
+            }
+        }
+    }
+
     /// How a command or operation ended, as far as the user must be told: the value when it worked (nothing is
     /// said; the overlay reports what changed), else the error as an error toast. The one way to say a failure.
     pub fn report<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
@@ -2488,8 +3116,8 @@ impl LccApp {
         use lcc_engine::midi::Action;
 
         let now = ctx.input(|i| i.time);
-        // the app is waiting for its tasks to stop before it ends: no new action starts
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): no new action starts
+        if self.task_drain.is_some() {
             return;
         }
         if let Some(rx) = self.midi_rx.take() {
@@ -2600,10 +3228,10 @@ impl LccApp {
     fn drain_control(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.control_rx.take() else { return };
         while let Ok(req) = rx.try_recv() {
-            // the app is waiting for its tasks to stop before it ends: nothing new starts
-            if self.quit_drain.is_some() {
+            // the app is waiting for its tasks to stop before it ends (or opens another catalog): nothing new starts
+            if let Some(drain) = &self.task_drain {
                 if req.take() {
-                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": "the app is shutting down"}));
+                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": drain.refusal()}));
                 }
                 continue;
             }
@@ -2642,6 +3270,13 @@ impl LccApp {
             }
         }
         self.control_rx = Some(rx);
+    }
+
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup or restore
+    /// holds the rest of the frame, or a script watching its card would wait until it had ended.
+    fn screenshots(&mut self, ctx: &egui::Context) {
+        self.collect_screenshots(ctx);
+        self.issue_screenshots(ctx);
     }
 
     /// Advance pending screenshots: wait (≥ 3 frames, ≥ 120 ms) until no renders are in flight
@@ -2780,7 +3415,7 @@ impl LccApp {
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
@@ -2800,6 +3435,12 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // a view the last frame's interface set directly (not by a command) may have put Grid on both displays
+        // (and settings written before Grid lived in one place can hold it on both: the main window keeps it)
+        self.swapping = false; // a panic caught inside a swap must not leave it off for good
+        let before = self.displays_seen.unwrap_or_else(|| second_swap::Seen::of(self).both_in_grid());
+        second_swap::reconcile(self, before);
+        self.displays_seen = Some(second_swap::Seen::of(self));
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_logic` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_logic", lcc_diag::Class::Top, &[]);
         self.logic_frame(ctx);
@@ -2817,6 +3458,7 @@ impl LccApp {
         // painting on the loupe (OneSlips, NOTES-1028 note 29): a brush stroke in progress and a moment after it
         let now = ctx.input(|i| i.time);
         window_config::tick(self, ctx, now);
+        panel_widths::tick(self, ctx, now);
         let painting = matches!(self.gesture, Some(panels::detail::Gesture::Brush { .. }));
         if painting {
             self.paint_hold_until = now + panels::detail::PAINT_HOLD_SECS;
@@ -2826,6 +3468,32 @@ impl LccApp {
         if self.paint_hold {
             ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.paint_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
         }
+        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
+        // a click, a typed value, a key step: until they pause), then render once with the final settings
+        let synced = self.session.synced_edits;
+        let synced_now = synced != self.sync_edits_seen;
+        if synced_now {
+            self.sync_edits_seen = synced;
+            // the first edit of a burst (a click, a typed value) reaches the pictures on screen at once; the ones that
+            // follow it within the pause are held until the edits stop
+            if now - self.sync_last_edit < panels::grid::SYNC_SETTLE_SECS {
+                self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+            }
+            self.sync_last_edit = now;
+        }
+        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
+        // the release of a drag commits its edit to every photo: that is the end of the edits, no pause follows it
+        if synced_now && self.sync_dragging && !dragging {
+            self.sync_hold_until = f64::NEG_INFINITY;
+        }
+        self.sync_dragging = dragging;
+        // (a clock that went back never holds for longer than the pause)
+        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
+        self.sync_hold = dragging || pausing;
+        if pausing && !dragging {
+            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
+        }
+        self.sync_catchup_step(ctx, synced_now);
         widgets::sync_section_folds(ctx, &mut self.ui.section_open);
         let t0 = now_ms();
         // (every part lapped: a slow frame's log names what cost it, issue #2245's "nothing named")
@@ -2850,6 +3518,15 @@ impl LccApp {
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
         }
+        // the Export tab's picture goes with the tab
+        if self.ui.module != module::ModuleId::Export {
+            self.export_picture.forget();
+            self.export_zoom.forget();
+        }
+        // a session saved on the Export module opens on Library in the new look, where Export is a popup
+        if self.ui.module == module::ModuleId::Export && self.compact() {
+            let _ = self.run("module.library", serde_json::json!({}));
+        }
         self.lap(&mut lap, "logic.display");
         self.logic_inner(ctx);
         self.perf.logic_ms = now_ms() - t0;
@@ -2872,6 +3549,9 @@ impl LccApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            // which DNGs hold linear camera RGB (their cached pictures changed with an update) is read by a worker too
+            let repaint = ctx.clone();
+            lcc_engine::linear_dng::run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             // where each raw sits on its sensor (flat-field matching) is read from its header by a worker too
             let repaint = ctx.clone();
             self.session.vignetting_calibration_placements.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
@@ -2897,7 +3577,8 @@ impl LccApp {
             let own = std::mem::take(&mut self.app_closing);
             let allowed = std::mem::take(&mut self.quit_closing);
             // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
-            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
+            // (a dialog open takes the close as its Esc, before the rules for the catalog and the window)
+            if !allowed && ((!own && (self.close_goes_to_dialog() || self.close_opens_catalogs())) || !panels::notices::may_close(self)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
@@ -2922,6 +3603,7 @@ impl LccApp {
             }
             self.perf.was_busy = busy;
             self.last_time = now;
+            self.surface.clock(now);
             self.lap(&mut lap, "logic.frameClock");
             self.drain_control(ctx);
             self.lap(&mut lap, "logic.control");
@@ -2929,6 +3611,7 @@ impl LccApp {
             self.lap(&mut lap, "logic.midi");
             surface::tick(self, ctx);
             self.lap(&mut lap, "logic.controlSurface");
+            control_channel::tick(self, ctx.input(|i| i.time));
             view_state::track(self);
         }
         self.apply_settings(ctx);
@@ -2941,6 +3624,19 @@ impl LccApp {
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+        // a backup being built is of the library as it was: what would change it waits for as long as it takes (input and
+        // the control channel, above, go on: the card's Cancel is one of them)
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
+        // a restore being made: the session holds no library until it ends, and what the frame would do waits
+        #[cfg(not(target_arch = "wasm32"))]
+        if restore_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
         self.renderer.poll(ctx, &mut self.session);
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
@@ -2951,6 +3647,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.syncFolders");
         import::tick(self, ctx);
         lightroom_import::tick(self, ctx);
+        lightroom_ask::offer_unfinished(self);
         self.lap(&mut lap, "logic.import");
         recheck::tick(self);
         read_originals::tick(self);
@@ -2962,7 +3659,11 @@ impl LccApp {
         self.preview_build_status(ctx);
         self.save_status(ctx);
         self.lap(&mut lap, "logic.status");
-        panels::faces::pump(self, ctx);
+        // (the starters that act on the catalog by themselves wait for the launch open: `catalog_ready`)
+        let ready = self.catalog_ready();
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
         #[cfg(not(target_arch = "wasm32"))]
         panels::connections::pump(self, ctx);
@@ -2970,7 +3671,9 @@ impl LccApp {
         #[cfg(not(target_arch = "wasm32"))]
         panels::publish::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        panels::peer_sync::pump(self, ctx);
+        if ready {
+            panels::peer_sync::pump(self, ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::peer_sync::dialogs(self, ctx);
         self.lap(&mut lap, "logic.deviceSync");
@@ -2984,7 +3687,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
             }
         }
-        folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        if ready {
+            folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        }
         camera_roll::watch_tick(self, ctx, focused && !self.ui.was_focused);
         if let Some(url) = self.pending_link.take() {
             folder_poll::follow_link(self, ctx, &url);
@@ -3003,7 +3708,8 @@ impl LccApp {
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
             const LABEL: &str = "Auto Import";
             let now = ctx.input(|i| i.time);
-            if now - self.ui.auto_import_at >= 3.0
+            if ready
+                && now - self.ui.auto_import_at >= 3.0
                 && !import::running(self)
                 && self.sync_run.is_none()
                 && self.lightroom.is_none()
@@ -3107,6 +3813,7 @@ impl LccApp {
         }
         self.lap(&mut lap, "logic.cards");
         self.session.persist_if_dirty();
+        torn_notice::pump(self, ctx);
         self.lap(&mut lap, "logic.save");
         // an import being finished: kept in the library until done, taken up again after a restart
         if self.session.finishing_tick() {
@@ -3123,10 +3830,15 @@ impl LccApp {
         self.lap(&mut lap, "logic.cullScan");
         panels::right::dust_pump(self, ctx);
         self.lap(&mut lap, "logic.dust");
-        panels::faces::pump(self, ctx);
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
-        // (lapped inside: focus points, source colours, search indexing)
-        focus_scan::pump(self, ctx);
+        // (lapped inside: focus points, source colours, search indexing; they start work on their own, so not
+        // while the launch open is still reading the catalog)
+        if ready {
+            focus_scan::pump(self, ctx);
+        }
         lap = now_ms();
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
@@ -3139,8 +3851,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.masks");
         enhance_pump::pump(self, ctx);
         self.lap(&mut lap, "logic.enhance");
-        self.collect_screenshots(ctx);
-        self.issue_screenshots(ctx);
+        self.screenshots(ctx);
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         self.lap(&mut lap, "logic.editIn");
@@ -3159,8 +3870,9 @@ impl LccApp {
     /// presets, photos and folders go to the import review (or straight in, Settings ▸ Import).
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        // the app is waiting for its tasks to stop before it ends: a drop starts nothing (an import, a review…)
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): a drop starts nothing (an
+        // import, a review…)
+        if self.task_drain.is_some() {
             return;
         }
         let dropped: Vec<String> =
@@ -3168,8 +3880,17 @@ impl LccApp {
         if dropped.is_empty() {
             return;
         }
+        // a file dialog is open (a Choose… waits for its answer): it is modal, so a drop on the
+        // window behind it does nothing (no message either: the dialog would cover it)
+        if pick::any_open(self) {
+            return;
+        }
         // a plug-in module dropped while the Plug-in Manager is open installs, not imports
         if panels::plugins::take_drop(self, ctx, &dropped) {
+            return;
+        }
+        // the import dialog is open: photos dropped on it replace its source, as Choose Folder… does
+        if matches!(self.ui.dialog, Some(state::Dialog::Import { .. })) && import::take_drop_on_dialog(self, ctx, &dropped) {
             return;
         }
         // a dialog is on screen: the review would replace it, losing what it holds
@@ -3178,6 +3899,16 @@ impl LccApp {
             return;
         }
         let mut drop = drop_overlay::classify(dropped);
+        // a catalog's entry file (Finder's double-click, Open With, a drop on the Dock icon) opens that library: it is not a photo
+        // (a Lightroom catalog import in progress keeps the open library: `catalog.open` is disabled then, and `run` does not ask)
+        if let Some(catalog) = drop.catalogs.first() {
+            if catalog_ui::enabled(self, "catalog.open") == Some(false) {
+                self.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+            } else if let Err(e) = self.run("catalog.open", serde_json::json!({"path": catalog})) {
+                self.toast_error(ctx, e);
+            }
+            return;
+        }
         // the old Print dialog's templates: not photos, and not read any more
         let before = drop.photos.len();
         drop.photos.retain(|p| !lcc_engine::cmd::print::is_lcprint(p));
@@ -3234,6 +3965,8 @@ impl LccApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        // (each time: opening another library can bring another session)
+        self.session.draws_a_window = true;
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -3318,6 +4051,10 @@ impl LccApp {
             self.session.segmenter.dir = if sam3.is_empty() { lcc_engine::config::default_sam3_dir() } else { Some(std::path::PathBuf::from(&sam3)) };
         }
         self.sam3_applied = Some(sam3);
+        // (0, or a stored figure out of range, is the usual area)
+        self.session.print_confirm_area_mm2 = Some(self.ui.settings.print_confirm_area_mm2)
+            .filter(|mm2| (10_000..=1_000_000_000).contains(mm2))
+            .unwrap_or(lcc_print::review::CONFIRM_AREA_MM2);
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
@@ -3354,6 +4091,7 @@ impl LccApp {
             // none chosen again: the screen's profile is read afresh
             self.screen_profile = None;
             self.screen_profile_read = None;
+            self.screen_monitor = None;
         }
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
@@ -3391,11 +4129,51 @@ impl LccApp {
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.services.screen_profile.is_none() || self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+        if self.services.screen_profile.is_none() || !self.screen_monitor_rests(ctx, now) {
+            return;
+        }
+        if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
             return;
         }
         self.screen_profile_read = Some(now);
         self.apply_screen_profile();
+    }
+
+    /// Whether the screen's profile may be read now: not while the window is minimised, or on its way to another
+    /// screen. It has arrived once the screen and the window's place have been unchanged for [`MONITOR_SETTLE_S`];
+    /// one repaint is asked for to see that, since a window let go gets no further input. At the start, and after
+    /// the setting changes, the screen is taken at once.
+    fn screen_monitor_rests(&mut self, ctx: &egui::Context, now: f64) -> bool {
+        let Some(monitor) = self.services.screen_monitor.as_mut() else { return true };
+        let (minimized, place) = ctx.input(|i| (i.viewport().minimized == Some(true), i.viewport().outer_rect));
+        if minimized {
+            return false;
+        }
+        let Some(monitor) = monitor() else { return true };
+        match (self.screen_monitor, self.screen_monitor_moving) {
+            (Some(used), _) if used == monitor => {
+                self.screen_monitor_moving = None;
+                return true;
+            }
+            (None, _) => {}
+            (Some(_), Some((to, at, since))) if to == monitor && at == place => {
+                let left = MONITOR_SETTLE_S - (now - since);
+                if left > 0.0 {
+                    // (egui wakes a predicted frame early)
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.02));
+                    return false;
+                }
+            }
+            (Some(_), _) => {
+                self.screen_monitor_moving = Some((monitor, place, now));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(MONITOR_SETTLE_S + 0.02));
+                return false;
+            }
+        }
+        self.screen_monitor = Some(monitor);
+        self.screen_monitor_moving = None;
+        self.screen_profile_read = None;
+        true
     }
 
     /// Passes Settings ▸ Interface ▸ Click through to the host when it changes
@@ -3441,6 +4219,10 @@ impl LccApp {
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
+        // a chosen profile is never replaced
+        if !self.ui.settings.display_profile.is_empty() {
+            return;
+        }
         let Some(read) = self.services.screen_profile.as_mut() else { return };
         let icc = read();
         if icc == self.screen_profile {
@@ -3479,6 +4261,8 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        // (after the mirroring: it asks what is under the pointer, where egui will see it)
+        self.popup_shield.filter(raw);
     }
 
     /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
@@ -3570,12 +4354,14 @@ impl LccApp {
 
     /// Frame timings once layout is done (`t0`: when layout started).
     fn end_frame(&mut self, ctx: &egui::Context, t0: f64) {
+        film_queue::settle(self, ctx);
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         self.text_focus = self.tasks.repaint.as_ref().is_some_and(|c| c.egui_wants_keyboard_input());
+        self.custom_metadata_up = panels::export_metadata::window_up(ctx);
         if self.ui.frame_rate {
             frame_rate::show(ctx, self);
         } else {
@@ -3628,7 +4414,8 @@ impl LccApp {
             "slow_frame",
             &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
         );
-        let ran = std::mem::take(&mut self.frame_log);
+        // (the frame's log stays as it is for whoever reads it after the frame)
+        let ran = self.frame_log.clone();
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
             self.perf.update_ms,
@@ -3742,7 +4529,11 @@ impl LccApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
+        let ctx = ui.ctx().clone();
+        self.popup_shield.dismiss(&ctx);
         self.layout(ui);
+        popup_guard::end(self, &ctx);
+        self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
         popup_typeahead::settle(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
@@ -3751,12 +4542,16 @@ impl LccApp {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
+        dialog_frame::note_title_bar(&ctx, panels::topbar::title_bar_height(self, &ctx));
         shortcuts::set_active(self.ui.settings.keymap_set);
         motion::set(&ctx, self.ui.settings.reduce_motion);
         if !self.fonts_ready {
             ctx.request_repaint();
             return;
         }
+        window_memory::take_over(&ctx, &mut self.ui);
+        window_memory::forget_removed_plugins(&mut self.ui.kept_windows, &mut self.plugins_seen);
+        window_memory::sync(&ctx, &mut self.ui.kept_windows);
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
@@ -3774,12 +4569,19 @@ impl LccApp {
         self.hover_preview = None;
         // …and the histogram sets this while the pointer rests on a clipping indicator
         self.clipping_preview = false;
-        self.ai_mask_detail(&ctx);
+        // (a backup being built is of the library as it was: what commits a finished job's result waits for it, as the
+        // polls in `logic` do behind `backup_ui::hold`)
+        let held = self.session.backup_running();
+        if !held {
+            self.ai_mask_detail(&ctx);
+        }
         // (lapped like the panels: a slow frame's log names what cost it)
         let mut lap = now_ms();
         self.background_prep(&ctx);
         self.lap(&mut lap, "prep.tick");
-        crate::panels::genfill::frame(self, &ctx);
+        if !held {
+            crate::panels::genfill::frame(self, &ctx);
+        }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
@@ -3802,6 +4604,7 @@ impl LccApp {
             slideshow_show::frame(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
+            panels::right::keyword_box_gone(self, &ctx);
             self.widgets = widgets::take_registry(&ctx);
             self.end_frame(&ctx, t0);
             return;
@@ -3809,21 +4612,12 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
-        // the Import tab (Settings ▸ Import ▸ Import as a tab) takes the window under the top bar
+        module::follow_undo(self);
+        // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
-        let m = if importing && !touch {
-            panels::topbar::show(self, ui);
-            if module::edge_visible(self, module::Edge::Top) {
-                module::module_bar(self, ui);
-            }
-            module::get(self.ui.module)
-        } else if touch {
-            modern::edges(self, ui, &ctx)
-        } else {
-            shell::edges(self, ui, &ctx)
-        };
+        let m = if touch { modern::edges(self, ui, &ctx) } else { shell::edges(self, ui, &ctx) };
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {
@@ -3843,12 +4637,14 @@ impl LccApp {
                 m.center(ui, self)
             }
         });
+        panels::survey_zoom::leave_if_hidden(self, importing);
         let mut lap = now_ms();
         module::lights_out(self, &ctx);
         help_overlay::show(self, &ctx);
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         import_report::show(self, &ctx);
+        torn_notice::show(self, &ctx);
         duplicates_ui::show(self, &ctx);
         comments_ui::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
@@ -3859,23 +4655,29 @@ impl LccApp {
         panels::plugins::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
-        export_task::poll(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::plugins::poll(self, &ctx);
+        let held = self.session.backup_running();
+        if !held {
+            export_task::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            panels::plugins::poll(self, &ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::marketplace::poll(self, &ctx);
-        render_dng_task::poll(self, &ctx);
-        dng_update_task::poll(self, &ctx);
+        if !held {
+            render_dng_task::poll(self, &ctx);
+            dng_update_task::poll(self, &ctx);
+        }
         machine_test::poll(self, &ctx);
         panels::activity::show(self, &ctx);
-        export_task::poll_photos(self, &ctx);
+        if !held {
+            export_task::poll_photos(self, &ctx);
+        }
         pick::poll(self, &ctx);
         help_link::poll(self, &ctx);
         camera_roll::poll(self, &ctx);
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);
@@ -3883,6 +4685,7 @@ impl LccApp {
         slideshow_show::frame(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
+        panels::right::keyword_box_gone(self, &ctx);
         self.lap(&mut lap, "panel.overlays");
         self.widgets = widgets::take_registry(&ctx);
         self.text_focus = ctx.egui_wants_keyboard_input();
@@ -3915,6 +4718,16 @@ pub fn now_ms() -> f64 {
 }
 
 /// Whether the settings render in black & white.
+/// Where the White Balance Selector hovers ([`LccApp::wb_hover`]): the photo, the spot (normalised, oriented), the
+/// sample size, and the white balance a click there would set (`None`: the spot is too dark or too bright).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WbHover {
+    pub photo: lcc_catalog::PhotoId,
+    pub at: (f32, f32),
+    pub sample: u32,
+    pub white: Option<(f64, f64)>,
+}
+
 /// A temporary look for the loupe (hovering a preset or profile).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverPreview {
@@ -4859,6 +5672,16 @@ mod tests_display_truth;
 #[cfg(test)]
 mod tests_docking_acceptance;
 #[cfg(test)]
+mod tests_external_control;
+#[cfg(test)]
+mod tests_fix_edit;
+#[cfg(test)]
+mod tests_fix_foundation;
+#[cfg(test)]
+mod tests_fix_masking;
+#[cfg(test)]
+mod tests_fix_right;
+#[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]
 mod tests_grid_scroll_bar;
@@ -4878,6 +5701,8 @@ mod tests_phone_menus;
 mod tests_phone_notice;
 #[cfg(test)]
 mod tests_pill_slider;
+#[cfg(test)]
+mod tests_worst_case;
 #[cfg(test)]
 mod window_list;
 
@@ -4934,6 +5759,15 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
     }
 }
 
+/// What to say after Find Film Dust answered `reply`: that marks were left out, when some were.
+fn film_dust_left_out(reply: &Value) -> Option<String> {
+    match reply["skipped"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(i18n::tr("Find Film Dust left out 1 mark: more than one run or one photo can take").to_string()),
+        n => Some(i18n::tr_format!("Find Film Dust left out {n} marks: more than one run or one photo can take", n = n)),
+    }
+}
+
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
@@ -4970,5 +5804,21 @@ mod tests_integrity_message {
         let said = super::integrity_passed_message(&two);
         assert_ne!(said, plain);
         assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
+    }
+}
+
+#[cfg(test)]
+mod tests_left_out {
+    use serde_json::json;
+
+    use super::film_dust_left_out;
+
+    #[test]
+    fn find_film_dust_says_something_only_when_it_left_marks_out() {
+        let said = |v| film_dust_left_out(&v);
+        assert_eq!(said(json!({"skipped": 0})), None);
+        assert_eq!(said(json!({})), None);
+        assert!(said(json!({"skipped": 1})).is_some_and(|s| s.contains("1 mark:")));
+        assert!(said(json!({"skipped": 2})).is_some_and(|s| s.contains("2 marks:")));
     }
 }

@@ -127,7 +127,8 @@ fn restore_takes_back_a_declared_key_another_command_holds() {
 fn record(h: &mut Headless, search: &str, id: &str) {
     if h.app.ui.dialog.is_none() {
         h.app.run("app.shortcuts", json!({})).unwrap();
-        h.step();
+        // (the dialog re-centres once it knows its width: a click before then lands beside its mark)
+        h.settle(SETTLE);
         h.step();
         click(h, "field:shortcutsSearch");
         assert_eq!(h.request("ui.text", json!({"text": search}), T)["ok"], true);
@@ -181,6 +182,17 @@ fn classic_keys_parse_and_do_not_conflict() {
             let partners = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
             assert!(k != k2 || partners, "{a} and {b} share a key in the Classic set");
         }
+    }
+}
+
+/// The Classic default found by hash is the one a scan of the table finds: the first entry for the id, else the command's own.
+#[test]
+fn a_classic_default_is_the_tables_first_entry() {
+    use crate::shortcuts::{CLASSIC, KeymapSet, bindable, default_in};
+    for b in bindable() {
+        let scanned = CLASSIC.iter().find(|(id, _)| *id == b.id).map_or(b.default, |(_, sc)| *sc);
+        assert_eq!(default_in(KeymapSet::Classic, b), scanned, "{}", b.id);
+        assert_eq!(default_in(KeymapSet::Alternative, b), b.default, "{}", b.id);
     }
 }
 
@@ -669,8 +681,10 @@ fn shift_arrows_extend_the_grid_selection() {
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Right", &["shift"]);
-    assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
+    assert_eq!(h.app.session.selection.ids, vec![middle, next], "the loupe extends by one photo too");
+    assert_eq!(h.app.session.active(), Some(next), "the added photo becomes active there as well");
 
+    select(&mut h, middle);
     view(&mut h, json!({ "view": "photoGrid" }));
     h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "Shift+Right"})).unwrap();
     press(&mut h, "Right", &["shift"]);
@@ -743,7 +757,10 @@ fn shift_up_down_extend_the_grid_selection_by_a_row() {
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Down", &["shift"]);
-    assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
+    assert_eq!(h.app.session.active(), Some(reached), "the loupe extends by the row of the grid last laid out, as the grid did");
+    let mut got = h.app.session.selection.ids.clone();
+    got.sort_by_key(|p| p.0);
+    assert_eq!(got, want, "and selects the same photos as the grid did");
 }
 
 #[test]

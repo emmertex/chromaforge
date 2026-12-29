@@ -253,16 +253,20 @@ fn the_list_has_sections_and_each_entry_its_page() {
     ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "second"}));
 
+    assert_ne!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"]["name"], "second", "typing alone saves nothing");
     click(&mut h, "pluginEntry:test.mgr.full");
     assert!(painted(&h, "second"), "the typed value stays: {:?}", h.painted_text());
-    click(&mut h, "button:pluginSettingsSave");
-    assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"], json!({"name": "second"}));
-    assert!(has_widget(&mut h, "button:pluginSettingsSave"), "the page stays after saving");
+    assert_eq!(
+        exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"],
+        json!({"name": "second"}),
+        "saved when the field lost focus"
+    );
+    assert!(!has_widget(&mut h, "button:pluginSettingsSave") && !has_widget(&mut h, "button:pluginSettingsRevert"), "no Save or Revert");
 
     click(&mut h, "pluginText:settings:test.mgr.full:name");
     ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "y".repeat(lcc_plugins::manifest::MAX_TEXT_BYTES + 1)}));
-    click(&mut h, "button:pluginSettingsSave");
+    click(&mut h, "button:pluginPage-settings");
     assert!(
         painted(&h, "`name` must be text"),
         "says why: {:?}",
@@ -270,13 +274,11 @@ fn the_list_has_sections_and_each_entry_its_page() {
     );
     assert!(h.painted_text().iter().any(|t| t.starts_with("yyyy")), "the typed value stays");
     assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"], json!({"name": "second"}), "nothing saved");
-    click(&mut h, "button:pluginSettingsRevert");
-    assert!(painted(&h, "second"), "Revert shows what is saved");
 
     ui_cmd(&mut h, "plugins.manager", json!({"open": false}));
     let r = ui_cmd(&mut h, "plugins.page", json!({"id": "test.mgr.full"}));
     assert_eq!(r["tab"], "settings", "{r}");
-    assert!(has_widget(&mut h, "button:pluginSettingsSave"));
+    assert!(painted(&h, "second"), "the page shows what is saved: {:?}", h.painted_text());
 
     click(&mut h, "button:pluginPage-permissions");
     assert!(painted(&h, "Read the catalog") && painted(&h, "example.com"), "{:?}", h.painted_text());
@@ -601,9 +603,9 @@ fn an_open_settings_tab_follows_its_plugin() {
     assert!(h.painted_text().iter().any(|t| t == "newer"), "the newer value shows: {:?}", h.painted_text());
     assert!(h.painted_text().iter().any(|t| t == "typed"), "the typed value still stays");
 
-    click(&mut h, "button:pluginSettingsSave");
+    click(&mut h, "button:pluginPage-settings");
     let saved = exec(&mut h, "plugin.settings", json!({"id": "test.mgr.follow"}))["values"].clone();
-    assert_eq!(saved, json!({"a": "typed", "b": "newer"}), "Save keeps the newer value and writes the typed one");
+    assert_eq!(saved, json!({"a": "typed", "b": "newer"}), "saving the typed field keeps the newer value and writes the typed one");
 
     exec(&mut h, "plugin.uninstall", json!({"id": "test.mgr.follow"}));
     ui_cmd(&mut h, "plugins.manager", json!({"open": false}));
@@ -819,4 +821,42 @@ fn the_about_tab_shows_where_a_plugin_comes_from() {
     *lcc_engine::cmd::plugins::manager() = before;
     let _ = lcc_engine::filter_plugins::uninstall("test.mgr.aboutfilter");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plug_in_whose_file_is_gone_has_a_row_that_can_be_removed() {
+    let _turn = turn();
+    let dir = folder("filegone");
+    let plugins = dir.join("plugins");
+    let _ = std::fs::remove_dir_all(&plugins);
+    let mut h = app();
+    let before = lcc_engine::cmd::plugins::manager().replace(lcc_plugins::Manager::open(&plugins).unwrap());
+    let id = "test.mgr.filegone";
+    let manifest = json!({"id": id, "name": "Gone", "version": "1.0.0", "permissions": {"catalog": true}});
+    exec(&mut h, "plugin.install", json!({"path": module_file(&dir, "gone", &manifest)}));
+    let catalog = lcc_plugins::Permissions { catalog: true, ..Default::default() };
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_grant_by_user(id, catalog).unwrap();
+    // the file goes while the app is closed; the next start finds the entry only
+    std::fs::remove_file(plugins.join(format!("{id}.wasm"))).unwrap();
+    *lcc_engine::cmd::plugins::manager() = Some(lcc_plugins::Manager::open(&plugins).unwrap());
+    let list = exec(&mut h, "plugin.list", json!({}));
+    let row = list["failed"].as_array().unwrap().iter().find(|f| f["id"] == id).cloned();
+    let was_listed_as_plugin = listed(&mut h, id).is_some();
+    ui_cmd(&mut h, "plugins.page", json!({"id": id}));
+    let has_remove = has_widget(&mut h, &format!("button:pluginRemoveFailed:{id}"));
+    click(&mut h, &format!("button:pluginRemoveFailed:{id}"));
+    click(&mut h, &format!("button:pluginRemoveConfirm:{id}"));
+    let after = exec(&mut h, "plugin.list", json!({}))["failed"].as_array().unwrap().iter().any(|f| f["id"] == id);
+    let entry_gone = std::fs::read_to_string(plugins.join("plugins.json")).is_ok_and(|t| !t.contains(id));
+    *lcc_engine::cmd::plugins::manager() = before;
+    let _ = std::fs::remove_dir_all(&dir);
+    let row = row.expect("the missing file is listed as failed");
+    assert_eq!(row["fileMissing"], true, "{row}");
+    assert!(row["file"].as_str().unwrap().ends_with(&format!("{id}.wasm")), "it names the file it needs: {row}");
+    assert!(row["error"].as_str().unwrap().contains("missing"), "{row}");
+    assert_eq!(row["granted"], json!(["catalog"]), "what it had been granted is reported: {row}");
+    assert!(!was_listed_as_plugin, "nothing is loaded from a missing file");
+    assert!(has_remove, "the page offers Remove");
+    assert!(!after, "Remove deletes the row");
+    assert!(entry_gone, "and its entry in plugins.json");
 }

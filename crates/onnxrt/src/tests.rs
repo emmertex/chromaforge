@@ -1,5 +1,11 @@
 use super::*;
 
+/// The tests that change the saved library path take this lock: the path is process-wide state.
+///
+/// The tests that load the runtime take it too: the library that is loaded comes from the saved path, so a test
+/// that changed the path must not run beside a test that loads the library (#2330).
+static LIBRARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Protobuf writers for a tiny ONNX model (the field numbers are ONNX's `onnx.proto`).
 mod proto {
     fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -163,6 +169,174 @@ fn providers_have_names_and_gpu_candidates() {
     assert!(!Provider::Cpu.is_gpu());
 }
 
+/// A chosen library path is always saved, even when ONNX Runtime is already loaded: a shared library cannot be
+/// swapped, so the answer says the path waits for the next start (#2330).
+#[test]
+fn a_chosen_library_is_saved_and_never_refused() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("onnxrt-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+
+    // a path that does not exist is refused, and the saved path is untouched
+    let before = library_override();
+    let missing = dir.join("nothing-here.dll");
+    assert!(set_library_override(Some(missing)).is_err());
+    assert_eq!(library_override(), before);
+
+    // a file is saved, whatever the runtime is doing
+    let change = set_library_override(Some(library.clone())).unwrap();
+    assert_eq!(library_override().as_deref(), Some(library.as_path()));
+    // the path waits for the next start only when the library in use is a different one: the answer says which
+    // one it is, and it says the same as the state the process is in
+    let loaded = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone());
+    let expected =
+        if change_pending(Some(&library), loaded.as_deref(), imp::loaded_from_override()) { LibraryChange::AfterRestart } else { LibraryChange::Now };
+    assert_eq!(change, expected);
+    assert_eq!(change == LibraryChange::AfterRestart, library_change_pending());
+
+    // a folder is saved too, and the library in it is found
+    set_library_override(Some(dir.clone())).unwrap();
+    assert_eq!(library_override().as_deref(), Some(dir.as_path()));
+    assert_eq!(override_library_file(&dir).as_deref(), Some(library.as_path()));
+
+    // automatic discovery again
+    set_library_override(None).unwrap();
+    assert_eq!(library_override(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The saved path and the library in use are told apart: a restart is needed only when they differ.
+#[test]
+fn a_pending_library_change_is_reported() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // nothing saved: nothing pending, unless another test already loaded a library from a path the user chose
+    // (that library cannot be swapped in this process either, so the next start looks elsewhere)
+    set_library_override(None).unwrap();
+    assert_eq!(library_change_pending(), imp::loaded_from_override() && imp::library_in_use());
+
+    let dir = std::env::temp_dir().join(format!("onnxrt-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+    set_library_override(Some(library.clone())).unwrap();
+    // the saved path is in force when nothing is loaded; when a library is in use, the path waits unless it names
+    // that library
+    let loaded = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone());
+    assert_eq!(library_change_pending(), change_pending(Some(&library), loaded.as_deref(), imp::loaded_from_override()));
+
+    // the same file under another name is the same file
+    let link = dir.join("same-library");
+    let _ = std::fs::hard_link(&library, &link);
+    if link.exists() {
+        assert!(same_file(&library, &link));
+    }
+    assert!(!same_file(&library, &dir.join("other")));
+    let _ = std::fs::remove_dir_all(&dir);
+    set_library_override(None).unwrap();
+}
+
+/// The decision a restart is asked for, for every state the process can be in: the library in use, the saved path,
+/// and whether the library in use came from a path the user chose.
+///
+/// This is the behaviour that matters and cannot be reached without a runtime in the process: a shared library cannot
+/// be swapped, so a path that is not the library in use waits for the next start (#2330).
+#[test]
+fn a_restart_is_asked_for_exactly_when_the_saved_path_is_not_the_library_in_use() {
+    let dir = std::env::temp_dir().join(format!("onnxrt-pending-table-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let loaded = dir.join(library_names()[0]);
+    std::fs::write(&loaded, b"").unwrap();
+    let other = dir.join("another-library");
+    std::fs::write(&other, b"").unwrap();
+    // the same library under another name
+    let link = dir.join("same-library");
+    let _ = std::fs::hard_link(&loaded, &link);
+    let same_under_another_name = link.exists();
+    // the folder holding the library in use
+    let folder = dir.join("bundle");
+    std::fs::create_dir_all(&folder).unwrap();
+    let in_folder = folder.join(library_names()[0]);
+    let _ = std::fs::hard_link(&loaded, &in_folder);
+    if !in_folder.exists() {
+        std::fs::write(&in_folder, b"").unwrap();
+    }
+
+    // no library is loaded: the saved path is in force at once
+    assert!(!change_pending(Some(&loaded), None, false), "nothing is loaded, so nothing waits");
+    assert!(!change_pending(None, None, false), "nothing is loaded and nothing is saved");
+    assert!(!change_pending(None, None, true), "nothing is loaded, so the choice is in force");
+
+    // the library in use is the saved one: no restart
+    assert!(!change_pending(Some(&loaded), Some(&loaded), false), "the saved path is the library in use");
+    assert!(!change_pending(Some(&loaded), Some(&loaded), true), "the saved path is the library in use");
+
+    // a hard link to the library in use is the same library: no restart (a symlink too, on Unix only)
+    if same_under_another_name {
+        assert!(!change_pending(Some(&link), Some(&loaded), false), "a hard link is the same library");
+        assert!(!change_pending(Some(&loaded), Some(&link), false), "a hard link is the same library");
+    }
+    #[cfg(unix)]
+    {
+        let symlink = dir.join("symlinked-library");
+        let _ = std::os::unix::fs::symlink(&loaded, &symlink);
+        if symlink.exists() {
+            assert!(!change_pending(Some(&symlink), Some(&loaded), false), "a symlink is the same library");
+            assert!(!change_pending(Some(&loaded), Some(&symlink), false), "a symlink is the same library");
+        }
+    }
+
+    // the folder holding the library in use: the library in it is the one in use
+    assert!(!change_pending(Some(&folder), Some(&in_folder), false), "the folder holds the library in use");
+    // a folder holding another library waits
+    let other_folder = dir.join("other-bundle");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    std::fs::write(other_folder.join(library_names()[0]), b"").unwrap();
+    assert!(change_pending(Some(&other_folder), Some(&in_folder), false), "another folder waits");
+
+    // another library: a restart, because the one in use cannot be swapped
+    assert!(change_pending(Some(&other), Some(&loaded), false), "another library waits for the next start");
+    assert!(change_pending(Some(&other), Some(&loaded), true), "another library waits for the next start");
+    // a folder without the library in it cannot be the library in use
+    let empty_folder = dir.join("empty-bundle");
+    std::fs::create_dir_all(&empty_folder).unwrap();
+    assert!(change_pending(Some(&empty_folder), Some(&loaded), false), "a folder without the library waits");
+
+    // the choice was cleared while the library in use came from a path the user chose: the next start looks beside
+    // the app again, so a restart is asked for
+    assert!(change_pending(None, Some(&loaded), true), "the choice was cleared: the next start looks elsewhere");
+    // the library in use came with the app, so clearing the choice changes nothing
+    assert!(!change_pending(None, Some(&loaded), false), "the library in use came with the app");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The status says what is saved, what is loaded, and whether the app has to be started again.
+#[test]
+fn the_status_tells_saved_and_loaded_apart() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_library_override(None).unwrap();
+    let empty = status();
+    assert!(!empty.contains_key("configuredLibrary"));
+    assert!(empty.contains_key("restartRequired"));
+
+    let dir = std::env::temp_dir().join(format!("onnxrt-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+    set_library_override(Some(library.clone())).unwrap();
+    let saved = status();
+    assert_eq!(saved.get("configuredLibrary").map(String::as_str), library.to_str());
+    let _ = std::fs::remove_dir_all(&dir);
+    set_library_override(None).unwrap();
+}
+
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
 #[test]
 fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {
@@ -176,11 +350,28 @@ fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {
     assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, false));
     let fixed = vec![("height".to_string(), 224)];
     assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &fixed, &[1, 3, 224, 224], "0", 0, true));
+    // a file name of 32 hex digits
+    assert_eq!(base.len(), 32);
+    assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+/// Two lists of named sizes whose bytes run together to the same thing if the names are not delimited: "ab" with
+/// size 0 then "c", against "a" with size 98 ('b') then "\0c": they must not share an engine cache.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_engine_cache_key_separates_names_from_sizes() {
+    let one = vec![("ab".to_string(), 0i64), ("c".to_string(), 7)];
+    let other = vec![("a".to_string(), i64::from(b'b')), ("\0c".to_string(), 7)];
+    assert_ne!(
+        imp::tensorrt_cache_prefix(b"m", "1.32.0", &one, &[1], "0", 0, true),
+        imp::tensorrt_cache_prefix(b"m", "1.32.0", &other, &[1], "0", 0, true)
+    );
 }
 
 #[test]
 fn version_comes_from_the_build_info() {
     if !compiled_in() {
+        lcc_testkit::skip!(Feature, "built without the `ort` feature");
         return;
     }
     assert_eq!(imp::parse_version("ORT Build Info: git-branch=rel-1.32.0, git-commit-id=abc").as_deref(), Some("1.32.0"));
@@ -192,33 +383,47 @@ fn version_comes_from_the_build_info() {
 
 #[test]
 fn hostile_model_files_are_errors() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("onnxrt-hostile-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let empty = dir.join("empty.onnx");
     std::fs::write(&empty, b"").unwrap();
+    // (with no runtime these are the stub's answer: an error that says why there is none; with one, the runtime's)
     assert!(Session::load(&empty, Want::Cpu { threads: 1 }).is_err());
     assert!(Session::load(&dir.join("missing.onnx"), Want::Cpu { threads: 1 }).is_err());
     assert!(Session::from_bytes(&[], Want::Cpu { threads: 1 }).is_err());
-    // whatever the runtime: garbage, a truncated model, a model with a byte flipped are errors, never a panic
-    let good = proto::relu_double(2);
-    let mut cases: Vec<Vec<u8>> = vec![vec![0xff; 64], good[..good.len() / 2].to_vec(), b"not an onnx file".to_vec()];
-    for i in (0..good.len()).step_by(7) {
-        let mut flipped = good.clone();
-        flipped[i] ^= 0x5a;
-        cases.push(flipped);
-    }
-    for bytes in cases {
-        let _ = Session::from_bytes(&bytes, Want::Cpu { threads: 1 }).and_then(|s| s.run_one(Tensor::new(vec![1, 2], vec![1.0, -1.0])?));
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What ONNX Runtime makes of files that are not models: errors every time, never a panic, and a model that was
+/// damaged but still reads gives an answer of the shape the model declares or an error.
+#[test]
+fn damaged_model_bytes_are_errors_or_still_answer_in_the_declared_shape() {
+    let Some(_) = library() else { return };
+    let good = proto::relu_double(2);
+    for bytes in [vec![0xff; 64], good[..good.len() / 2].to_vec(), b"not an onnx file".to_vec()] {
+        assert!(Session::from_bytes(&bytes, Want::Cpu { threads: 1 }).is_err(), "{} bytes of damage loaded", bytes.len());
+    }
+    for i in (0..good.len()).step_by(7) {
+        let mut flipped = good.clone();
+        flipped[i] ^= 0x5a;
+        let ran = Session::from_bytes(&flipped, Want::Cpu { threads: 1 }).and_then(|s| s.run_one(Tensor::new(vec![1, 2], vec![1.0, -1.0])?));
+        if let Ok(y) = ran {
+            assert_eq!(y.data.len(), y.shape.iter().product::<usize>(), "byte {i} flipped: the answer does not fill its shape");
+        }
+    }
+}
+
 /// The library for the tests that run a model, or a skip.
+///
+/// The lock is held while the library is loaded: the library that is loaded is the one the saved path names, so a
+/// test that changes the saved path must not run at the same time (#2330).
 fn library() -> Option<&'static Runtime> {
     if !compiled_in() {
         lcc_testkit::skip!(Feature, "built without the `ort` feature");
         return None;
     }
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match runtime() {
         Ok(rt) => Some(rt),
         Err(e) => {
@@ -417,11 +622,286 @@ fn a_newer_windows_webgpu_plug_in_is_refused() {
     std::fs::write(&unversioned, b"MZ").unwrap();
     let why = webgpu_refusal(&newer, true, false).unwrap();
     assert!(why.contains("1.32") && why.contains(&lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")), "{why}");
-    // the setting allows it, other systems don't care, the tested one and an unreadable one go ahead
+    // the setting allows it, other systems don't care, the tested one goes ahead
     assert!(webgpu_refusal(&newer, true, true).is_none());
     assert!(webgpu_refusal(&newer, false, false).is_none());
     assert!(webgpu_refusal(&tested, true, false).is_none());
-    assert!(webgpu_refusal(&unversioned, true, false).is_none());
+    // a file whose version cannot be told is refused, not waved through (the gate fails closed), unless the setting
+    // or another system makes the gate not apply
+    let why = webgpu_refusal(&unversioned, true, false).expect("an unversioned plug-in is refused on Windows");
+    assert!(why.contains("unversioned.dll") && why.contains(&lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")), "{why}");
+    assert!(webgpu_refusal(&unversioned, true, true).is_none());
+    assert!(webgpu_refusal(&unversioned, false, false).is_none());
+    // a folder where the file should be cannot be read: refused too
+    assert!(webgpu_refusal(&dir, true, false).is_some());
+    // a file that is not there has nothing to register: ONNX Runtime says so itself
     assert!(webgpu_refusal(&dir.join("missing.dll"), true, false).is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Windows gate's decision is made on every platform, though the Windows file read behind it cannot be tried here:
+/// each way a version can be unknown refuses (except a missing file), and the tested version is the boundary.
+#[test]
+fn an_unknown_webgpu_plug_in_version_fails_closed() {
+    let path = Path::new("plug-in.dll");
+    let setting = lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED");
+    for why in [PeVersionUnknown::Unreadable, PeVersionUnknown::TooLarge, PeVersionUnknown::NoVersionResource] {
+        let refused = webgpu_verdict(path, Err(why)).unwrap_or_else(|| panic!("{why:?} must refuse"));
+        assert!(refused.contains("plug-in.dll") && refused.contains(&setting), "names the file and the way out: {refused}");
+        assert!(refused.contains(why.describe()), "says why: {refused}");
+    }
+    assert_eq!(webgpu_verdict(path, Err(PeVersionUnknown::Missing)), None, "nothing to register");
+    // the tested version (1.31) goes ahead, the next minor and the next major do not, the build number does not matter
+    let (major, minor) = WEBGPU_TESTED_WINDOWS;
+    assert_eq!(webgpu_verdict(path, Ok([major, minor - 1, 0, 0])), None);
+    assert_eq!(webgpu_verdict(path, Ok([major, minor, 9, 9])), None);
+    assert!(webgpu_verdict(path, Ok([major, minor + 1, 0, 0])).is_some());
+    assert!(webgpu_verdict(path, Ok([major + 1, 0, 0, 0])).is_some());
+    assert_eq!(webgpu_verdict(path, Ok([major - 1, 99, 0, 0])), None);
+}
+
+/// Why a version is unknown is told apart by the file: not there, not readable, no resource, and a file that fills the
+/// read cap (cut, so the resource may be past it).
+#[test]
+fn a_plug_in_file_says_why_its_version_is_unknown() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-pe-why");
+    assert_eq!(pe_version_of(&dir.join("missing.dll")), Err(PeVersionUnknown::Missing));
+    assert_eq!(pe_version_of(&dir), Err(PeVersionUnknown::Unreadable), "a folder is not a file to read");
+    let bare = dir.join("bare.dll");
+    std::fs::write(&bare, b"MZ").unwrap();
+    assert_eq!(pe_version_of(&bare), Err(PeVersionUnknown::NoVersionResource));
+    let good = dir.join("good.dll");
+    std::fs::write(&good, version_resource([1, 31, 0, 7])).unwrap();
+    assert_eq!(pe_version_of(&good), Ok([1, 31, 0, 7]));
+    assert_eq!(pe_file_version(&good), Some([1, 31, 0, 7]));
+    assert_eq!(pe_file_version(&bare), None);
+    // the cap: a read that stopped at it (length == cap) says so; one byte short of it was the whole file
+    let whole = b"MZ some bytes";
+    let len = whole.len() as u64;
+    assert_eq!(pe_version_in(whole, len + 1), Err(PeVersionUnknown::NoVersionResource));
+    assert_eq!(pe_version_in(whole, len), Err(PeVersionUnknown::TooLarge));
+    // a version found in the part that was read is a version, cut or not
+    let found = version_resource([1, 30, 0, 0]);
+    assert_eq!(pe_version_in(&found, found.len() as u64), Ok([1, 30, 0, 0]));
+}
+
+/// The one rule that decides where the library comes from also says whether it came from the saved path: the answer
+/// is read off the same decision, so the "restart needed" bookkeeping cannot disagree with what was tried.
+#[test]
+fn the_environment_names_the_library_before_the_saved_path_does() {
+    use std::ffi::OsStr;
+    let saved = Path::new("/saved/libonnxruntime.so");
+    let env_lib = OsStr::new("/env/libonnxruntime.so");
+    // (environment, saved path) -> the candidates are the saved path's
+    let cases: [(Option<&OsStr>, Option<&Path>, bool); 8] = [
+        (None, Some(saved), true),
+        (Some(OsStr::new("")), Some(saved), true),     // an empty setting names nothing
+        (Some(env_lib), Some(saved), false),           // the environment wins
+        (Some(OsStr::new("off")), Some(saved), false), // `off` is the environment's choice too
+        (Some(OsStr::new("0")), Some(saved), false),
+        (None, None, false),
+        (Some(env_lib), None, false),
+        (Some(OsStr::new("")), None, false),
+    ];
+    for (env, saved, from_saved) in cases {
+        let (found, flag) = library_plan_of(env, saved, None);
+        assert_eq!(flag, from_saved, "{env:?} {saved:?}");
+        // the flag is what the candidates say: they are exactly the saved path's, or they are not
+        assert_eq!(saved.is_some_and(|p| found == [p.to_path_buf()]), flag, "{env:?} {saved:?}: {found:?}");
+    }
+    assert_eq!(library_plan_of(Some(env_lib), Some(saved), None).0, vec![PathBuf::from(env_lib)]);
+    assert!(library_plan_of(Some(OsStr::new("off")), Some(saved), None).0.is_empty(), "off means nowhere, not the saved path");
+}
+
+#[test]
+fn a_fifo_an_empty_file_and_a_folder_are_no_model_and_the_fifo_is_not_opened() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-model-fifo");
+    let fifo = dir.join("model.onnx");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    let got = lcc_testkit::within(10, move || super::read_model(&fifo)).expect("a FIFO must not be opened");
+    assert!(got.is_err());
+    let empty = dir.join("empty.onnx");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(super::read_model(&empty).is_err(), "an empty file");
+    assert!(super::read_model(&dir).is_err(), "a folder");
+    let fine = dir.join("fine.onnx");
+    std::fs::write(&fine, b"x").unwrap();
+    assert_eq!(super::read_model(&fine).unwrap(), b"x", "one byte is a file");
+}
+
+#[test]
+fn a_version_is_not_read_from_a_fifo() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-pe-fifo");
+    let fifo = dir.join("onnxruntime.dll");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    assert_eq!(lcc_testkit::within(10, move || super::pe_file_version(&fifo)).expect("a FIFO must not be opened"), None);
+}
+
+/// The pure decisions of `imp.rs`: no runtime library is needed to run them.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+mod decisions {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_fixed_input_shape_is_checked_against_the_model_and_shared_names_must_agree() {
+        // names shared by two dimensions take the size both want
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "h", "n"], &[4, 8, 4]).unwrap(), vec![("n".to_string(), 4), ("h".to_string(), 8)]);
+        // one name, two sizes: it stays free, and stays free however many more times it appears
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &["n", "n"], &[4, 5]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "n"], &[4, 5, 4]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "n"], &[4, 4, 5]).unwrap(), vec![]);
+        // other names are not touched by the clash
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "h"], &[4, 5, 6]).unwrap(), vec![("h".to_string(), 6)]);
+        // unnamed free dimensions fix nothing
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &["", ""], &[4, 5]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &[], &[4, 5]).unwrap(), vec![], "a model that names none");
+        // a size the model fixes itself must be the one the caller gives
+        assert_eq!(imp::resolve_fixed("x", &[3, -1], &["", "n"], &[3, 9]).unwrap(), vec![("n".to_string(), 9)]);
+        let e = imp::resolve_fixed("x", &[3, -1], &["", "n"], &[4, 9]).unwrap_err();
+        assert!(matches!(&e, Error::Load(m) if m.contains("`x`")), "{e}");
+        // ...even when the model gives fewer names than dimensions
+        assert!(imp::resolve_fixed("x", &[-1, 3], &["n"], &[4, 5]).is_err());
+        // the rank must be the same; a size no tensor has is refused
+        assert!(imp::resolve_fixed("x", &[-1, -1], &["a", "b"], &[1, 2, 3]).is_err());
+        assert!(imp::resolve_fixed("x", &[-1], &["a"], &[usize::MAX]).is_err());
+    }
+
+    #[test]
+    fn outputs_are_capped_in_rank_size_and_sign() {
+        assert_eq!(imp::output_dims(&[2, 3], 6).unwrap(), vec![2, 3]);
+        // the rank: 8 dimensions are taken, 9 are not (the caller hands over at most MAX_RANK + 1 of them)
+        assert!(imp::output_dims(&[1; MAX_RANK], 1).is_ok());
+        assert!(imp::output_dims(&[1; MAX_RANK + 1], 1).is_err());
+        // the number of values: MAX_ELEMENTS are taken, one more is not
+        assert!(imp::output_dims(&[1], MAX_ELEMENTS).is_ok());
+        assert!(imp::output_dims(&[1], MAX_ELEMENTS + 1).is_err());
+        assert!(imp::check_output_len(MAX_ELEMENTS).is_ok());
+        assert!(imp::check_output_len(MAX_ELEMENTS + 1).is_err());
+        // a negative dimension (a free one the model never settled) is an error, not a huge unsigned number
+        assert!(imp::output_dims(&[2, -1], 2).is_err());
+        assert!(imp::output_dims(&[i64::MIN], 0).is_err());
+        assert_eq!(imp::output_dims(&[], 1).unwrap(), Vec::<usize>::new(), "a scalar output has no dimensions");
+    }
+
+    /// The coupling that makes `MAX_RANK` real for outputs: the runtime's shape reaches `output_dims` cut to
+    /// `MAX_RANK + 1` dimensions, so one more than is allowed is seen as too long. Nothing here needs a runtime library.
+    #[test]
+    fn an_output_one_dimension_too_long_is_seen_as_too_long() {
+        let ones = |n: usize| std::iter::repeat_n(1i64, n);
+        assert_eq!(imp::output_dims_of(ones(MAX_RANK), 1).unwrap().len(), MAX_RANK, "8 dimensions are taken");
+        for n in [MAX_RANK + 1, MAX_RANK + 2, 1000] {
+            assert!(imp::output_dims_of(ones(n), 1).is_err(), "{n} dimensions are too many");
+        }
+        // a shape that never ends is bounded by the cut, not collected
+        assert!(imp::output_dims_of(std::iter::repeat(1i64), 1).is_err());
+        // what is taken is still checked: a negative dimension, and too many values
+        assert!(imp::output_dims_of([2, -1], 2).is_err());
+        assert!(imp::output_dims_of([1], MAX_ELEMENTS + 1).is_err());
+        // and the order is kept
+        assert_eq!(imp::output_dims_of([4, 3, 2], 24).unwrap(), vec![4, 3, 2]);
+    }
+
+    /// A model's declared rank: `MAX_RANK` is taken, one more is not.
+    #[test]
+    fn a_declared_rank_is_taken_up_to_the_limit() {
+        assert!(imp::check_declared_rank("x", 0).is_ok());
+        assert!(imp::check_declared_rank("x", MAX_RANK).is_ok());
+        let e = imp::check_declared_rank("x", MAX_RANK + 1).unwrap_err();
+        assert!(matches!(&e, Error::Load(m) if m.contains("`x`") && m.contains(&(MAX_RANK + 1).to_string())), "{e}");
+        assert!(imp::check_declared_rank("x", usize::MAX).is_err());
+    }
+
+    #[test]
+    fn half_precision_inputs_that_would_become_infinite_are_refused() {
+        let ok = imp::to_f16("h", &[0.0, -1.5, 65504.0, -65504.0, 65519.0]).unwrap();
+        assert_eq!(ok[2].to_f32(), 65504.0);
+        // 65520 is the first value that rounds to infinity
+        for bad in [65520.0f32, -65520.0, 1e30, f32::MAX] {
+            let e = imp::to_f16("h", &[1.0, bad]).unwrap_err();
+            assert!(matches!(&e, Error::Input(m) if m.contains("`h`")), "{bad}: {e}");
+        }
+        // values that already are not finite are the caller's, not a conversion's doing
+        let through = imp::to_f16("h", &[f32::INFINITY, f32::NAN]).unwrap();
+        assert!(through[0].is_infinite() && through[1].is_nan());
+    }
+
+    #[test]
+    fn graphics_cards_are_tried_in_order_and_the_ones_the_runtime_lacks_say_so() {
+        let all = [Provider::TensorRt, Provider::WebGpu, Provider::DirectMl, Provider::CoreMl, Provider::Cuda, Provider::Cpu];
+        let os = Provider::gpu_candidates();
+        // TensorRT first, only when preferred
+        let (tried, why) = imp::gpu_plan(true, &all);
+        assert_eq!(tried.first(), Some(&Provider::TensorRt));
+        assert_eq!(&tried[1..], os.iter().filter(|p| all.contains(p)).copied().collect::<Vec<_>>().as_slice());
+        assert!(why.len() == os.iter().filter(|p| !all.contains(p)).count());
+        let (tried, _) = imp::gpu_plan(false, &all);
+        assert!(!tried.contains(&Provider::TensorRt), "TensorRT is only tried when it is preferred");
+        assert_eq!(tried, os.iter().filter(|p| all.contains(p)).copied().collect::<Vec<_>>());
+        // a runtime with no graphics-card provider: nothing is tried, and each candidate says it is missing
+        let (tried, why) = imp::gpu_plan(true, &[Provider::Cpu]);
+        assert!(tried.is_empty());
+        assert_eq!(why.len(), os.len() + 1);
+        assert!(why[0].contains(Provider::TensorRt.label()), "{why:?}");
+        // the CPU is never a graphics-card candidate
+        assert!(!imp::gpu_plan(true, &all).0.contains(&Provider::Cpu));
+        // TensorRT preferred but missing: the others are still tried, and it is named as missing
+        let without: Vec<Provider> = all.iter().copied().filter(|p| *p != Provider::TensorRt).collect();
+        let (tried, why) = imp::gpu_plan(true, &without);
+        assert!(!tried.contains(&Provider::TensorRt));
+        assert!(why.iter().any(|w| w.contains(Provider::TensorRt.label())));
+    }
+
+    #[test]
+    fn the_tensorrt_cache_setting_is_read_as_written() {
+        use imp::CacheSetting::{Default, Dir, Off};
+        assert_eq!(imp::cache_setting(None), Default);
+        assert_eq!(imp::cache_setting(Some(OsStr::new(""))), Default);
+        assert_eq!(imp::cache_setting(Some(OsStr::new("  \t"))), Default);
+        for off in ["off", "OFF", "Disabled", "disabled"] {
+            assert_eq!(imp::cache_setting(Some(OsStr::new(off))), Off, "{off}");
+        }
+        assert_eq!(imp::cache_setting(Some(OsStr::new("/var/trt"))), Dir("/var/trt".into()));
+        // a folder is used exactly as written, not trimmed, and a name that is not text is not altered
+        assert_eq!(imp::cache_setting(Some(OsStr::new(" /var/trt "))), Dir(" /var/trt ".into()));
+        assert_eq!(imp::cache_setting(Some(OsStr::new("offline"))), Dir("offline".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"/var/trt-\xff\xfe");
+            assert_eq!(imp::cache_setting(Some(raw)), Dir(std::path::PathBuf::from(raw)));
+        }
+    }
+
+    /// A load that failed is remembered for the files it tried; other files are tried afresh (#2330).
+    #[test]
+    fn a_failed_load_is_remembered_for_the_files_it_tried_and_other_files_are_tried_again() {
+        let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if imp::library_in_use() || lcc_brand::env_os("ONNXRUNTIME").is_some() {
+            lcc_testkit::skip!(Model, "a runtime is loaded or named by the environment, so the saved path is not what is tried");
+            return;
+        }
+        let dir = lcc_testkit::TempDir::new("lc-onnxrt-failed-load");
+        let (one, two) = (dir.join("one-libonnxruntime"), dir.join("two-libonnxruntime"));
+        std::fs::write(&one, b"this is not a shared library").unwrap();
+        std::fs::write(&two, b"neither is this").unwrap();
+        let why = |path: &std::path::Path| {
+            set_library_override(Some(path.to_path_buf())).unwrap();
+            runtime().err().map(|e| e.to_string()).unwrap_or_default()
+        };
+        let first = why(&one);
+        let second = why(&two);
+        assert!(first.contains("one-libonnxruntime"), "{first}");
+        assert!(second.contains("two-libonnxruntime"), "another file is tried, not answered from the memory: {second}");
+        // the first again: the same answer
+        assert_eq!(why(&one), first);
+        set_library_override(None).unwrap();
+        assert!(!imp::library_in_use(), "a file that could not be loaded is not in use");
+    }
 }

@@ -252,6 +252,7 @@ fn manual_vignetting_composes_and_the_profile_vignetting_steps_aside() {
         warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, -0.02, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
         vignette: Some(lcc_develop::EmbeddedVignette { k: [0.4, 0.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let info = SourceInfo { lens: Some(lens), ..info };
     let mut on = settings(Some(map), 100.0);

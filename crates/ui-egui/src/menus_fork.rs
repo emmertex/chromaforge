@@ -9,6 +9,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
     crate::module::SHELL_COMMANDS
         .iter()
         .chain(EDIT_SECTIONS)
+        .chain(SECTION_KEY_COMMANDS)
         .chain(crate::map::COMMANDS)
         .chain(crate::print_ui::COMMANDS)
         .chain(crate::creations_ui::COMMANDS)
@@ -24,35 +25,54 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern::COMMANDS)
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
+        .chain(crate::choose::COMMANDS)
         .chain(GRADING_COMMANDS)
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
-        .chain(crate::quick_bar::COMMANDS)
+        .chain(crate::overlay_commands::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
         .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
 
+/// ⌘1–⌘9: the nth section of the right column on screen ([`crate::module::run_section_at`]). By position, not by name,
+/// so the keys follow the panels' order.
+const SECTION_KEY_COMMANDS: &[UiCommand] = &[
+    ("view.section1", "Right Panel Section 1", Some("Cmd+1"), ""),
+    ("view.section2", "Right Panel Section 2", Some("Cmd+2"), ""),
+    ("view.section3", "Right Panel Section 3", Some("Cmd+3"), ""),
+    ("view.section4", "Right Panel Section 4", Some("Cmd+4"), ""),
+    ("view.section5", "Right Panel Section 5", Some("Cmd+5"), ""),
+    ("view.section6", "Right Panel Section 6", Some("Cmd+6"), ""),
+    ("view.section7", "Right Panel Section 7", Some("Cmd+7"), ""),
+    ("view.section8", "Right Panel Section 8", Some("Cmd+8"), ""),
+    ("view.section9", "Right Panel Section 9", Some("Cmd+9"), ""),
+];
+
 /// The Publish button of a published collection on screen (`panels::publish::now`).
 const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), ("dialog.publishService", "Publish Service Settings…", None, "")];
 
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
-const WINDOW_COMMANDS: &[UiCommand] = &[("app.backgroundClicks", "Click Through", None, ""), ("view.masksDetached", "Detach Mask List", None, "")];
+const WINDOW_COMMANDS: &[UiCommand] = &[
+    ("app.backgroundClicks", "Click Through", None, ""),
+    ("view.masksDetached", "Detach Mask List", None, ""),
+    ("app.externalControl", "External Control", None, ""),
+];
 
 const EDIT_SECTIONS: &[UiCommand] = &[
-    ("section.levels", "Levels", None, "Window>Edit Sections"),
-    ("section.toneEq", "Tone Equalizer", None, "Window>Edit Sections"),
-    ("section.curve", "Tone Curve", Some("Cmd+2"), "Window>Edit Sections"),
-    ("section.mixer", "Color Mixer", Some("Cmd+3"), "Window>Edit Sections"),
-    ("section.grading", "Color Grading", Some("Cmd+4"), "Window>Edit Sections"),
-    ("section.primaries", "Primaries", None, "Window>Edit Sections"),
-    ("section.hsl", "HSL Curves", None, "Window>Edit Sections"),
-    ("section.lensBlur", "Lens Blur", None, "Window>Edit Sections"),
-    ("section.geometry", "Transform", Some("Cmd+7"), "Window>Edit Sections"),
-    ("section.pluginFilters", "Plug-in Filters", None, "Window>Edit Sections"),
+    ("section.levels", "Levels", None, ""),
+    ("section.toneEq", "Tone Equalizer", None, ""),
+    ("section.curve", "Tone Curve", None, ""),
+    ("section.mixer", "Color Mixer", None, ""),
+    ("section.grading", "Color Grading", None, ""),
+    ("section.primaries", "Primaries", None, ""),
+    ("section.hsl", "HSL Curves", None, ""),
+    ("section.lensBlur", "Lens Blur", None, ""),
+    ("section.geometry", "Transform", None, ""),
+    ("section.pluginFilters", "Plug-in Filters", None, ""),
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,6 +124,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::modern_sheets::run(app, id, p) {
         return Some(r);
     }
+    if let Some(r) = crate::choose::run(app, id, p) {
+        return Some(r);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(r) = crate::panels::plugins::run(app, id, p) {
         return Some(r);
@@ -143,7 +166,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::libtools::run(app, id, p) {
         return Some(r);
     }
-    if let Some(r) = crate::quick_bar::run(app, id, p) {
+    if let Some(r) = crate::overlay_commands::run(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::help_link::run(app, id, p) {
@@ -159,6 +182,10 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::panels::tether_bar::run(app, id, p) {
         return Some(r);
     }
+    if let Some(n) = id.strip_prefix("view.section").and_then(|n| n.parse::<usize>().ok()) {
+        crate::module::run_section_at(app, n);
+        return Some(Ok(Value::Null));
+    }
     Some(match id {
         "section.levels"
         | "section.toneEq"
@@ -171,15 +198,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         | "section.geometry"
         | "section.pluginFilters" => {
             let sec = &id["section.".len()..];
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Some(Ok(Value::Null));
-            }
-            if p.get("solo").and_then(Value::as_bool) == Some(true) {
-                app.ui.solo_section(sec);
-            } else {
-                app.ui.toggle_section(sec);
-            }
+            crate::module::run_section(app, sec, p.get("solo").and_then(Value::as_bool) == Some(true));
             Ok(Value::Null)
         }
         "app.backgroundClicks" => {
@@ -193,6 +212,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             }
             Ok(json!({"accept": app.ui.settings.accept_background_clicks}))
         }
+        "app.externalControl" => crate::control_channel::command(app, p),
         "view.masksDetached" => {
             match p.get("on") {
                 None | Some(Value::Null) => app.ui.settings.masks_detached = !app.ui.settings.masks_detached,
@@ -228,13 +248,18 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"format": format.id()}))
         }
         "view.zoomLevel" => {
-            const LEVELS: &str = "fit, fill, 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, 8:1 or 11:1";
+            const LEVELS: &str = "fit, fill, 1:16, 1:8, 1:4, 1:3, 1:2, 2:3, 1:1, 2:1, 3:1, 4:1, 8:1 or 16:1";
             let Some(level) = p.get("level").and_then(Value::as_str) else {
                 return Some(Err(format!("view.zoomLevel: level is required ({LEVELS})")));
             };
-            let Some(z) = crate::state::zoom_level(level) else {
+            // chosen as in the zoom control: Fit / Fill set its Fit/Fill choice, a level its percentage
+            // choice (what a click on the photo then zooms to), 1:1 its 100 % button
+            let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
+            if z == crate::state::Zoom::Fit {
+                app.crop_hold = None;
+            }
             app.ui.zoom = z;
             app.ui.zoom_anim = true;
             Ok(json!({"zoom": z}))
@@ -363,6 +388,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     }
     crate::module::enabled(app, id)
         .or_else(|| crate::catalog_ui::enabled(app, id))
+        .or_else(|| crate::choose::enabled(app, id))
         .or_else(|| crate::timelapse_ui::enabled(app, id))
         .or_else(|| crate::run_presets_ui::enabled(app, id))
         .or_else(|| crate::email_photo::enabled(app, id))
@@ -374,4 +400,6 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| (id == "publish.now").then(|| publish_now_enabled(app)))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
+        // only where the host can open a control port
+        .or_else(|| (id == "app.externalControl").then(|| app.services.control_listener.is_some()))
 }

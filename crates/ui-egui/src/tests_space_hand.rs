@@ -134,7 +134,7 @@ fn space_held_click_zooms_to_the_point_clicked_and_back() {
     pointer(&mut h, json!([{"kind": "move", "x": 0.25, "y": 0.3}]));
     assert_eq!(h.last_cursor, egui::CursorIcon::ZoomIn, "at Fit the hand zooms in");
     click(&mut h, (0.25, 0.3));
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom as f32));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom));
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.25).abs() < 0.02 && (v - 0.3).abs() < 0.02, "zoomed to {:?}, not the point clicked", h.app.ui.pan);
 

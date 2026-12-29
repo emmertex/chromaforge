@@ -11,7 +11,8 @@
 //! the folder. If the app quits first, the folder stays and a later start sweeps it
 //! (`lcc_plugins::programs::sweep_old_runs`).
 //!
-//! Quit Anyway stops the wait with status `quit` (✕ gives `cancelled`): the hook gets the app's
+//! Quit Anyway stops the wait with status `quit`, Switch Anyway (another catalog opening) with `switch` (✕ gives
+//! `cancelled`): the hook gets the app's
 //! plug-in window ([`crate::activity::PLUGIN_QUIT_WINDOW`]) to reply, its relayed requests are
 //! refused once the window has lapsed, and the program is left running; the plug-in's log and the
 //! app's say which.
@@ -38,6 +39,8 @@ const BUSY_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const HOOK_STOPPED: &str = "stopped before the plug-in was free to run it";
 /// Why a background hook didn't start: the app is quitting.
 pub(crate) const HOOK_QUITTING: &str = "not started: the app is quitting";
+/// A background hook's error when Switch Anyway began closing its catalog before it could start.
+pub(crate) const HOOK_SWITCHING: &str = "not started: its catalog is closing";
 
 /// How long a relayed catalog request waits for the session's thread.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -126,14 +129,16 @@ pub fn hooks_running() -> bool {
 /// What a `program.end` hook sees: catalog requests relayed to the session's thread when the app
 /// answers them (refused at once otherwise), and the session's desktop to look programs up.
 /// Starting a program from there is refused: a run starts from a command, whose user is there
-/// (unless the program's entry says `hooks: true`, a standing grant). `.1`: the run's row, once the
-/// app has given up on it after Quit Anyway its requests are refused.
+/// (unless the program's entry says `hooks: true`, a standing grant). Every catalog write a hook's
+/// plug-in may ask for is relayed (only prepare steps and jobs refuse `library.remove`, in `lcc_plugins`).
+/// `.1`: the run's row, once the app has given up on it after Quit Anyway its requests are refused.
 struct HookHost(RelayHost, Option<TaskHandle>);
 
 impl HookHost {
     fn reachable(&self) -> Result<(), String> {
-        if self.1.as_ref().is_some_and(TaskHandle::is_abandoned) {
-            return Err("shutting down: the app stopped waiting for this call".into());
+        if let Some(task) = self.1.as_ref().filter(|t| t.is_abandoned()) {
+            let why = if task.stop_reason() == Some(StopReason::Switch) { "switching catalogs" } else { "shutting down" };
+            return Err(format!("{why}: the app stopped waiting for this call"));
         }
         if ANSWERED.load(Ordering::Relaxed) { Ok(()) } else { Err("the catalog can't be reached from a program's end in this session".into()) }
     }
@@ -153,6 +158,11 @@ impl HostApi for HookHost {
     fn library_add(&mut self, params: &Value) -> Result<Value, String> {
         self.reachable()?;
         self.0.ask_within(Relayed::LibraryAdd, params, ANSWER_WAIT)
+    }
+
+    fn library_remove(&mut self, params: &Value) -> Result<Value, String> {
+        self.reachable()?;
+        self.0.ask_within(Relayed::LibraryRemove, params, ANSWER_WAIT)
     }
 
     fn library_import(&mut self, params: &Value) -> Result<Value, String> {
@@ -324,12 +334,13 @@ pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
     {
         let (library, plugin, name, window) = (library.clone(), run.plugin.clone(), run.program.name.clone(), s.activity.plugin_window());
         let runs_on = runs_on.clone();
-        guard.wind_down(move || {
+        guard.wind_down(move |why| {
             let left = if runs_on.load(Ordering::Acquire) { format!(", and {name} was left running") } else { String::new() };
+            let (what, told) = super::plugin_jobs::told(why);
             super::plugin_jobs::quit_log(
                 &library,
                 &plugin,
-                format!("quit: program.end for {name} didn't reply within {window:?} of the app shutting down; the app stopped waiting for it{left}"),
+                format!("{what}: program.end for {name} didn't reply within {window:?} of being told {told}; the app stopped waiting for it{left}"),
             );
         });
     }
@@ -337,23 +348,30 @@ pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
     let work = move || {
         let StartRequest { plugin, program, dir, reservation, .. } = run;
         let (status, code) = wait_for_end(child.as_mut(), &cancel);
-        // Quit Anyway, not the user's ✕ (a program that exited first still reports `exited`)
-        let shutdown = guard.stop_reason() == Some(StopReason::Shutdown);
-        let status = if status == EndStatus::Cancelled && shutdown { EndStatus::Quit } else { status };
-        runs_on.store(matches!(status, EndStatus::Cancelled | EndStatus::Quit), Ordering::Release);
+        // Quit Anyway or Switch Anyway, not the user's ✕ (a program that exited first still reports `exited`)
+        let by_app = guard.stop_reason().filter(|w| w.by_app());
+        let status = match (status, by_app) {
+            (EndStatus::Cancelled, Some(StopReason::Switch)) => EndStatus::Switch,
+            (EndStatus::Cancelled, Some(_)) => EndStatus::Quit,
+            (status, _) => status,
+        };
+        let left_running = matches!(status, EndStatus::Cancelled | EndStatus::Quit | EndStatus::Switch);
+        runs_on.store(left_running, Ordering::Release);
         HOOKS.fetch_add(1, Ordering::Relaxed);
         call_end(&library, &plugin, reservation.run(), &program.id, (status, code), dir.path(), host, &guard.handle());
         HOOKS.fetch_sub(1, Ordering::Relaxed);
         let in_time = guard.finish_in_time();
-        if shutdown {
+        if let Some(why) = by_app {
             let how = if in_time { "ended within its window" } else { "ended after its window" };
-            let left = if status == EndStatus::Quit { format!("; {} was left running", program.name) } else { String::new() };
-            super::plugin_jobs::quit_log(&library, &plugin, format!("quit: program.end ({}) for {} {how}{left}", status.as_str(), program.name));
+            let left =
+                if matches!(status, EndStatus::Quit | EndStatus::Switch) { format!("; {} was left running", program.name) } else { String::new() };
+            let what = super::plugin_jobs::told(why).0;
+            super::plugin_jobs::quit_log(&library, &plugin, format!("{what}: program.end ({}) for {} {how}{left}", status.as_str(), program.name));
         }
         // the run is over: its row goes, and the plug-in may start the program again
         drop(guard);
         drop(reservation);
-        if matches!(status, EndStatus::Cancelled | EndStatus::Quit) {
+        if left_running {
             wait_for_exit(child.as_mut());
         }
         dir.remove();
@@ -389,7 +407,7 @@ fn call_end(
         // (asked on every look while a slice runs: once the app gave up on it while it waited, it never runs)
         let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| {
             if looked && task.is_abandoned() {
-                return Err(lcc_plugins::Error::Failed("the app stopped waiting for it after Quit Anyway".into()));
+                return Err(lcc_plugins::Error::Failed("the app stopped waiting for it after Quit Anyway or Switch Anyway".into()));
             }
             looked = true;
             m.program_end_call(plugin, run, program, status, code, dir)
@@ -442,11 +460,14 @@ impl BackgroundTo {
     /// Quit) stops it while it waits ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses
     /// its ✕. Quit Anyway still reaches it: its host calls fail with "shutting down" from then on, it gets the plug-in
     /// window ([`crate::activity::PLUGIN_QUIT_WINDOW`]), and past it the app stops waiting; the plug-in's log and the
-    /// app's say which. Once the app is quitting, no hook starts ([`HOOK_QUITTING`]).
+    /// app's say which. Once the app is quitting, or closing this catalog, no hook starts ([`HOOK_QUITTING`],
+    /// [`HOOK_SWITCHING`]).
     pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
         use crate::plugin_background::Event;
-        if self.quitting() {
-            return Err(HOOK_QUITTING.into());
+        match self.activity.winding_down() {
+            Some(StopReason::Switch) => return Err(HOOK_SWITCHING.into()),
+            Some(_) => return Err(HOOK_QUITTING.into()),
+            None => {}
         }
         let (label, what) = match event {
             // the plug-in's name isn't translated, the text around it is
@@ -457,11 +478,12 @@ impl BackgroundTo {
         guard.name("plugin", plugin_name);
         {
             let (library, plugin, what, window) = (self.library.clone(), plugin.to_string(), what.clone(), self.activity.plugin_window());
-            guard.wind_down(move || {
+            guard.wind_down(move |why| {
+                let (prefix, told) = super::plugin_jobs::told(why);
                 super::plugin_jobs::quit_log(
                     &library,
                     &plugin,
-                    format!("quit: the {what} didn't end within {window:?} of the app shutting down; the app stopped waiting for it"),
+                    format!("{prefix}: the {what} didn't end within {window:?} of being told {told}; the app stopped waiting for it"),
                 );
             });
         }
@@ -472,17 +494,19 @@ impl BackgroundTo {
         let r = self.deliver_now(plugin, event, &|| guard.is_cancelled(), &|| guard.stop_only_for_quit(), Some(&task));
         HOOKS.fetch_sub(1, Ordering::Relaxed);
         let in_time = guard.finish_in_time();
-        if guard.stop_reason() == Some(StopReason::Shutdown) && r.as_ref().err().is_none_or(|e| e != HOOK_STOPPED) {
+        if let Some(why) = guard.stop_reason().filter(|w| w.by_app())
+            && r.as_ref().err().is_none_or(|e| e != HOOK_STOPPED)
+        {
             let how = if in_time { "ended within its window" } else { "ended after its window" };
-            super::plugin_jobs::quit_log(&self.library, plugin, format!("quit: the {what} {how}"));
+            super::plugin_jobs::quit_log(&self.library, plugin, format!("{}: the {what} {how}", super::plugin_jobs::told(why).0));
         }
         drop(guard);
         r
     }
 
-    /// The app is quitting (Quit Anyway): no hook starts.
+    /// The app is quitting (Quit Anyway) or closing this catalog (Switch Anyway): no hook starts.
     pub(crate) fn quitting(&self) -> bool {
-        self.activity.shutting_down()
+        self.activity.winding_down().is_some()
     }
 
     /// `stopped()`: the wait for the plug-in ends; `running()`: called as the hook starts, when the user can no longer
@@ -550,6 +574,9 @@ impl lcc_plugins::JobReporter for HookStop {
     fn shutting_down(&self) -> bool {
         self.0.stop_reason() == Some(StopReason::Shutdown)
     }
+    fn switching_catalogs(&self) -> bool {
+        self.0.stop_reason() == Some(StopReason::Switch)
+    }
 }
 
 /// Adds `line` to plug-in `id`'s log (the background service's notes: a folder it can't look in).
@@ -563,4 +590,36 @@ pub(crate) fn background_log(id: &str, line: &str) {
 pub(crate) fn background_plan() -> Vec<lcc_plugins::background::Planned> {
     let candidates = super::plugins::manager().as_ref().map(Manager::background_candidates).unwrap_or_default();
     candidates.into_iter().filter_map(lcc_plugins::background::Candidate::checked).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::cmd::plugins::relay_host;
+    use crate::cmd::plugins::tests::turn;
+
+    /// A `program.end` (or watch, or timer) hook reaches the session for `library.remove` as it does
+    /// for the other catalog writes: refused while nothing answers the session's requests (with
+    /// that reason, not "not available"), and answered by the session once something does.
+    #[test]
+    fn a_hook_removes_photos_through_the_session_like_its_other_catalog_writes() {
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned().first().map(|p| p.0).unwrap();
+        forget_answered();
+        let (relay, requests) = relay_host(&s);
+        let mut host = hook_host(relay);
+        let e = host.library_remove(&json!({"ids": [id.to_string()]})).unwrap_err();
+        assert!(e.contains("can't be reached"), "refused for the reason a hook's other writes are: {e}");
+        ANSWERED.store(true, Ordering::Relaxed);
+        let worker = std::thread::spawn(move || host.library_remove(&json!({"ids": [id.to_string()]})));
+        let asked = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+        asked.answer(&mut s);
+        let r = worker.join().unwrap().unwrap();
+        forget_answered();
+        assert_eq!(r["removed"], 1, "{r}");
+        assert!(s.catalog.photo(lcc_catalog::PhotoId(id)).is_some_and(|p| !p.in_library()), "moved to Recently Deleted");
+    }
 }

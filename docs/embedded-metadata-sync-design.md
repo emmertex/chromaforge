@@ -17,7 +17,7 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   image file yet, nothing copies metadata in either direction through these commands, and there is no pending queue
   to flush.
 * The baseline is in the catalog: `Photo.embedded` (`EmbeddedStamp`, journaled by `Op::SetEmbeddedStamp`, catalog
-  format 30) holds, per category, a print of each side from the last time both agreed, and of the file as last read.
+  format 34) holds, per category, a print of each side from the last time both agreed, and of the file as last read.
   Each side is compared only with its own baseline, so the states are in sync, catalog newer, file newer, conflict
   and unknown (a difference with no baseline); unsupported (not a JPEG original of the catalog, or extended XMP),
   missing and unreadable are states of their own. File dates are never used. Because the baseline is journaled with

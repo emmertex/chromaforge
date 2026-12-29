@@ -15,7 +15,7 @@
 use std::io;
 
 use crate::focus::FocusPoint;
-use lcc_tiff::{ByteOrder, FieldType, Tiff, tags as t};
+use lcc_tiff::{ByteOrder, FieldType, Tiff, makernote, tags as t};
 
 /// Bytes read first: the α1's and A7S III's focus data ends before 16 KB, so one read covers it.
 pub const HEADER_PREFIX: u64 = 32 * 1024;
@@ -35,6 +35,10 @@ const MAX_ENTRIES: u64 = 8192;
 
 /// The focus tags whose values [`crate::focus`] reads from a Sony maker note.
 const FOCUS_TAGS: [u16; 6] = [0x201b, 0x201c, 0x2021, 0x2027, 0x2037, 0x9402];
+/// The focus tags of a Canon maker note (`focus_canon`).
+const CANON_FOCUS_TAGS: [u16; 2] = [crate::focus_canon::AF_INFO2, crate::focus_canon::AF_INFO3];
+/// The focus tags of a Nikon maker note (`focus_nikon`).
+const NIKON_FOCUS_TAGS: [u16; 3] = [crate::focus_nikon::FOCUS_MODE, crate::focus_nikon::AF_INFO2, crate::focus_nikon_dslr::CROP_HI_SPEED];
 
 /// What [`read_header`] found, and what it cost.
 #[derive(Clone, Debug, PartialEq)]
@@ -329,6 +333,11 @@ impl Want<'_> {
     /// The entries of the IFD at `off` (values relative to 0), once its table is loaded; `Some(empty)`
     /// for one the reader would reject.
     fn table(&mut self, off: u64) -> Option<Vec<RawEntry>> {
+        self.table_from(off, 0, self.order)
+    }
+
+    /// [`Want::table`] for an IFD of byte order `order` whose value offsets count from `base`.
+    fn table_from(&mut self, off: u64, base: u64, order: ByteOrder) -> Option<Vec<RawEntry>> {
         let len = self.len();
         if off == 0 || off >= len {
             return Some(Vec::new());
@@ -337,7 +346,7 @@ impl Want<'_> {
             return None;
         }
         let pos = usize::try_from(off).ok()?;
-        let n = u64::from(self.order.read_u16(self.buf, pos)?);
+        let n = u64::from(order.read_u16(self.buf, pos)?);
         let table = off.saturating_add(2);
         let n_read = n.min(len.saturating_sub(table).checked_div(12).unwrap_or(0)).min(MAX_ENTRIES);
         let end = table.saturating_add(n_read.saturating_mul(12)).saturating_add(if n_read == n { 4 } else { 0 });
@@ -348,9 +357,9 @@ impl Want<'_> {
         for i in 0..n_read {
             let Ok(p) = usize::try_from(table.saturating_add(i.saturating_mul(12))) else { continue };
             let (Some(tag), Some(typ), Some(count)) = (
-                self.order.read_u16(self.buf, p),
-                self.order.read_u16(self.buf, p.saturating_add(2)).and_then(FieldType::from_u16),
-                self.order.read_u32(self.buf, p.saturating_add(4)),
+                order.read_u16(self.buf, p),
+                order.read_u16(self.buf, p.saturating_add(2)).and_then(FieldType::from_u16),
+                order.read_u32(self.buf, p.saturating_add(4)),
             ) else {
                 continue;
             };
@@ -359,8 +368,8 @@ impl Want<'_> {
             let start = if total <= 4 {
                 field
             } else {
-                match self.order.read_u32(self.buf, p.saturating_add(8)) {
-                    Some(v) => u64::from(v),
+                match order.read_u32(self.buf, p.saturating_add(8)) {
+                    Some(v) => base.saturating_add(u64::from(v)),
                     None => continue,
                 }
             };
@@ -409,15 +418,24 @@ fn plan(buf: &[u8], loaded: &Loaded) -> Step {
     let Some(exif) = exif.filter(|&o| o != 0) else { return Step::Nothing };
     let Some(ee) = w.table(exif) else { return w.step() };
     let Some(note) = ee.iter().find(|e| e.tag == t::MAKER_NOTE) else { return Step::Nothing };
-    let head_end = note.start.saturating_add(12).min(note.end);
+    let head_end = note.start.saturating_add(makernote::NIKON_V3_HEADER).min(note.end);
     if !w.want(note.start, head_end) {
         return w.step();
     }
     let head = usize::try_from(note.start).ok().zip(usize::try_from(head_end).ok()).and_then(|(a, b)| buf.get(a..b)).unwrap_or(&[]);
     let sony = head.starts_with(b"SONY") || head.starts_with(b"VHAB     \0");
-    // another maker's header: `focus::read` only decodes Sony and header-less notes
-    let foreign: [&[u8]; 13] = [
-        b"Nikon\0",
+    if head.starts_with(b"Nikon\0") {
+        // only the note with its own TIFF header
+        let Some((order, at)) = makernote::nikon_v3_header(head) else { return Step::Nothing };
+        let base = note.start.saturating_add(makernote::NIKON_V3_BASE);
+        let Some(entries) = w.table_from(base.saturating_add(u64::from(at)), base, order) else { return w.step() };
+        for e in entries.iter().filter(|e| NIKON_FOCUS_TAGS.contains(&e.tag)) {
+            w.want(e.start, e.end);
+        }
+        return w.step();
+    }
+    // another maker's header: `focus::read` only decodes Sony, Nikon and header-less (Canon, Sony) notes
+    let foreign: [&[u8]; 12] = [
         b"FUJIFILM",
         b"GENERALE",
         b"OLYMPUS\0",
@@ -449,7 +467,8 @@ fn plan(buf: &[u8], loaded: &Loaded) -> Step {
             None => return w.step(),
         },
     };
-    for e in entries.iter().filter(|e| FOCUS_TAGS.contains(&e.tag)) {
+    // a header-less note is Canon's or Sony's: their tags don't collide
+    for e in entries.iter().filter(|e| FOCUS_TAGS.contains(&e.tag) || CANON_FOCUS_TAGS.contains(&e.tag)) {
         w.want(e.start, e.end);
     }
     w.step()
@@ -483,6 +502,22 @@ mod tests {
         assert_eq!(l.0, vec![(10, 40)]);
         assert!(l.contains(12, 38) && !l.contains(5, 12));
         assert!(l.gaps(15, 35).is_empty());
+    }
+
+    /// A Canon AF record lies wherever the maker note points, not necessarily in the first block read.
+    #[test]
+    fn a_canon_af_record_past_the_first_block_is_asked_for() {
+        let mut f = crate::focus::synthetic_cr2(200_000);
+        let record = f[92..120].to_vec();
+        let at = f.windows(12).position(|w| w == [0x26, 0, 3, 0, 14, 0, 0, 0, 92, 0, 0, 0]).unwrap();
+        f[at + 8..at + 12].copy_from_slice(&100_000u32.to_le_bytes());
+        f[92..120].fill(0);
+        f[100_000..100_028].copy_from_slice(&record);
+        let whole = crate::extract(&f).focus;
+        assert!(whole.is_some());
+        let (r, asked) = read(&f);
+        assert_eq!(r.unwrap().focus, whole);
+        assert!(asked < f.len() as u64 / 2, "{asked}");
     }
 
     #[test]

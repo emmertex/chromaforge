@@ -8,14 +8,14 @@ use lcc_engine::catalog::PhotoId;
 use lcc_raster::Rgba8;
 use serde_json::{Value, json};
 
-use crate::backend::{Backend, ProgressHook};
+use crate::backend::{Backend, BackendError, ProgressHook};
 
 /// Headless backend: a [`Session`] with filesystem hooks.
 pub struct Headless {
     pub session: Session,
     progress: Option<ProgressHook>,
     /// The caller is the user at a shell (`run`), not an agent (`mcp`): it may choose the program
-    /// Edit In starts, and a quality scan it left running is measured to its end at exit. Off unless set.
+    /// Edit In starts, and a scan it left running (quality, culling) is run to its end at exit. Off unless set.
     pub trusted: bool,
     /// The last `slideshow.export`'s status ([`crate::slideshow`]).
     pub(crate) slideshow_last: Option<Value>,
@@ -28,9 +28,13 @@ impl Drop for Headless {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.wait_for_photos_imports();
-        // nothing pumps a background quality scan without a window: end it with its scores written (#1768) — the
-        // user's `run` measures the rest, an agent's server stops it between batches
-        let _ = self.session.finish_quality_scan_before_exit(self.trusted);
+        // nothing pumps a background scan without a window: end each with its results written (#1768) — the
+        // user's `run` does the rest of the work, an agent's server stops it between batches
+        for ended in self.session.finish_scans_before_exit(self.trusted) {
+            if let Some(e) = ended["error"].as_str() {
+                log::error!("a scan's results could not be written before exiting: {e}");
+            }
+        }
         let _ = self.session.close_library();
     }
 }
@@ -90,24 +94,25 @@ impl Headless {
 
     /// The UI command `app.export`, emulated with the same parameters as the desktop app
     /// (see `lcc_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
-    /// With `path` and no `format`, the format follows the path's extension.
+    /// With `path` and no `format`, the format follows the path's extension ([`ExtensionPick`]); a path that names none
+    /// is written as a PNG.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch_outcome};
+        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, ExtensionPick, prepare_batch, run_batch_outcome};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
-        // PNG for a `path` that names no format; `bitDepth` is checked against the format written
+        // `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
-        if !ExportOptions::has_size_param(p) {
-            opts.resize = Some(Resize::long_edge(3000));
-        }
         let exact = p.get("path").and_then(Value::as_str);
-        if let (Some(path), None) = (exact, p.get("format")) {
-            let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            opts.format = ExportFormat::parse(&ext).unwrap_or(ExportFormat::Png);
-            // a movie path: the clip's movie format (the format stays a rendered one)
-            if let (None, Some(v)) = (p.get("videoFormat"), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-                opts.video_format = v;
-            }
+        // the extension of a path picks the format (`from_params_or`, by [`ExtensionPick`], as for the command line's
+        // `render`; a path that names none is written as a PNG here, the fallback this backend has always had and
+        // pins in `export_checks_the_depth_of_the_format_a_bare_path_gets`: `render` refuses it instead). A movie path
+        // picks the clip's movie format, the format staying a rendered one.
+        if let (Some(path), None, None) = (exact, p.get("format"), p.get("videoFormat"))
+            && let Some(ExtensionPick::Movie(video)) = ExtensionPick::of(path)
+        {
+            opts.video_format = video;
         }
+        // the default size is the engine's one decision ([`ExportOptions::default_size`]), the tool's too
+        let default_size = opts.apply_default_size(p);
         let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
             Some(a) => a
                 .iter()
@@ -166,6 +171,8 @@ impl Headless {
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);
         let files = outcome.files;
         lcc_engine::export::mark_exported(&mut self.session, &files);
+        // remember for Export with Previous and the Previous Export source, as the desktop app does
+        self.session.remember_export(p, dir, default_size, &ids);
         // Single-photo exports also report path/width/height at the top level (back-compat); a
         // per-file error is never promoted to the top level.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
@@ -187,11 +194,19 @@ impl Headless {
 }
 
 impl Backend for Headless {
+    fn take_warnings(&mut self) -> Vec<String> {
+        self.session.take_notices().iter().map(lcc_engine::notice::Notice::english).collect()
+    }
+
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
         self.progress = hook;
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_typed(method, params).map_err(String::from)
+    }
+
+    fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
         let p = if params.is_null() { json!({}) } else { params };
         match method {
             "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -202,17 +217,18 @@ impl Backend for Headless {
                     lcc_engine::cmd::edit_in::refuse_program_choice(&mut self.session, id, &params)?;
                 }
                 if id == "app.export" {
-                    return self.export(&params);
+                    return self.export(&params).map_err(BackendError::from);
                 }
                 if let Some(r) = crate::slideshow::run(self, id, &params) {
-                    return r;
+                    return r.map_err(BackendError::from);
                 }
-                self.session.execute(id, &params).map_err(|e| e.to_string())
+                // as the app's control server: a menu click's reply is the message alone
+                self.session.execute(id, &params).map_err(|e| if method == "ui.menu.invoke" { e.to_string().into() } else { e.into() })
             }
             "engine.commands" => {
                 let mut v: Vec<Value> = self.session.commands().into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect();
                 v.push(json!({"id": "app.export", "label": "Export Now", "menu": [], "shortcut": null,
-                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none, removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
+                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000, never for a video clip's movie, which videoMaxSide sizes; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none|custom, metadataFields? (with custom: the groups to write, of copyright creator creatorContact gps placeNames titleCaption categories keywords personKeywords captureTime camera exposure rating software developSettings; not with format original), removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
                     "enabled": self.session.active().is_some()}));
                 for (id, label, params) in crate::slideshow::commands() {
                     v.push(json!({"id": id, "label": label, "menu": [], "shortcut": null, "params": params, "enabled": true}));
@@ -234,11 +250,12 @@ impl Backend for Headless {
                     None => Ok(json!({"width": img.width, "height": img.height})),
                 }
             }
-            "app.export" => self.export(&p),
+            "app.export" => self.export(&p).map_err(BackendError::from),
             m if m.starts_with("ui.") || m == "app.quit" => {
-                Err(format!("`{m}` needs the desktop app: start `{} --control 7980` and run the MCP server with `--connect`", lcc_brand::BINARY))
+                Err(format!("`{m}` needs the desktop app: start `{} --control 7980` and run the MCP server with `--connect`", lcc_brand::BINARY)
+                    .into())
             }
-            other => Err(format!("unknown method `{other}`")),
+            other => Err(format!("unknown method `{other}`").into()),
         }
     }
 
@@ -255,7 +272,6 @@ impl Backend for Headless {
 /// and make paths absolute. Folders take the extensions `library.import` takes
 /// (`lcc_engine::import::EXTENSIONS`), so the two can't drift apart (issue #1080).
 pub fn expand_paths(paths: &[String]) -> Vec<String> {
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
@@ -268,6 +284,11 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// `path` as the backend (another process, with its own working folder) can find it.
+pub(crate) fn absolute(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string()
 }
 
 /// Encode by extension: `.png` (default), `.jpg`/`.jpeg` (quality), `.tif`/`.tiff`, `.webp` (lossless),
@@ -443,6 +464,95 @@ mod tests {
         }
     }
 
+    /// A headless export is remembered as the desktop app remembers it: Export with Previous and the Previous Export
+    /// source.
+    /// An export to one `path` takes its format from the extension (case and spelling as the command line's `render`
+    /// reads it, one engine reading, `ExtensionPick`); a path that names none is written as a PNG, the pinned fallback
+    /// of this backend (`render` refuses it).
+    #[test]
+    fn the_extension_of_a_path_picks_the_format_and_an_unknown_one_is_a_png() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        for (name, magic) in [
+            ("a.JPG", &b"\xff\xd8"[..]),
+            ("a.jpeg", b"\xff\xd8"),
+            ("a.png", b"\x89PNG"),
+            ("a.bin", b"\x89PNG"),
+            ("noextension", b"\x89PNG"),
+            ("a.", b"\x89PNG"),
+        ] {
+            h.call("app.export", json!({"id": id, "path": dir.join(name).to_string_lossy(), "longEdge": 32}))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert!(bytes.starts_with(magic), "{name}: {:?}", &bytes[..4.min(bytes.len())]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_headless_export_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-previous-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        h.call("app.export", json!({"ids": ids, "dir": dir.to_string_lossy(), "format": "png"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["format"].as_str()), (Some(dir.to_string_lossy().as_ref()), Some("png")), "{last}");
+        assert_eq!(last["longEdge"], 3000, "the size written is the size remembered: {last}");
+        assert!(last.get("ids").is_none() && last.get("path").is_none(), "{last}");
+        h.call("engine.execute", json!({"command": "library.source", "params": {"kind": "previousExport"}})).unwrap();
+        let shown: Vec<u64> = h.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(ids.iter().all(|i| shown.contains(i)), "{shown:?}");
+        // an export to one path remembers the folder of the last export, not the path
+        h.call("app.export", json!({"id": ids[0], "path": dir.join("one.png").to_string_lossy(), "longEdge": 32})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["longEdge"].as_u64()), (Some(dir.to_string_lossy().as_ref()), Some(32)), "{last}");
+        assert!(last.get("path").is_none() && last.get("id").is_none(), "{last}");
+        // a copy of an original takes no default size, so none is remembered
+        let out =
+            h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("one.png").to_string_lossy()]}})).unwrap();
+        let copy = dir.join("copies");
+        h.call("app.export", json!({"ids": [out["imported"][0]], "dir": copy.to_string_lossy(), "format": "original"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert!(last.get("longEdge").is_none(), "{last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The headless backend remembers an export through the one function every front end calls
+    /// (`Session::remember_export`): what it holds is what that function makes of the same input, in the cases where the
+    /// front ends used to differ. The desktop app's own `app.export` passes no default size (it has none), pinned in
+    /// `ui-egui`'s `an_app_export_is_remembered_as_every_front_end_remembers_it`; this backend passes it when it applied
+    /// the default size, and keeps the previous export's folder when the call names none.
+    #[test]
+    fn a_headless_export_is_remembered_as_every_front_end_remembers_it() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<PhotoId> = h.session.visible_cloned().into_iter().take(2).collect();
+        let mut reference = Session::with_demo();
+        let named = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dir": dir.to_string_lossy(), "format": "png"});
+        // a size named: that size is remembered; none: the default is
+        for (call, default_size) in [(json!({"longEdge": 32}), false), (json!({}), true)] {
+            let mut p = named.clone();
+            p.as_object_mut().unwrap().extend(call.as_object().unwrap().clone());
+            h.call("app.export", p.clone()).unwrap();
+            reference.remember_export(&p, &dir.to_string_lossy(), default_size, &ids);
+            assert_eq!(h.session.last_export, reference.last_export, "{p}");
+            assert_eq!(h.session.previous_export, reference.previous_export);
+        }
+        // no folder named: the previous export's folder (the same function's rule), written to nowhere
+        // that is not the previous folder: an export to one path
+        let one = json!({"id": ids[0].0, "path": dir.join("one.png").to_string_lossy(), "longEdge": 32});
+        h.call("app.export", one.clone()).unwrap();
+        reference.remember_export(&one, "", false, &ids[..1]);
+        assert_eq!(h.session.last_export, reference.last_export);
+        assert_eq!(h.session.last_export.as_ref().and_then(|l| l.get("dir")).and_then(Value::as_str), Some(dir.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Upstream #4737 (issue #4714): a missing original in a headless export is reported per file, and later photos still export.
     #[test]
     fn a_missing_original_does_not_stop_a_headless_batch_export() {
@@ -473,6 +583,86 @@ mod tests {
         assert!(output.join("after.png").is_file(), "{r}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A new library in a temporary folder holding `count` identical small photos, open in a
+    /// headless session. Returns the session, the library folder and the photo ids.
+    fn library_of(tag: &str, count: usize) -> (Headless, std::path::PathBuf, Vec<u64>) {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-exit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..count {
+            // (a different corner pixel: identical files are duplicates, not two photos)
+            let mut data = vec![[90, 120, 30, 255]; 64 * 48];
+            data[0] = [i as u8, 0, 0, 255];
+            let img = lcc_raster::Rgba8 { width: 64, height: 48, data };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let path = source.join(format!("{i:02}.png"));
+            std::fs::write(&path, png).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let lib = dir.join("library");
+        let mut h = Headless::new(Session::new().with_fs());
+        h.session.open_library(&lib, false).unwrap();
+        let r = h.call("engine.execute", json!({"command": "library.import", "params": {"paths": paths}})).unwrap();
+        let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert_eq!(ids.len(), count, "{r}");
+        (h, lib, ids)
+    }
+
+    fn reopened(lib: &Path) -> Headless {
+        let mut h = Headless::new(Session::new().with_fs());
+        h.session.open_library(lib, false).unwrap();
+        h
+    }
+
+    fn culled(h: &Headless, ids: &[u64]) -> usize {
+        ids.iter().filter(|id| h.session.catalog.photo(PhotoId(**id)).unwrap().cull_report.is_some()).count()
+    }
+
+    /// An Assisted Culling run still going when the process ends (a `wait` past its limit, or
+    /// none) keeps its results: the user's `run` measures the rest, an agent's server stops between
+    /// batches and writes what it measured.
+    #[test]
+    fn a_cull_left_running_is_written_before_exit() {
+        for trusted in [true, false] {
+            let (mut h, lib, ids) = library_of(&format!("analyze-{trusted}"), 11);
+            h.trusted = trusted;
+            let started = h.call("engine.execute", json!({"command": "photo.analyze", "params": {"ids": ids}})).unwrap();
+            assert_eq!(started["started"], true, "{started}");
+            // one batch on its way
+            h.call("engine.execute", json!({"command": "photo.analyzePump", "params": {}})).unwrap();
+            drop(h);
+            let h = reopened(&lib);
+            let written = culled(&h, &ids);
+            if trusted {
+                assert_eq!(written, ids.len(), "the user's run is finished");
+            } else {
+                assert!(written > 0 && written < ids.len(), "stopped part way with what was measured: {written}");
+            }
+            drop(h);
+            let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+        }
+    }
+
+    /// The same for a burst-stacking run, whose stacks are written only when it ends: finished for
+    /// the user's `run`; stopped for an agent's server, which (as a cancel does) writes no partial stacks.
+    #[test]
+    fn a_burst_stacking_run_left_running_is_written_before_exit() {
+        for trusted in [true, false] {
+            let (mut h, lib, ids) = library_of(&format!("stack-{trusted}"), 11);
+            h.trusted = trusted;
+            let started = h.call("engine.execute", json!({"command": "cull.stackBursts", "params": {"ids": ids, "ignoreTimestamp": true}})).unwrap();
+            assert_eq!(started["started"], true, "{started}");
+            drop(h);
+            let h = reopened(&lib);
+            let stacked = ids.iter().filter(|id| h.session.catalog.stack_of(PhotoId(**id)).is_some()).count();
+            assert_eq!(stacked, if trusted { ids.len() } else { 0 });
+            drop(h);
+            let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+        }
     }
 
     /// The export file-name template takes the Rename Photos tokens.

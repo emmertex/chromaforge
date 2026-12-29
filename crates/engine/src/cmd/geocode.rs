@@ -373,8 +373,18 @@ pub mod online {
     /// [`collect_places`] against the server at `endpoint` with the user's consent given, for a caller with no
     /// session (a worker thread): apply the result with [`Collected::given_params`].
     pub fn lookup(endpoint: &str, todo: &[(PhotoId, LatLon)]) -> std::result::Result<Collected, GeoError> {
+        lookup_watched(endpoint, todo, &mut |_| true)
+    }
+
+    /// [`lookup`] with `keep_going(n)` asked before photo `n` (progress, and the way to stop: `false` ends the run
+    /// with [`Collected::cancelled`] set, and nothing is to be applied).
+    pub fn lookup_watched(
+        endpoint: &str,
+        todo: &[(PhotoId, LatLon)],
+        keep_going: &mut dyn FnMut(usize) -> bool,
+    ) -> std::result::Result<Collected, GeoError> {
         let mut finder = Finder::new(endpoint, Consent::Granted)?;
-        collect_places(todo, &mut |_| true, &mut |at| finder.find(at))
+        collect_places(todo, keep_going, &mut |at| finder.find(at))
     }
 }
 

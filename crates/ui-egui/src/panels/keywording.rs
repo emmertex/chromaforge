@@ -53,6 +53,15 @@ fn chip_edges(cross: bool) -> f32 {
 }
 
 fn chip_size(ui: &egui::Ui, name: &str, partial: bool, cross: bool, row_w: f32) -> (String, f32) {
+    if let Some(s) = crate::look::dense(ui) {
+        // the look's chip: its own edges, measured in its own type
+        let d = crate::look::Draw::of(ui);
+        let edges = if cross { d.chip_w("") } else { 2.0 * s.grid.pad };
+        let room = (row_w - edges).max(24.0);
+        let shown = chip_label(name, partial, room, |t| d.wide(t));
+        let w = d.wide(&shown) + edges;
+        return (shown, w);
+    }
     let font = Tokens::get(ui.ctx()).font(13.0);
     let room = (row_w - chip_edges(cross)).max(24.0);
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x;
@@ -68,6 +77,11 @@ fn chip(ui: &mut egui::Ui, path: &str, name: &str, partial: bool, cross: bool, r
     let color = if partial { t.text_dim } else { t.text_label };
     let cross_w = if cross { CROSS_W } else { 0.0 };
     let (shown, w) = chip_size(ui, name, partial, cross, row_w);
+    if let Some(s) = crate::look::dense(ui) {
+        return chip_dense(ui, s, path, shown, w, cross);
+    }
+    // the row places it; its name and × answer under ids of their own keyword, so an open menu
+    // stays with its keyword when the chips change
     let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
     let id = egui::Id::new(("keyword-chip", path.to_lowercase(), cross));
     let body = Rect::from_min_max(rect.min, pos2(rect.right() - cross_w, rect.bottom()));
@@ -105,6 +119,59 @@ fn chip(ui: &mut egui::Ui, path: &str, name: &str, partial: bool, cross: bool, r
     (resp, x)
 }
 
+/// [`chip`] in the new look: a key with the word and, with a ×, the cross at its end. The same targets and ids.
+fn chip_dense(
+    ui: &mut egui::Ui,
+    s: &'static crate::look::Style,
+    path: &str,
+    shown: String,
+    w: f32,
+    cross: bool,
+) -> (egui::Response, Option<egui::Response>) {
+    use crate::look::{Draw, Mark, State};
+    use egui::{Rect, Sense, pos2, vec2};
+    let g = s.grid;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, g.number_h + 2.0 * g.line), Sense::hover());
+    let id = egui::Id::new(("keyword-chip", path.to_lowercase(), cross));
+    let cross_w = if cross { g.tick + g.pad + g.step } else { 0.0 };
+    let body = Rect::from_min_max(rect.min, pos2(rect.right() - cross_w, rect.bottom()));
+    let full = path.replace('|', " › ");
+    let resp = ui.interact(body, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &full));
+    let x = cross.then(|| {
+        let xr = Rect::from_min_max(pos2(rect.right() - cross_w, rect.top()), rect.max);
+        let xresp = ui.interact(xr, id.with("remove"), Sense::click());
+        let said = crate::i18n::tr_format!("Remove “{name}”", name = full);
+        xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said));
+        xresp
+    });
+    let over = resp.hovered() || x.as_ref().is_some_and(|x| x.hovered());
+    let state = if resp.is_pointer_button_down_on() || x.as_ref().is_some_and(|x| x.is_pointer_button_down_on()) {
+        State::Pressed
+    } else if over {
+        State::Hover
+    } else {
+        State::Normal
+    };
+    let d = Draw::of(ui);
+    if cross {
+        d.chip(rect.min, &shown, state);
+    } else {
+        d.key(rect, Mark::Text(&shown), state);
+    }
+    if resp.has_focus() || x.as_ref().is_some_and(|x| x.has_focus()) {
+        ui.painter().rect_stroke(rect, d.round(), egui::Stroke::new(g.line, s.focus), egui::StrokeKind::Inside);
+    }
+    (resp, x)
+}
+
+/// The gap between chips on a line.
+fn gap(ui: &egui::Ui) -> f32 {
+    crate::look::dense(ui).map_or(GAP, |s| s.grid.step)
+}
+
+/// Take the chip's keyword off the selected photos. Several photos losing it at once is said, with
+/// the way back (one photo's chip going is enough); a refusal is said too.
 fn remove(app: &mut LccApp, ctx: &egui::Context, chip: &Chip) {
     match app.run("photo.setMeta", json!({"removeKeywords": [chip.path]})) {
         Ok(_) => {}
@@ -217,7 +284,8 @@ fn chip_groups(app: &mut LccApp, ui: &mut egui::Ui, groups: &[Group], selection:
         })
         .collect();
     let small = t.font(11.5);
-    for (i, line) in lines(&sizes, avail, GAP, all).into_iter().enumerate() {
+    let gap = gap(ui);
+    for (i, line) in lines(&sizes, avail, gap, all).into_iter().enumerate() {
         match line {
             Line::Heading(g) => {
                 let Some(group) = groups.get(g) else { continue };
@@ -237,7 +305,7 @@ fn chip_groups(app: &mut LccApp, ui: &mut egui::Ui, groups: &[Group], selection:
                 let Some(group) = groups.get(g) else { continue };
                 ui.add_space(if i == 0 { 0.0 } else { 4.0 });
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
+                    ui.spacing_mut().item_spacing.x = gap;
                     for (name, c) in group.chips.get(row).into_iter().flatten() {
                         let (body, x) = chip(ui, &c.path, name, !c.on_all(), true, avail);
                         chip_acts(app, ui, c, body, x);
@@ -304,6 +372,8 @@ pub(crate) const OFFERS: usize = 8;
 pub(crate) struct Offers {
     pub keywords: Vec<String>,
     pub create: Option<String>,
+    /// Return creates it: no keyword has that name, so Return gives what was typed.
+    pub create_on_return: bool,
 }
 
 pub(crate) fn typing(text: &str) -> &str {
@@ -312,7 +382,7 @@ pub(crate) fn typing(text: &str) -> &str {
 
 pub(crate) fn typed_before(catalog: &Catalog, text: &str) -> Vec<String> {
     let Some((before, _)) = text.rsplit_once(',') else { return Vec::new() };
-    before.split(',').map(|s| catalog.typed_keyword(s)).filter(|s| !s.is_empty()).collect()
+    before.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect()
 }
 
 pub(crate) fn offers(catalog: &Catalog, current: &[String], typed: &str) -> Offers {
@@ -324,11 +394,13 @@ pub(crate) fn offers(catalog: &Catalog, current: &[String], typed: &str) -> Offe
     let mut seen = std::collections::HashSet::new();
     let mut keywords = catalog.keyword_suggestions(current, typed, OFFERS);
     keywords.retain(|k| seen.insert(k.to_lowercase()));
+    let nameless = catalog.keyword_named(&name).is_none();
     let create = (!catalog.has_keyword(&name)).then(|| match catalog.default_keyword_parent() {
         Some(parent) if !name.contains(SEP) => format!("{parent}{SEP}{name}"),
         _ => name,
     });
-    Offers { keywords, create }
+    let create_on_return = create.is_some() && nameless;
+    Offers { keywords, create, create_on_return }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,7 +494,7 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
                 let small = t.font(11.5);
                 ui.painter().text(pos2(r.rect.right() - 8.0, r.rect.center().y), Align2::RIGHT_CENTER, place, small, t.text_label);
                 register(ui.ctx(), "kwCompleteCreate", r.rect);
-                let r = if at.is_none() {
+                let r = if at.is_none() && offers.create_on_return {
                     r.on_hover_text(crate::i18n::tr("Return creates this keyword and gives it to the selected photos"))
                 } else {
                     r

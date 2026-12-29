@@ -104,6 +104,7 @@ fn detail_with_photos_but_none_selected_keeps_its_message() {
 #[test]
 fn the_top_bar_imports_in_every_library() {
     let mut h = Headless::new(app(lcc_engine::Session::with_demo()), [1300.0, 900.0], 1.0);
+    h.app.ui.settings.import_as_tab = true;
     h.step();
     h.step();
     assert!(has(&h, "icon:import"));

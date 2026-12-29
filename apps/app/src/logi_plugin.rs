@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 use lcc_ui_egui::surface_plugin::{PluginInstaller, PluginStatus};
 
+/// The largest of the plugin's small text files read (its package description and its connection settings).
+const MAX_SMALL_FILE: u64 = 64 << 10;
+
 /// The installer for this platform, if it has one.
 pub fn installer() -> Option<Arc<dyn PluginInstaller>> {
     if cfg!(windows) { Some(Arc::new(Logi)) } else { None }
@@ -49,6 +52,14 @@ fn data_dir() -> Option<PathBuf> {
     Some(service_dir()?.join("PluginData").join(lcc_brand::DISPLAY_NAME))
 }
 
+/// A plugin `config.json` naming `port`, made from the one that is there (`current`): the plugin reads other settings
+/// from the same file, which the user put there.
+fn config_with_port(current: Option<&str>, port: u16) -> String {
+    let mut config = current.and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(t).ok()).unwrap_or_default();
+    config.insert("port".into(), port.into());
+    format!("{}\n", serde_json::Value::Object(config))
+}
+
 /// The port in a plugin `config.json`.
 fn config_port(text: &str) -> Option<u16> {
     serde_json::from_str::<serde_json::Value>(text).ok()?.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
@@ -73,11 +84,7 @@ fn yaml_version(text: &str) -> Option<String> {
 }
 
 fn package_version(path: &Path) -> Option<String> {
-    let len = std::fs::metadata(path).ok()?.len();
-    if len > lcc_surface::zip::MAX_ARCHIVE as u64 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = lcc_readcap::read(path, lcc_surface::zip::MAX_ARCHIVE as u64).ok()?;
     let yaml = lcc_surface::zip::read_member(&bytes, "metadata/LoupedeckPackage.yaml").ok()?;
     yaml_version(&String::from_utf8_lossy(&yaml))
 }
@@ -104,7 +111,7 @@ impl PluginInstaller for Logi {
     fn status(&self) -> PluginStatus {
         let installed = service_dir()
             .map(|d| d.join("Plugins").join(lcc_brand::DISPLAY_NAME).join("metadata").join("LoupedeckPackage.yaml"))
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| lcc_readcap::read_text(&p, MAX_SMALL_FILE, lcc_readcap::Follow::Links).ok())
             .map(|t| yaml_version(&t).unwrap_or_else(|| "?".into()));
         let pkg = package();
         PluginStatus {
@@ -126,10 +133,7 @@ impl PluginInstaller for Logi {
     fn plugin_token(&self) -> Option<String> {
         let path = data_dir()?.join("token.txt");
         // a token is 64 hex digits; anything big isn't one
-        if std::fs::metadata(&path).ok()?.len() > 1024 {
-            return None;
-        }
-        std::fs::read_to_string(path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        lcc_readcap::read_text(&path, 1024, lcc_readcap::Follow::Links).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
     }
 
     fn provision(&self, token: Option<&str>, port: u16) -> Result<(), String> {
@@ -140,9 +144,9 @@ impl PluginInstaller for Logi {
             std::fs::write(&path, t).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let config = dir.join("config.json");
-        let current = std::fs::read_to_string(&config).ok().and_then(|t| config_port(&t));
-        if current != Some(port) {
-            std::fs::write(&config, format!("{{\"port\": {port}}}\n")).map_err(|e| format!("{}: {e}", config.display()))?;
+        let current = lcc_readcap::read_text(&config, MAX_SMALL_FILE, lcc_readcap::Follow::Links).ok();
+        if current.as_deref().and_then(config_port) != Some(port) {
+            std::fs::write(&config, config_with_port(current.as_deref(), port)).map_err(|e| format!("{}: {e}", config.display()))?;
         }
         Ok(())
     }
@@ -157,6 +161,36 @@ impl PluginInstaller for Logi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_port_keeps_what_else_the_config_says() {
+        let old = r#"{"port": 7980, "blankTitle": "-", "textContrast": "outline"}"#;
+        let new: serde_json::Value = serde_json::from_str(&config_with_port(Some(old), 7999)).unwrap();
+        assert_eq!((new["port"].as_u64(), new["blankTitle"].as_str(), new["textContrast"].as_str()), (Some(7999), Some("-"), Some("outline")));
+        // nothing there, or not an object: just the port
+        for current in [None, Some("junk"), Some("[1, 2]"), Some("7")] {
+            let v: serde_json::Value = serde_json::from_str(&config_with_port(current, 7999)).unwrap();
+            assert_eq!(v, serde_json::json!({"port": 7999}), "{current:?}");
+        }
+    }
+
+    /// The C# plugin (not built here) repeats the app's limits and matches one of its messages.
+    #[test]
+    fn the_plugin_keeps_to_the_apps_limits_and_messages() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/logi/src");
+        let client = std::fs::read_dir(&src).unwrap().flatten().map(|d| d.path()).find(|p| p.to_string_lossy().ends_with(".Surface.Client")).unwrap();
+        // the text between `before` and `after` in one of the client's files
+        let quoted = |file: &str, before: &str, after: char| {
+            let text = std::fs::read_to_string(client.join(file)).unwrap();
+            text.split_once(before).and_then(|(_, rest)| rest.split_once(after)).map(|(v, _)| v.to_string()).unwrap()
+        };
+        let batch: usize = quoted("InputQueue.cs", "const int MaxBatch = ", ';').parse().unwrap();
+        assert!(batch <= lcc_ui_egui::surface::MAX_EVENTS, "{batch}");
+        let watch: usize = quoted("SurfaceClient.cs", ".OrderBy(x => x, StringComparer.Ordinal).Take(", ')').parse().unwrap();
+        assert!(watch <= lcc_ui_egui::surface::MAX_WATCH, "{watch}");
+        let hidden = quoted("SurfaceClient.cs", "error.Contains(\"", '"');
+        assert!(crate::control_server::HIDDEN_WINDOW_ERROR.contains(&hidden), "{hidden}");
+    }
 
     #[test]
     fn package_versions_read_from_the_yaml() {

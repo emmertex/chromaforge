@@ -1,2 +1,0 @@
-### Check metadata in image files
-- The `photo.checkEmbeddedMetadata` control command compares the metadata inside JPEG originals with the catalog, category by category, and says which side changed since the two last agreed: in sync, catalog newer, file newer, conflict, or unknown when there is nothing to tell by. `photo.embeddedMetadataStatus`, `library.filterEmbeddedMetadata` and `library.embeddedMetadataPreferences` report it, show the photos in one state and choose the categories. Only JPEG files are supported, sidecars are ignored, and no file or metadata is changed.

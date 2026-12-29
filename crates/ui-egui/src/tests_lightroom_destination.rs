@@ -402,3 +402,70 @@ fn a_new_library_is_refused_when_another_library_was_opened_meanwhile() {
     assert_eq!(open_dir(&h), Some(other));
     assert!(!target.exists(), "no library was made at {}", target.display());
 }
+
+/// The window asking, at `size`, with or without a folder picker; and the window's rect once it has settled.
+fn asking(f: &Fixture, size: crate::theme::UiFontSize, picker: bool) -> (App, egui::Id, egui::Rect) {
+    let mut h = f.app(true);
+    h.app.ui.settings.ui_font_size = size;
+    if !picker {
+        h.app.services.pick_folder = None;
+    }
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    for _ in 0..7 {
+        h.step();
+    }
+    let Some(dlg) = h.app.ui.dialog.clone() else { panic!("the window is up") };
+    let id = crate::panels::dialogs::window_id(&dlg);
+    let rect = window_rect(&h, id);
+    (h, id, rect)
+}
+
+fn window_rect(h: &Headless, id: egui::Id) -> egui::Rect {
+    h.view.ctx.memory(|m| m.area_rect(id)).expect("the window")
+}
+
+fn widget_rect(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is missing"))
+}
+
+#[test]
+fn the_window_keeps_its_size_while_the_pointer_moves() {
+    for picker in [true, false] {
+        for size in crate::theme::UiFontSize::ALL {
+            let f = Fixture::new("size");
+            let (mut h, id, before) = asking(&f, size, picker);
+            for i in 0..60 {
+                h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(300.0 + (i % 7) as f32, 300.0 + (i % 5) as f32)));
+                h.step();
+            }
+            assert_eq!(window_rect(&h, id), before, "{size:?}, folder picker {picker}: the window doesn't grow by itself");
+        }
+    }
+}
+
+#[test]
+fn the_location_field_fills_the_row_beside_choose() {
+    for size in crate::theme::UiFontSize::ALL {
+        let f = Fixture::new("row");
+        let (mut h, _, window) = asking(&f, size, true);
+        shot(&mut h, &format!("lightroom-destination-{size:?}.png"));
+        let name = widget_rect(&h, "field:lightroomLibraryName");
+        let field = widget_rect(&h, "field:lightroomLibraryLocation");
+        let button = widget_rect(&h, "button:lightroomLibraryChoose");
+        assert!(window.contains_rect(field) && window.contains_rect(button), "{size:?}: both are inside {window:?}: {field:?}, {button:?}");
+        assert!((field.left() - name.left()).abs() < 1.0, "{size:?}: the fields line up: {name:?}, {field:?}");
+        assert!((button.right() - name.right()).abs() < 1.0, "{size:?}: the row ends where the one above does: {name:?}, {button:?}");
+        let nth = |id: &str| h.app.widgets.iter().position(|(w, _)| w == id);
+        assert!(nth("field:lightroomLibraryLocation") < nth("button:lightroomLibraryChoose"), "Tab goes from the field to the button");
+        let gap = button.left() - field.right();
+        assert!((0.0..=12.0).contains(&gap), "{size:?}: the button sits right after the field: {field:?}, {button:?}");
+        assert!((field.center().y - button.center().y).abs() < 2.0, "{size:?}: on one line: {field:?}, {button:?}");
+
+        let f = Fixture::new("row-bare");
+        let (h, _, bare) = asking(&f, size, false);
+        assert!(!has(&h, "button:lightroomLibraryChoose"), "no picker, no button");
+        let field = widget_rect(&h, "field:lightroomLibraryLocation");
+        assert!((field.right() - name.right()).abs() < 1.0, "{size:?}: without a button the field takes the row: {name:?}, {field:?}");
+        assert_eq!(bare.width(), window.width(), "{size:?}: the window is as wide either way");
+    }
+}

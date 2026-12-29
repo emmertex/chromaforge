@@ -44,7 +44,7 @@ fn older_libraries_load_and_are_upgraded() {
         assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{version}");
         assert!(m.get(LOG).unwrap().is_empty(), "v{version}");
         assert_eq!(j.seq(), 3);
-        j.append(&[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
+        j.append(&c, &[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
         drop(j);
         let (_, _, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!((r.replayed, r.upgraded_from), (1, None), "v{version}");
@@ -83,11 +83,11 @@ fn saved_creation_round_trips_and_undoes() {
     let id = AlbumId(77);
     let add = Op::AddAlbum { album: crate::Album::new(id, "Holiday Book") };
     c.apply(add.clone()).unwrap();
-    j.append(std::slice::from_ref(&add)).unwrap();
+    j.append(&c, std::slice::from_ref(&add)).unwrap();
     let creation = crate::Creation { kind: "book".into(), document: "{\"kind\":\"book\"}".into() };
     let set = Op::SetAlbumCreation { id, creation: Some(creation.clone()) };
     let undo = c.apply(set.clone()).unwrap();
-    j.append(std::slice::from_ref(&set)).unwrap();
+    j.append(&c, std::slice::from_ref(&set)).unwrap();
     drop(j);
     let (_, loaded, _) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(loaded.albums.get(&id).and_then(|a| a.creation.clone()), Some(creation));
@@ -187,10 +187,22 @@ fn bad_crc_is_still_a_torn_tail() {
     assert!(r.torn_bytes > 0 && r.damaged.is_none(), "{r:?}");
 }
 
+/// The rows of the format table in `journal`'s module docs: (version, text of the row).
+fn documented_versions() -> Vec<(u32, String)> {
+    include_str!("journal.rs")
+        .lines()
+        .filter_map(|l| l.strip_prefix("//! | "))
+        .filter_map(|row| {
+            let (version, rest) = row.split_once(" | ")?;
+            Some((version.trim().parse::<u32>().ok()?, rest.to_string()))
+        })
+        .collect()
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
-/// variant here under the new version. A version that only adds serialized fields raises
-/// `NEWEST_FIELDS` instead.
+/// variant here under the new version. A version that only adds serialized fields has no variant to
+/// break a match: it is held to the table instead (`the_format_table_ends_at_the_current_version`).
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -231,6 +243,7 @@ fn op_variants_are_versioned() {
             Op::SetSavedLocation { .. } => 6,
             Op::SetAlbumCreation { .. } => 7,
             Op::SetAsShotWb { .. } => 8,
+            Op::SetSensorNoise { .. } => 30,
             Op::SetAlbumPhotoOrder { .. } => 9,
             Op::SetVideoMeta { .. } | Op::SetVideoTrim { .. } | Op::SetVideoPoster { .. } => 10,
             Op::SetHistoryCursor { .. } => 11,
@@ -240,26 +253,91 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
-            Op::SetEmbeddedStamp { .. } => 30,
+            Op::SetEmbeddedStamp { .. } => 34,
+            Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => 33,
         }
     }
-    /// v20: `Analysis.quality` (the Image Quality Scanner's scores); v21: `QualityScan.rating_written`; v22:
-    /// `MergeSources.registration`; v23: `FolderRecord.photo_order` (a folder's Custom Order); v24:
-    /// `Photo.companion_jpeg` (the raw's companion JPEG, issue #1692); v25: `Meta.source_colour` (the source file's bits
-    /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996); v27:
-    /// `Analysis.ai_aesthetic` (the AI aesthetic score, issue #488); v28: no new field, the v4 store's
-    /// records carry checksums (`crate::sealed`, issue #1903); v29:
-    /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000); v30: `Photo.embedded` /
-    /// `Op::SetEmbeddedStamp` (the embedded-metadata sync baseline, issue #2258).
-    const NEWEST_FIELDS: u32 = 29;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
     let _vignetting = since(&Op::AddVignettingMap {
         id,
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
-    let newest = since(&Op::SetEmbeddedStamp { id: crate::PhotoId(1), stamp: None });
-    assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    let newest = since(&Op::SetSensorNoise { id: crate::PhotoId(1), noise: None });
+    assert!(newest <= VERSION, "an op newer than the current format version");
+    // the row of the version the newest op came with names it
+    let rows = documented_versions();
+    let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
+    assert!(row.is_some_and(|t| t.contains("Op::SetSensorNoise")), "the format table's row for v{newest} should list Op::SetSensorNoise");
+    // the journal of a streamed import came with v33, and its row names every op of it
+    let id = crate::ImportId(1);
+    let journal = [
+        since(&Op::ImportDrop { import: id }),
+        since(&Op::ImportStatus { import: id, status: crate::ImportStatus::Running }),
+        since(&Op::ImportUnchunk { import: id, header: None, chunk: None }),
+    ];
+    assert_eq!(journal, [33; 3]);
+    let row = rows.iter().find(|(v, _)| *v == 33).map(|(_, text)| text.as_str()).unwrap_or_default();
+    for name in ["Op::ImportChunk", "Op::ImportUnchunk", "Op::ImportStatus", "Op::ImportDrop", "Catalog.imports"] {
+        assert!(row.contains(name), "the format table's row for v33 should list {name}");
+    }
+}
+
+/// The format table in `journal`'s docs lists every version from 1 to the current one, once each, and the current
+/// one is `VERSION`: a version that adds only serialized fields (most of them) has nothing else to fail when its
+/// `VERSION` bump or its row is forgotten, and this does not compare two constants typed by hand.
+#[test]
+fn the_format_table_ends_at_the_current_version() {
+    let rows = documented_versions();
+    let versions: Vec<u32> = rows.iter().map(|(v, _)| *v).collect();
+    assert_eq!(versions, (1..=VERSION).collect::<Vec<u32>>(), "journal.rs's format table and `VERSION` disagree: bump both, add a row");
+    assert!(rows.iter().all(|(_, text)| text.matches('|').count() >= 2 && text.trim().len() > 5), "every row says who wrote it and what it adds");
+}
+
+/// What the oldest builds wrote, by hand, not made by this build's serializer: a photo with only the fields that have
+/// no default (a new required field would refuse every older catalog, and a catalog stamped with an older version made
+/// by today's `to_snapshot` would never show it).
+pub(crate) const OLDEST_PHOTO: &str = r#"{"id":1,"source":{"type":"file","path":"/p/a.jpg"},"file_name":"a.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01","develop":{}}"#;
+/// An album as the oldest builds wrote it (only what has no default, and what every build wrote).
+pub(crate) const OLDEST_ALBUM: &str = r#"{"id":1,"name":"Trip","parent":null,"folder":false,"photos":[1],"cover":null}"#;
+
+/// A snapshot as a build of format `version` could have written it, as small as it can be.
+pub(crate) fn oldest_snapshot(version: u32) -> String {
+    format!(
+        "{{\"format\":\"lcc-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{{\"photos\":{{\"1\":{OLDEST_PHOTO}}},\"albums\":{{\"1\":{OLDEST_ALBUM}}},\"next_photo\":2,\"next_album\":2}}}}\n"
+    )
+}
+
+#[test]
+fn the_oldest_hand_written_shapes_load_in_every_older_format() {
+    for version in 1..VERSION {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, oldest_snapshot(version).into_bytes());
+        let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert_eq!((c.photos().count(), c.albums().count(), r.upgraded_from), (1, 1, Some(version)), "v{version}: {r:?}");
+        let p = c.photo(PhotoId(1)).unwrap();
+        assert_eq!((p.rating, p.flag, p.deleted, p.sha1.as_deref()), (0, Flag::default(), false, None), "v{version}");
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{version}");
+    }
+    // the log's records, as the oldest ops were written: signed by hand, read and applied
+    let m = MemStore::new();
+    m.set(SNAPSHOT, oldest_snapshot(1).into_bytes());
+    let ops = [
+        r#"{"op":"setRating","id":1,"rating":4}"#,
+        r#"{"op":"setFlag","id":1,"flag":"pick"}"#,
+        r#"{"op":"setLabel","id":1,"label":"red"}"#,
+        r#"{"op":"setDeleted","id":1,"deleted":true}"#,
+    ];
+    let log: String = ops
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("{{\"seq\":{},\"crc\":{},\"op\":{body}}}\n", i + 1, crc32fast::hash(body.as_bytes())))
+        .collect();
+    m.set(LOG, log.into_bytes());
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, r.failed), (4, 0), "{r:?}");
+    let p = c.photo(PhotoId(1)).unwrap();
+    assert_eq!((p.rating, p.flag, p.label, p.deleted), (4, Flag::Pick, Some(ColorLabel::Red), true));
 }
 
 /// A cleared position is remembered by the catalog itself, whoever sets the metadata, and comes back with the position
@@ -317,7 +395,7 @@ fn v13_library_upgrades_and_ignored_faces_round_trip() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
     assert_eq!(catalog.photo(id).unwrap().meta, meta);
     meta.regions[0].kind = lcc_meta::RegionKind::IgnoredFace;
-    j.append(&[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
+    j.append(&base, &[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
     drop(j);
     let (_, reopened, report) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(report.upgraded_from, None);
@@ -515,4 +593,34 @@ fn how_a_merge_was_made_round_trips_and_older_merge_sources_load() {
     let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(loaded.photo(id).unwrap().merge_sources.as_ref().map(|s| s.registration.clone()), Some(None));
     assert_eq!(r.upgraded_from, Some(21));
+}
+
+/// Sensor noise (format 30): unset it is not written, a measurement round-trips, one that is not a number is refused,
+/// and a library from the previous format opens without one.
+#[test]
+fn sensor_noise_round_trips_and_old_libraries_load() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let mut c = base.clone();
+    assert!(!c.to_snapshot().contains("sensor_noise"), "unset, it is not written");
+    let noise = crate::SensorNoiseRecord { a: 2.1e-5, b: 3.0e-7, version: 1 };
+    let inverse = c.apply(Op::SetSensorNoise { id, noise: Some(noise) }).unwrap();
+    assert_eq!(c.photo(id).unwrap().sensor_noise, Some(noise));
+    let snap = c.to_snapshot();
+    assert!(snap.contains("sensor_noise"));
+    for bad in [f32::NAN, -1e-6, 1.5] {
+        let r = c.apply(Op::SetSensorNoise { id, noise: Some(crate::SensorNoiseRecord { a: bad, ..noise }) });
+        assert!(r.is_err(), "a = {bad} is refused");
+    }
+    assert!(c.apply(Op::SetSensorNoise { id, noise: Some(crate::SensorNoiseRecord { a: 0.0, b: 0.0, version: 1 }) }).is_err());
+    assert_eq!(c.photo(id).unwrap().sensor_noise, Some(noise), "a refused measurement changes nothing");
+    c.apply(inverse).unwrap();
+    assert_eq!(c.photo(id).unwrap().sensor_noise, None);
+
+    // a format-29 snapshot (no such field) opens and is upgraded
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(29, &base, ""));
+    let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(loaded.photo(id).unwrap().sensor_noise, None);
+    assert_eq!(r.upgraded_from, Some(29));
 }

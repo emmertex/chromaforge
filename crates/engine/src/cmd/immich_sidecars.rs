@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use super::{account_param, failure};
 use crate::cmd::{CommandSpec, always, bad, bool_or, cmd};
 use crate::remote::{FullSidecar, Msg, SidecarDirection, SidecarItem, SidecarPull, SidecarPush, SidecarsDone};
-use crate::sidecar::StemOwners;
+use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarSaveOutcome, StemOwners};
 use crate::{Result, Session};
 
 fn excluded(c: &lcc_catalog::Catalog) -> impl Fn(&str) -> bool + '_ {
@@ -277,6 +277,8 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
+    // the external-library photos whose sidecar file is the push: (photo, file name, its asset)
+    let mut to_save: Vec<(PhotoId, String, Option<String>)> = Vec::new();
     for photo in ids {
         let Some(ph) = s.catalog.photo(photo) else { continue };
         let file_name = ph.file_name.clone();
@@ -303,13 +305,8 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
                 external.extend(asset);
                 continue;
             }
-            match s.save_sidecar_with(photo, &owners) {
-                Ok(r) => {
-                    written.push(r.path.display().to_string());
-                    external.extend(asset);
-                }
-                Err(e) => failed.push(json!({"id": photo.0, "file": file_name, "error": e.to_string()})),
-            }
+            // (saved together after the loop: the queued automatic writes are settled once, and each photo recorded in step)
+            to_save.push((photo, file_name, asset));
         } else if external_only {
             skipped.push(json!({"id": photo.0, "file": file_name, "reason": "notInExternalLibrary"}));
         } else {
@@ -351,6 +348,27 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
                 None
             };
             work.push(SidecarPush { photo, asset, update, tags, captured: snap.captured.clone(), full });
+        }
+    }
+    if !to_save.is_empty() {
+        let save_ids: Vec<PhotoId> = to_save.iter().map(|(id, _, _)| *id).collect();
+        match s.save_sidecars_settled(&save_ids, &owners, ForeignChange::Overwrite) {
+            Ok(results) => {
+                for ((photo, file_name, asset), (_, result)) in to_save.into_iter().zip(results) {
+                    match result {
+                        Ok(SidecarSaveOutcome::Written(r)) => {
+                            written.push(r.path.display().to_string());
+                            external.extend(asset);
+                        }
+                        Ok(SidecarSaveOutcome::LeftAsIs) => failed.push(json!({"id": photo.0, "file": file_name, "error": LEFT_AS_IS_REASON})),
+                        Err(e) => failed.push(json!({"id": photo.0, "file": file_name, "error": e.to_string()})),
+                    }
+                }
+            }
+            // (a queued automatic write is stuck: it would land after these)
+            Err(e) => {
+                failed.extend(to_save.into_iter().map(|(photo, file_name, _)| json!({"id": photo.0, "file": file_name, "error": e.to_string()})))
+            }
         }
     }
     let done = SidecarsDone {
@@ -579,10 +597,10 @@ fn placeholder_png(seed: u64) -> Option<Vec<u8>> {
     lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).ok()
 }
 
-/// The photo's capture time as `fileCreatedAt` (`YYYY-MM-DDTHH:MM:SS.000Z` when it has no zone).
+/// The photo's capture time as `fileCreatedAt` (a UTC date-time: [`lcc_immich::dates::upload_time`]).
 fn created_iso(p: &lcc_catalog::Photo) -> String {
     let c = p.captured.clone().unwrap_or_else(|| p.imported.clone());
-    if c.len() == 19 { format!("{c}.000Z") } else { c }
+    lcc_immich::dates::upload_time(&lcc_catalog::dates::capture_start(&c))
 }
 
 /// Replace a managed asset's whole sidecar: read the one Immich holds, merge the app's packet into
@@ -727,17 +745,18 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
     if committed && !d.dry_run && d.write_files && !applied.is_empty() {
         let ids: Vec<PhotoId> = applied.iter().copied().collect();
         let owners = StemOwners::among(&s.catalog, &ids);
-        let mut stamped = Vec::new();
-        for id in ids {
-            match s.save_sidecar_with(id, &owners) {
-                Ok(_) => {
-                    written += 1;
-                    stamped.push(id);
+        match s.save_sidecars_settled(&ids, &owners, ForeignChange::Overwrite) {
+            Ok(results) => {
+                for (id, result) in results {
+                    match result {
+                        Ok(SidecarSaveOutcome::Written(_)) => written += 1,
+                        Ok(SidecarSaveOutcome::LeftAsIs) => write_failed.push(json!({"id": id.0, "error": LEFT_AS_IS_REASON})),
+                        Err(e) => write_failed.push(json!({"id": id.0, "error": e.to_string()})),
+                    }
                 }
-                Err(e) => write_failed.push(json!({"id": id.0, "error": e.to_string()})),
             }
+            Err(e) => write_failed.extend(ids.iter().map(|id| json!({"id": id.0, "error": e.to_string()}))),
         }
-        s.record_xmp_stamps(&stamped, false);
     }
     if let Some(e) = &d.fatal {
         failed.push(json!({"error": e.to_string()}));

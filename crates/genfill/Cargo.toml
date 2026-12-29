@@ -24,6 +24,8 @@ miniz_oxide = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-brand = { workspace = true }
+# reads the keys and the tokenizer as plain files up to a size
+lcc-readcap = { workspace = true }
 log = { workspace = true }
 lcc-net = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

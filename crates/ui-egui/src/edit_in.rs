@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
@@ -328,8 +329,29 @@ fn run_choice(
     Ok(json!({"mode": mode, "edits": results}))
 }
 
+/// A notice of what the copy `r` reports left out without failing (its `warnings`), named for the file.
+fn say_warnings(app: &mut LccApp, r: &Value) {
+    let Some(text) = warnings_notice(r) else { return };
+    let now = app.last_time;
+    app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, text, now));
+}
+
+/// The notice for the warnings of the copy `r`, named for its file; `None` when it has none.
+pub(crate) fn warnings_notice(r: &Value) -> Option<String> {
+    let warnings = lcc_engine::export_warnings::warnings_of(r);
+    if warnings.is_empty() {
+        return None;
+    }
+    let name = r["path"].as_str().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    Some(format!("{name}{}", crate::export_task::warnings_note(&warnings)))
+}
+
 pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
-    if !matches!(id, "photo.editIn" | "photo.openAsLayers") || !r["opened"].is_null() {
+    if !matches!(id, "photo.editIn" | "photo.openAsLayers") {
+        return;
+    }
+    say_warnings(app, r);
+    if !r["opened"].is_null() {
         return;
     }
     let w = &r["openWith"];
@@ -586,18 +608,20 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, choices: 
 
 fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let list = app.session.execute("editIn.presets", &json!({})).ok();
-    let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+    let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("edit-in-presets"));
     let mut closed = false;
+    let window_id = egui::Id::new("edit-in-presets");
     let shown = egui::Window::new(tr("Edit In Presets"))
-        .id(egui::Id::new("edit-in-presets"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
-        .default_width(420.0)
         .collapsible(false)
+        .held(crate::dialog_window::Kind::Form, window_id, 420.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit In Presets"), Some("edit-in-presets:close")) {
                 closed = true;
             }
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (kind, builtin) in [("builtin", true), ("user", false)] {
                     for p in list.as_ref().and_then(|l| l[kind].as_array()).into_iter().flatten() {
@@ -690,6 +714,8 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 }
                 ui.label(egui::RichText::new(tr("Each item opens the selected photos in the editor with one start. {file} in the arguments marks where their paths go; an item's arguments follow the preset's own.")).small().weak());
             }
+            });
+            layout.footer(ui, |ui| {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Preset")).clicked() {
@@ -700,7 +726,9 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     let r = app.session.execute("editIn.deletePreset", &json!({"name": st.draft.name.trim()})).map_err(|e| e.to_string());
                     outcome(st, r, "Preset deleted");
                 }
-                if ui.button(tr("Edit In")).clicked() {
+                let edit = ui.button(tr("Edit In"));
+                crate::widgets::register(ui.ctx(), "button:editInPresetsRun", edit.rect);
+                if edit.clicked() {
                     let mut p = st.draft.to_params();
                     if let Some(o) = p.as_object_mut() {
                         o.remove("name");
@@ -712,7 +740,9 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
             if !st.message.is_empty() {
                 ui.label(egui::RichText::new(&st.message).small());
             }
+            });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
 
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
@@ -723,15 +753,12 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
 fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let Some(mut ask) = st.ask.take() else { return };
     let mut go = false;
-    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
+    let mut cancel = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("edit-in-ask"));
     let shown = egui::Window::new(tr("Edit Photo"))
-        .id(egui::Id::new("edit-in-ask"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(380.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("edit-in-ask"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit Photo"), Some("edit-in-ask:close")) {
                 cancel = true;
@@ -771,6 +798,14 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 c.on_hover_text(tr("Settings → External Editing → Edit In turns the question back on"));
             }
             ui.add_space(6.0);
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:editInCancel", true), ("Edit", "button:editInGo", true)]) {
+                    Some(0) => cancel = true,
+                    Some(_) => go = true,
+                    None => {}
+                }
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 use crate::button::{Button, Kind};
                 go = Button::new("Edit").kind(Kind::Primary).widget("button:editInGo").show(ui).clicked();
@@ -994,13 +1029,13 @@ fn choose(app: &mut LccApp, ctx: &egui::Context, ask: Ask) -> Result<Value, Stri
 
 fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let list = app.session.execute("actions.list", &json!({})).map_err(|e| e.to_string());
-    let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+    let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("actions-panel"));
     let mut closed = false;
     egui::Window::new(tr("Actions"))
-        .id(egui::Id::new("actions-panel"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(360.0)
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("actions-panel"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Actions"), Some("actions-panel:close")) {
                 closed = true;
@@ -1074,6 +1109,9 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut st.record_name).hint_text(tr("Action name")).desired_width(180.0));
                         crate::access::label(&r, "Action name");
+                        if st.record_name.is_empty() {
+                            crate::text_field::whole_hint(ui, &r, tr("Action name"));
+                        }
                         if ui.button(tr("Record")).clicked() {
                             let r = app.run("actions.record", json!({"name": st.record_name.trim()}));
                             outcome(st, r, "Recording: edit a photo, then stop");
@@ -1111,6 +1149,20 @@ fn play_shortcuts(app: &mut LccApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an Edit In copy's render left out without failing is shown, whether or not the editor was started.
+    #[test]
+    fn an_edit_in_result_with_warnings_shows_them() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        for id in ["photo.editIn", "photo.openAsLayers"] {
+            let r = json!({"path": "/p/shore-Edit.tif", "warnings": ["left out", "also"], "opened": {"ok": true}});
+            after_command(&mut app, id, &r);
+            let toast = app.ui.take_toast().expect("a notice").text;
+            assert_eq!(toast, "shore-Edit.tif · 2 warnings: left out", "{id}");
+        }
+        after_command(&mut app, "photo.editIn", &json!({"path": "/p/shore-Edit.tif", "opened": {"ok": true}}));
+        assert!(app.ui.take_toast().is_none(), "nothing to say for a clean copy");
+    }
 
     #[test]
     fn draft_round_trips_a_preset() {

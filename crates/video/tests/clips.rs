@@ -9,6 +9,9 @@ use filmcraft_h264enc::{ColorConfig, Encoder, EncoderConfig, PacketFormat, RateC
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{FrameReader, VideoError, poster, probe};
 
+mod common;
+use common::clean;
+
 struct Clip {
     w: u32,
     h: u32,
@@ -19,11 +22,15 @@ struct Clip {
     color: ColorConfig,
     /// VUI sample aspect ratio.
     sar: (u16, u16),
+    /// Frames the track's edit list cuts off the start (the clip is not re-encoded).
+    skip: i64,
+    /// The sample entry's `pasp` box (hSpacing, vSpacing).
+    pasp: Option<(u32, u32)>,
 }
 
 impl Clip {
     fn new(w: u32, h: u32, frames: usize) -> Self {
-        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1) }
+        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1), skip: 0, pasp: None }
     }
 }
 
@@ -53,12 +60,15 @@ fn write_clip(clip: &Clip, pic: impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>)) -
     }
     packets.extend(enc.flush());
     let avcc = AvcConfig::parse(&enc.avcc()).expect("avcC");
-    let entry = SampleEntry::avc(avcc, clip.w as u16, clip.h as u16);
+    let mut entry = SampleEntry::avc(avcc, clip.w as u16, clip.h as u16);
+    if let (Some(pasp), Some(video)) = (clip.pasp, entry.video.as_mut()) {
+        video.pixel_aspect = Some(pasp);
+    }
     let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
     let shift = clip.bframes as i64 * den;
     let mut tc = TrackConfig::new(entry, clip.fps.0);
-    if shift > 0 {
-        tc.media_start = Some(shift);
+    if shift > 0 || clip.skip > 0 {
+        tc.media_start = Some(shift + clip.skip * den);
     }
     let t = mux.add_track(tc).expect("track");
     for (k, p) in packets.iter().enumerate() {
@@ -162,6 +172,68 @@ fn gradient_is_monotonic_and_scaled_decode_bounds_the_side() {
     assert!(p.image.width <= 32);
 }
 
+/// A clip trimmed by edit list without re-encoding: the samples before the edit's start stay in
+/// the file as decoding references but are not shown. Frame times, the first frame, the
+/// duration and seeking all start at the edit.
+#[test]
+fn edit_list_trim_hides_the_lead_in() {
+    for (bframes, keyint) in [(0u8, 10u32), (2, 10), (2, 250)] {
+        let clip = Clip { bframes, keyint, skip: 3, ..Clip::new(64, 48, 30) };
+        let path = save(&format!("edit{bframes}-{keyint}.mp4"), &write_clip(&clip, |k| flat(&clip, 30 + 6 * k as u8, 128, 128)));
+        let info = probe(&path).expect("probe");
+        // duration on the axis of the frame times: 27 frames shown
+        assert!((info.duration - 27.0 / 30.0).abs() < 1e-6, "bframes {bframes}: duration {}", info.duration);
+        let mut rd = FrameReader::open(&path).expect("open");
+        let times = rd.frame_times();
+        assert_eq!(times.len(), 27, "bframes {bframes}");
+        assert!(times[0].abs() < 1e-9 && (times[26] - 26.0 / 30.0).abs() < 1e-6, "{times:?}");
+        // the first shown frame is the 4th coded one; the last frame ends exactly at the duration
+        assert_eq!(which(&rd.frame_at(0.0, None).expect("first").image), 3, "bframes {bframes}");
+        assert_eq!(which(&rd.frame_at(-1.0, None).expect("before").image), 3);
+        assert_eq!(which(&rd.frame_at(26.0 / 30.0 + 0.01, None).expect("last").image), 29);
+        assert!((times[26] + 1.0 / 30.0 - info.duration).abs() < 1e-6);
+        // playback from the start walks the 27 shown frames in order
+        let got: Vec<usize> = rd.frames_from(0.0, Some(32)).map(|f| which(&f.expect("frame").image)).collect();
+        assert_eq!(got, (3..30).collect::<Vec<_>>(), "bframes {bframes}");
+        // a mid-clip seek counts from the edit start too
+        assert_eq!(which(&rd.frame_at(10.0 / 30.0 + 0.01, None).expect("mid").image), 13);
+    }
+    // no edit: untouched
+    let clip = Clip::new(64, 48, 30);
+    let path = save("edit-none.mp4", &write_clip(&clip, |k| flat(&clip, 30 + 6 * k as u8, 128, 128)));
+    assert!((probe(&path).expect("probe").duration - 1.0).abs() < 1e-6);
+    assert_eq!(FrameReader::open(&path).expect("open").frame_times().len(), 30);
+}
+
+/// `max_side` is where the frame ends up, not just an upper bound: 256 px at 192 used to come back
+/// at 128 (decimated by 2, then upscaled by every caller that wanted 192).
+#[test]
+fn scaled_decode_lands_on_max_side() {
+    let clip = Clip::new(256, 128, 2);
+    let path = save("sides.mp4", &write_clip(&clip, |_| flat(&clip, 120, 128, 128)));
+    let mut rd = FrameReader::open(&path).expect("open");
+    let size = |rd: &mut FrameReader, m: Option<u32>| {
+        let f = rd.frame_at(0.0, m).expect("frame");
+        (f.image.width, f.image.height)
+    };
+    // at, just below and just above whole decimation factors (256 / 64 = 4, 256 / 100 = 2.56)
+    assert_eq!(size(&mut rd, Some(64)), (64, 32));
+    assert_eq!(size(&mut rd, Some(100)), (100, 50));
+    assert_eq!(size(&mut rd, Some(192)), (192, 96));
+    assert_eq!(size(&mut rd, Some(255)), (255, 128));
+    // at or above the clip's size, or unlimited: untouched, never scaled up
+    assert_eq!(size(&mut rd, Some(256)), (256, 128));
+    assert_eq!(size(&mut rd, Some(4096)), (256, 128));
+    assert_eq!(size(&mut rd, None), (256, 128));
+    // the content survives the scaling: a flat frame stays flat
+    let f = rd.frame_at(0.0, Some(192)).expect("frame");
+    let m = mean(&f.image);
+    let full = mean(&rd.frame_at(0.0, None).expect("frame").image);
+    for c in 0..3 {
+        assert!((m[c] - full[c]).abs() < 0.01, "channel {c}");
+    }
+}
+
 /// Each frame k has luma 30 + 6k: the decoded mean identifies which frame came back.
 fn which(img: &lcc_raster::Rgb32f) -> usize {
     let g = mean(img)[1];
@@ -215,13 +287,167 @@ fn seeking_returns_the_frame_at_the_time() {
     }
 }
 
+/// Every call returns a value or a clean error; a decoder that panicked (caught as `Internal`)
+/// fails.
 fn no_panic(path: &Path) {
-    let _ = probe(path);
-    if let Ok(mut r) = FrameReader::open(path) {
-        let _ = r.frame_at(0.0, Some(32));
-        let _ = r.frame_at(0.5, None);
+    clean("probe", probe(path));
+    if let Some(mut r) = clean("open", FrameReader::open(path)) {
+        clean("frame 0", r.frame_at(0.0, Some(32)));
+        clean("frame 0.5", r.frame_at(0.5, None));
     }
-    let _ = poster(path, Some(0.2), 16);
+    clean("poster", poster(path, Some(0.2), 16));
+}
+
+/// Offset of the first `kind` box's start in an MP4, searched at box boundaries.
+fn find_box(b: &[u8], kind: &[u8; 4]) -> usize {
+    b.windows(4).position(|w| w == kind).expect("box present") - 4
+}
+
+/// `bytes` (an MP4 with one track) with its `tkhd` display matrix set to rotate by `quarter_turns`
+/// clockwise: 16.16 fixed point `[a, b, c, d]` in the matrix's first four places.
+fn rotated_by(bytes: &[u8], quarter_turns: u8) -> Vec<u8> {
+    let mut b = bytes.to_vec();
+    let tkhd = find_box(&b, b"tkhd");
+    assert_eq!(b[tkhd + 8], 0, "version 0 box");
+    // size, type, version+flags, creation, modification, track id, reserved, duration, reserved (8),
+    // layer, group, volume, reserved: the matrix follows
+    let m = tkhd + 48;
+    let one = 0x1_0000i32;
+    let abcd: [i32; 4] = match quarter_turns {
+        0 => [one, 0, 0, one],
+        1 => [0, one, -one, 0],
+        2 => [-one, 0, 0, -one],
+        _ => [0, -one, one, 0],
+    };
+    for (slot, v) in [(0, abcd[0]), (1, abcd[1]), (3, abcd[2]), (4, abcd[3])] {
+        b[m + slot * 4..m + slot * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    b
+}
+
+/// A clip with bright top and dark bottom, rotated by its container: the quarter-turn swaps the
+/// display size, the pixels turn the way the matrix says, and the pixel aspect turns with them.
+#[test]
+fn container_rotation_turns_size_pixels_and_pixel_aspect() {
+    let clip = Clip::new(64, 32, 2);
+    let (w, h) = (64usize, 32usize);
+    let top_bright = |_k: usize| {
+        let y: Vec<u8> = (0..w * h).map(|i| if i / w < h / 2 { 200 } else { 40 }).collect();
+        (y, vec![128u8; w * h / 4], vec![128u8; w * h / 4])
+    };
+    let base = write_clip(&clip, top_bright);
+    // mean green of the four quadrants of a decoded frame: (top, bottom, left, right)
+    let halves = |img: &lcc_raster::Rgb32f| {
+        let (iw, ih) = (img.width, img.height);
+        let avg = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut s = 0.0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    s += img.data[y * iw + x][1];
+                }
+            }
+            s / ((x1 - x0) * (y1 - y0)) as f32
+        };
+        (avg(0, iw, 0, ih / 2), avg(0, iw, ih / 2, ih), avg(0, iw / 2, 0, ih), avg(iw / 2, iw, 0, ih))
+    };
+    for turns in 0..4u8 {
+        let path = save(&format!("rot{turns}.mp4"), &rotated_by(&base, turns));
+        let info = probe(&path).expect("probe");
+        let odd = turns % 2 == 1;
+        assert_eq!(info.rotation, turns, "rotation");
+        assert_eq!((info.width, info.height), if odd { (32, 64) } else { (64, 32) }, "turns {turns}");
+        assert_eq!((info.coded_width, info.coded_height), (info.width, info.height));
+        let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+        assert_eq!((f.image.width as u32, f.image.height as u32), (info.width, info.height), "turns {turns}");
+        let (top, bottom, left, right) = halves(&f.image);
+        // the bright half of the picture (the source's top) ends up where a clockwise turn puts it
+        match turns {
+            0 => assert!(top > bottom + 0.3, "{top} {bottom}"),
+            1 => assert!(right > left + 0.3, "{left} {right}"),
+            2 => assert!(bottom > top + 0.3, "{top} {bottom}"),
+            _ => assert!(left > right + 0.3, "{left} {right}"),
+        }
+    }
+    // 4:3 pixels on a quarter turn: the stretched axis turns with the picture (96x64 shown 128x64
+    // unrotated, 64x128 rotated), in the probe and in the frame
+    let anamorphic = Clip { sar: (4, 3), ..Clip::new(96, 64, 2) };
+    let wide = write_clip(&anamorphic, |_| flat(&anamorphic, 120, 128, 128));
+    for (turns, shown) in [(0u8, (128u32, 64u32)), (1, (64, 128)), (2, (128, 64)), (3, (64, 128))] {
+        let path = save(&format!("rot-sar{turns}.mp4"), &rotated_by(&wide, turns));
+        let info = probe(&path).expect("probe");
+        assert_eq!((info.width, info.height), shown, "turns {turns}");
+        assert_eq!((info.par_num, info.par_den), (4, 3));
+        let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+        assert_eq!((f.image.width as u32, f.image.height as u32), shown, "turns {turns}");
+    }
+}
+
+/// An HLG clip (colour in the stream's VUI): HLG reference white (75 % signal, Y' 16 + 0.75 * 219
+/// in limited range) is tone-mapped to a bit under SDR white, and the clip says it is HDR.
+#[test]
+fn hlg_vui_clip_is_reported_and_tone_mapped() {
+    let color = ColorConfig { primaries: 9, transfer: 18, matrix: 9, full_range: false };
+    let clip = Clip { color, ..Clip::new(64, 64, 2) };
+    let white = (16.0 + 0.75 * 219.0f32).round() as u8;
+    let path = save("hlg.mp4", &write_clip(&clip, |_| flat(&clip, white, 128, 128)));
+    let info = probe(&path).expect("probe");
+    let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+    let g = mean(&f.image)[1];
+    assert!((0.70..=0.85).contains(&g), "HLG reference white decodes to {g}");
+    assert!(info.hdr, "frames are tone-mapped, so the clip is HDR");
+}
+
+/// Two sources of one pixel aspect ratio: the container's `pasp` box wins over the stream's VUI
+/// (4:3 pixels in the VUI, 16:11 in `pasp`: 16:11), and each stands alone. A container saying 1:1
+/// is "square" and lets the stream's value through: pinned as it is, not as it might be.
+#[test]
+fn container_pixel_aspect_beats_the_stream_vui() {
+    let par = |name: &str, sar: (u16, u16), pasp: Option<(u32, u32)>| {
+        let clip = Clip { sar, pasp, ..Clip::new(96, 64, 2) };
+        let info = probe(&save(name, &write_clip(&clip, |_| flat(&clip, 120, 128, 128)))).expect("probe");
+        (info.par_num, info.par_den, info.width, info.height)
+    };
+    assert_eq!(par("par-both.mp4", (4, 3), Some((16, 11))), (16, 11, 140, 64));
+    assert_eq!(par("par-pasp.mp4", (1, 1), Some((16, 11))), (16, 11, 140, 64));
+    assert_eq!(par("par-vui.mp4", (4, 3), None), (4, 3, 128, 64));
+    assert_eq!(par("par-none.mp4", (1, 1), None), (1, 1, 96, 64));
+    // pasp 1:1 reads as "no ratio", so the stream's still applies
+    assert_eq!(par("par-square.mp4", (4, 3), Some((1, 1))), (4, 3, 128, 64));
+    // out-of-range container ratios are ignored the same way (see reduce_par's edge test): the VUI's stays
+    assert_eq!(par("par-absurd.mp4", (4, 3), Some((9, 1))), (4, 3, 128, 64));
+    // 8:1 is the widest accepted
+    assert_eq!(par("par-edge.mp4", (1, 1), Some((8, 1))), (8, 1, 768, 64));
+}
+
+/// A clip whose video timescale or sample durations are zero is an error, not a made-up 30 fps
+/// (`Table` used to swap a zero time base for 1/30 s and `rate` for 30 fps).
+#[test]
+fn zero_timescale_is_an_error_not_a_made_up_rate() {
+    let clip = Clip::new(64, 48, 10);
+    let good = write_clip(&clip, |_| flat(&clip, 120, 128, 128));
+    assert!(probe(&save("ts-good.mp4", &good)).is_ok());
+    // mdhd (version 0): size, type, version+flags, creation, modification, then the timescale
+    let mdhd = find_box(&good, b"mdhd");
+    assert_eq!(&good[mdhd + 8..mdhd + 12], &[0, 0, 0, 0], "version 0 box");
+    let mut zero_scale = good.clone();
+    zero_scale[mdhd + 20..mdhd + 24].copy_from_slice(&0u32.to_be_bytes());
+    let path = save("ts-zero.mp4", &zero_scale);
+    assert!(matches!(probe(&path), Err(VideoError::Invalid(_) | VideoError::Unsupported(_))), "{:?}", probe(&path));
+    assert!(FrameReader::open(&path).is_err());
+    // a single sample has no frame step to measure: the 30 fps default is documented, and the frame still decodes
+    let one = Clip::new(64, 48, 1);
+    let path = save("ts-one.mp4", &write_clip(&one, |_| flat(&one, 120, 128, 128)));
+    let info = probe(&path).expect("probe");
+    assert_eq!((info.fps_num, info.fps_den), (30, 1));
+    assert!(FrameReader::open(&path).expect("open").frame_at(0.0, None).is_ok());
+}
+
+/// The never-crash tests fail on a caught decoder panic (`Internal`), not only on a real one.
+#[test]
+fn a_caught_decoder_panic_fails_the_never_crash_tests() {
+    assert!(std::panic::catch_unwind(|| clean("x", Err::<(), _>(VideoError::Internal("boom".into())))).is_err());
+    assert!(clean("x", Err::<(), _>(VideoError::Decode("bad".into()))).is_none());
+    assert_eq!(clean("x", Ok::<_, VideoError>(3)), Some(3));
 }
 
 #[test]
@@ -229,33 +455,19 @@ fn truncated_and_garbage_files_never_panic() {
     let good =
         write_clip(&Clip { keyint: 5, ..Clip::new(64, 48, 10) }, |k| (vec![40 + k as u8 * 10; 64 * 48], vec![128; 64 * 12], vec![100; 64 * 12]));
     let p = scratch("fuzz.mp4");
-    // truncations
+    // truncations across the whole file (the fuzz harness below covers the head)
     let mut cuts: Vec<usize> = (0..good.len()).step_by(97).collect();
     cuts.extend([0, 1, 7, 8, 16, good.len() - 1]);
     for n in cuts {
         std::fs::write(&p, &good[..n]).expect("write");
         no_panic(&p);
     }
-    // byte corruption (deterministic xorshift)
-    let mut s = 0x9e37_79b9_7f4a_7c15u64;
-    let mut rnd = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
-    for _ in 0..200 {
-        let mut b = good.clone();
-        for _ in 0..1 + rnd() % 8 {
-            let i = (rnd() as usize) % b.len();
-            b[i] = rnd() as u8;
-        }
-        std::fs::write(&p, &b).expect("write");
-        no_panic(&p);
-    }
+    // structured mutation (sizes, counts and magic values included), with a hang watchdog
+    common::fuzz_clip("clips.mp4", &good, 200, no_panic);
     // pure garbage and empty files
+    let mut rng = lcc_fuzzkit::Rng::new(0x9e37_79b9);
     for len in [0usize, 4, 64, 4096] {
-        let b: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+        let b: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
         std::fs::write(&p, &b).expect("write");
         assert!(probe(&p).is_err());
         no_panic(&p);

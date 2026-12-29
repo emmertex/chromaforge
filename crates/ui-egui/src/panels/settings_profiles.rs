@@ -2,14 +2,16 @@ use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
-use super::settings::{heading, hint, row};
+use super::settings::{hint, row};
 use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let m = app.session.execute("profiles.manager", &json!({})).unwrap_or_default();
-    super::settings::heading_help(ui, t, "Profiles", "profiles");
+    let camera: Vec<Value> = m.field("camera").as_array().cloned().unwrap_or_default();
+    let mut cards = super::settings_cards::Cards::begin(ui);
+    cards.card_help(ui, "Profiles", "profiles", |ui| {
     hint(
         ui,
         t,
@@ -18,7 +20,8 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if crate::dialog_frame::control_row(ui, |ui| text_button(ui, "profilesOpenManager", crate::i18n::tr("Profile Manager…"), false).clicked()) {
         let _ = app.run("dialog.profileManager", json!({}));
     }
-    heading(ui, t, "Camera bodies");
+    });
+    cards.card(ui, "Camera bodies", |ui| {
     hint(
         ui,
         t,
@@ -37,7 +40,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         row(ui, t, &label, |ui| {
             let shown = options.iter().find(|(id, _)| *id == current).map(|(_, n)| n.clone()).unwrap_or_else(|| current.clone());
             let mut chosen = current.clone();
-            let combo = crate::widgets::combo_box(format!("bodyProfile{i}")).width(240.0).selected_text(shown).show_ui(ui, |ui| {
+            let combo = crate::widgets::combo_box(format!("bodyProfile{i}")).width(super::settings::combo_w(ui, 240.0)).selected_text(shown).show_ui(ui, |ui| {
                 for (id, name) in &options {
                     ui.pick_value(&mut chosen, id.clone(), name);
                 }
@@ -53,9 +56,9 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    let camera: Vec<Value> = m.field("camera").as_array().cloned().unwrap_or_default();
+    });
     if !camera.is_empty() {
-        heading(ui, t, "Camera profiles");
+        cards.card(ui, "Camera profiles", |ui| {
         hint(
             ui,
             t,
@@ -78,7 +81,9 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             });
         }
+        });
     }
+    cards.end(ui);
 }
 
 fn options_for(camera: &str) -> Vec<(String, String)> {

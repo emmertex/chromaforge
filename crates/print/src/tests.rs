@@ -23,6 +23,119 @@ impl PhotoSource for Gradient {
     }
 }
 
+/// A photo source that records what size each photo was asked for.
+struct Recording(std::cell::RefCell<Vec<(String, usize)>>);
+impl PhotoSource for Recording {
+    fn image(&self, photo: &str, long: usize) -> Result<Rgba8, String> {
+        self.0.borrow_mut().push((photo.to_string(), long));
+        Gradient.image(photo, long)
+    }
+}
+
+/// A one-page print with one landscape cell (80 × 40 pt) holding the photo `x`, turned `rotate` quarters, Rotate to Fit
+/// as given and zoomed `zoom`.
+fn landscape_cell(rotate: u8, fit: bool, zoom: f32) -> lcc_layout::Document {
+    use lcc_layout::{Cell, CreationKind, Document, Page, PageLayout, Rect, Size};
+    let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 100.0, h: 100.0 }));
+    let mut cell = Cell::photo(Rect::new(10.0, 30.0, 80.0, 40.0));
+    if let Some(p) = cell.as_photo_mut() {
+        p.photo = Some("x".into());
+        p.rotate = rotate;
+        p.rotate_to_fit = fit;
+        p.zoom = zoom;
+    }
+    doc.pages.push(PageLayout { cells: vec![cell], guides: Vec::new() });
+    doc
+}
+
+/// The size, in points, the picture of the first photo is placed at in the PDF's content stream (the last `cm` before
+/// the first `Do`).
+fn pdf_placed_size(doc: &lcc_layout::Document) -> (f64, f64) {
+    let out = to_pdf(doc, &PrintSettings::default(), &Gradient, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+    let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+    let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+    let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+    let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+    let cm = ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap();
+    let num = |i: usize| f64::from(cm.operands[i].as_float().unwrap_or_else(|_| cm.operands[i].as_i64().unwrap() as f32));
+    (num(0).abs(), num(3).abs())
+}
+
+/// The size, in points, of the box the picture covers in the raster of the first page (the page is 72 ppi and white).
+fn raster_picture_size(doc: &lcc_layout::Document) -> (usize, usize) {
+    let opt = lcc_layout::render::RenderOptions { dpi: 72.0, ..Default::default() };
+    let img = lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Gradient, &ShapedText::new(), &opt).unwrap().image;
+    let mut b = (usize::MAX, usize::MAX, 0, 0);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.data[y * img.width + x] != [255, 255, 255, 255] {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+        }
+    }
+    (b.2 + 1 - b.0, b.3 + 1 - b.1)
+}
+
+/// Rotate to Fit gives the same picture in the raster and the PDF. With a quarter turn of its own a landscape picture
+/// in a landscape cell is portrait, so Rotate to Fit turns it once more and it is landscape again; judging it before
+/// its own turn (as the raster and the preview once did) left it portrait there and landscape in the PDF.
+#[test]
+fn rotate_to_fit_gives_the_raster_and_the_pdf_the_same_orientation() {
+    // (rotate, rotate_to_fit): landscape picture, landscape cell
+    for (rotate, fit, landscape) in [(0, false, true), (0, true, true), (1, false, false), (1, true, true), (3, true, true), (2, true, true)] {
+        let doc = landscape_cell(rotate, fit, 1.0);
+        let (pw, ph) = pdf_placed_size(&doc);
+        let (rw, rh) = raster_picture_size(&doc);
+        assert_eq!(pw > ph, landscape, "pdf: rotate {rotate} fit {fit}: {pw} x {ph}");
+        assert_eq!(rw > rh, landscape, "raster: rotate {rotate} fit {fit}: {rw} x {rh}");
+    }
+}
+
+/// A zoomed photo is asked for at the larger size by the PDF and by the raster alike.
+#[test]
+fn a_zoomed_photo_is_asked_for_alike_by_the_pdf_and_the_raster() {
+    for zoom in [1.0f32, 1.5, 2.0, 20.0] {
+        let doc = landscape_cell(0, false, zoom);
+        let pdf = Recording(Default::default());
+        to_pdf(&doc, &PrintSettings::default(), &pdf, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+        let raster = Recording(Default::default());
+        lcc_layout::render::render_page(&doc.page, &doc.pages[0], &raster, &ShapedText::new(), &Default::default()).unwrap();
+        let dpi = f64::from(PrintSettings::default().job.dpi);
+        let want = lcc_layout::render::cell_long_side(80.0, zoom, dpi / 72.0);
+        assert_eq!(pdf.0.into_inner(), [("x".to_string(), want)], "pdf, zoom {zoom}");
+        assert_eq!(raster.0.into_inner(), [("x".to_string(), lcc_layout::render::cell_long_side(80.0, zoom, 1.0))], "raster at 72 ppi, zoom {zoom}");
+    }
+}
+
+/// The PDF and the raster ask a photo source for the same size for each photo: one rule for what a cell needs, over
+/// several designs and resolutions (the zoom is tested on its own).
+#[test]
+fn the_pdf_and_the_raster_ask_for_the_same_photo_sizes() {
+    for name in ["Single Image", "Contact Sheet", "Picture Package"] {
+        for dpi in [72.0f32, 150.0, 300.0, 600.0] {
+            let mut s = template(name);
+            s.job.dpi = dpi;
+            let photos = ids(3);
+            let doc = s.build(&photos).unwrap();
+            let pdf = Recording(Default::default());
+            to_pdf(&doc, &s, &pdf, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+            let raster = Recording(Default::default());
+            for page in &doc.pages {
+                lcc_layout::render::render_page(
+                    &doc.page,
+                    page,
+                    &raster,
+                    &ShapedText::new(),
+                    &lcc_layout::render::RenderOptions { dpi, ..Default::default() },
+                )
+                .unwrap();
+            }
+            let (a, b) = (pdf.0.into_inner(), raster.0.into_inner());
+            assert!(!a.is_empty() && a == b, "{name} at {dpi} dpi: pdf {a:?} raster {b:?}");
+        }
+    }
+}
+
 fn template(name: &str) -> PrintSettings {
     builtin_templates().into_iter().find(|(n, _)| n == name).map(|(_, s)| s).unwrap_or_default()
 }
@@ -528,4 +641,64 @@ fn a_contact_sheet_prints_through_the_windows_spooler() {
     let e = crate::send::send_to_printer("No Such Printer 9c1", &doc, &s, &Gradient, &text, &send_opts(), &mut |_, _| true);
     assert!(matches!(e, Err(crate::PrintError::Ipp(_))), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A minimal grey (gamma 2.2) printer profile.
+fn grey_profile() -> Vec<u8> {
+    let d50: Vec<u8> = [0xf6d6u32, 0x1_0000, 0xd32d].iter().flat_map(|v| v.to_be_bytes()).collect();
+    let wtpt = [&b"XYZ \0\0\0\0"[..], &d50].concat();
+    let trc = [&b"curv\0\0\0\0"[..], &1u32.to_be_bytes(), &[0x02, 0x33, 0, 0]].concat();
+    let mut p = vec![0u8; 128];
+    p[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    p[12..24].copy_from_slice(b"prtrGRAYXYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p[68..80].copy_from_slice(&d50);
+    p.extend(2u32.to_be_bytes());
+    let mut at = 128 + 4 + 2 * 12;
+    for (tag, data) in [(b"wtpt", &wtpt), (b"kTRC", &trc)] {
+        p.extend_from_slice(tag);
+        p.extend(u32::try_from(at).unwrap().to_be_bytes());
+        p.extend(u32::try_from(data.len()).unwrap().to_be_bytes());
+        at += data.len();
+    }
+    p.extend(wtpt);
+    p.extend(trc);
+    let size = u32::try_from(p.len()).unwrap();
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
+}
+
+/// The component count in a baseline or progressive JPEG's frame header.
+fn jpeg_components(jpeg: &[u8]) -> u8 {
+    let at = jpeg.windows(2).position(|w| w == [0xff, 0xc0] || w == [0xff, 0xc2]).expect("a frame header");
+    jpeg[at + 9]
+}
+
+/// A grey printer profile has one channel: everything tagged with it must hold one channel too.
+#[test]
+fn a_grey_printer_profile_gives_one_channel_output() {
+    let profile = std::sync::Arc::new(grey_profile());
+    let job = crate::color::ColorJob::new(&crate::PrintColor::default(), Some(grey_profile())).expect("a grey profile is accepted");
+    assert!(job.profile.is_some());
+    let mut s = template("2×2 Cells");
+    let doc = s.build(&ids(1)).unwrap();
+    let out = crate::output::to_jpeg_icc(&doc, &s, &Gradient, &ShapedText::new(), Some(&profile), &mut |_, _| true).unwrap();
+    assert_eq!(jpeg_components(&out.files[0]), 1);
+    let origin = lcc_codecs::decode(&out.files[0], Default::default()).unwrap().space.origin;
+    assert!(matches!(origin, lcc_codecs::SpaceOrigin::IccMatrixTrc | lcc_codecs::SpaceOrigin::IccCms), "{origin:?}");
+    for bit16 in [false, true] {
+        s.job.color.bit16 = bit16;
+        let opt = PdfOptions { photo_profile: Some(profile.clone()), ..PdfOptions::default() };
+        let out = to_pdf(&doc, &s, &Deep, &ShapedText::new(), &opt, &mut |_, _| true).unwrap();
+        let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+        let images = image_streams(&pdf);
+        assert_eq!(images.len(), 1, "bit16 {bit16}");
+        let resolve = |o: &lopdf::Object| match o {
+            lopdf::Object::Reference(r) => pdf.get_object(*r).unwrap().clone(),
+            o => o.clone(),
+        };
+        let cs = resolve(images[0].get(b"ColorSpace").unwrap());
+        let icc = resolve(&cs.as_array().unwrap()[1]);
+        assert_eq!(icc.as_stream().unwrap().dict.get(b"N").unwrap().as_i64().unwrap(), 1, "bit16 {bit16}");
+    }
 }

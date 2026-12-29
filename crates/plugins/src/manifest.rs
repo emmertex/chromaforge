@@ -6,6 +6,10 @@ use serde_json::{Map, Value, json};
 use crate::about::About;
 use crate::permissions::Permissions;
 use crate::{Error, Result};
+pub use lcc_pluginkit::picture::{Header, MAX_PICTURE_BYTES};
+use lcc_pluginkit::picture::{dropped_pictures, svg_document};
+pub(crate) use lcc_pluginkit::text::valid_id;
+use lcc_pluginkit::text::{hidden_in_label, shows_cleanly};
 
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_COMMANDS: usize = 64;
@@ -42,10 +46,13 @@ pub const HOST_FEATURES: &[&str] = &[
     // `homepage`, `repository`, `changelog` and `license` in the manifest, shown on the About tab
     // (`plugin.list` → `about`)
     "about",
-    // `quickAction` on a command: a button in the quick settings bar that runs it
+    // `quickAction` on a command: a button that runs it (the host shows these nowhere for now)
     "quickActions",
+    // `dialogKeeps` on a command: how long its dialog's window keeps the size and place the user gives it
+    // (nothing to require: a host without it ignores the field)
+    "dialogKeeps",
     // `updateUrl` in the manifest: the feed the Plug-in Manager checks for newer versions
-    // (`plugin.checkUpdates`, `plugin.update`), and `requires` in a feed entry
+    // (the Installed tab's update row), and `requires` in a feed entry
     "updates",
     // publish services: `comments` on `publish` and the `publish.comments` hook; every publish
     // request carries the user's service (`account: {id, name, settings}`) and the published
@@ -208,41 +215,9 @@ pub struct Manifest {
     /// link"`): the install puts them in the plug-in's log.
     #[serde(skip)]
     pub dropped: Vec<String>,
-}
-
-/// The largest picture (`icon`, each `header` theme) a manifest may carry: a logo drawn as paths
-/// is a few kilobytes. The manifest as a whole stays within [`MAX_MANIFEST_BYTES`].
-pub const MAX_PICTURE_BYTES: usize = 24 * 1024;
-
-/// A plug-in's header picture (see [`Manifest::header`]): SVG documents for dark and light
-/// interface themes, at least one of them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    pub dark: Option<String>,
-    pub light: Option<String>,
-}
-
-/// `v` as an SVG document of at most [`MAX_PICTURE_BYTES`], or `None`.
-fn svg_document(v: Option<&serde_json::Value>) -> Option<String> {
-    let t = v?.as_str()?.trim();
-    (t.len() <= MAX_PICTURE_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
-}
-
-impl Header {
-    fn parse(v: &serde_json::Value) -> Option<Header> {
-        let h = match v {
-            serde_json::Value::String(_) => Header { dark: svg_document(Some(v)), light: None },
-            _ => Header { dark: svg_document(v.get("dark")), light: svg_document(v.get("light")) },
-        };
-        (h.dark.is_some() || h.light.is_some()).then_some(h)
-    }
-
-    /// The picture for a dark (`true`) or light interface theme, or the other one when the
-    /// plug-in gives only one.
-    pub fn for_theme(&self, dark: bool) -> &str {
-        let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
-        want.as_deref().or(other.as_deref()).unwrap_or_default()
-    }
+    /// What the plug-in's author should put right, though the host does without it: its log says so. Set by [`Manifest::parse`].
+    #[serde(skip)]
+    pub advice: Vec<String>,
 }
 
 /// An export destination ("Upload to my server").
@@ -291,6 +266,10 @@ pub struct CommandDecl {
     /// A dialog asked before the command runs; its values arrive as `args`.
     #[serde(default)]
     pub dialog: Vec<Field>,
+    /// How the dialog's window behaves (host feature `dialogKeeps`). `None`: none named, or one the host doesn't know;
+    /// the window is [`DialogKeeps::UntilQuit`] then.
+    #[serde(default, deserialize_with = "known_keeps", skip_serializing_if = "Option::is_none")]
+    pub dialog_keeps: Option<DialogKeeps>,
     /// Ask the plug-in first (`{"hook": "command.prepare"}`): it shows the dialog with options
     /// and defaults of its own, runs the command without it, or explains why it can't run.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -299,10 +278,27 @@ pub struct CommandDecl {
     /// progress reported through the `job.*` host calls, and continued with `{continue: state}`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub job: bool,
-    /// Also a button in the quick settings bar (host feature `quickActions`; an older host ignores
+    /// Also a button (the host shows these nowhere for now; host feature `quickActions`; an older host ignores
     /// it), drawn with the plug-in's icon and named by `label`; at most [`MAX_QUICK_ACTIONS`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub quick_action: bool,
+}
+
+/// How long a dialog's window keeps the size and the place the user gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DialogKeeps {
+    /// The host decides both; the window can't be resized.
+    Fixed,
+    /// Until the app quits.
+    UntilQuit,
+    /// Also after a restart.
+    AcrossRestarts,
+}
+
+/// A value the host doesn't know is dropped, never an error ([`keeps_advice`] says so).
+fn known_keeps<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<DialogKeeps>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// Which hooks the plug-in implements.
@@ -582,41 +578,33 @@ fn show_path(path: &[Step]) -> String {
     s
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// Plug-in manifest fields read leniently (a picture the host can't use is dropped, not an
 /// error): never reported as unknown.
-const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl"];
+const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl", "commands.*.dialogKeeps"];
 
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
-/// that is there but isn't an SVG document of at most [`MAX_PICTURE_BYTES`], so `parse` kept none of it.
-fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
-    let why = "not an SVG document of at most {} KiB";
-    let why = why.replace("{}", &(MAX_PICTURE_BYTES / 1024).to_string());
-    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
-        dropped.push(format!("icon: {why}"));
-    }
-    match raw.get("header") {
-        None | Some(Value::Null) => {}
-        Some(h @ Value::String(_)) => {
-            if svg_document(Some(h)).is_none() {
-                dropped.push(format!("header: {why}"));
-            }
-        }
-        Some(h) => {
-            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
-            if named.is_empty() {
-                dropped.push("header: neither `dark` nor `light` given".to_string());
-            }
-            for (k, v) in named {
-                if svg_document(Some(v)).is_none() {
-                    dropped.push(format!("header.{k}: {why}"));
-                }
-            }
+/// The commands of `raw` whose `dialogKeeps` isn't one the host knows, and those whose dialog names none: a line for each
+/// of the two that there is.
+fn keeps_advice(raw: &Value, commands: &[CommandDecl]) -> Vec<String> {
+    const NAMED: usize = 8;
+    let (mut odd, mut unnamed) = (Vec::new(), Vec::new());
+    let raw = raw.get("commands").and_then(Value::as_array).into_iter().flatten();
+    for (c, raw) in commands.iter().zip(raw).filter(|(c, _)| c.dialog_keeps.is_none()) {
+        match raw.get("dialogKeeps") {
+            Some(v) if !v.is_null() => odd.push(format!("{} ({})", c.id, short(&v.to_string()))),
+            _ if !c.dialog.is_empty() => unnamed.push(c.id.clone()),
+            _ => {}
         }
     }
+    [("commands with a `dialogKeeps` this version doesn't know", odd), ("commands whose dialog names no `dialogKeeps`", unnamed)]
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(what, ids)| {
+            let more = ids.len().saturating_sub(NAMED);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let ids = ids.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+            format!("{what}: {ids}{more}. It is \"fixed\", \"untilQuit\" or \"acrossRestarts\"; \"untilQuit\" is used")
+        })
+        .collect()
 }
 
 impl Manifest {
@@ -633,6 +621,7 @@ impl Manifest {
         m.header = raw.get("header").and_then(Header::parse);
         (m.about, m.dropped) = About::parse(&raw);
         dropped_pictures(&raw, &mut m.dropped);
+        m.advice = keeps_advice(&raw, &m.commands);
         m.update_url = crate::about::link_field(&raw, "updateUrl", &mut m.dropped);
         m.validate()?;
         m.unknown_fields = ignored_fields(&raw, LENIENT, |v| serde_json::from_value::<Manifest>(v.clone()).ok());
@@ -644,8 +633,8 @@ impl Manifest {
         if !valid_id(&self.id) {
             return bad(format!("id {:?} must be 1-64 characters of A-Z a-z 0-9 . _ -", self.id));
         }
-        if self.name.trim().is_empty() || self.name.len() > 128 {
-            return bad("name must be 1-128 bytes".into());
+        if !shows_cleanly(&self.name) || self.name.len() > 128 {
+            return bad("name must be 1-128 bytes of text with no control or invisible characters".into());
         }
         if self.requires.len() > MAX_REQUIRES {
             return bad(format!("at most {MAX_REQUIRES} names in requires"));
@@ -665,8 +654,8 @@ impl Manifest {
             if !valid_id(&c.id) || !seen.insert(c.id.as_str()) {
                 return bad(format!("command id {:?} is invalid or repeated", c.id));
             }
-            if c.label.trim().is_empty() || c.label.len() > 128 || c.menu.len() > 256 {
-                return bad(format!("command {:?}: label must be 1-128 bytes, menu at most 256", c.id));
+            if !shows_cleanly(&c.label) || c.label.len() > 128 || c.menu.len() > 256 || c.menu.chars().any(hidden_in_label) {
+                return bad(format!("command {:?}: label must be 1-128 bytes, menu at most 256, neither with invisible characters", c.id));
             }
             if c.dialog.len() > MAX_FIELDS {
                 return bad(format!("command {:?}: at most {MAX_FIELDS} dialog fields", c.id));
@@ -708,7 +697,7 @@ impl Manifest {
             return bad(format!("at most {MAX_QUICK_ACTIONS} commands with `quickAction`"));
         }
         if let Some(p) = &self.publish
-            && (!valid_id(&p.id) || p.name.trim().is_empty())
+            && (!valid_id(&p.id) || !shows_cleanly(&p.name))
         {
             return bad("publish service needs an id and a name".into());
         }
@@ -723,7 +712,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for d in &self.export_destinations {
-            if !valid_id(&d.id) || !seen.insert(d.id.as_str()) || d.name.trim().is_empty() || d.name.len() > 128 {
+            if !valid_id(&d.id) || !seen.insert(d.id.as_str()) || !shows_cleanly(&d.name) || d.name.len() > 128 {
                 return bad(format!("export destination {:?}: needs a unique id and a 1-128 byte name", d.id));
             }
             if d.dialog.len() > MAX_FIELDS {
@@ -748,7 +737,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for f in &self.metadata_fields {
-            if !seen.insert(f.key.as_str()) || f.label.trim().is_empty() {
+            if !seen.insert(f.key.as_str()) || !shows_cleanly(&f.label) {
                 return bad(format!("metadata field {:?}: needs a unique key and a label", f.key));
             }
             f.as_field().validate(false).map_err(|e| Error::Manifest(format!("metadata field: {e}")))?;
@@ -761,7 +750,7 @@ impl Manifest {
         }
         let mut seen = std::collections::BTreeSet::new();
         for f in &self.settings {
-            if !seen.insert(f.key.as_str()) || f.label.trim().is_empty() {
+            if !seen.insert(f.key.as_str()) || !shows_cleanly(&f.label) {
                 return bad(format!("setting {:?}: needs a unique key and a label", short(&f.key)));
             }
             f.validate(f.prepare).map_err(|e| Error::Manifest(format!("setting: {e}")))?;
@@ -815,7 +804,7 @@ impl Manifest {
 impl Field {
     /// `run_time`: the plug-in may give a choice's options at run time, so it may declare none.
     fn validate(&self, run_time: bool) -> std::result::Result<(), String> {
-        if !valid_id(&self.key) || self.label.len() > 128 {
+        if !valid_id(&self.key) || self.label.len() > 128 || self.label.chars().any(hidden_in_label) {
             return Err(format!("field {:?}: bad key or label", short(&self.key)));
         }
         match &self.kind {
@@ -1025,6 +1014,36 @@ mod tests {
         assert!(with(json!({"icon": huge})).icon.is_none());
     }
 
+    /// A name or label the user reads carries no character that draws nothing or reorders it, and draws something.
+    #[test]
+    fn names_and_labels_show_as_they_read() {
+        let manifest = |at: &str, text: &str| {
+            let t = |here: &str| if here == at { text } else { "Plain" };
+            json!({
+                "id": "a", "name": t("name"),
+                "requires": ["publishServices", "programRun"],
+                "commands": [{"id": "c", "label": t("command"), "menu": t("menu"), "dialog": [{"key": "d", "label": t("dialog"), "type": "bool"}]}],
+                "publish": {"id": "p", "name": t("publish")},
+                "exportDestinations": [{"id": "e", "name": t("destination")}],
+                "metadataFields": [{"key": "m", "label": t("field"), "type": "text"}],
+                "settings": [{"key": "s", "label": t("setting"), "type": "bool"}],
+                "permissions": {"programs": [{"id": "g", "name": t("program"), "linuxExe": "tool"}]}
+            })
+        };
+        let parse = |at: &str, text: &str| Manifest::parse(manifest(at, text).to_string().as_bytes());
+        for at in ["name", "command", "menu", "dialog", "publish", "destination", "field", "setting", "program"] {
+            for good in ["Plain", "نمی\u{200C}شود", "👩\u{200D}🚀"] {
+                parse(at, good).unwrap_or_else(|e| panic!("{at} {good:?}: {e}"));
+            }
+            for bad in ["exe\u{202E}txt", "a\u{200B}b", "a\u{2028}b", "a\u{E0041}"] {
+                assert!(parse(at, bad).is_err(), "{at} {bad:?}");
+            }
+        }
+        for at in ["name", "command", "publish", "destination", "field", "setting", "program"] {
+            assert!(parse(at, "\u{3164}").is_err(), "{at}: nothing to see");
+        }
+    }
+
     #[test]
     fn rejects_bad_manifests() {
         for bad in [
@@ -1065,6 +1084,43 @@ mod tests {
         }
     }
 
+    /// A command names how its dialog's window behaves; one the host doesn't know, or none, is never an error.
+    #[test]
+    fn a_dialog_names_how_its_window_behaves() {
+        let dialog = json!([{"key": "k", "label": "K", "type": "text"}]);
+        let with = |keeps: Option<Value>| {
+            let mut c = json!({"id": "go", "label": "Go", "dialog": dialog});
+            if let Some(k) = keeps {
+                c["dialogKeeps"] = k;
+            }
+            Manifest::parse(json!({"id": "a", "name": "A", "commands": [c]}).to_string().as_bytes()).unwrap()
+        };
+        for (name, keeps) in [("fixed", DialogKeeps::Fixed), ("untilQuit", DialogKeeps::UntilQuit), ("acrossRestarts", DialogKeeps::AcrossRestarts)] {
+            let m = with(Some(json!(name)));
+            assert_eq!(m.command("go").unwrap().dialog_keeps, Some(keeps));
+            assert!(m.advice.is_empty() && m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+            assert_eq!(serde_json::to_value(m.command("go").unwrap()).unwrap()["dialogKeeps"], name);
+        }
+        for none in [None, Some(Value::Null)] {
+            let m = with(none);
+            assert_eq!(m.command("go").unwrap().dialog_keeps, None);
+            assert!(m.advice.len() == 1 && m.advice[0].contains("go") && m.advice[0].contains("dialogKeeps"), "{:?}", m.advice);
+            assert!(m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+        }
+        for odd in [json!("Fixed"), json!(7), json!([[[]]]), json!({"fixed": true}), json!("x".repeat(5000))] {
+            let m = with(Some(odd));
+            assert_eq!(m.command("go").unwrap().dialog_keeps, None);
+            assert!(m.advice.len() == 1 && m.advice[0].contains("doesn't know: go (") && m.advice[0].len() < 400, "{:?}", m.advice);
+            assert!(m.dropped.is_empty() && m.unknown_fields.is_empty(), "{m:?}");
+        }
+        let many: Vec<Value> =
+            (0..MAX_COMMANDS).map(|i| json!({"id": format!("{i:0>64}"), "label": "C", "dialog": dialog, "dialogKeeps": "x".repeat(200)})).collect();
+        let m = Manifest::parse(json!({"id": "a", "name": "A", "commands": many}).to_string().as_bytes()).unwrap();
+        assert!(m.advice.len() == 1 && m.advice[0].len() < 2000 && m.advice[0].contains(" more"), "one line: {:?}", m.advice);
+        let plain = Manifest::parse(json!({"id": "a", "name": "A", "commands": [{"id": "go", "label": "Go"}]}).to_string().as_bytes()).unwrap();
+        assert!(plain.advice.is_empty(), "a command without a dialog has nothing to name: {:?}", plain.advice);
+    }
+
     /// A publish service with remote comments needs the `publishServices` host feature named.
     #[test]
     fn publish_comments_need_the_publish_services_feature() {
@@ -1093,7 +1149,7 @@ mod tests {
         assert!(!plain.publish.unwrap().batch, "runs are not told unless declared");
     }
 
-    /// A command may also be a quick settings bar button (`quickAction`), a few per plug-in; a
+    /// A command may also be a button (`quickAction`), a few per plug-in; a
     /// manifest without it reads as before, and serialises without it.
     #[test]
     fn quick_actions_are_flagged_commands_and_capped() {

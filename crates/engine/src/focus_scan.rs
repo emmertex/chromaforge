@@ -49,9 +49,9 @@ const PAUSE_POLL: Duration = Duration::from_millis(50);
 /// Results taken in per pump (the rest wait for the next frame).
 const MAX_DRAIN: usize = 5000;
 
-/// The file extensions read (Sony ARWs and JPEGs, Canon CR3s and CR2s; HEIF carries no maker note
+/// The file extensions read (Sony ARWs, Canon CR3s and CR2s, Nikon NEFs, and JPEGs; HEIF carries no maker note
 /// this decoder reads).
-const EXTENSIONS: [&str; 5] = ["arw", "jpg", "jpeg", "cr3", "cr2"];
+const EXTENSIONS: [&str; 6] = ["arw", "jpg", "jpeg", "cr3", "cr2", "nef"];
 
 /// How hard the worker may work, from what the user is doing (`focus.pump`'s `pace`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,31 @@ impl Default for FocusScan {
 
 /// Follow the session's library: another one (or none) drops a running job (its results belong to the old library and
 /// are read again there next time) and loads that library's record.
+/// Write what the focus scan has recorded since the last save (a copy of the library takes the file as it is on disk).
+pub(crate) fn save_record(s: &mut Session) {
+    if let Err(e) = s.focus_scan.record.save() {
+        log::warn!("could not save the list of photos read for focus points: {e}");
+    }
+}
+
+/// Save the record, then let go of it: the library's files are about to be replaced, and nothing held from before may be
+/// written over what comes in.
+pub(crate) fn let_go(s: &mut Session) {
+    save_record(s);
+    s.focus_scan.job = None;
+    s.focus_scan.record.forget();
+    s.focus_scan.library = None;
+}
+
+/// The focus scan's record holding `ids`, as a scan that has read them would, not yet saved.
+#[cfg(test)]
+pub(crate) fn record_for_test(s: &mut Session, ids: &[u64]) {
+    follow_library(s);
+    for id in ids {
+        s.focus_scan.record.insert(*id);
+    }
+}
+
 fn follow_library(s: &mut Session) {
     if s.focus_scan.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
         return;
@@ -181,7 +206,8 @@ fn follow_library(s: &mut Session) {
 }
 
 /// The photos to read: in the library, no focus point yet, from a body whose focus data is decoded, a raw or JPEG file;
-/// with `ids`, those of them; without, every one not already looked at. In path order (neighbours on disk together).
+/// with `ids`, those of them; without, every one not already looked at, but for those whose original was never read (an
+/// import from Lightroom names their cameras): that read brings the focus point too. In path order (neighbours on disk together).
 fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     let wanted = |ph: &lcc_catalog::Photo| -> Option<(PhotoId, String)> {
         if !ph.in_library() || ph.meta.focus.is_some() || !lcc_meta::focus::camera_supported(&ph.meta.camera) {
@@ -193,7 +219,12 @@ fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     };
     let mut out: Vec<(PhotoId, String)> = match ids {
         Some(ids) => ids.iter().filter_map(|id| s.catalog.photo(*id)).filter_map(|ph| wanted(ph)).collect(),
-        None => s.catalog.photos().filter(|ph| !s.focus_scan.record.contains(ph.id.0)).filter_map(|ph| wanted(ph)).collect(),
+        None => s
+            .catalog
+            .photos()
+            .filter(|ph| !crate::cmd::read_originals::never_read(ph) && !s.focus_scan.record.contains(ph.id.0))
+            .filter_map(|ph| wanted(ph))
+            .collect(),
     };
     out.sort_by(|a, b| a.1.cmp(&b.1));
     out.dedup_by_key(|c| c.0);

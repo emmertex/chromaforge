@@ -41,6 +41,7 @@
  },
  {
   "name": "lib-loupe",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -75,6 +76,7 @@
  },
  {
   "name": "lib-compare",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -110,6 +112,7 @@
  },
  {
   "name": "lib-survey",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -147,6 +150,7 @@
  },
  {
   "name": "lib-keywords",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -191,6 +195,7 @@
  },
  {
   "name": "lib-info",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -262,6 +267,7 @@
  },
  {
   "name": "lib-stack",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -304,6 +310,7 @@
  },
  {
   "name": "lib-smart",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -327,6 +334,7 @@
  },
  {
   "name": "capture-one-import-result",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "ui.key",
@@ -388,6 +396,7 @@
  },
  {
   "name": "quality-scanner",
+  "base": "lib-grid",
   "steps": [
    {
     "method": "engine.execute",

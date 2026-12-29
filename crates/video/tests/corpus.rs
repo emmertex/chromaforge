@@ -2,7 +2,7 @@
 //! fields per container and codec, decoded frames checked against the clip's own neighbours and
 //! against the same scene decoded by the other codecs (the Big Buck Bunny excerpts are one source
 //! encoded four ways), AVCHD 1080i reported as interlaced, and truncations that never panic.
-//! Every test skips when its clip is absent.
+//! Every test skips when there is no `corpus/video`; a corpus folder that lacks one of the clips fails.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::PathBuf;
@@ -10,10 +10,19 @@ use std::path::PathBuf;
 use lcc_raster::Rgb32f;
 use lcc_video::{FrameReader, poster, probe};
 
+mod common;
+use common::clean;
+
+/// The corpus clip `name`: None (skipped) when there is no `corpus/video` at all. A corpus folder
+/// that lacks a clip is a partial download and fails: the test would otherwise pass having
+/// checked part of what it names.
 fn clip(name: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/video").join(name);
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/video");
+    let p = dir.join(name);
     if p.exists() {
         Some(p)
+    } else if dir.is_dir() {
+        panic!("{} is missing from {}: partial download, run `cargo xtask corpus --download`", name, dir.display());
     } else {
         lcc_testkit::skip!(Corpus, "{} not present (cargo xtask corpus --download)", p.display());
         None
@@ -141,12 +150,12 @@ fn corpus_truncations_never_panic() {
         for frac in [0.001, 0.01, 0.1, 0.37, 0.93] {
             let n = (bytes.len() as f64 * frac) as usize;
             std::fs::write(&out, &bytes[..n]).expect("write");
-            let _ = probe(&out);
-            if let Ok(mut r) = FrameReader::open(&out) {
-                let _ = r.frame_at(0.0, Some(64));
+            clean("probe", probe(&out));
+            if let Some(mut r) = clean("open", FrameReader::open(&out)) {
+                clean("first frame", r.frame_at(0.0, Some(64)));
                 // the last frame the prefix holds (decoding the clip's tail is the corrupt case)
                 if let Some(&t) = r.frame_times().last() {
-                    let _ = r.frame_at(t, Some(64));
+                    clean("last frame", r.frame_at(t, Some(64)));
                 }
             }
         }
@@ -157,10 +166,10 @@ fn corpus_truncations_never_panic() {
             *x = (k as u8).wrapping_mul(151);
         }
         std::fs::write(&out, &b).expect("write");
-        if let Ok(mut r) = FrameReader::open(&out) {
+        if let Some(mut r) = clean("open corrupted", FrameReader::open(&out)) {
             let d = r.info().duration;
             for t in [d * 0.5, d * 0.55] {
-                let _ = r.frame_at(t, Some(64));
+                clean("corrupted frame", r.frame_at(t, Some(64)));
             }
         }
         let _ = std::fs::remove_file(&out);

@@ -50,6 +50,7 @@ mod jxl;
 pub mod kelvin_builtin;
 pub mod kelvin_presets;
 pub mod lens_metadata;
+pub mod linear_source;
 pub mod ljpeg;
 pub(crate) mod llvc;
 pub mod merge_provenance;
@@ -79,7 +80,7 @@ mod vendor;
 mod wb_estimate;
 
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_dng_anonymous, write_rendered_dng, write_rendered_dng_with};
 pub use lcc_color::Mat3;
 pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;
@@ -92,6 +93,7 @@ pub use preview::{
 };
 pub use semantic::{SemanticMask, semantic_masks};
 pub use sensor_window::{SensorWindow, WindowRead, read_sensor_window, sensor_window};
+pub use vendor::corrects_in_camera as nikon_corrects_lens;
 
 /// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
 /// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the
@@ -482,6 +484,16 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
 
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
+}
+
+/// [`decode`] as processes V1 to V14 read a file: a Sony "12-bit uncompressed" ARW takes its black and white levels
+/// from its brightest sample (upstream #3429 reads them from the word layout, process V17), so a photo edited under
+/// those processes keeps its pixels. Every other file decodes as [`decode`] does.
+pub fn decode_v8_levels(bytes: &[u8]) -> Result<RawImage> {
+    match probe(bytes).ok_or(RawError::NotRaw)? {
+        RawFormat::Arw => vendor::arw::decode_levels(bytes, Mode::Full, true),
+        _ => decode(bytes),
+    }
 }
 
 /// [`decode`] with the samples exactly as stored: a DNG (or CFA TIFF) is not given the saturation lift that [`decode`] applies
@@ -1038,6 +1050,36 @@ pub struct Normalized {
     pub cfa: Option<Cfa>,
 }
 
+/// The linear RGB samples a raw stores ([`RawImage::linear_view`]).
+pub struct LinearView<'a> {
+    raw: &'a RawImage,
+    /// Of the view in the full data.
+    origin: (usize, usize),
+    pub width: usize,
+    pub height: usize,
+    norms: [SiteNorm; 3],
+}
+
+impl LinearView<'_> {
+    /// Camera RGB at `(x, y)`, black 0, white 1; 0 outside the view.
+    pub fn at(&self, x: usize, y: usize) -> [f32; 3] {
+        if x >= self.width || y >= self.height {
+            return [0.0; 3];
+        }
+        let i = ((self.origin.1 + y) * self.raw.width + self.origin.0 + x) * 3;
+        let mut p = [0.0; 3];
+        for (s, (v, norm)) in p.iter_mut().zip(self.norms).enumerate() {
+            *v = norm.apply(self.raw.data.get(i + s));
+        }
+        p
+    }
+
+    /// What a stored 0 reads as in each channel, the lowest a sample can be: an empty part of a merge's canvas.
+    pub fn floor(&self) -> [f32; 3] {
+        self.norms.map(|n| n.apply(0.0))
+    }
+}
+
 /// `color` as the file's headers state it: without the white extension a full decode adds
 /// ([`RawImage::extend_white_to_saturation`] needs the samples, which a header probe doesn't read), so a decode's
 /// [`RawInfo`] is its [`probe_info`]. Exact for CR3, whose decoder starts the baseline exposure at 0.
@@ -1047,7 +1089,25 @@ fn stated_color(mut color: ColorData) -> ColorData {
     color
 }
 
+/// The colour tags of a DNG that holds linear (demosaiced) RGB: three samples per pixel, no mosaic.
+fn linear_dng_color<'a>(format: RawFormat, cfa: Option<&Cfa>, cpp: usize, color: &'a ColorData) -> Option<&'a ColorData> {
+    (format == RawFormat::Dng && cfa.is_none() && cpp == 3).then_some(color)
+}
+
+impl RawInfo {
+    /// [`RawImage::linear_dng_color`] of the file this describes.
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+}
+
 impl RawImage {
+    /// The colour tags when this is a DNG of linear (demosaiced) RGB: three samples per pixel without a mosaic. `None`
+    /// for any other file, the app's own pixel-shift merge included (it is read as the camera's raw).
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+
     /// The description without the samples (what [`probe_info`] returns for the same file).
     pub fn info(&self) -> RawInfo {
         RawInfo {
@@ -1190,6 +1250,40 @@ impl RawImage {
         let cfa = self.cfa.as_ref().map(|c| c.shifted(a.x, a.y));
         opcodes::apply_list(&self.opcodes.list2, &mut out, a.width, a.height, cpp, cfa.as_ref(), 1.0);
         Ok(Normalized { width: a.width, height: a.height, cpp, data: out, cfa })
+    }
+
+    /// [`Self::normalized`]'s sample at `(x, y)` of the active area (its size: `active_area`), read straight from the
+    /// samples as needed, for a reader that must not hold a float copy of the whole mosaic (the colour NR's noise
+    /// measurement during a decode). Only for one sample per pixel and no opcode list on the raw or normalised values
+    /// (those need the whole copy); `None` then, and for a raw [`Self::validate`] refuses. A position outside the active
+    /// area reads 0.
+    pub fn normalized_sampler(&self) -> Option<impl Fn(usize, usize) -> f32 + Sync + '_> {
+        if self.cpp != 1 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() || self.validate().is_err() {
+            return None;
+        }
+        let (w, a, white) = (self.width, self.active_area, self.white_at(0));
+        Some(move |x: usize, y: usize| {
+            if x >= a.width || y >= a.height {
+                return 0.0;
+            }
+            // (the same per-site rule as `normalized`)
+            SiteNorm::new(white, self.black.at(x, y, 0, 1)).apply(self.data.get((a.y + y) * w + a.x + x))
+        })
+    }
+
+    /// The stored samples of a raw of linear RGB (three samples per pixel, no mosaic) as the camera RGB [`Self::develop`]
+    /// makes of them before `OpcodeList3`: no lens correction, no reduced size, whatever size the picture is developed
+    /// at. The part the default crop keeps. `None` for any other raw, one with an opcode list on its raw or normalised
+    /// values or a black level that varies over the picture, and one [`Self::validate`] refuses.
+    pub fn linear_view(&self) -> Option<LinearView<'_>> {
+        let varies = !self.black.delta_h.is_empty() || !self.black.delta_v.is_empty() || self.black.repeat_rows > 1 || self.black.repeat_cols > 1;
+        if self.cpp != 3 || self.cfa.is_some() || varies || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() {
+            return None;
+        }
+        self.validate().ok()?;
+        let (a, crop) = (self.active_area, self.develop_crop(self.active_area.width, self.active_area.height));
+        let norms: [SiteNorm; 3] = std::array::from_fn(|s| SiteNorm::new(self.white_at(s), self.black.at(0, 0, s, 3)));
+        Some(LinearView { raw: self, origin: (a.x + crop.x, a.y + crop.y), width: crop.width, height: crop.height, norms })
     }
 
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
@@ -1778,6 +1872,46 @@ mod tests {
         assert!(matches!(raw(1, levels(2, 2, 3)).validate(), Err(RawError::Corrupt(_))));
         // and the header probe's check says the same
         assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
+    }
+
+    /// `normalized_sampler` reads every sample as `normalized` writes it (per-site black, an active area inside the
+    /// image), and refuses what needs the whole copy.
+    #[test]
+    fn the_sampler_reads_what_normalized_writes() {
+        let (w, h) = (10usize, 8usize);
+        let data: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4000) as u16).collect();
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(data),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] },
+            white: vec![4000.0],
+            active_area: Rect::new(1, 2, 8, 5),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        let n = raw.normalized().unwrap();
+        let at = raw.normalized_sampler().unwrap();
+        for y in 0..n.height {
+            for x in 0..n.width {
+                assert_eq!(at(x, y).to_bits(), n.data[y * n.width + x].to_bits(), "({x}, {y})");
+            }
+        }
+        assert_eq!(at(n.width, 0), 0.0);
+        drop(at);
+        let three = RawImage { cpp: 3, cfa: None, data: RawData::U16(vec![0; 3 * w * h]), black: BlackLevel::default(), ..raw };
+        assert!(three.normalized_sampler().is_none());
     }
 
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly

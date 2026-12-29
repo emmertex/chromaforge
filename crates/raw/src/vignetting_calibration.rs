@@ -70,10 +70,10 @@ pub struct VignettingCalibrationSource {
 }
 
 impl VignettingCalibrationSource {
-    /// From a shot's metadata; the lens is its model name, else its specification (`24-70mm f/4`).
+    /// From a shot's metadata; the lens is named as the library names it ([`lcc_meta::Metadata::lens_name`]).
     pub fn from_metadata(m: &lcc_meta::Metadata, sha1: Option<String>) -> VignettingCalibrationSource {
         let text = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let lens = text(&m.lens_model).or_else(|| m.lens_spec.map(spec_name));
+        let lens = m.lens_name().filter(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
         let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
         VignettingCalibrationSource {
             make: text(&m.make),
@@ -85,12 +85,6 @@ impl VignettingCalibrationSource {
             sha1,
         }
     }
-}
-
-fn spec_name([f0, f1, a0, a1]: [f64; 4]) -> String {
-    let focal = if f0 == f1 { format!("{f0}mm") } else { format!("{f0}-{f1}mm") };
-    let aperture = if a0 == a1 { format!("f/{a0}") } else { format!("f/{a0}-{a1}") };
-    format!("{focal} {aperture}")
 }
 
 /// A measured flat field: `grid[0] × grid[1]` cells over the sensor's active area, row-major, each the gain (≥ 1)

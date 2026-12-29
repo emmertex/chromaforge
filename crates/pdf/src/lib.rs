@@ -246,12 +246,25 @@ pub struct Page {
     ops: Vec<Op>,
     faces: Vec<(FaceKey, lcc_text::FontData, bool)>,
     chars: Vec<(FaceKey, String)>,
+    /// What each glyph drawn stands for, from the layouts' clusters: (face, glyph, its text).
+    unicode: Vec<(FaceKey, u16, String)>,
 }
 
 impl Page {
     /// A blank page of `width` x `height` points.
     pub fn new(width: f64, height: f64) -> Self {
-        Self { width, height, bleed: None, trim: None, crop: None, art: None, ops: Vec::new(), faces: Vec::new(), chars: Vec::new() }
+        Self {
+            width,
+            height,
+            bleed: None,
+            trim: None,
+            crop: None,
+            art: None,
+            ops: Vec::new(),
+            faces: Vec::new(),
+            chars: Vec::new(),
+            unicode: Vec::new(),
+        }
     }
 
     /// Draws `image` scaled into `rect`.
@@ -355,6 +368,11 @@ impl Page {
                 Path::new().move_to(pts[0].0, pts[0].1).line_to(pts[1].0, pts[1].1).line_to(pts[2].0, pts[2].1).line_to(pts[3].0, pts[3].1).close();
             self.fill_alpha(path, Paint::Rgb(st.color.r, st.color.g, st.color.b), st.color.alpha);
         }
+        for (g, said) in layout.glyphs.iter().zip(glyph_texts(layout, text)) {
+            if let (Some(said), Some(face), Ok(gid)) = (said, layout.faces.get(g.face as usize), u16::try_from(g.id)) {
+                self.unicode.push((FaceKey { blob: face.font.data.id(), index: face.font.index }, gid, said.to_string()));
+            }
+        }
         for f in layout.faces.iter().map(|f| FaceKey { blob: f.font.data.id(), index: f.font.index }) {
             if !self.chars.iter().any(|c| c.0 == f) {
                 self.chars.push((f, text.to_string()));
@@ -363,6 +381,52 @@ impl Page {
             }
         }
     }
+}
+
+/// The text each glyph of `layout` stands for, read from its clusters (`text` is the string that was laid out): the
+/// first glyph of a cluster is the cluster's text (a ligature is the letters it replaces, whatever the font's
+/// character map says), the other glyphs of that cluster nothing. A glyph is given to the cluster on its line whose
+/// start is the last one at or before it. Layouts without clusters, and vertical ones, say nothing about any glyph.
+fn glyph_texts<'t>(layout: &lcc_text::TextLayout, text: &'t str) -> Vec<Option<&'t str>> {
+    /// A glyph may sit this far (pixels) before the start of the cluster it belongs to.
+    const SLACK: f32 = 1.0;
+    let mut out = vec![None; layout.glyphs.len()];
+    if layout.vertical || layout.clusters.is_empty() {
+        return out;
+    }
+    // each line's clusters by where they start
+    let mut by_line: Vec<Vec<(f32, usize)>> = vec![Vec::new(); layout.lines.len()];
+    for (i, c) in layout.clusters.iter().enumerate() {
+        if let Some(line) = by_line.get_mut(c.line) {
+            line.push((c.x, i));
+        }
+    }
+    for line in &mut by_line {
+        line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut claimed = vec![false; layout.clusters.len()];
+    for (slot, g) in out.iter_mut().zip(&layout.glyphs) {
+        // the line whose baseline the glyph sits on
+        let Some((line, _)) = layout
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| by_line.get(*i).is_some_and(|l| !l.is_empty()))
+            .min_by(|a, b| (a.1.baseline - g.y).abs().total_cmp(&(b.1.baseline - g.y).abs()))
+        else {
+            continue;
+        };
+        let Some(starts) = by_line.get(line) else { continue };
+        let at = starts.partition_point(|(x, _)| *x <= g.x + SLACK);
+        let Some(&(_, cluster)) = at.checked_sub(1).and_then(|i| starts.get(i)).or_else(|| starts.first()) else { continue };
+        if let Some(taken) = claimed.get_mut(cluster)
+            && !*taken
+        {
+            *taken = true;
+            *slot = layout.clusters.get(cluster).and_then(|c| text.get(c.range.clone())).filter(|t| !t.trim().is_empty());
+        }
+    }
+    out
 }
 
 /// An opacity as a byte (NaN and infinities count as opaque).
@@ -548,6 +612,7 @@ impl Writer {
                     font: font.clone(),
                     glyphs: Default::default(),
                     chars: Default::default(),
+                    said: Default::default(),
                     outlines_only: false,
                 });
                 u.outlines_only |= *variable;
@@ -555,6 +620,11 @@ impl Writer {
             for (key, text) in &p.chars {
                 if let Some(u) = uses.get_mut(key) {
                     u.chars.extend(text.chars());
+                }
+            }
+            for (key, gid, said) in &p.unicode {
+                if let Some(u) = uses.get_mut(key) {
+                    u.said.entry(*gid).or_insert_with(|| said.clone());
                 }
             }
             for op in &p.ops {
@@ -776,8 +846,8 @@ impl Writer {
         s.finish();
         let mut cmap =
             pdf_writer::types::UnicodeCmap::<u16>::new(Name(b"Custom"), SystemInfo { registry: Str(b"Adobe"), ordering: Str(b"UCS"), supplement: 0 });
-        for (cid, ch) in &e.to_unicode {
-            cmap.pair(*cid, *ch);
+        for (cid, said) in &e.to_unicode {
+            cmap.pair_with_multiple(*cid, said.chars());
         }
         let cmap = cmap.finish();
         pdf.cmap(cmap_id, cmap.as_slice());

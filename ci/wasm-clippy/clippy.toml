@@ -1,0 +1,9 @@
+# Used only by `cargo xtask wasm`, which lints the web build's crates for wasm32 with this file in place of the
+# root clippy.toml. The std clocks compile for wasm32 and then panic in the browser (web_time re-exports std on
+# native, so this can't go in the root file: it would flag every web_time clock there).
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "panics on wasm32: use web_time::Instant" },
+    { path = "std::time::Instant::elapsed", reason = "reads the std clock, which panics on wasm32: use web_time::Instant" },
+    { path = "std::time::SystemTime::now", reason = "panics on wasm32: use web_time::SystemTime, or lcc_watch::system_now for a std SystemTime" },
+    { path = "std::time::SystemTime::elapsed", reason = "reads the std clock, which panics on wasm32: use lcc_watch::system_now" },
+]

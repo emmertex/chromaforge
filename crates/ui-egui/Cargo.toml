@@ -27,6 +27,8 @@ lcc-geo = { workspace = true }
 web-time = { workspace = true }
 lcc-engine = { workspace = true }
 lcc-layout = { workspace = true }
+# release notes as the app shows them (What's New, Check for Updates)
+lcc-notes = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-print = { workspace = true }
 lcc-preview = { workspace = true }
@@ -51,7 +53,10 @@ lcc-sync = { workspace = true }
 resvg = { workspace = true }
 
 [dev-dependencies]
+lcc-catalog = { workspace = true, features = ["test-support"] }
 image = { workspace = true }
+# the synthetic Lightroom catalogs of the import tests
+miniz_oxide = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
 # the pixel-shift tests write frame headers
@@ -69,8 +74,8 @@ lcc-faces = { workspace = true }
 lcc-merge = { workspace = true }
 # the update tests offer a release the way a check would (native only, like the updater itself)
 lcc-updater = { workspace = true }
-filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
-filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-h264enc = { workspace = true }
+filmcraft-isobmff = { workspace = true }
 wat = "1.228" # G19: a slow export-hook plug-in for the worker test
 # the Plug-in Manager test lists a module that didn't load
 lcc-plugins = { workspace = true }
@@ -80,6 +85,6 @@ base64 = { workspace = true }
 
 [build-dependencies]
 lcc-brand = { workspace = true }
-# What's New: joins docs/whats-new/ and docs/whats-new.md into $OUT_DIR/whats-new.md
+# What's New: joins the release notes in docs/changelog/ into $OUT_DIR/whats-new.md
 lcc-notes = { workspace = true }
 serde_json = { workspace = true }

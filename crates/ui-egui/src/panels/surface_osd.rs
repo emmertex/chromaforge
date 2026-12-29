@@ -20,7 +20,7 @@ use egui::{Align2, Color32, Rect, pos2, vec2};
 use lcc_catalog::Flag;
 use lcc_engine::change_report::{ChangeKind, ChangeReport};
 use lcc_surface as ls;
-use ls::runtime::Shown;
+use ls::runtime::{Notice, Shown};
 use ls::settings::{OsdMode, OsdPosition};
 use serde_json::{Value, json};
 
@@ -48,8 +48,13 @@ pub struct Readout {
     pub bar: Option<f64>,
     /// The icon (the control-surface pack's), when it has one.
     pub icon: Option<&'static str>,
+    /// A rating (0…5), drawn as a row of five stars where the icon goes: the pack's rating icons
+    /// are laid out for a square key (four stars in a 2×2 grid), not for a line of text.
+    pub stars: Option<u8>,
     /// How many photos it changed, when more than one ("on 56 photos").
     pub caption: String,
+    /// Where a fader waiting to take over the value is (0…1), drawn as a mark on the bar.
+    pub pickup: Option<f64>,
 }
 
 /// A change report shown in the window, and when it came (app clock, s).
@@ -67,7 +72,7 @@ pub fn surface_content(app: &LccApp) -> Option<(Readout, f64)> {
     let now_ms = app.surface.now() * 1000.0;
     let (shown, at) = app.surface.runtime.shown(now_ms)?;
     let r = match shown {
-        Shown::Value { target } => {
+        Shown::Value { target } | Shown::Pickup { target, .. } => {
             let spec = ls::targets::target_spec(target)?;
             let v = crate::surface::value(app, target);
             let title = tr(spec.label).to_string();
@@ -78,34 +83,35 @@ pub fn surface_content(app: &LccApp) -> Option<(Readout, f64)> {
                 _ => title,
             };
             let icon = ls::icons::icon_for(&ls::Binding::value(target));
-            Readout { title, value: v.map(|v| spec.format(v)).unwrap_or_default(), bar: v.map(|v| spec.position(v)), icon, caption: String::new() }
-        }
-        // a command without a short label of its own names itself by id: show its registry label
-        Shown::Command { label, icon, .. } => {
-            let text = if !label.contains(' ') && label.contains('.') {
-                crate::surface::registry_label(app, label).unwrap_or_else(|| label.clone())
-            } else {
-                tr(label).to_string()
+            // a fader away from the value: a mark where it is, and how to take over
+            let (pickup, caption) = match shown {
+                Shown::Pickup { at, .. } => (Some(*at), tr("Move to the value to take over").to_string()),
+                _ => (None, String::new()),
             };
-            Readout { title: text, icon: *icon, ..Default::default() }
+            Readout {
+                title,
+                value: v.map(|v| spec.format(v)).unwrap_or_default(),
+                bar: v.map(|v| spec.position(v)),
+                icon,
+                caption,
+                pickup,
+                stars: None,
+            }
         }
-        Shown::Notice { text } => Readout { title: notice_text(text), ..Default::default() },
+        Shown::Command { binding, icon, .. } => Readout { title: crate::surface::binding_label(app, binding), icon: *icon, ..Default::default() },
+        Shown::Notice(notice) => Readout { title: notice_text(app, notice), ..Default::default() },
     };
     Some((r, at / 1000.0))
 }
 
-/// Notices come in English from the engine ("Dial: Exposure", "Apply to all selected: On"):
-/// translate their parts.
-fn notice_text(text: &str) -> String {
-    match text.split_once(": ") {
-        Some((head, tail)) => {
-            let tail = match tail {
-                "On" | "Off" | "page" => tr(tail).to_string(),
-                t => ls::targets::all_targets().into_iter().find(|s| s.label == t).map_or_else(|| t.to_string(), |s| tr(s.label).to_string()),
-            };
-            format!("{}: {tail}", tr(head))
-        }
-        None => tr(text).to_string(),
+/// A surface notice in the app's language.
+fn notice_text(app: &LccApp, notice: &Notice) -> String {
+    let state = |head: &str, on: bool| format!("{}: {}", tr(head), tr(if on { "On" } else { "Off" }));
+    match notice {
+        Notice::Name(name) => tr(name).to_string(),
+        Notice::HoldKey(b) => tr_format!("Hold the key: {name}", name = crate::surface::binding_label(app, b)),
+        Notice::ApplyToSelected(on) => state("Apply to all selected", *on),
+        Notice::FollowContext(on) => state("Pages follow the app", *on),
     }
 }
 
@@ -143,6 +149,8 @@ pub fn describe(app: &LccApp, r: &ChangeReport) -> Readout {
             bar: v.map(|v| spec.position(v)),
             icon: ls::icons::icon_for(&ls::Binding::value(control)),
             caption,
+            pickup: None,
+            stars: None,
         };
     }
     match r.command.as_str() {
@@ -175,7 +183,7 @@ pub fn describe(app: &LccApp, r: &ChangeReport) -> Readout {
                 1 => tr("1 star").to_string(),
                 n => tr_format!("{n} stars", n = n),
             },
-            icon: command_icon("photo.rate", json!({"rating": n})),
+            stars: Some(n),
             caption,
             ..Default::default()
         },
@@ -336,6 +344,11 @@ pub fn pill_size(area: Rect, osd: &ls::settings::OsdSettings, r: &Readout) -> eg
 }
 
 /// Draw `r` in `rect` (where the stack puts it) with the overlay settings `osd` (`fade` 0…1).
+/// A rating's stars in the pill: how many, how big and how far apart (points, before the size setting).
+const STARS: u8 = 5;
+const STAR_SIDE: f32 = 18.0;
+const STAR_STEP: f32 = 22.0;
+
 pub fn paint(ctx: &egui::Context, rect: Rect, osd: &ls::settings::OsdSettings, r: &Readout, fade: f32) {
     let s = osd.size.clamp(0.5, 2.0) as f32;
     let height = rect.height();
@@ -350,10 +363,20 @@ pub fn paint(ctx: &egui::Context, rect: Rect, osd: &ls::settings::OsdSettings, r
     let title_c = Color32::from_rgb(220, 220, 220).gamma_multiply(fade);
     let value_c = Color32::WHITE.gamma_multiply(fade);
     let main = Rect::from_min_size(rect.min, vec2(rect.width(), HEIGHT * s));
-    // the icon (the same one the surface's key shows) at the left of the pill
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 40.0 * s, main.center().y), vec2(40.0 * s, 40.0 * s));
-    let has_icon = r.icon.is_some_and(|name| crate::surface_icons::paint_with(ctx, &painter, name, icon_rect, Color32::WHITE.gamma_multiply(fade)));
-    let left = if has_icon { rect.left() + 70.0 * s } else { rect.left() + 30.0 * s };
+    // at the left of the pill: a rating's five stars, else the icon (the same one the surface's key shows)
+    let (has_icon, left) = if let Some(n) = r.stars {
+        let (side, step) = (STAR_SIDE * s, STAR_STEP * s);
+        for i in 0..STARS {
+            let star = Rect::from_min_size(pos2(rect.left() + 24.0 * s + f32::from(i) * step, main.center().y - side / 2.0), vec2(side, side));
+            let lit = i < n.min(STARS);
+            crate::rating::paint_star(&painter, star, lit, if lit { t.star } else { Color32::from_white_alpha(110) }.gamma_multiply(fade));
+        }
+        (true, rect.left() + 24.0 * s + f32::from(STARS) * step + 14.0 * s)
+    } else {
+        let icon_rect = Rect::from_center_size(pos2(rect.left() + 40.0 * s, main.center().y), vec2(40.0 * s, 40.0 * s));
+        let has = r.icon.is_some_and(|name| crate::surface_icons::paint_with(ctx, &painter, name, icon_rect, Color32::WHITE.gamma_multiply(fade)));
+        (has, if has { rect.left() + 70.0 * s } else { rect.left() + 30.0 * s })
+    };
     let right = rect.right() - 30.0 * s;
     if !r.caption.is_empty() {
         let at = pos2(if has_icon { left } else { rect.center().x }, main.bottom() - 2.0 * s);
@@ -373,6 +396,11 @@ pub fn paint(ctx: &egui::Context, rect: Rect, osd: &ls::settings::OsdSettings, r
         painter.rect_filled(track, 2.0, Color32::from_white_alpha(80).gamma_multiply(fade));
         let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * p.clamp(0.0, 1.0) as f32, track.bottom()));
         painter.rect_filled(fill, 2.0, Color32::from_rgb(100, 180, 255).gamma_multiply(fade));
+        if let Some(at) = r.pickup {
+            let x = track.left() + track.width() * at.clamp(0.0, 1.0) as f32;
+            let mark = Rect::from_center_size(pos2(x, track.center().y), vec2(3.0 * s, 12.0 * s));
+            painter.rect_filled(mark, 1.0, Color32::WHITE.gamma_multiply(fade));
+        }
     }
 }
 
@@ -465,7 +493,8 @@ fn settings_json(osd: &ls::settings::OsdSettings) -> Value {
 /// What the pill is doing now, for `osd.state` and `ui.inspect`: its settings, the readout it holds with its age, and
 /// `held` (kept off the photo while an on-photo tool is in use, note 15).
 pub fn state_json(app: &LccApp) -> Value {
-    let shown = peek(app).map(|(r, age)| json!({"title": r.title, "value": r.value, "caption": r.caption, "icon": r.icon, "ageS": age}));
+    let shown =
+        peek(app).map(|(r, age)| json!({"title": r.title, "value": r.value, "caption": r.caption, "icon": r.icon, "stars": r.stars, "ageS": age}));
     json!({"settings": settings_json(&app.surface.settings().osd), "shown": shown, "held": app.surface.osd_held})
 }
 

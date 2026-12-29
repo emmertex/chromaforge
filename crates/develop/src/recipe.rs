@@ -80,6 +80,41 @@ impl Anchor {
     }
 }
 
+/// The words [`shape_name`] gives a component that selects something by kind (not by a person, a taught object or a
+/// typed prompt, whose own words are shown as they are): the Masking panel passes them through its translations. A word
+/// added to [`shape_name`] is added here too (a test holds the two together), so the app's translation check sees it.
+pub const SHAPE_WORDS: &[&str] = &[
+    "Brush",
+    "Linear Gradient",
+    "Radial Gradient",
+    "Path",
+    "Color Range",
+    "Luminance Range",
+    "Depth Range",
+    "Subject",
+    "Sky",
+    "Background",
+    "Object",
+    "Natural Ground",
+    "Artificial Ground",
+    "Water",
+    "Vegetation",
+    "Mountains",
+    "Architecture",
+];
+
+/// The Landscape classes: each stored spelling (the camelCase one and the spaced one an import or a model gives) and the
+/// words it shows as (one of [`SHAPE_WORDS`]).
+const LANDSCAPE_CLASSES: &[(&[&str], &str)] = &[
+    (&["naturalGround", "natural ground"], "Natural Ground"),
+    (&["artificialGround", "artificial ground"], "Artificial Ground"),
+    (&["sky"], "Sky"),
+    (&["water"], "Water"),
+    (&["vegetation"], "Vegetation"),
+    (&["mountains"], "Mountains"),
+    (&["architecture"], "Architecture"),
+];
+
 /// A component's kind in words ("Sky", "Linear Gradient", "Groom - Clothes, Hair").
 pub fn shape_name(shape: &MaskShape) -> String {
     match shape {
@@ -97,16 +132,7 @@ pub fn shape_name(shape: &MaskShape) -> String {
         MaskShape::Prompt { text, .. } => format!("“{}”", text.trim()),
         MaskShape::Concept { name, .. } => name.trim().to_string(),
         MaskShape::Landscape { class, .. } => {
-            let c = match class.as_str() {
-                "naturalGround" | "natural ground" => "Natural Ground",
-                "artificialGround" | "artificial ground" => "Artificial Ground",
-                "sky" => "Sky",
-                "water" => "Water",
-                "vegetation" => "Vegetation",
-                "mountains" => "Mountains",
-                "architecture" => "Architecture",
-                other => other,
-            };
+            let c = LANDSCAPE_CLASSES.iter().find(|(spellings, _)| spellings.contains(&class.as_str())).map_or(class.as_str(), |(_, words)| words);
             c.to_string()
         }
         MaskShape::People { person, parts, who, .. } => {
@@ -589,6 +615,28 @@ mod tests {
 
     fn seg() -> SegMask {
         SegMask::from_logits(4, &[1.0; 16])
+    }
+
+    /// Review b64b #140: the words a component is named by are the list the app's translation check reads: every Landscape
+    /// class (in each spelling) and the fixed kinds that are easy to build give a word in [`SHAPE_WORDS`], and the list names no word
+    /// twice.
+    #[test]
+    fn the_words_a_component_is_named_by_are_listed_for_the_translation_check() {
+        let mut once = SHAPE_WORDS.to_vec();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), SHAPE_WORDS.len(), "no word twice");
+        for (spellings, words) in LANDSCAPE_CLASSES {
+            assert!(SHAPE_WORDS.contains(words), "{words}");
+            for class in *spellings {
+                assert_eq!(shape_name(&MaskShape::Landscape { class: (*class).into() }), *words, "{class}");
+            }
+        }
+        assert_eq!(shape_name(&MaskShape::Landscape { class: "glacier".into() }), "glacier", "a class we don't know shows as stored");
+        for shape in [MaskShape::Brush { strokes: vec![] }, MaskShape::Subject, MaskShape::Sky, MaskShape::Background] {
+            let name = shape_name(&shape);
+            assert!(SHAPE_WORDS.contains(&name.as_str()), "{name}");
+        }
     }
 
     #[test]

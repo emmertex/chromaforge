@@ -134,24 +134,13 @@ fn read_face(root: &Path, file: &str, sha256: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// A regular file's bytes, refused past `max` bytes.
+/// A regular file's bytes, refused past `max` bytes (a FIFO or a device is not opened).
 fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::other("not a file"));
-    }
-    if meta.len() > max {
-        return Err(std::io::Error::other(format!("{} bytes is more than a font file holds", meta.len())));
-    }
-    let mut bytes = Vec::new();
-    // the size checked above can change before the read: never read past the cap either
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::Error::other("the file grew past the size a font file holds"));
-    }
-    Ok(bytes)
+    lcc_readcap::read(path, max).map_err(|e| match e {
+        lcc_readcap::ReadError::Io(e) => e,
+        lcc_readcap::ReadError::NotAFile => std::io::Error::other("not a file"),
+        lcc_readcap::ReadError::TooLarge(n) => std::io::Error::other(format!("{n} bytes is more than a font file holds")),
+    })
 }
 
 #[cfg(test)]
@@ -297,5 +286,21 @@ mod tests {
             assert!(face.scripts.iter().map(String::as_str).eq(font.scripts.iter().copied()), "{} scripts", face.family);
             assert!(face.bytes == font.bytes, "{} {} bytes", face.family, face.style);
         }
+    }
+
+    #[test]
+    fn a_font_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-fonts-cap");
+        let file = dir.join("f.ttf");
+        std::fs::write(&file, [0u8; 10]).unwrap();
+        assert_eq!(read_capped(&file, 10).unwrap().len(), 10, "at the cap");
+        assert!(read_capped(&file, 9).unwrap_err().to_string().contains("more than a font file holds"), "one over");
+        let fifo = dir.join("pipe.ttf");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_capped(&fifo, 100)).expect("a FIFO must not be opened").is_err());
+        assert!(read_capped(&dir, 100).unwrap_err().to_string().contains("not a file"), "a folder");
     }
 }

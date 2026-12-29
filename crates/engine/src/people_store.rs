@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const FILE: &str = "people.json";
-/// Largest store read (a damaged or hostile file isn't parsed).
-const MAX_BYTES: usize = 32 << 20;
 /// Appearance examples kept per person (the newest replace the oldest).
 pub const MAX_EXAMPLES: usize = 64;
 /// Role bindings kept.
@@ -167,10 +165,11 @@ impl Scope {
 }
 
 impl PeopleStore {
-    /// Parse a stored file; a damaged one is an error (the caller starts empty and says so).
-    pub fn from_bytes(bytes: &[u8]) -> Result<PeopleStore, String> {
-        if bytes.len() > MAX_BYTES {
-            return Err(format!("{FILE} is unexpectedly large ({} MB)", bytes.len() >> 20));
+    /// Parse a stored file; a damaged one, or one larger than `limit` bytes, is an error (the caller starts empty and
+    /// says so).
+    pub fn from_bytes(bytes: &[u8], limit: u64) -> Result<PeopleStore, String> {
+        if bytes.len() as u64 > limit {
+            return Err(format!("{FILE} is {} MB, more than the {} MB this computer reads", bytes.len() >> 20, limit >> 20));
         }
         let mut s: PeopleStore = serde_json::from_slice(bytes).map_err(|e| format!("{FILE} is damaged: {e}"))?;
         s.roles.truncate(MAX_ROLES);
@@ -384,6 +383,17 @@ fn iou(a: [f64; 4], b: [f64; 4]) -> f64 {
 mod tests {
     use super::*;
 
+    const LIMIT: u64 = 1 << 20;
+
+    #[test]
+    fn a_list_at_the_limit_is_read_and_one_byte_over_is_refused() {
+        let bytes = PeopleStore::default().to_bytes();
+        let len = bytes.len() as u64;
+        assert!(PeopleStore::from_bytes(&bytes, len).is_ok());
+        assert!(PeopleStore::from_bytes(&bytes, len + 1).is_ok());
+        assert!(PeopleStore::from_bytes(&bytes, len - 1).unwrap_err().contains("this computer reads"));
+    }
+
     fn ctx(folder: &str, date: &str) -> PhotoContext {
         PhotoContext { id: 7, folder: Some(folder.into()), albums: vec![3], date: date.into() }
     }
@@ -467,15 +477,15 @@ mod tests {
         assert!(s.decisions.is_empty());
         // a stored file keeps them, and a damaged or odd one is still read (or refused) without a panic
         s.decide(9, 3, R, "Cid", Verdict::Rejected, "2026-11-15").unwrap();
-        let back = PeopleStore::from_bytes(&s.to_bytes()).unwrap();
+        let back = PeopleStore::from_bytes(&s.to_bytes(), LIMIT).unwrap();
         assert_eq!(back.decisions, s.decisions);
         let odd = br#"{"version":1,"decisions":[{"photo":1,"index":0,"person":"","verdict":"rejected"}]}"#;
-        assert!(PeopleStore::from_bytes(odd).map(|st| st.decisions.is_empty()).unwrap_or(false), "an unusable entry is dropped");
-        assert!(PeopleStore::from_bytes(br#"{"version":1,"decisions":[{"photo":1,"index":0,"person":"Ann","verdict":"maybe"}]}"#).is_err());
+        assert!(PeopleStore::from_bytes(odd, LIMIT).map(|st| st.decisions.is_empty()).unwrap_or(false), "an unusable entry is dropped");
+        assert!(PeopleStore::from_bytes(br#"{"version":1,"decisions":[{"photo":1,"index":0,"person":"Ann","verdict":"maybe"}]}"#, LIMIT).is_err());
         // an entry from before decisions carried the region's rectangle is dropped, never applied to whatever face now
         // has that index
         let old = br#"{"version":1,"decisions":[{"photo":1,"index":0,"person":"Ann","verdict":"rejected"}]}"#;
-        assert!(PeopleStore::from_bytes(old).map(|st| st.decisions.is_empty()).unwrap_or(false));
+        assert!(PeopleStore::from_bytes(old, LIMIT).map(|st| st.decisions.is_empty()).unwrap_or(false));
     }
 
     /// A decision is about the face that was there: once the region at that index has another rectangle it is stale.
@@ -498,9 +508,9 @@ mod tests {
 
     #[test]
     fn damaged_files_are_errors_not_crashes() {
-        assert!(PeopleStore::from_bytes(b"{not json").is_err());
-        assert!(PeopleStore::from_bytes(br#"{"version":1,"roles":[{"role":1}]}"#).is_err());
+        assert!(PeopleStore::from_bytes(b"{not json", LIMIT).is_err());
+        assert!(PeopleStore::from_bytes(br#"{"version":1,"roles":[{"role":1}]}"#, LIMIT).is_err());
         let s = PeopleStore::default();
-        assert_eq!(PeopleStore::from_bytes(&s.to_bytes()).unwrap(), s);
+        assert_eq!(PeopleStore::from_bytes(&s.to_bytes(), LIMIT).unwrap(), s);
     }
 }

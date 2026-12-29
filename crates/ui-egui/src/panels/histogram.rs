@@ -72,6 +72,15 @@ impl Active {
 }
 
 pub fn clipping_rects(ui: &egui::Ui, plot: Rect) -> [Rect; 2] {
+    // the new look: one small key in each top corner of the well, inside its outline
+    if let Some(s) = crate::look::dense(ui) {
+        let g = &s.grid;
+        let key = egui::vec2(g.tick_row, g.number_h);
+        return [
+            Rect::from_min_size(pos2(plot.left() + g.step, plot.top() + g.step), key),
+            Rect::from_min_size(pos2(plot.right() - g.step - key.x, plot.top() + g.step), key),
+        ];
+    }
     let scroll = ui.spacing().scroll;
     clipping_rects_in(plot, scroll.bar_width, scroll.bar_outer_margin)
 }

@@ -31,7 +31,7 @@ use crate::cmd::{CommandSpec, always, bad, cmd, str_param};
 use crate::remote::Msg;
 use crate::{Result, Session};
 
-/// The device id Immich records for uploaded versions.
+/// The device id sent with uploaded versions (Immich before 3.0 requires one; later ones ignore it).
 const DEVICE: &str = "desktop-edit";
 
 /// What to do when a version that is already on Immich is saved again.
@@ -65,6 +65,31 @@ pub struct VersionSettings {
 
 fn settings_path(s: &Session) -> Option<PathBuf> {
     s.immich_dir().map(|d| d.join("versions.json"))
+}
+
+/// `<library>/Immich/uploaded-versions.json`: the Immich assets this app uploaded as versions, the
+/// only ones Replace may trash. Immich 3.0 stopped returning an asset's `deviceId`, so the server
+/// can no longer say who uploaded it (issue #2552); an asset id is unique on its server.
+fn uploaded_path(s: &Session) -> Option<PathBuf> {
+    s.immich_dir().map(|d| d.join("uploaded-versions.json"))
+}
+
+fn uploaded_versions(s: &Session) -> std::collections::BTreeSet<String> {
+    uploaded_path(s).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Remember that this app uploaded `asset`.
+fn remember_uploaded(s: &Session, asset: &str) -> std::result::Result<(), String> {
+    let path = uploaded_path(s).ok_or("no catalog folder to remember the upload in")?;
+    let mut all = uploaded_versions(s);
+    if !all.insert(asset.to_string()) {
+        return Ok(());
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    lcc_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn load_settings(s: &Session) -> VersionSettings {
@@ -139,8 +164,8 @@ struct Job {
     favorite: bool,
     /// The asset to stack with (the source, or the previous upload of this version).
     anchor: String,
-    /// The previous upload of this version to trash (Replace).
-    replace: Option<String>,
+    /// The previous upload of this version to trash (Replace), and whether this app uploaded it.
+    replace: Option<(String, bool)>,
 }
 
 fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
@@ -164,15 +189,17 @@ fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
             match choice {
                 Resave::Ask => return Ok(json!({"ask": true, "photo": id.0, "asset": prev})),
                 Resave::KeepBoth => None,
-                Resave::Replace => Some(prev),
+                Resave::Replace => {
+                    let own = uploaded_versions(s).contains(&prev);
+                    Some((prev, own))
+                }
             }
         }
     };
     let (_, client) = s.immich_client(&account).map_err(|e| bad(C, e.to_string()))?;
     let created = ph.captured.clone().unwrap_or_else(|| ph.imported.clone());
     // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
-    let created = lcc_catalog::dates::capture_start(&created).into_owned();
-    let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
+    let created = lcc_immich::dates::upload_time(&lcc_catalog::dates::capture_start(&created));
     let job = Job {
         photo: id,
         path: PathBuf::from(path),
@@ -243,10 +270,10 @@ fn work(c: &lcc_immich::Client, job: &Job) -> std::result::Result<Uploaded, Stri
         }
     };
     let mut trashed = None;
-    if let Some(prev) = &job.replace
+    if let Some((prev, own)) = &job.replace
         && *prev != asset
     {
-        replace_previous(c, prev, &asset, &mut warnings, &mut trashed);
+        replace_previous(c, prev, *own, &asset, &mut warnings, &mut trashed);
     }
     Ok(Uploaded { asset, duplicate, stacked, trashed, warnings })
 }
@@ -254,7 +281,7 @@ fn work(c: &lcc_immich::Client, job: &Job) -> std::result::Result<Uploaded, Stri
 /// Replace: carry the albums of `prev` over to `asset`, then send `prev` to Immich's trash.
 ///
 /// Both steps are guarded, because the trash is the only step that loses something:
-/// - `prev` is trashed only when this app uploaded it (device id [`DEVICE`]). The photo's link can
+/// - `prev` is trashed only when this app uploaded it (`own`: [`uploaded_path`]). The photo's link can
 ///   point at the phone's own upload (a checksum link), an external-library asset (a path link) or,
 ///   after a duplicate answer, an asset the user uploaded some other way. A lookup that fails counts
 ///   as "not ours".
@@ -262,17 +289,10 @@ fn work(c: &lcc_immich::Client, job: &Job) -> std::result::Result<Uploaded, Stri
 ///   every album it was in with nothing in its place.
 ///
 /// What is left in place is named in `warnings`, so the user can finish by hand.
-fn replace_previous(c: &lcc_immich::Client, prev: &str, asset: &str, warnings: &mut Vec<String>, trashed: &mut Option<String>) {
-    match c.asset(prev) {
-        Ok(a) if a.device_id.as_deref() == Some(DEVICE) => {}
-        Ok(_) => {
-            warnings.push(format!("kept the previous asset {prev}: it was not uploaded by this app, so Replace does not trash it"));
-            return;
-        }
-        Err(e) => {
-            warnings.push(format!("kept the previous asset {prev}: could not check who uploaded it: {e}"));
-            return;
-        }
+fn replace_previous(c: &lcc_immich::Client, prev: &str, own: bool, asset: &str, warnings: &mut Vec<String>, trashed: &mut Option<String>) {
+    if !own {
+        warnings.push(format!("kept the previous asset {prev}: it was not uploaded by this app, so Replace does not trash it"));
+        return;
     }
     let albums = match c.albums_of(prev) {
         Ok(albums) => albums,
@@ -313,6 +333,12 @@ pub(crate) fn finish(s: &mut Session, d: VersionDone) -> Value {
                 sync_state: LinkState::Synced,
             });
             let mut warnings = u.warnings;
+            // a new asset is this app's upload; a duplicate was on the server already
+            if !u.duplicate
+                && let Err(e) = remember_uploaded(s, &u.asset)
+            {
+                warnings.push(format!("could not remember the upload as this app's (Replace will keep it): {e}"));
+            }
             if s.catalog.photo(d.photo).is_some()
                 && let Err(e) = s.commit("Link Version to Immich", op)
             {

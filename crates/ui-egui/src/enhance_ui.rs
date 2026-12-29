@@ -134,7 +134,14 @@ fn spawn(app: &mut LccApp, kind: EnhanceKind) -> Result<PreviewTask, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     let flag = cancel.clone();
+    // (no ✕: the dialog starts the preview again at once; a preview writes nothing, so Quit may cut it off)
+    let row = app.session.activity.start(
+        "enhancePreview",
+        "Previewing the enhancement",
+        lcc_engine::activity::Cancel::Drop("a preview that writes nothing"),
+    );
     let job = move || {
+        let _row = row;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.preview(&|| flag.load(Ordering::Relaxed))))
             .unwrap_or_else(|_| Err("the preview failed unexpectedly".into()));
         let _ = tx.send(r);
@@ -256,6 +263,27 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog) {
                 ui.painter().galley(rect.center() - galley.size() / 2.0, galley, t.text);
             }
             ui.horizontal(|ui| {
+                if crate::look::dense(ui).is_some() {
+                    // the new look: After and Before as joined keys
+                    let g = crate::look::style_of(ui).grid;
+                    let names = [crate::i18n::tr("After").to_string(), crate::i18n::tr("Before").to_string()];
+                    let each = names.iter().map(|n| n.chars().count() as f32 * 6.0 + 2.0 * g.pad).fold(g.number_w, f32::max);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(each * 2.0, g.control_h), egui::Sense::hover());
+                    for (i, id) in ["enhanceAfter", "enhanceBefore"].into_iter().enumerate() {
+                        crate::widgets::register(
+                            ui.ctx(),
+                            format!("button:{id}"),
+                            egui::Rect::from_min_size(rect.min + egui::vec2(each * i as f32, 0.0), egui::vec2(each, rect.height())),
+                        );
+                    }
+                    let marks = [crate::look::parts::Mark::Text(&names[0]), crate::look::parts::Mark::Text(&names[1])];
+                    if let Some(i) = crate::look::parts::segments(ui, rect, "enhanceBeforeAfter", &marks, Some(usize::from(app.enhance.before)), true)
+                    {
+                        app.enhance.before = i == 1;
+                    }
+                    ui.label(egui::RichText::new(crate::i18n::tr("Click to zoom")).color(t.text_dim));
+                    return;
+                }
                 if crate::widgets::text_button(ui, "enhanceAfter", "After", !app.enhance.before).clicked() {
                     app.enhance.before = false;
                 }

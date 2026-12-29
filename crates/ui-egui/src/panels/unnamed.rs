@@ -423,16 +423,23 @@ pub fn tile(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], i: usi
         register(ui.ctx(), format!("unnamed-accept:{}:{}", f.photo, f.index), a.rect);
     }
     let hovered = resp.hovered() || accept.as_ref().is_some_and(|a| a.hovered());
+    let framed = super::grid_look::face_frame(app, ui, r, 3.0, selected, hovered);
     let p = ui.painter();
-    p.rect_filled(r, 3.0, t.canvas);
+    if framed.is_none() {
+        p.rect_filled(r, 3.0, t.canvas);
+    }
     if let Some(job) = app.session.face_job(lcc_catalog::PhotoId(f.photo), f.view, (r.width() * ppp).ceil() as usize)
         && let Some(tex) = app.renderer.variant(job)
     {
-        p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(tex.id(), framed.unwrap_or(r), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // which face this tile is about, when another shares it (#1147)
     super::face_preview::outline(app, p, r, f.photo, f.view);
-    if selected {
+    if let Some(face) = framed {
+        if selected {
+            super::grid_look::face_border(ui, face);
+        }
+    } else if selected {
         p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
         p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
         // a check at the top left

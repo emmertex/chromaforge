@@ -13,6 +13,16 @@ fn text_shapes(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
     }
 }
 
+/// Puts the UI language back to English when it goes out of scope, a failed assertion included: the language is
+/// per thread, and a check that stopped half way must not leave its language to the next one run on this thread.
+pub(crate) struct BackToEnglish;
+
+impl Drop for BackToEnglish {
+    fn drop(&mut self) {
+        crate::i18n::set_language(Locale::En);
+    }
+}
+
 fn panel(width: f32, scale: f32, locale: Locale, describe: bool) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
     app.run("mask.add", json!({"kind": "subject", "name": LONG_NAME})).unwrap();
@@ -20,6 +30,7 @@ fn panel(width: f32, scale: f32, locale: Locale, describe: bool) -> (Vec<egui::e
     app.ui.detail_due = Some((100.0, 1));
     let photo = app.session.active().unwrap();
     let ctx = egui::Context::default();
+    let _english = BackToEnglish;
     crate::i18n::set_language(locale);
     crate::theme::install_fonts(&ctx);
     crate::theme::apply(&ctx);
@@ -42,7 +53,6 @@ fn panel(width: f32, scale: f32, locale: Locale, describe: bool) -> (Vec<egui::e
     if describe {
         assert_eq!(app.ui.describe.as_ref().unwrap().1, LONG_NAME.repeat(4), "layout must not shorten the actual prompt");
     }
-    crate::i18n::set_language(Locale::En);
     (texts, widgets)
 }
 
@@ -57,9 +67,9 @@ fn masking_tile_labels_fit_without_eliding_at_supported_panel_widths() {
             for &scale in if width == 250.0 { &[1.0_f32, 2.0][..] } else { &[1.0_f32][..] } {
                 let (texts, widgets) = panel(width, scale, locale, false);
                 for (kind, label) in [("background", "Background"), ("luminanceRange", "Luminance"), ("prompt", "Describe")] {
+                    let _english = BackToEnglish;
                     crate::i18n::set_language(locale);
                     let label = crate::i18n::tr(label).to_string();
-                    crate::i18n::set_language(Locale::En);
                     let tile = widgets.iter().find(|(id, _)| id == &format!("maskNew:{kind}")).unwrap().1;
                     let text = texts.iter().find(|t| t.galley.job.text == label && t.pos.y < tile.bottom()).unwrap();
                     assert!(!text.galley.elided, "{locale:?} {width} {label} should be readable in full");

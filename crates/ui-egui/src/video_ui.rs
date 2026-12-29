@@ -66,7 +66,7 @@ impl VideoUiState {
     }
     /// The poster time in effect.
     pub fn poster_time(&self) -> f64 {
-        self.clamp(self.poster.unwrap_or(self.len() * 0.1))
+        self.clamp(self.poster.unwrap_or(self.len() * lcc_catalog::DEFAULT_POSTER_FRACTION))
     }
 
     /// Read `video.get`'s answer; unknown or missing fields keep `fallback`'s values.
