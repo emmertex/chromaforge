@@ -489,6 +489,43 @@ fn slot_kind(m: &Value) -> &'static str {
     }
 }
 
+/// The other sites a download may come from, as one text; empty when there is none.
+fn fallback_hosts(v: &Value) -> String {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+}
+
+/// The Download button's tooltip: every site the file may come from.
+fn download_tip(size: &str, host: &str, fallback: &str) -> String {
+    if fallback.is_empty() {
+        tr_format!(
+            "Shows the model's terms, then downloads {} from {host}, installs it and starts using it. Nothing else is sent.",
+            size,
+            host = host
+        )
+    } else {
+        tr_format!(
+            "Shows the model's terms, then downloads {} from {host} (or from {fallback} if that fails), installs it and starts using it. Nothing else is sent.",
+            size,
+            host = host,
+            fallback = fallback
+        )
+    }
+}
+
+/// What the download dialog says of where the file comes from.
+fn download_sources(host: &str, fallback: &str, after: &str) -> String {
+    if fallback.is_empty() {
+        tr_format!("Downloads from {host}. Once it has arrived and checked out, {app} installs it, {after}.", host = host, after = after)
+    } else {
+        tr_format!(
+            "Downloads from {host}, or from {fallback} if that fails. Once it has arrived and checked out, {app} installs it, {after}.",
+            host = host,
+            fallback = fallback,
+            after = after
+        )
+    }
+}
+
 fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
     let id = m["id"].as_str().unwrap_or("").to_string();
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
@@ -598,11 +635,7 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
                             }
                             if !host.is_empty() {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
-                                let tip = tr_format!(
-                                    "Shows the model's terms, then downloads {} from {host}, installs it and starts using it. Nothing else is sent.",
-                                    mb(m["sizeBytes"].as_u64()),
-                                    host = host
-                                );
+                                let tip = download_tip(&mb(m["sizeBytes"].as_u64()), &host, &fallback_hosts(&m["downloadFallbackHosts"]));
                                 let r = ui.button(tr(label)).on_hover_text(tip);
                                 register(ui.ctx(), format!("denoise:download:{id}"), r.rect);
                                 if r.clicked() {
@@ -627,6 +660,7 @@ fn open_download_dialog(app: &mut LccApp, m: &Value) {
         "alreadyInstalled": false,
         "download": m["id"],
         "host": m["downloadHost"],
+        "fallbackHosts": m["downloadFallbackHosts"],
         "assumptions": [],
         "reason": null,
     });
@@ -775,17 +809,8 @@ pub fn model_dialog(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, info: &Valu
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
         let after = if info["domain"] == "denoise" { "starts using it for AI Denoise" } else { "makes AI Denoise available" };
-        ui.add(
-            egui::Label::new(
-                RichText::new(tr_format!(
-                    "Downloads from {host}. Once it has arrived and checked out, {app} installs it, {after}.",
-                    host = host,
-                    after = tr(after)
-                ))
-                .color(t.text_label),
-            )
-            .wrap(),
-        );
+        let from = download_sources(host, &fallback_hosts(&info["fallbackHosts"]), tr(after));
+        ui.add(egui::Label::new(RichText::new(from).color(t.text_label)).wrap());
     }
     let commercial = m.field("licence").field("commercial").as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -827,4 +852,23 @@ pub(crate) fn choose_model_file(app: &mut LccApp, ctx: &egui::Context) {
     let req = crate::pick::PickRequest::file(tr("Install from file…"), tr("ONNX model"), &["onnx"]);
     let answer: crate::pick::Answer = |app, _, id, p| drop(app.run(id, p));
     crate::pick::choose(app, ctx, "dialog.denoiseModel", &json!({}), "path", req, |s| s.pick_denoise_model.as_mut().map(|f| f()), Some(answer));
+}
+
+#[cfg(test)]
+mod download_source_tests {
+    use super::*;
+
+    #[test]
+    fn every_site_the_model_may_come_from_is_named() {
+        let both = fallback_hosts(&json!(["second.example"]));
+        for text in [download_tip("31 MB", "first.example", &both), download_sources("first.example", &both, "starts using it")] {
+            assert!(text.contains("first.example") && text.contains("second.example") && !text.contains('{'), "{text}");
+        }
+        // with one site there is nothing to add
+        for none in [fallback_hosts(&Value::Null), fallback_hosts(&json!([]))] {
+            let text = download_sources("first.example", &none, "starts using it");
+            assert_eq!(text, download_sources("first.example", "", "starts using it"));
+            assert!(!text.contains("if that fails"), "{text}");
+        }
+    }
 }
