@@ -4,6 +4,7 @@ mod android;
 mod apk;
 mod assets;
 mod bench;
+mod big_tests;
 mod brand;
 mod ci_lock;
 mod ci_quick;
@@ -274,13 +275,10 @@ pub fn cargo() -> Command {
     // tests run. Scope these overridable defaults to CI, including parity/WASM
     // subprocesses, without changing ordinary developer builds or GPU coverage.
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
-        static JOBS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let jobs = JOBS.get_or_init(|| {
-            let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())).to_string()
-        });
+        let jobs = ci_memory_and_jobs().1.to_string();
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
-        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
+        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone). One that holds
+        // several GiB is listed in ci/big-tests.toml and claims more than one of them.
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
             ("CARGO_BUILD_JOBS", jobs.as_str()),
@@ -305,6 +303,17 @@ fn keep_demo_scenes(c: &mut Command) {
             c.env(key, dist::target_dir(&root()).join("tmp").join("demo-scenes"));
         }
     }
+}
+
+/// The memory free when CI starts, in MB (half of what is installed where free memory can't be read), and the build
+/// jobs and test threads it gets ([`ci_jobs`]). Measured once: the threads and what a big test claims of them
+/// ([`big_tests`]) come from the same figure.
+pub(crate) fn ci_memory_and_jobs() -> (Option<u64>, usize) {
+    static MEASURED: std::sync::OnceLock<(Option<u64>, usize)> = std::sync::OnceLock::new();
+    *MEASURED.get_or_init(|| {
+        let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
+        (ram_mb, ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())))
+    })
 }
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it

@@ -9013,11 +9013,18 @@ mod tests {
         // and the export of such a photo says it in its warnings
         let mut s = crate::Session::with_demo();
         let id = s.visible_cloned()[0];
+        let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
+        assert!(job.notes.is_empty(), "{:?}", job.notes);
+        // preparing the enlarged one is refused on a computer with less memory than the job needs
+        // (`too_big_for_memory`, "about 18 GB")
+        const NEEDS_GIB: usize = 18;
+        if let Some(ram) = crate::memory::total_ram().map(|ram| ram >> 30).filter(|ram| *ram < NEEDS_GIB) {
+            lcc_testkit::skip!(Memory, "the enlarged export needs {NEEDS_GIB} GiB, this computer has {ram}");
+            return;
+        }
         let o = ExportOptions { resize: Some(enlarge(10_000.0)), ..Default::default() };
         let job = prepare_export(&mut s, id, &o, 1).unwrap();
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
-        let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
-        assert!(job.notes.is_empty(), "{:?}", job.notes);
     }
 
     /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`
