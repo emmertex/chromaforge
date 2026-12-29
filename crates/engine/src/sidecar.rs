@@ -454,6 +454,11 @@ pub struct SidecarData {
     /// ([`SidecarData::cleared_since`]): another app cleared them, and [`merge_into`] clears them here. One bit each
     /// of [`CLEARABLE`]. 0 for anything that is not the photo's sidecar file.
     pub cleared: u32,
+    /// The sidecar file this was read from ([`lcc_catalog::XmpStamp::sidecar_key`], set by [`SidecarData::read_from`]);
+    /// 0 for anything else, such as XMP embedded in a photo, of which nothing is ever cleared.
+    pub file: u32,
+    /// The packet held more properties than are read: one left out is not one removed.
+    pub truncated: bool,
     /// The parts of the `lc:settings` block that were dropped, by name (the closed form of `settings_error`):
     /// `lc:settings` when the whole block was refused, else `lc:settings.<key>` for each key of it that could not be read.
     pub settings_dropped: Vec<String>,
@@ -501,6 +506,7 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
     let lc = |k: &str| d.properties.get(&format!("lc:{k}")).and_then(|v| v.first()).cloned();
     let mut out = SidecarData {
         plugin_fields: lcc_meta::plugin_fields(d),
+        truncated: d.properties_truncated,
         // read a few more than fit, so skipped malformed entries don't hide good ones after them
         plugin_filters: lcc_meta::plugin_filters(d, lcc_develop::MAX_PLUGIN_FILTERS.saturating_mul(4))
             .map(|e| crate::cmd::plugin_filters::stack_from_xmp(&e)),
@@ -812,6 +818,30 @@ fn clearable_bits(is: impl Fn(&Clearable) -> bool) -> u32 {
     CLEARABLE.iter().zip(0u32..).filter(|(c, _)| is(c)).fold(0, |bits, (_, at)| bits | 1u32.checked_shl(at).unwrap_or(0))
 }
 
+/// What a sidecar states of [`CLEARABLE`], and which sidecar file that is ([`lcc_catalog::XmpStamp::stated_in`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stated {
+    pub bits: u32,
+    pub file: u32,
+}
+
+impl Stated {
+    /// What the sidecar at `path`, just written from `p`, states.
+    fn written(p: &Photo, path: &Path) -> Stated {
+        Stated { bits: stated_by(p), file: lcc_catalog::XmpStamp::sidecar_key(path) }
+    }
+
+    /// What `stamp` records.
+    fn of_stamp(stamp: Option<lcc_catalog::XmpStamp>) -> Stated {
+        stamp.map_or_else(Stated::default, |x| Stated { bits: x.stated, file: x.stated_in })
+    }
+
+    /// `stamp` recording this.
+    fn on(self, stamp: lcc_catalog::XmpStamp) -> lcc_catalog::XmpStamp {
+        lcc_catalog::XmpStamp { stated: self.bits, stated_in: self.file, ..stamp }
+    }
+}
+
 /// What a sidecar just written from `p` states of [`CLEARABLE`]: what the photo holds.
 pub(crate) fn stated_by(p: &Photo) -> u32 {
     clearable_bits(|c| (c.held)(p))
@@ -819,15 +849,22 @@ pub(crate) fn stated_by(p: &Photo) -> u32 {
 
 impl SidecarData {
     /// What this sidecar states of [`CLEARABLE`].
-    pub(crate) fn stated(&self) -> u32 {
-        clearable_bits(|c| (c.stated)(self))
+    pub(crate) fn stated(&self) -> Stated {
+        Stated { bits: clearable_bits(|c| (c.stated)(self)), file: self.file }
+    }
+
+    /// This data as read from the sidecar file at `path`.
+    pub(crate) fn read_from(mut self, path: &Path) -> Self {
+        self.file = lcc_catalog::XmpStamp::sidecar_key(path);
+        self
     }
 
     /// This data, read from the photo's own sidecar file, as it applies to a photo last in step with it at `stamp`:
     /// what the sidecar stated then and states no longer is marked cleared. Only for a whole packet: one cut off
     /// states less than its writer meant to.
     pub(crate) fn cleared_since(mut self, stamp: Option<lcc_catalog::XmpStamp>) -> Self {
-        self.cleared = stamp.map_or(0, |x| x.stated & !self.stated());
+        let same = stamp.filter(|x| self.file != 0 && x.stated_in == self.file && !self.truncated);
+        self.cleared = same.map_or(0, |x| x.stated & !self.stated().bits);
         self
     }
 }
@@ -1052,6 +1089,34 @@ fn analysis_from_lc(lc: &dyn Fn(&str) -> Option<String>) -> Option<lcc_catalog::
     })
 }
 
+/// Whether two stated capture times are one moment as far as both say: an offset or a fraction of a second on one side
+/// only is no difference, nor is how either is written (`.52` and `.520`, `Z` and `+00:00`).
+fn same_capture_time(a: Option<&str>, b: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a), Some(b)) = (a.and_then(lcc_meta::DateTime::parse_iso), b.and_then(lcc_meta::DateTime::parse_iso)) else { return false };
+    a.precision == b.precision
+        && (a.year, a.month, a.day, a.hour, a.minute, a.second) == (b.year, b.month, b.day, b.hour, b.minute, b.second)
+        && (a.millis == 0 || b.millis == 0 || a.millis == b.millis)
+        && a.offset_minutes.zip(b.offset_minutes).is_none_or(|(x, y)| x == y)
+}
+
+/// Whether two regions say the same, to the decimals a sidecar writes a rectangle with.
+fn same_region(a: &lcc_meta::Region, b: &lcc_meta::Region) -> bool {
+    let (r, s) = (&a.rect, &b.rect);
+    a.kind == b.kind
+        && a.name == b.name
+        && a.description == b.description
+        && [r.x0 - s.x0, r.y0 - s.y0, r.x1 - s.x1, r.y1 - s.y1].iter().all(|v| v.abs() < 1.0e-5)
+}
+
+/// Whether two region lists say the same, in whatever order.
+fn same_regions(a: &[lcc_meta::Region], b: &[lcc_meta::Region]) -> bool {
+    let mut left: Vec<&lcc_meta::Region> = b.iter().collect();
+    a.len() == b.len() && a.iter().all(|x| left.iter().position(|y| same_region(x, y)).map(|at| left.swap_remove(at)).is_some())
+}
+
 /// Whether two states of a photo carry the same values to XMP (what [`Photo::xmp_fingerprint`] covers), with keywords
 /// compared as a set: the order a sidecar lists them in is no change.
 fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
@@ -1066,7 +1131,7 @@ fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
     a.rating == b.rating
         && a.flag == b.flag
         && a.label == b.label
-        && a.captured == b.captured
+        && same_capture_time(a.captured.as_deref(), b.captured.as_deref())
         && video(a) == video(b)
         && a.develop == b.develop
         && keywords(a) == keywords(b)
@@ -1113,16 +1178,30 @@ pub(crate) fn carried(p: &Photo, with_regions: bool) -> Carried<'_> {
 /// (a write keeps the sidecar's extra keywords, [`Session::adopt_sidecar_keywords`]), and neither does a position or a
 /// capture time the photo lacks, which a write leaves as the file has them.
 fn write_would_replace(p: &Photo, sc: &SidecarData, now: &str) -> bool {
+    // settings from a newer version, or partly unreadable: a write would put only what was read in their place
+    if sc.settings_error.is_some() {
+        return true;
+    }
+    // plug-in fields: a save writes the library's in place of the file's
+    let held = |plugin: &str, key: &str| p.plugin_fields.get(&format!("{plugin}/{key}")).map(lcc_catalog::rules::plugin_value_text);
+    if sc.plugin_fields.iter().any(|(plugin, key, text)| held(plugin, key).as_ref() != Some(text)) {
+        return true;
+    }
     let mut q = p.clone();
     merge_into(&mut q, sc, now);
     q.meta.keywords.clone_from(&p.meta.keywords);
     if p.meta.gps.is_none() {
         q.meta.gps = None;
+        q.meta.gps_removed = p.meta.gps_removed;
     }
-    if p.captured_stated().is_none() {
+    // what a sidecar rounds, or another app writes its own way, is no difference
+    if p.meta.gps.zip(q.meta.gps).is_some_and(|(a, b)| !another_place(a, b)) {
+        q.meta.gps = p.meta.gps;
+    }
+    if p.captured_stated().is_none() || same_capture_time(p.captured.as_deref(), q.captured.as_deref()) {
         q.captured.clone_from(&p.captured);
     }
-    if sc.regions.as_ref().is_some_and(Vec::is_empty) {
+    if sc.regions.as_ref().is_some_and(Vec::is_empty) || same_regions(&p.meta.regions, &q.meta.regions) {
         q.meta.regions.clone_from(&p.meta.regions);
     }
     carried(&q, true) != carried(p, true)
@@ -1147,7 +1226,7 @@ pub(crate) struct FileRead {
     /// The sidecar as it was when it was read (before it): `None` when there was no sidecar file (embedded XMP).
     pub stat: Option<SidecarStat>,
     /// What the sidecar states that a later read can find cleared ([`SidecarData::stated`]); 0 for embedded XMP.
-    pub stated: u32,
+    pub stated: Stated,
 }
 
 /// What [`Session::sidecar_applied`] makes of a sidecar.
@@ -1165,7 +1244,7 @@ pub(crate) struct ReadItem {
     /// The sidecar's stat from when it was read (see [`FileRead::stat`]).
     pub stat: Option<SidecarStat>,
     /// See [`FileRead::stated`].
-    pub stated: u32,
+    pub stated: Stated,
 }
 
 impl Session {
@@ -1242,6 +1321,7 @@ impl SidecarData {
             return false;
         }
         let mut bare = self.clone();
+        (bare.file, bare.truncated) = (0, false);
         bare.settings_error = None;
         bare.settings_dropped.clear();
         bare.warnings.retain(|w| w.code != crate::import::ImportWarningCode::SettingsUnreadable);
@@ -1780,12 +1860,7 @@ fn regions_differ(old: &str, p: &Photo) -> bool {
     if let Some(drawn_on) = d.regions_drawn_on() {
         regions_onto_photo(&mut theirs, drawn_on, d.metadata.orientation, d.regions_turn(), (p.width, p.height));
     }
-    let same_rect = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|v| v.abs() < 1.0e-5);
-    theirs.len() != ours.len()
-        || theirs
-            .iter()
-            .zip(&ours)
-            .any(|(a, b)| a.kind != b.kind || a.name != b.name || a.description != b.description || !same_rect(&a.rect, &b.rect))
+    theirs.len() != ours.len() || theirs.iter().zip(&ours).any(|(a, b)| !same_region(a, b))
 }
 
 /// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
@@ -2171,7 +2246,7 @@ pub(crate) fn write_job(job: &crate::sidecar_writer::Job, own: Option<SidecarSta
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let (data, _, _) = merged_contents(&path, &job.photo, &job.packets, &job.stamp).map_err(err)?;
     write_sidecar_unless_changed(&path, data.as_bytes(), seen).map_err(err)?;
-    let stamp = lcc_catalog::XmpStamp { stated: stated_by(&job.photo), ..job.photo.xmp_stamp_now(stat_file(&path)) };
+    let stamp = Stated::written(&job.photo, &path).on(job.photo.xmp_stamp_now(stat_file(&path)));
     Ok(Written::Wrote { stamp, bytes: data.into_bytes(), path })
 }
 
@@ -2445,7 +2520,7 @@ pub(crate) fn read_beside(original: &str, naming: SidecarNaming, info: &crate::m
         Ok(packet) => {
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
             match parse_sidecar(&packet, target) {
-                Ok(sc) => Some(sc.in_frame_of(info)),
+                Ok(sc) => Some(sc.in_frame_of(info).read_from(&found)),
                 Err(e) => {
                     log::warn!("read originals: {}: {e}", found.display());
                     None
@@ -3088,10 +3163,13 @@ impl Session {
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let mut sc = sc.for_photo(p, orig);
         // (a sidecar file, not XMP embedded in the photo, and all of it)
-        let stated = if stat.is_some() { sc.stated() } else { 0 };
-        if stat.is_some() && packet_is_whole(&packet) {
-            sc = sc.cleared_since(p.xmp);
+        if stat.is_some() {
+            sc = sc.read_from(&from);
+            if packet_is_whole(&packet) {
+                sc = sc.cleared_since(p.xmp);
+            }
         }
+        let stated = sc.stated();
         let warnings = sc.read_warnings(id, orig, || from.display().to_string());
         let fields = sc.plugin_fields.clone();
         let applied = self.sidecar_applied(id, sc)?;
@@ -3161,9 +3239,12 @@ impl Session {
     /// [`Session::sidecar_stat`] with the photo's sidecar naming already worked out (working it
     /// out is a pass over the whole catalog: per photo of a large import it is quadratic).
     fn sidecar_stat_named(&self, id: PhotoId, naming: SidecarNaming) -> Option<SidecarStat> {
+        stat_file(&self.sidecar_path_named(id, naming)?)
+    }
+
+    fn sidecar_path_named(&self, id: PhotoId, naming: SidecarNaming) -> Option<PathBuf> {
         let p = self.catalog.photo(id)?;
-        let orig = file_path(p)?;
-        stat_file(&find_sidecar(orig, naming)?)
+        find_sidecar(file_path(p)?, naming)
     }
 
     /// The metadata-vs-XMP state of photo `id` (see [`lcc_catalog::xmp_state`]).
@@ -3188,31 +3269,32 @@ impl Session {
         &mut self,
         ids: &[PhotoId],
         only_with_sidecar: bool,
-        stated: Option<&std::collections::HashMap<PhotoId, u32>>,
+        stated: Option<&std::collections::HashMap<PhotoId, Stated>>,
     ) {
         let namings = self.sidecar_namings(ids);
-        let stats: Vec<(PhotoId, Option<SidecarStat>, u32)> = ids
+        let stats: Vec<(PhotoId, Option<SidecarStat>, Stated)> = ids
             .iter()
             .zip(namings)
-            .map(|(id, naming)| (*id, self.sidecar_stat_named(*id, naming)))
-            .filter(|(_, stat)| !only_with_sidecar || stat.is_some())
-            .map(|(id, stat)| {
-                let bits = match stated {
-                    Some(read) => read.get(&id).copied().unwrap_or(0),
-                    None => self.catalog.photo(id).map_or(0, |p| stated_by(p)),
+            .map(|(id, naming)| {
+                let path = self.sidecar_path_named(*id, naming);
+                let stat = path.as_deref().and_then(stat_file);
+                let says = match stated {
+                    Some(read) => read.get(id).copied().unwrap_or_default(),
+                    None => path.zip(self.catalog.photo(*id)).map_or_else(Stated::default, |(path, p)| Stated::written(p, &path)),
                 };
-                (id, stat, bits)
+                (*id, stat, says)
             })
+            .filter(|(_, stat, _)| !only_with_sidecar || stat.is_some())
             .collect();
         self.record_xmp_stamps_at(&stats);
     }
 
     /// [`Session::record_xmp_stamps`] with each photo's sidecar stat already taken and what it states: for a read, the
     /// stat of the file as it was when it was read ([`FileRead::stat`]), whatever it has become since.
-    pub(crate) fn record_xmp_stamps_at(&mut self, stats: &[(PhotoId, Option<SidecarStat>, u32)]) {
+    pub(crate) fn record_xmp_stamps_at(&mut self, stats: &[(PhotoId, Option<SidecarStat>, Stated)]) {
         for (id, stat, stated) in stats {
             let Some(p) = self.catalog.photo(*id) else { continue };
-            let stamp = Some(lcc_catalog::XmpStamp { stated: *stated, ..p.xmp_stamp_now(*stat) });
+            let stamp = Some(stated.on(p.xmp_stamp_now(*stat)));
             if p.xmp == stamp {
                 continue;
             }
@@ -3250,7 +3332,7 @@ impl Session {
         for (id, stat, sc) in items {
             let Some(p) = self.catalog.photo(id).filter(|p| p.copy_of.is_none() && !p.local) else { continue };
             let unread = sc.is_none();
-            let stated = sc.as_ref().map_or(0, SidecarData::stated);
+            let stated = sc.as_ref().map_or_else(Stated::default, SidecarData::stated);
             let disagrees = sc.is_some_and(|sc| {
                 let mut read_back = (**p).clone();
                 merge_into(&mut read_back, &sc.cleared_since(p.xmp).resolve_label(&self.catalog), &now);
@@ -3258,8 +3340,8 @@ impl Session {
             });
             disagree = disagree.saturating_add(usize::from(disagrees));
             // (what a sidecar states counts as cleared later only once the library has been in step with it)
-            let stated = if disagrees { p.xmp.map_or(0, |x| x.stated) } else { stated };
-            let mut stamp = lcc_catalog::XmpStamp { disagrees, stated, ..p.xmp_stamp_now(Some(stat)) };
+            let stated = if disagrees { Stated::of_stamp(p.xmp) } else { stated };
+            let mut stamp = stated.on(lcc_catalog::XmpStamp { disagrees, ..p.xmp_stamp_now(Some(stat)) });
             if unread {
                 // (not in step with what could not be read: the photo shows as changed in the catalog, as after an import)
                 stamp.fingerprint = !stamp.fingerprint;
@@ -3932,6 +4014,8 @@ mod tests {
             settings_error: _,
             settings_dropped: _,
             cleared: _,
+            file: _,
+            truncated: _,
         } = SidecarData::default();
         let diagnostics: [fn(&mut SidecarData); 3] = [
             |sc| sc.settings_error = Some("light: invalid type".into()),
@@ -5871,5 +5955,72 @@ mod another_place_tests {
         assert!(!another_place((0.0, 179.999_999), (0.0, -179.999_999)));
         assert!(another_place((0.0, 179.0), (0.0, -179.0)));
         assert!(!another_place((f64::NAN, 0.0), (0.0, 0.0)), "not a number says nothing moved");
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    fn photo() -> Photo {
+        Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.dng", "DNG", 10, 10, "2026-01-01T00:00:00")
+    }
+
+    /// The same moment written two ways is one time; a second apart, or two offsets that differ, is not.
+    #[test]
+    fn a_capture_time_is_compared_as_far_as_both_sides_state_it() {
+        let base = "2020-05-01T10:00:00.52";
+        for same in ["2020-05-01T10:00:00.520", "2020-05-01T10:00:00.520+00:00", "2020-05-01T10:00:00", "2020-05-01T10:00:00Z"] {
+            assert!(same_capture_time(Some(base), Some(same)), "{same}");
+        }
+        for other in ["2020-05-01T10:00:00.521", "2020-05-01T10:00:01", "2020-05-02T10:00:00", "2020-05", "garbage", ""] {
+            assert!(!same_capture_time(Some(base), Some(other)), "{other}");
+        }
+        assert!(!same_capture_time(Some("2020-05-01T10:00:00Z"), Some("2020-05-01T10:00:00+01:00")));
+        assert!(same_capture_time(None, None) && !same_capture_time(None, Some(base)));
+    }
+
+    /// What another app rounds or reorders is nothing a write would lose; a newer version's settings and a plug-in field
+    /// the library doesn't hold are.
+    #[test]
+    fn a_first_write_is_held_back_only_for_what_it_would_lose() {
+        let face = |name: &str, x: f64| lcc_meta::Region {
+            rect: lcc_meta::Rect { x0: x, y0: 0.1, x1: x + 0.1, y1: 0.2 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.into()),
+            description: None,
+        };
+        let mut p = photo();
+        p.captured = Some("2020-05-01T10:00:00.520+02:00".into());
+        p.meta.gps = Some((47.123_456_789, -122.000_000_4));
+        p.meta.regions = vec![face("Ana", 0.1), face("Bo", 0.5)];
+        let rounded = SidecarData {
+            captured: Some("2020-05-01T10:00:00".into()),
+            gps: Some((47.123_457, -122.0)),
+            regions: Some(vec![face("Bo", 0.500_000_4), face("Ana", 0.1)]),
+            ..Default::default()
+        };
+        assert!(!write_would_replace(&p, &rounded, ""), "rounded and reordered");
+        let elsewhere = SidecarData { gps: Some((47.2, -122.0)), ..rounded.clone() };
+        assert!(write_would_replace(&p, &elsewhere, ""));
+        let newer = SidecarData { settings_error: Some("a key of a newer version".into()), ..Default::default() };
+        assert!(write_would_replace(&p, &newer, ""));
+        let field = SidecarData { plugin_fields: vec![("com.example".into(), "client".into(), "Acme".into())], ..Default::default() };
+        assert!(write_would_replace(&p, &field, ""));
+    }
+
+    /// Nothing is cleared on the word of another file than the one the record was made from, or of a packet read only
+    /// in part.
+    #[test]
+    fn only_the_same_sidecar_read_whole_can_say_something_was_removed() {
+        let read = SidecarData { title: Some("Dune".into()), ..Default::default() }.read_from(Path::new("/x/IMG.xmp"));
+        let stamp = Stated::on(read.stated(), lcc_catalog::XmpStamp::default());
+        let without = |path: &str, truncated: bool| {
+            SidecarData { truncated, ..Default::default() }.read_from(Path::new(path)).cleared_since(Some(stamp)).cleared
+        };
+        assert_ne!(without("/y/img.XMP", false), 0, "the same name, wherever it is now");
+        assert_eq!(without("/x/IMG.CR3.xmp", false), 0, "another file");
+        assert_eq!(without("/x/IMG.xmp", true), 0, "too many properties to read them all");
+        assert_eq!(SidecarData::default().cleared_since(Some(stamp)).cleared, 0, "no file at all");
     }
 }

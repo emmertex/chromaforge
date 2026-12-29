@@ -76,7 +76,14 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
     ops.push(Op::SetSha1 { id: ids[0], sha1: Some("A9993E364706816ABA3E25717850C26C9CD0D89D".into()) });
     ops.push(Op::SetXmpStamp {
         id: ids[0],
-        stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9, nanos: 0 }), disagrees: false, rule: 0, stated: 0 }),
+        stamp: Some(XmpStamp {
+            fingerprint: 7,
+            file: Some(SidecarStat { mtime: 5, size: 9, nanos: 0 }),
+            disagrees: false,
+            rule: 0,
+            stated: 0,
+            stated_in: 0,
+        }),
     });
     ops.push(Catalog::link_remote_op(link(ids[1], "asset-1")));
     ops.push(Op::SetPreview {
@@ -1252,4 +1259,29 @@ fn odd_windows_never_cost_the_catalog_settings() {
         assert!(problem.is_none(), "{odd}: {problem:?}");
         assert_eq!(cs.keep_backups, 7, "{odd}");
     }
+}
+
+/// A checkpoint whose commit reported an error after it landed is this session's own: the next one writes the store, it
+/// is not taken for another program's.
+#[test]
+fn a_commit_that_failed_after_landing_does_not_lock_the_session_out() {
+    let s = Scratch::new("landed-error");
+    let (mut j, mut c, _) = open(s.path());
+    fill(&mut j, &mut c, 4);
+    j.snapshot(&c).unwrap();
+    let ids: Vec<PhotoId> = c.photos().map(|p| p.id).collect();
+    let rate = |j: &mut Journal, c: &mut Catalog, rating| {
+        let op = Op::SetRating { id: ids[0], rating };
+        c.apply(op.clone()).unwrap();
+        j.append(c, &[op]).unwrap();
+    };
+    rate(&mut j, &mut c, 2);
+    crate::fault::arm_point("checkpoint.after-commit", 0, crate::fault::Action::Fail);
+    assert!(j.snapshot(&c).is_err());
+    crate::fault::disarm_points();
+    rate(&mut j, &mut c, 3);
+    j.snapshot(&c).expect("the store holds this session's own write");
+    drop(j);
+    let back = crate::db::CatalogDb::open(&s.path().join(DB_FILE)).and_then(|mut d| d.load()).unwrap();
+    assert_eq!(back.0.to_snapshot(), c.to_snapshot());
 }

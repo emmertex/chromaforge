@@ -2715,13 +2715,18 @@ impl ImportJob {
         let found = self.found(&path).to_string();
         let companion = if self.companions && (raw || is_raw_pair_name(&found)) { self.claim_companion(&found) } else { None };
         let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp) {
-            Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
+            Some(f) => {
+                std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok().map(|x| (x, Some(f)))
+            }
             None if self.opts.ignore_xmp => None,
-            None => info.xmp.clone(),
+            None => info.xmp.clone().map(|x| (x, None)),
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-        let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
+        let sidecar = packet.and_then(|(x, file)| match crate::sidecar::parse_sidecar(&x, target) {
             Ok(mut sc) => {
+                if let Some(file) = &file {
+                    sc = sc.read_from(file);
+                }
                 // (the context string is made only for a sidecar that has something to say)
                 sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
                 Some(sc)
@@ -3590,7 +3595,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
     // what each new photo's sidecar states, for the stamp that records the photo in step with it
-    let mut sidecar_stated: HashMap<PhotoId, u32> = HashMap::new();
+    let mut sidecar_stated: HashMap<PhotoId, crate::sidecar::Stated> = HashMap::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to

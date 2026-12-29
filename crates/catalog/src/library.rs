@@ -1921,6 +1921,19 @@ mod tests {
         assert!(!has_content(&s.path().join("empty")) && !has_content(&s.path().join("missing")));
     }
 
+    /// A library file that is a link is copied through it, and named, since a restore will not replace a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_file_that_is_a_link_is_named_at_backup_time() {
+        let (s, dir, _j, _c) = library("rsd-linked-file");
+        assert!(linked_into_backup(&dir).is_empty());
+        std::fs::write(s.path().join("shared-presets.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(s.path().join("shared-presets.json"), dir.join("presets.json")).unwrap();
+        // (one that leads nowhere is left out of the copy, and said to be by the backup itself)
+        std::os::unix::fs::symlink(s.path().join("nothing"), dir.join("people.json")).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json"]);
+    }
+
     /// A linked folder with nothing of the backup's behind it leaves nothing out.
     #[cfg(unix)]
     #[test]

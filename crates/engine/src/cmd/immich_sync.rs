@@ -264,7 +264,8 @@ fn linked(s: &Session, account: &str) -> Vec<(PhotoId, String)> {
 /// beat anything done in Immich in between.
 fn edit_time(s: &Session, id: PhotoId, last_run: Option<&str>) -> Option<String> {
     let p = s.catalog.photo(id)?;
-    let stamp = p.xmp.filter(|x| x.fingerprint == p.xmp_fingerprint())?;
+    // (by the rule the stamp was made with: one from before the rule changed is not an edit)
+    let stamp = p.xmp.filter(|x| !p.xmp_changed_since(x))?;
     let t = lcc_catalog::dates::local(stamp.file?.mtime)?;
     let at = merge::instant(&t)?;
     if last_run.and_then(merge::instant).is_some_and(|run| at <= run) {

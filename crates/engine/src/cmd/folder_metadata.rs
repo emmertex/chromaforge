@@ -94,7 +94,7 @@ struct Read {
     fields: Vec<(String, String, String)>,
     /// The sidecar as it was when it was read, recorded as the state the photo is in step with.
     stat: Option<lcc_catalog::SidecarStat>,
-    stated: u32,
+    stated: crate::sidecar::Stated,
 }
 
 /// Waits for the automatic writes queued so far before a photo is saved ([`Session::settle_sidecar_writes`]: they would land

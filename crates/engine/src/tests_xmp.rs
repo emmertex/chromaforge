@@ -2019,6 +2019,23 @@ fn other_apps_sidecar(path: &Path, attributes: &str, title: Option<&str>, keywor
     std::fs::write(path, packet).unwrap();
 }
 
+/// A second sidecar under the other naming, looked for first, says nothing about what was removed from the one the
+/// library read.
+#[test]
+fn another_sidecar_that_appears_clears_nothing() {
+    let src = temp_dir("sidecar-another-file");
+    write_png(&src.join("a.png"), 3);
+    other_apps_sidecar(&src.join("a.xmp"), r#"xmp:Rating="4""#, Some("Dune"), &["sand"]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    other_apps_sidecar(&src.join("a.png.xmp"), r#"xmp:Rating="2""#, None, &[]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0], "confirmed": true})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.meta.title.as_str(), p.rating, p.meta.keywords.len()), ("Dune", 2, 1));
+}
+
 #[test]
 fn what_another_app_removes_from_a_sidecar_is_cleared_here() {
     let src = temp_dir("sidecar-cleared");

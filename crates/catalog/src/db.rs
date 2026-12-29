@@ -404,6 +404,9 @@ pub struct CatalogDb {
     path: PathBuf,
     /// The store's generation as of the last load or checkpoint.
     generation: u64,
+    /// The generation of a checkpoint whose commit reported an error. It may have landed all the same: a store found
+    /// there is this session's own, not another writer's.
+    unconfirmed: Option<u64>,
     /// The catalog format the store says it holds (`meta.version`; 0 when missing), as of the
     /// last open, load, checkpoint or [`CatalogDb::mark_version`].
     version: u32,
@@ -1065,6 +1068,7 @@ impl CatalogDb {
         CatalogDb {
             path: path.to_path_buf(),
             generation: 0,
+            unconfirmed: None,
             version: 0,
             known: Arc::default(),
             base: Baseline::default(),
@@ -1679,6 +1683,8 @@ impl CatalogDb {
             Err(e) if !full => return Err(e),
             Err(_) => (0, crate::journal::VERSION),
         };
+        // (rewritten whole, since the baseline is behind it; with records the load left out, that would delete them)
+        let full = full || (self.unconfirmed == Some(current) && self.unreadable == 0);
         if !full && current != self.generation {
             // written by someone else since we read it: our baseline says nothing about it, and writing this session's
             // catalog whole would discard what they wrote. Refused; the changes stay in the log, and opening the
@@ -1851,7 +1857,14 @@ impl CatalogDb {
         }
         #[cfg(any(test, feature = "test-support"))]
         crate::fault::io("checkpoint.before-commit").map_err(dberr)?;
-        txn.commit().map_err(dberr)?;
+        let committed = txn.commit().map_err(dberr);
+        #[cfg(any(test, feature = "test-support"))]
+        let committed = committed.and_then(|()| crate::fault::io("checkpoint.after-commit").map_err(dberr));
+        if let Err(e) = committed {
+            self.unconfirmed = Some(generation);
+            return Err(e);
+        }
+        self.unconfirmed = None;
         drop(db);
         // the values of an import's end that were deleted were unreadable ones too: the store no longer holds them
         for key in cleared {

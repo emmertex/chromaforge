@@ -62,7 +62,10 @@ impl Later {
         let cut_off = add("cut_off", 4, Some(CUT_OFF.to_string()));
         let stamped = add("stamped", 5, Some(packet(CATALOG_RATING + 1)));
         s.catalog
-            .apply(Op::SetXmpStamp { id: stamped, stamp: Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0 }) })
+            .apply(Op::SetXmpStamp {
+                id: stamped,
+                stamp: Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0, stated_in: 0 }),
+            })
             .unwrap();
         // the camera is a field the catalog leaves empty and reading the file fills in: an edit the sidecar carries
         let real = s.media.file_probe.clone().expect("file access");
@@ -134,7 +137,7 @@ fn a_later_read_compares_sidecars_with_the_catalog() {
     assert!(!f.s.catalog.photo(f.cut_off).unwrap().xmp.unwrap().disagrees);
     // the stamp it had is the one it keeps, though its sidecar says another rating
     let kept = f.s.catalog.photo(f.stamped).unwrap().xmp;
-    assert_eq!(kept, Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0 }));
+    assert_eq!(kept, Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0, stated_in: 0 }));
     assert!(f.sidecars() == before, "reading changes no sidecar");
     assert_eq!(f.s.catalog.photo(f.differ).unwrap().rating, CATALOG_RATING, "the catalog's values stay");
     // nothing reads the conflict automatically; Read Metadata from File settles it with the sidecar's values

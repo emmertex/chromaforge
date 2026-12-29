@@ -488,6 +488,10 @@ fn folder_sync_reports_a_conflict_with_a_sidecar_dated_before_the_last_edit() {
     let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false})).unwrap();
     assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
     assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    // nor does the explicit read put the older side over the edit
+    let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
 }
 
 /// A sidecar the automatic read cannot take is told, not dropped: one cut off (still being written) as left alone, typed

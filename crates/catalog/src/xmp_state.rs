@@ -23,6 +23,10 @@ pub struct XmpStamp {
     /// of them). One stated then and gone now was cleared by another app. 0: not known.
     #[serde(default, skip_serializing_if = "is_zero_bits")]
     pub stated: u32,
+    /// Which sidecar file `stated` was read from or written to ([`XmpStamp::sidecar_key`]; 0: none). Another file, say
+    /// a full-name sidecar that appears beside the one the library read, says nothing about what was removed.
+    #[serde(default, skip_serializing_if = "is_zero_bits")]
+    pub stated_in: u32,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -35,6 +39,17 @@ fn is_zero(v: &u8) -> bool {
 
 fn is_zero_bits(v: &u32) -> bool {
     *v == 0
+}
+
+impl XmpStamp {
+    /// The sidecar at `path`, by its name without regard to letter case (never 0): a photo that moves or is relinked
+    /// keeps the name, another naming scheme's file does not.
+    pub fn sidecar_key(path: &std::path::Path) -> u32 {
+        let mut h = Fnv::new();
+        // (the hasher takes every byte: there is no error to see)
+        let _ = std::io::Write::write_all(&mut h, path.file_name().unwrap_or_default().to_string_lossy().to_lowercase().as_bytes());
+        u32::try_from(h.0 >> 32).unwrap_or(1).max(1)
+    }
 }
 
 /// The fingerprint rule new stamps are made by.
@@ -63,9 +78,13 @@ impl SidecarStat {
     }
 
     /// Whether two identities are of one unchanged file: the same second and length, and the same nanoseconds where
-    /// both have them (one taken before they were recorded, or on a file system without them, has 0).
+    /// both have them (one taken before they were recorded, or on a file system without them, has 0). A copy on a file
+    /// system with a coarser clock is the same file: one time is then the other cut to 100 ns (NTFS), 1 us (network
+    /// shares), 1 ms or 10 ms (exFAT).
     pub fn same_file(self, other: SidecarStat) -> bool {
-        self.mtime == other.mtime && self.size == other.size && (self.nanos == 0 || other.nanos == 0 || self.nanos == other.nanos)
+        let (a, b) = (self.nanos, other.nanos);
+        let cut = |coarse: u32, fine: u32| [100u32, 1_000, 1_000_000, 10_000_000].iter().any(|&step| fine - fine % step == coarse);
+        self.mtime == other.mtime && self.size == other.size && (a == 0 || b == 0 || a == b || cut(a, b) || cut(b, a))
     }
 
     /// [`SidecarStat::same_file`] where either side may be no file.
@@ -221,7 +240,7 @@ impl Photo {
     }
 
     pub fn xmp_stamp_now(&self, file: Option<SidecarStat>) -> XmpStamp {
-        XmpStamp { fingerprint: self.xmp_fingerprint(), file, disagrees: false, rule: FINGERPRINT_RULE, stated: 0 }
+        XmpStamp { fingerprint: self.xmp_fingerprint(), file, disagrees: false, rule: FINGERPRINT_RULE, stated: 0, stated_in: 0 }
     }
 
     /// Virtual copies have no own sidecar, so always `Unknown`.
@@ -297,6 +316,19 @@ mod tests {
         p.xmp = Some(p.xmp_stamp_now(Some(st)));
         p.copy_of = Some(PhotoId(1));
         assert_eq!(p.xmp_status(Some(SidecarStat { mtime: 101, size: 2100, nanos: 0 })), XmpStatus::Unknown);
+    }
+
+    /// A copy whose file system keeps a coarser clock is the same file; a time that is not a cut of the other is not.
+    #[test]
+    fn a_time_cut_to_a_coarser_clock_is_the_same_file() {
+        let at = |nanos| SidecarStat { mtime: 100, size: 2000, nanos };
+        let fine = at(123_456_789);
+        for coarse in [123_456_700, 123_456_000, 123_000_000, 120_000_000] {
+            assert!(fine.same_file(at(coarse)) && at(coarse).same_file(fine), "{coarse}");
+        }
+        for other in [123_456_800, 123_457_000, 124_000_000, 130_000_000, 123_456_788] {
+            assert!(!fine.same_file(at(other)), "{other}");
+        }
     }
 
     /// The second, the nanoseconds and the length are the identity (issue #1589's guard and the grid badge both go by

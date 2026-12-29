@@ -27,7 +27,8 @@
 //!
 //! Metadata updates are read in one of two ways ([`SyncChoice`]). `read_metadata` takes every one
 //! (the sidecar wins over what the library holds; the photos whose own unsynced changes it
-//! replaced are in [`SyncReport::replaced`]). `auto_read` is the library's automatic read
+//! replaced are in [`SyncReport::replaced`]) but one: a photo changed here since its sidecar was
+//! dated stays a conflict ([`SyncReport::conflicts`]). `auto_read` is the library's automatic read
 //! (`photo.autoReadMetadata`, run by [`SyncCommit::finish`]): a sidecar another app changed while
 //! the photo stood still here is read, one changed in both places is a conflict, and what is left
 //! alone is named, typed, in [`SyncReport::skipped`]. The command (`folder.synchronize`) asks for
@@ -141,6 +142,9 @@ pub struct FolderChanges {
     pub missing: Vec<FolderPhoto>,
     /// Photos whose sidecar has news.
     pub metadata: Vec<FolderPhoto>,
+    /// Those of [`FolderChanges::metadata`] changed here too, with a sidecar dated before that edit: the explicit
+    /// read leaves them as conflicts rather than put the older side over the newer.
+    pub older_conflicts: Vec<u64>,
     /// Photos whose file was renamed or moved within the folder (found by its content).
     pub moved: Vec<FolderMoved>,
     /// The folder itself is not there (moved or renamed whole, or on a disk that isn't
@@ -222,7 +226,8 @@ pub struct SyncReport {
     /// still there, nothing was lost, and none of it is a failure.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SyncSkipped>,
-    /// The photos the automatic read left as conflicts (changed here and in their sidecar), when it ran and got as far
+    /// The photos left as conflicts (changed here and in their sidecar): by the explicit read, those whose sidecar is
+    /// older than the change here; by the automatic read, when it ran and got as far
     /// as telling; empty if it ran and found none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<Vec<u64>>,
@@ -371,6 +376,10 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         match check {
             Check::Missing => changes.missing.push(found),
             Check::News => changes.metadata.push(found),
+            Check::OlderConflict => {
+                changes.older_conflicts.push(found.id);
+                changes.metadata.push(found);
+            }
             Check::Nothing => {}
         }
     }
@@ -525,6 +534,19 @@ enum Check {
     Nothing,
     Missing,
     News,
+    /// [`News::OlderConflict`].
+    OlderConflict,
+}
+
+/// What a photo's sidecar has to say to the folder scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum News {
+    None,
+    /// Something the library doesn't have.
+    Read,
+    /// Changed here and in the sidecar, which is dated before the last edit here: listed, and read by nothing but
+    /// Read Metadata from File.
+    OlderConflict,
 }
 
 /// The listings of the folders a scan walked: what is in each, by name. It answers "is this file
@@ -682,10 +704,14 @@ fn check_photo(p: &Photo, naming: SidecarNaming, labels: &Catalog, listing: &Lis
     let file = Path::new(file);
     if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
-    } else if p.copy_of.is_none() && sidecar_has_news(labels, p, naming, listing) {
-        Check::News
-    } else {
+    } else if p.copy_of.is_some() {
         Check::Nothing
+    } else {
+        match sidecar_news(labels, p, naming, listing) {
+            News::None => Check::Nothing,
+            News::Read => Check::News,
+            News::OlderConflict => Check::OlderConflict,
+        }
     }
 }
 
@@ -776,11 +802,11 @@ impl Session {
     }
 }
 
-/// Whether `p`'s XMP sidecar file was saved after the library last had its say about the photo
+/// [`News::Read`] when `p`'s XMP sidecar file was saved after the library last had its say about the photo
 /// (imported, or edited here), is not the file the library last read or wrote (when it holds a stamp of that), and says
 /// something the library doesn't (what reading it would change: [`crate::sidecar::read_changes`]).
-fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing: &Listing) -> bool {
-    let Source::File { path } = &p.source else { return false };
+fn sidecar_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing: &Listing) -> News {
+    let Source::File { path } = &p.source else { return News::None };
     // (the finder the read uses, [`crate::sidecar::find_sidecar`]: each name looked up in the listing before the disk,
     // only one that is this photo's own (the stem sidecar of the raw beside a JPEG is the raw's), and one spelled in
     // another letter case found where the volume keeps the two apart)
@@ -791,34 +817,35 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
         listing.in_another_case(Path::new(path), std::iter::from_fn(|| names.next()).collect())
     });
     let Some((file, meta)) = found.and_then(|f| std::fs::metadata(&f).ok().filter(std::fs::Metadata::is_file).map(|m| (f, m))) else {
-        return false;
+        return News::None;
     };
     if meta.len() > MAX_SIDECAR_BYTES {
-        return false;
+        return News::None;
     }
     // the file the library last read or wrote (no other app has saved it since) is its own: whatever it differs from the
     // library by is the library's newer work (a rating changed here, scores found again), not news. Said by the stamp,
     // since the library records when a photo's rating or scores changed nowhere
     if p.xmp.is_some_and(|x| !x.disagrees && x.file.is_some_and(|f| f.same_file(crate::sidecar::stat_of(&meta)))) {
-        return false;
+        return News::None;
     }
     let saved = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    let Some(saved) = saved.and_then(|s| i64::try_from(s).ok()) else { return false };
+    let Some(saved) = saved.and_then(|s| i64::try_from(s).ok()) else { return News::None };
     let seen = [Some(p.imported.as_str()), p.edited.as_deref()].into_iter().flatten().filter_map(lcc_catalog::dates::instant).max();
     // (saved before the photo's last edit here, and yet not the file the library was in step with: with the catalog
     // changed too, that is a conflict, listed by its status alone)
     if seen.is_some_and(|t| saved <= t) {
-        return p.xmp_status(Some(crate::sidecar::stat_of(&meta))) == lcc_catalog::XmpStatus::Conflict;
+        let conflict = p.xmp_status(Some(crate::sidecar::stat_of(&meta))) == lcc_catalog::XmpStatus::Conflict;
+        return if conflict { News::OlderConflict } else { News::None };
     }
-    let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
+    let Ok(text) = std::fs::read_to_string(&file) else { return News::None };
+    let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return News::None };
     // (no word about an unreadable settings block here: this only asks whether the file changed, on every check of the
     // folder; the read that applies it says it)
-    let mut sc = sc.for_photo(p, path).resolve_label(labels);
+    let mut sc = sc.for_photo(p, path).read_from(&file).resolve_label(labels);
     if crate::sidecar::packet_is_whole(&text) {
         sc = sc.cleared_since(p.xmp);
     }
-    crate::sidecar::read_changes(p, &sc, labels)
+    if crate::sidecar::read_changes(p, &sc, labels) { News::Read } else { News::None }
 }
 
 /// Act on `changes` as `choice` says, as one undo step ("Synchronize Folder"). A missing photo
@@ -913,7 +940,18 @@ impl SyncJob {
         } else {
             Vec::new()
         };
-        let FolderChanges { new, missing, metadata, moved, probes, .. } = changes;
+        let FolderChanges { new, missing, mut metadata, moved, probes, older_conflicts, .. } = changes;
+        // (the explicit read takes the sidecar over the library's changes, but not one older than them)
+        let mut left_as_conflicts = Vec::new();
+        if choice.read_metadata {
+            metadata.retain(|m| {
+                let keep = !older_conflicts.contains(&m.id);
+                if !keep {
+                    left_as_conflicts.push(m.id);
+                }
+                keep
+            });
+        }
         // (the explicit read takes every update, so the automatic one has nothing left to do)
         let auto_read = (choice.auto_read && !choice.read_metadata).then(|| metadata.iter().map(|m| m.id).collect::<Vec<u64>>());
         let opts = ImportOptions { mode: ImportMode::Add, import_duplicates: choice.import_duplicates, ..Default::default() };
@@ -955,7 +993,7 @@ impl SyncJob {
             interleaved: false,
             hold: Some(s.hold_undo()),
             auto_read,
-            report: SyncReport::default(),
+            report: SyncReport { conflicts: (!left_as_conflicts.is_empty()).then_some(left_as_conflicts), ..SyncReport::default() },
         };
         Ok((work, commit))
     }
@@ -1053,7 +1091,7 @@ fn read_sidecar(path: &str, naming: SidecarNaming, photo: &Photo) -> std::result
         return Err(format!("{}: empty or cut off (its closing tag is missing); nothing was read from it", file.display()));
     }
     crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(photo))
-        .map(|sc| SidecarFile { data: sc.for_photo(photo, path).cleared_since(photo.xmp), stat })
+        .map(|sc| SidecarFile { data: sc.for_photo(photo, path).read_from(&file).cleared_since(photo.xmp), stat })
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
