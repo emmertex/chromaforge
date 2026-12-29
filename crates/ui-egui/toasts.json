@@ -1566,6 +1566,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
    "class": "guidance"
   },
