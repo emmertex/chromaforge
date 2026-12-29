@@ -1905,7 +1905,8 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
     if raw.opcodes.list3.is_empty() {
         let c = raw.develop_crop(a.width, a.height);
         let window = Window { x: c.x, y: c.y, width: c.width, height: c.height };
-        noted(spec, product::read_window(&spec.product, &spec.key, Some(window), factor, None))
+        // (not square pixels are stretched as the plain development does; a binned one has square pixels)
+        noted(spec, product::read_window(&spec.product, &spec.key, Some(window), factor, None)).map(|img| raw.stretch_pixel_aspect(img))
     } else if factor <= 1 {
         // (full size: the opcodes work on the whole demosaiced area, then the default crop)
         let whole = noted(spec, product::read(&spec.product, &spec.key, 1))?;
