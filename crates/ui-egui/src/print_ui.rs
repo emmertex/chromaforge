@@ -441,8 +441,8 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
     ids.iter().map(|i| i.0.to_string()).collect()
 }
 
-fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
-    crate::book::photo_info(app, id)
+fn info_of(app: &LccApp, id: &str, codes: lcc_layout::tokens::TextCodes) -> PhotoInfo {
+    crate::book::photo_info(app, id, codes)
 }
 
 /// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
@@ -2241,6 +2241,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 });
             }
             ui.add(slider(&mut o.font_size, 4.0..=24.0).text(crate::i18n::tr("Font Size")));
+            crate::widgets::text_codes_checkbox(ui, "printTextCodes", &mut s.text_codes);
         }
         PanelId::PrintJob => {
             let s = &mut app.print.settings;
@@ -2604,7 +2605,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let infos = lcc_layout::tokens::page_infos(
         layout,
         &|id| {
-            let mut info = info_of(app, id);
+            let mut info = info_of(app, id, doc.text_codes);
             if let Some(numbers) = &numbers {
                 info.seq = id.parse::<u64>().ok().and_then(|n| numbers.get(&n).copied()).unwrap_or(0);
             }

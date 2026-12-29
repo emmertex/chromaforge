@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::tokens::TextCodes;
+
 use crate::{LayoutError, MAX_CELLS, MAX_PAGE_PT, MAX_PAGES, PT_PER_INCH, PT_PER_MM, Result};
 
 /// A size in points.
@@ -404,6 +406,11 @@ pub struct Document {
     /// web gallery's settings); its photos are the collection's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<serde_json::Value>,
+    /// The rules the photo values behind this layout's text codes are gathered by. Never stored here: what builds a
+    /// layout from saved settings (a print's, a book's) sets theirs, and a layout read back as stored pages keeps the
+    /// earlier rules.
+    #[serde(skip, default = "TextCodes::earlier")]
+    pub text_codes: TextCodes,
 }
 
 fn doc_version() -> u32 {
@@ -416,7 +423,7 @@ fn newer_format(version: u64) -> LayoutError {
 
 impl Document {
     pub fn new(kind: CreationKind, page: Page) -> Document {
-        Document { version: DOCUMENT_VERSION, kind, page, pages: Vec::new(), settings: None }
+        Document { version: DOCUMENT_VERSION, kind, page, pages: Vec::new(), settings: None, text_codes: TextCodes::EARLIER }
     }
     pub fn validate(&self) -> Result<()> {
         if self.version > DOCUMENT_VERSION {

@@ -32,6 +32,7 @@ use crate::creations;
 use crate::export::{ExportFormat, ExportOptions, MetadataPolicy, Resize, ResizeMode, SharpenFor, Watermark};
 use crate::{Result, Session};
 use lcc_layout::CreationKind;
+use lcc_layout::tokens::{Place, expand_in};
 
 /// Keychain service for SFTP passwords / key passphrases (account = `user@host:port`).
 pub const SFTP_SERVICE: &str = "web-sftp";
@@ -89,11 +90,6 @@ fn migrate_galleries(s: &mut Session, c: &str) -> Result<()> {
     save(s, &st).map_err(|e| bad(c, e))
 }
 
-/// A saved gallery's settings (merged over the defaults: a damaged one reads as the defaults).
-fn gallery_settings(v: &Value) -> GallerySettings {
-    GallerySettings::default().merged(v).unwrap_or_default()
-}
-
 /// The saved gallery a `gallery` param names: a collection id, or a name.
 fn find_gallery(s: &Session, p: &Value, c: &str) -> Result<Option<creations::SavedCreation>> {
     let found = match p.get("gallery") {
@@ -109,7 +105,7 @@ fn find_gallery(s: &Session, p: &Value, c: &str) -> Result<Option<creations::Sav
 /// (name or collection id).
 fn settings_param(s: &Session, p: &Value, c: &str) -> Result<GallerySettings> {
     let base = match find_gallery(s, p, c)? {
-        Some(g) => gallery_settings(&g.settings),
+        Some(g) => GallerySettings::saved(&g.settings),
         None => GallerySettings::default(),
     };
     match p.get("settings") {
@@ -190,6 +186,25 @@ fn image_options(g: &GallerySettings, long_edge: u32, large: bool) -> ExportOpti
     o
 }
 
+/// The titles and captions by the current text codes, which every module shares. A gallery that keeps the earlier
+/// rules is left to fill them itself.
+fn fill_captions(s: &Session, g: &GallerySettings, ids: &[PhotoId], mut photos: Vec<GalleryPhoto>) -> Vec<GalleryPhoto> {
+    if !g.text_codes.is_current() {
+        return photos;
+    }
+    // the templates as the site has them
+    let info = g.sanitized().image_info;
+    for (n, (id, out)) in ids.iter().zip(&mut photos).enumerate() {
+        let Some(p) = s.catalog.photo(*id) else { continue };
+        let values = creations::photo_info_at(&s.catalog, p, g.text_codes, n.saturating_add(1));
+        out.filled = Some(lcc_webgallery::Filled {
+            title: expand_in(Place::Web, &info.title, &values),
+            caption: expand_in(Place::Web, &info.caption, &values),
+        });
+    }
+    photos
+}
+
 /// The site for `ids` (pages only; [`Site::images`] still to render).
 fn build(s: &mut Session, g: &GallerySettings, ids: &[PhotoId]) -> std::result::Result<Site, String> {
     let probe = image_options(g, g.output.large_size, true);
@@ -197,9 +212,10 @@ fn build(s: &mut Session, g: &GallerySettings, ids: &[PhotoId]) -> std::result::
         .iter()
         .map(|id| {
             let aspect = s.catalog.photo(*id).map(|p| crate::export::output_size(p, &probe)).map(|(w, h)| w as f32 / h.max(1) as f32).unwrap_or(1.5);
-            GalleryPhoto { fields: fields(s, *id), aspect }
+            GalleryPhoto { fields: fields(s, *id), aspect, filled: None }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let photos = fill_captions(s, g, ids, photos);
     lcc_webgallery::generate(g, &photos)
 }
 
@@ -529,7 +545,7 @@ fn run_now(s: &mut Session, c: &str, p: &Value) -> Result<Value> {
 fn galleries_json(s: &Session) -> Value {
     let v: Vec<Value> = creations::creations_of(s, Some(CreationKind::Web))
         .into_iter()
-        .map(|g| json!({"id": g.id.0, "name": g.name, "settings": gallery_settings(&g.settings), "ids": g.photos.iter().map(|i| i.0).collect::<Vec<_>>()}))
+        .map(|g| json!({"id": g.id.0, "name": g.name, "settings": GallerySettings::saved(&g.settings), "ids": g.photos.iter().map(|i| i.0).collect::<Vec<_>>()}))
         .collect();
     json!(v)
 }
@@ -635,7 +651,7 @@ fn delete_server(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "web.preview", "Preview Web Gallery", [], None,
-            "{settings?: partial web gallery settings {template: grid|square|track|single, site: {title, collectionTitle, description, contact, link}, palette: {background, text, detailText, cell, cellHover, border, accent}, appearance: {columns, thumbSize, cellNumbers, photoBorders, borderWidth, imagePageSize, thumbCaptions}, imageInfo: {title, caption} (tokens {title} {caption} {filename} {date} {camera} {lens} {copyright} {creator} {keywords} {rating} {iso} {aperture} {shutter} {focal}), output: {largeSize, quality, metadata: all|copyrightOnly, watermark, sharpen}}, gallery?: saved gallery name, ids?: photo ids (default: the selection, or every visible photo)} → {settings, photos, files: [{path, bytes, text}], images: [{path, photo, longEdge}]}; renders nothing",
+            "{settings?: partial web gallery settings {template: grid|square|track|single, site: {title, collectionTitle, description, contact, link}, palette: {background, text, detailText, cell, cellHover, border, accent}, appearance: {columns, thumbSize, cellNumbers, photoBorders, borderWidth, imagePageSize, thumbCaptions}, imageInfo: {title, caption} (text codes as on printed pages: {title} {caption} {filename} {date} {date:%Y} {camera} {lens} {exposure} {keywords} {location} {city} {seq} and more), textCodes: 2 (the default) | 1 (the rules of galleries saved before, which a saved one keeps), output: {largeSize, quality, metadata: all|copyrightOnly, watermark, sharpen}}, gallery?: saved gallery name, ids?: photo ids (default: the selection, or every visible photo)} → {settings, photos, files: [{path, bytes, text}], images: [{path, photo, longEdge}]}; renders nothing",
             always, preview),
         cmd!(query "web.export", "Export Web Gallery", [], None,
             "{dir, settings?, gallery?, ids?}: writes index.html, content/, assets/ and the rendered images/ into dir → {dir, index, files, photos, bytes, warnings?: [text] (what an image's render left out without failing)}",
@@ -916,6 +932,36 @@ mod tests {
         assert!(e.contains("cannot connect"), "{e}");
         assert_eq!(asked, 0, "rendering started");
         assert!(s.execute("web.upload", &json!({"server": {"host": "127.0.0.1", "user": "u"}})).is_err(), "no password");
+    }
+
+    /// A new gallery fills its captions by the current text codes; one saved before they were recorded keeps the
+    /// results it had until it is switched over.
+    #[test]
+    fn a_gallery_saved_before_keeps_its_captions() {
+        let (dir, mut s) = session("codes");
+        let id = s.visible().first().map(|i| i.0).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id], "title": "Pier"})).unwrap();
+        let captions = json!({"imageInfo": {"title": "{title}{nope}", "caption": "{filename:x}"}, "output": {"largeSize": 400}});
+        std::fs::write(dir.join("web.json"), json!({"galleries": [{"name": "Old", "settings": captions, "ids": [id]}]}).to_string()).unwrap();
+        // listing the galleries moves the old ones into the catalog
+        s.execute("web.galleries", &json!({})).unwrap();
+        let page = |s: &mut Session, p: serde_json::Value| {
+            let v = s.execute("web.preview", &p).unwrap();
+            let index = v["files"].as_array().unwrap().iter().find(|f| f["path"] == "index.html").unwrap();
+            (v["settings"]["textCodes"].clone(), index["text"].as_str().unwrap().to_string())
+        };
+        let (codes, old) = page(&mut s, json!({"gallery": "Old"}));
+        assert_eq!(codes, 1);
+        assert!(old.contains("Pier") && !old.contains("{nope}"), "an unknown code was blank: {old}");
+        let (codes, switched) = page(&mut s, json!({"gallery": "Old", "settings": {"textCodes": 2}}));
+        assert_eq!(codes, 2);
+        assert!(switched.contains("Pier{nope}"), "{switched}");
+        let (codes, new) = page(&mut s, json!({"ids": [id], "settings": captions}));
+        assert_eq!(codes, 2);
+        assert!(new.contains("Pier{nope}"), "{new}");
+        // saving a gallery again keeps what it was saved with
+        s.execute("web.saveGallery", &json!({"name": "Old", "gallery": "Old"})).unwrap();
+        assert_eq!(s.execute("web.galleries", &json!({})).unwrap()[0]["settings"]["textCodes"], 1);
     }
 
     #[test]

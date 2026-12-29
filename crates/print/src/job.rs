@@ -434,6 +434,9 @@ pub struct PrintSettings {
     pub options: PageOptions,
     pub job: JobOptions,
     pub destination: Destination,
+    /// The rules the page text's codes follow; settings saved without it keep the earlier ones.
+    #[serde(default = "lcc_layout::tokens::TextCodes::earlier")]
+    pub text_codes: lcc_layout::tokens::TextCodes,
 }
 
 impl Default for PrintSettings {
@@ -445,6 +448,7 @@ impl Default for PrintSettings {
             options: PageOptions::default(),
             job: JobOptions::default(),
             destination: Destination::Pdf,
+            text_codes: Default::default(),
         }
     }
 }
@@ -686,7 +690,7 @@ impl PrintSettings {
         }
         let mut page = self.page.clone();
         page.background = self.options.background;
-        let doc = Document { pages, ..Document::new(CreationKind::Print, page) };
+        let doc = Document { pages, text_codes: self.text_codes, ..Document::new(CreationKind::Print, page) };
         doc.validate()?;
         Ok(doc)
     }
@@ -996,6 +1000,24 @@ fn says_nothing(v: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Print settings saved without the text-code rules number keep the earlier rules, through loading, patching and
+    /// the layout built from them; new ones have the current rules.
+    #[test]
+    fn saved_print_settings_keep_their_text_code_rules() {
+        use lcc_layout::tokens::TextCodes;
+        let new = super::PrintSettings::default();
+        assert_eq!(new.text_codes, TextCodes::CURRENT);
+        let old = super::PrintSettings::from_json("{}").unwrap();
+        assert_eq!(old.text_codes, TextCodes::EARLIER);
+        assert_eq!(old.build(&["1".to_string()]).unwrap().text_codes, TextCodes::EARLIER);
+        assert_eq!(new.build(&["1".to_string()]).unwrap().text_codes, TextCodes::CURRENT);
+        let patched = old.patched(&serde_json::json!({"options": {"pageNumbers": true}})).unwrap();
+        assert_eq!(patched.text_codes, TextCodes::EARLIER);
+        assert_eq!(old.patched(&serde_json::json!({"textCodes": 2})).unwrap().text_codes, TextCodes::CURRENT);
+        let again: super::PrintSettings = super::PrintSettings::from_json(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(again.text_codes, TextCodes::EARLIER);
+    }
+
     /// Which paper a page is: each paper is itself either way up and none is another; a side within the tolerance
     /// still is, one at it or past it is not; a size that is no number is no paper.
     #[test]

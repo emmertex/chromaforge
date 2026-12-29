@@ -842,6 +842,9 @@ pub struct Book {
     pub favorites: Vec<String>,
     /// User text presets (built-ins: [`crate::text::builtin_presets`]).
     pub text_presets: Vec<TextPreset>,
+    /// The rules the book's text codes follow; a book saved without it keeps the earlier ones.
+    #[serde(default = "lcc_layout::tokens::TextCodes::earlier")]
+    pub text_codes: lcc_layout::tokens::TextCodes,
 }
 
 impl Default for Book {
@@ -858,6 +861,7 @@ impl Default for Book {
             guides: Guides::default(),
             favorites: Vec::new(),
             text_presets: Vec::new(),
+            text_codes: Default::default(),
         }
     }
 }
@@ -1188,7 +1192,8 @@ mod tests {
         for bad in ["", "null", "5", "{", r#"{"pages": 5}"#, r#"{"settings": {"resolution": -1}}"#] {
             assert!(Book::from_json(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(Book::from_json("{}").unwrap(), Book::default());
+        // the empty book reads as the default one, but it was saved before text codes were numbered
+        assert_eq!(Book::from_json("{}").unwrap(), Book { text_codes: lcc_layout::tokens::TextCodes::EARLIER, ..Book::default() });
     }
 
     #[test]

@@ -661,8 +661,9 @@ fn saved_in(dir: &std::path::Path, app: &mut LccApp, id: &str, p: &Value) -> Res
     }
 }
 
-pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+pub fn photo_info(app: &LccApp, id: &str, codes: lcc_layout::tokens::TextCodes) -> lcc_layout::tokens::PhotoInfo {
+    let catalog = &app.session.catalog;
+    id.parse::<u64>().ok().and_then(|n| catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(catalog, p, codes)).unwrap_or_default()
 }
 
 /// `book.export`. Not through [`run`], so that a book too large for this computer keeps its figures.
@@ -1118,6 +1119,7 @@ fn text_problem() -> Option<String> {
 struct CatalogInfo<'a> {
     app: &'a LccApp,
     numbers: Option<std::collections::HashMap<String, usize>>,
+    codes: lcc_layout::tokens::TextCodes,
 }
 
 impl<'a> CatalogInfo<'a> {
@@ -1129,7 +1131,7 @@ impl<'a> CatalogInfo<'a> {
             let doc = lcc_book::layoutdoc::to_layout(book);
             lcc_engine::creations::photo_numbers(&doc).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
         });
-        Self { app, numbers }
+        Self { app, numbers, codes: book.text_codes }
     }
 }
 
@@ -1138,7 +1140,7 @@ impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
         Err("not used on screen".into())
     }
     fn info(&self, photo: &str) -> lcc_layout::tokens::PhotoInfo {
-        let mut info = photo_info(self.app, photo);
+        let mut info = photo_info(self.app, photo, self.codes);
         if let Some(n) = self.numbers.as_ref().and_then(|n| n.get(photo)) {
             info.seq = *n;
         }
@@ -2030,6 +2032,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     if ui.add(egui::Slider::new(&mut bleed, 0.0..=36.0).suffix(" pt").text(crate::i18n::tr("Bleed"))).changed() {
         op(app, &ctx, "book.settings", json!({"bleed": bleed}));
     }
+    let mut codes = app.ui.book.book.text_codes;
+    if crate::widgets::text_codes_checkbox(ui, "bookTextCodes", &mut codes) {
+        op(app, &ctx, "book.settings", json!({"textCodes": codes.0}));
+    }
 }
 
 fn auto_panel(ui: &mut egui::Ui, app: &mut LccApp) {
@@ -2435,7 +2441,7 @@ fn background_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.label(crate::i18n::tr("Photo"));
         match &bg.photo {
             Some(id) => {
-                ui.label(photo_info(app, id).filename);
+                ui.label(photo_info(app, id, app.ui.book.book.text_codes).filename);
                 if ui.small_button("✕").clicked() {
                     set(app, json!({"photo": null}));
                 }

@@ -1,0 +1,59 @@
+---
+title: Text codes
+description: The codes such as {title} and {date} that fill in each photo's details.
+sidebar:
+  order: 8
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+- **Where:** printed pages and [books](../book/), [web gallery](../web-gallery/) titles and captions, [slideshow](../slideshow/) text, and file names ([export and rename](../export-location/)).
+- Any capitals (`{Title}` is `{title}`), spaces inside the braces are fine (`{ title }`).
+- A code the photo has no value for gives nothing. A code that does not exist stays as typed, so a typo shows.
+
+## Codes everywhere
+
+| Code | Gives |
+|---|---|
+| `{title}`, `{caption}`, `{headline}`, `{creator}`, `{job_title}`, `{copyright}`, `{category}` | The metadata field |
+| `{alt_text}`, `{extended_description}`, `{description_writer}` | The accessibility fields |
+| `{location}`, `{city}`, `{state}`, `{country}` | `{location}` is the sublocation alone |
+| `{camera}`, `{lens}`, `{serial}` | Camera, lens, camera serial number |
+| `{name}`, `{filename}`, `{ext}`, `{folder}` | File name without and with its extension (a file name never repeats it), extension, folder of the original |
+| `{date}`, `{date:%d %B %Y}` | Capture date; `%Y %y %m %B %b %d %H %M %S`, month names in English |
+| `{iso}`, `{shutter}`, `{aperture}`, `{focal}`, `{rating}`, `{keywords}`, `{seq}`, `{seq:4}` | See below |
+
+## Read by people, or part of a file name
+
+| Code | Pages, books, captions, slides | File names |
+|---|---|---|
+| `{date}` | `2026-01-14`, only a capture time somebody stated | `20260114`, else the import time |
+| `{iso}` | `ISO 400` | `400` |
+| `{shutter}` | `1/250 s` | `1/250` |
+| `{aperture}` | `f/8` | `8` |
+| `{focal}` | `24 mm` | `24mm` |
+| `{rating}` | `★★★★` | `4` |
+| `{keywords}` | What an export would list, with commas | With spaces |
+| `{seq}` | `007` | As wide as the job needs |
+| `{{`, `}}` | One brace | As typed |
+
+## Codes for one place
+
+- **Pages, books, captions, slides:** `{exposure}` (`1/250 s at f/8`), `{dimensions}`.
+- **Printed pages and books:** `{page}`, `{pages}`.
+- **Slideshow:** `{sequence}`, `{total}`.
+- **File names:** `{num}`, `{n}`, `{custom}`, `{text:Label}`.
+
+## Private places
+
+- For a photo in a [private location](../map/), `{location}`, `{city}`, `{state}` and `{country}` give nothing. Slideshows saved before follow this once **Consistent text codes** is on.
+
+## Saved before
+
+- What was saved before the codes were made to agree keeps what it said: books, saved prints and print templates, web galleries and gallery templates, slideshows and slideshow templates.
+- **Consistent text codes** switches it over: in **Book Settings**, the Print **Page** panel, the gallery's **Image Info** and the slideshow's **Overlays**. New ones start with it on.
+- In printed pages and books only `{keywords}` depends on it: off, it lists the photo's own keywords, including ones not marked for export.
+
+<Aside type="note" title="Scripts">
+  Settings given to a command as `textCodes: 2` (current) or `1` (earlier). New settings without the number take the current rules.
+</Aside>

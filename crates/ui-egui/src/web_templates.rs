@@ -135,7 +135,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
 
             let settings = match p.get("settings") {
                 None | Some(Value::Null) => crate::web_module::shown_settings(),
-                Some(v) => GallerySettings::from_json(v)?,
+                // a script's own settings are new ones: they take the current text codes unless they say otherwise
+                Some(v) => GallerySettings::default().merged(v)?,
             };
             let given = crate::template_browser::folder_param(&app.ui.web.template_folders, p)?;
             let list = &mut app.ui.web.templates;
