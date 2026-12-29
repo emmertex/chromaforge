@@ -1714,6 +1714,10 @@ fn folder_rows(app: &mut LccApp, ui: &mut egui::Ui, nodes: &[FolderNode], indent
         // a row whose path would cover other disks' photos too only opens and closes
         let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
         let id = format!("libfolder:{}", n.path);
+        // every row, scrolled out of view too: a Shift range may start or pass there
+        if n.selectable {
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Folders, &json!({"kind": "libraryFolder", "path": n.path}));
+        }
         if !out_of_sight(app, ui, &id, &name, Some(n.count), indent, n.label.is_some()) {
             folder_row(app, ui, n, &id, &name, indent, &key, open_id, &mut open);
         }
@@ -1743,9 +1747,6 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
     let movable = n.selectable && !n.volume;
     let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
     let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, sense, mark);
-    if n.selectable {
-        crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Folders, &json!({"kind": "libraryFolder", "path": n.path}));
-    }
     if movable && resp.drag_started_by(egui::PointerButton::Primary) {
         app.ui.dragging_folder = Some(n.path.clone());
     }
