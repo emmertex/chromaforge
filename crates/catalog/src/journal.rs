@@ -83,6 +83,7 @@
 //! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
 //! | 32 | a lens correction the camera applies itself (Nikon Z) starts on for photos imported with it, which the record keeps | `EmbeddedLens.on_by_default` |
 //! | 33 | the journal of a streamed import (a catalog import that can stop and go on) | `Op::ImportChunk`, `Op::ImportUnchunk`, `Op::ImportStatus`, `Op::ImportDrop`, `Catalog.imports` (store tables `import_header`, `import_chunk`, `import_before`, `import_exceptions`; not in the JSON form) |
+//! | 34 | what a sidecar stamp records: the rule its fingerprint was made by, which properties the sidecar stated, and its time to the nanosecond | `XmpStamp.rule`, `XmpStamp.stated`, `SidecarStat.nanos` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -118,7 +119,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -395,13 +396,6 @@ pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)>
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
 pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
     std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
-}
-
-/// Whether a log line is a whole, checksummed record that a newer build wrote ([`Line::Newer`]): an edit this version
-/// can't apply, not a torn or damaged line.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
-pub(crate) fn line_is_newer(line: &[u8]) -> bool {
-    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Newer(_)))
 }
 
 /// One log line, decoded.

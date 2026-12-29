@@ -1045,6 +1045,28 @@ fn the_report_names_a_kept_companion_as_kept_only() {
 
 /// A placement tries the file's own name and then numbers, up to its limit of names: the last one is used, and one past
 /// it is not tried, with the original left where it is. A raw and its JPEG look for one number up to the same limit.
+/// A volume that won't have a folder flushed (here one that can't be opened to read) keeps the copy made on it: the
+/// original stays, so nothing hangs on the flush. (A move asks again before it removes the original.)
+#[cfg(unix)]
+#[test]
+fn a_copy_is_kept_where_the_folder_cannot_be_flushed() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp_dir("copy-no-flush");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("a.png"), 1);
+    std::fs::create_dir_all(&dest).unwrap();
+    let mode = |m: u32| std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o300);
+    // (permission bits do not bind a root user)
+    let binds = std::fs::File::open(&dest).is_err();
+    let copied = crate::import_move::copy_new(&card.join("a.png"), &dest, "a.png", None);
+    mode(0o755);
+    let _ = std::fs::remove_dir_all(&base);
+    if binds {
+        assert!(copied.is_ok(), "{copied:?}");
+    }
+}
+
 #[test]
 fn a_placement_tries_its_limit_of_names_and_no_more() {
     use crate::import_move::{MAX_NAMES, NAMES_LIMIT, copy_new, pair_name, place};

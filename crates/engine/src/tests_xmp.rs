@@ -1974,6 +1974,142 @@ fn a_cleared_gps_position_leaves_the_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// An altitude is of the place it was measured at: saving a position that moved removes the one the sidecar states,
+/// and saving the same place (or one a rounding away) keeps it.
+#[test]
+fn a_moved_position_takes_no_altitude_with_it() {
+    let src = temp_dir("sidecar-gps-altitude");
+    write_png_at(&src.join("walk.png"), 10.5, 20.25);
+    std::fs::write(
+        src.join("walk.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+   exif:GPSLatitude="10,30.000000N" exif:GPSLongitude="20,15.000000E"
+   exif:GPSAltitude="441000/1000" exif:GPSAltitudeRef="0"/>
+</rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let save_at = |s: &mut Session, gps: &str| {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": gps})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        std::fs::read_to_string(src.join("walk.xmp")).unwrap()
+    };
+    // half the threshold away: the same place, its altitude stands
+    let near = save_at(&mut s, "10.500005, 20.25");
+    assert!(near.contains("GPSAltitude"), "{near}");
+    // twice the threshold past what the file now states
+    let moved = save_at(&mut s, "10.500025, 20.25");
+    assert!(!moved.contains("GPSAltitude"), "{moved}");
+    let g = lcc_meta::parse_xmp(&moved).unwrap().metadata.gps.unwrap();
+    assert!((g.latitude - 10.500025).abs() < 1e-7 && (g.longitude - 20.25).abs() < 1e-7, "{g:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar as another app writes one: `attributes` on the description, and a title and keywords when given.
+fn other_apps_sidecar(path: &Path, attributes: &str, title: Option<&str>, keywords: &[&str]) {
+    let title = title.map(|t| format!("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{t}</rdf:li></rdf:Alt></dc:title>")).unwrap_or_default();
+    let items: String = keywords.iter().map(|k| format!("<rdf:li>{k}</rdf:li>")).collect();
+    let subject = if items.is_empty() { String::new() } else { format!("<dc:subject><rdf:Bag>{items}</rdf:Bag></dc:subject>") };
+    let packet = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" {attributes}>{title}{subject}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+    );
+    std::fs::write(path, packet).unwrap();
+}
+
+#[test]
+fn what_another_app_removes_from_a_sidecar_is_cleared_here() {
+    let src = temp_dir("sidecar-cleared");
+    write_png(&src.join("a.png"), 3);
+    let sidecar = src.join("a.xmp");
+    other_apps_sidecar(&sidecar, r#"xmp:Rating="4" xmp:Label="Red""#, Some("Dune"), &["sand"]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // set here and never written to the sidecar: it can't have been removed from it
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "city": "Merzouga"})).unwrap();
+    other_apps_sidecar(&sidecar, r#"xmp:Rating="4""#, None, &[]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.rating, p.label, p.meta.title.as_str(), p.meta.keywords.len()), (4, None, "", 0));
+    assert_eq!(p.meta.city, "Merzouga");
+    // one step, and undone like any read
+    s.execute("edit.undo", &json!({})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.meta.title.as_str(), p.meta.keywords.len()), ("Dune", 1));
+}
+
+#[test]
+fn a_sidecar_cut_off_clears_nothing() {
+    let src = temp_dir("sidecar-cut-off");
+    write_png(&src.join("a.png"), 4);
+    let sidecar = src.join("a.xmp");
+    other_apps_sidecar(&sidecar, r#"xmp:Rating="2""#, Some("Dune"), &["sand"]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    other_apps_sidecar(&sidecar, r#"xmp:Rating="2""#, None, &[]);
+    let whole = std::fs::read_to_string(&sidecar).unwrap();
+    std::fs::write(&sidecar, whole.replace("</rdf:RDF></x:xmpmeta>", "")).unwrap();
+    // (read or refused: either way nothing is taken for removed)
+    let _ = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]}));
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.meta.title.as_str(), p.meta.keywords.len()), ("Dune", 1));
+}
+
+#[test]
+fn a_first_automatic_write_leaves_a_sidecar_that_says_something_else() {
+    let src = temp_dir("sidecar-unread");
+    write_png(&src.join("a.png"), 5);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // another app writes one after the import
+    let sidecar = src.join("a.xmp");
+    other_apps_sidecar(&sidecar, r#"xmp:Rating="5""#, Some("Theirs"), &[]);
+    let theirs = std::fs::read_to_string(&sidecar).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Mine"})).unwrap();
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), theirs);
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::Conflict);
+    // saving by hand is the person's choice
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("Mine"));
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+}
+
+#[test]
+fn a_first_automatic_write_over_a_sidecar_with_nothing_to_lose_is_made() {
+    let src = temp_dir("sidecar-agrees");
+    write_png(&src.join("a.png"), 6);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("a.xmp");
+    other_apps_sidecar(&sidecar, "", None, &["sand"]);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Mine"})).unwrap();
+    let written = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(written.contains("Mine") && written.contains("sand"), "{written}");
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+}
+
+#[test]
+fn a_first_automatic_write_that_fails_shows_as_not_saved() {
+    let src = temp_dir("sidecar-first-fails");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // (a folder in the sidecar's place: no file can be written there)
+    std::fs::create_dir(src.join("a.xmp")).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Mine"})).unwrap();
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::ChangedInCatalog);
+}
+
 /// Lightroom Classic writes a sidecar's GPS as attributes on `rdf:Description`, with GPSVersionID and
 /// GPSAltitude beside it; a file with no position of its own (a raw without GPS) takes it (fork issue #247).
 #[test]

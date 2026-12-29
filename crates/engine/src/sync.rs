@@ -799,20 +799,25 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
     // the file the library last read or wrote (no other app has saved it since) is its own: whatever it differs from the
     // library by is the library's newer work (a rating changed here, scores found again), not news. Said by the stamp,
     // since the library records when a photo's rating or scores changed nowhere
-    if p.xmp.is_some_and(|x| !x.disagrees && x.file == Some(crate::sidecar::stat_of(&meta))) {
+    if p.xmp.is_some_and(|x| !x.disagrees && x.file.is_some_and(|f| f.same_file(crate::sidecar::stat_of(&meta)))) {
         return false;
     }
     let saved = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
     let Some(saved) = saved.and_then(|s| i64::try_from(s).ok()) else { return false };
     let seen = [Some(p.imported.as_str()), p.edited.as_deref()].into_iter().flatten().filter_map(lcc_catalog::dates::instant).max();
+    // (saved before the photo's last edit here, and yet not the file the library was in step with: with the catalog
+    // changed too, that is a conflict, listed by its status alone)
     if seen.is_some_and(|t| saved <= t) {
-        return false;
+        return p.xmp_status(Some(crate::sidecar::stat_of(&meta))) == lcc_catalog::XmpStatus::Conflict;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
     // (no word about an unreadable settings block here: this only asks whether the file changed, on every check of the
     // folder; the read that applies it says it)
-    let sc = sc.for_photo(p, path).resolve_label(labels);
+    let mut sc = sc.for_photo(p, path).resolve_label(labels);
+    if crate::sidecar::packet_is_whole(&text) {
+        sc = sc.cleared_since(p.xmp);
+    }
     crate::sidecar::read_changes(p, &sc, labels)
 }
 
@@ -1048,7 +1053,7 @@ fn read_sidecar(path: &str, naming: SidecarNaming, photo: &Photo) -> std::result
         return Err(format!("{}: empty or cut off (its closing tag is missing); nothing was read from it", file.display()));
     }
     crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(photo))
-        .map(|sc| SidecarFile { data: sc.for_photo(photo, path), stat })
+        .map(|sc| SidecarFile { data: sc.for_photo(photo, path).cleared_since(photo.xmp), stat })
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -1175,13 +1180,14 @@ impl SyncCommit {
                         .is_some_and(|p| matches!(p.xmp_status(stat), lcc_catalog::XmpStatus::ChangedInCatalog | lcc_catalog::XmpStatus::Conflict));
                     let w = data.read_warnings(id, &path, || format!("sync {path}"));
                     let fields = data.plugin_fields.clone();
+                    let stated = data.stated();
                     match s.sidecar_applied(id, data) {
                         Ok(a) => {
                             warnings.extend(w);
                             if own_changes && a.differs {
                                 replaced.push(id.0);
                             }
-                            items.push(ReadItem { id, op: a.op, fields, stat });
+                            items.push(ReadItem { id, op: a.op, fields, stat, stated });
                         }
                         Err(e) => report.failed.push((path, e.to_string())),
                     }

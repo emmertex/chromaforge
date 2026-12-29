@@ -94,6 +94,7 @@ struct Read {
     fields: Vec<(String, String, String)>,
     /// The sidecar as it was when it was read, recorded as the state the photo is in step with.
     stat: Option<lcc_catalog::SidecarStat>,
+    stated: u32,
 }
 
 /// Waits for the automatic writes queued so far before a photo is saved ([`Session::settle_sidecar_writes`]: they would land
@@ -254,7 +255,15 @@ impl FolderMetadataJob {
                     let photo = s.catalog.photo(id).cloned();
                     match (s.read_sidecar_op_named(id, naming), photo) {
                         (Ok(Some(r)), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op: r.op, from: r.from.display().to_string(), fields: r.fields, stat: r.stat });
+                            self.reads.push(Read {
+                                id,
+                                photo,
+                                op: r.op,
+                                from: r.from.display().to_string(),
+                                fields: r.fields,
+                                stat: r.stat,
+                                stated: r.stated,
+                            });
                             self.warnings.extend(r.warnings);
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
@@ -281,7 +290,7 @@ impl FolderMetadataJob {
                 let mut read = Vec::new();
                 for r in std::mem::take(&mut self.reads) {
                     if s.catalog.photo(r.id).is_some_and(|now| Arc::ptr_eq(now, &r.photo)) {
-                        items.push(crate::sidecar::ReadItem { id: r.id, op: r.op, fields: r.fields, stat: r.stat });
+                        items.push(crate::sidecar::ReadItem { id: r.id, op: r.op, fields: r.fields, stat: r.stat, stated: r.stated });
                         read.push(json!({"id": r.id.0, "from": r.from}));
                     } else {
                         self.failed.push(json!({"id": r.id.0, "error": "the photo changed while the folder was being read (an edit, or an update made in the background): read it again"}));

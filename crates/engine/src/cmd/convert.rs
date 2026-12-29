@@ -138,6 +138,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         preview_only: c.preview_only.clone(),
                         preview_checked: c.preview_checked.clone(),
                     });
+                    // the raw's SHA-1 is not the DNG's: dropped, and computed from the DNG later
+                    if c.sha1.is_some() {
+                        ops.push(Op::SetSha1 { id: c.id, sha1: None });
+                    }
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
                 ops.push(Op::SetContent {
@@ -149,6 +153,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     preview_only: ph.preview_only.clone(),
                     preview_checked: ph.preview_checked.clone(),
                 });
+                if ph.sha1.is_some() {
+                    ops.push(Op::SetSha1 { id, sha1: None });
+                }
                 converted.push(json!({"id": id.0, "path": out, "original": path}));
             }
             Err(e) => skipped.push(json!([id.0, e])),
@@ -567,12 +574,25 @@ pub(crate) fn takes_sha1(p: &lcc_catalog::Photo) -> bool {
     p.sha1.is_none() && p.copy_of.is_none() && p.in_library() && !super::recheck::link_only(p) && matches!(p.source, Source::File { .. })
 }
 
-/// The op that records a probe's SHA-1 for `ph`, when it [`takes_sha1`] and the probe's value is one
-/// ([`lcc_catalog::is_sha1_hex`]; [`Op::SetSha1`] refuses anything else, and one refused op fails its
-/// whole batch).
+/// Whether the file of `ph` now holds other bytes than its record says (`info`, a fresh probe), by the content hash
+/// (a duplicate's `:dup` mark aside). `false` when either side has no hash: nothing says the bytes moved.
+fn content_moved(ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    matches!((&ph.content_hash, &info.content_hash), (Some(old), Some(new)) if crate::sync::base_hash(old) != new.as_str())
+}
+
+/// The op that keeps `ph`'s SHA-1 naming the bytes its file holds. A photo that [`takes_sha1`] is given the probe's,
+/// when that is one ([`lcc_catalog::is_sha1_hex`]; [`Op::SetSha1`] refuses anything else, and one refused op fails its
+/// whole batch). A SHA-1 it already has is left alone unless the content moved ([`content_moved`]): the old one then
+/// names bytes that are gone, which device sync and Immich would take for this photo's, so it is replaced by the
+/// probe's, or dropped for the back-fill to compute. A link-only photo's SHA-1 is its remote original's and stays.
 fn sha1_op(ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
-    let h = info.sha1.as_deref().filter(|h| lcc_catalog::is_sha1_hex(h))?;
-    takes_sha1(ph).then(|| Op::SetSha1 { id: ph.id, sha1: Some(h.to_string()) })
+    let fresh = info.sha1.as_deref().filter(|h| lcc_catalog::is_sha1_hex(h));
+    if takes_sha1(ph) {
+        return fresh.map(|h| Op::SetSha1 { id: ph.id, sha1: Some(h.to_string()) });
+    }
+    let stale = ph.sha1.is_some() && !super::recheck::link_only(ph) && content_moved(ph, info);
+    // (a virtual copy takes none of its own: its stale one is only dropped)
+    stale.then(|| Op::SetSha1 { id: ph.id, sha1: fresh.filter(|_| ph.copy_of.is_none()).map(str::to_string) })
 }
 
 /// The ops that bring photo `id` and its virtual copies up to date with what their file is now
@@ -597,8 +617,11 @@ pub(crate) fn reload_ops(
         if !hashed.contains(&p.id)
             && let Some(op) = sha1_op(p, info)
         {
+            // (only a SHA-1 that was given is looked up with the server)
+            if matches!(op, Op::SetSha1 { sha1: Some(_), .. }) {
+                hashed.push(p.id);
+            }
             ops.push(op);
-            hashed.push(p.id);
         }
     };
     give_sha1(ph, ops);

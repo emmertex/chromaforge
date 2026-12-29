@@ -210,6 +210,25 @@ fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> st
     Ok(names)
 }
 
+/// The files and folders of the library in `dir` that a backup copies through a link to somewhere else. A restore moves
+/// nothing through a link, so it is refused until each is the real file or folder again: said when the backup is made,
+/// not only then.
+pub fn linked_into_backup(dir: &Path) -> Vec<String> {
+    let options = CatalogSettings::load(dir).backup_options();
+    // (a folder that can't be listed fails the backup itself, which says so)
+    let Ok(names) = backup_names(dir, &options) else { return Vec::new() };
+    names
+        .into_iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            // (a folder taken whole that is a link is not copied, and is named as left out)
+            !crate::library_files::entry_for(name).is_some_and(|f| f.tree)
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                && path.try_exists().unwrap_or(false)
+        })
+        .collect()
+}
+
 /// The bytes the files in the tree `folder` take, or `None` when there are too many to count at a glance (or it is
 /// not there): for showing what a backup would add.
 pub fn tree_bytes(folder: &Path) -> Option<u64> {

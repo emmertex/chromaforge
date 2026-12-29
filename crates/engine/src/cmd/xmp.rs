@@ -57,7 +57,7 @@ pub(crate) fn read_files(s: &mut Session, ids: Vec<PhotoId>) -> Result<ReadDone>
     for (id, naming) in ids.into_iter().zip(namings) {
         match s.read_sidecar_op_named(id, naming) {
             Ok(Some(r)) => {
-                items.push(ReadItem { id, op: r.op, fields: r.fields, stat: r.stat });
+                items.push(ReadItem { id, op: r.op, fields: r.fields, stat: r.stat, stated: r.stated });
                 done.read.push((id, r.from));
                 done.warnings.extend(r.warnings);
             }

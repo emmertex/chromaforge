@@ -374,11 +374,12 @@ fn a_reopen_records_a_finished_sidecar_write() {
     let [(a, side_a), _] = two_photos(&mut s);
     s.execute("photo.rate", &json!({"rating": 2, "ids": [a.0]})).unwrap();
     assert!(s.sidecar_writer.as_ref().unwrap().wait_idle(std::time::Duration::from_secs(30)));
-    assert!(s.catalog.photo(a).unwrap().xmp.is_none(), "not taken in yet");
+    // (written but not recorded: the record is still the one made before the write)
+    assert_ne!(s.xmp_status(a), lcc_catalog::XmpStatus::InSync, "not taken in yet");
 
     let _ = s.execute_fn("test.tear", tearing);
     assert!(holds_rating(&side_a, 2));
-    assert!(s.catalog.photo(a).unwrap().xmp.is_some_and(|x| !x.disagrees), "the finished write was forgotten");
+    assert_eq!(s.xmp_status(a), lcc_catalog::XmpStatus::InSync, "the finished write was forgotten");
     s.close_library().unwrap();
 }
 

@@ -399,7 +399,7 @@ impl Baseline {
 /// right after (cheap for redb): a session never holds it between writes, so reopening a library
 /// in the same process works as with the JSON snapshot, and one session per library stays the
 /// job of [`crate::LibraryLock`]. Checkpoints check a generation number, so a store that another
-/// writer changed since is rewritten whole rather than patched.
+/// writer changed since is refused rather than patched or overwritten.
 pub struct CatalogDb {
     path: PathBuf,
     /// The store's generation as of the last load or checkpoint.
@@ -1671,7 +1671,7 @@ impl CatalogDb {
         same_stored(&Stored::of(&shadow), &Stored::of(live))
     }
 
-    fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {
+    fn write_tables(&mut self, cat: &Catalog, seq: u64, full: bool) -> Result<CheckpointStats> {
         let t0 = web_time::Instant::now();
         let mut stats = CheckpointStats::default();
         let (current, stored_version) = match self.check_format() {
@@ -1680,19 +1680,15 @@ impl CatalogDb {
             Err(_) => (0, crate::journal::VERSION),
         };
         if !full && current != self.generation {
-            // written by someone else since we read it: our baseline says nothing about it. Rewritten whole from
-            // memory, which deletes whatever the load left out: refused while that is anything (the changes stay in
-            // the log; opening the library again loads the store as it is now)
-            if self.unreadable > 0 {
-                return Err(CatalogError::Corrupt(format!(
-                    "{} was changed by another program since it was loaded, and saving would rewrite it whole, deleting {}; \
-                     nothing was written and the changes are kept in the log. Close the library and open it again",
-                    self.path.display(),
-                    self.unreadable_records()
-                )));
-            }
-            log::warn!("catalog: {} changed since it was loaded; rewriting it whole", self.path.display());
-            full = true;
+            // written by someone else since we read it: our baseline says nothing about it, and writing this session's
+            // catalog whole would discard what they wrote. Refused; the changes stay in the log, and opening the
+            // library again loads the store as it is now
+            let lost = if self.unreadable > 0 { format!(", deleting {}", self.unreadable_records()) } else { String::new() };
+            return Err(CatalogError::Corrupt(format!(
+                "{} was changed by another program since it was loaded, and saving would replace what it wrote{lost}; \
+                 nothing was written to it and the changes are kept in the log. Close the library and open it again",
+                self.path.display()
+            )));
         }
         // Nothing changed since the store was read or last written, and it already holds this `seq`: there is nothing to
         // write. (A commit would still rewrite `meta.seq` and `meta.generation` and so change the file, which every backup

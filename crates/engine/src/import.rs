@@ -3589,6 +3589,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
+    // what each new photo's sidecar states, for the stamp that records the photo in step with it
+    let mut sidecar_stated: HashMap<PhotoId, u32> = HashMap::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to
@@ -3827,6 +3829,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     if !sc.plugin_fields.is_empty() {
                         plugin_fields.push((id, sc.plugin_fields.clone()));
                     }
+                    sidecar_stated.insert(id, sc.stated());
                     crate::sidecar::merge_into(&mut p, sc, &now);
                     // a flat-field map our own sidecar carried is stored ahead of the photo that uses it
                     ops.extend(sc.vignetting_calibration_ops(&s.catalog, &now));
@@ -3961,7 +3964,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // photos that came with an XMP sidecar start in step with it (the metadata-vs-file badge)
     // (not browsed Local records: a stamp would count as a change the user made and keep them)
     let with_xmp: Vec<PhotoId> = report.imported.iter().map(|i| PhotoId(*i)).filter(|id| s.catalog.photo(*id).is_some_and(|p| !p.local)).collect();
-    s.record_xmp_stamps(&with_xmp, true);
+    s.record_xmp_stamps_stating(&with_xmp, true, Some(&sidecar_stated));
     // Edit In versions (TIFF/PSD with an xmpMM:DerivedFrom link) stack on their source again
     crate::cmd::edit_in::stack_derived(s, &with_xmp);
     if s.import_defaults.remove_dust {

@@ -2129,6 +2129,13 @@ impl Session {
         self.with_catalog_journal(|j, c| j.backup(c, &root, settings.keep_backups))
     }
 
+    /// The library's files a backup reads through a link, which a restore would refuse to replace
+    /// ([`lcc_catalog::library::linked_into_backup`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn linked_into_backup(&self) -> Vec<String> {
+        self.catalog_dir().map(lcc_catalog::library::linked_into_backup).unwrap_or_default()
+    }
+
     /// Test the catalog's integrity (a checkpoint first).
     pub fn check_catalog_integrity(&mut self) -> Result<lcc_catalog::library::IntegrityReport> {
         self.with_catalog_journal(|j, c| j.check_integrity(c))

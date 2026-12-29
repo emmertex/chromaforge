@@ -363,6 +363,7 @@
   "Not emailed: {why}. The photos are in {dir}": "未能透過電子郵件傳送：{why}。照片位於 {dir}",
   "Not in a collection on {device}": "在 {device} 上不在任何收藏集中",
   "Not in the backup, because a link leads elsewhere: {names}": "未包含在備份中，因為連結指向別處：{names}",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "已透過連結備份，因此在下列項目變成實際的檔案或資料夾之前，復原作業會中止：{names}",
   "Not selected, the photo has no matte for: {parts}": "未選取，照片沒有下列部位的遮罩：{parts}",
   "Not the full size: a {n} px version is shown": "並非完整尺寸：顯示的是 {n} px 版本",
   "Not updated automatically: {reason}": "未自動更新：{reason}",

@@ -404,6 +404,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     let dir = library::resolve(path)?;
     // (a library whose restore did not finish holds files of two catalogs: nothing is read from it)
     crate::restore_apply::guard(&dir)?;
+    // not one a program has open: its files change under the reader. Held until the read is done
+    let _held = crate::lock::hold_for_reading(&dir).map_err(|e| CatalogError::Io(e.to_string()))?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
         let (cat, report) = crate::legacy::load(&dir)?;
@@ -439,14 +441,15 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         // doesn't follow (what comes after it is left out, and counted; a torn end is not)
         // (no log is an empty one; a log that can't be read is not: its records are edits the plan would silently lack)
         let log = read_other(&dir.join(LOG))?.unwrap_or_default();
+        // (a change a newer build wrote refuses the whole import, as opening that library does)
+        crate::journal::refuse_newer_records(&log)?;
         let mut next = seq.saturating_add(1);
         let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
         for line in lines.by_ref() {
             let Some((s, op)) = crate::journal::decode_line_or_resync(line, next.saturating_sub(1)) else {
                 // a bad line with no record after it is the torn end of an append the app never finished (the open drops it as
-                // torn, not as damage): nothing committed was left out. One with a record after it is damage. A record a newer
-                // version of the app wrote is a saved edit wherever it stands, so it and what follows count as left out too.
-                if crate::journal::line_is_newer(line) || lines.clone().any(crate::journal::line_is_a_record) {
+                // torn, not as damage): nothing committed was left out. One with a record after it is damage.
+                if lines.clone().any(crate::journal::line_is_a_record) {
                     report.log_records_failed += 1;
                 } else {
                     let _ = lines.by_ref().count();
@@ -1301,7 +1304,7 @@ mod k3_tests {
         let id = photo(&mut c, &raw.to_string_lossy());
         let mut p = (**c.photo(id).unwrap()).clone();
         p.companion_jpeg = Some(jpg.to_string_lossy().into_owned());
-        p.xmp = Some(p.xmp_stamp_now(Some(crate::xmp_state::SidecarStat { mtime: 5, size: 6 })));
+        p.xmp = Some(p.xmp_stamp_now(Some(crate::xmp_state::SidecarStat { mtime: 5, size: 6, nanos: 0 })));
         c.photos.insert(id, Arc::new(p));
         (c, id, raw, jpg)
     }

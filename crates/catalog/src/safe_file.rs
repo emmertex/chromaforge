@@ -588,7 +588,10 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
     r
 }
 
-/// Atomically publish `tmp` at `path` via hard link, falling back to `create_new` + rename.
+/// Publish `tmp` at `path` without replacing a file there: by hard link, which is atomic. Where the volume has no hard
+/// links (FAT, exFAT, many network shares) the name is claimed with an empty file and `tmp` renamed over it, so a kill
+/// or power loss between the two leaves an empty file at `path`, and a reader at that moment sees one: std has no
+/// atomic exclusive rename.
 pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(test)]
     trace::record(path, trace::Step::Publish);

@@ -76,7 +76,7 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
     ops.push(Op::SetSha1 { id: ids[0], sha1: Some("A9993E364706816ABA3E25717850C26C9CD0D89D".into()) });
     ops.push(Op::SetXmpStamp {
         id: ids[0],
-        stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9 }), disagrees: false }),
+        stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9, nanos: 0 }), disagrees: false, rule: 0, stated: 0 }),
     });
     ops.push(Catalog::link_remote_op(link(ids[1], "asset-1")));
     ops.push(Op::SetPreview {
@@ -543,7 +543,7 @@ fn the_piecewise_store_reads_each_piece_once_and_never_serves_old_bytes() {
 }
 
 #[test]
-fn a_store_changed_by_another_writer_is_rewritten_whole() {
+fn a_store_changed_by_another_writer_is_refused() {
     // (the app allows one session per library, `LibraryLock`; this is the store's own guard)
     let s = Scratch::new("twice");
     let (mut a, mut ca, _) = open(s.path());
@@ -559,11 +559,12 @@ fn a_store_changed_by_another_writer_is_rewritten_whole() {
     let op = Op::SetRating { id: ids[5], rating: 1 };
     cb.apply(op.clone()).unwrap();
     b.append(&cb, &[op]).unwrap();
-    b.snapshot(&cb).unwrap();
+    let e = b.snapshot(&cb).expect_err("b would replace what a wrote");
+    assert!(e.to_string().contains("changed by another program"), "{e}");
     drop((a, b));
-    // the store is b's catalog, whole (not b's change patched over a's)
+    // the store is as a left it
     let db = crate::db::CatalogDb::open(&s.path().join(DB_FILE)).and_then(|mut d| d.load()).unwrap();
-    assert_eq!(db.0.to_snapshot(), cb.to_snapshot());
+    assert_eq!(db.0.to_snapshot(), ca.to_snapshot());
 }
 
 #[test]
