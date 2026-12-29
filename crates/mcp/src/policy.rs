@@ -47,6 +47,7 @@ pub const SAFE_DENY: &[&str] = &[
     // rewrite original image files
     "photo.writeMetadataToImageFiles",
     "photo.syncMetadataWithImageFiles",
+    "library.writePendingMetadata",
 ];
 
 /// Helper tool names refused under `<PREFIX>_MCP_SAFE=1`.

@@ -1,13 +1,14 @@
 //! Metadata inside image files (issue #2258), at command level: a check reads the JPEG's own header, records what it
 //! saw and reports which side moved since the two last agreed; a read copies what the file changed into the catalog as
-//! one undo step; a write puts what the catalog changed into the JPEG and leaves every other byte; newer wins; hostile
-//! files and parameters; the preferences; the background job. Procedural files in temp directories only.
+//! one undo step; a write puts what the catalog changed into the JPEG and leaves every other byte; newer wins; what waits
+//! to be written, and writing it; hostile files and parameters; the preferences; the background job. Procedural files
+//! in temp directories only.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, GPS, RATING, TITLE, people_of};
-use lcc_catalog::{ColorLabel, CopyrightStatus, EmbeddedSnapshot, Flag, Op, PhotoId};
+use lcc_catalog::{ColorLabel, CopyrightStatus, EmbeddedSnapshot, Flag, Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -1772,4 +1773,382 @@ fn a_write_and_a_sync_refuse_hostile_parameters_and_other_photos() {
     std::fs::remove_file(&file).unwrap();
     let r = write(&mut s, json!({"ids": [id.0], "confirm": true, "overwrite": true}));
     assert_eq!((state(&r), r["failed"].as_u64(), file.exists()), ("missing", Some(1), false), "{r}");
+}
+
+/// Pumps until nothing asks for it any more.
+fn settle(s: &mut Session) {
+    for _ in 0..1000 {
+        if !s.embedded_wants_pump() {
+            return;
+        }
+        s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+    }
+    panic!("the pump never comes to rest");
+}
+
+/// Turns on writing pending metadata when quitting, and lets the pump do what it does then.
+fn turn_on(s: &mut Session) {
+    assert_eq!(s.execute("library.toggleWriteMetadataOnClose", &json!({})).unwrap()["writeOnClose"], true);
+    settle(s);
+}
+
+/// Runs Write Pending Metadata Now with `p`.
+fn flush(s: &mut Session, p: Value) -> Value {
+    s.execute("library.writePendingMetadata", &p).unwrap()
+}
+
+/// How many photos the filter shows for `state`.
+fn shown(s: &mut Session, state: &str) -> Option<u64> {
+    s.execute("library.filterEmbeddedMetadata", &json!({"state": state})).unwrap()["photos"].as_u64()
+}
+
+/// What was edited before the option was on is a difference nobody can date: it is neither queued nor written over.
+#[test]
+fn edits_made_with_the_option_off_are_not_queued_for_unchecked_photos() {
+    let (_src, file, mut s, id) = imported("lazy-before", Some(&packet(2, "Before")), None);
+    let bytes = std::fs::read(&file).unwrap();
+    edit(&mut s, id, |m| m.title = "Edited while off".into());
+    assert_eq!(s.embedded_pending(), (0, 0));
+    turn_on(&mut s);
+    assert_eq!((s.embedded_pending(), status(&mut s, id)), ((0, 0), ("unknown".to_string(), false)));
+    assert_eq!((shown(&mut s, "mismatch"), shown(&mut s, "unknown")), (Some(0), Some(1)), "its file was never looked at");
+    let r = flush(&mut s, json!({"confirm": true, "background": true}));
+    assert_eq!((r["total"].as_u64(), r["written"].as_u64(), s.embedded_job_running()), (Some(0), Some(0), false), "{r}");
+    // the next edit waits, and the flush finds that the file never said what the catalog did
+    edit(&mut s, id, |m| m.title = "Edited again".into());
+    assert_eq!(s.embedded_pending(), (1, 1));
+    let r = flush(&mut s, json!({}));
+    assert_eq!((r["plan"]["write"].as_u64(), r["pending"].as_u64()), (Some(0), Some(1)), "a preview takes nothing off: {r}");
+    let r = flush(&mut s, json!({"confirm": true}));
+    let row = &r["photos"][0];
+    assert_eq!((state(&r), &row["left"], row["problem"].as_str()), ("unknown", &json!(["title"]), Some("held")), "{r}");
+    assert!(row["why"].as_str().is_some_and(|why| why.contains("baseline")), "{r}");
+    assert_eq!((r["written"].as_u64(), r["pending"].as_u64(), std::fs::read(&file).unwrap()), (Some(0), Some(0), bytes), "{r}");
+    assert_eq!((status(&mut s, id), problem(&mut s, id).as_deref()), (("unknown".to_string(), false), Some("held")));
+    // what can be written goes in without it
+    s.commit("Marks", Op::SetRating { id, rating: 5 }).unwrap();
+    assert_eq!(s.embedded_pending(), (1, 1));
+    let r = flush(&mut s, json!({"confirm": true}));
+    let row = &r["photos"][0];
+    assert_eq!((&row["changed"], &row["left"], row["problem"].as_str()), (&json!(["rating"]), &json!(["title"]), Some("held")), "{r}");
+    assert_eq!((stated(&file).rating, stated(&file).title.as_deref(), s.embedded_pending()), (Some(5), Some("Before"), (0, 0)));
+}
+
+#[test]
+fn turning_it_on_stamps_without_reading_files() {
+    let (src, mut s, a, b) = pair("lazy-stamp");
+    std::fs::remove_file(src.join("a.jpg")).unwrap();
+    std::fs::remove_file(src.join("b.jpg")).unwrap();
+    assert!(!s.embedded_wants_pump(), "nothing to do while it is off");
+    let undo = s.undo.len();
+    turn_on(&mut s);
+    for id in [a, b] {
+        let stamp = s.catalog.photo(id).unwrap().embedded.clone().unwrap();
+        assert!(stamp.problem.is_none() && stamp.file.is_empty() && stamp.catalog.iter().all(|print| *print != 0), "{stamp:?}");
+    }
+    assert_eq!((s.undo.len(), s.embedded_pending(), s.activity.list().len()), (undo, (0, 0), 0));
+    edit(&mut s, a, |m| m.title = "A here".into());
+    assert_eq!(s.embedded_pending(), (1, 1));
+    // a photo new to the catalog gets its own, and the ones that have one keep it
+    let kept = s.catalog.photo(a).unwrap().embedded.clone();
+    let late = src.join("c.jpg");
+    jpeg(&late, Some(&packet(1, "C")), None);
+    s.execute("library.import", &json!({"paths": [late.to_string_lossy()]})).unwrap();
+    settle(&mut s);
+    assert!(s.catalog.photos().count() == 3 && s.catalog.photos().all(|p| p.embedded.is_some()));
+    assert_eq!(s.catalog.photo(a).unwrap().embedded, kept);
+    assert_eq!(s.embedded_pending(), (1, 1));
+    assert_eq!(s.execute("library.toggleWriteMetadataOnClose", &json!({})).unwrap()["writeOnClose"], false);
+    edit(&mut s, b, |m| m.title = "B here".into());
+    assert!(!s.embedded_wants_pump());
+}
+
+/// A library is gone through in parts, and what changes behind the walk meanwhile is not missed.
+#[test]
+fn a_large_library_is_stamped_in_parts() {
+    let (src, _file, mut s, id) = imported("lazy-parts", Some(&packet(1, "One")), None);
+    let first = s.catalog.photo(id).unwrap().clone();
+    for n in 1..=1200u64 {
+        let mut p = (*first).clone();
+        p.id = PhotoId(id.0 + n);
+        p.source = Source::File { path: src.join(format!("{n}.jpg")).to_string_lossy().into_owned() };
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let stamped = |s: &Session| s.catalog.photos().filter(|p| p.embedded.is_some()).count();
+    s.execute("library.toggleWriteMetadataOnClose", &json!({})).unwrap();
+    assert_eq!(s.execute("photo.embeddedMetadataPump", &json!({})).unwrap(), json!({"running": false, "stamping": true}));
+    let some = stamped(&s);
+    assert!(some > 0 && some < 1201, "{some}");
+    s.catalog.apply(Op::SetEmbeddedStamp { id, stamp: None }).unwrap();
+    settle(&mut s);
+    assert_eq!(stamped(&s), 1201);
+    assert_eq!(s.execute("photo.embeddedMetadataPump", &json!({})).unwrap(), json!({"running": false}));
+}
+
+/// A photo whose check found a difference, or no file, has no baseline for it: its later edits wait all the same.
+#[test]
+fn photos_checked_before_the_option_was_on_are_queued_too() {
+    let untitled = lcc_meta::write_xmp(&lcc_meta::Metadata { rating: Some(2), ..Default::default() }, None);
+    let (_src, file, mut s, id) = imported("lazy-checked", Some(&untitled), None);
+    edit(&mut s, id, |m| m.title = "First".into());
+    assert_eq!(state(&check(&mut s)), "unknown");
+    turn_on(&mut s);
+    assert_eq!((s.embedded_pending(), shown(&mut s, "mismatch")), ((0, 0), Some(1)));
+    edit(&mut s, id, |m| m.title = "Second".into());
+    assert_eq!(s.embedded_pending(), (1, 1));
+    // the file says nothing of a title, so nothing is lost
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((r["written"].as_u64(), stated(&file).title.as_deref()), (Some(1), Some("Second")), "{r}");
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+
+    let (_src, file, mut s, id) = imported("lazy-checked-gone", Some(&packet(2, "Before")), None);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(state(&check(&mut s)), "missing");
+    turn_on(&mut s);
+    edit(&mut s, id, |m| m.title = "After".into());
+    assert_eq!(s.embedded_pending(), (1, 0), "it waits for its file");
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(s.embedded_pending(), (1, 1));
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((r["written"].as_u64(), stated(&file).title.as_deref()), (Some(1), Some("After")), "{r}");
+}
+
+#[test]
+fn an_edit_is_queued_once_and_written() {
+    let (_src, file, mut s, id) = imported("lazy-write", Some(&packet(2, "Before")), None);
+    turn_on(&mut s);
+    let bytes = std::fs::read(&file).unwrap();
+    edit(&mut s, id, |m| m.title = "One".into());
+    edit(&mut s, id, |m| m.title = "Two".into());
+    s.commit("Marks", Op::SetRating { id, rating: 5 }).unwrap();
+    assert_eq!((s.embedded_pending(), shown(&mut s, "pending")), ((1, 1), Some(1)));
+    let r = flush(&mut s, json!({}));
+    assert_eq!(
+        (r["command"].as_str(), r["preview"].as_bool(), r["pending"].as_u64()),
+        (Some("library.writePendingMetadata"), Some(true), Some(1)),
+        "{r}"
+    );
+    assert_eq!((&r["plan"], std::fs::read(&file).unwrap()), (&json!({"write": 1, "left": 0, "differing": 1}), bytes), "{r}");
+    let undo = s.undo.len();
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((&r["photos"][0]["changed"], r["written"].as_u64(), r["pending"].as_u64()), (&json!(["rating", "title"]), Some(1), Some(0)), "{r}");
+    assert_eq!((stated(&file).title.as_deref(), stated(&file).rating), (Some("Two"), Some(5)));
+    assert_eq!((s.embedded_pending(), status(&mut s, id), s.undo.len()), ((0, 0), ("inSync".to_string(), false), undo));
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((r["total"].as_u64(), r["written"].as_u64()), (Some(0), Some(0)), "nothing is left to write: {r}");
+}
+
+#[test]
+fn undo_back_to_the_baseline_leaves_the_queue_and_redo_queues_again() {
+    let (_src, _file, mut s, id) = imported("lazy-undo", Some(&packet(2, "Before")), None);
+    turn_on(&mut s);
+    edit(&mut s, id, |m| m.title = "After".into());
+    assert_eq!(s.embedded_pending(), (1, 1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((title(&s, id).as_str(), s.embedded_pending()), ("Before", (0, 0)));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((title(&s, id).as_str(), s.embedded_pending()), ("After", (1, 1)));
+}
+
+#[test]
+fn a_bulk_keyword_rename_and_naming_a_face_queue_their_photos() {
+    let (_src, mut s, a, b) = pair("lazy-bulk");
+    for id in [a, b] {
+        edit(&mut s, id, |m| m.keywords = vec!["sea".into()]);
+    }
+    turn_on(&mut s);
+    s.execute("keyword.rename", &json!({"from": "sea", "to": "Ocean"})).unwrap();
+    assert_eq!(s.embedded_pending(), (2, 2));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.embedded_pending(), (0, 0));
+    // a face the background scan found is nobody yet; its name is
+    let mut meta = s.catalog.photo(a).unwrap().meta.clone();
+    meta.regions = vec![lcc_meta::Region {
+        rect: lcc_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.5 },
+        kind: lcc_meta::RegionKind::Face,
+        name: None,
+        description: Some(format!("{}a test", crate::cmd::face_detect::MARK)),
+    }];
+    s.apply_system(Op::SetMeta { id: a, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.embedded_pending(), (0, 0), "background face detection queues nothing");
+    s.execute("faces.setName", &json!({"id": a.0, "index": 0, "name": "Ada"})).unwrap();
+    assert_eq!((status(&mut s, a).1, status(&mut s, b).1), (true, false));
+}
+
+#[test]
+fn a_label_set_rename_queues_labelled_photos() {
+    let (_src, mut s, a, b) = pair("lazy-label");
+    s.commit("Label", Op::SetLabel { id: a, label: Some(ColorLabel::Red) }).unwrap();
+    turn_on(&mut s);
+    s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Red, name: Some("Later".into()) }).unwrap();
+    assert_eq!((status(&mut s, a).1, status(&mut s, b).1, s.embedded_pending()), (true, false, (1, 1)));
+}
+
+/// The label set no longer knows the name the file still states: it is the baseline's all the same, though the file was
+/// never read before. A name that is not the baseline's is not written over.
+#[test]
+fn a_renamed_custom_label_is_written_into_a_file_never_read_before() {
+    for (tag, in_file, written) in [("agrees", "To Do", true), ("differs", "Elsewhere", false)] {
+        let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { label: Some(in_file.into()), ..Default::default() }, None);
+        let (_src, file, mut s, id) = imported(&format!("lazy-label-{tag}"), Some(&xmp), None);
+        let bytes = std::fs::read(&file).unwrap();
+        s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Red, name: Some("To Do".into()) }).unwrap();
+        s.commit("Label", Op::SetLabel { id, label: Some(ColorLabel::Red) }).unwrap();
+        turn_on(&mut s);
+        assert!(s.catalog.photo(id).unwrap().embedded.as_ref().unwrap().file.is_empty(), "{tag}: its file was not read");
+        s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Red, name: Some("Later".into()) }).unwrap();
+        assert_eq!(s.embedded_pending(), (1, 1), "{tag}");
+        let r = flush(&mut s, json!({"confirm": true}));
+        assert_eq!((r["written"].as_u64(), s.embedded_pending()), (Some(u64::from(written)), (0, 0)), "{tag}: {r}");
+        if written {
+            assert_eq!((state(&r), &r["photos"][0]["changed"]), ("catalogNewer", &json!(["label"])), "{r}");
+            assert_eq!(stated(&file).label.as_deref(), Some("Later"));
+            assert_eq!((status(&mut s, id), problem(&mut s, id)), (("inSync".to_string(), false), None));
+        } else {
+            assert_eq!((status(&mut s, id), problem(&mut s, id).as_deref()), (("unknown".to_string(), false), Some("held")));
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn a_conflict_is_never_flushed() {
+    for (tag, title_here) in [("same", true), ("other", false)] {
+        let (_src, file, mut s, id) = imported(&format!("lazy-conflict-{tag}"), Some(&packet(2, "Before")), None);
+        turn_on(&mut s);
+        assert_eq!(state(&check(&mut s)), "inSync", "{tag}");
+        if title_here {
+            edit(&mut s, id, |m| m.title = "Here".into());
+        } else {
+            s.commit("Marks", Op::SetRating { id, rating: 5 }).unwrap();
+        }
+        let bytes = jpeg(&file, Some(&packet(2, "There")), None);
+        assert_eq!(s.embedded_pending(), (1, 1), "{tag}: the file is not read until it is flushed");
+        let r = flush(&mut s, json!({"confirm": true}));
+        assert_eq!((state(&r), r["photos"][0]["action"].as_str(), r["written"].as_u64()), ("conflict", Some("none"), Some(0)), "{tag}: {r}");
+        assert!(r["photos"][0]["why"].as_str().is_some_and(|why| why.contains("both sides")), "{tag}: {r}");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{tag}");
+        assert_eq!((status(&mut s, id), s.embedded_pending()), (("conflict".to_string(), false), (0, 0)), "{tag}");
+        assert_eq!(flush(&mut s, json!({"confirm": true}))["total"].as_u64(), Some(0), "{tag}");
+    }
+}
+
+#[test]
+fn a_refused_file_leaves_the_queue_until_the_next_edit() {
+    let (_src, file, mut s, id) = imported("lazy-refused", Some(&packet(2, "Before")), None);
+    turn_on(&mut s);
+    let plain = std::fs::read(&file).unwrap();
+    let several = with_segment(&plain, 0xe2, b"MPF\0II*\0");
+    std::fs::write(&file, &several).unwrap();
+    for new in ["After", "Later"] {
+        edit(&mut s, id, |m| m.title = new.into());
+        assert_eq!(s.embedded_pending(), (1, 1), "{new}");
+        let r = flush(&mut s, json!({"confirm": true}));
+        assert_eq!((r["written"].as_u64(), r["failed"].as_u64(), r["pending"].as_u64()), (Some(0), Some(1), Some(0)), "{new}: {r}");
+        assert_eq!((problem(&mut s, id).as_deref(), shown(&mut s, "problem")), (Some("multiPicture"), Some(1)), "{new}");
+        assert_eq!(flush(&mut s, json!({"confirm": true}))["total"].as_u64(), Some(0), "{new}: it is not tried again by itself");
+        assert_eq!(std::fs::read(&file).unwrap(), several, "{new}");
+    }
+    std::fs::write(&file, &plain).unwrap();
+    edit(&mut s, id, |m| m.title = "Last".into());
+    assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1));
+    assert_eq!((stated(&file).title.as_deref(), problem(&mut s, id)), (Some("Last"), None));
+}
+
+#[test]
+fn a_missing_file_stays_pending() {
+    let (_src, file, mut s, id) = imported("lazy-missing", Some(&packet(2, "Before")), None);
+    turn_on(&mut s);
+    edit(&mut s, id, |m| m.title = "After".into());
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!((state(&r), r["failed"].as_u64(), r["pending"].as_u64()), ("missing", Some(1), Some(1)), "{r}");
+    assert_eq!((status(&mut s, id), s.embedded_pending()), (("missing".to_string(), true), (1, 0)), "it waits, and can't be written now");
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(s.embedded_pending(), (1, 1));
+    assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1));
+    assert_eq!((stated(&file).title.as_deref(), s.embedded_pending()), (Some("After"), (0, 0)));
+}
+
+#[test]
+fn the_queue_survives_reopen() {
+    let src = temp_dir("emb-lazy-reopen-src");
+    let lib = temp_dir("emb-lazy-reopen-lib");
+    let file = src.join("photo.jpg");
+    let bytes = jpeg(&file, Some(&packet(3, "Kept")), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    turn_on(&mut s);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Waiting"})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "closing a library writes no image file");
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.embedded.write_on_close, "kept with the library");
+    assert_eq!(s.embedded_pending(), (1, 1));
+    settle(&mut s);
+    assert_eq!(s.embedded_pending(), (1, 1), "the baseline it has stays");
+    assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1));
+    assert_eq!((stated(&file).title.as_deref(), s.embedded_pending()), (Some("Waiting"), (0, 0)));
+    s.close_library().unwrap();
+}
+
+#[test]
+fn the_sidecar_auto_write_is_unaffected() {
+    let (src, file, mut s, id) = imported("lazy-sidecar", Some(&packet(2, "Before")), None);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    turn_on(&mut s);
+    assert_eq!(listing(&src), ["photo.jpg"], "a baseline is no edit");
+    let bytes = std::fs::read(&file).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    assert_eq!((listing(&src), std::fs::read(&file).unwrap()), (vec!["photo.jpg".to_string(), "photo.xmp".to_string()], bytes));
+    let sidecar = std::fs::read(src.join("photo.xmp")).unwrap();
+    assert_eq!(s.embedded_pending(), (1, 1), "the sidecar does not stand in for the file");
+    assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1));
+    assert_eq!((stated(&file).rating, std::fs::read(src.join("photo.xmp")).unwrap()), (Some(5), sidecar));
+}
+
+#[test]
+fn stopping_a_background_flush_keeps_the_rest_waiting() {
+    let (_src, mut s, a, b) = pair("lazy-stop");
+    turn_on(&mut s);
+    edit(&mut s, a, |m| m.title = "A here".into());
+    edit(&mut s, b, |m| m.title = "B here".into());
+    let r = flush(&mut s, json!({"confirm": true, "background": true}));
+    assert_eq!(r, json!({"started": true, "total": 2}));
+    assert_eq!(s.activity.list()[0].kind, "embeddedWrite");
+    let r = s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r, json!({"running": true, "done": 1, "total": 2}));
+    s.embedded_stop();
+    assert!(!s.embedded_job_running() && s.activity.list().is_empty());
+    assert_eq!(s.embedded_pending(), (1, 1), "the file that was done is recorded");
+    assert_ne!(status(&mut s, a).1, status(&mut s, b).1);
+    settle(&mut s);
+    assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1));
+}
+
+#[test]
+fn a_flush_refuses_parameters_it_has_no_use_for() {
+    let (_src, file, mut s, id) = imported("lazy-hostile", Some(&packet(2, "Before")), None);
+    turn_on(&mut s);
+    edit(&mut s, id, |m| m.title = "After".into());
+    let bytes = std::fs::read(&file).unwrap();
+    for refused in [
+        json!({"confirm": "yes"}),
+        json!({"confirm": true, "overwrite": true}),
+        json!({"confirm": true, "ids": [id.0]}),
+        json!({"confirm": true, "scope": "all"}),
+        json!({"confirm": true, "conflicts": "catalog"}),
+        json!({"confirm": true, "background": 1}),
+    ] {
+        assert!(s.execute("library.writePendingMetadata", &refused).is_err(), "{refused}");
+    }
+    assert_eq!((s.embedded_pending(), std::fs::read(&file).unwrap()), ((1, 1), bytes));
+    assert!(s.activity.list().is_empty());
 }

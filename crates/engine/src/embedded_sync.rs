@@ -1,8 +1,8 @@
 //! Metadata inside image files (issue #2258): what a JPEG original says about a photo in its own header, set
 //! against the catalog per category (`photo.checkEmbeddedMetadata`), copied into it
 //! (`photo.readMetadataFromImageFiles`), written from it (`photo.writeMetadataToImageFiles`), or whichever of the
-//! two the baseline calls for (`photo.syncMetadataWithImageFiles`). Sidecars take no part: they have their own state
-//! ([`crate::sidecar`]).
+//! two the baseline calls for (`photo.syncMetadataWithImageFiles`), or for all the photos whose change waits
+//! (`library.writePendingMetadata`). Sidecars take no part: they have their own state ([`crate::sidecar`]).
 //!
 //! - **The file's side** is what an import would read from the file: Exif, IPTC filling what Exif leaves out and
 //!   XMP over both ([`lcc_meta::extract`]), with the pick flag and a reject by the XMP packet's own rules
@@ -34,6 +34,13 @@
 //!   bookkeeping, recorded file by file: no undo takes a written file back.
 //! - **Newer wins** goes by the photo's state: written when only the catalog changed, read when only the file did,
 //!   left when there is no baseline, and a conflict goes to the side the call names (neither, unless it says).
+//! - **What waits to be written** is no list that is kept: a photo waits while its catalog values are not those of its
+//!   baseline ([`lcc_catalog::EmbeddedStamp::pending`]), so every kind of edit counts, and taking one back ends it.
+//!   While pending changes are to be written when quitting (`writeOnClose`), a JPEG that has no baseline gets the
+//!   catalog's half of one from the pump, without its file being read (`stamp_some`): edits from then on wait. When
+//!   the file is read, that half counts only if the file still says the same. A flush ([`Mode::Pending`]) writes what a
+//!   plain write would, but nothing of a photo in conflict; what it can't write for a reason that stands does not wait
+//!   any more until the catalog changes again.
 //! - **Only JPEG originals of the catalog** take part ([`lcc_catalog::Photo::embedded_unsupported`]): another
 //!   format, a virtual copy, a browsed photo, a preview that stands in for an original kept elsewhere and a photo
 //!   without a file are `unsupported`, with the reason. A file that is gone is `missing`, one whose header or XMP
@@ -110,10 +117,28 @@ impl EmbeddedPrefs {
     }
 }
 
-/// Session state of the feature that is not saved: the running job. Reset when a library opens.
+/// Session state of the feature that is not saved. Reset when a library opens.
 #[derive(Default)]
 pub struct Run {
+    /// The running job.
     pub(crate) job: Option<EmbeddedJob>,
+    /// The catalog's revision when every photo that can take part was last seen to have a baseline ([`stamp_some`]).
+    stamped_at: Option<u64>,
+    /// The photo the walk for the ones without goes on from (0: it begins with the first).
+    cursor: u64,
+    /// The revision that walk left the catalog at, unless something else changed the catalog since it began.
+    steady: Option<u64>,
+    /// What waits to be written, as last counted ([`Session::embedded_pending`]).
+    waiting: Option<Waiting>,
+}
+
+/// The photos that wait to be written, for one revision of the catalog and one choice of categories.
+struct Waiting {
+    revision: u64,
+    mask: u16,
+    queued: usize,
+    /// The files of those whose file was gone when it was last looked for.
+    missing: Vec<String>,
 }
 
 /// What a job does with each photo's file.
@@ -127,6 +152,8 @@ pub enum Mode {
     ToFile,
     /// Whichever of the two the baseline says is newer goes to the other.
     Newer,
+    /// Write what waits to be written, of every photo of the catalog.
+    Pending,
 }
 
 impl Mode {
@@ -135,7 +162,7 @@ impl Mode {
         match self {
             Mode::Check => ("embeddedCheck", "Checking metadata in image files"),
             Mode::ToCatalog => ("embeddedRead", "Reading metadata from image files"),
-            Mode::ToFile => ("embeddedWrite", "Writing metadata into image files"),
+            Mode::ToFile | Mode::Pending => ("embeddedWrite", "Writing metadata into image files"),
             Mode::Newer => ("embeddedSync", "Synchronizing metadata with image files"),
         }
     }
@@ -146,12 +173,13 @@ impl Mode {
             Mode::Check => &["ids", "id", "scope", "folder", "album", "background"],
             Mode::ToCatalog | Mode::ToFile => &["ids", "id", "scope", "folder", "album", "background", "confirm", "overwrite"],
             Mode::Newer => &["ids", "id", "scope", "folder", "album", "background", "confirm", "conflicts"],
+            Mode::Pending => &["background", "confirm"],
         }
     }
 
     /// Whether files may be written.
     fn writes(self) -> bool {
-        matches!(self, Mode::ToFile | Mode::Newer)
+        matches!(self, Mode::ToFile | Mode::Newer | Mode::Pending)
     }
 }
 
@@ -340,10 +368,13 @@ pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedPro
     }
 }
 
-/// Whether `name` is the label text the photo's file held at its baseline.
+/// Whether `name` is the label text the photo's file held at its baseline, or where only the catalog's half of one is
+/// there (`stamp_some`), the text the catalog had then: the file still saying so is what makes that baseline real.
 fn is_baseline_label(p: &Photo, name: &str) -> bool {
-    let print = EmbeddedSnapshot { label: name.to_string(), ..Default::default() }.canonical().prints();
-    p.embedded.as_ref().and_then(|stamp| stamp.file.get(LABEL)).is_some_and(|base| print.get(LABEL) == Some(base))
+    let Some(stamp) = &p.embedded else { return false };
+    let recorded = |prints: &[u64]| prints.get(LABEL).copied().filter(|print| *print != 0);
+    let now = EmbeddedSnapshot { label: name.to_string(), ..Default::default() }.canonical().prints();
+    recorded(&stamp.file).or_else(|| recorded(&stamp.catalog)).is_some_and(|base| now.get(LABEL) == Some(&base))
 }
 
 /// Whether the flattened XMP property `key` is one of the two coordinates of the photo's own position.
@@ -928,6 +959,9 @@ struct Reading {
     ops: Vec<Op>,
 }
 
+/// Why a flush leaves a change that waited: the photo had no baseline its file still agrees with.
+const OTHERWISE: &str = "the file says something else, and there is no baseline to say which side is newer: read or write the photo";
+
 /// The undo step of a read.
 const READ_LABEL: &str = "Read Metadata from Image Files";
 
@@ -989,14 +1023,19 @@ impl EmbeddedJob {
         }
         // a sidecar write still queued belongs to the catalog as it was before this
         s.settle_sidecar_writes()?;
-        let named = targets(s, command, p)?;
+        let mask = s.embedded.mask();
+        let named: Vec<PhotoId> = if mode == Mode::Pending {
+            s.catalog.photos().filter(|photo| s.catalog.embedded_pending(photo, mask)).map(|photo| photo.id).collect()
+        } else {
+            targets(s, command, p)?
+        };
         let mut job = EmbeddedJob {
             command,
             mode,
             confirm,
             overwrite,
             conflicts,
-            mask: s.embedded.mask(),
+            mask,
             items: Vec::new(),
             ids: Vec::new(),
             next: 0,
@@ -1125,9 +1164,9 @@ impl EmbeddedJob {
         match self.mode {
             Mode::Check => self.row(json!({"id": id.0, "state": state.key(), "changed": names(differing)})),
             Mode::ToCatalog => self.read_into_catalog(s, &p, path, &look, read),
-            Mode::ToFile | Mode::Newer if (write | held) != 0 => self.write_into_file(s, &p, path, &look, write, held),
-            Mode::ToFile | Mode::Newer if read != 0 => self.read_into_catalog(s, &p, path, &look, read),
-            Mode::ToFile | Mode::Newer => {
+            Mode::ToFile | Mode::Newer | Mode::Pending if (write | held) != 0 => self.write_into_file(s, &p, path, &look, write, held),
+            Mode::ToFile | Mode::Newer | Mode::Pending if read != 0 => self.read_into_catalog(s, &p, path, &look, read),
+            Mode::ToFile | Mode::Newer | Mode::Pending => {
                 self.unchanged = self.unchanged.saturating_add(1);
                 if differing != 0 {
                     self.left = self.left.saturating_add(1);
@@ -1136,9 +1175,29 @@ impl EmbeddedJob {
                 if let Some(why) = why {
                     row["why"] = json!(why);
                 }
+                let mut stamp = look.stamp.clone();
+                if self.give_up(&mut stamp, &look.prints) {
+                    row["problem"] = json!(EmbeddedProblem::Held.key());
+                    row["why"] = json!(OTHERWISE);
+                    if let Some(now) = s.catalog.photo(id).cloned() {
+                        record(s, &now, stamp);
+                    }
+                }
                 self.row(row);
             }
         }
+    }
+
+    /// Takes a photo whose file a flush has read off what waits to be written, when it still would: what is left of it
+    /// differs from the file with no baseline to go by, and reading the file again would not change that. It waits
+    /// again once its catalog values change.
+    fn give_up(&self, stamp: &mut EmbeddedStamp, prints: &EmbeddedPrints) -> bool {
+        if self.mode != Mode::Pending || !self.confirm || !stamp.pending(prints, self.mask) {
+            return false;
+        }
+        stamp.problem = Some(EmbeddedProblem::Held);
+        stamp.refused = embedded_fold(prints, self.mask);
+        true
     }
 
     /// Which way each differing category of a photo goes, if any.
@@ -1148,9 +1207,12 @@ impl EmbeddedJob {
         // over a value in `unread`
         let goes = |c: usize, st: St, unread: u16| {
             let newer = st == St::CatalogNewer && !has(unread, c);
+            // nothing is lost by filling in what the file says nothing of
+            let unsaid = st == St::Unknown && !has(unread, c) && look.file.snapshot.is_empty(c);
             match (self.mode, look.state) {
-                // nothing is lost by filling in what the file says nothing of
-                (Mode::ToFile, _) => self.overwrite || newer || (st == St::Unknown && !has(unread, c) && look.file.snapshot.is_empty(c)),
+                (Mode::ToFile, _) => self.overwrite || newer || unsaid,
+                (Mode::Pending, EmbeddedState::Conflict) => false,
+                (Mode::Pending, _) => newer || unsaid,
                 (Mode::Newer, EmbeddedState::Conflict) if self.conflicts == Conflicts::Catalog => newer || matches!(st, St::FileNewer | St::Conflict),
                 (Mode::Newer, EmbeddedState::CatalogNewer) => newer,
                 _ => false,
@@ -1173,7 +1235,8 @@ impl EmbeddedJob {
             (Mode::ToCatalog, _) => {
                 read(look.choose(|c, st| self.overwrite || st == St::FileNewer || (st == St::Unknown && look.catalog.is_empty(c))))
             }
-            (Mode::ToFile, _) | (Mode::Newer, EmbeddedState::CatalogNewer) => write(),
+            (Mode::Pending, EmbeddedState::Conflict) => neither("both sides changed: read or write the photo to say which one wins"),
+            (Mode::ToFile | Mode::Pending, _) | (Mode::Newer, EmbeddedState::CatalogNewer) => write(),
             (Mode::Newer, EmbeddedState::FileNewer) => read(look.choose(|_, st| st == St::FileNewer)),
             (Mode::Newer, EmbeddedState::Conflict) => match self.conflicts {
                 Conflicts::Skip => neither("both sides changed: say which one wins"),
@@ -1263,6 +1326,10 @@ impl EmbeddedJob {
                 stamp.refused = embedded_fold(&look.prints, self.mask);
             } else if new.is_some() {
                 stamp.refused = 0;
+            }
+            if self.give_up(&mut stamp, &look.prints) {
+                row["problem"] = json!(EmbeddedProblem::Held.key());
+                row["why"] = json!(OTHERWISE);
             }
             match new {
                 Some((bytes, _)) => {
@@ -1382,7 +1449,8 @@ impl EmbeddedJob {
         Ok(read)
     }
 
-    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated}`. All but a check add
+    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated, pending}` (`pending` are
+    /// the photos of the whole catalog that wait to be written now). All but a check add
     /// `plan`: `{read?, write?, left, differing}`, and with `confirm` commit what was read (that of a stopped job too)
     /// and add `{read?, written?, unchanged?, held, failed}`; files were written as the job went. It must therefore run
     /// inside a command.
@@ -1400,6 +1468,7 @@ impl EmbeddedJob {
             "counts": counts_json(&self.counts),
             "photos": self.rows,
             "truncated": self.truncated,
+            "pending": s.embedded_pending().0,
         });
         if self.mode == Mode::Check {
             return Ok(result);
@@ -1449,11 +1518,89 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
     job.finish(s)
 }
 
-/// `photo.embeddedMetadataPump`: does photos of the background job for about `budgetMs`, and ends it when the last
-/// is done or its row was stopped.
+/// Most photos one call of [`stamp_some`] looks at, and most it gives a baseline.
+const WALK: usize = 20_000;
+const STAMPS: usize = 500;
+
+/// Whether pending changes are to be written when quitting, by a build that can write files.
+fn lazy(s: &Session) -> bool {
+    s.embedded.write_on_close && !cfg!(target_arch = "wasm32")
+}
+
+/// Whether a category has no catalog print to tell a later edit by.
+fn lacks_baseline(stamp: Option<&EmbeddedStamp>) -> bool {
+    stamp.is_none_or(|stamp| (0..EMBEDDED_CATEGORIES.len()).any(|c| stamp.catalog.get(c).copied().unwrap_or(0) == 0))
+}
+
+/// `old` with the catalog's prints as they are now where it has none, which says nothing about the file: such a
+/// category stays unknown until the file is seen to say the same.
+fn with_baseline(old: Option<&EmbeddedStamp>, now: &EmbeddedPrints) -> EmbeddedStamp {
+    let fresh = EmbeddedStamp::provisional(now);
+    let Some(old) = old else { return fresh };
+    let mut stamp = EmbeddedStamp { catalog: fresh.catalog, ..old.clone() };
+    for (c, base) in stamp.catalog.iter_mut().enumerate() {
+        match old.catalog.get(c) {
+            Some(was) if *was != 0 => *base = *was,
+            _ => {
+                // (the file's half alone, as in a damaged catalog, is no agreement with what the catalog says today)
+                if let Some(file) = stamp.file.get_mut(c) {
+                    *file = 0;
+                }
+            }
+        }
+    }
+    stamp
+}
+
+/// While pending changes are to be written when quitting: gives photos that have none a baseline of what the catalog
+/// says now, a bounded number per call, so that their edits from here on wait to be written. No file is read, nothing
+/// becomes pending by it, and it is no undo step. Returns whether there is more to do.
+fn stamp_some(s: &mut Session) -> bool {
+    if !lazy(s) || s.embedded_run.stamped_at == Some(s.catalog.revision) {
+        return false;
+    }
+    let from = s.embedded_run.cursor;
+    // (a change made behind the walk since its last part is looked at by another walk)
+    let steady = from == 0 || s.embedded_run.steady == Some(s.catalog.revision);
+    let mut next = None;
+    let mut walked = 0usize;
+    let mut ops = Vec::new();
+    for p in s.catalog.photos_from(PhotoId(from)) {
+        if walked >= WALK || ops.len() >= STAMPS {
+            next = Some(p.id.0);
+            break;
+        }
+        walked = walked.saturating_add(1);
+        if p.embedded_unsupported().is_none() && lacks_baseline(p.embedded.as_ref()) {
+            let stamp = with_baseline(p.embedded.as_ref(), &s.catalog.embedded_snapshot(p).prints());
+            ops.push(Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) });
+        }
+    }
+    if !ops.is_empty()
+        && let Err(e) = s.apply_system(Op::Batch { ops })
+    {
+        log::warn!("photos were not given a baseline for writing their metadata into the image files: {e}");
+        // (tried again once the catalog changes, not at every pump)
+        s.embedded_run.cursor = 0;
+        s.embedded_run.stamped_at = Some(s.catalog.revision);
+        return false;
+    }
+    let now = s.catalog.revision;
+    s.embedded_run.cursor = next.unwrap_or(0);
+    s.embedded_run.steady = steady.then_some(now);
+    s.embedded_run.stamped_at = (steady && next.is_none()).then_some(now);
+    s.embedded_run.stamped_at.is_none()
+}
+
+/// `photo.embeddedMetadataPump`: gives some photos a baseline while they need one (`stamp_some`), then does photos of
+/// the background job for about `budgetMs`, and ends it when the last is done or its row was stopped.
 pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(10).min(1000));
-    let Some(mut job) = s.embedded_run.job.take() else { return Ok(json!({"running": false})) };
+    // (not once a read has gathered something: it takes over nothing for a photo whose record changed since)
+    let stamping = s.embedded_run.job.as_ref().is_none_or(|job| job.reads.is_empty()) && stamp_some(s);
+    let Some(mut job) = s.embedded_run.job.take() else {
+        return Ok(if stamping { json!({"running": false, "stamping": true}) } else { json!({"running": false}) });
+    };
     let began = web_time::Instant::now();
     // (the job is out of the session while it works, so a panic below drops it and its row)
     let more = loop {
@@ -1478,8 +1625,36 @@ impl Session {
         self.embedded_run.job.is_some()
     }
 
-    /// A frontend calls the pump (`photo.embeddedMetadataPump`) while this is true (the caller repeats it).
+    /// A frontend calls the pump (`photo.embeddedMetadataPump`) while this is true (the caller repeats it): for a job,
+    /// or because the catalog changed and photos new to it may need a baseline.
     pub fn embedded_wants_pump(&self) -> bool {
-        self.embedded_run.job.is_some()
+        self.embedded_run.job.is_some() || (lazy(self) && self.embedded_run.stamped_at != Some(self.catalog.revision))
+    }
+
+    /// The photos whose catalog metadata waits to be written into their files, and how many of those can be tried now:
+    /// all but the ones whose file was gone when it was last looked for and is known to be gone still. The photos are
+    /// gone through once per state of the catalog.
+    pub fn embedded_pending(&mut self) -> (usize, usize) {
+        let (revision, mask) = (self.catalog.revision, self.embedded.mask());
+        if self.embedded_run.waiting.as_ref().is_none_or(|w| (w.revision, w.mask) != (revision, mask)) {
+            let mut waiting = Waiting { revision, mask, queued: 0, missing: Vec::new() };
+            for p in self.catalog.photos().filter(|p| self.catalog.embedded_pending(p, mask)) {
+                waiting.queued = waiting.queued.saturating_add(1);
+                if p.embedded.as_ref().is_some_and(|stamp| stamp.problem == Some(EmbeddedProblem::Missing))
+                    && let Some(path) = crate::sidecar::file_path(p)
+                {
+                    waiting.missing.push(path.to_string());
+                }
+            }
+            self.embedded_run.waiting = Some(waiting);
+        }
+        let Some(waiting) = &self.embedded_run.waiting else { return (0, 0) };
+        let gone = waiting.missing.iter().filter(|path| self.media.availability.exists(path) == Some(false)).count();
+        (waiting.queued, waiting.queued.saturating_sub(gone))
+    }
+
+    /// Stop and drop the running job. What it already wrote is recorded; what a read had gathered is not taken over.
+    pub fn embedded_stop(&mut self) {
+        self.embedded_run.job = None;
     }
 }

@@ -18,8 +18,15 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   carries the new baseline: the categories the file changed, deletions included, and, only with `overwrite`, those the
   catalog or both sides changed. `photo.writeMetadataToImageFiles` writes the catalog's side into the files, and
   `photo.syncMetadataWithImageFiles` copies whichever side the baseline says is newer; unknown photos are left, and
-  conflicts too unless the call names the side that wins. There is no pending queue to flush, and nothing is written
-  when quitting.
+  conflicts too unless the call names the side that wins. `library.writePendingMetadata` writes everything that waits.
+  Nothing is written when quitting yet.
+* The pending queue is not a stored list: a photo is pending while its catalog values differ from its baseline, it is
+  no conflict, and no write was refused for exactly these values (`EmbeddedStamp::pending`). Undo, redo, bulk edits,
+  face names and label-set renames are covered by that, several edits count once, and the queue is as durable as the
+  catalog. With the option on (`writeOnClose`, off by default) photos without a baseline get a provisional one, the
+  catalog's values alone, recorded in steps by `photo.embeddedMetadataPump` without reading a file; it becomes a real
+  one only when the file is seen to say the same. A flush never writes over a conflict or a difference with no
+  baseline.
 * The writer handles JPEG only and changes nothing but the XMP packet: Exif and IPTC are left, so a value they state
   can't be cleared (it is held). It refuses links, hard links (not detectable on Windows), read-only files, more than
   one picture, signed content, trailing data, extended XMP and packets that do not fit, reads the new bytes back

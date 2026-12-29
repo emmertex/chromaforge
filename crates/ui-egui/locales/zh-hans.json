@@ -6894,6 +6894,8 @@
   "Works on raw files from cameras with a standard (Bayer) sensor, and on JPEG, PNG, TIFF and other finished pictures with a model made for them. Other raw files keep their normal noise reduction.": "适用于标准（拜耳）传感器相机的 RAW 文件；有专用模型时，也适用于 JPEG、PNG、TIFF 等成品图片。其他 RAW 文件保留常规降噪。",
   "Write Captions with AI": "使用 AI 撰写说明",
   "Write Metadata into Image Files": "将元数据写入图像文件",
+  "Write Pending Metadata Now": "立即写入等待中的元数据",
+  "Write Pending Metadata When Quitting": "退出时写入等待中的元数据",
   "Write Waiting XMP Sidecars": "写入等待中的 XMP 边车文件",
   "Write XMP Sidecars": "写入 XMP 附属文件",
   "Write XMP for Immich": "为 Immich 写入 XMP",

@@ -1,6 +1,6 @@
 //! Commands for the metadata inside image files (issue #2258): check it against the catalog, read it into the catalog,
-//! write it from the catalog, let the newer side win, report and show the photos by how they stand, and the
-//! preferences. The work is [`crate::embedded_sync`]'s.
+//! write it from the catalog, let the newer side win, write what waits, report and show the photos by how they stand,
+//! and the preferences. The work is [`crate::embedded_sync`]'s.
 
 use lcc_catalog::{EmbeddedProblem, EmbeddedState, Photo, PhotoId};
 use serde_json::{Value, json};
@@ -107,8 +107,9 @@ fn filter(s: &mut Session, p: &Value) -> Result<Value> {
             Shown::State(state) => s.catalog.embedded_state(photo, mask) == state,
             Shown::Mismatch => match s.catalog.embedded_state(photo, mask) {
                 EmbeddedState::CatalogNewer | EmbeddedState::FileNewer | EmbeddedState::Conflict => true,
-                // (a photo never checked is unknown too, and is no mismatch anyone has seen)
-                EmbeddedState::Unknown => photo.embedded.is_some(),
+                // (a photo never checked is unknown too, and is no mismatch anyone has seen: its stamp, if any, says
+                // nothing of the file)
+                EmbeddedState::Unknown => photo.embedded.as_ref().is_some_and(|stamp| !stamp.file.is_empty()),
                 _ => false,
             },
             Shown::Pending => s.catalog.embedded_pending(photo, mask),
@@ -159,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Metadata in Image Files",
             [],
             None,
-            "{ids? | scope?: selection|view|all | folder? | album?, background?: false}: reads the metadata inside each JPEG original (header only; sidecars are ignored), compares it with the catalog per category and records what it saw; changes no metadata and no file → {command, preview, total, done, cancelled, ids, counts: {inSync, catalogNewer, fileNewer, conflict, unknown, unsupported, missing, unreadable}, photos: [{id, state, changed: [category], why?, error?}], truncated}. Which side is newer comes from the recorded baseline, never from file dates; without one the state is unknown. Only JPEG is supported: other formats, virtual copies, browsed photos and previews that stand in for an original kept elsewhere are `unsupported` (`why`: format, virtualCopy, browsed, previewOnly, notAFile, deleted). With `background: true` → {started, total}, then photo.embeddedMetadataPump",
+            "{ids? | scope?: selection|view|all | folder? | album?, background?: false}: reads the metadata inside each JPEG original (header only; sidecars are ignored), compares it with the catalog per category and records what it saw; changes no metadata and no file → {command, preview, total, done, cancelled, ids, counts: {inSync, catalogNewer, fileNewer, conflict, unknown, unsupported, missing, unreadable}, photos: [{id, state, changed: [category], why?, error?}], truncated, pending}. Which side is newer comes from the recorded baseline, never from file dates; without one the state is unknown. `pending` counts the photos of the whole catalog that wait to be written. Only JPEG is supported: other formats, virtual copies, browsed photos and previews that stand in for an original kept elsewhere are `unsupported` (`why`: format, virtualCopy, browsed, previewOnly, notAFile, deleted). With `background: true` → {started, total}, then photo.embeddedMetadataPump",
             native,
             |s, p| crate::embedded_sync::run(s, "photo.checkEmbeddedMetadata", Mode::Check, p)
         ),
@@ -191,6 +192,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| crate::embedded_sync::run(s, "photo.syncMetadataWithImageFiles", Mode::Newer, p)
         ),
         cmd!(
+            "library.writePendingMetadata",
+            "Write Pending Metadata Now",
+            [],
+            None,
+            "{confirm?: false, background?: false}: writes the catalog's metadata into the JPEG originals of all photos whose metadata changed since it last agreed with the file. Without `confirm: true` it only previews. What the catalog alone changed is written, and what the file says nothing of; a photo another program changed too (a conflict) is never written, and neither is a value of which the file says something else with no baseline to tell which is newer. A photo whose file is missing or fails for the moment goes on waiting; one that can't be written (refused, held, no baseline) keeps its `problem` and does not wait any more until its catalog values change → as photo.writeMetadataToImageFiles",
+            native,
+            |s, p| crate::embedded_sync::run(s, "library.writePendingMetadata", Mode::Pending, p)
+        ),
+        cmd!(
             query "photo.embeddedMetadataStatus",
             "Image File Metadata Status",
             [],
@@ -217,12 +227,16 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             prefs
         ),
+        cmd!("library.toggleWriteMetadataOnClose", "Write Pending Metadata When Quitting", [], None, "{} → the preferences", always, |s, _| {
+            let on = !s.embedded.write_on_close;
+            prefs(s, &json!({"writeOnClose": on}))
+        }),
         cmd!(
             query "photo.embeddedMetadataPump",
             "Check, Read or Write Image File Metadata in the Background",
             [],
             None,
-            "{budgetMs?: 10} → {running: false} | {running: true, done, total} | {running: false, result}: advances a job started with `background: true` for about `budgetMs` (0–1000)",
+            "{budgetMs?: 10} → {running: false, stamping?} | {running: true, done, total} | {running: false, result}: advances a job started with `background: true` for about `budgetMs` (0–1000). While `writeOnClose` is on it also notes, some photos per call, what the catalog says of JPEG originals never checked, so that their later edits wait to be written (no file is read; `stamping: true`: call it again for the rest)",
             always,
             crate::embedded_sync::pump
         ),

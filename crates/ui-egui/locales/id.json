@@ -6894,6 +6894,8 @@
   "Works on raw files from cameras with a standard (Bayer) sensor, and on JPEG, PNG, TIFF and other finished pictures with a model made for them. Other raw files keep their normal noise reduction.": "Berfungsi pada file raw dari kamera dengan sensor standar (Bayer), dan pada JPEG, PNG, TIFF, serta gambar jadi lainnya dengan model yang dibuat untuknya. File raw lainnya tetap memakai pengurangan noise biasa.",
   "Write Captions with AI": "Tulis keterangan dengan AI",
   "Write Metadata into Image Files": "Tulis metadata ke file gambar",
+  "Write Pending Metadata Now": "Tulis metadata yang tertunda sekarang",
+  "Write Pending Metadata When Quitting": "Tulis metadata yang tertunda saat keluar",
   "Write Waiting XMP Sidecars": "Tulis file sidecar XMP yang tertunda",
   "Write XMP Sidecars": "Tulis sidecar XMP",
   "Write XMP for Immich": "Tulis XMP untuk Immich",

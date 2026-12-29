@@ -6894,6 +6894,8 @@
   "Works on raw files from cameras with a standard (Bayer) sensor, and on JPEG, PNG, TIFF and other finished pictures with a model made for them. Other raw files keep their normal noise reduction.": "Працює з RAW-файлами камер зі стандартною матрицею (Байєра), а з моделлю для них також і з JPEG, PNG, TIFF та іншими готовими зображеннями. Інші RAW-файли зберігають звичайне шумозаглушення.",
   "Write Captions with AI": "Написати підписи за допомогою ШІ",
   "Write Metadata into Image Files": "Записати метадані у файли зображень",
+  "Write Pending Metadata Now": "Записати метадані, що очікують, зараз",
+  "Write Pending Metadata When Quitting": "Записувати метадані, що очікують, під час виходу",
   "Write Waiting XMP Sidecars": "Записати XMP-файли, що очікують",
   "Write XMP Sidecars": "Записати супровідні файли XMP",
   "Write XMP for Immich": "Записати XMP для Immich",

@@ -6894,6 +6894,8 @@
   "Works on raw files from cameras with a standard (Bayer) sensor, and on JPEG, PNG, TIFF and other finished pictures with a model made for them. Other raw files keep their normal noise reduction.": "Hoạt động với tệp RAW từ máy ảnh có cảm biến tiêu chuẩn (Bayer), và với JPEG, PNG, TIFF cùng các ảnh hoàn thiện khác khi có mô hình dành cho chúng. Các tệp RAW khác giữ cách giảm nhiễu thông thường.",
   "Write Captions with AI": "Viết chú thích bằng AI",
   "Write Metadata into Image Files": "Ghi siêu dữ liệu vào các tệp ảnh",
+  "Write Pending Metadata Now": "Ghi siêu dữ liệu đang chờ ngay",
+  "Write Pending Metadata When Quitting": "Ghi siêu dữ liệu đang chờ khi thoát",
   "Write Waiting XMP Sidecars": "Ghi các sidecar XMP đang chờ",
   "Write XMP Sidecars": "Ghi sidecar XMP",
   "Write XMP for Immich": "Ghi XMP cho Immich",
