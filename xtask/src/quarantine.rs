@@ -239,9 +239,10 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
     c.args(["nextest", "run", "--workspace", "--profile", "ci"]);
     let mut what = "cargo nextest run --workspace --profile ci".to_string();
     // the big tests (ci/big-tests.toml) are held back where memory is short
-    let (available_mb, jobs) = crate::ci_memory_and_jobs();
+    let (available_mb, _) = crate::ci_memory_and_jobs();
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = crate::big_tests::test_threads(std::env::var("NEXTEST_TEST_THREADS").ok().as_deref(), jobs, cpus);
+    let inherited = std::env::var_os("NEXTEST_TEST_THREADS");
+    let threads = crate::big_tests::test_threads(&c, inherited.as_deref(), cpus);
     let dir = crate::dist::target_dir(root).join("tmp");
     if let Some(config) = crate::big_tests::tool_config(root, &dir, threads, available_mb)? {
         c.args(["--tool-config-file", &config]);

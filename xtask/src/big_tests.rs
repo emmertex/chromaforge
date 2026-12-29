@@ -7,7 +7,9 @@
 //! there is no room for, so the big test behind a running one would hold up every test after it. A test whose group is
 //! full is set aside instead, and the tests after it start.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::quarantine::{ident_ok, nextest_filter};
 
@@ -17,6 +19,9 @@ pub const FILE: &str = "ci/big-tests.toml";
 const BIG_TEST_MB: u64 = 6 * 1024;
 
 /// A listed test: its package and its path in that package's library.
+/// Nextest's thread count, as an environment variable.
+const THREADS_VAR: &str = "NEXTEST_TEST_THREADS";
+
 #[derive(Debug, PartialEq)]
 pub struct Big {
     pub package: String,
@@ -85,18 +90,25 @@ pub fn slots(threads: usize, available_mb: Option<u64>) -> Option<Slots> {
     Some(Slots { each, at_once })
 }
 
-/// The test threads nextest runs with: what `NEXTEST_TEST_THREADS` asks for where the person set it (a number,
-/// `num-cpus`, or a negative number for that many fewer than the `cpus`), else `jobs`.
-pub fn test_threads(set: Option<&str>, jobs: usize, cpus: usize) -> usize {
-    match set {
-        Some("num-cpus") => cpus.max(1),
+/// The test threads nextest will run `command` with: `NEXTEST_TEST_THREADS` as the command sets it, else as
+/// `inherited` from the person's environment (a number, `num-cpus`, or a negative number for that many fewer than
+/// the `cpus`), else one per CPU, nextest's default. Read from the command rather than worked out again, so
+/// whatever [`crate::cargo`] put there counts, a cap included.
+pub fn test_threads(command: &Command, inherited: Option<&OsStr>, cpus: usize) -> usize {
+    let set = match command.get_envs().find(|(key, _)| *key == OsStr::new(THREADS_VAR)) {
+        Some((_, own)) => own,
+        None => inherited,
+    };
+    let cpus = cpus.max(1);
+    match set.and_then(OsStr::to_str) {
+        Some("num-cpus") => cpus,
         Some(text) => match text.parse::<i64>() {
             Ok(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
             Ok(n) if n < 0 => cpus.saturating_sub(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)).max(1),
             // nextest refuses anything else itself
-            _ => jobs,
+            _ => cpus,
         },
-        None => jobs,
+        None => cpus,
     }
 }
 
@@ -172,16 +184,25 @@ mod tests {
     }
 
     #[test]
-    fn the_threads_are_what_was_asked_for() {
-        assert_eq!(test_threads(None, 7, 10), 7);
-        assert_eq!(test_threads(Some("4"), 7, 10), 4);
-        assert_eq!(test_threads(Some("num-cpus"), 7, 10), 10);
-        assert_eq!(test_threads(Some("-2"), 7, 10), 8);
-        assert_eq!(test_threads(Some("-10"), 7, 10), 1);
-        assert_eq!(test_threads(Some("-99"), 7, 10), 1);
-        for refused in ["0", "", "many", "3.5"] {
-            assert_eq!(test_threads(Some(refused), 7, 10), 7, "{refused}");
+    fn the_thread_count_is_the_one_nextest_is_given() {
+        let os = OsStr::new;
+        let plain = Command::new("cargo");
+        let mut capped = Command::new("cargo");
+        capped.env(THREADS_VAR, "4");
+        // what the command sets wins over what it would inherit
+        assert_eq!(test_threads(&capped, Some(os("16")), 10), 4);
+        assert_eq!(test_threads(&plain, Some(os("16")), 10), 16);
+        assert_eq!(test_threads(&plain, None, 10), 10, "nextest's default");
+        assert_eq!(test_threads(&plain, Some(os("num-cpus")), 10), 10);
+        assert_eq!(test_threads(&plain, Some(os("-2")), 10), 8);
+        assert_eq!(test_threads(&plain, Some(os("-10")), 10), 1);
+        assert_eq!(test_threads(&plain, Some(os("-99")), 10), 1);
+        for refused in ["", "0", "four", "1.5"] {
+            assert_eq!(test_threads(&plain, Some(os(refused)), 10), 10, "{refused}");
         }
+        let mut removed = Command::new("cargo");
+        removed.env_remove(THREADS_VAR);
+        assert_eq!(test_threads(&removed, Some(os("16")), 10), 10, "removed, so not inherited");
     }
 
     #[test]

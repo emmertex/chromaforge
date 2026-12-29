@@ -277,8 +277,7 @@ pub fn cargo() -> Command {
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
         let jobs = ci_memory_and_jobs().1.to_string();
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
-        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone). One that holds
-        // several GiB is listed in ci/big-tests.toml and claims more than one of them.
+        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
             ("CARGO_BUILD_JOBS", jobs.as_str()),
