@@ -52,7 +52,7 @@
   "A profile “{name}” is already there.": "描述檔「{name}」已存在。",
   "A saved location named “{name}” already exists": "已有名為「{name}」的儲存位置",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "已有名為 {name} 的範本：請選擇其他名稱（指令碼可用 `replace: true` 覆寫它）",
-  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "已有名為 {name} 的範本：要覆寫它請先套用該範本（指令碼可給 `replace: true`），或選擇其他名稱",
+  "A template named {name} already exists: choose another name, or to save over it apply it, type its name in the Template Browser and press + (a script can give `replace: true`)": "已有名為 {name} 的範本：請選擇其他名稱；要覆寫它，請先套用該範本，在範本瀏覽器中輸入其名稱，然後按 +（指令碼可給 `replace: true`）",
   "A test information message. It stays {secs} s.": "測試資訊訊息。它會顯示 {secs} 秒。",
   "A test message with a button. It stays {secs} s.": "附有按鈕的測試訊息。它會顯示 {secs} 秒。",
   "A test warning. It stays {secs} s.": "測試警告。它會顯示 {secs} 秒。",

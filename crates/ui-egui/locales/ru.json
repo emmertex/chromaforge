@@ -5865,6 +5865,7 @@
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Некоторые файлы названий мест не удалось загрузить, поэтому названия регионов и стран могут отсутствовать. Обновите названия мест, чтобы повторить попытку.",
   "Some rules need fixing (Edit Smart Collection…):": "Некоторые условия нужно исправить (Изменить смарт-коллекцию…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Некоторые сохранённые настройки печати не удалось прочитать. Перед изменением print.json рядом сохраняется его копия.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "У некоторых шаблонов печати имя уже было занято, и они переименованы. Перед изменением print.json рядом сохраняется его копия.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Не удалось прочитать некоторые сохранённые параметры печати. Они остаются в print.json и не используются.",
   "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Часть текста на этой странице не удалось нарисовать (он слишком велик или его шрифт нельзя использовать).",
   "Sort": "Сортировка",

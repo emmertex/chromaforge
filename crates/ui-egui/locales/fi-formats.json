@@ -52,7 +52,7 @@
   "A profile “{name}” is already there.": "Profiili ”{name}” on jo olemassa.",
   "A saved location named “{name}” already exists": "Tallennettu sijainti nimeltä ”{name}” on jo olemassa",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Mallipohja nimeltä {name} on jo olemassa: valitse toinen nimi (skripti voi korvata sen asetuksella `replace: true`)",
-  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Mallipohja nimeltä {name} on jo olemassa: korvaa se ottamalla se ensin käyttöön (skripti voi antaa `replace: true`), tai valitse toinen nimi",
+  "A template named {name} already exists: choose another name, or to save over it apply it, type its name in the Template Browser and press + (a script can give `replace: true`)": "Mallipohja nimeltä {name} on jo olemassa: valitse toinen nimi, tai korvaa se ottamalla se käyttöön, kirjoittamalla sen nimi Mallipohjaselaimeen ja painamalla + (skripti voi antaa `replace: true`)",
   "A test information message. It stays {secs} s.": "Tietoviestin testi. Se näkyy {secs} s.",
   "A test message with a button. It stays {secs} s.": "Painikkeellisen viestin testi. Se näkyy {secs} s.",
   "A test warning. It stays {secs} s.": "Varoituksen testi. Se näkyy {secs} s.",

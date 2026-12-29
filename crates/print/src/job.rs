@@ -1,5 +1,8 @@
 //! Print job settings and layout builder (`Single Image/Contact Sheet`, `Picture Package`, `Custom Package`).
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use lcc_layout::grid::Grid;
 use lcc_layout::render::{photo_placement, quarter_turns};
 use lcc_layout::{
@@ -663,8 +666,24 @@ impl PrintSettings {
         Ok(doc)
     }
 
+    /// The photos a Custom Package already has in a cell: a job doesn't deal them into its empty cells as well, so
+    /// rendering a print with its own photos gives the pages as placed. Empty for other layouts, and with Repeat One
+    /// Photo per Page, where every photo gets pages of its own.
+    pub fn placed_photos(&self) -> HashSet<&str> {
+        match &self.layout {
+            LayoutStyle::CustomPackage { pages } if !self.image.repeat_one => {
+                pages.iter().flat_map(|p| p.photo_cells()).filter_map(|c| c.photo.as_deref()).collect()
+            }
+            _ => HashSet::new(),
+        }
+    }
+
     /// The pages for `photos` (catalog ids as text).
     pub fn build(&self, photos: &[String]) -> Result<Document> {
+        let placed = self.placed_photos();
+        let dealt: Cow<'_, [String]> =
+            if placed.is_empty() { photos.into() } else { photos.iter().filter(|p| !placed.contains(p.as_str())).cloned().collect() };
+        let photos: &[String] = &dealt;
         self.page_count(photos.len())?;
         let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
         let templates = self.templates()?;
@@ -1138,6 +1157,25 @@ mod tests {
         let doc = s.build(&ids(4)).unwrap();
         assert_eq!(doc.pages.len(), 2); // 3 free cells per page
         assert!(doc.pages.iter().all(|p| p.cells[0].as_photo().unwrap().photo.as_deref() == Some("fixed")));
+    }
+
+    /// A saved print rendered with its own photos: a placed photo isn't dealt into an empty cell as well.
+    #[test]
+    fn a_placed_photo_is_not_dealt_into_an_empty_cell() {
+        let (_, mut s) = builtin_templates().into_iter().find(|(n, _)| n == "Custom Centered").unwrap();
+        let LayoutStyle::CustomPackage { pages } = &mut s.layout else { panic!("Custom Centered is a custom package") };
+        let free = pages[0].cells.len() - 1;
+        pages[0].cells[0].as_photo_mut().unwrap().photo = Some("1".into());
+        let only_placed = s.build(&["1".to_string()]).unwrap();
+        assert_eq!(only_placed.pages.len(), 1);
+        assert_eq!(only_placed.pages[0].photo_cells().filter(|c| c.photo.is_none()).count(), free, "empty cells stay empty");
+        // a photo that isn't placed is still dealt, and so is every photo with Repeat One Photo per Page
+        let other = s.build(&["1".to_string(), "2".to_string()]).unwrap();
+        assert_eq!(other.pages.len(), 1);
+        assert_eq!(other.pages[0].photo_cells().filter(|c| c.photo.as_deref() == Some("2")).count(), 1);
+        s.image.repeat_one = true;
+        assert!(s.placed_photos().is_empty());
+        assert_eq!(s.build(&["1".to_string()]).unwrap().pages[0].photo_cells().filter(|c| c.photo.as_deref() == Some("1")).count(), free + 1);
     }
 
     #[test]

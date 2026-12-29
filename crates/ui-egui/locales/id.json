@@ -5865,6 +5865,7 @@
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Beberapa berkas nama tempat tidak dapat diunduh, sehingga nama negara bagian dan negara mungkin tidak ada. Perbarui nama tempat untuk mencoba lagi.",
   "Some rules need fixing (Edit Smart Collection…):": "Beberapa aturan perlu diperbaiki (Edit koleksi pintar…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Sebagian pengaturan cetak yang tersimpan tidak dapat dibaca. Salinan print.json disimpan di sebelahnya sebelum file itu diubah.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Beberapa templat cetak memakai nama yang sudah dipakai dan telah diganti namanya. Salinan print.json disimpan di sebelahnya sebelum diubah.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Sebagian pengaturan cetak yang tersimpan tidak dapat dibaca. Pengaturan itu tetap ada di print.json dan tidak dipakai.",
   "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Sebagian teks di halaman ini tidak dapat digambar (terlalu besar, atau fontnya tidak dapat digunakan).",
   "Sort": "Urutkan",
