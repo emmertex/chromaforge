@@ -9,7 +9,7 @@ Partial.
 
 - **Desktop** exposes an accessibility tree: VoiceOver (macOS), Narrator (Windows), Orca (Linux).
 - Buttons, sliders, fields, thumbnails (name, rating, flag, label), the Map, Book, Slideshow, Print and Web panels, Metadata and Navigator are named.
-- **Tab** and **Shift+Tab** move through the window's controls with the Alternative keymap (**Edit ▸ Keymap**). With the Classic keymap they hide and show the panels in the main window.
+- **Tab** and **Shift+Tab** move through the window's controls with the Alternative keymap (**Edit ▸ Settings ▸ Shortcuts**). With the Classic keymap they hide and show the panels in the main window.
 - The control with the keyboard focus carries an **outline**. A click hides it until you press a key. Text fields and the handles on the photo show focus their own way.
 - A list or panel that scrolls brings the control you Tab to into view.
 - **Resize bars** take the focus: ← and → move a side panel's edge or the Export column's divider, ↑ and ↓ the filmstrip's top edge and the grips under the Presets and Manage Effect Presets lists. With both side panels shown, **Shift+←** or **Shift+→** gives them the same width.
