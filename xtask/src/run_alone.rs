@@ -1,4 +1,5 @@
-//! The run-alone lane of `ci --quick` and `affected-tests` (`ci/run-alone.toml`, `docs/ci.md` → Run alone). Each test
+//! The run-alone lane of the gate (`ci/run-alone.toml`, `docs/ci.md` → Run alone). Under nextest (CI) the listed
+//! tests are a second, one-at-a-time run (`crate::quarantine::ci_test`). Otherwise each test
 //! program runs with as many threads as the machine can take, less the listed tests, which then run one at a time,
 //! each in a process of its own (a test can be upset by what another left behind). A
 //! test that fails in the first run is run again by itself: passing there is a strike (the step passes and says so),
@@ -58,6 +59,14 @@ pub struct Entry {
     pub kind: Kind,
     pub reason: String,
     pub review: String,
+}
+
+impl Entry {
+    /// The nextest filter for this test.
+    pub fn filter(&self) -> String {
+        let (package, test) = self.name.split_once("::").unwrap_or((&self.name, ""));
+        crate::quarantine::nextest_filter(package, self.binary.as_deref(), test)
+    }
 }
 
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
@@ -515,6 +524,30 @@ mod tests {
             let e = parse(&text).unwrap_err();
             assert!(e.contains(says), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn under_nextest_listed_tests_are_kept_out_of_the_first_run_and_quarantined_ones_out_of_both() {
+        let entries = parse(
+            "[[test]]\nname = \"lcc-a::m::t\"\nkind = \"load\"\nreason = \"r\"\nreview = \"2027-01-02\"\n\
+             [[test]]\nname = \"lcc-a::u\"\nbinary = \"it\"\nkind = \"load\"\nreason = \"r\"\nreview = \"2027-01-02\"\n",
+        )
+        .unwrap();
+        let listed: Vec<String> = entries.iter().map(Entry::filter).collect();
+        assert_eq!(listed, ["(binary_id(=lcc-a) & test(=m::t))", r"(binary_id(/^lcc-a::((bin|example|bench)\/)?it$/) & test(=u))"]);
+        assert_eq!(crate::quarantine::lanes(&[], &[]), (None, None));
+        let (together, alone) = crate::quarantine::lanes(&[], &listed);
+        assert_eq!(together.unwrap(), format!("not ({} | {})", listed[0], listed[1]));
+        assert_eq!(alone.unwrap(), format!("({} | {})", listed[0], listed[1]));
+        let quarantined = crate::quarantine::parse(
+            "[[test]]\nname = \"lcc-b::q\"\nplatforms = [\"linux\"]\nissue = \"#1\"\nuntil = \"2027-01-02\"\nreason = \"r\"\n",
+        )
+        .unwrap();
+        let active: Vec<&crate::quarantine::Entry> = quarantined.iter().collect();
+        let (together, alone) = crate::quarantine::lanes(&active, &listed);
+        let q = quarantined[0].filter();
+        assert_eq!(together.unwrap(), format!("not ({q} | {} | {})", listed[0], listed[1]));
+        assert_eq!(alone.unwrap(), format!("({} | {}) & not ({q})", listed[0], listed[1]));
     }
 
     #[test]
