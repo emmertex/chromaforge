@@ -28,6 +28,7 @@
   - `windows`: `crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`
   - `toasts`: `crates/ui-egui/toasts.json` errors ≠ plain toast
   - `threads`: `crates/engine/threads.json`. Every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked
+  - `process-versions`: the numbers in `crates/develop/src/settings.rs` are V1 to Vn in order, and each has its row in `docs/process-versions.md`
   - `clippy`: `-D warnings`; denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*` (JSON via `json_ext::JsonExt::field`)
   - `heif`: clippy of `lcc-codecs` with the `heif` feature
   - `stamp`: fmt + clippy of `sdk/stamp`; `--quick` runs its clippy only on changes
