@@ -73,6 +73,8 @@ mod drop_overlay;
 pub mod duplicates_ui;
 mod edit_in;
 pub mod email_photo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod embedded_ui;
 mod enhance_pump;
 pub mod enhance_ui;
 mod export_detail;
@@ -340,6 +342,8 @@ mod tests_edit_panels;
 #[cfg(test)]
 mod tests_edit_sections;
 #[cfg(test)]
+mod tests_embedded_ui;
+#[cfg(test)]
 mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
@@ -605,6 +609,8 @@ mod tests_profiles_layout;
 mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
+#[cfg(test)]
+mod tests_quit_metadata;
 #[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
@@ -1242,6 +1248,9 @@ pub enum QuitPrompt {
     Switch { text: String, then: PendingSwitch },
     /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
     BackupIncomplete(String),
+    /// Metadata changes wait to be written into their image files (issue #2258): Write and Quit, Quit Without Writing, or
+    /// Cancel. It stays up while they are written, and when some could not be.
+    Metadata(String),
 }
 
 impl QuitPrompt {
@@ -1253,7 +1262,7 @@ impl QuitPrompt {
             | QuitPrompt::Backup(text)
             | QuitPrompt::BackupFailed(text)
             | QuitPrompt::Switch { text, .. } => text,
-            QuitPrompt::BackupIncomplete(text) => text,
+            QuitPrompt::BackupIncomplete(text) | QuitPrompt::Metadata(text) => text,
         }
     }
 }
@@ -2220,6 +2229,13 @@ impl LccApp {
     /// shows the collection it made. ([`LccApp::run_typed`], an agent's way in, adds nothing.)
     fn as_a_person(id: &str, mut params: Value) -> Value {
         if id == "album.saveQuick" {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
+        // the metadata inside image files: the window that says what would be done, or was (a call that names
+        // `background` pumps the job itself)
+        if !cfg!(target_arch = "wasm32") && menubar::is_image_file_job(id) && params.get("background").is_none() {
             let mut object = params.as_object().cloned().unwrap_or_default();
             object.entry("show").or_insert(Value::Bool(true));
             params = Value::Object(object);
@@ -3799,6 +3815,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
             self.ui.sidecars_waiting = waiting;
+            if ready {
+                embedded_ui::poll(self, ctx);
+            }
         }
         self.lap(&mut lap, "logic.sidecars");
         // Settings → Import: open the import review when a camera or card is connected

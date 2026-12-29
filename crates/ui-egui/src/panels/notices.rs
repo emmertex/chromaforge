@@ -127,10 +127,15 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) and those that can't be stopped but must finish (moving photos, Photos
-/// importing) are asked about first; then changes that couldn't be written are retried — the log, then a snapshot of
-/// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
-/// are not asked about; the log names any still running as the window closes.
+/// importing) are asked about first, then metadata that waits to be written into image files, then a backup that is due;
+/// then changes that couldn't be written are retried — the log, then a snapshot of everything in memory. Tasks that
+/// lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop)) are not asked about; the log names
+/// any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // a second quit request neither asks again nor takes the write of this quit for a task it would cut short
+    if matches!(app.quit_prompt, Some(QuitPrompt::Metadata(_))) {
+        return false;
+    }
     // a restore moves the catalog's files: the app quits when it has ended, and its card says so
     #[cfg(not(target_arch = "wasm32"))]
     if app.session.restore_running() {
@@ -153,6 +158,11 @@ pub fn may_close(app: &mut LccApp) -> bool {
         && let Some(text) = tasks_question(&app.session.activity)
     {
         app.quit_prompt = Some(QuitPrompt::Tasks(text));
+        return false;
+    }
+    // metadata that waits for its image files (issue #2258); before the backup, which then holds what was written
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::embedded_ui::ask_before_quitting(app) {
         return false;
     }
     // a catalog backup due: asked once, as Lightroom Classic asks when it closes (the web keeps no catalog folder);
@@ -402,11 +412,13 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
 }
 
 /// The user called the quit off: a later quit is a new one. It doesn't log its tasks outlasting this one's wait, plug-in
-/// background work restarts, and the backup is asked about again if one is due (an answer given to this quit, such as
-/// Skip This Time or a backup already made, doesn't stand for the next).
-fn quit_called_off(app: &mut LccApp) {
+/// background work restarts, and the backup and the metadata that waits are asked about again if there is reason to (an
+/// answer given to this quit, such as Skip This Time or a backup already made, doesn't stand for the next).
+pub(crate) fn quit_called_off(app: &mut LccApp) {
     app.quit_wait_timed_out = None;
     app.exit_backup = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    app.catalog_ui.embedded.quit_called_off();
     app.session.activity.quit_called_off();
 }
 
@@ -710,6 +722,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 app.ui.quit = true;
             }
         }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.quit_prompt, Some(QuitPrompt::Metadata(_))) {
+        crate::embedded_ui::quit_card(app, ctx);
         return;
     }
     if let Some(QuitPrompt::Backup(text)) = app.quit_prompt.clone() {

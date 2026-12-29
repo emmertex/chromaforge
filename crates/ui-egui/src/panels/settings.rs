@@ -1497,6 +1497,48 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    // issue #2258: image files are read and written by the desktop app only
+    if !cfg!(target_arch = "wasm32") {
+        cards.card(ui, "Metadata in image files", |ui| {
+            const PREFS: &str = "library.embeddedMetadataPreferences";
+            let mut e = app.session.embedded;
+            hint(ui, t, crate::i18n::tr("Only JPEG originals take part. Other photos are reported as not supported."));
+            if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
+                let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
+            }
+            hint(ui, t, crate::i18n::tr("Compared, read and written:"));
+            if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
+                let _ = app.run(PREFS, json!({"rating": e.rating}));
+            }
+            if check(ui, "settings.embeddedLabel", &mut e.label, "Label") {
+                let _ = app.run(PREFS, json!({"label": e.label}));
+            }
+            if check(ui, "settings.embeddedPick", &mut e.pick, "Flag") {
+                let _ = app.run(PREFS, json!({"pick": e.pick}));
+            }
+            if check(ui, "settings.embeddedTitle", &mut e.title, "Title") {
+                let _ = app.run(PREFS, json!({"title": e.title}));
+            }
+            if check(ui, "settings.embeddedCaption", &mut e.caption, "Caption") {
+                let _ = app.run(PREFS, json!({"caption": e.caption}));
+            }
+            if check(ui, "settings.embeddedKeywords", &mut e.keywords, "Keywords") {
+                let _ = app.run(PREFS, json!({"keywords": e.keywords}));
+            }
+            if check(ui, "settings.embeddedPeople", &mut e.people, "People") {
+                let _ = app.run(PREFS, json!({"people": e.people}));
+            }
+            if check(ui, "settings.embeddedCreator", &mut e.creator, "Creator") {
+                let _ = app.run(PREFS, json!({"creator": e.creator}));
+            }
+            if check(ui, "settings.embeddedCopyright", &mut e.copyright, "Copyright") {
+                let _ = app.run(PREFS, json!({"copyright": e.copyright}));
+            }
+            if check(ui, "settings.embeddedGps", &mut e.gps, "GPS") {
+                let _ = app.run(PREFS, json!({"gps": e.gps}));
+            }
+        });
+    }
     if app.session.library.is_none() {
         cards.card(ui, "", |ui| hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits.")));
     }

@@ -272,7 +272,28 @@ pub(crate) fn more_windows() -> Vec<(&'static str, fn(&mut Headless))> {
             h.app.catalog_ui.dialog = Some(C::XmpConflict { command: "photo.saveMetadataToFile".into(), ids: vec![1], affected: 1 });
         }),
         ("Restore Catalog from Backup", |h| h.app.catalog_ui.dialog = Some(C::RestoreCatalog(backups()))),
+        ("Metadata in Image Files", |h| h.app.catalog_ui.dialog = Some(C::EmbeddedSync(image_file_preview()))),
     ]
+}
+
+/// A preview of a synchronization with photos in every state, and every choice there is.
+fn image_file_preview() -> crate::embedded_ui::Shown {
+    let photos: Vec<Value> = (0..30)
+        .map(|i| json!({"id": i, "state": "conflict", "changed": ["title", "keywords", "copyright"], "held": ["people", "gps"], "why": "both sides changed: say which one wins"}))
+        .collect();
+    let report = json!({
+        "command": "photo.syncMetadataWithImageFiles", "preview": true, "total": 88, "done": 88, "cancelled": false, "ids": [1], "photos": photos,
+        "counts": {"inSync": 11, "catalogNewer": 11, "fileNewer": 11, "conflict": 11, "unknown": 11, "unsupported": 11, "missing": 11, "unreadable": 11},
+        "plan": {"write": 11, "read": 11, "left": 22, "differing": 44}, "truncated": false, "pending": 11,
+    });
+    crate::embedded_ui::Shown {
+        command: "photo.syncMetadataWithImageFiles".into(),
+        report: std::sync::Arc::new(report),
+        overwrite: false,
+        conflicts: "skip".into(),
+        scope: Some("selection".into()),
+        problems: false,
+    }
 }
 
 /// Thirty backups to choose from.

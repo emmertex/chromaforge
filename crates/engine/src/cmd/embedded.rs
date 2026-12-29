@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.checkEmbeddedMetadata",
             "Check Metadata in Image Files",
-            [],
+            ["Metadata", "Image File Metadata"],
             None,
             "{ids? | scope?: selection|view|all | folder? | album?, background?: false}: reads the metadata inside each JPEG original (header only; sidecars are ignored), compares it with the catalog per category and records what it saw; changes no metadata and no file → {command, preview, total, done, cancelled, ids, counts: {inSync, catalogNewer, fileNewer, conflict, unknown, unsupported, missing, unreadable}, photos: [{id, state, changed: [category], why?, error?}], truncated, pending}. Which side is newer comes from the recorded baseline, never from file dates; without one the state is unknown. `pending` counts the photos of the whole catalog that wait to be written. Only JPEG is supported: other formats, virtual copies, browsed photos and previews that stand in for an original kept elsewhere are `unsupported` (`why`: format, virtualCopy, browsed, previewOnly, notAFile, deleted). With `background: true` → {started, total}, then photo.embeddedMetadataPump",
             native,
@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.readMetadataFromImageFiles",
             "Read Metadata from Image Files",
-            [],
+            ["Metadata", "Image File Metadata"],
             None,
             "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, overwrite?: false, background?: false}: copies metadata from JPEG originals into the catalog, per enabled category, ignoring sidecars; no file is written. Without `confirm: true` it only previews → the result of photo.checkEmbeddedMetadata with `preview: true`, `action` (read|none), `left` and `held?` (categories) per photo, `changed` being what is read, and plan: {read, left, differing} (photos). With it, categories the file changed since the baseline are read (deletions included) in one undo step; a category with no baseline is read only where the catalog has nothing, and one the catalog changed or both changed is left unless `overwrite: true`; one the catalog can't take over (a label name its set does not know, coordinates that give no position (out of range, no valid N/S/E/W), unreadable face regions, the stars of a photo another app rejected (`xmp:Rating` -1) unless `pick` is enabled and the reject is read too) is held and keeps the catalog's value → adds {read, held, failed} (photos)",
             native,
@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.writeMetadataToImageFiles",
             "Write Metadata into Image Files",
-            [],
+            ["Metadata", "Image File Metadata"],
             None,
             "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, overwrite?: false, background?: false}: writes the catalog's metadata into JPEG originals, per enabled category, as XMP in the file (Exif and IPTC blocks, pixels and every other byte stay; sidecars are ignored). Without `confirm: true` it only previews → the result of photo.checkEmbeddedMetadata with `preview: true`, `action` (write|none), `left`, `held?` and `problem?` per photo, `changed` being what is written, and plan: {write, left, differing} (photos). With it, categories the catalog changed since the baseline are written (deletions included); one with no baseline only where the file states nothing, and one the file changed or both changed is left unless `overwrite: true`; a value the file states but the app can't read is never replaced without it (held, when the catalog changed it). A value that would not read back (Exif or IPTC still state one that was cleared), a rating over another app's reject unless `pick` is enabled and the reject is taken back too, and face regions the catalog has not read are held. Each file is compared byte for byte right before it is replaced, and nothing is written when nothing changes; Undo does not take a written file back. Refused per photo, with the reason kept: links and hard links, read-only files, JPEGs with more than one picture or signed content, data after the image, extended XMP, a packet or file too large → adds {written, unchanged, held, failed} (photos)",
             native,
@@ -185,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.syncMetadataWithImageFiles",
             "Synchronize Metadata with Image Files",
-            [],
+            ["Metadata", "Image File Metadata"],
             None,
             "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, conflicts?: skip|catalog|file, background?: false}: newer wins, by the recorded baseline: photos only the catalog changed are written as by photo.writeMetadataToImageFiles, photos only the file changed are read as by photo.readMetadataFromImageFiles (one undo step), ones without a baseline are never touched, and ones both changed go the way `conflicts` says (default skip: left; catalog: the catalog's values are written; file: the file's are read). Without `confirm: true` it only previews → `action` (write|read|none), `left`, `held?`, `why?` per photo and plan: {write, read, left, differing} (photos); with it adds {written, read, unchanged, held, failed}",
             native,
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "library.writePendingMetadata",
             "Write Pending Metadata Now",
-            [],
+            ["Metadata", "Image File Metadata"],
             None,
             "{confirm?: false, background?: false}: writes the catalog's metadata into the JPEG originals of all photos whose metadata changed since it last agreed with the file. Without `confirm: true` it only previews. What the catalog alone changed is written, and what the file says nothing of; a photo another program changed too (a conflict) is never written, and neither is a value of which the file says something else with no baseline to tell which is newer. A photo whose file is missing or fails for the moment goes on waiting; one that can't be written (refused, held, no baseline) keeps its `problem` and does not wait any more until its catalog values change → as photo.writeMetadataToImageFiles",
             native,
@@ -227,10 +227,18 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             prefs
         ),
-        cmd!("library.toggleWriteMetadataOnClose", "Write Pending Metadata When Quitting", [], None, "{} → the preferences", always, |s, _| {
-            let on = !s.embedded.write_on_close;
-            prefs(s, &json!({"writeOnClose": on}))
-        }),
+        cmd!(
+            "library.toggleWriteMetadataOnClose",
+            "Write Pending Metadata When Quitting",
+            ["Metadata", "Image File Metadata"],
+            None,
+            "{} → the preferences",
+            always,
+            |s, _| {
+                let on = !s.embedded.write_on_close;
+                prefs(s, &json!({"writeOnClose": on}))
+            }
+        ),
         cmd!(
             query "photo.embeddedMetadataPump",
             "Check, Read or Write Image File Metadata in the Background",

@@ -100,6 +100,13 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   it scores.
 - **Sidecar names**: how sidecars are named beside the raw.
 
+### Metadata in image files
+- **Write pending metadata into image files when quitting** (off by default; also **Metadata ▸ Image File Metadata ▸ Write
+  Pending Metadata When Quitting**): the app keeps track of metadata changes to JPEG originals that were never checked, too.
+  When some wait to be written as you quit, it asks: **Write and Quit**, **Quit Without Writing** or **Cancel**.
+- **Compared, read and written**: rating, label, flag, title, caption, keywords, people, creator, copyright and GPS, each on
+  or off (flag and GPS are off by default). See [Metadata and sidecars](../../library/metadata/).
+
 ### Folder polling and drag and drop
 - **Check folders for new photos** every so often, and as soon as the system reports a change in one of the library's
   folders (a few seconds later; network shares that send no notices are still checked every few minutes); new photos are offered ("N new") or added at once. New folders

@@ -1,15 +1,15 @@
 # Embedded metadata synchronization: design notes (issue #2258)
 
-Part of this exists as control commands ("Current boundaries"); the rest is work still required. The behavior
-reference is the [digiKam metadata settings manual](https://docs.digikam.org/en/setup_application/metadata_settings.html), not its
+This is there for JPEG originals: how it works is below, and what it leaves out is at the end. The behavior reference is
+the [digiKam metadata settings manual](https://docs.digikam.org/en/setup_application/metadata_settings.html), not its
 implementation. Its lazy mode defers metadata writes until the user applies pending changes or exits. It separately
 configures which fields to write, and whether to use the image, a sidecar, or both. DNG and other raw writes are
 separately opt-in in that product. Issue #2258 additionally asks for explicit embedded-file comparison and two-way
 reconciliation; a sidecar sync status alone does not satisfy that requirement.
 
-## Current boundaries
+## How it works
 
-* What exists, as control commands only (no menu, no window): `photo.checkEmbeddedMetadata` reads the header of
+* `photo.checkEmbeddedMetadata` reads the header of
   JPEG originals (Exif, IPTC and XMP as an import reads them, sidecars ignored) and compares ten categories with the
   catalog: rating, label, pick, title, caption, keywords, named face regions, creator, copyright and GPS, deletions
   included. `photo.embeddedMetadataStatus`, `library.filterEmbeddedMetadata` and
@@ -19,7 +19,12 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   catalog or both sides changed. `photo.writeMetadataToImageFiles` writes the catalog's side into the files, and
   `photo.syncMetadataWithImageFiles` copies whichever side the baseline says is newer; unknown photos are left, and
   conflicts too unless the call names the side that wins. `library.writePendingMetadata` writes everything that waits.
-  Nothing is written when quitting yet.
+  With an option, quitting asks and writes them ("Quitting").
+* In the app they are **Metadata ▸ Image File Metadata**, with one window for the check, the preview and the result
+  (`crates/ui-egui/src/embedded_ui.rs`), and the categories are in Settings ▸ Import. The window never acts on numbers it
+  does not show: another choice in it makes the preview anew, one that was stopped on its way can't be confirmed, and
+  one that ends without a report takes the choice back. The app pumps the job once per frame; a script's pump does not
+  touch a job the window waits for.
 * The pending queue is not a stored list: a photo is pending while its catalog values differ from its baseline, it is
   no conflict, and no write was refused for exactly these values (`EmbeddedStamp::pending`). Undo, redo, bulk edits,
   face names and label-set renames are covered by that, several edits count once, and the queue is as durable as the
@@ -55,33 +60,43 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
 * File size and modification time alone cannot establish which metadata is newer, and can miss modifications. A
   first encounter without a common baseline is unknown, not automatically a catalog- or file-wins operation.
 
-## Required implementation
+## Quitting
 
-1. Define selected field categories and canonical snapshots of the catalog and the **embedded** metadata. Include
-   empty values/deletions, hierarchical and flat keywords, named face regions, title, caption, rating, label, pick,
-   creator, copyright and GPS. Record per-item baselines and an original-file identity/content fingerprint separately
-   from sidecar stamps. Treat missing, unsupported or unreadable originals as explicit states, not as empty metadata.
-2. Compare each side with its last successful baseline: neither changed is in sync, one changed identifies the
-   changed side, both changed is a conflict. With no trustworthy baseline use unknown/unsynced. Present differences and
-   user-selected fields before a destructive transfer; newer-wins must skip unknown and conflicting items, not guess
-   from filesystem timestamps. Index/cache comparisons and allow filtering without blocking the UI.
-3. Provide separate explicit catalog-to-embedded and embedded-to-catalog commands for selections, collections,
-   folders and filtered results. Embedded reads must bypass sidecar precedence and catalog changes must be undoable.
-   Write selected fields without erasing unselected or foreign metadata. Account for conflicting XMP, Exif and IPTC
-   values on read and write. Do not claim a format is supported merely because its metadata can be read.
-4. Implement safe writers per format, with preservation tests for original pixels and unrelated metadata. Refuse
-   ambiguous/malformed packets, unsupported extended XMP, symlinks/hard links or other cases where safe replacement
-   cannot be guaranteed. Preserve required permissions and filesystem metadata; use same-directory temporary files,
-   durable writes and atomic replacement, revalidate source immediately before replacement, and report failures.
-   TIFF/DNG offsets and proprietary raw structures need their own proven writer; never treat them as JPEGs.
-5. Persist a deduplicated pending queue in the catalog/journal, with enough baseline information to detect external
-   changes after a crash or restart. Queue all relevant metadata and relationship edits, including undo/redo and bulk
-   actions, only when the option is enabled. A successful write removes only the generation actually written; failures,
-   offline files and conflicts stay pending and visible. Avoid writing unchanged files.
-6. Add a manual background flush with progress and cancellation using the activity stack, and an orderly close flow
-   that waits for the flush or offers a clear retry/cancel/exit decision while retaining pending work. Handle catalog
-   switching, application shutdown, crashes, simultaneous edits, background completion and preferences independently
-   of sidecar auto-write. Expose pending count and per-item errors; do not silently replace external changes.
-7. Cover real round trips, all categories, deletion, multiple edit coalescing, external modifications, conflicts,
-   failures, recovery, cancellation, concurrent changes, shutdown, sidecar precedence and format safety with tests.
-   Run the applicable Rust, command and UI tests before enabling the feature.
+With `writeOnClose` on, `panels::notices::may_close` asks before the app quits, after the question about running tasks
+and before the one about a backup (which then holds what was written). The question, the wait and the retry are
+`ask_before_quitting` and `quit_card` in `crates/ui-egui/src/embedded_ui.rs`.
+
+* It asks only when a photo waits whose file is not known to be gone. **Write and Quit** starts the same background job
+  as Write Pending Metadata Now, and the prompt stays up with its progress until the job ends. A second quit request
+  meanwhile changes nothing.
+* When the job has ended and nothing is left that could be tried, the quit goes on. Refused photos and conflicts do not
+  hold it up: they keep their reason or state and do not wait any more. Files that are missing or failed for the moment
+  do: the prompt says so and offers Try Again, Quit Anyway or Cancel.
+* Photos whose file was known to be gone when it asked are left out by photo, not by number, for as long as the file is
+  gone. One of them that came back and was written therefore never hides another whose file went missing since.
+* **Quit Without Writing** stops the job before its next photo. Files already replaced are already recorded, and the rest
+  goes on waiting in the catalog. **Cancel** calls the quit off; a write it began goes on as an activity row, and the
+  next quit asks again.
+* `Session::close_library` writes no original. A catalog switch, a headless session (MCP, the command line) and Android
+  close the library without anyone to ask, so what waits stays in the catalog. A crash loses nothing either: the queue
+  follows from the journaled baseline, and a file is recorded as written right after it was replaced.
+
+## What it does not do
+
+* **TIFF, DNG, PNG, HEIF, WebP, raw files, the JPEG beside a raw, video**: there is no writer. They are `unsupported` in
+  every check, preview, result and filter, and are never taken for files without metadata. TIFF and DNG offsets and the
+  makers' raw structures each need a proven writer of their own; reading a format's metadata does not make it writable.
+* **Exif and IPTC**: never changed. Values go into XMP, which this app and other XMP readers prefer; a program that
+  prefers Exif or IPTC may go on showing the old value. Clearing a value those blocks still state is held.
+* **JPEGs with several pictures, a gain map, a motion photo, content credentials or data after the image; extended,
+  duplicate or late XMP; a packet over the segment's limit; links, hard links and read-only files**: refused per photo
+  with the reason, never written in part.
+* **A live filter, a smart-collection rule or a grid badge**: `library.filterEmbeddedMetadata` shows a fixed list as of
+  the last check.
+* **Merging a photo both sides changed in different categories**: it is a conflict. The explicit write and read act on
+  the categories that are not in conflict.
+* **The geometry of face boxes**: only the names and kinds of named regions are compared, so moving a box alone is no
+  change. Writing people replaces the file's region list with the catalog's.
+* **Titles and captions in other languages**: replaced by the catalog's one text when that category is written.
+* **The file's modification time and `Photo.sha1`**: the time changes with a write, and the SHA-1 stays, as it is the
+  photo's identity on other devices.

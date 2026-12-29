@@ -137,8 +137,8 @@ struct Waiting {
     revision: u64,
     mask: u16,
     queued: usize,
-    /// The files of those whose file was gone when it was last looked for.
-    missing: Vec<String>,
+    /// Those whose file was gone when it was last looked for, with that file.
+    missing: Vec<(PhotoId, String)>,
 }
 
 /// What a job does with each photo's file.
@@ -1632,9 +1632,16 @@ impl Session {
     }
 
     /// The photos whose catalog metadata waits to be written into their files, and how many of those can be tried now:
-    /// all but the ones whose file was gone when it was last looked for and is known to be gone still. The photos are
-    /// gone through once per state of the catalog.
+    /// all but the ones of [`Self::embedded_away`]. The photos are gone through once per state of the catalog.
     pub fn embedded_pending(&mut self) -> (usize, usize) {
+        let away = self.embedded_away().len();
+        let queued = self.embedded_run.waiting.as_ref().map_or(0, |waiting| waiting.queued);
+        (queued, queued.saturating_sub(away))
+    }
+
+    /// The photos that wait to be written and can't be tried now: their file was gone when it was last looked for, and is
+    /// known to be gone still.
+    pub fn embedded_away(&mut self) -> std::collections::HashSet<PhotoId> {
         let (revision, mask) = (self.catalog.revision, self.embedded.mask());
         if self.embedded_run.waiting.as_ref().is_none_or(|w| (w.revision, w.mask) != (revision, mask)) {
             let mut waiting = Waiting { revision, mask, queued: 0, missing: Vec::new() };
@@ -1643,14 +1650,13 @@ impl Session {
                 if p.embedded.as_ref().is_some_and(|stamp| stamp.problem == Some(EmbeddedProblem::Missing))
                     && let Some(path) = crate::sidecar::file_path(p)
                 {
-                    waiting.missing.push(path.to_string());
+                    waiting.missing.push((p.id, path.to_string()));
                 }
             }
             self.embedded_run.waiting = Some(waiting);
         }
-        let Some(waiting) = &self.embedded_run.waiting else { return (0, 0) };
-        let gone = waiting.missing.iter().filter(|path| self.media.availability.exists(path) == Some(false)).count();
-        (waiting.queued, waiting.queued.saturating_sub(gone))
+        let missing = self.embedded_run.waiting.iter().flat_map(|waiting| &waiting.missing);
+        missing.filter(|(_, path)| self.media.availability.exists(path) == Some(false)).map(|(id, _)| *id).collect()
     }
 
     /// Stop and drop the running job. What it already wrote is recorded; what a read had gathered is not taken over.

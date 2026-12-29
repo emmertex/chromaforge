@@ -471,6 +471,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "panel.keywords" => panel(RightPanel::Keywords),
         "panel.presets" => Some(crate::panels::presets::shown(app)),
         "library.toggleAutoWriteXmp" => Some(app.session.xmp.auto_write),
+        "library.toggleWriteMetadataOnClose" => Some(app.session.embedded.write_on_close),
         "map.showInfo" => Some(app.map.prefs.show_info),
         "map.showKey" => Some(app.map.prefs.show_key),
         "book.headerBar" => Some(u.book.header_bar),
@@ -1417,6 +1418,25 @@ pub fn is_print_job(id: &str) -> bool {
     matches!(id, "printui.print" | "printui.printOne" | "app.print" | "dialog.print" | "app.contactSheet" | "book.export")
 }
 
+/// Whether `id` checks, reads or writes the metadata inside image files. A person's call is answered by a window
+/// (`embedded_ui`), a refused one ("already being worked on") by a message ([`tells_refusal`]).
+pub fn is_image_file_job(id: &str) -> bool {
+    matches!(
+        id,
+        "photo.checkEmbeddedMetadata"
+            | "photo.readMetadataFromImageFiles"
+            | "photo.writeMetadataToImageFiles"
+            | "photo.syncMetadataWithImageFiles"
+            | "library.writePendingMetadata"
+    )
+}
+
+/// Whether a refusal of `id` is shown when it was run from the menu bar, a shortcut or the system's own menu, which
+/// drop the error of most commands.
+pub fn tells_refusal(id: &str) -> bool {
+    is_print_job(id) || is_image_file_job(id)
+}
+
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
     let culling_cmd = matches!(
@@ -1647,7 +1667,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && (matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary") || is_print_job(&id))
+            && (matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary") || tells_refusal(&id))
         {
             app.toast_error(ui.ctx(), e);
         }
