@@ -1393,6 +1393,7 @@ impl Session {
         "folder.metadataPump",
         "immich.setSync",
         "immich.sync",
+        "photo.embeddedMetadataPump",
         "remote.pump",
         "sync.answer",
         "sync.now",

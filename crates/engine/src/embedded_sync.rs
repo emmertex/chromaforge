@@ -1,6 +1,6 @@
 //! Metadata inside image files (issue #2258): what a JPEG original says about a photo in its own header, set
-//! against the catalog per category (`photo.checkEmbeddedMetadata`). Sidecars take no part: they have their own
-//! state ([`crate::sidecar`]).
+//! against the catalog per category (`photo.checkEmbeddedMetadata`) and copied into it
+//! (`photo.readMetadataFromImageFiles`). Sidecars take no part: they have their own state ([`crate::sidecar`]).
 //!
 //! - **The file's side** is what an import would read from the file: Exif, IPTC filling what Exif leaves out and
 //!   XMP over both ([`lcc_meta::extract`]), with the pick flag and a reject by the XMP packet's own rules
@@ -10,6 +10,13 @@
 //!   ([`lcc_catalog::EmbeddedStamp`]), never from file dates: a check records what it saw (journaled, not an undo
 //!   step), and sets a category's baseline only where both sides agree. Without a baseline a difference is
 //!   `unknown`.
+//! - **A read** copies the categories the file changed since the baseline into the catalog, values the file no longer
+//!   states included. A category without a baseline is read only where the catalog has nothing, and one the catalog
+//!   changed, or both sides did, is left, unless the call says `overwrite`. What the catalog can't take over (a label
+//!   name its set does not know, coordinates that give no position on the globe, a region list that can't be read, the
+//!   stars of a photo another app rejected while the reject itself is not in the catalog) is `held`: the catalog keeps
+//!   its own value. Without `confirm` nothing but the check is done. The values and the new baseline are one undo step
+//!   for the whole job, made when it ends, so Undo brings back both; a photo changed in between is not touched.
 //! - **Only JPEG originals of the catalog** take part ([`lcc_catalog::Photo::embedded_unsupported`]): another
 //!   format, a virtual copy, a browsed photo, a preview that stands in for an original kept elsewhere and a photo
 //!   without a file are `unsupported`, with the reason. A file that is gone is `missing`, one whose header or XMP
@@ -22,10 +29,14 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, LABEL, people_of};
-use lcc_catalog::{AlbumId, Catalog, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Filter, Flag, Op, Photo, PhotoId, Sort};
+use lcc_catalog::embedded_state::{CAPTION, COPYRIGHT, CREATOR, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, people_of};
+use lcc_catalog::{
+    AlbumId, Catalog, CopyrightStatus, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState,
+    Filter, Flag, Op, Photo, PhotoId, Sort,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -91,6 +102,8 @@ pub struct Run {
 pub enum Mode {
     /// Read the file's metadata and record how it stands against the catalog; nothing else changes.
     Check,
+    /// Copy the file's metadata into the catalog.
+    ToCatalog,
 }
 
 impl Mode {
@@ -98,13 +111,50 @@ impl Mode {
     fn activity(self) -> (&'static str, &'static str) {
         match self {
             Mode::Check => ("embeddedCheck", "Checking metadata in image files"),
+            Mode::ToCatalog => ("embeddedRead", "Reading metadata from image files"),
+        }
+    }
+
+    /// The parameters a call in this mode takes.
+    fn keys(self) -> &'static [&'static str] {
+        match self {
+            Mode::Check => &["ids", "id", "scope", "folder", "album", "background"],
+            Mode::ToCatalog => &["ids", "id", "scope", "folder", "album", "background", "confirm", "overwrite"],
         }
     }
 }
 
+/// Category `c`'s bit in a mask (none for an index that is no category).
+fn bit(c: usize) -> u16 {
+    u32::try_from(c).ok().and_then(|shift| 1u16.checked_shl(shift)).unwrap_or(0)
+}
+
+/// Whether category `c` is in `mask`.
+fn has(mask: u16, c: usize) -> bool {
+    mask & bit(c) != 0
+}
+
+/// The names of the categories in `mask`, in catalog order.
+fn names(mask: u16) -> Vec<&'static str> {
+    EMBEDDED_CATEGORIES.iter().enumerate().filter(|(c, _)| has(mask, *c)).map(|(_, name)| *name).collect()
+}
+
 /// What an image file says about its photo.
 pub(crate) struct FileSide {
+    /// The values that are compared.
     pub snapshot: EmbeddedSnapshot,
+    /// The same as the file spells them: Exif, IPTC and XMP together, as an import reads them.
+    pub meta: lcc_meta::Metadata,
+    /// The XMP packet alone, by the rules a sidecar is read by (nothing stated when the file has none).
+    pub sidecar: crate::sidecar::SidecarData,
+    /// The packet lists regions of which none can be read: that says nothing about who is in the photo.
+    pub regions_unreadable: bool,
+    /// The file states coordinates, in Exif or the packet, that give no position (off the globe, no valid hemisphere,
+    /// one without the other): the readers leave them out, but the file does not say there is no position.
+    pub position_unreadable: bool,
+    /// The rating is a reject (-1) with no word of the stars (the app's own rejects keep them in `lc:rating`): the
+    /// snapshot has none, as an import reads it, but the file does not say there are none.
+    pub stars_unstated: bool,
 }
 
 /// The states a photo can be in, in the order they are counted and reported.
@@ -202,6 +252,11 @@ fn is_baseline_label(p: &Photo, name: &str) -> bool {
     p.embedded.as_ref().and_then(|stamp| stamp.file.get(LABEL)).is_some_and(|base| print.get(LABEL) == Some(base))
 }
 
+/// Whether the flattened XMP property `key` is one of the two coordinates of the photo's own position.
+fn is_coordinate(key: &str) -> bool {
+    matches!(key.split('/').next(), Some("exif:GPSLatitude" | "exif:GPSLongitude"))
+}
+
 /// The file's side from `bytes` (a header or the whole file), as an import would read it.
 pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::Result<FileSide, (EmbeddedProblem, String)> {
     let e = lcc_meta::embedded(bytes);
@@ -210,11 +265,21 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
     }
     // effective values: Exif, IPTC filling what it leaves out, XMP over both
     let m = lcc_meta::extract(bytes);
-    let sc = match e.xmp.as_deref() {
-        Some(x) => crate::sidecar::parse_sidecar(x, crate::crs::Target::for_photo(p))
-            .map_err(|why| (EmbeddedProblem::Unreadable, format!("its XMP packet can't be read: {why}")))?,
-        None => crate::sidecar::SidecarData::default(),
+    let rejected = m.rating.is_some_and(|r| r < 0);
+    let (sc, regions_unreadable, stars_unstated, packet_places) = match e.xmp.as_deref() {
+        Some(x) => {
+            // (what `parse_sidecar` does, with the packet at hand for the regions)
+            let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("its XMP packet can't be read: {why}")))?;
+            let sc = crate::sidecar::sidecar_from_xmp(&packet, crate::crs::Target::for_photo(p));
+            let unreadable = sc.regions.is_none() && packet.values.contains_key("mwg-rs:Regions");
+            // (`lc:rating` counts beside the packet's own rating only, by `sidecar_from_xmp`'s rule)
+            let stars = packet.properties.get("lc:rating").and_then(|v| v.first()).is_some_and(|r| r.trim().parse::<u8>().is_ok());
+            let unstated = rejected && !(stars && sc.rating.is_some());
+            (sc, unreadable, unstated, packet.states(is_coordinate))
+        }
+        None => (crate::sidecar::SidecarData::default(), false, rejected, false),
     };
+    let position_unreadable = m.gps.is_none() && (packet_places || e.exif.as_deref().is_some_and(lcc_meta::exif_has_gps_coordinates));
     // the stars and a reject as an import reads them; the packet's own rules (`lc:flag`, `lc:rating`) win where it states them
     let exif = match m.rating {
         Some(r) if r < 0 => (0u8, Flag::Reject),
@@ -245,7 +310,112 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
         gps: m.gps.map(|g| (g.latitude, g.longitude)),
     }
     .canonical();
-    Ok(FileSide { snapshot })
+    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated })
+}
+
+/// The ops that give photo `p` the file's values of the categories in `read`, the photo as they leave it, and the
+/// categories the catalog can't take over, whose values stay as they are. Only what differs gets an op. `enabled` are
+/// the categories that are compared at all, `path` is the photo's file.
+pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, cat: &Catalog, path: &str) -> (Vec<Op>, Photo, u16) {
+    let mut q = p.clone();
+    let mut held = 0u16;
+    // (a text of blanks alone is compared as none, and stored as none)
+    let text = |v: &Option<String>| v.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or_default().to_string();
+    if has(read, PICK) {
+        q.flag = file.snapshot.pick;
+    }
+    if has(read, RATING) {
+        // a reject another app wrote over the stars takes them only where the catalog shows the reject instead
+        if file.stars_unstated && !(has(enabled, PICK) && q.flag == Flag::Reject) {
+            held |= bit(RATING);
+        } else {
+            q.rating = file.snapshot.rating;
+        }
+    }
+    if has(read, LABEL) {
+        // (the text as written: the snapshot reads a name the label set does not know as no label)
+        match file.meta.label.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+            None => q.label = None,
+            Some(name) => match cat.label_from_name(name) {
+                Some(label) => q.label = Some(label),
+                None => held |= bit(LABEL),
+            },
+        }
+    }
+    if has(read, TITLE) {
+        q.meta.title = text(&file.meta.title);
+    }
+    if has(read, CAPTION) {
+        q.meta.caption = text(&file.meta.caption);
+    }
+    if has(read, KEYWORDS) {
+        q.meta.keywords = lcc_catalog::keywords::from_file(&file.meta.keywords, &file.meta.hierarchical_keywords);
+    }
+    if has(read, PEOPLE) {
+        if file.regions_unreadable {
+            held |= bit(PEOPLE);
+        } else if file.sidecar.regions.is_some() {
+            // put on the upright photo, with the app's own detections and ignored faces kept, as a sidecar's are
+            let regions = crate::sidecar::SidecarData {
+                regions: file.sidecar.regions.clone(),
+                regions_drawn_on: file.sidecar.regions_drawn_on,
+                orientation: file.sidecar.orientation,
+                regions_turn: file.sidecar.regions_turn,
+                ..Default::default()
+            }
+            .with_file_orientation(path);
+            // (regions alone: no develop settings change, so the time of the edit is not used)
+            crate::sidecar::merge_into(&mut q, &regions, "");
+        } else {
+            // the file names nobody: boxes without a name, and faces ignored here, are the catalog's own
+            q.meta.regions.retain(|r| r.kind == lcc_meta::RegionKind::IgnoredFace || r.name.as_deref().is_none_or(|name| name.trim().is_empty()));
+        }
+    }
+    if has(read, CREATOR) {
+        q.meta.creator = text(&file.meta.artist);
+    }
+    if has(read, COPYRIGHT) {
+        q.meta.copyright = text(&file.meta.copyright);
+        q.meta.copyright_status = CopyrightStatus::from_marked(file.meta.copyright_marked);
+    }
+    if has(read, GPS) {
+        // (the catalog refuses a whole batch for one number that is not finite)
+        match file.meta.gps.map(|g| (g.latitude, g.longitude)) {
+            None if !file.position_unreadable => q.meta.gps = None,
+            Some((lat, lon)) if lcc_meta::Gps::within_globe(lat, lon) => q.meta.gps = Some((lat, lon)),
+            _ => held |= bit(GPS),
+        }
+    }
+    let id = p.id;
+    let mut ops = Vec::new();
+    if q.rating != p.rating {
+        ops.push(Op::SetRating { id, rating: q.rating });
+    }
+    if q.flag != p.flag {
+        ops.push(Op::SetFlag { id, flag: q.flag });
+    }
+    if q.label != p.label {
+        ops.push(Op::SetLabel { id, label: q.label });
+    }
+    if q.meta != p.meta {
+        ops.push(Op::SetMeta { id, meta: Box::new(q.meta.clone()) });
+    }
+    (ops, q, held)
+}
+
+/// Makes what the two sides say now the baseline of the categories in `read`: they were just copied from one to the
+/// other. Where the two spell a value alike that is what [`EmbeddedStamp::observed`] did already; it differs where the
+/// catalog keeps something the file does not state (a face ignored here, its own name for a label's colour).
+fn settle(stamp: &mut EmbeddedStamp, read: u16, catalog: &EmbeddedPrints, file: &EmbeddedPrints) {
+    for (c, (catalog, file)) in catalog.iter().zip(file).enumerate().filter(|(c, _)| has(read, *c)) {
+        if let (Some(base), Some(seen)) = (stamp.catalog.get_mut(c), stamp.file.get_mut(c)) {
+            (*base, *seen) = (*catalog, *file);
+        }
+    }
+    if stamp.file.as_slice() == file.as_slice() {
+        // (stored empty when it says the same as `file`)
+        stamp.seen = Vec::new();
+    }
 }
 
 /// The photos a call names: `ids` / `id`, else a library `folder` (with the folders inside it), else an `album`,
@@ -288,10 +458,39 @@ fn record(s: &mut Session, p: &Photo, stamp: EmbeddedStamp) {
     }
 }
 
+/// A photo's file as it was just read, set against the catalog.
+struct Look {
+    catalog: EmbeddedSnapshot,
+    /// The prints of `catalog`.
+    prints: EmbeddedPrints,
+    file: FileSide,
+    /// The stamp recorded for it.
+    stamp: EmbeddedStamp,
+    state: EmbeddedState,
+    /// The enabled categories whose values differ, but for one that was settled so ([`settle`]) and has not moved since.
+    differing: u16,
+}
+
+/// A photo whose file was read into the catalog: its record as it was then, and the ops that carry the values and the
+/// new baseline. They are dropped at [`EmbeddedJob::finish`] when the photo is no longer that record.
+struct Reading {
+    id: PhotoId,
+    photo: Arc<Photo>,
+    ops: Vec<Op>,
+}
+
+/// The undo step of a read.
+const READ_LABEL: &str = "Read Metadata from Image Files";
+
 /// A run over the image files of some photos: planned without touching the disk, advanced one photo per
 /// [`EmbeddedJob::step`], ended by [`EmbeddedJob::finish`]. Dropping it ends its row in the activity stack.
 pub struct EmbeddedJob {
     command: &'static str,
+    mode: Mode,
+    /// Do it; without it, only say what would be done.
+    confirm: bool,
+    /// Also replace what the catalog changed, what both sides changed, and what differs with no baseline.
+    overwrite: bool,
     /// The enabled categories when the job was planned.
     mask: u16,
     /// The photos whose file is read, each with the file it had when the job was planned.
@@ -307,12 +506,26 @@ pub struct EmbeddedJob {
     truncated: bool,
     /// Photos per state, in [`STATES`] order.
     counts: [usize; 8],
+    /// What a read gathered, committed when the job ends.
+    reads: Vec<Reading>,
+    /// Photos that differ from their file.
+    differing: usize,
+    /// Photos that get something from their file.
+    to_read: usize,
+    /// Photos that keep something their file says otherwise.
+    left: usize,
+    /// Photos of whose file the catalog can't take something over.
+    held: usize,
+    /// Photos whose file could not be read, or that were changed while the job ran.
+    failed: usize,
 }
 
 impl EmbeddedJob {
     /// Resolve the targets and open the activity row. No file is touched.
     pub fn plan(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Result<EmbeddedJob> {
-        only_keys(p, command, &["ids", "id", "scope", "folder", "album", "background"])?;
+        only_keys(p, command, mode.keys())?;
+        let confirm = bool_opt(p, "confirm", command)?.unwrap_or(false);
+        let overwrite = bool_opt(p, "overwrite", command)?.unwrap_or(false);
         if cfg!(target_arch = "wasm32") {
             return Err(bad(command, "image files are read and written by the desktop app only"));
         }
@@ -321,6 +534,9 @@ impl EmbeddedJob {
         let named = targets(s, command, p)?;
         let mut job = EmbeddedJob {
             command,
+            mode,
+            confirm,
+            overwrite,
             mask: s.embedded.mask(),
             items: Vec::new(),
             ids: Vec::new(),
@@ -330,6 +546,12 @@ impl EmbeddedJob {
             rows: Vec::new(),
             truncated: false,
             counts: [0; 8],
+            reads: Vec::new(),
+            differing: 0,
+            to_read: 0,
+            left: 0,
+            held: 0,
+            failed: 0,
         };
         let mut seen = std::collections::HashSet::new();
         for id in named {
@@ -387,11 +609,12 @@ impl EmbeddedJob {
         self.next < self.items.len()
     }
 
-    /// Reads the file of photo `id` and records how it stands.
+    /// Reads the file of photo `id`, records how it stands, and does what the job is for.
     fn one(&mut self, s: &mut Session, id: PhotoId, path: &str) {
         // a photo deleted, moved, relinked or turned into something else between two pumps is not read under another file's name
         let planned = s.catalog.photo(id).filter(|p| p.embedded_unsupported().is_none() && crate::sidecar::file_path(p) == Some(path)).cloned();
         let Some(p) = planned else {
+            self.failed = self.failed.saturating_add(1);
             self.row(json!({"id": id.0, "error": "the photo was moved or changed since this was planned"}));
             return;
         };
@@ -405,24 +628,86 @@ impl EmbeddedJob {
                 let state = stamp.state(&prints, self.mask);
                 record(s, &p, stamp);
                 count(&mut self.counts, state);
+                self.failed = self.failed.saturating_add(1);
                 self.row(json!({"id": id.0, "state": state.key(), "why": why}));
                 return;
             }
         };
         let stamp = EmbeddedStamp::observed(p.embedded.as_ref(), &catalog, &file.snapshot);
         let state = stamp.state(&prints, self.mask);
-        record(s, &p, stamp);
+        record(s, &p, stamp.clone());
         count(&mut self.counts, state);
-        let mask = self.mask;
-        let changed: Vec<&str> = EMBEDDED_CATEGORIES
+        let differing = prints
             .iter()
             .enumerate()
-            .filter(|(c, _)| {
-                mask.checked_shr(u32::try_from(*c).unwrap_or(u32::MAX)).is_some_and(|bits| bits & 1 == 1) && !catalog.same(&file.snapshot, *c)
-            })
-            .map(|(_, name)| *name)
-            .collect();
-        self.row(json!({"id": id.0, "state": state.key(), "changed": changed}));
+            .filter(|(c, now)| has(self.mask, *c) && !catalog.same(&file.snapshot, *c) && stamp.category(*c, **now) != EmbeddedCategoryState::Same)
+            .fold(0u16, |mask, (c, _)| mask | bit(c));
+        if differing != 0 {
+            self.differing = self.differing.saturating_add(1);
+        }
+        match self.mode {
+            Mode::Check => self.row(json!({"id": id.0, "state": state.key(), "changed": names(differing)})),
+            Mode::ToCatalog => self.read_into_catalog(s, &p, path, &Look { catalog, prints, file, stamp, state, differing }),
+        }
+    }
+
+    /// Decides which of the differing categories the catalog takes from the file of photo `p`, says so, and with
+    /// `confirm` keeps the ops for [`EmbeddedJob::finish`].
+    fn read_into_catalog(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look) {
+        let mut wanted = 0u16;
+        for (c, now) in look.prints.iter().enumerate().filter(|(c, _)| has(look.differing, *c)) {
+            let take = self.overwrite
+                || match look.stamp.category(c, *now) {
+                    EmbeddedCategoryState::FileNewer => true,
+                    // nothing is lost by filling in what the catalog leaves empty
+                    EmbeddedCategoryState::Unknown => look.catalog.is_empty(c),
+                    EmbeddedCategoryState::Same | EmbeddedCategoryState::CatalogNewer | EmbeddedCategoryState::Conflict => false,
+                };
+            if take {
+                wanted |= bit(c);
+            }
+        }
+        let left = look.differing & !wanted;
+        let (mut ops, q, held) = catalog_ops(p, &look.file, wanted, self.mask, &s.catalog, path);
+        let read = wanted & !held;
+        // (taking a value over can change nothing: the catalog may already hold it as well as it can)
+        let changes = !ops.is_empty();
+        if changes {
+            self.to_read = self.to_read.saturating_add(1);
+        }
+        if (left | held) != 0 {
+            self.left = self.left.saturating_add(1);
+        }
+        if held != 0 {
+            self.held = self.held.saturating_add(1);
+        }
+        let changed = if changes { names(read) } else { Vec::new() };
+        let mut row = json!({
+            "id": p.id.0,
+            "state": look.state.key(),
+            "action": if changes { "read" } else { "none" },
+            "changed": changed,
+            "left": names(left),
+        });
+        if held != 0 {
+            row["held"] = json!(names(held));
+        }
+        self.row(row);
+        if !self.confirm || read == 0 {
+            return;
+        }
+        // the record with the stamp of this look, which Undo brings back
+        let Some(photo) = s.catalog.photo(p.id).cloned() else { return };
+        let now = s.catalog.embedded_snapshot(&q);
+        let mut after = EmbeddedStamp::observed(Some(&look.stamp), &now, &look.file.snapshot);
+        settle(&mut after, read, &now.prints(), &look.file.snapshot.prints());
+        if changes {
+            ops.push(Op::SetEmbeddedStamp { id: p.id, stamp: Some(after) });
+            self.reads.push(Reading { id: p.id, photo, ops });
+        } else {
+            // no value to undo: bookkeeping, as a check's
+            record(s, &photo, after);
+        }
     }
 
     /// Keeps `row` for the result, up to [`MAX_ROWS`] of them.
@@ -434,13 +719,40 @@ impl EmbeddedJob {
         }
     }
 
-    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated}`.
-    pub fn finish(self, _s: &mut Session) -> Result<Value> {
+    /// Commits what a read gathered as one undo step, except for a photo that was changed in any way since its file was
+    /// read. Returns how many photos got the file's values.
+    fn commit_reads(&mut self, s: &mut Session) -> Result<usize> {
+        let mut ops = Vec::new();
+        let mut read = 0usize;
+        for r in std::mem::take(&mut self.reads) {
+            if s.catalog.photo(r.id).is_some_and(|now| Arc::ptr_eq(now, &r.photo)) {
+                ops.extend(r.ops);
+                read = read.saturating_add(1);
+                continue;
+            }
+            self.failed = self.failed.saturating_add(1);
+            // (its row said it would be read; past the rows that are listed there is none)
+            if let Some(row) = self.rows.iter_mut().find(|row| row.get("id").and_then(Value::as_u64) == Some(r.id.0)) {
+                *row = json!({"id": r.id.0, "error": "the photo changed while its file was being read: read it again"});
+            }
+        }
+        if !ops.is_empty() {
+            // (a catalog edit like any other: automatic sidecar writes follow it)
+            s.commit(READ_LABEL, Op::Batch { ops })?;
+        }
+        Ok(read)
+    }
+
+    /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated}`. A read adds `plan`:
+    /// `{read, left, differing}`, and with `confirm` commits what it gathered (that of a stopped job too) and adds
+    /// `{read, held, failed}`. It must therefore run inside a command.
+    pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        let read = self.commit_reads(s)?;
         let (total, done) = (self.total(), self.done());
         let ids: Vec<u64> = self.ids.iter().map(|id| id.0).collect();
-        Ok(json!({
+        let mut result = json!({
             "command": self.command,
-            "preview": false,
+            "preview": self.mode != Mode::Check && !self.confirm,
             "total": total,
             "done": done,
             "cancelled": self.cancelled,
@@ -448,14 +760,24 @@ impl EmbeddedJob {
             "counts": counts_json(&self.counts),
             "photos": self.rows,
             "truncated": self.truncated,
-        }))
+        });
+        if self.mode == Mode::ToCatalog {
+            result["plan"] = json!({"read": self.to_read, "left": self.left, "differing": self.differing});
+            if self.confirm {
+                result["read"] = json!(read);
+                result["held"] = json!(self.held);
+                result["failed"] = json!(self.failed);
+            }
+        }
+        Ok(result)
     }
 }
 
 /// Plan, then run to the end, or park the job for `photo.embeddedMetadataPump` with `background: true`.
 pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Result<Value> {
     let background = bool_opt(p, "background", command)?.unwrap_or(false);
-    // a waiting job whose row was stopped has nobody left to end it when no frontend pumps: end it here
+    // a waiting job whose row was stopped has nobody left to end it when no frontend pumps: end it here (a stopped read
+    // commits what it had read)
     if let Some(stopped) = s.embedded_run.job.take_if(|j| j.task.as_ref().is_some_and(|t| t.is_cancelled())) {
         stopped.finish(s)?;
     }
@@ -497,7 +819,7 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// A check of image-file metadata started with `background: true` has not ended yet.
+    /// A check or a read of image-file metadata started with `background: true` has not ended yet.
     pub fn embedded_job_running(&self) -> bool {
         self.embedded_run.job.is_some()
     }

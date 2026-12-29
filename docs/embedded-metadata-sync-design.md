@@ -13,11 +13,13 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
   JPEG originals (Exif, IPTC and XMP as an import reads them, sidecars ignored) and compares ten categories with the
   catalog: rating, label, pick, title, caption, keywords, named face regions, creator, copyright and GPS, deletions
   included. `photo.embeddedMetadataStatus`, `library.filterEmbeddedMetadata` and
-  `library.embeddedMetadataPreferences` report, show and configure it (`docs/control-protocol.md`). Nothing writes an
-  image file yet, nothing copies metadata in either direction through these commands, and there is no pending queue
-  to flush.
+  `library.embeddedMetadataPreferences` report, show and configure it (`docs/control-protocol.md`).
+  `photo.readMetadataFromImageFiles` copies the file's side into the catalog, after a preview, as one undo step that
+  carries the new baseline: the categories the file changed, deletions included, and, only with `overwrite`, those the
+  catalog or both sides changed. Nothing writes an image file yet, and there is no pending queue to flush.
 * The baseline is in the catalog: `Photo.embedded` (`EmbeddedStamp`, journaled by `Op::SetEmbeddedStamp`, catalog
-  format 34) holds, per category, a print of each side from the last time both agreed, and of the file as last read.
+  format 34) holds, per category, a print of each side from the last time both agreed or the category was copied from
+  one to the other, and of the file as last read.
   Each side is compared only with its own baseline, so the states are in sync, catalog newer, file newer, conflict
   and unknown (a difference with no baseline); unsupported (not a JPEG original of the catalog, or extended XMP),
   missing and unreadable are states of their own. File dates are never used. Because the baseline is journaled with

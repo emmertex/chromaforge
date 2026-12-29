@@ -1,23 +1,28 @@
 //! Metadata inside image files (issue #2258), at command level: a check reads the JPEG's own header, records what it
-//! saw and reports which side moved since the two last agreed; hostile files and parameters; the preferences; the
-//! background job. Procedural files in temp directories only.
+//! saw and reports which side moved since the two last agreed; a read copies what the file changed into the catalog as
+//! one undo step; hostile files and parameters; the preferences; the background job. Procedural files in temp
+//! directories only.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, RATING, TITLE};
-use lcc_catalog::{ColorLabel, Op, PhotoId};
+use lcc_catalog::embedded_state::{EMBEDDED_CATEGORIES, GPS, RATING, TITLE, people_of};
+use lcc_catalog::{ColorLabel, CopyrightStatus, EmbeddedSnapshot, Flag, Op, PhotoId};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::embedded_sync::{EmbeddedPrefs, jpeg_head};
+use crate::embedded_sync::{EmbeddedPrefs, FileSide, catalog_ops, jpeg_head};
 use crate::tests_xmp::{temp_dir, write_png};
 
 /// A small procedural JPEG at `path` with `xmp` as its packet and `exif` as its Exif block; the bytes written.
 fn jpeg(path: &Path, xmp: Option<&str>, exif: Option<&lcc_meta::Metadata>) -> Vec<u8> {
+    jpeg_with(path, xmp, exif.map(|m| lcc_meta::write_exif(m).unwrap()).as_deref())
+}
+
+/// [`jpeg`] with the bytes of its Exif block.
+fn jpeg_with(path: &Path, xmp: Option<&str>, exif: Option<&[u8]>) -> Vec<u8> {
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif_bytes = exif.map(|m| lcc_meta::write_exif(m).unwrap());
-    let meta = lcc_codecs::EncodeMeta { xmp, exif: exif_bytes.as_deref(), ..Default::default() };
+    let meta = lcc_codecs::EncodeMeta { xmp, exif, ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, &bytes).unwrap();
     bytes
@@ -530,4 +535,516 @@ fn the_baseline_survives_reopen() {
     jpeg(&file, Some(&packet(4, "Kept")), None);
     let r = check(&mut s);
     assert_eq!((state(&r), &r["photos"][0]["changed"]), ("conflict", &json!(["rating", "title"])), "{r}");
+}
+
+/// Runs the read command with `p`.
+fn read(s: &mut Session, p: Value) -> Value {
+    s.execute("photo.readMetadataFromImageFiles", &p).unwrap()
+}
+
+/// Reads the files of the selected photos into the catalog.
+fn read_selected(s: &mut Session) -> Value {
+    read(s, json!({"confirm": true}))
+}
+
+/// The title photo `id` has in the catalog.
+fn title(s: &Session, id: PhotoId) -> String {
+    s.catalog.photo(id).unwrap().meta.title.clone()
+}
+
+#[test]
+fn a_preview_changes_no_metadata_and_no_file() {
+    let (_src, file, mut s, id) = imported("read-preview", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let bytes = jpeg(&file, Some(&packet(2, "There")), None);
+    let undo = s.undo.len();
+    let r = read(&mut s, json!({}));
+    assert_eq!((r["command"].as_str(), r["preview"].as_bool()), (Some("photo.readMetadataFromImageFiles"), Some(true)), "{r}");
+    assert_eq!(r["plan"], json!({"read": 1, "left": 0, "differing": 1}), "{r}");
+    assert_eq!(r["photos"], json!([{"id": id.0, "state": "fileNewer", "action": "read", "changed": ["title"], "left": []}]), "{r}");
+    assert!(r.get("read").is_none() && r.get("held").is_none() && r.get("failed").is_none(), "nothing was done to count: {r}");
+    assert_eq!((title(&s, id).as_str(), s.undo.len()), ("Before", undo));
+    assert_eq!(status(&mut s, id), ("fileNewer".to_string(), false), "what the file says is recorded, as by a check");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(s.activity.list().is_empty());
+    // asking to overwrite is no confirmation either
+    let r = read(&mut s, json!({"overwrite": true}));
+    assert_eq!((r["preview"].as_bool(), title(&s, id).as_str()), (Some(true), "Before"), "{r}");
+}
+
+#[test]
+fn a_file_change_is_read_in_one_undo_step() {
+    let (src, mut s, a, b) = pair("read-undo");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    jpeg(&src.join("a.jpg"), Some(&packet(4, "A there")), None);
+    jpeg(&src.join("b.jpg"), Some(&packet(1, "B there")), None);
+    let undo = s.undo.len();
+    let r = read(&mut s, json!({"scope": "all", "confirm": true}));
+    assert_eq!(
+        (r["preview"].as_bool(), r["read"].as_u64(), r["held"].as_u64(), r["failed"].as_u64()),
+        (Some(false), Some(2), Some(0), Some(0)),
+        "{r}"
+    );
+    assert_eq!((title(&s, a).as_str(), title(&s, b).as_str(), s.catalog.photo(a).unwrap().rating), ("A there", "B there", 4));
+    assert_eq!(s.undo.len(), undo + 1, "one step for both photos");
+    assert_eq!((status(&mut s, a), status(&mut s, b)), (("inSync".to_string(), false), ("inSync".to_string(), false)));
+    // Undo takes the baseline back with the values: the file is newer again, and nothing waits to be written
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((title(&s, a).as_str(), title(&s, b).as_str(), s.catalog.photo(a).unwrap().rating), ("A", "B", 1));
+    assert_eq!((status(&mut s, a), status(&mut s, b)), (("fileNewer".to_string(), false), ("fileNewer".to_string(), false)));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((title(&s, a).as_str(), status(&mut s, a)), ("A there", ("inSync".to_string(), false)));
+    // nothing left to read: no empty undo step
+    let undo = s.undo.len();
+    let r = read(&mut s, json!({"scope": "all", "confirm": true}));
+    assert_eq!((r["read"].as_u64(), s.undo.len()), (Some(0), undo), "{r}");
+}
+
+#[test]
+fn every_category_is_read_and_cleared() {
+    let (_src, file, mut s, id) = imported("read-all", None, None);
+    s.execute("library.embeddedMetadataPreferences", &json!({"pick": true, "gps": true})).unwrap();
+    let r = check(&mut s);
+    assert_eq!(state(&r), "inSync", "{r}");
+    let meta = lcc_meta::Metadata {
+        rating: Some(4),
+        label: Some("Blue".into()),
+        title: Some("Title".into()),
+        caption: Some("Caption".into()),
+        artist: Some("Ada Example".into()),
+        copyright: Some("(c) Ada".into()),
+        copyright_marked: Some(true),
+        keywords: vec!["Animals".into(), "Dog".into(), "Beach".into()],
+        hierarchical_keywords: vec!["Animals|Dog".into()],
+        gps: Some(lcc_meta::Gps { latitude: 51.5, longitude: -0.125, altitude: None }),
+        ..Default::default()
+    };
+    jpeg(&file, Some(&lcc_meta::write_xmp_lc(&meta, &[("flag", "pick")])), None);
+    let r = read_selected(&mut s);
+    assert_eq!(r["photos"][0]["changed"], json!(["rating", "label", "pick", "title", "caption", "keywords", "creator", "copyright", "gps"]), "{r}");
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert_eq!((p.rating, p.flag, p.label), (4, Flag::Pick, Some(ColorLabel::Blue)));
+    assert_eq!((p.meta.title.as_str(), p.meta.caption.as_str(), p.meta.creator.as_str()), ("Title", "Caption", "Ada Example"));
+    assert_eq!((p.meta.copyright.as_str(), p.meta.copyright_status), ("(c) Ada", CopyrightStatus::Copyrighted));
+    assert!(
+        p.meta.keywords.len() == 2 && ["Animals|Dog", "Beach"].iter().all(|k| p.meta.keywords.iter().any(|have| have == k)),
+        "{:?}",
+        p.meta.keywords
+    );
+    assert!(p.meta.gps.is_some_and(|(lat, lon)| (lat - 51.5).abs() < 1e-6 && (lon + 0.125).abs() < 1e-6), "{:?}", p.meta.gps);
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+    // and everything the file drops goes
+    jpeg(&file, None, None);
+    let r = read_selected(&mut s);
+    assert_eq!(r["read"].as_u64(), Some(1), "{r}");
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert_eq!((p.rating, p.flag, p.label, p.meta.gps), (0, Flag::None, None, None));
+    assert!([&p.meta.title, &p.meta.caption, &p.meta.creator, &p.meta.copyright].iter().all(|t| t.is_empty()) && p.meta.keywords.is_empty());
+    assert_eq!(p.meta.copyright_status, CopyrightStatus::Unknown);
+    assert_eq!(state(&check(&mut s)), "inSync");
+}
+
+#[test]
+fn a_cleared_title_in_the_file_clears_the_catalog_only_with_a_baseline() {
+    let untitled = lcc_meta::write_xmp(&lcc_meta::Metadata { rating: Some(2), ..Default::default() }, None);
+    let (_src, file, mut s, id) = imported("read-cleared", Some(&packet(2, "Before")), None);
+    jpeg(&file, Some(&untitled), None);
+    let r = read_selected(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["left"], r["read"].as_u64()), ("unknown", &json!(["title"]), Some(0)), "{r}");
+    assert_eq!(title(&s, id), "Before", "it may never have been in the file");
+    jpeg(&file, Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    jpeg(&file, Some(&untitled), None);
+    let r = read_selected(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["changed"], r["read"].as_u64()), ("fileNewer", &json!(["title"]), Some(1)), "{r}");
+    assert_eq!(title(&s, id), "");
+
+    // without a baseline, what the catalog leaves empty is filled in
+    let (_src, file, mut s, id) = imported("read-additive", Some(&untitled), None);
+    jpeg(&file, Some(&packet(2, "Added")), None);
+    let r = read_selected(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["changed"]), ("unknown", &json!(["title"])), "{r}");
+    assert_eq!((title(&s, id).as_str(), status(&mut s, id).0.as_str()), ("Added", "inSync"));
+}
+
+#[test]
+fn exif_derived_values_are_never_cleared_by_a_read() {
+    let exif = lcc_meta::Metadata { artist: Some("Ada Example".into()), ..Default::default() };
+    let (_src, file, mut s, id) = imported("read-exif", None, Some(&exif));
+    assert_eq!(state(&check(&mut s)), "inSync");
+    // another app adds a packet that says nothing of the creator
+    jpeg(&file, Some(&packet(3, "New")), Some(&exif));
+    let r = read_selected(&mut s);
+    assert_eq!(r["photos"][0]["changed"], json!(["rating", "title"]), "{r}");
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!(r["plan"]["differing"], 0, "{r}");
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.rating, p.meta.title.as_str(), p.meta.creator.as_str()), (3, "New", "Ada Example"));
+}
+
+#[test]
+fn catalog_newer_and_conflict_need_overwrite() {
+    let (_src, file, mut s, id) = imported("read-overwrite", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Here"})).unwrap();
+    let undo = s.undo.len();
+    let r = read_selected(&mut s);
+    assert_eq!(r["photos"], json!([{"id": id.0, "state": "catalogNewer", "action": "none", "changed": [], "left": ["title"]}]), "{r}");
+    assert_eq!((&r["plan"], r["read"].as_u64()), (&json!({"read": 0, "left": 1, "differing": 1}), Some(0)), "{r}");
+    jpeg(&file, Some(&packet(2, "There")), None);
+    let r = read_selected(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["left"]), ("conflict", &json!(["title"])), "{r}");
+    assert_eq!((title(&s, id).as_str(), s.undo.len()), ("Here", undo));
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((r["read"].as_u64(), title(&s, id).as_str()), (Some(1), "There"), "{r}");
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((title(&s, id).as_str(), status(&mut s, id)), ("Here", ("conflict".to_string(), false)));
+}
+
+#[test]
+fn an_unknown_label_name_is_held_and_the_label_kept() {
+    let labelled = |name: &str, title: &str| {
+        let m = lcc_meta::Metadata { label: Some(name.into()), title: Some(title.into()), ..Default::default() };
+        lcc_meta::write_xmp(&m, None)
+    };
+    let (_src, file, mut s, id) = imported("read-label", Some(&labelled("Red", "Before")), None);
+    assert_eq!(s.catalog.photo(id).unwrap().label, Some(ColorLabel::Red));
+    assert_eq!(state(&check(&mut s)), "inSync");
+    jpeg(&file, Some(&labelled("Approved", "After")), None);
+    let r = read_selected(&mut s);
+    let row = &r["photos"][0];
+    assert_eq!(
+        (&row["changed"], &row["held"], r["held"].as_u64(), r["read"].as_u64()),
+        (&json!(["title"]), &json!(["label"]), Some(1), Some(1)),
+        "{r}"
+    );
+    assert_eq!((s.catalog.photo(id).unwrap().label, title(&s, id).as_str()), (Some(ColorLabel::Red), "After"));
+    // held alone: nothing to do, and no undo step
+    let undo = s.undo.len();
+    let r = read_selected(&mut s);
+    assert_eq!((r["photos"][0]["action"].as_str(), r["read"].as_u64(), s.undo.len()), (Some("none"), Some(0), undo), "{r}");
+    // once the set has a label of that name, it is read
+    s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Green, name: Some("Approved".into()) }).unwrap();
+    read_selected(&mut s);
+    assert_eq!(s.catalog.photo(id).unwrap().label, Some(ColorLabel::Green));
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+}
+
+/// Another app's reject replaces the stars in the file: it does not say that the photo has none.
+#[test]
+fn another_apps_reject_takes_the_stars_only_along_with_the_flag() {
+    let (_src, file, mut s, id) = imported("read-reject", Some(&packet(4, "Kept")), None);
+    let marks = |s: &Session| (s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().flag);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let undo = s.undo.len();
+    jpeg(&file, Some(&packet(-1, "Kept")), None);
+    for p in [json!({"confirm": true}), json!({"confirm": true, "overwrite": true})] {
+        let r = read(&mut s, p);
+        let row = &r["photos"][0];
+        assert_eq!((&row["changed"], &row["held"], r["read"].as_u64()), (&json!([]), &json!(["rating"]), Some(0)), "{r}");
+        assert_eq!((marks(&s), s.undo.len()), ((4, Flag::None), undo));
+        assert_eq!(status(&mut s, id), ("fileNewer".to_string(), false), "the difference stays in view");
+    }
+    // a reject that says how many stars there were (`lc:rating`) is no reason to hold them
+    let stated = lcc_meta::Metadata { rating: Some(-1), title: Some("Kept".into()), ..Default::default() };
+    jpeg(&file, Some(&lcc_meta::write_xmp_lc(&stated, &[("flag", "reject"), ("rating", "2")])), None);
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["changed"], marks(&s)), (&json!(["rating"]), (2, Flag::None)), "{r}");
+
+    // the flag is compared, but the catalog's own is left: the stars stay with it
+    s.execute("library.embeddedMetadataPreferences", &json!({"pick": true})).unwrap();
+    s.commit("Flag", Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    jpeg(&file, Some(&packet(-1, "Kept")), None);
+    let r = read_selected(&mut s);
+    let row = &r["photos"][0];
+    assert_eq!((&row["left"], &row["held"], marks(&s)), (&json!(["pick"]), &json!(["rating"]), (2, Flag::Pick)), "{r}");
+    // the reject is read: the photo is as an import would have it, and Undo brings back both
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["changed"], marks(&s)), (&json!(["rating", "pick"]), (0, Flag::Reject)), "{r}");
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(marks(&s), (2, Flag::None));
+}
+
+/// A colour's own name stands for its label also where the set calls that label something else: once read, the two
+/// spellings are no difference.
+#[test]
+fn a_label_read_under_its_colours_name_is_in_sync() {
+    let (_src, file, mut s, id) = imported("read-colour", None, None);
+    s.commit("Label Names", Op::SetLabelName { label: ColorLabel::Red, name: Some("To Do".into()) }).unwrap();
+    let red = lcc_meta::write_xmp(&lcc_meta::Metadata { label: Some("Red".into()), ..Default::default() }, None);
+    jpeg(&file, Some(&red), None);
+    let r = read_selected(&mut s);
+    assert_eq!((r["read"].as_u64(), s.catalog.photo(id).unwrap().label), (Some(1), Some(ColorLabel::Red)), "{r}");
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+    let r = check(&mut s);
+    assert_eq!((state(&r), &r["photos"][0]["changed"]), ("inSync", &json!([])), "{r}");
+}
+
+#[test]
+fn a_disagreeing_sidecar_is_bypassed() {
+    let (src, file, mut s, id) = imported("read-sidecar", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let sidecar = src.join("photo.xmp");
+    let other = packet(5, "Sidecar");
+    std::fs::write(&sidecar, &other).unwrap();
+    jpeg(&file, Some(&packet(3, "There")), None);
+    read_selected(&mut s);
+    assert_eq!((s.catalog.photo(id).unwrap().rating, title(&s, id).as_str()), (3, "There"));
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), other, "the sidecar is left as it was");
+}
+
+#[test]
+fn the_file_is_byte_identical_after_a_read() {
+    let (src, file, mut s, id) = imported("read-bytes", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let bytes = jpeg(&file, Some(&packet(2, "There")), None);
+    read_selected(&mut s);
+    assert_eq!(title(&s, id), "There");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    // a read is an edit of the catalog: the sidecar follows it where sidecars are written automatically
+    assert!(std::fs::read_to_string(src.join("photo.xmp")).unwrap().contains("There"));
+}
+
+/// `packet(1, "Faces")` with a face region per name, side by side.
+fn faces(names: &[&str]) -> String {
+    let regions: Vec<lcc_meta::Region> = names
+        .iter()
+        .enumerate()
+        .map(|(n, name)| lcc_meta::Region {
+            rect: lcc_meta::Rect { x0: 0.05 + 0.2 * n as f64, y0: 0.1, x1: 0.2 + 0.2 * n as f64, y1: 0.4 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        })
+        .collect();
+    with_element(&lcc_meta::regions_element(&regions, Some((32, 24))).unwrap())
+}
+
+/// `packet(1, "Faces")` with `element` among its properties.
+fn with_element(element: &str) -> String {
+    let mut xmp = packet(1, "Faces");
+    let at = xmp.rfind("  </rdf:Description>").unwrap();
+    xmp.insert_str(at, element);
+    xmp
+}
+
+#[test]
+fn named_faces_are_read_and_own_unnamed_detections_kept() {
+    let (_src, file, mut s, id) = imported("read-faces", Some(&faces(&["Ada"])), None);
+    let people = |s: &Session| people_of(&s.catalog.photo(id).unwrap().meta.regions);
+    assert_eq!(people(&s), ["face\u{1f}Ada"], "the import took the name");
+    // a face Detect Faces found, and one the user ignored, elsewhere in the photo
+    let own = |x: f64, kind, description: Option<String>| lcc_meta::Region {
+        rect: lcc_meta::Rect { x0: x, y0: 0.6, x1: x + 0.1, y1: 0.8 },
+        kind,
+        name: None,
+        description,
+    };
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.push(own(0.6, lcc_meta::RegionKind::Face, Some(format!("{}a test", crate::cmd::face_detect::MARK))));
+    meta.regions.push(own(0.8, lcc_meta::RegionKind::IgnoredFace, None));
+    s.commit("Faces", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync", "faces without a name are no difference");
+    let own_kept = |s: &Session| {
+        let regions = &s.catalog.photo(id).unwrap().meta.regions;
+        regions.iter().any(crate::cmd::face_detect::is_detected) && regions.iter().any(|r| r.kind == lcc_meta::RegionKind::IgnoredFace)
+    };
+
+    jpeg(&file, Some(&faces(&["Bea", "Cara"])), None);
+    let r = read_selected(&mut s);
+    assert_eq!(r["photos"][0]["changed"], json!(["people"]), "{r}");
+    assert_eq!(people(&s), ["face\u{1f}Bea", "face\u{1f}Cara"]);
+    assert!(own_kept(&s) && status(&mut s, id).0 == "inSync");
+
+    // a list of which nothing can be read does not say that nobody is there
+    let broken = "   <mwg-rs:Regions rdf:parseType=\"Resource\"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType=\"Resource\"><mwg-rs:Name>Dee</mwg-rs:Name></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>\n";
+    jpeg(&file, Some(&with_element(broken)), None);
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["held"], r["read"].as_u64()), (&json!(["people"]), Some(0)), "{r}");
+    assert_eq!(people(&s), ["face\u{1f}Bea", "face\u{1f}Cara"]);
+
+    // no list at all, after there was one: the names go, the app's own finds stay
+    jpeg(&file, Some(&packet(1, "Faces")), None);
+    let r = read_selected(&mut s);
+    assert_eq!(r["read"].as_u64(), Some(1), "{r}");
+    assert!(people(&s).is_empty() && own_kept(&s));
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+}
+
+/// The catalog refuses a whole batch for one number that can't be saved: such a position never gets into one.
+#[test]
+fn a_position_off_the_globe_is_held() {
+    let (_src, file, s, id) = imported("read-gps", None, None);
+    let mut p = (**s.catalog.photo(id).unwrap()).clone();
+    p.meta.gps = Some((10.0, 20.0));
+    let path = file.to_string_lossy().into_owned();
+    let gps = 1u16 << GPS;
+    let from = |position: Option<(f64, f64)>, unreadable: bool| {
+        let file = FileSide {
+            snapshot: EmbeddedSnapshot::default(),
+            meta: lcc_meta::Metadata {
+                gps: position.map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None }),
+                ..Default::default()
+            },
+            sidecar: Default::default(),
+            regions_unreadable: false,
+            position_unreadable: unreadable,
+            stars_unstated: false,
+        };
+        catalog_ops(&p, &file, gps, gps, &s.catalog, &path)
+    };
+    for bad in [(f64::NAN, 1.0), (1.0, f64::INFINITY), (90.5, 1.0), (1.0, -181.0)] {
+        let (ops, q, held) = from(Some(bad), false);
+        assert!(ops.is_empty() && held == gps && q.meta.gps == p.meta.gps, "{bad:?}: {ops:?}");
+    }
+    let (ops, q, held) = from(Some((-90.0, 180.0)), false);
+    assert_eq!((ops.len(), q.meta.gps, held), (1, Some((-90.0, 180.0)), 0));
+    let (ops, q, held) = from(None, true);
+    assert!(ops.is_empty() && held == gps && q.meta.gps == p.meta.gps, "{ops:?}");
+    let (ops, q, held) = from(None, false);
+    assert_eq!((ops.len(), q.meta.gps, held), (1, None, 0));
+}
+
+/// Coordinates that give no position do not say that the photo has none; a file without any does.
+#[test]
+fn coordinates_that_give_no_position_are_held_and_dropped_ones_cleared() {
+    let placed = |latitude: &str, longitude: &str| {
+        with_element(&format!("   <exif:GPSLatitude>{latitude}</exif:GPSLatitude>\n   <exif:GPSLongitude>{longitude}</exif:GPSLongitude>\n"))
+    };
+    let (_src, file, mut s, id) = imported("read-place", Some(&placed("51,30.0N", "0,7.5W")), None);
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": true})).unwrap();
+    let position = |s: &Session| s.catalog.photo(id).unwrap().meta.gps;
+    let home = position(&s);
+    assert!(home.is_some(), "the import took the position");
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let undo = s.undo.len();
+    let held = |s: &mut Session, what: &str| {
+        for p in [json!({"confirm": true}), json!({"confirm": true, "overwrite": true})] {
+            let r = read(s, p);
+            let row = &r["photos"][0];
+            assert_eq!((&row["changed"], &row["held"], r["read"].as_u64()), (&json!([]), &json!(["gps"]), Some(0)), "{what}: {r}");
+            assert_eq!((position(s), s.undo.len()), (home, undo), "{what}");
+            assert_eq!(status(s, id), ("fileNewer".to_string(), false), "{what}: the difference stays in view");
+        }
+    };
+    for (latitude, longitude) in [("95,0.0N", "0,7.5W"), ("51,30.0N", "181,0.0W"), ("51,30.0", "0,7.5W"), ("nowhere", "0,7.5W"), ("51,30.0N", "")] {
+        jpeg(&file, Some(&placed(latitude, longitude)), None);
+        held(&mut s, &format!("{latitude} {longitude}"));
+    }
+    // the same in Exif: its latitude names no hemisphere (the entry of GPSLatitudeRef: tag 1, two ASCII bytes)
+    let there = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let mut exif = lcc_meta::write_exif(&there).unwrap();
+    let at = exif.windows(8).position(|w| w == [1, 0, 2, 0, 2, 0, 0, 0]).unwrap();
+    exif[at + 8] = b'?';
+    assert!(lcc_meta::read_exif(&exif).gps.is_none() && lcc_meta::exif_has_gps_coordinates(&exif), "the fixture");
+    jpeg_with(&file, Some(&packet(1, "Faces")), Some(&exif));
+    held(&mut s, "Exif without a hemisphere");
+
+    // blank coordinates are none, and so are none at all
+    jpeg(&file, Some(&placed("", " ")), None);
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["changed"], position(&s)), (&json!(["gps"]), None), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(position(&s), home);
+    jpeg(&file, Some(&packet(1, "Faces")), None);
+    let r = read_selected(&mut s);
+    assert_eq!((&r["photos"][0]["changed"], r["photos"][0].get("held"), position(&s)), (&json!(["gps"]), None, None), "{r}");
+    assert_eq!(status(&mut s, id), ("inSync".to_string(), false));
+}
+
+#[test]
+fn a_background_read_leaves_a_photo_edited_meanwhile() {
+    let (src, mut s, a, b) = pair("read-pump");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    jpeg(&src.join("a.jpg"), Some(&packet(1, "A there")), None);
+    jpeg(&src.join("b.jpg"), Some(&packet(1, "B there")), None);
+    let r = read(&mut s, json!({"ids": [a.0, b.0], "confirm": true, "background": true}));
+    assert_eq!(r, json!({"started": true, "total": 2}));
+    assert_eq!(s.activity.list()[0].kind, "embeddedRead");
+    let r = s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r, json!({"running": true, "done": 1, "total": 2}));
+    assert_eq!(title(&s, a), "A", "nothing is changed before the job ends");
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "title": "Mine"})).unwrap();
+    let r = s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    let result = &r["result"];
+    assert_eq!((r["running"].as_bool(), result["read"].as_u64(), result["failed"].as_u64()), (Some(false), Some(1), Some(1)), "{r}");
+    assert_eq!((title(&s, a).as_str(), title(&s, b).as_str()), ("Mine", "B there"), "an edit made meanwhile is not read over");
+    let row = result["photos"].as_array().unwrap().iter().find(|row| row["id"] == a.0).unwrap();
+    assert!(row["error"].as_str().is_some_and(|why| why.contains("changed")), "{r}");
+    assert!(!s.embedded_wants_pump() && s.activity.list().is_empty());
+}
+
+/// The pump of a read edits the catalog, which holds still while a backup of it is made.
+#[test]
+fn a_background_read_waits_for_a_backup() {
+    let src = temp_dir("emb-backup-src");
+    let lib = temp_dir("emb-backup-lib");
+    let backups = temp_dir("emb-backup-made");
+    let file = src.join("photo.jpg");
+    jpeg(&file, Some(&packet(1, "Before")), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.checkEmbeddedMetadata", &json!({"ids": [id.0]})).unwrap();
+    jpeg(&file, Some(&packet(1, "There")), None);
+    read(&mut s, json!({"ids": [id.0], "confirm": true, "background": true}));
+    s.hold_backup_start(true);
+    s.start_backup(Some(&backups), lcc_catalog::manifest::Reason::Manual).unwrap();
+    let e = s.execute("photo.embeddedMetadataPump", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("backup of the catalog is being made"), "{e}");
+    assert!(title(&s, id) == "Before" && s.embedded_wants_pump(), "the job waits");
+    s.hold_backup_start(false);
+    s.cancel_backup();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.poll_backup().is_none() {
+        assert!(std::time::Instant::now() < until, "the backup did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let r = s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+    assert_eq!((r["result"]["read"].as_u64(), title(&s, id).as_str()), (Some(1), "There"), "{r}");
+    s.close_library().unwrap();
+}
+
+#[test]
+fn a_stopped_read_keeps_what_it_had_read() {
+    let (src, mut s, a, b) = pair("read-stop");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    jpeg(&src.join("a.jpg"), Some(&packet(1, "A there")), None);
+    jpeg(&src.join("b.jpg"), Some(&packet(1, "B there")), None);
+    read(&mut s, json!({"ids": [a.0, b.0], "confirm": true, "background": true}));
+    s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    s.execute("activity.cancel", &json!({"all": true})).unwrap();
+    let r = s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+    assert_eq!((r["result"]["cancelled"].as_bool(), r["result"]["read"].as_u64()), (Some(true), Some(1)), "{r}");
+    assert_eq!((title(&s, a).as_str(), title(&s, b).as_str()), ("A there", "B"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(title(&s, a), "A");
+}
+
+#[test]
+fn a_read_refuses_hostile_parameters_and_counts_what_it_could_not_read() {
+    let (_src, file, mut s, id) = imported("read-hostile", Some(&packet(2, "Kept")), None);
+    for refused in [
+        json!({"confirm": "yes"}),
+        json!({"confirm": true, "overwrite": 1}),
+        json!({"confirm": true, "force": true}),
+        json!({"scope": 3, "confirm": true}),
+    ] {
+        assert!(s.execute("photo.readMetadataFromImageFiles", &refused).is_err(), "{refused}");
+    }
+    assert!(s.execute("photo.checkEmbeddedMetadata", &json!({"confirm": true})).is_err(), "a check has nothing to confirm");
+    assert!(s.catalog.photo(id).unwrap().embedded.is_none() && s.activity.list().is_empty(), "a refused call does nothing");
+    let undo = s.undo.len();
+    std::fs::write(&file, [0x5au8; 512]).unwrap();
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((state(&r), r["read"].as_u64(), r["failed"].as_u64()), ("unreadable", Some(0), Some(1)), "{r}");
+    std::fs::remove_file(&file).unwrap();
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((state(&r), r["read"].as_u64(), r["failed"].as_u64()), ("missing", Some(0), Some(1)), "{r}");
+    assert_eq!((title(&s, id).as_str(), s.undo.len()), ("Kept", undo), "a file that can't be read is not an empty one");
 }

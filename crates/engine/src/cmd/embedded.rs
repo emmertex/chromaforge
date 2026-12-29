@@ -1,5 +1,5 @@
-//! Commands for the metadata inside image files (issue #2258): check it against the catalog, report and show the
-//! photos by how they stand, and the preferences. The work is [`crate::embedded_sync`]'s.
+//! Commands for the metadata inside image files (issue #2258): check it against the catalog, read it into the catalog,
+//! report and show the photos by how they stand, and the preferences. The work is [`crate::embedded_sync`]'s.
 
 use lcc_catalog::{EmbeddedProblem, EmbeddedState, Photo, PhotoId};
 use serde_json::{Value, json};
@@ -161,6 +161,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? | scope?: selection|view|all | folder? | album?, background?: false}: reads the metadata inside each JPEG original (header only; sidecars are ignored), compares it with the catalog per category and records what it saw; changes no metadata and no file → {command, preview, total, done, cancelled, ids, counts: {inSync, catalogNewer, fileNewer, conflict, unknown, unsupported, missing, unreadable}, photos: [{id, state, changed: [category], why?, error?}], truncated}. Which side is newer comes from the recorded baseline, never from file dates; without one the state is unknown. Only JPEG is supported: other formats, virtual copies, browsed photos and previews that stand in for an original kept elsewhere are `unsupported` (`why`: format, virtualCopy, browsed, previewOnly, notAFile, deleted). With `background: true` → {started, total}, then photo.embeddedMetadataPump",
             native,
             |s, p| crate::embedded_sync::run(s, "photo.checkEmbeddedMetadata", Mode::Check, p)
+        ),
+        cmd!(
+            "photo.readMetadataFromImageFiles",
+            "Read Metadata from Image Files",
+            [],
+            None,
+            "{ids? | scope?: selection|view|all | folder? | album?, confirm?: false, overwrite?: false, background?: false}: copies metadata from JPEG originals into the catalog, per enabled category, ignoring sidecars; no file is written. Without `confirm: true` it only previews → the result of photo.checkEmbeddedMetadata with `preview: true`, `action` (read|none), `left` and `held?` (categories) per photo, `changed` being what is read, and plan: {read, left, differing} (photos). With it, categories the file changed since the baseline are read (deletions included) in one undo step; a category with no baseline is read only where the catalog has nothing, and one the catalog changed or both changed is left unless `overwrite: true`; one the catalog can't take over (a label name its set does not know, coordinates that give no position (out of range, no valid N/S/E/W), unreadable face regions, the stars of a photo another app rejected (`xmp:Rating` -1) unless `pick` is enabled and the reject is read too) is held and keeps the catalog's value → adds {read, held, failed} (photos)",
+            native,
+            |s, p| crate::embedded_sync::run(s, "photo.readMetadataFromImageFiles", Mode::ToCatalog, p)
         ),
         cmd!(
             query "photo.embeddedMetadataStatus",
