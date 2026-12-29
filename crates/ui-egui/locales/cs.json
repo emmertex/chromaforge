@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "Výsledky se vrátí, jakmile se {program} zavře",
   "The roles couldn't be read:": "Role se nepodařilo načíst:",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "Tytéž stopy jako maska fotografie: v panelu Maskování je štětcem přidáte nebo ubere",
+  "The saved API key is damaged: enter it again.": "Uložený klíč API je poškozený: zadejte ho znovu.",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "Uložená transformace narovnání perspektivy není podporována; narovnejte tyto fotografie znovu v panelu Transformace.",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "Uložená párování nelze přečíst a byla odložena: spárujte zařízení znovu.",
   "The scanner's infrared pass, with what will be filled in red": "Infračervený průchod skeneru, červeně co se vyplní",

@@ -46,7 +46,7 @@ fn fill_edges_names_the_service_it_would_use_before_sending_for_a_retired_saved_
     let (base, calls) = service();
     let services = Services { png: None, ..Default::default() };
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
-    h.app.session.genfill.keys = lcc_engine::genfill::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
     h.app.session.genfill.mock = Some(base);
     run(&mut h, "genfill.setKey", json!({"provider": "openai", "key": "test-genfill-key-0123456789"}));
     run(&mut h, "genfill.consent", json!({"provider": "openai", "accept": true}));
@@ -74,7 +74,7 @@ fn with_only_a_retired_service_each_way_in_says_it_is_no_longer_offered() {
     let dir = lcc_testkit::TempDir::new("genfill-retired-only");
     let services = Services { png: None, ..Default::default() };
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
-    h.app.session.genfill.keys = lcc_engine::genfill::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
     h.app.ui.view = ViewMode::Detail;
     run(&mut h, "panel.crop", json!({}));
     click(&mut h, "check:cropExtend");
@@ -103,4 +103,35 @@ fn with_only_a_retired_service_each_way_in_says_it_is_no_longer_offered() {
     h.app.ui.tool = "generate".into();
     h.app.ui.remove_tool = "generate".into();
     assert!(shown(&mut h), "the Remove panel says so");
+}
+
+/// The price line is for what Generate would send now, not for what it would have sent before an edit that leaves the
+/// selected area as it was.
+#[test]
+fn the_estimate_follows_an_edit_elsewhere_on_the_photo() {
+    let dir = lcc_testkit::TempDir::new("genfill-estimate");
+    let services = Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
+    h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
+    h.app.session.genfill.mock = Some(service().0);
+    run(&mut h, "genfill.setKey", json!({"provider": "openai", "key": "test-genfill-key-0123456789"}));
+    run(&mut h, "genfill.consent", json!({"provider": "openai", "accept": true}));
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.genfill_provider = "openai".into();
+    h.app.ui.right = crate::state::RightPanel::Remove;
+    h.app.ui.tool = "generate".into();
+    h.app.ui.remove_tool = "generate".into();
+    for at in [0.3, 0.7] {
+        run(&mut h, "spot.add", json!({"mode": "generate", "points": [[at, at]], "size": 0.02}));
+    }
+    run(&mut h, "spot.select", json!({"index": 0}));
+    let requests = |h: &mut Headless, n: &str| {
+        h.settle(T);
+        let text = h.painted_text();
+        assert!(text.iter().any(|t| t.contains(n)), "want {n:?} in {text:?}");
+    };
+    requests(&mut h, "2 request(s)");
+    run(&mut h, "spot.delete", json!({"index": 1}));
+    run(&mut h, "spot.select", json!({"index": 0}));
+    requests(&mut h, "1 request(s)");
 }

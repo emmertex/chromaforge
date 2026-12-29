@@ -311,7 +311,7 @@ fn a_generative_fill_decodes_a_photo_for_its_file_content() {
     activate(&mut s, probe.id);
     let dir = lcc_testkit::TempDir::new("lcc-source-key-genfill");
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
-    s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
     s.genfill.mock = Some(mock.base.clone());
     s.execute("genfill.consent", &serde_json::json!({"provider": "openai", "accept": true})).unwrap();
     s.execute("genfill.setKey", &serde_json::json!({"provider": "openai", "key": KEY})).unwrap();

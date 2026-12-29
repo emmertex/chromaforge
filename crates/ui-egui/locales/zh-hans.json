@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "关闭 {program} 后结果会返回",
   "The roles couldn't be read:": "无法读取角色：",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "同样的标记作为照片的蒙版：在蒙版面板中用画笔添加或擦除",
+  "The saved API key is damaged: enter it again.": "保存的 API 密钥已损坏：请重新输入。",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "不支持已保存的垂直校正变换；请在“变换”中重新校正这些照片。",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "无法读取已保存的配对，已将其搁置：请重新配对设备。",
   "The scanner's infrared pass, with what will be filled in red": "扫描仪的红外通道，将被填补的部分显示为红色",

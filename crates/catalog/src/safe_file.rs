@@ -280,6 +280,11 @@ pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    create_temp_mode(path, None)
+}
+
+/// A new temp file beside `path`, with `mode` from the moment it exists (Unix).
+fn create_temp_mode(path: &Path, mode: Option<u32>) -> io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     if path.file_name().is_none() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a file path", path.display())));
@@ -287,7 +292,15 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     let dir = parent_of(path);
     for _ in 0..1000 {
         let tmp = dir.join(format!(".{}-{}-{}.tmp", lcc_brand::BINARY, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match open.open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -297,7 +310,15 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64)> {
-    let (tmp, file) = create_temp(path)?;
+    write_temp_into(create_temp(path)?, sync, fill)
+}
+
+/// [`write_temp`] into a temp file already made.
+fn write_temp_into(
+    (tmp, file): (PathBuf, File),
+    sync: Option<&dyn WriteProgress>,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<(PathBuf, u64)> {
     let r = (|| {
         let limit = FAIL_AFTER.with(Cell::get);
         let mut w = Limited { inner: io::BufWriter::with_capacity(1 << 20, file), n: 0, limit };
@@ -346,6 +367,21 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 
 pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     replace_with(path, true, fill)
+}
+
+/// [`write_atomic`] for a file that holds secrets: the temp file is private (0600) from the moment it exists, and so
+/// is the file after, whatever the mode of the one it replaces. A link is written through. Windows relies on the
+/// folder's ACLs.
+pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let real = replace_target(path)?;
+    let path = real.as_path();
+    let made = create_temp_mode(path, Some(0o600))?;
+    let (tmp, _) = write_temp_into(made, Some(&NoProgress), &mut |w| w.write_all(data))?;
+    if let Err(e) = rename_into_place(&tmp, path) {
+        return Err(discard_temp(&tmp, e));
+    }
+    sync_dir(parent_of(path));
+    Ok(())
 }
 
 /// Atomic replace/create without fsync (recreatable outputs only).
@@ -1454,6 +1490,26 @@ mod mode_tests {
         let p = d.path().join("IMG_2.xmp");
         write_atomic(&p, b"new").unwrap();
         assert_ne!(mode(&p), 0o600, "not the mode of another file");
+    }
+
+    #[test]
+    fn a_secret_is_written_private_through_a_link_and_leaves_no_temp_file() {
+        let d = lcc_testkit::TempDir::new("safe-file-private");
+        let real = file(&d, 0o644);
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic_private(&link, b"secret").unwrap();
+        assert_eq!((fs::read(&real).unwrap(), mode(&real)), (b"secret".to_vec(), 0o600));
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "written through, not replaced");
+        let new = d.path().join("new");
+        write_atomic_private(&new, b"secret").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        // a write that can't land leaves nothing behind
+        let folder = d.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let before = fs::read_dir(&d).unwrap().count();
+        assert!(write_atomic_private(&folder, b"secret").is_err());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), before);
     }
 
     /// Pinned as it is: a replace is a new file renamed over the old one, so a hard link to the old one keeps the

@@ -366,10 +366,7 @@ impl crate::Session {
                     return Err("the prompt is too long (at most 1000 characters)".into());
                 }
                 let key = self.genfill.credentials(provider)?;
-                let endpoint = match &self.genfill.mock {
-                    Some(m) => lcc_genfill::cloud::Endpoint::mock(m)?,
-                    None => lcc_genfill::cloud::Endpoint::for_provider(provider),
-                };
+                let endpoint = self.genfill.endpoint(provider)?;
                 Some(Cloud { provider, key, endpoint, prompt: prompt.trim().to_string() })
             }
         };

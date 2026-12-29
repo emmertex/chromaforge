@@ -81,18 +81,23 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 | Provider | Model (Generate / Remove with text / Remove empty) | Mask | Native crop | About | Uploads used for training |
 |---|---|---|---|---|---|
-| **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.05 / image at medium quality (1.5 MP crop, measured 9 Dec: 1,616 input + 1,132 output tokens at $8 / $30 per million) | no (API); 30-day abuse retention |
-| Black Forest Labs | FLUX.2 [pro] / FLUX.2 [pro] / FLUX Erase | none for FLUX.2: the crop is sent with the selection painted solid green | up to 2048 px | $0.03 first MP + $0.015 each further MP, for the output and again for the input picture: $0.075 for a 1.5 MP crop (measured 9 Dec) | **terms allow it**; no images of anyone under 18 |
-| fal.ai | FLUX Fill / object removal | yes | up to 2048 px | $0.05 / MP | not stated; Chromaforge asks fal not to store the request |
+| **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.05 / image at medium quality (1.5 MP crop, measured 9 Dec: 1,616 input + 1,132 output tokens at $8 / $30 per million; input counted once per request of up to 4) | no (API); 30-day abuse retention |
+| Black Forest Labs | FLUX.2 [pro] / FLUX.2 [pro] / FLUX Erase | none for FLUX.2: the crop is sent with the selection painted solid green | up to 2048 px | FLUX.2 [pro]: $0.03 first MP + $0.015 each further MP, for the output and again for the input picture: $0.075 for a 1.5 MP crop (measured 9 Dec). Erase: up to $0.03 first MP + $0.004 each further MP and per input MP. MP = 1,048,576 px, rounded up | **terms allow it**; no images of anyone under 18 |
+| fal.ai | FLUX Fill / object removal | yes | up to 2048 px | Fill: up to $0.05 / MP (rounded up per image). Erase: $0.024 / request | not stated; Chromaforge asks fal not to store the request |
 
 - **Retired:** Stability AI was offered until it retired the image endpoints the app called (10 December 2026). Asking for the provider `stability` says so. Edits made with it keep their patches and look the same. A Stability key saved earlier stays, unused, in `genfill-keys.json`; delete that entry or revoke the key in your Stability account.
 - **Omissions:** Adobe Firefly (clean-room policy + enterprise API), Gemini image models (no pixel mask), Replicate (256 KB inline cap).
 - **Provenance marks:** App extracts RGB pixels only (discards C2PA metadata in returned PNGs); pixel-embedded watermarks (e.g., SynthID) may survive in the patch, attenuated by colour matching and grain. Writing XMP AI-fill provenance is a follow-up.
 
 ### Setup, Keys & Consent
-- **Keys:** Pasted in Settings ▸ Generative Fill or via `CHROMAFORGE_GENFILL_<PROVIDER>_KEY`. Saved in `<settings>/genfill-keys.json` (0600 on macOS/Linux; never in catalog, XMP, exports, logs, or command responses; `genfill.providers` shows source + last 4 chars; `genfill.setKey` & `spot.generate` unjournaled; key stripped from provider errors). Native Keychain/Credential Manager (`crates/sysmem`) is a follow-up.
+- **Keys:** Pasted in Settings ▸ Generative Fill or via `CHROMAFORGE_GENFILL_<PROVIDER>_KEY`. Saved in `<settings>/genfill-keys.json` (0600 on macOS/Linux; never in catalog, XMP, exports, logs, or command responses; `genfill.providers` shows source + last 4 chars; `genfill.setKey` & `spot.generate` unjournaled; key stripped from provider errors). The file is replaced whole under a lock (`genfill-keys.lock`), so two saves keep both keys and a failed save keeps the old file. A keys file that can't be read, or a saved or environment value that is no key, is reported (`genfill.providers` `keyProblem`, Settings) and nothing is sent: no other key or service stands in, and the file is not written over. Native Keychain/Credential Manager (`crates/sysmem`) is a follow-up.
 - **Consent:** First Generate per provider previews upload crop, resolution, cost, training/provenance summary; **Generate** persists per-provider consent (withdrawable in Settings).
 - **UI:** Panel lists configured providers (**Set Up a Service…** if none), **Variations** (1–4, default 1, persisted), request/cost estimate, and failed-generation **Retry** / **Dismiss**.
+
+### Prices and failures
+- **Price:** `lcc_genfill::cloud::price` computes it from each service's formula for the size sent, for every area Generate will send; shown as *About* or *Up to* (an upper bound), rounded up to the cent, with the date the pricing pages were read (`PRICES_CHECKED`). With `CHROMAFORGE_GENFILL_OPENAI_MODEL` set the price is unknown and shown so.
+- **Failures** are told apart by HTTP status and the service's typed code (OpenAI `error.code`, fal `detail[].type`), never by the wording: refused key (401), no access, often a model the account may not use (403), payment or quota (402, OpenAI quota codes, fal 403), rate limit (429), content refused. Only OpenAI's `model_not_found` moves on to the next model.
+- **Short replies:** fewer images than asked is said, and nothing is sent again (it would be billed again). No more are decoded than asked for, and none over 4096 px a side.
 
 ### Persistence & Retry Guarantees
 - **Disk-first:** Writes `<library>/genfill/<photo id>/<id>-<n>.lcpatch` and `<id>.json` before displaying; never auto-deleted.
@@ -107,15 +112,15 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 - **OpenAI (GPT Image)**: best at following a written prompt and understanding the whole scene;
   redraws the whole crop (details can drift), at most 1536 px per request, 30–60 s per request,
-  about $0.20. Does not train on API uploads.
+  about $0.05 per variation. Does not train on API uploads.
 - **Black Forest Labs (FLUX.2 [pro] / Erase)**: photographic realism, textures, adding objects that fit the light (2048 px);
   its terms allow training on uploads with no opt-out; not for photos of children. About $0.08 for a 1.5 MP crop.
 - **fal.ai**: FLUX Fill and object removal in one pay-as-you-go account (2048 px); does not say
-  whether it trains on uploads. About $0.05–0.06.
+  whether it trains on uploads. Fill up to $0.05 per MP; erase about $0.02.
 
 ### Testing & Mock Server
 - **Live check (paid):** `GENFILL_REAL=1 cargo run --release -p lcc-engine --example genfill_check` (verified 2026-10-16 with OpenAI `gpt-image-1.5` on wedding photos: 1270 px crop at 81% in 46 s).
-- **Local mock:** `chromaforge-cli genfill-mock --port 18510` + `CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510` (loopback-only; uses local content-aware fill).
+- **Local mock:** `chromaforge-cli genfill-mock --port 18510` + `CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510` (loopback-only; uses local content-aware fill). A value the app can't use stops generation with a message; only an unset or blank one means the real service.
 
 ## Commands
 
@@ -123,10 +128,10 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 |---|---|---|
 | `spot.add` | `{mode: generate, points, size, …}` | a Generative spot (renders as Fill until generated) |
 | `spot.fromMask` | `{mask, mode?: fill\|generate, deleteMask?}` | a spot covering the mask |
-| `genfill.providers` | `{}` | providers, key status (never the key), consent, policy, price |
+| `genfill.providers` | `{}` | providers, key status (never the key), consent, policy, price for a 1 MP area, `mock` / `mockError` |
 | `genfill.setKey` | `{provider, key \| null}` | stores or forgets your key |
 | `genfill.consent` | `{provider, accept}` | records or withdraws consent |
-| `genfill.plan` | `{index?, provider?, mode?: remove\|fill, variations?, prompt?, previewPath?}` | requests, cost, the crop, scale, warnings; sends nothing; an error for an area too large for one request |
+| `genfill.plan` | `{index?, provider?, mode?: remove\|fill, variations?, prompt?, previewPath?}` | requests, cost (`usd` this area, `usdTotal` every area, `upTo`), the crop, scale, warnings; sends nothing; an error for an area too large for one request. `previewPath` is a new `.png` file: an existing one is refused |
 | `spot.generate` | `{index?, provider?, mode?: remove\|fill (remove), variations?, prompt?}` | generates (background in the app, activity row with ✕) |
 | `spot.variation` | `{index?, variant \| result \| delta}` | which result a spot shows (`result`, `delta`: across every generation kept) |
 | `spot.putBack` | `{index?}` | a moved or resized generated spot back where its fill was made |

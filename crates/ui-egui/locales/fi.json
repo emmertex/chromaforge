@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "Tulokset palaavat, kun {program} suljetaan",
   "The roles couldn't be read:": "Rooleja ei voitu lukea:",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "Samat jäljet kuvan maskina: lisää tai poista siveltimellä Maskaus-paneelissa",
+  "The saved API key is damaged: enter it again.": "Tallennettu API-avain on vaurioitunut: syötä se uudelleen.",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "Tallennettua Upright-muunnosta ei tueta; suorista nämä kuvat uudelleen Muunnos-paneelissa.",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "Tallennettuja pariliitoksia ei voitu lukea, ja ne siirrettiin syrjään: muodosta laitteiden pariliitos uudelleen.",
   "The scanner's infrared pass, with what will be filled in red": "Skannerin infrapunakuva, täytettävät punaisella",

@@ -38,9 +38,11 @@ use lcc_raster::{Plane, Rgb32f};
 /// Whether a saved choice names a service that is no longer offered.
 pub use lcc_genfill::retired;
 
-/// The store of the services' keys, for tests to point at a folder of their own.
-#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
-pub use lcc_genfill::cloud::keys::KeyStore;
+/// The store of the services' keys, writing as the app writes a secret.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn key_store(path: Option<PathBuf>) -> lcc_genfill::cloud::keys::KeyStore {
+    lcc_genfill::cloud::keys::KeyStore::new(path, lcc_catalog::safe_file::write_atomic_private)
+}
 
 /// Name of the folder (in the library) the patches are kept in.
 pub const DIR: &str = lcc_catalog::library_files::GENFILL_DIR;
@@ -325,7 +327,22 @@ impl GenfillState {
         if !self.consented(provider.info().id) {
             return Err(format!("accept {}'s terms first (the consent dialog, or genfill.consent)", provider.info().name));
         }
-        self.keys.get(provider).map(|(k, _)| k).ok_or_else(|| lcc_genfill::cloud::GenError::NoKey.to_string())
+        match self.keys.get(provider) {
+            Ok(Some((k, _))) => Ok(k),
+            Ok(None) => Err(lcc_genfill::cloud::GenError::NoKey.to_string()),
+            // (a key that is set up but unusable is said as it is: another one is never used in its place)
+            Err(problem) => Err(problem.to_string()),
+        }
+    }
+
+    /// Where `provider`'s requests go: the session's mock, else what [`lcc_genfill::cloud::Endpoint::resolve`] says.
+    /// What a command reports and what a request uses both come from here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn endpoint(&self, provider: lcc_genfill::cloud::Provider) -> Result<lcc_genfill::cloud::Endpoint, String> {
+        match &self.mock {
+            Some(m) if !provider.is_local() => lcc_genfill::cloud::Endpoint::mock(m),
+            _ => lcc_genfill::cloud::Endpoint::resolve(provider),
+        }
     }
 
     pub fn set_consent(&mut self, provider: &str, accept: bool, today: &str) -> Result<(), String> {
@@ -624,7 +641,8 @@ fn to_native(lin: Rgb32f, t: &Tile) -> Rgb32f {
 /// Paste the result into the working patch `gen` (rect-sized) where the hole and its margin are.
 fn paste(p: &Plan, field: &Plane, t: &Tile, res: &Rgb32f, gen_img: &mut Rgb32f) {
     let [rx0, ry0, rx1, ry1] = p.rect;
-    let reach = (p.feather + p.ring * 0.5) as f32;
+    // the whole ring `finish` measures the match over: a part left as the original would read as already matching
+    let reach = (p.feather + p.ring) as f32;
     for y in t.crop[1].max(ry0)..t.crop[3].min(ry1) {
         for x in t.crop[0].max(rx0)..t.crop[2].min(rx1) {
             let i = (y - ry0) * gen_img.width + (x - rx0);
@@ -823,6 +841,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     }
     let photo_dir = &w.dir;
     let variants = count as u32;
+    let short = (count < n as usize).then(|| format!("the service sent {count} of the {n} images asked for; the request was not sent again"));
     let fill = GenFill {
         id: w.id.clone(),
         variants,
@@ -850,7 +869,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     // the record that lets it be restored whatever happens to its spot (written before it is shown)
     let made = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     write_record(&photo_dir.join(record_name(&w.id)), &Record { fill: fill.clone(), made })?;
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = short.into_iter().collect();
     if p.scale < 0.95 {
         warnings.push(format!(
             "generated at {:.0} % of the photo's resolution: the filled area is softer than the rest (paint a smaller area for a sharper fill)",
@@ -872,7 +891,7 @@ pub(crate) const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-conse
 /// Copy each [`GENFILL_FILES`] entry `current` lacks from the first legacy folder having it (errors: set up again).
 pub fn migrate_genfill_files(current: &Path, legacy: &[PathBuf]) {
     for name in GENFILL_FILES {
-        let _ = lcc_brand::migrate_file_from(current, legacy, name);
+        let _ = lcc_brand::migrate_private_file_from(current, legacy, name);
     }
 }
 
@@ -889,7 +908,7 @@ impl crate::Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(dir.as_ref().map(|d| d.join("genfill-keys.json")));
+            self.genfill.keys = key_store(dir.as_ref().map(|d| d.join("genfill-keys.json")));
         }
         self.genfill.consent_path = dir.map(|d| d.join("genfill-consent.json"));
         self
@@ -1040,10 +1059,7 @@ impl crate::Session {
         let work = Work {
             provider,
             key,
-            endpoint: match &self.genfill.mock {
-                Some(m) => lcc_genfill::cloud::Endpoint::mock(m)?,
-                None => lcc_genfill::cloud::Endpoint::for_provider(provider),
-            },
+            endpoint: self.genfill.endpoint(provider)?,
             spot: spot.clone(),
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
@@ -1478,6 +1494,28 @@ mod tests {
         assert!(x < 1000.0 && y > 3000.0, "{x} {y}");
     }
 
+    /// A result that differs from the photo only in tone is matched back to it over the whole hole: the margin the
+    /// match is measured over is all pasted, so no part of it reads as already matching.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tone_shift_is_corrected_in_full_at_every_spot_size() {
+        let src = Rgb32f::filled(1600, 1200, [0.2, 0.3, 0.4]);
+        for size in [0.005, 0.02, 0.06] {
+            let p = plan(&spot(0.5, 0.5, size), &DevelopSettings::default(), None, src.width, src.height, FREE).unwrap();
+            let field = p.field();
+            let [cx0, cy0, cx1, cy1] = p.tile.crop;
+            let shifted = Rgb32f::filled(cx1 - cx0, cy1 - cy0, [0.14, 0.21, 0.28]);
+            let [x0, y0, x1, y1] = p.rect;
+            let mut patch = Rgb32f::filled(x1 - x0, y1 - y0, [0.2, 0.3, 0.4]);
+            paste(&p, &field, &p.tile, &shifted, &mut patch);
+            let layer = finish(&src, &p, &field, patch, "test", lcc_genfill::Neutral::for_crop(&src)).unwrap();
+            let centre = layer.rgb.data[(layer.rgb.height / 2) * layer.rgb.width + layer.rgb.width / 2];
+            for (got, want) in centre.iter().zip([0.2, 0.3, 0.4]) {
+                assert!((got / want - 1.0).abs() < 0.02, "size {size}: {centre:?}");
+            }
+        }
+    }
+
     #[test]
     fn hostile_spots_are_errors() {
         let s = DevelopSettings::default();
@@ -1525,6 +1563,11 @@ mod migrate_tests {
         migrate_genfill_files(&new, std::slice::from_ref(&old));
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("old-key"));
         assert!(old.join("genfill-keys.json").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(new.join("genfill-keys.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

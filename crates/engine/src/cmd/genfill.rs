@@ -42,10 +42,56 @@ fn fill_param(p: &Value, c: &str) -> Result<bool> {
     }
 }
 
+/// The mask's path beside a preview at `path`: both must be new `.png` files, so a preview never replaces a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_paths(path: &str) -> std::result::Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(path);
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err("previewPath must be a .png file name".into());
+    }
+    let mask = path.with_extension("mask.png");
+    for p in [path, mask.as_path()] {
+        if std::fs::symlink_metadata(p).is_ok() {
+            return Err(format!("{} already exists: give a new file name", p.display()));
+        }
+    }
+    Ok(mask)
+}
+
+/// Write the preview and its mask as new files; neither is left without the other.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_previews(path: &std::path::Path, png: &[u8], mask_path: &std::path::Path, mask: &[u8]) -> std::result::Result<(), String> {
+    let failed = |p: &std::path::Path, e: std::io::Error| format!("could not write the preview {}: {e}", p.display());
+    lcc_catalog::safe_file::write_new_nosync(path, png).map_err(|e| failed(path, e))?;
+    lcc_catalog::safe_file::write_new_nosync(mask_path, mask).map_err(|e| {
+        let e = failed(mask_path, e);
+        match std::fs::remove_file(path) {
+            Ok(()) => e,
+            Err(left) => format!("{e}; {} is left behind ({left})", path.display()),
+        }
+    })
+}
+
+/// USD rounded up to the cent: a price shown is never under the one computed.
+#[cfg(not(target_arch = "wasm32"))]
+fn cents(usd: f64) -> f64 {
+    // (`+ 0.0`: nothing is `0.0`, not `-0.0`)
+    (usd * 100.0 - 1e-6).ceil() / 100.0 + 0.0
+}
+
 /// One provider as `genfill.providers` lists it (never the key).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
     let i = pr.info();
+    let per_image = lcc_genfill::cloud::price(pr, lcc_genfill::cloud::Intent::Fill, (1000, 1000), (1000, 1000), 1);
+    // why a key that is set up can't be used (never quoting it)
+    let problem = s.genfill.keys.get(pr).err();
+    let (kind, name) = match &problem {
+        Some(lcc_genfill::cloud::keys::KeyProblem::Env { var }) => (Some("env"), Some(var.clone())),
+        Some(lcc_genfill::cloud::keys::KeyProblem::Saved) => (Some("saved"), None),
+        Some(lcc_genfill::cloud::keys::KeyProblem::File { path, .. }) => (Some("file"), Some(path.display().to_string())),
+        None => (None, None),
+    };
     json!({
         "id": i.id,
         "name": i.name,
@@ -58,6 +104,10 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "configured": s.genfill.configured(pr),
         "keySource": s.genfill.keys.status(pr).id(),
         "keyHint": s.genfill.keys.hint(pr),
+        // null when the key can be used, or none is set up
+        "keyProblem": problem.map(|e| e.to_string()),
+        "keyProblemKind": kind,
+        "keyProblemName": name,
         "keyEnv": lcc_genfill::cloud::keys::env_var(pr),
         "keyUrl": i.key_url,
         "consented": s.genfill.consented(i.id),
@@ -65,7 +115,10 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "removeModel": i.remove_model,
         "editModel": i.edit_model,
         "maxSide": i.max_side,
-        "usdPerImage": i.usd_per_image,
+        // for a 1 MP area (null: not known); a plan gives the price of what is really sent
+        "usdPerImage": per_image.map(|c| cents(c.usd)),
+        "usdPerImageUpTo": per_image.is_some_and(|c| c.upper_bound),
+        "pricesChecked": lcc_genfill::cloud::PRICES_CHECKED,
         "policy": {"summary": i.policy.summary, "url": i.policy.url, "trainsByDefault": i.policy.trains_by_default, "checked": i.policy.checked, "provenance": i.policy.provenance},
         "caveat": i.caveat,
     })
@@ -79,15 +132,29 @@ pub fn plan_json(
     index: usize,
     pr: lcc_genfill::cloud::Provider,
     variations: u32,
-    remove: bool,
+    intent: lcc_genfill::cloud::Intent,
 ) -> std::result::Result<(Value, crate::genfill::Plan), String> {
     let p = s.catalog.photo(id).ok_or("no such photo")?;
     let spot = p.develop.spots.get(index).ok_or("no such spot")?;
     let lim = crate::genfill::Limits::for_provider(pr);
     let plan = crate::genfill::plan(spot, &p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize, lim)?;
     let n = variations.clamp(1, crate::genfill::MAX_VARIATIONS);
-    let requests = plan.requests(pr, n, remove);
+    let requests = plan.requests(pr, n, intent == lcc_genfill::cloud::Intent::Erase);
     let images = n;
+    // Generate sends every area of the photo that has no fill yet, one request set each: each at its own size
+    let waiting = s.genfill_waiting(id, index);
+    let cost = |plan: &crate::genfill::Plan| lcc_genfill::cloud::price(pr, intent, plan.tile.send, plan.tile.send, images);
+    let price = cost(&plan);
+    let total = waiting.iter().fold(price, |sum, stroke| {
+        let Some(spot) = p.develop.spots.iter().find(|s| s.stroke_key() == *stroke) else { return sum };
+        // (an area that can't be planned is refused when its turn comes, and sends nothing)
+        match crate::genfill::plan(spot, &p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize, lim) {
+            Ok(other) => {
+                sum.zip(cost(&other)).map(|(a, b)| lcc_genfill::cloud::Price { usd: a.usd + b.usd, upper_bound: a.upper_bound || b.upper_bound })
+            }
+            Err(_) => sum,
+        }
+    });
     let mut warnings = Vec::new();
     if plan.scale < 0.95 {
         warnings.push(format!(
@@ -102,15 +169,23 @@ pub fn plan_json(
             crate::genfill::MAX_REQUESTS
         ));
     }
+    match s.genfill.endpoint(pr) {
+        Ok(at) if at.is_mock() => warnings.push("Goes to the local mock server, not to the service.".to_string()),
+        Ok(_) => {}
+        Err(e) => warnings.push(e),
+    }
     let t = &plan.tile;
     let crop = json!({"x": t.crop[0], "y": t.crop[1], "w": t.crop[2] - t.crop[0], "h": t.crop[3] - t.crop[1], "sentW": t.send.0, "sentH": t.send.1});
     let v = json!({
         "provider": pr.info().id,
         "requests": requests,
         "images": images,
-        // Generate sends every area of the photo that has no fill yet, one request set each
-        "areas": 1 + s.genfill_waiting(id, index).len(),
-        "usd": (f64::from(images) * pr.info().usd_per_image * 100.0).round() / 100.0,
+        "areas": 1 + waiting.len(),
+        // this area, then all of them; null: not known
+        "usd": price.map(|c| cents(c.usd)),
+        "usdTotal": total.map(|c| cents(c.usd)),
+        "upTo": total.is_some_and(|c| c.upper_bound),
+        "pricesChecked": lcc_genfill::cloud::PRICES_CHECKED,
         "scale": plan.scale,
         "soft": plan.scale < 0.95,
         "crop": crop,
@@ -123,12 +198,15 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyProblem (why a key that is set up can't be used), keyProblemKind: null|env|saved|file, keyProblemName, keyEnv, keyUrl, consented, maxSide, usdPerImage (for a 1 MP area), usdPerImageUpTo, pricesChecked, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, mockError, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();
-                let mock = lcc_brand::env("GENFILL_MOCK").is_some_and(|v| !v.trim().is_empty());
-                Ok(json!({"providers": list, "mock": mock, "running": s.genfill.running()}))
+                let (mock, mock_error) = match s.genfill.endpoint(lcc_genfill::cloud::DEFAULT) {
+                    Ok(at) => (at.is_mock(), None),
+                    Err(e) => (false, Some(e)),
+                };
+                Ok(json!({"providers": list, "mock": mock, "mockError": mock_error, "running": s.genfill.running()}))
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -175,24 +253,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (PNG) and its mask (…-mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, usd, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
+        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (a new .png file; an existing file is refused) and its mask (….mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, areas, usd, usdTotal (every area Generate would send), upTo, pricesChecked, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
             let c = "genfill.plan";
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let i = spot_index(s, p, c)?;
                 let pr = provider(p, c)?;
-                let remove = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default()) == lcc_genfill::cloud::Intent::Erase;
-                let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, remove).map_err(|e| bad(c, e))?;
+                let intent = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default());
+                let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, intent).map_err(|e| bad(c, e))?;
                 v["consented"] = json!(s.genfill.consented(pr.info().id));
                 v["configured"] = json!(s.genfill.configured(pr));
                 if let Some(path) = str_param(p, "previewPath") {
+                    let mpath = preview_paths(path).map_err(|e| bad(c, e))?;
                     let (w, h, rgb, mask) = s.genfill_preview(id, i, pr).map_err(|e| bad(c, e))?;
                     let png = lcc_genfill::cloud::util::png_encode(w, h, 3, &rgb).map_err(|e| bad(c, e))?;
-                    std::fs::write(path, png).map_err(|e| bad(c, format!("could not write the preview: {e}")))?;
-                    let mpath = std::path::Path::new(path).with_extension("mask.png");
                     let m = lcc_genfill::cloud::util::png_encode(w, h, 1, &mask).map_err(|e| bad(c, e))?;
-                    std::fs::write(&mpath, m).map_err(|e| bad(c, format!("could not write the preview: {e}")))?;
+                    write_previews(std::path::Path::new(path), &png, &mpath, &m).map_err(|e| bad(c, e))?;
                     v["previewPath"] = json!(path);
                     v["previewSize"] = json!([w, h]);
                 }
@@ -220,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // nothing is paid for on this computer: no confirmation
                 let ready = !pr.is_local() && s.genfill.consented(pr.info().id) && s.genfill.configured(pr);
                 if ready && !bool_or(p, "confirm", false) {
-                    let (v, _) = plan_json(s, id, i, pr, n, lcc_genfill::cloud::Intent::of(fill, &prompt) == lcc_genfill::cloud::Intent::Erase).map_err(|e| bad(c, e))?;
+                    let (v, _) = plan_json(s, id, i, pr, n, lcc_genfill::cloud::Intent::of(fill, &prompt)).map_err(|e| bad(c, e))?;
                     let requests = v["requests"].as_u64().unwrap_or(1) * (1 + waiting.len() as u64);
                     if requests > 1 {
                         return Err(bad(c, format!("This takes {requests} paid requests to {}. Confirm it (confirm: true), or ask for fewer variations or a smaller area.", pr.info().name)));

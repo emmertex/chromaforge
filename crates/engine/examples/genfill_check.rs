@@ -112,7 +112,7 @@ fn main() {
             let provider = std::env::var("PROVIDER").unwrap_or_else(|_| if real { "openai".into() } else { "bfl".into() });
             let mut _mock = None;
             if real {
-                s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(None);
+                s.genfill.keys = lcc_engine::genfill::key_store(None);
             } else {
                 let filler: lcc_genfill::cloud::mock::Filler = Arc::new(|w, h, rgb: &[u8], mask: &[u8], var| {
                     let img: Vec<f32> = rgb.iter().map(|v| f32::from(*v) / 255.0).collect();
@@ -123,7 +123,7 @@ fn main() {
                 });
                 let mock = lcc_genfill::cloud::mock::MockServer::start(0, Some("mock-key-12345678"), filler).unwrap();
                 let dir = std::env::temp_dir().join("genfill-check-keys");
-                s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("keys.json")));
+                s.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("keys.json")));
                 s.genfill.mock = Some(mock.base.clone());
                 s.execute("genfill.setKey", &json!({"provider": provider, "key": "mock-key-12345678"})).unwrap();
                 _mock = Some(mock);
@@ -131,6 +131,10 @@ fn main() {
             s.execute("genfill.consent", &json!({"provider": provider, "accept": true})).unwrap();
             let prompt = std::env::var("PROMPT").unwrap_or_default();
             s.execute("spot.add", &json!({"mode": "generate", "points": pts, "size": size, "feather": 30})).unwrap();
+            // the preview is only written to new files
+            for old in [format!("{prefix}-sent.png"), format!("{prefix}-sent.mask.png")] {
+                let _ = std::fs::remove_file(old);
+            }
             let plan =
                 s.execute("genfill.plan", &json!({"provider": provider, "prompt": prompt, "previewPath": format!("{prefix}-sent.png")})).unwrap();
             println!("plan: {plan}");

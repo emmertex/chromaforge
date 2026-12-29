@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "Kết quả sẽ quay về khi {program} đóng",
   "The roles couldn't be read:": "Không đọc được các vai trò:",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "Cùng các dấu đó dưới dạng mặt nạ của ảnh: thêm hoặc bớt bằng cọ trong bảng Mặt nạ",
+  "The saved API key is damaged: enter it again.": "Khóa API đã lưu bị hỏng: hãy nhập lại.",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "Phép biến đổi Upright đã lưu không được hỗ trợ; hãy chỉnh thẳng lại các ảnh này trong Biến đổi.",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "Không đọc được các ghép nối đã lưu nên chúng đã được để riêng: hãy ghép nối lại các thiết bị.",
   "The scanner's infrared pass, with what will be filled in red": "Lượt quét hồng ngoại của máy quét, phần sẽ được lấp tô đỏ",

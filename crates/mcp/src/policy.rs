@@ -8,7 +8,7 @@
 //! - `<PREFIX>_MCP_SAFE=1`           enable [`SAFE_DENY`], [`SAFE_DENY_TOOLS`] and the argument checks
 //! - `<PREFIX>_MCP_DENY=a.b,c.*`     extra command ids (exact, or `prefix.*`) and/or tool names to refuse
 //! - `<PREFIX>_MCP_ALLOW_TOOLS=x,y`  when set, only these tool names are listed and callable
-//! - `<PREFIX>_MCP_EXPORT_ROOT=DIR`  every export `path` / `dir` must resolve inside DIR
+//! - `<PREFIX>_MCP_EXPORT_ROOT=DIR`  every export `path` / `dir` and `genfill.plan` `previewPath` must resolve inside DIR
 //!
 //! The policy is enforced in `tools/call` (not only in `tools/list`), so `run_command`,
 //! `command_run`, `command_batch` and the generated `cmd_*` tools cannot bypass it.
@@ -185,7 +185,7 @@ impl Policy {
     fn check_slot(&self, holder: &mut Value, id_key: &str, params_key: &str) -> Result<(), String> {
         let Some(id) = holder.get(id_key).and_then(Value::as_str).map(str::to_string) else { return Ok(()) };
         self.deny_check(&id)?;
-        if !matches!(id.as_str(), "library.import" | "app.export" | lcc_engine::lightroom_import::IMPORT) {
+        if !matches!(id.as_str(), "library.import" | "app.export" | "genfill.plan" | lcc_engine::lightroom_import::IMPORT) {
             return Ok(());
         }
         let Some(obj) = holder.as_object_mut() else { return Ok(()) };
@@ -201,6 +201,7 @@ impl Policy {
             }
             "library.import" if self.safe => self.check_import(params),
             "app.export" if self.safe || self.export_root.is_some() => self.check_export(params),
+            "genfill.plan" if self.safe || self.export_root.is_some() => self.check_preview(params),
             _ => Ok(()),
         }
     }
@@ -214,6 +215,22 @@ impl Policy {
             ));
         }
         Ok(())
+    }
+
+    /// `genfill.plan`'s `previewPath` writes files: inside the export root, and refused in safe mode without one.
+    fn check_preview(&self, params: &mut Value) -> Result<(), String> {
+        let Some(Value::String(v)) = params.get_mut("previewPath") else { return Ok(()) };
+        // as `check_export`: what is checked is what the engine must receive
+        *v = v.trim().to_string();
+        let Some(root) = &self.export_root else {
+            return Err(format!(
+                "`previewPath` writes files and is refused under {} unless {} names a folder for them",
+                lcc_brand::env_var("MCP_SAFE"),
+                lcc_brand::env_var("MCP_EXPORT_ROOT")
+            ));
+        };
+        let parent = Path::new(v).parent().unwrap_or_else(|| Path::new(v));
+        within(root, parent).map_err(|e| format!("`previewPath` {v}: {e}"))
     }
 
     /// Export params: no Apple Photos hand-off in safe mode (pinned to `false`, which also overrides a
@@ -431,6 +448,38 @@ mod tests {
         let listed =
             Policy::permissive().filter_tools(vec![named("cmd_library_startOverImport"), named("cmd_library_forgetImport"), named("import")]);
         assert_eq!(listed, [named("import")], "they are not listed either");
+    }
+
+    #[test]
+    fn a_fill_preview_is_written_only_inside_the_export_root() {
+        let root = temp_root("preview");
+        let outside = std::env::temp_dir().join("lc-policy-preview-outside.png");
+        let inside = root.join("sent.png");
+        let rooted = from_vars(&[("MCP_EXPORT_ROOT", root.to_str().unwrap())]);
+        for (tool, args) in [
+            ("command_run", json!({"id": "genfill.plan", "params": {"previewPath": outside}})),
+            ("run_command", json!({"command": "genfill.plan", "params": {"previewPath": outside}})),
+            ("command_batch", json!({"steps": [{"id": "genfill.plan", "params": {"previewPath": outside}}]})),
+            ("cmd_genfill_plan", json!({"previewPath": outside})),
+        ] {
+            for p in [&rooted, &safe()] {
+                assert!(call(p, tool, args.clone()).is_err(), "{tool} safe={}", p.safe);
+            }
+            assert!(call(&Policy::permissive(), tool, args).is_ok(), "{tool}: nothing configured");
+        }
+        let params = |path: Value| json!({"id": "genfill.plan", "params": {"previewPath": path}});
+        // the trimmed path is what the engine gets
+        let sent = call(&rooted, "command_run", params(json!(format!("  {}  ", inside.display())))).unwrap();
+        assert_eq!(sent["params"]["previewPath"], json!(inside));
+        for bad in [json!("sent.png"), json!(""), json!(root.join("..").join("out.png"))] {
+            assert!(call(&rooted, "command_run", params(bad.clone())).is_err(), "{bad}");
+        }
+        // no preview asked for: the estimate itself is allowed
+        for p in [&rooted, &safe()] {
+            assert!(call(p, "command_run", json!({"id": "genfill.plan", "params": {}})).is_ok());
+            assert!(call(p, "command_run", json!({"id": "genfill.plan"})).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

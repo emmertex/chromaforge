@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "Les résultats reviennent à la fermeture de {program}",
   "The roles couldn't be read:": "Les rôles n'ont pas pu être lus :",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "Les mêmes marques sous forme de masque de la photo : ajoutez ou retirez au pinceau dans le panneau Masquage",
+  "The saved API key is damaged: enter it again.": "La clé d’API enregistrée est endommagée : saisissez-la à nouveau.",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "La transformation Upright enregistrée n’est pas prise en charge ; redressez de nouveau ces photos dans Transformation.",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "Les associations enregistrées n’ont pas pu être lues et ont été mises de côté : associez à nouveau les appareils.",
   "The scanner's infrared pass, with what will be filled in red": "La passe infrarouge du scanner, avec ce qui sera rempli en rouge",

@@ -9,7 +9,9 @@ use crate::widgets::{register, text_button};
 #[derive(Clone, Default)]
 pub struct GenfillUi {
     pub prompt: String,
-    pub plan: Option<(u64, Value)>,
+    /// The estimate shown, with the photo's settings it was worked out from: any edit (Feather, crop, another area)
+    /// changes what is sent, so the estimate is made again.
+    pub plan: Option<(u64, std::sync::Arc<lcc_develop::DevelopSettings>, Value)>,
     pub key_input: std::collections::BTreeMap<String, String>,
     pub preview: Option<(u64, egui::TextureHandle, [usize; 2])>,
     pub providers: Option<(web_time::Instant, Vec<Value>)>,
@@ -256,7 +258,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     }
     ui.label(RichText::new(crate::i18n::tr("Leave empty to remove what's painted. Text describes what to paint in.")).size(11.0).color(t.text_dim));
     // each variation is a paid result: 1 unless the user asks for more (remembered)
-    let usd_each = current.field("usdPerImage").as_f64().unwrap_or(0.0);
+    let usd_each = current.field("usdPerImage").as_f64();
     if let Some(lay) = lay {
         let line = outer(lay.line(ui));
         lay.label(ui, line, crate::i18n::tr("Variations"));
@@ -286,13 +288,18 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     }
     let local = current.field("local") == true;
     let Some((index, sp)) = spot else {
-        let how = if local {
-            crate::i18n::tr("Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says).").to_string()
-        } else {
-            crate::i18n::tr_format!(
-                "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.",
-                usd = format!("{usd_each:.2}")
-            )
+        let how = match usd_each.filter(|_| !local) {
+            Some(usd) if current.field("usdPerImageUpTo") == true => crate::i18n::tr_format!(
+                "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). Up to ${usd} per variation for a 1 MP area.",
+                usd = format!("{usd:.2}")
+            ),
+            Some(usd) => crate::i18n::tr_format!(
+                "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation for a 1 MP area.",
+                usd = format!("{usd:.2}")
+            ),
+            None => {
+                crate::i18n::tr("Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says).").to_string()
+            }
         };
         ui.label(RichText::new(how).size(11.0).color(t.text_dim));
         if local {
@@ -310,7 +317,8 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         (photo.0, index, &pid, n, app.ui.genfill.prompt.trim().is_empty(), sp.stroke_key()).hash(&mut h);
         h.finish()
     };
-    if app.ui.genfill.plan.as_ref().is_none_or(|(k, _)| *k != key) {
+    let Some(settings) = app.session.catalog.photo(photo).map(|p| p.develop.clone()) else { return };
+    if app.ui.genfill.plan.as_ref().is_none_or(|(k, of, _)| *k != key || !std::sync::Arc::ptr_eq(of, &settings)) {
         let p = app
             .session
             .execute("genfill.plan", &json!({"index": index, "provider": pid, "variations": n, "prompt": app.ui.genfill.prompt}))
@@ -319,9 +327,9 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
                 e => e.to_string(),
             })
             .unwrap_or_else(|e| json!({"error": e}));
-        app.ui.genfill.plan = Some((key, p));
+        app.ui.genfill.plan = Some((key, settings, p));
     }
-    let plan = app.ui.genfill.plan.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+    let plan = app.ui.genfill.plan.as_ref().map(|(_, _, p)| p.clone()).unwrap_or_default();
     let refused = plan.field("error").as_str().map(str::to_string);
     if let Some(e) = &refused {
         let r = ui.add(egui::Label::new(RichText::new(crate::i18n::tr(e)).size(11.0).color(t.caution)).wrap());
@@ -330,18 +338,31 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         // every area without a fill goes out with it: the count and cost are for all of them
         let areas = plan.field("areas").as_u64().unwrap_or(1).max(1);
         let requests = plan.field("requests").as_u64().unwrap_or(1) * areas;
-        let usd = plan.field("usd").as_f64().unwrap_or(0.0) * areas as f64;
         let line = if local {
             crate::i18n::tr("Runs on this computer: nothing is sent or paid for.").to_string()
         } else {
-            crate::i18n::tr_format!(
-                "About ${usd} · {requests} request(s), billed to your {name} account",
-                usd = format!("{usd:.2}"),
-                requests = requests,
-                name = name
-            )
+            match plan.field("usdTotal").as_f64() {
+                Some(usd) if plan.field("upTo") == true => crate::i18n::tr_format!(
+                    "Up to ${usd} · {requests} request(s), billed to your {name} account",
+                    usd = format!("{usd:.2}"),
+                    requests = requests,
+                    name = name
+                ),
+                Some(usd) => crate::i18n::tr_format!(
+                    "About ${usd} · {requests} request(s), billed to your {name} account",
+                    usd = format!("{usd:.2}"),
+                    requests = requests,
+                    name = name
+                ),
+                None => {
+                    crate::i18n::tr_format!("Price unknown · {requests} request(s), billed to your {name} account", requests = requests, name = name)
+                }
+            }
         };
-        ui.label(RichText::new(line).size(11.0).color(t.text_label));
+        let r = ui.label(RichText::new(line).size(11.0).color(t.text_label));
+        if !local && let Some(date) = plan.field("pricesChecked").as_str() {
+            r.on_hover_text(crate::i18n::tr_format!("Prices as published on {date}.", date = date));
+        }
         if plan.field("soft") == true && sp.generated.is_none() {
             ui.label(
                 RichText::new(crate::i18n::tr_format!(
@@ -594,11 +615,23 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
     } else if let Some(e) = plan.field("error").as_str() {
         ui.label(RichText::new(crate::i18n::tr(e)).color(t.caution));
     }
-    if let Some(usd) = plan.field("usd").as_f64() {
+    // Generate sends every area without a fill, and the price below is for all of them
+    if let Some(areas) = plan.field("areas").as_u64().filter(|n| *n > 1) {
         ui.label(
-            RichText::new(crate::i18n::tr_format!("About ${usd}, billed to your {name} account.", usd = format!("{usd:.2}"), name = name))
-                .color(t.text_label),
+            RichText::new(crate::i18n::tr_format!("Areas without a fill on this photo: {areas}. Each is sent and paid for.", areas = areas))
+                .color(t.text),
         );
+    }
+    // (the key is there once the area was planned; null: the price is not known)
+    if let Some(total) = plan.get("usdTotal") {
+        let line = match total.as_f64() {
+            Some(usd) if plan.field("upTo") == true => {
+                crate::i18n::tr_format!("Up to ${usd}, billed to your {name} account.", usd = format!("{usd:.2}"), name = name)
+            }
+            Some(usd) => crate::i18n::tr_format!("About ${usd}, billed to your {name} account.", usd = format!("{usd:.2}"), name = name),
+            None => crate::i18n::tr_format!("Price unknown, billed to your {name} account.", name = name),
+        };
+        ui.label(RichText::new(line).color(t.text_label));
     }
     if plan.field("soft") == true {
         ui.label(
@@ -624,6 +657,9 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
                 .color(t.text_label),
         );
         ui.label(RichText::new(p.field("policy").field("summary").as_str().unwrap_or_default()).size(11.0).color(t.text_label));
+        if let Some(date) = plan.field("pricesChecked").as_str() {
+            ui.label(RichText::new(crate::i18n::tr_format!("Prices as published on {date}.", date = date)).size(11.0).color(t.text_dim));
+        }
         if let Some(pv) = p.field("policy").field("provenance").as_str().filter(|v| !v.is_empty()) {
             ui.label(RichText::new(pv).size(11.0).color(t.text_label));
         }
@@ -704,11 +740,15 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     row(
         ui,
         "Size and price:",
-        crate::i18n::tr_format!(
-            "up to {} px at full resolution, about ${usd} per fill",
-            p["maxSide"],
-            usd = format!("{:.2}", p["usdPerImage"].as_f64().unwrap_or(0.0))
-        ),
+        match p["usdPerImage"].as_f64() {
+            Some(usd) if p.field("usdPerImageUpTo") == true => {
+                crate::i18n::tr_format!("up to {} px at full resolution, up to ${usd} for a 1 MP area", p["maxSide"], usd = format!("{usd:.2}"))
+            }
+            Some(usd) => {
+                crate::i18n::tr_format!("up to {} px at full resolution, about ${usd} for a 1 MP area", p["maxSide"], usd = format!("{usd:.2}"))
+            }
+            None => crate::i18n::tr_format!("up to {} px at full resolution, price unknown", p["maxSide"]),
+        },
     );
     row(
         ui,
@@ -795,7 +835,22 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
         _ => crate::i18n::tr("No key").to_string(),
     };
     crate::dialog_frame::form_row(ui, "API key", |ui| {
-        ui.label(RichText::new(status).color(t.text_label));
+        // a key that is set up but can't be used says why, in place of where it came from
+        let of = p.field("keyProblemName").as_str().unwrap_or_default();
+        let problem = p.field("keyProblemKind").as_str().map(|kind| match kind {
+            "env" => crate::i18n::tr_format!("{var} is set, but not to an API key: correct or unset it.", var = of),
+            "saved" => crate::i18n::tr("The saved API key is damaged: enter it again.").to_string(),
+            _ => crate::i18n::tr_format!("The keys file {path} can't be read: fix or delete it.", path = of),
+        });
+        match problem {
+            Some(problem) => {
+                let r = ui.add(egui::Label::new(RichText::new(problem).color(t.caution)).wrap());
+                register(ui.ctx(), format!("genfillKeyProblem-{id}"), r.rect);
+            }
+            None => {
+                ui.label(RichText::new(status).color(t.text_label));
+            }
+        }
     });
     crate::dialog_frame::control_row(ui, |ui| {
         let text = app.ui.genfill.key_input.entry(id.clone()).or_default();
@@ -819,7 +874,9 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
             }
         }
         if p.field("keySource") == "settings" && text_button(ui, &format!("genfillForgetKey-{id}"), crate::i18n::tr("Remove Key"), false).clicked() {
-            let _ = app.run("genfill.setKey", json!({"provider": id, "key": null}));
+            if let Err(e) = app.run("genfill.setKey", json!({"provider": id, "key": null})) {
+                app.toast_error(ui.ctx(), e);
+            }
             app.ui.genfill.providers = None;
         }
     });

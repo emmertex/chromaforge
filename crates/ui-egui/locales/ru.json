@@ -6281,6 +6281,7 @@
   "The results come back when {program} closes": "Результаты вернутся, когда {program} закроется",
   "The roles couldn't be read:": "Не удалось прочитать роли:",
   "The same marks as a mask of the photo: brush more in or out in the Masking panel": "Те же отметки в виде маски фото: добавляйте или убирайте кистью на панели Маски",
+  "The saved API key is damaged: enter it again.": "Сохранённый ключ API повреждён: введите его снова.",
   "The saved Upright transform isn't supported; straighten these photos again in Transform.": "Сохранённое преобразование Upright не поддерживается; выровняйте эти фото заново в «Трансформации».",
   "The saved pairings couldn't be read and were set aside: pair the devices again.": "Не удалось прочитать сохранённые сопряжения, они отложены: выполните сопряжение устройств снова.",
   "The scanner's infrared pass, with what will be filled in red": "Инфракрасный проход сканера, то, что будет заполнено, красным",

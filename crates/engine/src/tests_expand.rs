@@ -125,7 +125,7 @@ fn a_generative_fill_comes_from_the_service() {
     });
     let mock = MockServer::start(0, Some(KEY), blue).unwrap();
     let mut s = extended();
-    s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
     s.genfill.mock = Some(mock.base.clone());
     s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
     s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();

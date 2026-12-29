@@ -22,7 +22,7 @@ fn temp(tag: &str) -> std::path::PathBuf {
 fn session(dir: &std::path::Path, filler: Filler) -> (Session, MockServer) {
     let mock = MockServer::start(0, Some(KEY), filler).unwrap();
     let mut s = Session::with_demo();
-    s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
     s.genfill.mock = Some(mock.base.clone());
     (s, mock)
 }
@@ -662,5 +662,134 @@ fn an_edit_made_with_stability_looks_the_same() {
     s.execute("spot.restoreGenerated", &json!({"id": g})).unwrap();
     assert_eq!(pixel(&mut s, 0.5, 0.5), before);
     assert_eq!(posts(&mock), sent, "nothing was sent again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A session with OpenAI set up and one Generate spot on the active photo.
+fn ready(tag: &str) -> (Session, MockServer, std::path::PathBuf) {
+    let dir = temp(tag);
+    let (mut s, mock) = session(&dir, blue());
+    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    (s, mock, dir)
+}
+
+#[test]
+fn a_preview_is_written_to_new_png_files_only() {
+    let (mut s, _mock, dir) = ready("preview-new");
+    let plan = |s: &mut Session, path: &std::path::Path| s.execute("genfill.plan", &json!({"provider": "openai", "previewPath": path}));
+    let (image, mask) = (dir.join("sent.png"), dir.join("sent.mask.png"));
+    plan(&mut s, &image).unwrap();
+    let written = (std::fs::read(&image).unwrap(), std::fs::read(&mask).unwrap());
+    // either name taken: refused, and neither file is touched or added
+    assert!(plan(&mut s, &image).unwrap_err().to_string().contains("already exists"));
+    assert_eq!((std::fs::read(&image).unwrap(), std::fs::read(&mask).unwrap()), written);
+    let other = dir.join("other.png");
+    std::fs::write(dir.join("other.mask.png"), b"mine").unwrap();
+    assert!(plan(&mut s, &other).unwrap_err().to_string().contains("already exists"));
+    assert!(!other.exists());
+    assert_eq!(std::fs::read(dir.join("other.mask.png")).unwrap(), b"mine");
+    for bad in [dir.join("sent.jpg"), dir.join("sent"), dir.clone(), std::path::PathBuf::new()] {
+        assert!(plan(&mut s, &bad).unwrap_err().to_string().contains(".png"), "{bad:?}");
+    }
+    assert!(plan(&mut s, &dir.join("missing-folder").join("x.png")).is_err());
+    #[cfg(unix)]
+    {
+        // a link, even one that leads nowhere, is not written through
+        std::os::unix::fs::symlink(dir.join("target.png"), dir.join("link.png")).unwrap();
+        assert!(plan(&mut s, &dir.join("link.png")).is_err());
+        assert!(!dir.join("target.png").exists());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_broken_key_is_named_and_nothing_is_sent() {
+    let (mut s, mock, dir) = ready("broken-key");
+    std::fs::write(dir.join("genfill-keys.json"), b"{damaged").unwrap();
+    let list = s.execute("genfill.providers", &json!({})).unwrap();
+    for p in list["providers"].as_array().unwrap().iter().filter(|p| p["local"] == false) {
+        // still this service's, so nothing moves on to another
+        assert_eq!(p["configured"], true, "{p}");
+        assert!(p["keyProblem"].as_str().is_some_and(|e| e.contains("can't be read")), "{p}");
+    }
+    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
+    assert!(e.contains("genfill-keys.json"), "{e}");
+    assert!(s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).is_err());
+    assert_eq!(std::fs::read(dir.join("genfill-keys.json")).unwrap(), b"{damaged");
+    assert!(mock.seen().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unusable_mock_setting_sends_nothing() {
+    let (mut s, mock, dir) = ready("bad-mock");
+    for bad in ["127.0.0.1:1", "http://localhost.example.com", "nonsense"] {
+        s.genfill.mock = Some(bad.into());
+        let list = s.execute("genfill.providers", &json!({})).unwrap();
+        assert!(list["mock"] == false && list["mockError"].is_string(), "{bad}: {list}");
+        let plan = s.execute("genfill.plan", &json!({"provider": "openai"})).unwrap();
+        assert!(!plan["warnings"].as_array().unwrap().is_empty(), "{bad}: {plan}");
+        assert!(s.execute("spot.generate", &json!({"provider": "openai"})).is_err(), "{bad}");
+    }
+    assert!(mock.seen().is_empty());
+    s.genfill.mock = Some(mock.base.clone());
+    let plan = s.execute("genfill.plan", &json!({"provider": "openai"})).unwrap();
+    assert!(plan["warnings"].to_string().contains("mock server"), "{plan}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_short_reply_is_said_and_not_asked_for_again() {
+    let (mut s, mock, dir) = ready("short-reply");
+    mock.send_at_most(1);
+    let r = s.execute("spot.generate", &json!({"provider": "openai", "variations": 3})).unwrap();
+    assert_eq!(r["generated"]["variants"], 1, "{r}");
+    assert!(r["warnings"].to_string().contains("1 of the 3"), "{r}");
+    assert_eq!(posts(&mock), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The total covers every area Generate sends, each at its own size.
+#[test]
+fn the_total_price_adds_up_the_areas_at_their_own_sizes() {
+    let dir = temp("total-price");
+    let (mut s, _mock) = session(&dir, blue());
+    let plan = |s: &mut Session, provider: &str, index: usize| s.execute("genfill.plan", &json!({"index": index, "provider": provider})).unwrap();
+    let add = |s: &mut Session, at: f64, size: f64| {
+        s.execute("spot.add", &json!({"mode": "generate", "points": [[at, at]], "size": size})).unwrap();
+    };
+    add(&mut s, 0.3, 0.01);
+    let small = plan(&mut s, "fal", 0);
+    assert!(small["upTo"] == false && small["usd"] == small["usdTotal"], "one erase: {small}");
+    add(&mut s, 0.7, 0.03);
+    for provider in ["bfl", "fal"] {
+        let (a, b) = (plan(&mut s, provider, 0), plan(&mut s, provider, 1));
+        assert_eq!(a["areas"], 2, "{a}");
+        assert_eq!(a["usdTotal"], b["usdTotal"], "the same areas from either: {a} {b}");
+        let (total, sum) = (a["usdTotal"].as_f64().unwrap(), a["usd"].as_f64().unwrap() + b["usd"].as_f64().unwrap());
+        // (the parts are each rounded up to the cent)
+        assert!(total <= sum + 1e-9 && total > sum - 0.02, "{provider}: {total} vs {sum}");
+    }
+    assert_eq!(plan(&mut s, "bfl", 0)["upTo"], true, "BFL's erase is a bound");
+    // nothing to pay for this computer, and no minus zero
+    let list = s.execute("genfill.providers", &json!({})).unwrap();
+    assert_eq!(list["providers"][0]["usdPerImage"].to_string(), "0.0", "{list}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The app writes the keys file private from the start.
+#[cfg(unix)]
+#[test]
+fn a_saved_key_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("key-mode");
+    let (mut s, _mock) = session(&dir, blue());
+    let file = dir.join("genfill-keys.json");
+    std::fs::write(&file, b"{}").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(dir);
 }

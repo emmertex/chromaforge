@@ -132,29 +132,119 @@ fn openai_image(bytes: Vec<u8>) -> Answer {
     http("200 OK", "application/json", json!({"data": [{"b64_json": b64_encode(&bytes)}]}).to_string().as_bytes())
 }
 
+/// Status and the service's typed code decide what a failure is; its words are only shown.
 #[test]
-fn error_statuses_map_to_what_the_user_can_do() {
-    let cases: Vec<(&str, Vec<u8>, fn(&GenError) -> bool)> = vec![
-        ("401 Unauthorized", br#"{"message":"bad key"}"#.to_vec(), |e| matches!(e, GenError::Unauthorized(_))),
-        ("403 Forbidden", b"nope".to_vec(), |e| matches!(e, GenError::Unauthorized(_))),
-        (
-            "402 Payment Required",
-            br#"{"error":{"message":"out of credits"}}"#.to_vec(),
-            |e| matches!(e, GenError::Payment(m) if m.contains("credits")),
-        ),
-        ("429 Too Many Requests", br#"{"detail":"slow down"}"#.to_vec(), |e| matches!(e, GenError::RateLimited(m) if m.contains("slow"))),
-        ("400 Bad Request", br#"{"errors":[{"msg":"blocked by moderation"}]}"#.to_vec(), |e| matches!(e, GenError::Refused(_))),
-        ("500 Internal Server Error", b"<html>oops</html>".to_vec(), |e| matches!(e, GenError::Provider(m) if m.starts_with("500"))),
-        ("503 Service Unavailable", Vec::new(), |e| matches!(e, GenError::Provider(m) if m.starts_with("503"))),
-        // status line that is no status at all
-        ("abc nonsense", Vec::new(), |e| matches!(e, GenError::Network(_) | GenError::Provider(_))),
+fn error_replies_are_classified_by_status_and_typed_code() {
+    use Provider::{Bfl, Fal, OpenAi};
+    type Want = fn(&GenError) -> bool;
+    let refused: Want = |e| matches!(e, GenError::Refused(_));
+    let other: Want = |e| matches!(e, GenError::Provider(_));
+    let payment: Want = |e| matches!(e, GenError::Payment(_));
+    let rate: Want = |e| matches!(e, GenError::RateLimited(_));
+    let no_access: Want = |e| matches!(e, GenError::NoAccess(_));
+    let no_model: Want = |e| matches!(e, GenError::NoModel(_));
+    let bad_key: Want = |e| matches!(e, GenError::Unauthorized(_));
+    let cases: Vec<(Provider, &str, &str, Want)> = vec![
+        (OpenAi, "401 Unauthorized", r#"{"error":{"message":"bad key","code":"invalid_api_key"}}"#, bad_key),
+        (OpenAi, "403 Forbidden", "nope", no_access),
+        (OpenAi, "402 Payment Required", r#"{"error":{"message":"out of credits"}}"#, payment),
+        (OpenAi, "429 Too Many Requests", r#"{"error":{"message":"slow down","code":"rate_limit_exceeded"}}"#, rate),
+        (OpenAi, "429 Too Many Requests", r#"{"error":{"message":"x","code":"insufficient_quota"}}"#, payment),
+        (OpenAi, "429 Too Many Requests", r#"{"error":{"message":"x","code":"credit_balance_exhausted"}}"#, payment),
+        (OpenAi, "429 Too Many Requests", r#"{"error":{"message":"x","type":"insufficient_quota"}}"#, payment),
+        (OpenAi, "400 Bad Request", r#"{"error":{"message":"x","code":"moderation_blocked"}}"#, refused),
+        (OpenAi, "404 Not Found", r#"{"error":{"message":"x","code":"model_not_found"}}"#, no_model),
+        // words that used to decide, with no typed code, decide nothing
+        (OpenAi, "400 Bad Request", r#"{"error":{"message":"blocked by the safety and moderation system (nsfw)"}}"#, other),
+        (OpenAi, "400 Bad Request", r#"{"error":{"message":"The model 'x' does not exist."}}"#, other),
+        (Bfl, "402 Payment Required", r#"{"detail":"no credits"}"#, payment),
+        (Bfl, "403 Forbidden", r#"{"detail":"no"}"#, no_access),
+        (Bfl, "429 Too Many Requests", r#"{"detail":"slow"}"#, rate),
+        (Bfl, "422 Unprocessable", r#"{"detail":[{"msg":"safety_tolerance is out of range","type":"value_error"}]}"#, other),
+        (Fal, "401 Unauthorized", r#"{"detail":"bad key"}"#, bad_key),
+        (Fal, "403 Forbidden", r#"{"detail":"account locked"}"#, payment),
+        (Fal, "422 Unprocessable", r#"{"detail":[{"msg":"flagged","type":"content_policy_violation"}]}"#, refused),
+        (Fal, "422 Unprocessable", r#"[{"msg":"flagged","type":"content_policy_violation"}]"#, refused),
+        (Fal, "422 Unprocessable", r#"{"detail":[{"msg":"moderation field required","type":"missing"}]}"#, other),
     ];
-    for (status, body, want) in cases {
-        let (st, b) = (status.to_string(), body.clone());
+    for (p, status, body, want) in cases {
+        let (st, b) = (status.to_string(), body.as_bytes().to_vec());
         let base = serve(move |_, _, _| http(&st, "application/json", &b));
-        let e = run(Provider::OpenAi, &base).unwrap_err();
-        assert!(want(&e), "{status}: {e:?}");
-        assert!(!e.to_string().is_empty());
+        let e = run(p, &base).unwrap_err();
+        assert!(want(&e), "{p:?} {status} {body}: {e:?}");
+    }
+    for (status, body) in [("500 Internal Server Error", "<html>oops</html>"), ("503 Service Unavailable", "")] {
+        let base = serve(move |_, _, _| http(status, "application/json", body.as_bytes()));
+        let e = run(OpenAi, &base).unwrap_err();
+        assert!(matches!(&e, GenError::Provider(m) if m.starts_with(&status[..3])), "{e:?}");
+    }
+    // status line that is no status at all
+    let base = serve(|_, _, _| http("abc nonsense", "application/json", b""));
+    assert!(matches!(run(OpenAi, &base), Err(GenError::Network(_) | GenError::Provider(_))));
+}
+
+/// One paid request per batch: a short reply is not asked for again, and a surplus is not decoded.
+#[test]
+fn a_reply_with_the_wrong_number_of_images_is_taken_as_it_is() {
+    let png = b64_encode(&png_encode(8, 8, 3, &[90; 8 * 8 * 3]).unwrap());
+    let reply = |images: usize, junk: usize| {
+        let mut data = vec![json!({"b64_json": png}); images];
+        data.extend(vec![json!({"b64_json": "not an image"}); junk]);
+        json!({ "data": data }).to_string()
+    };
+    for (asked, sent, junk, got, requests) in [(3, 1, 0, 1, 1), (4, 4, 0, 4, 1), (5, 4, 0, 5, 2), (2, 2, 3, 2, 1), (8, 1, 0, 2, 2)] {
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, first) = (posts.clone(), reply(sent, junk));
+        let base = serve(move |_, _, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            http("200 OK", "application/json", first.as_bytes())
+        });
+        let cancel = AtomicBool::new(false);
+        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        let mut r = request();
+        r.variations = asked;
+        let out = generate(Provider::OpenAi, KEY, &Endpoint::mock(&base).unwrap(), &r, &ctl).unwrap();
+        // 5 asked: 4 then 1 (never more taken than that batch asked for)
+        assert_eq!(out.len(), got, "asked {asked}, sent {sent}+{junk}");
+        assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), requests, "asked {asked}");
+    }
+}
+
+/// fal hands back addresses: no more of them are fetched than images were asked for.
+#[test]
+fn no_more_fal_results_are_fetched_than_were_asked_for() {
+    let png = png_encode(8, 8, 3, &[90; 8 * 8 * 3]).unwrap();
+    for (asked, listed, fetched) in [(1, 4, 1), (2, 3, 2), (3, 1, 1)] {
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, png) = (gets.clone(), png.clone());
+        let base = serve(move |method, path, base| {
+            let ok = |v: serde_json::Value| http("200 OK", "application/json", v.to_string().as_bytes());
+            match (method, path) {
+                ("POST", _) => ok(json!({"status_url": format!("{base}/s"), "response_url": format!("{base}/r")})),
+                (_, "/s") => ok(json!({"status": "COMPLETED"})),
+                (_, "/r") => ok(json!({"images": (0..listed).map(|i| json!({"url": format!("{base}/img{i}")})).collect::<Vec<_>>()})),
+                _ => {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    http("200 OK", "image/png", &png)
+                }
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        let mut r = request();
+        (r.variations, r.intent, r.prompt) = (asked, Intent::Fill, "grass".into());
+        let out = generate(Provider::Fal, KEY, &Endpoint::mock(&base).unwrap(), &r, &ctl).unwrap();
+        assert_eq!((out.len(), gets.load(std::sync::atomic::Ordering::SeqCst)), (fetched, fetched), "asked {asked}, listed {listed}");
+    }
+}
+
+/// The header's size is checked before anything is decoded: 4096 px a side and no more.
+#[test]
+fn a_reply_image_is_capped_per_side() {
+    for (w, h, ok) in [(4096, 1, true), (1, 4096, true), (4097, 1, false), (1, 4097, false)] {
+        let png = png_encode(w, h, 3, &vec![7; w * h * 3]).unwrap();
+        let base = serve(move |_, _, _| openai_image(png.clone()));
+        assert_eq!(run(Provider::OpenAi, &base).is_ok(), ok, "{w}×{h}");
     }
 }
 

@@ -54,6 +54,8 @@ struct State {
     drops: Mutex<Vec<(String, usize)>>,
     /// OpenAI models answered with `400 The model '…' does not exist`.
     rejected: Mutex<Vec<String>>,
+    /// Most images an OpenAI edit answers with (0: as many as asked).
+    at_most: std::sync::atomic::AtomicU32,
 }
 
 /// Running mock server; stops when dropped.
@@ -113,6 +115,7 @@ impl MockServer {
             stop: AtomicBool::new(false),
             drops: Mutex::new(Vec::new()),
             rejected: Mutex::new(Vec::new()),
+            at_most: Default::default(),
         });
         let st = state.clone();
         std::thread::Builder::new().name("genfill-mock".into()).spawn(move || {
@@ -136,7 +139,12 @@ impl MockServer {
         self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).push((prefix.to_string(), times));
     }
 
-    /// Answer OpenAI edits that ask for `model` with the 400 the real service gives for a model the account cannot use.
+    /// Answer OpenAI edits with no more than `images` results.
+    pub fn send_at_most(&self, images: u32) {
+        self.state.at_most.store(images, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answer OpenAI edits that ask for `model` as the service does for one it does not offer.
     pub fn reject_model(&self, model: &str) {
         self.state.rejected.lock().unwrap_or_else(PoisonError::into_inner).push(model.to_string());
     }
@@ -263,9 +271,17 @@ fn handle(mut s: TcpStream, st: &State) {
             let refused = seen.model.clone().filter(|m| st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
             if let Some(m) = refused {
-                return reply_json(&mut s, 400, &json!({"error": {"message": format!("The model '{m}' does not exist.")}}));
+                return reply_json(
+                    &mut s,
+                    404,
+                    &json!({"error": {"message": format!("The model '{m}' does not exist."), "code": "model_not_found"}}),
+                );
             }
             let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
+            let n = match st.at_most.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => n,
+                most => n.min(most),
+            };
             // like the real endpoint: result has the requested size
             let size = get("size").and_then(|v| String::from_utf8(v).ok()).unwrap_or_else(|| "1024x1024".into());
             let (sw, sh) = size.split_once('x').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).unwrap_or((w, h));

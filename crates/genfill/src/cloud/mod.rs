@@ -67,8 +67,6 @@ pub struct Info {
     pub sizes: &'static [(u32, u32)],
     /// Results per request (more variations = more requests).
     pub per_request: u32,
-    /// Approx. price per result, USD (dialog says "about").
-    pub usd_per_image: f64,
     /// Where the user creates a key.
     pub key_url: &'static str,
     pub policy: Policy,
@@ -149,7 +147,6 @@ const LOCAL: Info = Info {
     max_side: 1024,
     sizes: &[],
     per_request: 1,
-    usd_per_image: 0.0,
     key_url: "",
     policy: Policy {
         summary: "Runs on this computer: nothing is sent anywhere and nothing is paid for. The model (about 6.7 GB) is downloaded once, in Settings ▸ AI Models.",
@@ -170,8 +167,6 @@ const OPENAI: Info = Info {
     max_side: 1536,
     sizes: &[(1024, 1024), (1536, 1024), (1024, 1536)],
     per_request: 4,
-    // medium quality, 1.5 MP crop: 1,616 input + 1,132 output tokens at $8 / $30 per million (measured 2026-12-09)
-    usd_per_image: 0.05,
     key_url: "https://platform.openai.com/api-keys",
     policy: Policy {
         summary: "OpenAI does not use API data to train its models unless you opt in. It keeps request logs for up to 30 days to check for abuse, and may keep an image longer if its safety systems flag it (zero retention needs OpenAI's approval).",
@@ -197,8 +192,6 @@ const BFL: Info = Info {
     max_side: 2048,
     sizes: &[],
     per_request: 1,
-    // FLUX.2 [pro]: $0.03 first MP + $0.015 per further MP, output and input picture: $0.075 for 1.5 MP
-    usd_per_image: 0.08,
     key_url: "https://dashboard.bfl.ai/",
     policy: Policy {
         summary: "Black Forest Labs' API terms allow it to use what you send and receive to train its models, with no opt-out offered, and they do not allow photos of anyone under 18 or of identifiable people without their consent. Results are a link that expires after 10 minutes.",
@@ -219,7 +212,6 @@ const FAL: Info = Info {
     max_side: 2048,
     sizes: &[],
     per_request: 4,
-    usd_per_image: 0.06,
     key_url: "https://fal.ai/dashboard/keys",
     policy: Policy {
         summary: "The app asks fal not to store the request (X-Fal-Store-IO: 0) and to return the result inline; fal does not say whether it trains on uploads. The model maker's terms also apply: for FLUX, Black Forest Labs' (no photos of anyone under 18).",
@@ -230,6 +222,61 @@ const FAL: Info = Info {
     },
     caveat: "FLUX models are under Black Forest Labs' terms: not for photos of children.",
 };
+
+/// When the price formulas below were read from the services' own pricing pages.
+pub const PRICES_CHECKED: &str = "2026-12-27";
+
+/// OpenAI: image input and output, USD per million tokens.
+const OPENAI_USD_PER_MILLION: (f64, f64) = (8.0, 30.0);
+/// OpenAI: tokens of a request's input and of one result (medium quality, 1.5 MP crop, measured 2026-12-09).
+const OPENAI_TOKENS: (f64, f64) = (1616.0, 1132.0);
+
+/// What a generation is expected to cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Price {
+    pub usd: f64,
+    /// The service's formula leaves something open: it costs this or less.
+    pub upper_bound: bool,
+}
+
+/// The price of `images` results for one area sent at `input` px and returned at `output` px, from the service's
+/// published formula ([`PRICES_CHECKED`]). `None`: not known (a model of the user's own).
+pub fn price(p: Provider, intent: Intent, input: (usize, usize), output: (usize, usize), images: u32) -> Option<Price> {
+    price_for(openai_model_override().is_some(), p, intent, input, output, images)
+}
+
+fn price_for(own_model: bool, p: Provider, intent: Intent, input: (usize, usize), output: (usize, usize), images: u32) -> Option<Price> {
+    // whole megapixels, rounded up, at least one
+    let mp = |(w, h): (usize, usize), px: u64| (w as u64).saturating_mul(h as u64).div_ceil(px).max(1) as f64;
+    let n = f64::from(images);
+    let erase = intent == Intent::Erase;
+    let at_most = |usd| Some(Price { usd, upper_bound: true });
+    let about = |usd| Some(Price { usd, upper_bound: false });
+    match p {
+        Provider::Local => about(0.0),
+        Provider::OpenAi if own_model => None,
+        Provider::OpenAi => {
+            let requests = f64::from(images.div_ceil(OPENAI.per_request));
+            let (usd_in, usd_out) = OPENAI_USD_PER_MILLION;
+            let (tokens_in, tokens_out) = OPENAI_TOKENS;
+            about((requests * tokens_in * usd_in + n * tokens_out * usd_out) / 1e6)
+        }
+        // megapixels of 2^20 px, input and output rounded up separately
+        Provider::Bfl => {
+            let (first, further, reference) = if erase { (0.03, 0.004, 0.004) } else { (0.03, 0.015, 0.015) };
+            let usd = n * (first + further * (mp(output, 1 << 20) - 1.0) + reference * mp(input, 1 << 20));
+            if erase { at_most(usd) } else { about(usd) }
+        }
+        // fal does not say which megapixel: 10^6 px is the dearer reading
+        Provider::Fal if erase => about(0.024 * n),
+        Provider::Fal => at_most(0.05 * mp(output, 1_000_000) * n),
+    }
+}
+
+/// The OpenAI model the user put first, if any.
+fn openai_model_override() -> Option<String> {
+    lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty())
+}
 
 /// Default provider (privacy terms, real mask, one synchronous call).
 pub const DEFAULT: Provider = Provider::OpenAi;
@@ -341,8 +388,12 @@ pub struct Image {
 pub enum GenError {
     NoKey,
     Cancelled,
-    /// Key refused (401/403).
+    /// Key refused (401).
     Unauthorized(String),
+    /// The key was taken but the request is not allowed (403): often the account may not use the model.
+    NoAccess(String),
+    /// The service says the model is not there for this account.
+    NoModel(String),
     /// Out of credits / payment needed (402).
     Payment(String),
     /// Too many requests (429).
@@ -363,6 +414,10 @@ impl std::fmt::Display for GenError {
             GenError::NoKey => write!(f, "no API key for this provider: add yours in Settings → Generative Fill"),
             GenError::Cancelled => write!(f, "cancelled"),
             GenError::Unauthorized(e) => write!(f, "the provider refused the API key: {e}"),
+            GenError::NoAccess(e) => {
+                write!(f, "the provider did not allow this: the account may not be able to use this model (also check the key): {e}")
+            }
+            GenError::NoModel(e) => write!(f, "the provider does not offer this model to your account: {e}"),
             GenError::Payment(e) => write!(f, "the provider asks for payment or credits: {e}"),
             GenError::RateLimited(e) => write!(f, "too many requests, try again in a minute: {e}"),
             GenError::Refused(e) => write!(f, "the provider declined to generate this: {e}"),
@@ -412,11 +467,27 @@ impl Endpoint {
         Ok(Endpoint { base: base.trim_end_matches('/').to_string(), mock: true })
     }
 
-    /// `<PREFIX>_GENFILL_MOCK` if set (and local), else the provider.
-    pub fn for_provider(p: Provider) -> Endpoint {
-        match lcc_brand::env("GENFILL_MOCK") {
-            Some(m) if !m.trim().is_empty() => Endpoint::mock(m.trim()).unwrap_or_else(|_| Endpoint::real(p)),
-            _ => Endpoint::real(p),
+    /// The mock `<PREFIX>_GENFILL_MOCK` names, or the provider when it is unset or blank. A value that can't be used is
+    /// an error: whoever set it did not mean the paid service.
+    pub fn resolve(p: Provider) -> Result<Endpoint, String> {
+        if p.is_local() {
+            return Ok(Endpoint::real(p));
+        }
+        let (var, value) = match lcc_brand::env_os_named("GENFILL_MOCK") {
+            Some((var, value)) => (var, Some(value)),
+            None => (lcc_brand::env_var("GENFILL_MOCK"), None),
+        };
+        Endpoint::from_setting(p, &var, value.as_deref())
+    }
+
+    /// [`Endpoint::resolve`] for the variable's value.
+    fn from_setting(p: Provider, var: &str, value: Option<&std::ffi::OsStr>) -> Result<Endpoint, String> {
+        let unusable = |why: &str| format!("{var} is set to something the app can't use ({why}): unset it, or point it at http://127.0.0.1:<port>");
+        let Some(value) = value else { return Ok(Endpoint::real(p)) };
+        match value.to_str().map(str::trim) {
+            Some("") => Ok(Endpoint::real(p)),
+            Some(v) => Endpoint::mock(v).map_err(|e| unusable(&e)),
+            None => Err(unusable("it is not text")),
         }
     }
 
@@ -552,7 +623,8 @@ fn call_with(
         let once = || -> Result<(u16, Vec<u8>), (NetError, Stage)> {
             let mut req = client.request(method, &url.to_string()).identity_encoding().cancel(flag.clone());
             for (k, v) in headers {
-                req = req.header(k, v);
+                // the two headers a key travels in are marked, so nothing logs or forwards them
+                req = if matches!(*k, "Authorization" | "x-key") { req.secret_header(k, v) } else { req.header(k, v) };
             }
             if let Some(b) = body {
                 // (the caller names the Content-Type in `headers`)
@@ -606,24 +678,72 @@ fn error_text(body: &[u8]) -> String {
         }
         None
     };
-    pick(&v).unwrap_or_else(|| String::from_utf8_lossy(body.get(..body.len().min(300)).unwrap_or_default()).into_owned()).chars().take(400).collect()
+    let bare = || {
+        let s: Vec<&str> = v.as_array()?.iter().filter_map(|e| e.get("msg").and_then(Value::as_str)).collect();
+        (!s.is_empty()).then(|| s.join("; "))
+    };
+    pick(&v)
+        .or_else(bare)
+        .unwrap_or_else(|| String::from_utf8_lossy(body.get(..body.len().min(300)).unwrap_or_default()).into_owned())
+        .chars()
+        .take(400)
+        .collect()
 }
 
-fn check_status(status: u16, body: &[u8]) -> Result<(), GenError> {
+/// What a service's error reply says in its typed fields. Its message text is only ever shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    Moderated,
+    NoModel,
+    OutOfCredit,
+}
+
+fn typed_reason(p: Provider, v: &Value) -> Option<Reason> {
+    let text = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_string);
+    match p {
+        // `error.code`, with `error.type` for a quota
+        Provider::OpenAi => match text(v, "/error/code").as_deref() {
+            Some("moderation_blocked" | "content_policy_violation") => Some(Reason::Moderated),
+            Some("model_not_found") => Some(Reason::NoModel),
+            Some("insufficient_quota" | "credit_balance_exhausted" | "billing_hard_limit_reached") => Some(Reason::OutOfCredit),
+            _ => (text(v, "/error/type").as_deref() == Some("insufficient_quota")).then_some(Reason::OutOfCredit),
+        },
+        // `detail: [{type}]`; fal's error page shows the same array both under `detail` and bare
+        Provider::Fal => v
+            .get("detail")
+            .unwrap_or(v)
+            .as_array()
+            .is_some_and(|d| d.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("content_policy_violation")))
+            .then_some(Reason::Moderated),
+        // (moderation is a task status there, not an error reply)
+        Provider::Bfl | Provider::Local => None,
+    }
+}
+
+/// A reply from `p`'s API (a request with the key).
+fn check_status(p: Provider, status: u16, body: &[u8]) -> Result<(), GenError> {
     if (200..300).contains(&status) {
         return Ok(());
     }
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let text = error_text(body);
-    let lower = text.to_ascii_lowercase();
-    Err(match status {
-        401 | 403 => GenError::Unauthorized(text),
-        402 => GenError::Payment(text),
-        429 => GenError::RateLimited(text),
-        _ if lower.contains("moderat") || lower.contains("safety") || lower.contains("content_filtered") || lower.contains("nsfw") => {
-            GenError::Refused(text)
-        }
-        _ => GenError::Provider(format!("{status}: {text}")),
+    Err(match (typed_reason(p, &v), status) {
+        (Some(Reason::Moderated), _) => GenError::Refused(text),
+        (Some(Reason::NoModel), _) => GenError::NoModel(text),
+        (Some(Reason::OutOfCredit), _) => GenError::Payment(text),
+        (None, 401) => GenError::Unauthorized(text),
+        (None, 402) => GenError::Payment(text),
+        // fal answers 403 for a locked account or an empty balance
+        (None, 403) if p == Provider::Fal => GenError::Payment(text),
+        (None, 403) => GenError::NoAccess(text),
+        (None, 429) => GenError::RateLimited(text),
+        (None, _) => GenError::Provider(format!("{status}: {text}")),
     })
+}
+
+/// A reply to a download (no key sent): nothing it says is about the account.
+fn check_download(status: u16, body: &[u8]) -> Result<(), GenError> {
+    if (200..300).contains(&status) { Ok(()) } else { Err(GenError::Provider(format!("{status}: {}", error_text(body)))) }
 }
 
 fn json_body(body: &[u8]) -> Result<Value, GenError> {
@@ -710,6 +830,8 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     };
     out.map_err(|e| match e {
         GenError::Unauthorized(t) => GenError::Unauthorized(redact(&t, key)),
+        GenError::NoAccess(t) => GenError::NoAccess(redact(&t, key)),
+        GenError::NoModel(t) => GenError::NoModel(redact(&t, key)),
         GenError::Payment(t) => GenError::Payment(redact(&t, key)),
         GenError::RateLimited(t) => GenError::RateLimited(redact(&t, key)),
         GenError::Refused(t) => GenError::Refused(redact(&t, key)),
@@ -720,9 +842,8 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
 }
 
 /// The models tried on OpenAI's edits endpoint, newest first (from OpenAI's image docs, 2026-12). `<PREFIX>_GENFILL_OPENAI_MODEL`
-/// puts one of the user's own first. A model the account cannot use (retired, or no access) is answered with a 400 that
-/// says it does not exist: the next one is tried.
-pub const OPENAI_MODELS: [&str; 4] = [OPENAI_MODEL, "gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-1.5"];
+/// puts one of the user's own first. Only the typed `model_not_found` moves on to the next one.
+pub const OPENAI_MODELS: [&str; 3] = [OPENAI_MODEL, "gpt-image-2.5-sunburst", "gpt-image-2"];
 
 thread_local! {
     /// Per thread: a generation runs start to finish on one thread, so another area's (or test's) note is never taken by mistake.
@@ -734,20 +855,8 @@ pub fn take_model_note() -> Option<String> {
     MODEL_NOTE.with(|n| n.borrow_mut().take())
 }
 
-/// Whether `e` is the provider saying the model is not there for this account.
-fn model_unavailable(e: &GenError) -> bool {
-    let GenError::Provider(t) = e else { return false };
-    let lower = t.to_ascii_lowercase();
-    (lower.starts_with("400") || lower.starts_with("404"))
-        && lower.contains("model")
-        && ["does not exist", "not found", "no access", "do not have access", "not available", "shut down", "deprecated"]
-            .iter()
-            .any(|w| lower.contains(w))
-}
-
 fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
-    let mut models: Vec<String> =
-        lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).into_iter().collect();
+    let mut models: Vec<String> = openai_model_override().into_iter().collect();
     let first = match r.intent {
         Intent::Erase => OPENAI.remove_model,
         Intent::Edit => OPENAI.edit_model,
@@ -768,7 +877,7 @@ fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Resul
                 }
                 return Ok(v);
             }
-            Err(e) if model_unavailable(&e) && k + 1 < models.len() => skipped.push(model.clone()),
+            Err(GenError::NoModel(_)) if k + 1 < models.len() => skipped.push(model.clone()),
             Err(e) => return Err(e),
         }
     }
@@ -782,47 +891,46 @@ fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: 
         Intent::Edit => edit_prompt(r.prompt.trim()),
         Intent::Fill => fill_prompt(r.prompt.trim()),
     };
-    let mut m = Multipart::new(r.seed);
-    // no `input_fidelity`: the API refuses to change it for these models (all inputs are high fidelity)
-    m.text("model", model)
-        .text("prompt", &prompt)
-        .text("n", &n.min(OPENAI.per_request).to_string())
-        .text("size", openai_size(r.width, r.height))
-        .text("quality", OPENAI_QUALITY)
-        .text("output_format", "png")
-        .file("image", "image.png", "image/png", &image)
-        .file("mask", "mask.png", "image/png", &mask);
-    let (ct, body) = m.finish();
     let mut out = Vec::new();
-    // one request returns up to per_request images; loop until n
-    while out.len() < n as usize {
+    // one request returns up to per_request images; a short reply is never asked for again (it would be billed again)
+    let mut left = n;
+    while left > 0 {
+        let ask = left.min(OPENAI.per_request);
+        left -= ask;
+        let mut m = Multipart::new(r.seed);
+        // no `input_fidelity`: the API refuses to change it for these models (all inputs are high fidelity)
+        m.text("model", model)
+            .text("prompt", &prompt)
+            .text("n", &ask.to_string())
+            .text("size", openai_size(r.width, r.height))
+            .text("quality", OPENAI_QUALITY)
+            .text("output_format", "png")
+            .file("image", "image.png", "image/png", &image)
+            .file("mask", "mask.png", "image/png", &mask);
+        let (ct, body) = m.finish();
         if ctl.cancel.load(Ordering::Relaxed) {
             return Err(GenError::Cancelled);
         }
-        let (status, reply) = call(
-            "POST",
-            &at.url("/v1/images/edits")?,
-            &[("Authorization", format!("Bearer {key}")), ("Content-Type", ct.clone())],
-            Some(&body),
-            ctl,
-        )?;
-        check_status(status, &reply)?;
+        let (status, reply) =
+            call("POST", &at.url("/v1/images/edits")?, &[("Authorization", format!("Bearer {key}")), ("Content-Type", ct)], Some(&body), ctl)?;
+        check_status(Provider::OpenAi, status, &reply)?;
         let v = json_body(&reply)?;
         let data = v.get("data").and_then(Value::as_array).ok_or_else(|| GenError::Provider("no images in the reply".into()))?;
         if data.is_empty() {
             return Err(GenError::Provider("no images in the reply".into()));
         }
-        for d in data {
+        // never more decoded than asked for
+        for d in data.iter().take(ask as usize) {
             let b = d.get("b64_json").and_then(Value::as_str).ok_or_else(|| GenError::Provider("an image without data".into()))?;
             out.push(decode_b64_png(b)?);
         }
     }
-    out.truncate(n as usize);
     Ok(out)
 }
 
 /// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline.
 fn poll(
+    p: Provider,
     url: &Url,
     headers: &[(&str, String)],
     ctl: &Control,
@@ -838,7 +946,7 @@ fn poll(
             return Err(GenError::Network("the provider took too long".into()));
         }
         let (status, reply) = call("GET", url, headers, None, ctl)?;
-        check_status(status, &reply)?;
+        check_status(p, status, &reply)?;
         let v = json_body(&reply)?;
         if done(&v)? {
             return Ok(v);
@@ -862,7 +970,7 @@ fn fetch_image(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<I
     }
     let u = at.follow(p, url)?;
     let (status, bytes) = call("GET", &u, &[], None, ctl)?;
-    check_status(status, &bytes)?;
+    check_download(status, &bytes)?;
     decode_png(&bytes)
 }
 
@@ -892,7 +1000,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         None => {
             let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
             let (status, reply) = call("POST", &at.url(&path)?, &headers, Some(&body), ctl)?;
-            check_status(status, &reply)?;
+            check_status(Provider::Bfl, status, &reply)?;
             let v = json_body(&reply)?;
             let polling =
                 v.get("polling_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no polling address in the reply".into()))?.to_string();
@@ -901,7 +1009,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         }
     };
     let polling = at.follow(Provider::Bfl, &polling)?;
-    let res = poll(&polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+    let res = poll(Provider::Bfl, &polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
         "Ready" => Ok(true),
         "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
         s if s.contains("Moderated") => Err(GenError::Refused(s.to_string())),
@@ -921,7 +1029,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         ("Accept", "application/json".to_string()),
         ("X-Fal-Store-IO", "0".to_string()),
     ];
-    let one = |slot: u32, model: &str, body: Value| -> Result<Vec<Image>, GenError> {
+    let one = |slot: u32, model: &str, body: Value, asked: u32| -> Result<Vec<Image>, GenError> {
         let addresses =
             |v: &Value| -> Option<(String, String)> { Some((v.get("status")?.as_str()?.to_string(), v.get("response")?.as_str()?.to_string())) };
         // reuse an accepted generation instead of paying twice
@@ -930,7 +1038,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             None => {
                 let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
                 let (status, reply) = call("POST", &at.url(&format!("/{model}"))?, &headers, Some(&body), ctl)?;
-                check_status(status, &reply)?;
+                check_status(Provider::Fal, status, &reply)?;
                 let v = json_body(&reply)?;
                 let status_url = v
                     .get("status_url")
@@ -947,13 +1055,13 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             }
         };
         let (su, ru) = (at.follow(Provider::Fal, &status_url)?, at.follow(Provider::Fal, &response_url)?);
-        poll(&su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+        poll(Provider::Fal, &su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
             "COMPLETED" => Ok(true),
             "IN_QUEUE" | "IN_PROGRESS" => Ok(false),
             s => Err(GenError::Provider(format!("status {s}"))),
         })?;
         let (status, reply) = call("GET", &ru, &headers[..1], None, ctl)?;
-        check_status(status, &reply)?;
+        check_status(Provider::Fal, status, &reply)?;
         let v = json_body(&reply)?;
         if v.get("has_nsfw_concepts").and_then(Value::as_array).is_some_and(|a| a.iter().any(|b| b.as_bool() == Some(true))) {
             return Err(GenError::Refused("the result was filtered".into()));
@@ -965,7 +1073,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         if imgs.is_empty() {
             return Err(GenError::Provider("no images in the reply".into()));
         }
-        imgs.into_iter().map(|u| fetch_image(Provider::Fal, at, u, ctl)).collect()
+        imgs.into_iter().take(asked as usize).map(|u| fetch_image(Provider::Fal, at, u, ctl)).collect()
     };
     if erase {
         let mut out = Vec::new();
@@ -974,6 +1082,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
                 slot,
                 FAL.remove_model,
                 json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4}),
+                1,
             )?);
         }
         Ok(out)
@@ -982,6 +1091,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             0,
             FAL.fill_model,
             json!({"prompt": r.prompt.trim(), "image_url": img_uri, "mask_url": mask_uri, "num_images": n.min(FAL.per_request), "output_format": "png", "safety_tolerance": "2", "sync_mode": true, "seed": r.seed % 4_294_967_294}),
+            n.min(FAL.per_request),
         )
     }
 }
