@@ -18,10 +18,10 @@ pub const FILE: &str = "ci/big-tests.toml";
 /// The memory a listed test is charged, in MB: the listed ones peak between 4 and 7 GiB.
 const BIG_TEST_MB: u64 = 6 * 1024;
 
-/// A listed test: its package and its path in that package's library.
 /// Nextest's thread count, as an environment variable.
-const THREADS_VAR: &str = "NEXTEST_TEST_THREADS";
+pub(crate) const THREADS_VAR: &str = "NEXTEST_TEST_THREADS";
 
+/// A listed test: its package and its path in that package's library.
 #[derive(Debug, PartialEq)]
 pub struct Big {
     pub package: String,

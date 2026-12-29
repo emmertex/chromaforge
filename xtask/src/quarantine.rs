@@ -241,7 +241,7 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
     // the big tests (ci/big-tests.toml) are held back where memory is short
     let (available_mb, _) = crate::ci_memory_and_jobs();
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let inherited = std::env::var_os("NEXTEST_TEST_THREADS");
+    let inherited = std::env::var_os(crate::big_tests::THREADS_VAR);
     let threads = crate::big_tests::test_threads(&c, inherited.as_deref(), cpus);
     let dir = crate::dist::target_dir(root).join("tmp");
     if let Some(config) = crate::big_tests::tool_config(root, &dir, threads, available_mb)? {
