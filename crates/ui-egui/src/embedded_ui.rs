@@ -24,8 +24,11 @@ const WRITE: &str = "photo.writeMetadataToImageFiles";
 const SYNC: &str = "photo.syncMetadataWithImageFiles";
 const PENDING: &str = "library.writePendingMetadata";
 
-/// Shows the photos that stand one way: what the window's Show keys run.
+/// Shows some photos: what the window's Show keys run, with the ids of those they stand beside.
 pub(crate) const FILTER: &str = "library.filterEmbeddedMetadata";
+
+/// The states of a photo that differs from its file.
+const DIFFERING: &[&str] = &["catalogNewer", "fileNewer", "conflict", "unknown"];
 
 /// Most photos the window lists by name.
 const LISTED: usize = 100;
@@ -42,8 +45,6 @@ pub struct Shown {
     pub conflicts: String,
     /// The photos looked at (selection, view or all), while that can be chosen.
     pub scope: Option<String>,
-    /// The catalog keeps why a file of these photos was not read or written in full: the `problem` filter shows some.
-    pub problems: bool,
 }
 
 /// A call whose report is still to come.
@@ -64,6 +65,8 @@ pub struct EmbeddedUi {
     ready: Option<(Shown, bool)>,
     /// How far the running job is: photos done, of how many.
     progress: (u64, u64),
+    /// Its last pump took nothing in: the file in hand takes longer than a frame has time for.
+    waits: bool,
     /// What came of a job no person asked for, until the script that started it asks ([`taken`]).
     report: Option<Value>,
     /// What came of the changes that wait, in the quit under way.
@@ -106,7 +109,7 @@ impl Asked {
 
     fn answered(self, report: Value) -> (Shown, bool) {
         let Asked { command, overwrite, conflicts, scope, again } = self;
-        (Shown { command, report: Arc::new(report), overwrite, conflicts, scope, problems: false }, again.is_some())
+        (Shown { command, report: Arc::new(report), overwrite, conflicts, scope }, again.is_some())
     }
 }
 
@@ -122,6 +125,12 @@ impl Shown {
 
     fn left(&self) -> u64 {
         self.planned("left").unwrap_or(0)
+    }
+
+    /// The photos the report counts in any of `groups`.
+    fn grouped<'a>(&'a self, groups: &'a [&'a str]) -> impl Iterator<Item = &'a Value> {
+        let all = self.report.field("groups");
+        groups.iter().filter_map(move |group| all.field(group).as_array()).flatten()
     }
 
     /// Nothing was done yet: the window says what would be.
@@ -227,6 +236,8 @@ fn lost(app: &mut LccApp) -> bool {
 fn run(app: &mut LccApp, asked: Asked, mut params: Map<String, Value>) -> Result<Value, String> {
     free(app)?;
     params.insert("background".into(), json!(true));
+    // (which photos each number is of, for the Show keys)
+    params.insert("groups".into(), json!(true));
     let reply = app.session.execute(&asked.command, &Value::Object(params)).map_err(|e| e.to_string())?;
     let ui = &mut app.catalog_ui.embedded;
     if reply.field("started").as_bool() == Some(true) {
@@ -271,8 +282,9 @@ fn preview_again(app: &mut LccApp, ctx: &egui::Context, c: &Shown, before: Shown
     app.report_once(ctx, r).is_some()
 }
 
-/// Once per frame: works on the engine's job for a few milliseconds while there is one (and lets it note baselines
-/// while pending changes are to be written when quitting), and opens the window of a report once no other is open.
+/// Once per frame: keeps the engine's job going while there is one (its files are read and written by a thread of its own)
+/// and lets it note baselines while it keeps track of edits to unchecked photos; opens the window of a report once
+/// no other is open.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     of_this_library(app);
     let window = on_screen(app);
@@ -291,12 +303,15 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 fn pump(app: &mut LccApp, ctx: &egui::Context) {
-    let reply = app.session.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 8}));
+    // (many files are done with within the frame; one that was not is only asked after)
+    let budget = if app.catalog_ui.embedded.waits { 0 } else { 8 };
+    let reply = app.session.execute("photo.embeddedMetadataPump", &json!({"budgetMs": budget}));
     let again = std::time::Duration::from_millis(500);
     match reply {
         Ok(mut reply) => {
             let result = reply.field_mut("result").take();
             let ui = &mut app.catalog_ui.embedded;
+            ui.waits = false;
             if !result.is_null() {
                 if let Some(asked) = ui.asked.take() {
                     // a preview stopped in the activity stack was not wanted; what a stopped transfer did is said
@@ -308,9 +323,10 @@ fn pump(app: &mut LccApp, ctx: &egui::Context) {
                     ui.report = Some(result);
                 }
             } else if let (Some(done), Some(total)) = (reply.field("done").as_u64(), reply.field("total").as_u64()) {
+                ui.waits = (done, total) == ui.progress;
                 ui.progress = (done, total);
             }
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(if ui.waits { 10 } else { 0 }));
         }
         // refused for now (a backup of the catalog is being made): the job waits
         Err(e) if app.session.embedded_job_running() => {
@@ -327,21 +343,11 @@ fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether [`FILTER`] shows a photo of the report for its `problem`: only what a read or write of the file was refused
-/// for is kept with the photo, not what a read held back, nor a failure that says nothing about the file.
-fn has_problem(app: &LccApp, report: &Value) -> bool {
-    let ids = report.field("ids").as_array().into_iter().flatten().filter_map(Value::as_u64);
-    ids.filter_map(|id| app.session.catalog.photo(PhotoId(id)))
-        .filter(|photo| photo.in_library() && photo.embedded_unsupported().is_none())
-        .any(|photo| photo.embedded.as_ref().is_some_and(|stamp| stamp.problem.is_some()))
-}
-
 /// Puts a report on screen: in the window it was asked from, or in one of its own once nothing else waits for an answer.
 fn show_ready(app: &mut LccApp, ctx: &egui::Context) {
-    let Some((mut shown, again)) = app.catalog_ui.embedded.ready.take() else { return };
+    let Some((shown, again)) = app.catalog_ui.embedded.ready.take() else { return };
     let free = if again { on_screen(app) } else { !crate::keyboard::answer_waiting(app) };
     if free {
-        shown.problems = has_problem(app, &shown.report);
         app.catalog_ui.dialog = Some(CatalogDialog::EmbeddedSync(shown));
         ctx.request_repaint();
     } else if !again {
@@ -391,8 +397,21 @@ fn categories(list: &Value) -> String {
     names.join(", ")
 }
 
+/// Why nothing was done with a photo, or not all of it: the engine's own words translated, what the system says after them
+/// as it is.
+pub(crate) fn reason(why: &str) -> String {
+    use lcc_engine::embedded_sync::reasons;
+    for lead in reasons::LEADS.iter().copied() {
+        let Some(rest) = why.strip_prefix(lead) else { continue };
+        let rest = rest.trim_start();
+        let rest = if lead == reasons::ALSO_CHANGES { rest.split(", ").map(category).collect::<Vec<_>>().join(", ") } else { rest.to_string() };
+        return format!("{} {rest}", crate::i18n::tr(lead));
+    }
+    crate::i18n::tr(why).to_string()
+}
+
 /// The photos there is something to say of: which categories differ or go over, which are held back, and why nothing is done.
-fn lines(app: &LccApp, report: &Value) -> Vec<String> {
+pub(crate) fn lines(app: &LccApp, report: &Value) -> Vec<String> {
     let line = |row: &Value| {
         if row.field("state") == "unsupported" {
             return None;
@@ -405,7 +424,7 @@ fn lines(app: &LccApp, report: &Value) -> Vec<String> {
         if !held.is_empty() {
             said.push(format!("{}: {held}", crate::i18n::tr("Held back")));
         }
-        said.extend(row.field("error").as_str().or_else(|| row.field("why").as_str()).map(str::to_string));
+        said.extend(row.field("error").as_str().or_else(|| row.field("why").as_str()).map(reason));
         if said.is_empty() {
             return None;
         }
@@ -416,15 +435,22 @@ fn lines(app: &LccApp, report: &Value) -> Vec<String> {
     report.field("photos").as_array().into_iter().flatten().filter_map(line).take(LISTED).collect()
 }
 
-/// `text: n`, with a key that shows those photos where `show` names their state.
-fn count_row(ui: &mut egui::Ui, text: &str, n: u64, show: Option<&str>, action: &mut Option<(String, Value)>) {
+/// A key that shows the photos the report counts in `groups`, and no others.
+fn show_key(ui: &mut egui::Ui, c: &Shown, text: &str, key: &str, groups: &[&str], action: &mut Option<(String, Value)>) {
+    let r = ui.button(text);
+    crate::widgets::register(ui.ctx(), format!("button:embeddedShow-{key}"), r.rect);
+    if r.clicked() {
+        let ids: Vec<&Value> = c.grouped(groups).collect();
+        *action = Some((FILTER.into(), json!({"ids": ids})));
+    }
+}
+
+/// `text: n`, with a key that shows those photos where `show` names their group in the report.
+fn count_row(ui: &mut egui::Ui, c: &Shown, text: &str, n: u64, show: Option<&str>, action: &mut Option<(String, Value)>) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{text}: {n}"));
-        let Some(state) = show else { return };
-        let r = ui.button(crate::i18n::tr("Show"));
-        crate::widgets::register(ui.ctx(), format!("button:embeddedShow-{state}"), r.rect);
-        if r.clicked() {
-            *action = Some((FILTER.into(), json!({"state": state})));
+        if let Some(group) = show.filter(|group| c.grouped(&[*group]).next().is_some()) {
+            show_key(ui, c, crate::i18n::tr("Show"), group, &[group], action);
         }
     });
 }
@@ -449,7 +475,7 @@ fn states(ui: &mut egui::Ui, c: &Shown, action: &mut Option<(String, Value)>) {
     for (state, text) in rows {
         let n = c.count(state);
         if n > 0 {
-            count_row(ui, text, n, (c.command == CHECK).then_some(state), action);
+            count_row(ui, c, text, n, (c.command == CHECK).then_some(state), action);
         }
     }
 }
@@ -458,32 +484,28 @@ fn states(ui: &mut egui::Ui, c: &Shown, action: &mut Option<(String, Value)>) {
 fn outcome(ui: &mut egui::Ui, c: &Shown, action: &mut Option<(String, Value)>) {
     let n = |key: &str| c.report.field(key).as_u64();
     if let Some(n) = n("written") {
-        count_row(ui, crate::i18n::tr("Written into image files"), n, None, action);
+        count_row(ui, c, crate::i18n::tr("Written into image files"), n, None, action);
     }
     if let Some(n) = n("read") {
-        count_row(ui, crate::i18n::tr("Read into the catalog"), n, None, action);
+        count_row(ui, c, crate::i18n::tr("Read into the catalog"), n, None, action);
     }
     if let Some(n) = n("unchanged").filter(|n| *n > 0) {
-        count_row(ui, crate::i18n::tr("Unchanged"), n, None, action);
+        count_row(ui, c, crate::i18n::tr("Unchanged"), n, None, action);
     }
     if c.left() > 0 {
-        count_row(ui, crate::i18n::tr("Left as they are"), c.left(), Some("mismatch"), action);
+        count_row(ui, c, crate::i18n::tr("Left as they are"), c.left(), Some("left"), action);
     }
-    let (held, failed) = (n("held").unwrap_or(0), n("failed").unwrap_or(0));
-    // (what was held back without one is among the photos left as they are)
-    let problem = c.problems.then_some("problem");
-    if held > 0 {
-        // (one key shows both kinds)
-        count_row(ui, crate::i18n::tr("Held back"), held, problem.filter(|_| failed == 0), action);
+    if let Some(n) = n("held").filter(|n| *n > 0) {
+        count_row(ui, c, crate::i18n::tr("Held back"), n, Some("held"), action);
     }
-    if failed > 0 {
-        count_row(ui, crate::i18n::tr("Failed"), failed, problem, action);
+    if let Some(n) = n("failed").filter(|n| *n > 0) {
+        count_row(ui, c, crate::i18n::tr("Failed"), n, Some("failed"), action);
     }
     if c.count("unsupported") > 0 {
-        count_row(ui, crate::i18n::tr("Not supported"), c.count("unsupported"), None, action);
+        count_row(ui, c, crate::i18n::tr("Not supported"), c.count("unsupported"), None, action);
     }
     if let Some(n) = n("pending").filter(|n| *n > 0) {
-        count_row(ui, crate::i18n::tr("Waiting to be written"), n, Some("pending"), action);
+        count_row(ui, c, crate::i18n::tr("Waiting to be written"), n, Some("pending"), action);
     }
 }
 
@@ -525,16 +547,15 @@ fn next_steps(ui: &mut egui::Ui, c: &Shown, action: &mut Option<(String, Value)>
         ("button:embeddedNextSync", crate::i18n::tr("Synchronize Metadata with Image Files"), SYNC),
         ("button:embeddedNextWrite", crate::i18n::tr("Write Metadata into Image Files"), WRITE),
         ("button:embeddedNextRead", crate::i18n::tr("Read Metadata from Image Files"), READ),
-        ("button:embeddedShow-mismatch", crate::i18n::tr("Show All Mismatches"), FILTER),
     ];
     for (widget, text, command) in steps {
         let r = ui.button(text);
         crate::widgets::register(ui.ctx(), widget, r.rect);
         if r.clicked() {
-            let params = if command == FILTER { json!({"state": "mismatch"}) } else { Value::Object(c.photos()) };
-            *action = Some((command.to_string(), params));
+            *action = Some((command.to_string(), Value::Object(c.photos())));
         }
     }
+    show_key(ui, c, crate::i18n::tr("Show All Mismatches"), "mismatch", DIFFERING, action);
 }
 
 /// What the window says. `action` is a command for after it is drawn.
@@ -583,7 +604,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
                 }
             });
         }
-        let differing: u64 = ["catalogNewer", "fileNewer", "conflict", "unknown"].iter().map(|state| c.count(state)).sum();
+        let differing: u64 = DIFFERING.iter().map(|state| c.count(state)).sum();
         if c.command == CHECK && differing > 0 {
             next_steps(ui, c, action);
         }

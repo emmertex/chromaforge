@@ -35,11 +35,18 @@ fn jpeg_stating(path: &Path, meta: &lcc_meta::Metadata) {
 /// An app whose library holds the files `make` puts into a folder of its own, all of them checked once; the first by
 /// name is selected.
 pub(crate) fn app(tag: &str, make: impl FnOnce(&Path)) -> (lcc_testkit::TempDir, Headless) {
+    opened(tag, make, true)
+}
+
+/// [`app`], with files that were `checked` once or never.
+fn opened(tag: &str, make: impl FnOnce(&Path), checked: bool) -> (lcc_testkit::TempDir, Headless) {
     let dir = lcc_testkit::TempDir::new(&format!("lc-ui-embedded-{tag}"));
     make(dir.path());
     let mut s = lcc_engine::Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [dir.path().to_string_lossy()]})).unwrap();
-    s.execute(CHECK, &json!({"scope": "all"})).unwrap();
+    if checked {
+        s.execute(CHECK, &json!({"scope": "all"})).unwrap();
+    }
     let mut photos: Vec<_> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id.0)).collect();
     photos.sort();
     s.execute("library.select", &json!({"ids": [photos[0].1]})).unwrap();
@@ -202,6 +209,56 @@ fn a_check_shows_the_photos_that_differ() {
     assert_eq!(visible(&mut h), [b]);
 }
 
+/// Show leads to the photos the number beside it counts and to no others: not to every photo that was never checked, and
+/// not to an empty grid where the source that is open has none of them.
+#[test]
+fn show_leads_to_the_photos_counted() {
+    for (key, elsewhere) in [("unknown", false), ("unknown", true), ("mismatch", true)] {
+        let make = |dir: &Path| ["a.jpg", "b.jpg"].iter().for_each(|name| jpeg(&dir.join(name), name));
+        let (_dir, mut h) = opened(&format!("counted-{key}-{elsewhere}"), make, false);
+        let a = id_of(&h, "a.jpg");
+        h.app.session.execute("photo.setMeta", &json!({"ids": [a], "title": "Changed"})).unwrap();
+        run_item(&mut h.app, CHECK, json!({})).unwrap();
+        let shown = wait(&mut h, |_| true);
+        assert_eq!((&shown.report["total"], &shown.report["counts"]["unknown"]), (&json!(1), &json!(1)), "{}", shown.report);
+        if elsewhere {
+            h.app.session.execute("library.source", &json!({"kind": "quickCollection"})).unwrap();
+            h.settle(T);
+            assert!(visible(&mut h).is_empty());
+        }
+        click(&mut h, &format!("button:embeddedShow-{key}"));
+        h.settle(T);
+        assert_eq!(visible(&mut h), [a], "{key}, {elsewhere}");
+        assert_eq!(h.app.session.active().map(|id| id.0), Some(a), "{key}, {elsewhere}: a key pressed now reaches this photo");
+    }
+}
+
+/// Why a photo is left is said in the language of the app, with what follows the engine's words.
+#[test]
+fn reasons_are_translated() {
+    use crate::i18n::{Locale, set_language, tr};
+    use lcc_engine::embedded_sync::reasons;
+    let (_dir, file, mut h) = retitled("reasons");
+    jpeg(&file, "Elsewhere");
+    run_item(&mut h.app, SYNC, json!({})).unwrap();
+    let report = wait(&mut h, |_| true).report;
+    let english = crate::embedded_ui::lines(&h.app, &report);
+    assert!(english.len() == 1 && english[0].ends_with(reasons::CONFLICT), "{english:?}");
+    set_language(Locale::De);
+    let german = crate::embedded_ui::lines(&h.app, &report);
+    let conflict = tr(reasons::CONFLICT).to_string();
+    let lead = tr(reasons::ALSO_CHANGES).to_string();
+    let named = crate::embedded_ui::reason(&format!("{} title, gps", reasons::ALSO_CHANGES));
+    let failed = crate::embedded_ui::reason(&format!("{} disk full", reasons::NOT_RECORDED));
+    let (title, unknown) = (tr("Title").to_string(), crate::embedded_ui::reason("os error 5"));
+    set_language(Locale::En);
+    assert_ne!(conflict, reasons::CONFLICT);
+    assert!(german.len() == 1 && german[0].ends_with(&conflict), "{german:?}");
+    assert_eq!(named, format!("{lead} {title}, GPS"));
+    assert!(failed.ends_with(": disk full") && !failed.starts_with(reasons::NOT_RECORDED), "{failed}");
+    assert_eq!(unknown, "os error 5", "what the system says stays as it is");
+}
+
 /// A preview made anew for another choice and stopped on its way has looked at some of the photos only: what it says
 /// can't be confirmed, or the others would be written unseen. Another choice makes a whole one.
 #[test]
@@ -215,7 +272,15 @@ fn a_preview_that_was_stopped_is_not_confirmed() {
     // (a drag holds the job back, so that it can be stopped after one photo)
     h.app.session.begin_interaction("Exposure").unwrap();
     click(&mut h, "radio:embeddedScopeAll");
-    let r = h.app.session.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    let began = std::time::Instant::now();
+    let r = loop {
+        let r = h.app.session.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["done"] != 0 {
+            break r;
+        }
+        assert!(began.elapsed() < T, "{r}");
+        std::thread::sleep(Duration::from_millis(1));
+    };
     assert_eq!(r, json!({"running": true, "done": 1, "total": 3}));
     assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false, "the preview is still being made");
     assert!(window(&h).is_some());
@@ -291,8 +356,7 @@ fn a_preview_that_never_came_takes_the_choice_back() {
     assert_eq!(shown.confirmed().unwrap().1["overwrite"], false);
 }
 
-/// What a read holds back is no problem the catalog keeps: Show leads to the photos that still differ, not to an
-/// empty grid.
+/// What a read holds back is no problem the catalog keeps: Show leads to those photos all the same.
 #[test]
 fn what_a_read_held_back_can_be_shown() {
     let stating = |label: &str, title: &str| lcc_meta::Metadata { label: Some(label.into()), title: Some(title.into()), ..Default::default() };
@@ -308,8 +372,7 @@ fn what_a_read_held_back_can_be_shown() {
     click(&mut h, "button:embeddedConfirm");
     let shown = wait(&mut h, |shown| shown.report["preview"] == false);
     assert_eq!((&shown.report["read"], &shown.report["held"], &shown.report["failed"]), (&json!(1), &json!(1), &json!(0)), "{}", shown.report);
-    assert!(!offers(&h, "button:embeddedShow-problem"), "it would show nothing");
-    click(&mut h, "button:embeddedShow-mismatch");
+    click(&mut h, "button:embeddedShow-held");
     h.settle(T);
     assert_eq!(visible(&mut h), [a]);
 }
@@ -331,7 +394,7 @@ fn a_file_that_was_refused_can_be_shown() {
     let shown = wait(&mut h, |shown| shown.report["preview"] == false);
     assert_eq!((&shown.report["written"], &shown.report["failed"]), (&json!(0), &json!(1)), "{}", shown.report);
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
-    click(&mut h, "button:embeddedShow-problem");
+    click(&mut h, "button:embeddedShow-failed");
     h.settle(T);
     assert_eq!(visible(&mut h), [a]);
 }
@@ -382,8 +445,15 @@ fn a_script_gets_its_result_and_no_window() {
     // in the background too, though the app pumps the job itself
     let r = run(&mut h, WRITE, json!({"confirm": true, "background": true}));
     assert_eq!(r["started"], true, "{r}");
-    let result = (0..200).find_map(|_| Some(run(&mut h, "photo.embeddedMetadataPump", json!({}))["result"].clone()).filter(|r| !r.is_null()));
-    assert_eq!(result.unwrap()["written"], 1);
+    let began = std::time::Instant::now();
+    let result = loop {
+        let r = run(&mut h, "photo.embeddedMetadataPump", json!({}))["result"].clone();
+        if !r.is_null() {
+            break r;
+        }
+        assert!(began.elapsed() < T, "no result");
+    };
+    assert_eq!(result["written"], 1);
     assert!(run(&mut h, "photo.embeddedMetadataPump", json!({}))["result"].is_null(), "a result is given once");
     assert!(says(&file, "After"));
     h.settle(T);
@@ -428,4 +498,26 @@ fn the_settings_checks_change_the_preferences() {
     let now = h.app.session.embedded;
     assert!(!now.title && now.gps && now.write_on_close, "{now:?}");
     assert_eq!((now.rating, now.keywords, now.pick), (was.rating, was.keywords, was.pick), "the others stay");
+}
+
+/// Android can end the app without a quit that asks: the option is offered neither in Settings nor in the menu there. The
+/// categories, and writing what waits by hand, are.
+#[test]
+fn the_quit_option_is_not_offered_on_android() {
+    fn enabled(nodes: &[MenuNode], id: &str) -> Option<bool> {
+        nodes.iter().find_map(|node| match node {
+            MenuNode::Item { id: item, enabled, .. } if item == id => Some(*enabled),
+            MenuNode::Submenu { children, .. } => enabled(children, id),
+            _ => None,
+        })
+    }
+    let (_dir, _file, mut h) = retitled("android");
+    h.app.session.host = lcc_engine::embedded_sync::Host::Android;
+    let offered = |h: &Headless, id: &str| menu_bar(&h.app).iter().find_map(|(_, nodes)| enabled(nodes, id));
+    assert_eq!(offered(&h, "library.toggleWriteMetadataOnClose"), Some(false));
+    assert_eq!(offered(&h, "library.writePendingMetadata"), Some(true));
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "import".into() });
+    h.settle(T);
+    crate::settings_screen::reveal(&mut h, "check:settings.embeddedTitle");
+    assert!(offers(&h, "check:settings.embeddedTitle") && !offers(&h, "check:settings.embeddedOnClose"));
 }

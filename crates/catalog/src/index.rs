@@ -90,6 +90,7 @@ impl Indexes {
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
                 | Op::SetEmbeddedStamp { .. }
+                | Op::SetRewritten { .. }
                 | Op::Batch { .. }
                 | Op::ImportChunk { .. }
                 | Op::ImportUnchunk { .. }
@@ -121,6 +122,7 @@ impl Indexes {
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
                 | Op::SetEmbeddedStamp { .. }
+                | Op::SetRewritten { .. }
                 | Op::Batch { .. }
                 | Op::ImportChunk { .. }
                 | Op::ImportUnchunk { .. }

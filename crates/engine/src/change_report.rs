@@ -105,6 +105,7 @@ fn walk(op: &Op, into: &mut BTreeSet<PhotoId>, kind: &mut Option<ChangeKind>, de
         | Op::SetAnalysis { .. }
         | Op::SetCullReport { .. }
         | Op::SetEmbeddedStamp { .. }
+        | Op::SetRewritten { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSensorNoise { .. }

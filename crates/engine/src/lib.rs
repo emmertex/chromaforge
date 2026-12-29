@@ -614,6 +614,8 @@ pub struct Session {
     pub embedded: embedded_sync::EmbeddedPrefs,
     /// The image-file metadata job waiting for its pump; dropped when another library opens.
     pub embedded_run: embedded_sync::Run,
+    /// Where the app runs: what can be done with image files there ([`embedded_sync::Host`]).
+    pub host: embedded_sync::Host,
     /// A catalog read off the interface's thread ([`library::load_catalog`]) waiting for the
     /// next [`Session::open_library`] of its folder, which takes it instead of reading it again.
     pub(crate) staged_catalog: Option<library::LoadedCatalog>,
@@ -1178,6 +1180,7 @@ impl Session {
             folder_metadata: None,
             embedded: Default::default(),
             embedded_run: Default::default(),
+            host: Default::default(),
             staged_catalog: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -1774,7 +1777,12 @@ impl Session {
             match op {
                 Op::SetContent { id, .. } => {
                     seen.invalidated.push(*id);
-                    seen.replaced.push(*id);
+                    let before = self.catalog.photo(*id);
+                    seen.replaced.push(ReplacedFile {
+                        id: *id,
+                        hash: before.and_then(|p| p.content_hash.clone()),
+                        pixels: before.map(|p| media::content_key(p)),
+                    });
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } => {
                     seen.invalidated.push(*id);
@@ -1792,6 +1800,9 @@ impl Session {
                 _ => {}
             }
         }
+        // metadata is not written any more into a file that the photo leaves or that was replaced (whoever moves files on
+        // disk has waited for that before: `settle_embedded_write`)
+        self.call_off_embedded_write(|id| seen.invalidated.contains(&id));
         Ok(seen)
     }
 
@@ -1809,15 +1820,15 @@ impl Session {
             // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
             crate::subject_store::library_grew(self.catalog.len());
         }
-        for id in &replaced {
-            self.ml.content_replaced(*id);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        for id in replaced {
+        for ReplacedFile { id, hash, pixels } in replaced {
+            // (the app wrote metadata into the file: other bytes, the same picture)
+            if self.catalog.photo(id).is_some_and(|p| p.content_hash != hash && pixels.is_some_and(|key| media::content_key(p) == key)) {
+                continue;
+            }
+            self.ml.content_replaced(id);
+            #[cfg(not(target_arch = "wasm32"))]
             self.faces.content_replaced(id);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = replaced;
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -2192,6 +2203,9 @@ impl Session {
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
         if entry.folder.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves_of(entry).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        }
+        if entry.folder.is_some() {
+            self.settle_embedded_folders().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
         }
         rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
@@ -3646,11 +3660,20 @@ pub fn json_delta(old: &Value, new: &Value) -> Option<Value> {
 struct Applying {
     /// Photos the op replaces or removes: their decoded sources go.
     invalidated: Vec<PhotoId>,
-    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524).
-    replaced: Vec<PhotoId>,
+    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524), unless
+    /// the pixels are the same.
+    replaced: Vec<ReplacedFile>,
     /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
     moved: Vec<PhotoId>,
     added_photo: bool,
+}
+
+/// A photo whose file an op replaces, as it was before: its content hash, and what named its pixels (`None`: the photo is
+/// not there yet).
+struct ReplacedFile {
+    id: PhotoId,
+    hash: Option<String>,
+    pixels: Option<String>,
 }
 
 /// Whether `op` changes where a photo's file is, or removes or replaces it.

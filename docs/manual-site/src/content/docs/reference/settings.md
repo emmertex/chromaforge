@@ -104,6 +104,8 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Write pending metadata into image files when quitting** (off by default; also **Metadata ▸ Image File Metadata ▸ Write
   Pending Metadata When Quitting**): the app keeps track of metadata changes to JPEG originals that were never checked, too.
   When some wait to be written as you quit, it asks: **Write and Quit**, **Quit Without Writing** or **Cancel**.
+  Not on Android, which can end an app without asking: there such changes are always kept track of, for **Write Pending
+  Metadata Now**.
 - **Compared, read and written**: rating, label, flag, title, caption, keywords, people, creator, copyright and GPS, each on
   or off (flag and GPS are off by default). See [Metadata and sidecars](../../library/metadata/).
 

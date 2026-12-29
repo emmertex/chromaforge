@@ -809,6 +809,8 @@ impl Session {
     /// photo ids mean other photos now).
     pub(crate) fn renew_library_identity(&mut self) {
         self.library_identity = std::sync::Arc::new(());
+        // (a closed library takes nothing more from its job on image files, whose thread may still have one)
+        self.embedded_run.library_changed();
         // The Immich download state lives in `remote`, which the web build does not have.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -991,7 +993,7 @@ impl Session {
         }
         // Photo ids belong to one library; a folder's metadata job and denoise work must not carry into the next.
         self.folder_metadata = None;
-        self.embedded_run = Default::default();
+        self.embedded_run.library_changed();
         self.denoise.library_changed();
         self.media.denoise.clear();
         // what was learned about the old library's faces and ML embeddings is saved, and none of it carries over (photo ids are per library)

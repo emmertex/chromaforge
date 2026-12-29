@@ -174,6 +174,7 @@ pub struct Kept<'a> {
     pub sha1: &'a Option<String>,
     pub xmp: &'a Option<crate::xmp_state::XmpStamp>,
     pub embedded: &'a Option<crate::embedded_state::EmbeddedStamp>,
+    pub rewritten: &'a Option<Box<crate::Rewritten>>,
     pub plugin_fields: &'a std::collections::BTreeMap<String, serde_json::Value>,
     pub meta: MetaKept<'a>,
 }
@@ -283,6 +284,7 @@ pub fn split(p: &Photo) -> Parts<'_> {
         sha1,
         xmp,
         embedded,
+        rewritten,
         plugin_fields,
         video,
     } = p;
@@ -405,6 +407,7 @@ pub fn split(p: &Photo) -> Parts<'_> {
             sha1,
             xmp,
             embedded,
+            rewritten,
             plugin_fields,
             meta: MetaKept {
                 camera,
@@ -525,6 +528,7 @@ pub fn join(c: &Compared<'_>, r: &Restored<'_>, k: &Kept<'_>) -> Photo {
         sha1: own(k.sha1),
         xmp: own(k.xmp),
         embedded: own(k.embedded),
+        rewritten: own(k.rewritten),
         plugin_fields: own(k.plugin_fields),
         video: own(c.video),
     }

@@ -253,7 +253,7 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
-            Op::SetEmbeddedStamp { .. } => 34,
+            Op::SetEmbeddedStamp { .. } | Op::SetRewritten { .. } => 34,
             Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => 33,
         }
     }

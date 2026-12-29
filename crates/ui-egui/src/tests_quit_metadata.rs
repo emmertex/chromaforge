@@ -291,6 +291,34 @@ fn the_write_can_be_given_up_while_it_runs() {
     assert_eq!(h.app.session.embedded_pending(), (1, 1));
 }
 
+/// A drive that stops answering holds up the write, not the app: the card goes on being drawn, and its keys work.
+#[test]
+fn a_write_that_hangs_can_be_given_up() {
+    use lcc_engine::embedded_sync::Stage;
+    let (dir, file, mut h) = waiting("quit-hangs");
+    let before = std::fs::read(&file).unwrap();
+    quit(&mut h);
+    h.app.session.hold_embedded_work(Some(Stage::Write));
+    click(&mut h, WRITE);
+    assert!(h.step_until(T, |h| h.app.session.embedded_work_held() == 1), "{:?}", h.app.quit_prompt);
+    (0..3).for_each(|_| h.step());
+    assert!(prompt(&h).contains("Writing metadata into image files") && offers(&h, SKIP) && offers(&h, CANCEL), "{:?}", h.app.quit_prompt);
+    assert!(h.painted_text().join("\n").contains("0 / 1"));
+    click(&mut h, SKIP);
+    assert!(h.step_until(T, |h| h.quit_requested()), "{:?}", h.app.quit_prompt);
+    assert!(!h.app.session.embedded_job_running());
+    // the drive answers: nothing is written behind the closing window, and the new file is taken away
+    h.app.session.hold_embedded_work(None);
+    let files = || std::fs::read_dir(dir.path()).unwrap().count();
+    let began = Instant::now();
+    while files() != 1 {
+        assert!(began.elapsed() < T, "{} files", files());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(h.app.session.embedded_pending(), (1, 1));
+}
+
 /// Cancel while it writes calls off the quit, not the write that was asked for.
 #[test]
 fn cancel_while_writing_keeps_the_app_open_and_the_write_going() {

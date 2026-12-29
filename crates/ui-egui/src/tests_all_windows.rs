@@ -292,7 +292,6 @@ fn image_file_preview() -> crate::embedded_ui::Shown {
         overwrite: false,
         conflicts: "skip".into(),
         scope: Some("selection".into()),
-        problems: false,
     }
 }
 

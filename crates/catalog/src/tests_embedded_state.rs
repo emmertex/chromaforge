@@ -9,7 +9,7 @@ use crate::embedded_state::{
 use crate::journal::{SNAPSHOT, decode_record, encode_record};
 use crate::{
     Catalog, ColorLabel, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Flag, Journal,
-    MemStore, Op, Photo, PhotoId, Source,
+    MemStore, Op, Photo, PhotoId, Rewritten, Source,
 };
 
 fn add_photo(cat: &mut Catalog, name: &str) -> PhotoId {
@@ -348,6 +348,39 @@ fn hostile_stamps_do_not_panic() {
     assert!(serde_json::from_str::<EmbeddedStamp>(r#"{"catalog":"x"}"#).is_err());
 }
 
+/// What a file was before the app wrote into it counts only while the catalog describes the file that was written.
+#[test]
+fn what_a_file_was_counts_for_the_file_that_was_written() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let pair = Rewritten { from: "first".into(), to: "written".into() };
+    let op = Op::SetRewritten { id, rewritten: Some(Box::new(pair)) };
+    let undo = cat.apply(op.clone()).unwrap();
+    assert_eq!(undo, Op::SetRewritten { id, rewritten: None });
+    let json = serde_json::to_string(&op).unwrap();
+    assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op, "{json}");
+    let mut p = (**cat.photo(id).unwrap()).clone();
+    for (hash, names, earlier) in [
+        (None, None, None),
+        (Some("written"), Some("first"), Some("first")),
+        (Some("written:dup7"), Some("first:dup7"), Some("first:dup7")),
+        (Some("another"), Some("another"), None),
+        (Some("first"), Some("first"), None),
+        (Some(""), Some(""), None),
+        (Some(":dup7"), Some(":dup7"), None),
+    ] {
+        p.content_hash = hash.map(str::to_string);
+        assert_eq!((p.first_content_hash().as_deref(), p.earlier_content_hash().as_deref()), (names, earlier), "{hash:?}");
+    }
+    // a damaged pair names nothing
+    p.content_hash = Some("written".into());
+    p.rewritten = Some(Box::new(Rewritten { from: String::new(), to: "written".into() }));
+    assert_eq!(p.first_content_hash().as_deref(), Some("written"));
+    cat.apply(undo).unwrap();
+    assert!(cat.photo(id).unwrap().rewritten.is_none());
+    assert!(cat.apply(Op::SetRewritten { id: PhotoId(9999), rewritten: None }).is_err());
+}
+
 #[test]
 fn stamp_op_round_trips_and_inverts() {
     let mut cat = Catalog::new();
@@ -412,4 +445,31 @@ fn unsupported_reasons() {
     let q = Photo { embedded: Some(baseline(1, 1)), ..p };
     assert_eq!(cat.embedded_state(&q, EMBEDDED_ALL), EmbeddedState::CatalogNewer);
     assert!(cat.embedded_pending(&q, EMBEDDED_ALL));
+}
+
+/// A baseline describes the files of the catalog that recorded it: a photo exported to a catalog of its own, or
+/// imported from another one, starts without, so nothing waits to be written into the file on its account.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_baseline_does_not_go_to_another_catalog() {
+    use crate::transfer::{ConflictRule, ExportOptions, plan_import, subset};
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(baseline(1, 2)) }).unwrap();
+    assert!(cat.embedded_pending(cat.photo(id).unwrap(), EMBEDDED_ALL));
+
+    let exported = subset(&cat, &ExportOptions { photos: vec![id], ..Default::default() });
+    let p = exported.photo(id).unwrap();
+    assert_eq!(p.embedded, None);
+    assert!(!exported.embedded_pending(p, EMBEDDED_ALL));
+
+    let mut here = Catalog::new();
+    let plan = plan_import(&here, &cat);
+    assert_eq!(plan.new_photos, vec![id]);
+    let op = plan.ops(&mut here, &cat, ConflictRule::Keep);
+    here.apply(op).unwrap();
+    let p = here.photos().next().unwrap();
+    assert_eq!((p.file_name.as_str(), &p.embedded), ("a.jpg", &None));
+    assert!(!here.embedded_pending(p, EMBEDDED_ALL));
+    assert!(cat.photo(id).unwrap().embedded.is_some(), "the source keeps its own");
 }

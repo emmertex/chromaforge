@@ -25,35 +25,63 @@
 //!   and everything another app keeps in the packet stay byte for byte, and no develop settings go in. It takes the
 //!   categories the catalog changed since the baseline, and without a baseline one of which the file says nothing.
 //!   What the file states and the app can't read (`FileSide::unread`) is never taken for nothing: the catalog's
-//!   change of it is `held`, unless the call says `overwrite`. The new bytes are read back before they are used: a
-//!   category that would not read as the catalog has it (Exif or IPTC still state a cleared value) is `held`, and
-//!   one that would change along with it refuses the file. The file is replaced whole, through a verified temporary
-//!   file, only while it still is byte for byte what was read (`write_original`). Links, hard links, read-only
-//!   files, JPEGs with more than one picture, signed content or data after the image, and packets that would not
-//!   fit are refused. The catalog's record of the file (its size and content hash) and the new baseline are
-//!   bookkeeping, recorded file by file: no undo takes a written file back.
+//!   change of it is `held`, unless the call says `overwrite` (giving a conflict to the catalog does not). The new
+//!   bytes are read back before they are used: a category that would not read as the catalog has it (Exif or IPTC
+//!   still state a cleared value) is `held`, and one that would change along with it refuses the file. The file is
+//!   replaced whole, through a verified temporary file, only while it still is byte for byte what was read
+//!   (`write_original`), and keeps its owner and group. Links, hard links, files that are read-only or that the user
+//!   may not write, files whose owner or group would change, JPEGs with more than one picture, signed content or data
+//!   after the image, and packets that would not fit are refused. The catalog's record of the file (its size and
+//!   content hash) and the new baseline are bookkeeping, recorded file by file: no undo takes a written file back. What
+//!   the file was before the first write is kept beside them ([`lcc_catalog::Photo::rewritten`]): it names the picture,
+//!   which is the same, so previews and analyses stay, and it is what an import finds on the card again.
 //! - **Newer wins** goes by the photo's state: written when only the catalog changed, read when only the file did,
 //!   left when there is no baseline, and a conflict goes to the side the call names (neither, unless it says).
 //! - **What waits to be written** is no list that is kept: a photo waits while its catalog values are not those of its
 //!   baseline ([`lcc_catalog::EmbeddedStamp::pending`]), so every kind of edit counts, and taking one back ends it.
-//!   While pending changes are to be written when quitting (`writeOnClose`), a JPEG that has no baseline gets the
-//!   catalog's half of one from the pump, without its file being read (`stamp_some`): edits from then on wait. When
-//!   the file is read, that half counts only if the file still says the same. A flush ([`Mode::Pending`]) writes what a
-//!   plain write would, but nothing of a photo in conflict; what it can't write for a reason that stands does not wait
+//!   While pending changes are to be written when quitting (`writeOnClose`), and always where no quit could write them
+//!   (Android, [`Host::writes_when_quitting`]), a JPEG that has no baseline gets the catalog's half of one from the pump,
+//!   without its file being read (`stamp_some`): edits from then on wait. An import
+//!   gives its photos theirs from what it read of the file, before it adds anything of its own (`baseline_of_new`), so
+//!   a sidecar's values, a metadata preset and import keywords wait too. What another app's catalog says of a photo that
+//!   is new or was only browsed, and another device of a new one, does not: such a photo gets its baseline afterwards.
+//!   When the file is read, that half counts only if the file still says the same. A flush ([`Mode::Pending`]) writes what
+//!   a plain write would, but nothing of a photo in conflict; what it can't write for a reason that stands does not wait
 //!   any more until the catalog changes again.
 //! - **Only JPEG originals of the catalog** take part ([`lcc_catalog::Photo::embedded_unsupported`]): another
 //!   format, a virtual copy, a browsed photo, a preview that stands in for an original kept elsewhere and a photo
 //!   without a file are `unsupported`, with the reason. A file that is gone is `missing`, one whose header or XMP
 //!   packet can't be read is `unreadable`, and one whose XMP continues in an extended packet is `unsupported`.
-//! - **Work is done photo by photo** by an [`EmbeddedJob`] on the session's thread, as the folder metadata job is
-//!   ([`crate::cmd::folder_metadata`]): plainly, one call plans it, does every photo and ends it; with
-//!   `background: true` the call only plans it, and `photo.embeddedMetadataPump` does photos for a few milliseconds
-//!   at a time, with a row in the activity stack whose ✕ stops it before the next photo. One job at a time; opening
-//!   another library drops it.
+//! - **Work is done photo by photo** by an [`EmbeddedJob`]. What a photo's file needs of the catalog is taken on the
+//!   session's thread (`Work`), the file is read, compared and replaced without the catalog (`Work::run`), and what
+//!   came of it (`Found`) is recorded on the session's thread again, if the photo still is the record it was taken
+//!   from; otherwise its file is looked at anew. A file that was replaced is recorded as long as it is the photo's: its
+//!   new baseline says what was written, and an edit made meanwhile is newer than that.
+//! - **Plainly**, one call plans the job, does every photo and ends it. With `background: true` the call only plans it:
+//!   a thread of the job's own (`Worker`) does the work on the files, so a drive that is slow or never answers holds
+//!   up nobody else, and `photo.embeddedMetadataPump` hands it one photo at a time and records what came back, for a few
+//!   milliseconds a call. One job at a time.
+//! - **A job ends without waiting for its thread**: when its row in the activity stack is stopped, when the app quits
+//!   without writing, and when its library is closed or another is opened. The photo in hand is then given up
+//!   (`Permit::withdraw`): its file is not replaced any more, unless that has begun, and what comes of it is dropped.
+//!   A file that was replaced all the same agrees with the catalog, which the next check finds. A stopped job waits a
+//!   moment (`LAST_WORD`, between pumps) for the word on a file that is being replaced as it is stopped. Such a replace
+//!   can outlive its job, and even its library: the next one waits for it (`Gate`), so no two are ever made at once.
+//!   Work that was given up while the new file is being written beside the original stops at the next piece of it and
+//!   takes that file away; an app that quits gives it a moment for that (`Session::embedded_files_done`).
+//! - **The app's own file operations go first**: before files are renamed, moved, moved back by an undo or sent to the
+//!   trash, the photo in hand is given up in the same way, and looked at again afterwards; a file already being replaced
+//!   is waited for, and the operation is refused when that takes too long (`Session::settle_embedded_write`). A folder
+//!   takes everything in it along, so before one is moved the new file beside an original has to be gone as well
+//!   (`Session::settle_embedded_folders`). While
+//!   files go to the trash on a worker, no write is begun. Whatever moves a file behind the app's back is noticed right
+//!   before the new one takes its place: the name has to lead to the very file that was compared.
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lcc_catalog::embedded_state::{
@@ -61,7 +89,7 @@ use lcc_catalog::embedded_state::{
 };
 use lcc_catalog::{
     AlbumId, Catalog, CopyrightStatus, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState,
-    Filter, Flag, Op, Photo, PhotoId, Sort,
+    Filter, Flag, LabelNames, Op, Photo, PhotoId, Sort,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +97,48 @@ use serde_json::{Value, json};
 use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::{bad, bool_opt, names_photos, only_keys, str_opt};
 use crate::{Result, Session};
+
+pub mod reasons;
+
+/// Where the app runs, as far as the files of its photos go ([`Session::host`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    Desktop,
+    Web,
+    Android,
+}
+
+impl Default for Host {
+    /// What this build is for.
+    fn default() -> Self {
+        if cfg!(target_arch = "wasm32") {
+            Host::Web
+        } else if cfg!(target_os = "android") {
+            Host::Android
+        } else {
+            Host::Desktop
+        }
+    }
+}
+
+impl Host {
+    /// Whether image files can be read and written; an error says why not.
+    pub fn has_files(self) -> std::result::Result<(), &'static str> {
+        match self {
+            Host::Desktop | Host::Android => Ok(()),
+            Host::Web => Err("needs the desktop app"),
+        }
+    }
+
+    /// Whether what waits can be written when the app quits (`writeOnClose`); an error says why not.
+    pub fn writes_when_quitting(self) -> std::result::Result<(), &'static str> {
+        match self {
+            Host::Desktop => Ok(()),
+            Host::Web => self.has_files(),
+            Host::Android => Err("Android can end the app without asking: use Write Pending Metadata Now"),
+        }
+    }
+}
 
 /// Which metadata categories are compared with and written into image files, and whether pending changes
 /// are written when quitting. Kept with the library (`prefs.json`, `embeddedSync`).
@@ -130,6 +200,16 @@ pub struct Run {
     steady: Option<u64>,
     /// What waits to be written, as last counted ([`Session::embedded_pending`]).
     waiting: Option<Waiting>,
+    /// Whose turn it is to replace a file. It stays when the library changes: a file of the last one may still be being
+    /// replaced.
+    gate: Arc<Gate>,
+}
+
+impl Run {
+    /// The library was closed or another opened: its job is dropped, without waiting for the file in hand.
+    pub(crate) fn library_changed(&mut self) {
+        *self = Run { gate: Arc::clone(&self.gate), ..Run::default() };
+    }
 }
 
 /// The photos that wait to be written, for one revision of the catalog and one choice of categories.
@@ -170,10 +250,10 @@ impl Mode {
     /// The parameters a call in this mode takes.
     fn keys(self) -> &'static [&'static str] {
         match self {
-            Mode::Check => &["ids", "id", "scope", "folder", "album", "background"],
-            Mode::ToCatalog | Mode::ToFile => &["ids", "id", "scope", "folder", "album", "background", "confirm", "overwrite"],
-            Mode::Newer => &["ids", "id", "scope", "folder", "album", "background", "confirm", "conflicts"],
-            Mode::Pending => &["background", "confirm"],
+            Mode::Check => &["ids", "id", "scope", "folder", "album", "background", "groups"],
+            Mode::ToCatalog | Mode::ToFile => &["ids", "id", "scope", "folder", "album", "background", "groups", "confirm", "overwrite"],
+            Mode::Newer => &["ids", "id", "scope", "folder", "album", "background", "groups", "confirm", "conflicts"],
+            Mode::Pending => &["background", "groups", "confirm"],
         }
     }
 
@@ -348,7 +428,7 @@ impl<R: Read> Read for Noting<R> {
 /// something changes (a link, a file that is no JPEG), or may be gone the next time (a file that is offline, a failed
 /// read).
 pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedProblem, String, bool)> {
-    let missing = || (EmbeddedProblem::Missing, "the file is missing or offline".to_string(), false);
+    let missing = || (EmbeddedProblem::Missing, reasons::MISSING.to_string(), false);
     match lcc_catalog::safe_file::open_regular(Path::new(path), std::fs::OpenOptions::new().read(true)) {
         Ok(Some(file)) => {
             // (the header is walked a few bytes at a time)
@@ -356,14 +436,12 @@ pub(crate) fn read_head(path: &str) -> std::result::Result<Vec<u8>, (EmbeddedPro
             let head = jpeg_head(&mut reader, HEAD_SPAN, HEAD_STEPS);
             head.ok_or_else(|| match reader.failed {
                 Some(why) => (EmbeddedProblem::Unreadable, why, false),
-                None => (EmbeddedProblem::Unreadable, "its JPEG header can't be read".to_string(), true),
+                None => (EmbeddedProblem::Unreadable, reasons::NO_HEADER.to_string(), true),
             })
         }
         Ok(None) => Err(missing()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            Err((EmbeddedProblem::Linked, "it is a link or not a regular file, and links are not followed".to_string(), true))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err((EmbeddedProblem::Linked, reasons::LINK_NOT_FOLLOWED.to_string(), true)),
         Err(e) => Err((EmbeddedProblem::Unreadable, e.to_string(), false)),
     }
 }
@@ -383,10 +461,10 @@ fn is_coordinate(key: &str) -> bool {
 }
 
 /// The file's side from `bytes` (a header or the whole file), as an import would read it.
-pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::Result<FileSide, (EmbeddedProblem, String)> {
+pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::result::Result<FileSide, (EmbeddedProblem, String)> {
     let e = lcc_meta::embedded(bytes);
     if e.xmp_extended.is_some() || e.xmp.as_deref().is_some_and(|x| x.contains("HasExtendedXMP")) {
-        return Err((EmbeddedProblem::ExtendedXmp, "its XMP continues in an extended packet, which is not supported".to_string()));
+        return Err((EmbeddedProblem::ExtendedXmp, reasons::EXTENDED_XMP.to_string()));
     }
     // effective values: Exif, IPTC filling what it leaves out, XMP over both
     let m = lcc_meta::extract(bytes);
@@ -394,7 +472,7 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
     let (sc, regions_unreadable, regions_partial, stars_unstated, packet_places) = match e.xmp.as_deref() {
         Some(x) => {
             // (what `parse_sidecar` does, with the packet at hand for the regions)
-            let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("its XMP packet can't be read: {why}")))?;
+            let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("{} {why}", reasons::PACKET_UNREADABLE)))?;
             let sc = crate::sidecar::sidecar_from_xmp(&packet, crate::crs::Target::for_photo(p));
             let unreadable = sc.regions.is_none() && packet.values.contains_key("mwg-rs:Regions");
             let listed = packet
@@ -419,13 +497,8 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
     };
     // a name the catalog's label set does not know reads as no label: never a mismatch, never removed. The text the
     // photo's baseline recorded stays a label when the set renames it since: the file did not change, the catalog did
-    let label = m
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| cat.label_from_name(name).is_some() || is_baseline_label(p, name))
-        .unwrap_or_default()
-        .to_string();
+    let label =
+        m.label.as_deref().map(str::trim).filter(|name| labels.label(name).is_some() || is_baseline_label(p, name)).unwrap_or_default().to_string();
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let snapshot = EmbeddedSnapshot {
         rating: sc.rating.unwrap_or(exif.0),
@@ -447,7 +520,7 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, cat: &Catalog) -> std::result::
 /// The ops that give photo `p` the file's values of the categories in `read`, the photo as they leave it, and the
 /// categories the catalog can't take over, whose values stay as they are. Only what differs gets an op. `enabled` are
 /// the categories that are compared at all, `path` is the photo's file.
-pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, cat: &Catalog, path: &str) -> (Vec<Op>, Photo, u16) {
+pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, labels: &LabelNames, path: &str) -> (Vec<Op>, Photo, u16) {
     let mut q = p.clone();
     let mut held = 0u16;
     // (a text of blanks alone is compared as none, and stored as none)
@@ -467,7 +540,7 @@ pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, c
         // (the text as written: the snapshot reads a name the label set does not know as no label)
         match file.meta.label.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
             None => q.label = None,
-            Some(name) => match cat.label_from_name(name) {
+            Some(name) => match labels.label(name) {
                 Some(label) => q.label = Some(label),
                 None => held |= bit(LABEL),
             },
@@ -590,7 +663,7 @@ impl Refusal {
     }
 
     fn missing() -> Refusal {
-        Refusal { problem: Some(EmbeddedProblem::Missing), why: "the file is missing or offline".to_string(), standing: false }
+        Refusal { problem: Some(EmbeddedProblem::Missing), why: reasons::MISSING.to_string(), standing: false }
     }
 
     /// Why no new bytes could be made for the file.
@@ -609,20 +682,8 @@ impl Refusal {
     }
 }
 
-/// Whether the file has more than one name on disk: replacing it under one would part it from the others.
-#[cfg(unix)]
-fn linked(m: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    m.nlink() > 1
-}
-
-/// Hard links can't be told here (the count needs a call the standard library does not make).
-#[cfg(not(unix))]
-fn linked(_: &std::fs::Metadata) -> bool {
-    false
-}
-
-/// Refuses a file that must not be replaced, by its directory entry alone.
+/// Refuses a file that must not be replaced: a link, one with other names on disk, and one the user may not write (the
+/// replace itself asks for no more than a folder that can be written). The file is not read, and not changed.
 fn replaceable(path: &Path) -> std::result::Result<(), Refusal> {
     let m = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -630,29 +691,36 @@ fn replaceable(path: &Path) -> std::result::Result<(), Refusal> {
         Err(e) => return Err(Refusal::passing(e.to_string())),
     };
     if m.file_type().is_symlink() || !m.is_file() {
-        return Err(Refusal::standing(EmbeddedProblem::Linked, "it is a link or not a regular file"));
+        return Err(Refusal::standing(EmbeddedProblem::Linked, reasons::LINK));
     }
-    if linked(&m) {
-        return Err(Refusal::standing(
-            EmbeddedProblem::Linked,
-            "the file has another name on disk (a hard link), which a rewrite would part it from",
-        ));
+    if lcc_catalog::safe_file::link_count(path).map_err(|e| Refusal::passing(e.to_string()))? > 1 {
+        return Err(Refusal::standing(EmbeddedProblem::Linked, reasons::HARD_LINK));
     }
     if m.permissions().readonly() {
-        return Err(Refusal::standing(EmbeddedProblem::ReadOnly, "the file is read-only"));
+        return Err(Refusal::standing(EmbeddedProblem::ReadOnly, reasons::READ_ONLY));
     }
-    Ok(())
+    // (opened and closed again: nothing is cut off or written, and its times stay)
+    match lcc_catalog::safe_file::open_existing(path, std::fs::OpenOptions::new().write(true)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(match e.kind() {
+            std::io::ErrorKind::NotFound => Refusal::missing(),
+            std::io::ErrorKind::PermissionDenied => Refusal::standing(EmbeddedProblem::ReadOnly, reasons::NOT_PERMITTED),
+            std::io::ErrorKind::ReadOnlyFilesystem => Refusal::standing(EmbeddedProblem::ReadOnly, reasons::READ_ONLY_VOLUME),
+            std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, reasons::LINK),
+            _ => Refusal::passing(e.to_string()),
+        }),
+    }
 }
 
 /// A packet that states photo `p`'s values of the categories in `wanted` (and the stars when `stars`), where it has
 /// any, and nothing else: no program name, no develop settings.
-fn fresh_packet(p: &Photo, cat: &Catalog, wanted: u16, stars: bool) -> String {
+fn fresh_packet(p: &Photo, labels: &LabelNames, wanted: u16, stars: bool) -> String {
     let text = |c: usize, value: &str| (has(wanted, c) && !value.trim().is_empty()).then(|| value.to_string());
     let keywords = if has(wanted, KEYWORDS) { lcc_catalog::keywords::to_file(&p.meta.keywords) } else { Default::default() };
     let meta = lcc_meta::Metadata {
         // (no stars are stated as such: Exif may state some)
         rating: (has(wanted, RATING) || stars).then(|| crate::sidecar::file_rating(p.rating)),
-        label: p.label.filter(|_| has(wanted, LABEL)).map(|label| cat.label_name(label)),
+        label: p.label.filter(|_| has(wanted, LABEL)).map(|label| labels.name(label)),
         title: text(TITLE, &p.meta.title),
         caption: text(CAPTION, &p.meta.caption),
         artist: text(CREATOR, &p.meta.creator),
@@ -715,7 +783,7 @@ struct Prepared {
 fn prepare(
     bytes: &[u8],
     p: &Photo,
-    cat: &Catalog,
+    labels: &LabelNames,
     look: &Look,
     wanted: u16,
     enabled: u16,
@@ -737,18 +805,18 @@ fn prepare(
             // (an altitude says nothing without its place)
             owned.extend(["exif:GPSAltitude", "exif:GPSAltitudeRef"]);
         }
-        let fresh = fresh_packet(p, cat, wrote, stars);
+        let fresh = fresh_packet(p, labels, wrote, stars);
         let merged = lcc_meta::merge_original_jpeg_xmp(bytes, &fresh, lcc_meta::MergeRules { owned: &owned, owned_if_present: &[] })
             .map_err(Refusal::unmergeable)?;
         // what the next check will read
         let after = jpeg_head(&mut merged.as_slice(), HEAD_SPAN, HEAD_STEPS)
-            .ok_or_else(|| (EmbeddedProblem::Unreadable, "its new JPEG header would not be readable".to_string()))
-            .and_then(|head| file_side(&head, p, cat))
+            .ok_or_else(|| (EmbeddedProblem::Unreadable, reasons::NEW_HEADER.to_string()))
+            .and_then(|head| file_side(&head, p, labels))
             .map_err(|(problem, why)| Refusal::standing(problem, why))?;
         let which = |differs: &dyn Fn(usize) -> bool| (0..EMBEDDED_CATEGORIES.len()).filter(|c| differs(*c)).fold(0u16, |mask, c| mask | bit(c));
         let moved = which(&|c| !has(wrote, c) && !look.file.snapshot.same(&after.snapshot, c));
         if moved != 0 {
-            let why = format!("writing it would also change what the file says of: {}", names(moved).join(", "));
+            let why = format!("{} {}", reasons::ALSO_CHANGES, names(moved).join(", "));
             return Err(Refusal::standing(EmbeddedProblem::Held, why));
         }
         let unsaid = which(&|c| has(wrote, c) && !look.catalog.same(&after.snapshot, c));
@@ -762,41 +830,247 @@ fn prepare(
     if wrote == 0 {
         return Ok(Prepared { wrote, held, new: None });
     }
-    Err(Refusal::standing(EmbeddedProblem::Held, "the new file would not read back as the catalog has it"))
+    Err(Refusal::standing(EmbeddedProblem::Held, reasons::NOT_READ_BACK))
 }
 
-// Tests: something done to the file on this thread right before it is replaced (another program's edit).
+// Tests: something done to the file right before it is replaced, by the thread that replaces it (another program's edit).
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_REPLACE: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Writes photo `p`'s values of the categories in `wanted` into the original at `path`, or says why it was left as it
-/// was. The file is read whole, must still have the header `look` was read from, and is replaced (through a temporary
-/// file beside it, read back) only while it is byte for byte what the new bytes were made from.
-fn write_original(
-    path: &str,
-    p: &Photo,
-    cat: &Catalog,
-    look: &Look,
-    wanted: u16,
-    enabled: u16,
-    overwrite: bool,
-    task: Option<&TaskGuard>,
-) -> std::result::Result<Prepared, Refusal> {
-    let original = Path::new(path);
+/// Most time a call that waits for its files, or that moves files, gives a replace that was begun to end ([`Gate`]).
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+
+/// What goes on beside the originals.
+#[derive(Default)]
+struct Busy {
+    /// A file is being replaced.
+    replacing: bool,
+    /// New files that are beside their originals, or about to be: work that was given up can still have one.
+    staged: usize,
+}
+
+/// Whose turn it is to replace an image file: one at a time, whichever job or library it is for. Whoever waits for a
+/// turn is on a [`Worker`]'s thread.
+#[derive(Default)]
+struct Gate {
+    busy: Mutex<Busy>,
+    changed: Condvar,
+    /// Tests: the [`Stage`] at which work on a file waits (0: none), and how much of it waits there now.
+    held: AtomicU8,
+    waiting: AtomicUsize,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, Busy> {
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits while `held` says so, at most `patience`; whether it no longer does.
+    fn wait_while(&self, patience: Duration, held: fn(&Busy) -> bool) -> bool {
+        let began = web_time::Instant::now();
+        let mut busy = self.lock();
+        while held(&busy) {
+            let left = patience.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            busy = self.changed.wait_timeout(busy, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+
+    /// Waits until no file is being replaced, at most `patience`; whether none is.
+    fn free_within(&self, patience: Duration) -> bool {
+        self.wait_while(patience, |busy| busy.replacing)
+    }
+
+    /// Waits until no new file is beside its original either, at most `patience`; whether none is.
+    fn clear_within(&self, patience: Duration) -> bool {
+        self.wait_while(patience, |busy| busy.replacing || busy.staged != 0)
+    }
+
+    /// Tests: waits while work is held at `stage` ([`Session::hold_embedded_work`]).
+    fn pass(&self, stage: Stage) {
+        if self.held.load(Ordering::Relaxed) != stage as u8 {
+            return;
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        while self.held.load(Ordering::Relaxed) == stage as u8 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// For tests: where the work on a file can be held, as a drive that stopped answering would.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Before the file is read.
+    Read = 1,
+    /// Before it is replaced, and after it was compared with what was read: that can still be called off.
+    Write = 2,
+    /// While it is being replaced.
+    Replace = 3,
+    /// While the new file is written beside it, after each piece of it.
+    Copy = 4,
+}
+
+/// Leave to replace one photo's file, taken back when nobody waits for it any more, or files are about to move. (Both
+/// flags change under the gate's lock only.)
+struct Permit {
+    gate: Arc<Gate>,
+    withdrawn: AtomicBool,
+    begun: AtomicBool,
+}
+
+/// What [`Permit::turn`] says.
+enum Turn {
+    /// Now, until [`Staged`] is dropped.
+    Now,
+    /// Another file was being replaced, which can have taken any time: look at this one again, and ask again.
+    Again,
+    /// Not any more.
+    Never,
+}
+
+impl Permit {
+    fn new(gate: &Arc<Gate>) -> Permit {
+        Permit { gate: Arc::clone(gate), withdrawn: AtomicBool::new(false), begun: AtomicBool::new(false) }
+    }
+
+    /// Asks to write a new file beside the original, which counts until what is returned is dropped. `None` when the leave
+    /// was taken back: whoever did that need not wait for a file that was not begun.
+    fn stage(&self) -> Option<Staged<'_>> {
+        let mut busy = self.gate.lock();
+        if self.is_withdrawn() {
+            return None;
+        }
+        busy.staged = busy.staged.saturating_add(1);
+        Some(Staged(self))
+    }
+
+    /// Asks to replace the file now.
+    fn turn(&self) -> Turn {
+        let mut busy = self.gate.lock();
+        let mut waited = false;
+        loop {
+            if self.withdrawn.load(Ordering::Relaxed) {
+                return Turn::Never;
+            }
+            if !busy.replacing {
+                break;
+            }
+            waited = true;
+            busy = self.gate.changed.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        if waited {
+            return Turn::Again;
+        }
+        busy.replacing = true;
+        self.begun.store(true, Ordering::Relaxed);
+        Turn::Now
+    }
+
+    /// Takes the leave back. `false` when the file is already being replaced, or has been.
+    fn withdraw(&self) -> bool {
+        let _busy = self.gate.lock();
+        if self.begun.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.withdrawn.store(true, Ordering::Relaxed);
+        self.gate.changed.notify_all();
+        true
+    }
+
+    fn is_withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Relaxed)
+    }
+}
+
+/// The new file is written until the permit is withdrawn.
+impl lcc_catalog::safe_file::WriteProgress for Permit {
+    fn wrote(&self, _: usize) {
+        self.gate.pass(Stage::Copy);
+    }
+
+    fn read_back(&self, _: usize) {}
+
+    fn flushing(&self, flush: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        flush()
+    }
+
+    fn stopped(&self) -> bool {
+        self.is_withdrawn()
+    }
+}
+
+/// A new file beside its original. Dropped when it is gone or has taken the original's place, however that went, which
+/// also ends the turn the permit was given, if it was.
+struct Staged<'a>(&'a Permit);
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.gate.lock();
+        busy.staged = busy.staged.saturating_sub(1);
+        if self.0.begun.load(Ordering::Relaxed) {
+            busy.replacing = false;
+        }
+        self.0.gate.changed.notify_all();
+    }
+}
+
+/// What a write made of a file, or without `confirm` would make of it.
+#[derive(Default)]
+struct Made {
+    /// The categories the new file states as the catalog has them.
+    wrote: u16,
+    /// The categories asked for that can't be written.
+    held: u16,
+    /// What the new file says (none when nothing changes).
+    after: Option<Box<EmbeddedSnapshot>>,
+    /// The file now on disk, when it was replaced.
+    file: Option<NewFile>,
+}
+
+/// A file that took the place of an original.
+struct NewFile {
+    size: u64,
+    /// Its content hash.
+    hash: String,
+    /// The content hash of the file it was made from: the same picture.
+    was: String,
+    /// The SHA-1 the photo is to be known by, when the file was replaced before it was hashed ([`first_sha1`]).
+    sha1: Option<String>,
+}
+
+/// The SHA-1 of photo `p`'s original, whose `bytes` (with the content hash `hash`) were replaced, when the catalog has
+/// none yet: other devices and servers know the photo by it, and nobody could work it out afterwards. `None` for bytes
+/// that are not the file the catalog describes.
+fn first_sha1(p: &Photo, bytes: &[u8], hash: &str) -> Option<String> {
+    let described = p.content_hash.as_deref().is_none_or(|h| crate::sync::base_hash(h) == hash);
+    (described && crate::cmd::convert::takes_sha1(p)).then(|| lcc_hash::sha1_bytes(bytes).to_hex())
+}
+
+/// Writes the photo's values of the categories in `wanted` into its original, or says why it was left as it was. The file
+/// is read whole, must still have the header `look` was read from, and is replaced (through a temporary file beside it,
+/// read back) only while it is byte for byte what the new bytes were made from, and only while the work's permit stands.
+fn write_original(work: &Work, look: &Look, wanted: u16) -> std::result::Result<Made, Refusal> {
+    let original = Path::new(&work.path);
     replaceable(original)?;
     let bytes = lcc_catalog::safe_file::read_no_follow_max(original, MAX_JPEG).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Refusal::missing(),
-        std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, "the file is too large to be rewritten"),
-        std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, "it is a link or not a regular file"),
+        std::io::ErrorKind::InvalidData => Refusal::standing(EmbeddedProblem::TooLarge, reasons::TOO_LARGE),
+        std::io::ErrorKind::InvalidInput => Refusal::standing(EmbeddedProblem::Linked, reasons::LINK),
         _ => Refusal::passing(e.to_string()),
     })?;
     if jpeg_head(&mut bytes.as_slice(), HEAD_SPAN, HEAD_STEPS).as_ref() != Some(&look.head) {
-        return Err(Refusal::passing("the file changed while it was being read: try again"));
+        return Err(Refusal::passing(reasons::FILE_CHANGED));
     }
-    let ready = prepare(&bytes, p, cat, look, wanted, enabled, overwrite)?;
-    let Some((new, _)) = &ready.new else { return Ok(ready) };
+    let Prepared { wrote, held, new } = prepare(&bytes, &work.photo, &work.labels, look, wanted, work.how.mask, work.how.overwrite)?;
+    let Some((new, after)) = new else { return Ok(Made { wrote, held, ..Default::default() }) };
     #[cfg(test)]
     BEFORE_REPLACE.with(|h| {
         if let Some(meanwhile) = h.borrow().as_ref() {
@@ -804,43 +1078,74 @@ fn write_original(
         }
     });
     let mut unchanged = |real: &Path| -> std::io::Result<bool> {
-        // (the name as the catalog has it, then the bytes it leads to)
-        let now = std::fs::symlink_metadata(original)?;
-        if now.file_type().is_symlink() || !now.is_file() || linked(&now) || now.permissions().readonly() {
-            return Ok(false);
+        loop {
+            // (the name as the catalog has it, then the bytes it leads to)
+            if replaceable(original).is_err() {
+                return Ok(false);
+            }
+            let Some(compared) = lcc_catalog::safe_file::open_same_content(real, &bytes, &*work.permit)? else { return Ok(false) };
+            work.permit.gate.pass(Stage::Write);
+            match work.permit.turn() {
+                // (it was read through one handle, which a file that is moved or deleted meanwhile does not end)
+                Turn::Now if !lcc_catalog::safe_file::is_at(&compared, real)? => return Ok(false),
+                Turn::Now => break,
+                Turn::Again => {}
+                Turn::Never => return Err(std::io::Error::other("the work was stopped")),
+            }
         }
-        lcc_catalog::safe_file::same_content_as(real, &bytes)
+        work.permit.gate.pass(Stage::Replace);
+        Ok(true)
     };
-    // a stop asked for from here on waits for the next photo
-    if let Some(task) = task {
-        task.set_cancellable(false);
+    // (nobody hears of the error)
+    let Some(staged) = work.permit.stage() else { return Err(Refusal::passing("the work was stopped")) };
+    let replaced = lcc_catalog::safe_file::replace_verified_same_owner_if(original, &new, &*work.permit, &mut unchanged);
+    drop(staged);
+    match replaced {
+        Ok(true) => {
+            let hash = |of: &[u8]| lcc_preview::hash_bytes(of).to_string();
+            let was = hash(&bytes);
+            let sha1 = first_sha1(&work.photo, &bytes, &was);
+            let file = Some(NewFile { size: new.len() as u64, hash: hash(&new), was, sha1 });
+            Ok(Made { wrote, held, after: Some(Box::new(after.snapshot)), file })
+        }
+        Ok(false) => Err(Refusal::standing(EmbeddedProblem::ReadOnly, reasons::OTHER_OWNER)),
+        Err(e) => Err(Refusal::passing(e.to_string())),
     }
-    let replaced = lcc_catalog::safe_file::replace_verified_if(original, new, &mut unchanged);
-    if let Some(task) = task {
-        task.set_cancellable(true);
-    }
-    replaced.map_err(|e| Refusal::passing(e.to_string()))?;
-    Ok(ready)
 }
 
-/// The ops that make the catalog describe the file photo `id` has now that `bytes` are in it (its size and content
+/// The ops that make the catalog describe the `file` photo `id` has now that it was rewritten (its size and content
 /// hash, as [`crate::dng_update`] records them after a rewrite), for the photo and its virtual copies, appended to
-/// `ops`; returns those photos. The `:dup` mark of a duplicate imported on purpose is kept, and so is the SHA-1.
-fn describe_rewritten(cat: &Catalog, id: PhotoId, bytes: &[u8], ops: &mut Vec<Op>) -> Vec<PhotoId> {
+/// `ops`; returns those photos. The `:dup` mark of a duplicate imported on purpose is kept, and so is the SHA-1. A photo
+/// without a content hash gets none: its original is still to be read for the first time.
+///
+/// What the file was before goes along ([`lcc_catalog::Rewritten`]), from the first write on: the picture is the same, so
+/// what was made from it stays the photo's (smart preview, thumbnails, embeddings), and an import knows a copy of the
+/// original for this photo. Not when the replaced file was not the one the catalog describes: what the catalog has was
+/// then made from another file, which could be another picture.
+fn describe_rewritten(cat: &Catalog, id: PhotoId, file: &NewFile, ops: &mut Vec<Op>) -> Vec<PhotoId> {
     let Some(ph) = cat.photo(id) else { return Vec::new() };
-    let hash = lcc_preview::hash_bytes(bytes).to_string();
     let mut family = Vec::new();
     for p in std::iter::once(id).chain(cat.copies_of(id)).filter_map(|id| cat.photo(id)) {
         if !crate::cmd::convert::shares_reload_source(p, ph) {
             continue;
         }
-        let mark = p.content_hash.as_deref().map_or("", |h| h.get(crate::sync::base_hash(h).len()..).unwrap_or_default());
+        let base = p.content_hash.as_deref().map(crate::sync::base_hash);
+        if base.is_none_or(|base| base == file.was) {
+            // (already one the app wrote: the original is the one before that)
+            let earlier = p.rewritten.as_deref().filter(|r| r.to == file.was && !r.from.is_empty());
+            let from = earlier.map_or(&file.was, |r| &r.from).clone();
+            let rewritten = lcc_catalog::Rewritten { from, to: file.hash.clone() };
+            ops.push(Op::SetRewritten { id: p.id, rewritten: Some(Box::new(rewritten)) });
+        }
         ops.push(Op::SetContent {
             id: p.id,
             width: p.width,
             height: p.height,
-            file_size: bytes.len() as u64,
-            content_hash: Some(format!("{hash}{mark}")),
+            file_size: file.size,
+            content_hash: p.content_hash.as_deref().map(|h| {
+                let mark = h.get(crate::sync::base_hash(h).len()..).unwrap_or_default();
+                format!("{}{mark}", file.hash)
+            }),
             preview_only: p.preview_only.clone(),
             preview_checked: p.preview_checked.clone(),
         });
@@ -873,7 +1178,8 @@ pub(crate) fn targets(s: &mut Session, command: &str, p: &Value) -> Result<Vec<P
     match str_opt(p, "scope", command)?.unwrap_or("selection") {
         "selection" => Ok(s.selected()),
         "view" => Ok(s.visible_cloned()),
-        "all" => Ok(s.catalog.photos().map(|photo| photo.id).collect()),
+        // (what All Photos shows: a deleted or browsed photo is only named by the other ways)
+        "all" => Ok(s.catalog.photos().filter(|photo| photo.in_library()).map(|photo| photo.id).collect()),
         other => Err(bad(command, format!("unknown scope `{other}` (selection|view|all)"))),
     }
 }
@@ -944,8 +1250,8 @@ struct Decision {
     write: u16,
     /// The categories that go from the file into the catalog (never both).
     read: u16,
-    /// The categories the catalog changed that stay out of the file, because it states a value there that the app
-    /// can't read.
+    /// The categories the catalog changed, or was to win, that stay out of the file, because it states a value there
+    /// that the app can't read.
     held: u16,
     /// Why neither, where the photo's state says more than the categories left do.
     why: Option<&'static str>,
@@ -959,16 +1265,12 @@ struct Reading {
     ops: Vec<Op>,
 }
 
-/// Why a flush leaves a change that waited: the photo had no baseline its file still agrees with.
-const OTHERWISE: &str = "the file says something else, and there is no baseline to say which side is newer: read or write the photo";
-
 /// The undo step of a read.
 const READ_LABEL: &str = "Read Metadata from Image Files";
 
-/// A run over the image files of some photos: planned without touching the disk, advanced one photo per
-/// [`EmbeddedJob::step`], ended by [`EmbeddedJob::finish`]. Dropping it ends its row in the activity stack.
-pub struct EmbeddedJob {
-    command: &'static str,
+/// What a call asks for, the same for each of its photos.
+#[derive(Clone, Copy)]
+struct How {
     mode: Mode,
     /// Do it; without it, only say what would be done.
     confirm: bool,
@@ -978,214 +1280,12 @@ pub struct EmbeddedJob {
     conflicts: Conflicts,
     /// The enabled categories when the job was planned.
     mask: u16,
-    /// The photos whose file is read, each with the file it had when the job was planned.
-    items: Vec<(PhotoId, String)>,
-    /// Every photo the call named that is there, the unsupported ones included.
-    ids: Vec<PhotoId>,
-    next: usize,
-    /// The row in the activity stack (none when no file is read).
-    task: Option<TaskGuard>,
-    cancelled: bool,
-    /// What came of each photo, the first [`MAX_ROWS`] of them.
-    rows: Vec<Value>,
-    truncated: bool,
-    /// Photos per state, in [`STATES`] order.
-    counts: [usize; 8],
-    /// What a read gathered, committed when the job ends.
-    reads: Vec<Reading>,
-    /// Photos that differ from their file.
-    differing: usize,
-    /// Photos that get something from their file.
-    to_read: usize,
-    /// Photos whose file gets something from the catalog.
-    to_write: usize,
-    /// Photos that go on differing from their file in something.
-    left: usize,
-    /// Photos with something that one side can't take over from the other.
-    held: usize,
-    /// Photos whose file was replaced.
-    written: usize,
-    /// Photos of a write or a sync that needed nothing, or got nothing, on either side.
-    unchanged: usize,
-    /// Photos whose file could not be read or written, or that were changed while the job ran.
-    failed: usize,
 }
 
-impl EmbeddedJob {
-    /// Resolve the targets and open the activity row. No file is touched.
-    pub fn plan(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Result<EmbeddedJob> {
-        only_keys(p, command, mode.keys())?;
-        let confirm = bool_opt(p, "confirm", command)?.unwrap_or(false);
-        let overwrite = bool_opt(p, "overwrite", command)?.unwrap_or(false);
-        let conflicts = Conflicts::parse(command, str_opt(p, "conflicts", command)?)?;
-        if cfg!(target_arch = "wasm32") {
-            return Err(bad(command, "image files are read and written by the desktop app only"));
-        }
-        // a sidecar write still queued belongs to the catalog as it was before this
-        s.settle_sidecar_writes()?;
-        let mask = s.embedded.mask();
-        let named: Vec<PhotoId> = if mode == Mode::Pending {
-            s.catalog.photos().filter(|photo| s.catalog.embedded_pending(photo, mask)).map(|photo| photo.id).collect()
-        } else {
-            targets(s, command, p)?
-        };
-        let mut job = EmbeddedJob {
-            command,
-            mode,
-            confirm,
-            overwrite,
-            conflicts,
-            mask,
-            items: Vec::new(),
-            ids: Vec::new(),
-            next: 0,
-            task: None,
-            cancelled: false,
-            rows: Vec::new(),
-            truncated: false,
-            counts: [0; 8],
-            reads: Vec::new(),
-            differing: 0,
-            to_read: 0,
-            to_write: 0,
-            left: 0,
-            held: 0,
-            written: 0,
-            unchanged: 0,
-            failed: 0,
-        };
-        let mut seen = std::collections::HashSet::new();
-        for id in named {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(photo) = s.catalog.photo(id) else { continue };
-            job.ids.push(id);
-            match (photo.embedded_unsupported(), crate::sidecar::file_path(photo)) {
-                (None, Some(path)) => job.items.push((id, path.to_string())),
-                (why, _) => {
-                    count(&mut job.counts, EmbeddedState::Unsupported);
-                    job.row(json!({"id": id.0, "state": EmbeddedState::Unsupported.key(), "why": why.unwrap_or("notAFile")}));
-                }
-            }
-        }
-        if !job.items.is_empty() {
-            let (kind, label) = mode.activity();
-            let task = s.activity.start(kind, label, Cancel::Yes);
-            task.progress(0, job.items.len() as u64);
-            job.task = Some(task);
-        }
-        Ok(job)
-    }
-
-    /// The photos the call named (those that are there), the unsupported ones included.
-    pub fn total(&self) -> usize {
-        self.ids.len()
-    }
-
-    /// The photos done so far: the unsupported ones (done when the job was planned) and the files read.
-    pub fn done(&self) -> usize {
-        self.ids.len().saturating_sub(self.items.len()).saturating_add(self.next)
-    }
-
-    /// One photo. `false` once all are done or the row was stopped (checked before each photo, so the one in hand
-    /// always finishes).
-    pub fn step(&mut self, s: &mut Session) -> bool {
-        if self.cancelled {
-            return false;
-        }
-        if self.task.as_ref().is_some_and(|t| t.is_cancelled()) {
-            self.cancelled = true;
-            return false;
-        }
-        let Some((id, path)) = self.items.get(self.next).cloned() else { return false };
-        if let (Some(task), Some(name)) = (&self.task, Path::new(&path).file_name()) {
-            task.detail(&name.to_string_lossy());
-        }
-        self.one(s, id, &path);
-        self.next = self.next.saturating_add(1);
-        if let Some(task) = &self.task {
-            task.progress(self.next as u64, self.items.len() as u64);
-        }
-        self.next < self.items.len()
-    }
-
-    /// Reads the file of photo `id`, records how it stands, and does what the job is for.
-    fn one(&mut self, s: &mut Session, id: PhotoId, path: &str) {
-        // a photo deleted, moved, relinked or turned into something else between two pumps is not read under another file's name
-        let planned = s.catalog.photo(id).filter(|p| p.embedded_unsupported().is_none() && crate::sidecar::file_path(p) == Some(path)).cloned();
-        let Some(p) = planned else {
-            self.failed = self.failed.saturating_add(1);
-            self.row(json!({"id": id.0, "error": "the photo was moved or changed since this was planned"}));
-            return;
-        };
-        let catalog = s.catalog.embedded_snapshot(&p);
-        let prints = catalog.prints();
-        let read = read_head(path).and_then(|head| match file_side(&head, &p, &s.catalog) {
-            Ok(file) => Ok((head, file)),
-            Err((problem, why)) => Err((problem, why, true)),
-        });
-        let (head, file) = match read {
-            Ok(read) => read,
-            Err((problem, why, standing)) => {
-                // (what a link leads to is not compared, so for a check it is a file that can't be read)
-                let problem = if problem == EmbeddedProblem::Linked && !self.mode.writes() { EmbeddedProblem::Unreadable } else { problem };
-                // the baseline stays: the file may be back, or readable, the next time
-                let mut stamp = EmbeddedStamp::failed(p.embedded.as_ref(), problem);
-                if standing && self.confirm && self.mode.writes() {
-                    stamp.refused = embedded_fold(&prints, self.mask);
-                }
-                let state = stamp.state(&prints, self.mask);
-                record(s, &p, stamp);
-                count(&mut self.counts, state);
-                self.failed = self.failed.saturating_add(1);
-                let mut row = json!({"id": id.0, "state": state.key(), "why": why});
-                if self.mode.writes() {
-                    row["problem"] = json!(problem.key());
-                }
-                self.row(row);
-                return;
-            }
-        };
-        let stamp = EmbeddedStamp::observed(p.embedded.as_ref(), &catalog, &file.snapshot);
-        let state = stamp.state(&prints, self.mask);
-        record(s, &p, stamp.clone());
-        count(&mut self.counts, state);
-        let differing = prints
-            .iter()
-            .enumerate()
-            .filter(|(c, now)| has(self.mask, *c) && !catalog.same(&file.snapshot, *c) && stamp.category(*c, **now) != EmbeddedCategoryState::Same)
-            .fold(0u16, |mask, (c, _)| mask | bit(c));
-        if differing != 0 {
-            self.differing = self.differing.saturating_add(1);
-        }
-        let look = Look { catalog, prints, head, file, stamp, state, differing };
-        let Decision { write, read, held, why } = self.decide(&look);
-        match self.mode {
-            Mode::Check => self.row(json!({"id": id.0, "state": state.key(), "changed": names(differing)})),
-            Mode::ToCatalog => self.read_into_catalog(s, &p, path, &look, read),
-            Mode::ToFile | Mode::Newer | Mode::Pending if (write | held) != 0 => self.write_into_file(s, &p, path, &look, write, held),
-            Mode::ToFile | Mode::Newer | Mode::Pending if read != 0 => self.read_into_catalog(s, &p, path, &look, read),
-            Mode::ToFile | Mode::Newer | Mode::Pending => {
-                self.unchanged = self.unchanged.saturating_add(1);
-                if differing != 0 {
-                    self.left = self.left.saturating_add(1);
-                }
-                let mut row = json!({"id": id.0, "state": state.key(), "action": "none", "changed": [], "left": names(differing)});
-                if let Some(why) = why {
-                    row["why"] = json!(why);
-                }
-                let mut stamp = look.stamp.clone();
-                if self.give_up(&mut stamp, &look.prints) {
-                    row["problem"] = json!(EmbeddedProblem::Held.key());
-                    row["why"] = json!(OTHERWISE);
-                    if let Some(now) = s.catalog.photo(id).cloned() {
-                        record(s, &now, stamp);
-                    }
-                }
-                self.row(row);
-            }
-        }
+impl How {
+    /// Whether files are replaced.
+    fn replaces(&self) -> bool {
+        self.confirm && self.mode.writes()
     }
 
     /// Takes a photo whose file a flush has read off what waits to be written, when it still would: what is left of it
@@ -1203,8 +1303,10 @@ impl EmbeddedJob {
     /// Which way each differing category of a photo goes, if any.
     fn decide(&self, look: &Look) -> Decision {
         use EmbeddedCategoryState as St;
-        // whether this call puts category `c`, standing as `st`, into the file; a change of the catalog's alone is not put
-        // over a value in `unread`
+        // whether a conflict is given to the catalog
+        let wins = self.mode == Mode::Newer && look.state == EmbeddedState::Conflict && self.conflicts == Conflicts::Catalog;
+        // whether this call puts category `c`, standing as `st`, into the file; nothing but `overwrite` puts one over a
+        // value in `unread`
         let goes = |c: usize, st: St, unread: u16| {
             let newer = st == St::CatalogNewer && !has(unread, c);
             // nothing is lost by filling in what the file says nothing of
@@ -1213,7 +1315,7 @@ impl EmbeddedJob {
                 (Mode::ToFile, _) => self.overwrite || newer || unsaid,
                 (Mode::Pending, EmbeddedState::Conflict) => false,
                 (Mode::Pending, _) => newer || unsaid,
-                (Mode::Newer, EmbeddedState::Conflict) if self.conflicts == Conflicts::Catalog => newer || matches!(st, St::FileNewer | St::Conflict),
+                (Mode::Newer, EmbeddedState::Conflict) if wins => newer || (matches!(st, St::FileNewer | St::Conflict) && !has(unread, c)),
                 (Mode::Newer, EmbeddedState::CatalogNewer) => newer,
                 _ => false,
             }
@@ -1224,7 +1326,7 @@ impl EmbeddedJob {
         let unread = look.file.unread() & if flag_goes { !bit(RATING) } else { u16::MAX };
         let write = || {
             let write = look.choose(|c, st| goes(c, st, unread));
-            let unwritable = look.choose(|c, st| st == St::CatalogNewer && has(unread, c));
+            let unwritable = look.choose(|c, st| has(unread, c) && (st == St::CatalogNewer || (wins && matches!(st, St::FileNewer | St::Conflict))));
             Decision { write, held: unwritable & !write, ..Default::default() }
         };
         let read = |read: u16| Decision { read, ..Default::default() };
@@ -1235,45 +1337,539 @@ impl EmbeddedJob {
             (Mode::ToCatalog, _) => {
                 read(look.choose(|c, st| self.overwrite || st == St::FileNewer || (st == St::Unknown && look.catalog.is_empty(c))))
             }
-            (Mode::Pending, EmbeddedState::Conflict) => neither("both sides changed: read or write the photo to say which one wins"),
+            (Mode::Pending, EmbeddedState::Conflict) => neither(reasons::CONFLICT_WAITS),
             (Mode::ToFile | Mode::Pending, _) | (Mode::Newer, EmbeddedState::CatalogNewer) => write(),
             (Mode::Newer, EmbeddedState::FileNewer) => read(look.choose(|_, st| st == St::FileNewer)),
             (Mode::Newer, EmbeddedState::Conflict) => match self.conflicts {
-                Conflicts::Skip => neither("both sides changed: say which one wins"),
+                Conflicts::Skip => neither(reasons::CONFLICT),
                 Conflicts::Catalog => write(),
                 Conflicts::File => read(look.choose(|_, st| st != St::Unknown)),
             },
-            (Mode::Newer, EmbeddedState::Unknown) => neither("there is no baseline to say which side is newer: read or write it"),
+            (Mode::Newer, EmbeddedState::Unknown) => neither(reasons::NO_BASELINE),
             (Mode::Newer, EmbeddedState::InSync | EmbeddedState::Unsupported | EmbeddedState::Missing | EmbeddedState::Unreadable) => {
                 Decision::default()
             }
         }
     }
+}
 
-    /// Writes the categories in `wanted` into the file of photo `p` and records what came of it, or without `confirm`
-    /// only says what would be written, by the file's header. Those in `unwritable` are held as they are.
-    fn write_into_file(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look, wanted: u16, unwritable: u16) {
-        let made = if wanted == 0 {
-            Ok(Prepared { wrote: 0, held: 0, new: None })
-        } else if self.confirm {
-            write_original(path, p, &s.catalog, look, wanted, self.mask, self.overwrite, self.task.as_ref())
-        } else {
-            // (what follows the first scan is looked at when the file is written)
-            replaceable(Path::new(path)).and_then(|()| {
-                let short = [look.head.as_slice(), &[0xffu8, 0xd9][..]].concat();
-                prepare(&short, p, &s.catalog, look, wanted, self.mask, self.overwrite)
-            })
+/// Whether `path` is the file of photo `p`, and one that takes part.
+fn is_of(p: &Photo, path: &str) -> bool {
+    p.embedded_unsupported().is_none() && crate::sidecar::file_path(p) == Some(path)
+}
+
+/// One photo's file to look at, and to replace where the job says so, with all that takes of the catalog: it is done on
+/// whichever thread, and the catalog can move on meanwhile.
+struct Work {
+    id: PhotoId,
+    /// The photo's record as it was taken.
+    photo: Arc<Photo>,
+    path: String,
+    /// The catalog's values of the photo.
+    catalog: EmbeddedSnapshot,
+    labels: LabelNames,
+    how: How,
+    permit: Arc<Permit>,
+}
+
+/// What came of a [`Work`].
+struct Found {
+    work: Work,
+    came: Came,
+}
+
+enum Came {
+    /// The file's side could not be read: why, and whether that stands until something changes.
+    Unread {
+        problem: EmbeddedProblem,
+        why: String,
+        standing: bool,
+    },
+    Seen(Box<Seen>),
+    /// An internal error, which is logged.
+    Broken,
+}
+
+/// A file that was read, and what was done with it.
+struct Seen {
+    look: Look,
+    went: Went,
+}
+
+/// Which way a photo went.
+enum Went {
+    /// Neither, and why where the photo's state does not say it.
+    Neither(Option<&'static str>),
+    /// Into the file (without `confirm`: what would come of that). The categories in `unwritable` were not tried.
+    ToFile { made: std::result::Result<Made, Refusal>, unwritable: u16 },
+    /// Into the catalog, once the job ends: the categories in `wanted`, by `ops`, which leave the photo as `after`; those
+    /// in `held` can't be taken over.
+    ToCatalog { wanted: u16, ops: Vec<Op>, after: Box<Photo>, held: u16 },
+}
+
+impl Work {
+    /// Does it: all of a photo that touches the disk. An internal error costs this photo alone.
+    fn run(self) -> Found {
+        let came = crate::guard::catch("the work on an image file", || self.look()).unwrap_or(Came::Broken);
+        Found { work: self, came }
+    }
+
+    fn look(&self) -> Came {
+        self.permit.gate.pass(Stage::Read);
+        let (p, how) = (&*self.photo, self.how);
+        let read = read_head(&self.path).and_then(|head| match file_side(&head, p, &self.labels) {
+            Ok(file) => Ok((head, file)),
+            Err((problem, why)) => Err((problem, why, true)),
+        });
+        let (head, file) = match read {
+            Ok(read) => read,
+            Err((problem, why, standing)) => return Came::Unread { problem, why, standing },
         };
-        let ready = match made {
-            Ok(ready) => ready,
+        let catalog = self.catalog.clone();
+        let prints = catalog.prints();
+        let stamp = EmbeddedStamp::observed(p.embedded.as_ref(), &catalog, &file.snapshot);
+        let state = stamp.state(&prints, how.mask);
+        let differing = prints
+            .iter()
+            .enumerate()
+            .filter(|(c, now)| has(how.mask, *c) && !catalog.same(&file.snapshot, *c) && stamp.category(*c, **now) != EmbeddedCategoryState::Same)
+            .fold(0u16, |mask, (c, _)| mask | bit(c));
+        let look = Look { catalog, prints, head, file, stamp, state, differing };
+        let Decision { write, read, held, why } = how.decide(&look);
+        let went = match how.mode {
+            Mode::Check => Went::Neither(None),
+            Mode::ToCatalog => self.read(&look, read),
+            Mode::ToFile | Mode::Newer | Mode::Pending if (write | held) != 0 => Went::ToFile { made: self.write(&look, write), unwritable: held },
+            Mode::ToFile | Mode::Newer | Mode::Pending if read != 0 => self.read(&look, read),
+            Mode::ToFile | Mode::Newer | Mode::Pending => Went::Neither(why),
+        };
+        Came::Seen(Box::new(Seen { look, went }))
+    }
+
+    /// Writes the categories in `wanted` into the file, or without `confirm` says what that would make of it, by its header.
+    fn write(&self, look: &Look, wanted: u16) -> std::result::Result<Made, Refusal> {
+        if wanted == 0 {
+            return Ok(Made::default());
+        }
+        if self.how.confirm {
+            return write_original(self, look, wanted);
+        }
+        // (what follows the first scan is looked at when the file is written)
+        replaceable(Path::new(&self.path))?;
+        let short = [look.head.as_slice(), &[0xffu8, 0xd9][..]].concat();
+        let Prepared { wrote, held, new } = prepare(&short, &self.photo, &self.labels, look, wanted, self.how.mask, self.how.overwrite)?;
+        Ok(Made { wrote, held, after: new.map(|(_, after)| Box::new(after.snapshot)), file: None })
+    }
+
+    /// The ops that copy the categories in `wanted` from the file (its orientation can be needed for that).
+    fn read(&self, look: &Look, wanted: u16) -> Went {
+        let (ops, after, held) = catalog_ops(&self.photo, &look.file, wanted, self.how.mask, &self.labels, &self.path);
+        Went::ToCatalog { wanted, ops, after: Box::new(after), held }
+    }
+}
+
+/// The thread a background job's files are worked on by, one after the other. It ends once its job is gone and the file
+/// in hand is done with, which nobody waits for.
+struct Worker {
+    to: mpsc::Sender<Work>,
+    from: mpsc::Receiver<Found>,
+}
+
+impl Worker {
+    /// `None` (and a log line) when no thread can be started: the files are then worked on by whoever pumps the job.
+    fn start() -> Option<Worker> {
+        let (to, work) = mpsc::channel::<Work>();
+        let (done, from) = mpsc::channel();
+        let all = move || {
+            while let Ok(work) = work.recv() {
+                if done.send(work.run()).is_err() {
+                    return;
+                }
+            }
+        };
+        match std::thread::Builder::new().name("lc-image-metadata".into()).spawn(all) {
+            Ok(_) => Some(Worker { to, from }),
+            Err(e) => {
+                log::warn!("could not start a thread for the metadata in image files: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// The photo whose file a [`Worker`] has. Dropping it gives the file up.
+struct InHand {
+    id: PhotoId,
+    permit: Arc<Permit>,
+    /// The job was stopped while the file was being replaced: until when it waits for the word on it.
+    until: Option<web_time::Instant>,
+}
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        self.permit.withdraw();
+    }
+}
+
+/// How long a stopped job waits for what came of a file that was being replaced.
+const LAST_WORD: Duration = Duration::from_secs(1);
+
+/// How often a file is looked at anew because its photo was changed meanwhile, before the photo is left.
+const TRIES: u32 = 3;
+
+/// How far [`EmbeddedJob::step`] came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// There is more to do.
+    Did,
+    /// The worker still has the file, or none may be written just now.
+    Waits,
+    /// All photos are done, or the row was stopped.
+    Over,
+}
+
+/// A run over the image files of some photos: planned without touching the disk, advanced at most one photo per
+/// `step`, ended by [`EmbeddedJob::finish`]. Dropping it ends its row in the activity stack and gives up
+/// the file in hand.
+pub struct EmbeddedJob {
+    command: &'static str,
+    how: How,
+    /// Works on the files of a background job (none: the call itself does).
+    worker: Option<Worker>,
+    hand: Option<InHand>,
+    /// How often the next photo's file was looked at in vain.
+    tries: u32,
+    /// The photos whose file is read, each with the file it had when the job was planned.
+    items: Vec<(PhotoId, String)>,
+    /// Every photo the call named that is there, the unsupported ones included.
+    ids: Vec<PhotoId>,
+    next: usize,
+    /// The row in the activity stack (none when no file is read).
+    task: Option<TaskGuard>,
+    cancelled: bool,
+    /// What came of each photo, the first [`MAX_ROWS`] of them.
+    rows: Vec<Value>,
+    truncated: bool,
+    /// The photos in each state, in [`STATES`] order.
+    states: [Vec<PhotoId>; 8],
+    /// What a read gathered, committed when the job ends.
+    reads: Vec<Reading>,
+    /// Photos that differ from their file.
+    differing: usize,
+    /// Photos that get something from their file.
+    to_read: usize,
+    /// Photos whose file gets something from the catalog.
+    to_write: usize,
+    /// Photos that go on differing from their file in something.
+    left: Vec<PhotoId>,
+    /// Photos with something that one side can't take over from the other.
+    held: Vec<PhotoId>,
+    /// Photos whose file was replaced.
+    written: usize,
+    /// Photos of a write or a sync that needed nothing, or got nothing, on either side.
+    unchanged: usize,
+    /// Photos whose file could not be read or written, or that were changed while the job ran.
+    failed: Vec<PhotoId>,
+    /// The result also names the photos behind its numbers (`groups`).
+    groups: bool,
+}
+
+impl EmbeddedJob {
+    /// Resolve the targets and open the activity row. No file is touched.
+    pub fn plan(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Result<EmbeddedJob> {
+        only_keys(p, command, mode.keys())?;
+        let confirm = bool_opt(p, "confirm", command)?.unwrap_or(false);
+        let overwrite = bool_opt(p, "overwrite", command)?.unwrap_or(false);
+        let groups = bool_opt(p, "groups", command)?.unwrap_or(false);
+        let conflicts = Conflicts::parse(command, str_opt(p, "conflicts", command)?)?;
+        if cfg!(target_arch = "wasm32") {
+            return Err(bad(command, "image files are read and written by the desktop app only"));
+        }
+        // a sidecar write still queued belongs to the catalog as it was before this
+        s.settle_sidecar_writes()?;
+        let mask = s.embedded.mask();
+        let named: Vec<PhotoId> = if mode == Mode::Pending {
+            s.catalog.photos().filter(|photo| s.catalog.embedded_pending(photo, mask)).map(|photo| photo.id).collect()
+        } else {
+            targets(s, command, p)?
+        };
+        let mut job = EmbeddedJob {
+            command,
+            how: How { mode, confirm, overwrite, conflicts, mask },
+            worker: None,
+            hand: None,
+            tries: 0,
+            items: Vec::new(),
+            ids: Vec::new(),
+            next: 0,
+            task: None,
+            cancelled: false,
+            rows: Vec::new(),
+            truncated: false,
+            states: Default::default(),
+            reads: Vec::new(),
+            differing: 0,
+            to_read: 0,
+            to_write: 0,
+            left: Vec::new(),
+            held: Vec::new(),
+            written: 0,
+            unchanged: 0,
+            failed: Vec::new(),
+            groups,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for id in named {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(photo) = s.catalog.photo(id) else { continue };
+            job.ids.push(id);
+            match (photo.embedded_unsupported(), crate::sidecar::file_path(photo)) {
+                (None, Some(path)) => job.items.push((id, path.to_string())),
+                (why, _) => {
+                    job.stands(id, EmbeddedState::Unsupported);
+                    job.row(json!({"id": id.0, "state": EmbeddedState::Unsupported.key(), "why": why.unwrap_or("notAFile")}));
+                }
+            }
+        }
+        if !job.items.is_empty() {
+            let (kind, label) = mode.activity();
+            let task = s.activity.start(kind, label, Cancel::Yes);
+            task.progress(0, job.items.len() as u64);
+            job.task = Some(task);
+        }
+        Ok(job)
+    }
+
+    /// Photo `id` is in `state`.
+    fn stands(&mut self, id: PhotoId, state: EmbeddedState) {
+        for (photos, s) in self.states.iter_mut().zip(STATES) {
+            if s == state {
+                photos.push(id);
+            }
+        }
+    }
+
+    /// The photos the call named (those that are there), the unsupported ones included.
+    pub fn total(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The photos done so far: the unsupported ones (done when the job was planned) and the files read.
+    pub fn done(&self) -> usize {
+        self.ids.len().saturating_sub(self.items.len()).saturating_add(self.next)
+    }
+
+    /// One photo: its file is worked on here, or handed to the worker, which is given `wait` to be done with it. The row
+    /// is asked before each photo whether it was stopped.
+    fn step(&mut self, s: &mut Session, wait: Duration) -> Step {
+        self.cancelled |= self.task.as_ref().is_some_and(|t| t.is_cancelled());
+        if self.cancelled {
+            return self.wind_up(s, wait);
+        }
+        if self.hand.is_none() {
+            let Some((id, path)) = self.items.get(self.next).cloned() else { return Step::Over };
+            // (files are going to the trash, on a worker: this could be one of them)
+            if self.how.replaces() && crate::disk_delete::running(s) {
+                return Step::Waits;
+            }
+            if let (Some(task), Some(name)) = (&self.task, Path::new(&path).file_name()) {
+                task.detail(&name.to_string_lossy());
+            }
+            // a photo deleted, moved, relinked or turned into something else since is not read under another file's name
+            let Some(photo) = s.catalog.photo(id).filter(|p| is_of(p, &path)).cloned() else {
+                self.lost(id);
+                return self.next_photo();
+            };
+            let permit = Arc::new(Permit::new(&s.embedded_run.gate));
+            let catalog = s.catalog.embedded_snapshot(&photo);
+            let work = Work { id, photo, path, catalog, labels: s.catalog.label_names(), how: self.how, permit: Arc::clone(&permit) };
+            let Some(worker) = &self.worker else {
+                let found = work.run();
+                return if self.take_in(s, found) { self.next_photo() } else { Step::Did };
+            };
+            self.hand = Some(InHand { id, permit, until: None });
+            // (a worker that is gone is noticed below)
+            let _ = worker.to.send(work);
+        }
+        match self.word(wait) {
+            Ok(found) => {
+                self.hand = None;
+                if self.take_in(s, found) { self.next_photo() } else { Step::Did }
+            }
+            Err(RecvTimeoutError::Timeout) => Step::Waits,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(hand) = self.hand.take() {
+                    self.broken(hand.id);
+                }
+                self.worker = Worker::start();
+                self.next_photo()
+            }
+        }
+    }
+
+    /// What the worker says of the file it has, within `wait`.
+    fn word(&self, wait: Duration) -> std::result::Result<Found, RecvTimeoutError> {
+        self.worker.as_ref().map_or(Err(RecvTimeoutError::Disconnected), |worker| worker.from.recv_timeout(wait))
+    }
+
+    /// The photo in hand is done with.
+    fn next_photo(&mut self) -> Step {
+        self.tries = 0;
+        self.next = self.next.saturating_add(1);
+        if let Some(task) = &self.task {
+            task.progress(self.next as u64, self.items.len() as u64);
+        }
+        if self.next < self.items.len() { Step::Did } else { Step::Over }
+    }
+
+    /// The job was stopped: the photo in hand is given up, unless its file is being replaced, or was. What came of that is
+    /// recorded like the files before it, if the drive says so soon.
+    fn wind_up(&mut self, s: &mut Session, wait: Duration) -> Step {
+        let Some(hand) = &mut self.hand else { return Step::Over };
+        if hand.permit.withdraw() {
+            self.hand = None;
+            return Step::Over;
+        }
+        let until = *hand.until.get_or_insert_with(|| web_time::Instant::now() + LAST_WORD);
+        let word = self.word(wait);
+        if matches!(word, Err(RecvTimeoutError::Timeout)) && web_time::Instant::now() < until {
+            return Step::Waits;
+        }
+        self.hand = None;
+        match word {
+            Ok(found) => {
+                if self.take_in(s, found) {
+                    self.next_photo();
+                }
+            }
+            Err(_) => log::warn!("an image file was still being replaced when its job was stopped: the next check says how it stands"),
+        }
+        Step::Over
+    }
+
+    /// Photo `id` is not the photo of its file any more.
+    fn lost(&mut self, id: PhotoId) {
+        self.failed.push(id);
+        self.row(json!({"id": id.0, "error": reasons::PHOTO_GONE}));
+    }
+
+    /// The work on the file of photo `id` ended in an internal error.
+    fn broken(&mut self, id: PhotoId) {
+        self.failed.push(id);
+        self.row(json!({"id": id.0, "error": reasons::INTERNAL}));
+    }
+
+    /// Records what came of a photo's file, and what the job does with it. `false` when the photo is another record by now,
+    /// or files were moved meanwhile, and its file has to be looked at again.
+    fn take_in(&mut self, s: &mut Session, found: Found) -> bool {
+        let Found { work, came } = found;
+        let id = work.id;
+        let Some(now) = s.catalog.photo(id).filter(|p| is_of(p, &work.path)).cloned() else {
+            // (a file that was replaced agrees with the values it was given, which the next check finds)
+            self.lost(id);
+            return true;
+        };
+        let same = Arc::ptr_eq(&now, &work.photo);
+        // a file that was replaced is recorded by what it was given: an edit made since is newer than that
+        let replaced = matches!(&came, Came::Seen(seen) if matches!(&seen.went, Went::ToFile { made: Ok(made), .. } if made.file.is_some()));
+        // (given up for a file operation, not for good; each of those is a command, so this comes to an end)
+        if work.permit.is_withdrawn() && !replaced {
+            return false;
+        }
+        if !same && !replaced {
+            self.tries = self.tries.saturating_add(1);
+            if self.tries < TRIES {
+                return false;
+            }
+            self.failed.push(id);
+            self.row(json!({"id": id.0, "error": reasons::PHOTO_CHANGED}));
+            return true;
+        }
+        let Seen { look, went } = match came {
+            Came::Seen(seen) => *seen,
+            Came::Broken => {
+                self.broken(id);
+                return true;
+            }
+            Came::Unread { problem, why, standing } => {
+                self.unread(s, &work, problem, &why, standing);
+                return true;
+            }
+        };
+        if same {
+            record(s, &now, look.stamp.clone());
+        }
+        self.stands(id, look.state);
+        if look.differing != 0 {
+            self.differing = self.differing.saturating_add(1);
+        }
+        match went {
+            Went::ToFile { made, unwritable } => self.written_into_file(s, id, &look, made, unwritable),
+            Went::ToCatalog { wanted, ops, after, held } => self.read_into_catalog(s, id, &look, wanted, ops, &after, held),
+            Went::Neither(_) if self.how.mode == Mode::Check => {
+                self.row(json!({"id": id.0, "state": look.state.key(), "changed": names(look.differing)}));
+            }
+            Went::Neither(why) => {
+                self.unchanged = self.unchanged.saturating_add(1);
+                if look.differing != 0 {
+                    self.left.push(id);
+                }
+                let mut row = json!({"id": id.0, "state": look.state.key(), "action": "none", "changed": [], "left": names(look.differing)});
+                if let Some(why) = why {
+                    row["why"] = json!(why);
+                }
+                let mut stamp = look.stamp.clone();
+                if self.how.give_up(&mut stamp, &look.prints) {
+                    row["problem"] = json!(EmbeddedProblem::Held.key());
+                    row["why"] = json!(reasons::OTHERWISE);
+                    if let Some(now) = s.catalog.photo(id).cloned() {
+                        record(s, &now, stamp);
+                    }
+                }
+                self.row(row);
+            }
+        }
+        true
+    }
+
+    /// Records that a photo's file could not be read, and why.
+    fn unread(&mut self, s: &mut Session, work: &Work, problem: EmbeddedProblem, why: &str, standing: bool) {
+        let How { mode, confirm, mask, .. } = self.how;
+        let prints = work.catalog.prints();
+        // (what a link leads to is not compared, so for a check it is a file that can't be read)
+        let problem = if problem == EmbeddedProblem::Linked && !mode.writes() { EmbeddedProblem::Unreadable } else { problem };
+        // the baseline stays: the file may be back, or readable, the next time
+        let mut stamp = EmbeddedStamp::failed(work.photo.embedded.as_ref(), problem);
+        if standing && confirm && mode.writes() {
+            stamp.refused = embedded_fold(&prints, mask);
+        }
+        let state = stamp.state(&prints, mask);
+        record(s, &work.photo, stamp);
+        self.stands(work.id, state);
+        self.failed.push(work.id);
+        let mut row = json!({"id": work.id.0, "state": state.key(), "why": why});
+        if mode.writes() {
+            row["problem"] = json!(problem.key());
+        }
+        self.row(row);
+    }
+
+    /// Records what came of writing into the file of photo `id`, or without `confirm` only says what would. The categories
+    /// in `unwritable` are held as they are.
+    fn written_into_file(&mut self, s: &mut Session, id: PhotoId, look: &Look, made: std::result::Result<Made, Refusal>, unwritable: u16) {
+        let How { confirm, mask, .. } = self.how;
+        let Made { wrote, held, after, file } = match made {
+            Ok(made) => made,
             Err(refusal) => {
-                self.left = self.left.saturating_add(1);
-                if self.confirm {
-                    self.failed = self.failed.saturating_add(1);
-                    self.keep_refusal(s, p.id, look, &refusal);
+                self.left.push(id);
+                if confirm {
+                    self.failed.push(id);
+                    self.keep_refusal(s, id, look, &refusal);
                 }
                 let mut row = json!({
-                    "id": p.id.0,
+                    "id": id.0,
                     "state": look.state.key(),
                     "action": "none",
                     "changed": [],
@@ -1287,60 +1883,67 @@ impl EmbeddedJob {
                 return;
             }
         };
-        let Prepared { wrote, held, new } = ready;
         let held = held | unwritable;
-        let wrote = if new.is_some() { wrote } else { 0 };
+        let wrote = if after.is_some() { wrote } else { 0 };
         let left = look.differing & !wrote & !held;
-        if new.is_some() {
+        if after.is_some() {
             self.to_write = self.to_write.saturating_add(1);
-            if self.confirm {
+            if confirm {
                 self.written = self.written.saturating_add(1);
             }
         } else {
             self.unchanged = self.unchanged.saturating_add(1);
         }
         if (left | held) != 0 {
-            self.left = self.left.saturating_add(1);
+            self.left.push(id);
         }
         if held != 0 {
-            self.held = self.held.saturating_add(1);
+            self.held.push(id);
         }
         let mut row = json!({
-            "id": p.id.0,
+            "id": id.0,
             "state": look.state.key(),
-            "action": if new.is_some() { "write" } else { "none" },
+            "action": if after.is_some() { "write" } else { "none" },
             "changed": names(wrote),
             "left": names(left),
         });
         if held != 0 {
             row["held"] = json!(names(held));
         }
-        if self.confirm {
+        if confirm {
             // the new baseline: the two sides agree on what was written
-            let mut stamp = match &new {
-                Some((_, after)) => EmbeddedStamp::observed(Some(&look.stamp), &look.catalog, &after.snapshot),
+            let mut stamp = match &after {
+                Some(after) => EmbeddedStamp::observed(Some(&look.stamp), &look.catalog, after),
                 None => look.stamp.clone(),
             };
             if held != 0 {
                 stamp.problem = Some(EmbeddedProblem::Held);
-                stamp.refused = embedded_fold(&look.prints, self.mask);
-            } else if new.is_some() {
+                stamp.refused = embedded_fold(&look.prints, mask);
+            } else if after.is_some() {
                 stamp.refused = 0;
             }
-            if self.give_up(&mut stamp, &look.prints) {
+            if self.how.give_up(&mut stamp, &look.prints) {
                 row["problem"] = json!(EmbeddedProblem::Held.key());
-                row["why"] = json!(OTHERWISE);
+                row["why"] = json!(reasons::OTHERWISE);
             }
-            match new {
-                Some((bytes, _)) => {
+            match file {
+                Some(file) => {
                     // at once, file by file: the file is replaced whatever becomes of the rest of the job
-                    let mut ops = vec![Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) }];
-                    let family = describe_rewritten(&s.catalog, p.id, &bytes, &mut ops);
+                    let mut ops = vec![Op::SetEmbeddedStamp { id, stamp: Some(stamp) }];
+                    let sha1 = file.sha1.clone().filter(|_| s.catalog.photo(id).is_some_and(crate::cmd::convert::takes_sha1));
+                    let named = sha1.is_some();
+                    ops.extend(sha1.map(|sha1| Op::SetSha1 { id, sha1: Some(sha1) }));
+                    let family = describe_rewritten(&s.catalog, id, &file, &mut ops);
                     match s.apply_system(Op::Batch { ops }) {
-                        Ok(()) => forget_older_stamps(s, p.id),
+                        Ok(()) => {
+                            forget_older_stamps(s, id);
+                            if named {
+                                crate::cmd::convert::queue_link_check(s, &[id]);
+                            }
+                        }
                         Err(e) => {
-                            log::warn!("photo {}: its image file was written, but the catalog's record of it was not: {e}", p.id.0);
-                            row["why"] = json!(format!("the file was written, but the catalog could not record it: {e}"));
+                            log::warn!("photo {}: its image file was written, but the catalog's record of it was not: {e}", id.0);
+                            row["why"] = json!(format!("{} {e}", reasons::NOT_RECORDED));
                         }
                     }
                     for id in family {
@@ -1348,7 +1951,7 @@ impl EmbeddedJob {
                     }
                 }
                 None => {
-                    if let Some(now) = s.catalog.photo(p.id).cloned() {
+                    if let Some(now) = s.catalog.photo(id).cloned() {
                         record(s, &now, stamp);
                     }
                 }
@@ -1363,16 +1966,16 @@ impl EmbeddedJob {
         let (Some(problem), Some(now)) = (refusal.problem, s.catalog.photo(id).cloned()) else { return };
         let mut stamp = EmbeddedStamp::failed(Some(&look.stamp), problem);
         if refusal.standing {
-            stamp.refused = embedded_fold(&look.prints, self.mask);
+            stamp.refused = embedded_fold(&look.prints, self.how.mask);
         }
         record(s, &now, stamp);
     }
 
-    /// Copies the categories in `wanted` from the file of photo `p`: says so, and with `confirm` keeps the ops for
-    /// [`EmbeddedJob::finish`].
-    fn read_into_catalog(&mut self, s: &mut Session, p: &Photo, path: &str, look: &Look, wanted: u16) {
+    /// Says what a read takes over from the file of photo `id`, and with `confirm` keeps its `ops` for
+    /// [`EmbeddedJob::finish`]: those of the categories in `wanted` but for the `held` ones, which leave it as `after`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_into_catalog(&mut self, s: &mut Session, id: PhotoId, look: &Look, wanted: u16, mut ops: Vec<Op>, after: &Photo, held: u16) {
         let left = look.differing & !wanted;
-        let (mut ops, q, held) = catalog_ops(p, &look.file, wanted, self.mask, &s.catalog, path);
         let read = wanted & !held;
         // (taking a value over can change nothing: the catalog may already hold it as well as it can)
         let changes = !ops.is_empty();
@@ -1382,14 +1985,14 @@ impl EmbeddedJob {
             self.unchanged = self.unchanged.saturating_add(1);
         }
         if (left | held) != 0 {
-            self.left = self.left.saturating_add(1);
+            self.left.push(id);
         }
         if held != 0 {
-            self.held = self.held.saturating_add(1);
+            self.held.push(id);
         }
         let changed = if changes { names(read) } else { Vec::new() };
         let mut row = json!({
-            "id": p.id.0,
+            "id": id.0,
             "state": look.state.key(),
             "action": if changes { "read" } else { "none" },
             "changed": changed,
@@ -1399,20 +2002,20 @@ impl EmbeddedJob {
             row["held"] = json!(names(held));
         }
         self.row(row);
-        if !self.confirm || read == 0 {
+        if !self.how.confirm || read == 0 {
             return;
         }
         // the record with the stamp of this look, which Undo brings back
-        let Some(photo) = s.catalog.photo(p.id).cloned() else { return };
-        let now = s.catalog.embedded_snapshot(&q);
-        let mut after = EmbeddedStamp::observed(Some(&look.stamp), &now, &look.file.snapshot);
-        settle(&mut after, read, &now.prints(), &look.file.snapshot.prints());
+        let Some(photo) = s.catalog.photo(id).cloned() else { return };
+        let now = s.catalog.embedded_snapshot(after);
+        let mut stamp = EmbeddedStamp::observed(Some(&look.stamp), &now, &look.file.snapshot);
+        settle(&mut stamp, read, &now.prints(), &look.file.snapshot.prints());
         if changes {
-            ops.push(Op::SetEmbeddedStamp { id: p.id, stamp: Some(after) });
-            self.reads.push(Reading { id: p.id, photo, ops });
+            ops.push(Op::SetEmbeddedStamp { id, stamp: Some(stamp) });
+            self.reads.push(Reading { id, photo, ops });
         } else {
             // no value to undo: bookkeeping, as a check's
-            record(s, &photo, after);
+            record(s, &photo, stamp);
         }
     }
 
@@ -1436,10 +2039,10 @@ impl EmbeddedJob {
                 read = read.saturating_add(1);
                 continue;
             }
-            self.failed = self.failed.saturating_add(1);
+            self.failed.push(r.id);
             // (its row said it would be read; past the rows that are listed there is none)
             if let Some(row) = self.rows.iter_mut().find(|row| row.get("id").and_then(Value::as_u64) == Some(r.id.0)) {
-                *row = json!({"id": r.id.0, "error": "the photo changed while its file was being read: read it again"});
+                *row = json!({"id": r.id.0, "error": reasons::PHOTO_CHANGED});
             }
         }
         if !ops.is_empty() {
@@ -1449,48 +2052,68 @@ impl EmbeddedJob {
         Ok(read)
     }
 
+    /// The photos behind the numbers of the result: those in each state, those left as they are, held back and failed, and
+    /// those of the whole catalog that wait to be written.
+    fn groups_json(&self, s: &Session) -> Value {
+        let ids = |photos: &[PhotoId]| json!(photos.iter().map(|id| id.0).collect::<Vec<u64>>());
+        let mask = s.embedded.mask();
+        let pending: Vec<PhotoId> = s.catalog.photos().filter(|photo| s.catalog.embedded_pending(photo, mask)).map(|photo| photo.id).collect();
+        let states = STATES.iter().map(|state| state.key()).zip(&self.states);
+        let others = [("left", &self.left), ("held", &self.held), ("failed", &self.failed), ("pending", &pending)];
+        Value::Object(states.chain(others).map(|(key, photos)| (key.to_string(), ids(photos))).collect())
+    }
+
     /// Ends the job: `{command, preview, total, done, cancelled, ids, counts, photos, truncated, pending}` (`pending` are
     /// the photos of the whole catalog that wait to be written now). All but a check add
     /// `plan`: `{read?, write?, left, differing}`, and with `confirm` commit what was read (that of a stopped job too)
     /// and add `{read?, written?, unchanged?, held, failed}`; files were written as the job went. It must therefore run
     /// inside a command.
+    /// With `groups` the ids behind the numbers are added ([`EmbeddedJob::groups_json`]).
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        // (one that was stopped can still have a file in hand, which is given up here)
+        if self.hand.is_some() {
+            self.cancelled = true;
+            self.wind_up(s, Duration::ZERO);
+        }
         let read = self.commit_reads(s)?;
         let (total, done) = (self.total(), self.done());
         let ids: Vec<u64> = self.ids.iter().map(|id| id.0).collect();
         let mut result = json!({
             "command": self.command,
-            "preview": self.mode != Mode::Check && !self.confirm,
+            "preview": self.how.mode != Mode::Check && !self.how.confirm,
             "total": total,
             "done": done,
             "cancelled": self.cancelled,
             "ids": ids,
-            "counts": counts_json(&self.counts),
+            "counts": counts_json(&self.states.each_ref().map(Vec::len)),
             "photos": self.rows,
             "truncated": self.truncated,
             "pending": s.embedded_pending().0,
         });
-        if self.mode == Mode::Check {
+        if self.groups {
+            result["groups"] = self.groups_json(s);
+        }
+        if self.how.mode == Mode::Check {
             return Ok(result);
         }
-        let reads = matches!(self.mode, Mode::ToCatalog | Mode::Newer);
-        result["plan"] = json!({"left": self.left, "differing": self.differing});
+        let reads = matches!(self.how.mode, Mode::ToCatalog | Mode::Newer);
+        result["plan"] = json!({"left": self.left.len(), "differing": self.differing});
         if reads {
             result["plan"]["read"] = json!(self.to_read);
         }
-        if self.mode.writes() {
+        if self.how.mode.writes() {
             result["plan"]["write"] = json!(self.to_write);
         }
-        if self.confirm {
+        if self.how.confirm {
             if reads {
                 result["read"] = json!(read);
             }
-            if self.mode.writes() {
+            if self.how.mode.writes() {
                 result["written"] = json!(self.written);
                 result["unchanged"] = json!(self.unchanged);
             }
-            result["held"] = json!(self.held);
-            result["failed"] = json!(self.failed);
+            result["held"] = json!(self.held.len());
+            result["failed"] = json!(self.failed.len());
         }
         Ok(result)
     }
@@ -1511,10 +2134,20 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
     // (a job with no file to read ends at once: there is nothing to pump)
     if background && !job.items.is_empty() {
         let total = job.total();
+        job.worker = Worker::start();
         s.embedded_run.job = Some(job);
         return Ok(json!({"started": true, "total": total}));
     }
-    while job.step(s) {}
+    if job.how.replaces() && !job.items.is_empty() {
+        if crate::disk_delete::running(s) {
+            return Err(bad(command, crate::disk_delete::STILL_RUNNING));
+        }
+        // a file of a job that was stopped can still be being replaced: this call does not start another beside it
+        if !s.embedded_run.gate.free_within(PATIENCE) {
+            return Err(bad(command, "an image file is still being written by work that was stopped: try again when its drive answers"));
+        }
+    }
+    while job.step(s, Duration::ZERO) != Step::Over {}
     job.finish(s)
 }
 
@@ -1522,9 +2155,11 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
 const WALK: usize = 20_000;
 const STAMPS: usize = 500;
 
-/// Whether pending changes are to be written when quitting, by a build that can write files.
+/// Whether edits to photos that were never checked are kept track of, so that they wait to be written: while pending
+/// changes are to be written when quitting, and always where there are files but no quit that could write them, as the
+/// option is not offered there and Write Pending Metadata Now has to find them all the same.
 fn lazy(s: &Session) -> bool {
-    s.embedded.write_on_close && !cfg!(target_arch = "wasm32")
+    s.host.has_files().is_ok() && (s.embedded.write_on_close || s.host.writes_when_quitting().is_err())
 }
 
 /// Whether a category has no catalog print to tell a later edit by.
@@ -1552,7 +2187,47 @@ fn with_baseline(old: Option<&EmbeddedStamp>, now: &EmbeddedPrints) -> EmbeddedS
     stamp
 }
 
-/// While pending changes are to be written when quitting: gives photos that have none a baseline of what the catalog
+/// Whether photo `p`, which an import adds or takes out of a browsed folder, will wait for its changes to be written.
+fn will_wait(s: &Session, p: &Photo) -> bool {
+    let takes_part = match p.embedded_unsupported() {
+        None => true,
+        Some("browsed") => p.format == "JPEG" && p.preview_only.is_none() && matches!(p.source, lcc_catalog::Source::File { .. }),
+        Some(_) => false,
+    };
+    lazy(s) && takes_part
+}
+
+/// While edits to unchecked photos are kept track of ([`lazy`]): the baseline of a photo an import is about to add, so
+/// that what the import itself gives it (an XMP sidecar's values, a metadata preset, keywords) waits like an edit. `p`
+/// holds what the probe read of its file and nothing else yet, `xmp` is the file's own packet, where the import reads that, and
+/// `orientation` what the file states. Only the catalog's half of a baseline, as [`stamp_some`] gives: it counts once the
+/// file is seen to say the same.
+pub(crate) fn baseline_of_new(
+    s: &Session,
+    p: &Photo,
+    xmp: Option<&str>,
+    orientation: Option<lcc_geom::Orientation>,
+    now: &str,
+) -> Option<EmbeddedStamp> {
+    if !will_wait(s, p) {
+        return None;
+    }
+    let mut read = p.clone();
+    // (read as the import reads it when there is no sidecar beside the file; a packet it can't read gives nothing there)
+    if let Some(sc) = xmp.and_then(|x| crate::sidecar::parse_sidecar(x, crate::crs::Target::for_photo(p)).ok()) {
+        let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), develop: None, ..sc.resolve_label(&s.catalog) };
+        crate::sidecar::merge_into(&mut read, &sc, now);
+    }
+    Some(EmbeddedStamp::provisional(&s.catalog.embedded_snapshot(&read).prints()))
+}
+
+/// [`baseline_of_new`] for the browsed photo `p` that an import takes into the library, as it is before the import adds
+/// anything to it. `None` when it needs none, or has one from when it was browsed.
+pub(crate) fn baseline_of_joining(s: &Session, p: &Photo) -> Option<EmbeddedStamp> {
+    (will_wait(s, p) && lacks_baseline(p.embedded.as_ref())).then(|| with_baseline(p.embedded.as_ref(), &s.catalog.embedded_snapshot(p).prints()))
+}
+
+/// While edits to unchecked photos are kept track of ([`lazy`]): gives photos that have none a baseline of what the catalog
 /// says now, a bounded number per call, so that their edits from here on wait to be written. No file is read, nothing
 /// becomes pending by it, and it is no undo step. Returns whether there is more to do.
 fn stamp_some(s: &mut Session) -> bool {
@@ -1592,8 +2267,9 @@ fn stamp_some(s: &mut Session) -> bool {
     s.embedded_run.stamped_at.is_none()
 }
 
-/// `photo.embeddedMetadataPump`: gives some photos a baseline while they need one (`stamp_some`), then does photos of
-/// the background job for about `budgetMs`, and ends it when the last is done or its row was stopped.
+/// `photo.embeddedMetadataPump`: gives some photos a baseline while they need one (`stamp_some`), then works on the
+/// background job for about `budgetMs`, and ends it when the last photo is done or its row was stopped. It waits for the
+/// job's thread for what is left of that time: with none it only takes in what is there, at most one photo.
 pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(10).min(1000));
     // (not once a read has gathered something: it takes over nothing for a photo whose record changed since)
@@ -1604,11 +2280,11 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let began = web_time::Instant::now();
     // (the job is out of the session while it works, so a panic below drops it and its row)
     let more = loop {
-        if !job.step(s) {
-            break false;
-        }
-        if began.elapsed() >= budget {
-            break true;
+        match job.step(s, budget.saturating_sub(began.elapsed())) {
+            Step::Over => break false,
+            Step::Waits => break true,
+            Step::Did if began.elapsed() >= budget => break true,
+            Step::Did => {}
         }
     };
     if more {
@@ -1617,6 +2293,11 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(status);
     }
     Ok(json!({"running": false, "result": job.finish(s)?}))
+}
+
+/// Why files are not moved.
+fn still_writing() -> crate::EngineError {
+    crate::EngineError::Other("metadata is still being written into an image file: try again when its drive answers".into())
 }
 
 impl Session {
@@ -1659,8 +2340,52 @@ impl Session {
         missing.filter(|(_, path)| self.media.availability.exists(path) == Some(false)).map(|(id, _)| *id).collect()
     }
 
-    /// Stop and drop the running job. What it already wrote is recorded; what a read had gathered is not taken over.
+    /// Stop and drop the running job, without waiting for the file in hand: it is not replaced any more, unless that has
+    /// begun. What was already written is recorded; what a read had gathered is not taken over.
     pub fn embedded_stop(&mut self) {
         self.embedded_run.job = None;
+    }
+
+    /// Before files are moved, renamed or deleted: the file the background job has in hand is not replaced any more, so
+    /// that the new one can't land at an old name, and its photo is looked at again afterwards. A replace that has begun,
+    /// be it of a job or library that is gone, is waited for; an error, with nothing to be moved, when it does not end.
+    pub(crate) fn settle_embedded_write(&self) -> Result<()> {
+        self.call_off_embedded_write(|_| true);
+        if self.embedded_run.gate.free_within(PATIENCE) { Ok(()) } else { Err(still_writing()) }
+    }
+
+    /// The same before a whole folder is renamed or moved: a new file that is being written beside an original would go
+    /// along with the folder, and could not be taken away afterwards. The work that was given up is waited for until its
+    /// file is gone.
+    pub fn settle_embedded_folders(&self) -> Result<()> {
+        self.call_off_embedded_write(|_| true);
+        if self.embedded_run.gate.clear_within(PATIENCE) { Ok(()) } else { Err(still_writing()) }
+    }
+
+    /// The app is about to end: stops the job, and gives work that was given up until `timeout` to take the new file away
+    /// it was writing beside an original. `false` when one may be left there, as on a drive that does not answer.
+    pub fn embedded_files_done(&mut self, timeout: Duration) -> bool {
+        self.embedded_stop();
+        self.embedded_run.gate.clear_within(timeout)
+    }
+
+    /// The file the background job has in hand is not replaced any more, if it is one of a photo `of` says yes to and that
+    /// has not begun.
+    pub(crate) fn call_off_embedded_write(&self, of: impl Fn(PhotoId) -> bool) {
+        if let Some(hand) = self.embedded_run.job.as_ref().and_then(|job| job.hand.as_ref()).filter(|hand| of(hand.id)) {
+            hand.permit.withdraw();
+        }
+    }
+
+    /// For tests: work on image files waits at `stage` from now on, as if the drive did not answer (`None`: it goes on).
+    #[doc(hidden)]
+    pub fn hold_embedded_work(&self, stage: Option<Stage>) {
+        self.embedded_run.gate.held.store(stage.map_or(0, |stage| stage as u8), Ordering::Relaxed);
+    }
+
+    /// For tests: the files whose work waits there now.
+    #[doc(hidden)]
+    pub fn embedded_work_held(&self) -> usize {
+        self.embedded_run.gate.waiting.load(Ordering::Relaxed)
     }
 }

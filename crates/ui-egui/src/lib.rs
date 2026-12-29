@@ -3426,17 +3426,25 @@ impl LccApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise, the device warm-up). Metadata still being written into an image file
+    /// is given up at once, and gets the same time to take the new file away it was writing beside the
+    /// original. `false`: the deadline passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
+        self.session.embedded_stop();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = web_time::Instant::now();
+        let (t0, limit) = (web_time::Instant::now(), timeout);
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lcc_engine::gpu::wait_idle(timeout);
-        stopped && idle
+        #[cfg(not(target_arch = "wasm32"))]
+        let timeout = limit.saturating_sub(t0.elapsed());
+        let files = self.session.embedded_files_done(timeout);
+        if !files {
+            log::warn!("quit: an image file was still being written, and a temporary file may be left beside it");
+        }
+        stopped && idle && files
     }
 
     /// Whether the GPU of the HDR output has room for zoomed views' recent HDR windows on this

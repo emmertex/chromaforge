@@ -78,8 +78,9 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
         id: ids[0],
         stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9 }), disagrees: false }),
     });
-    // format version 34 (the embedded-metadata sync baseline): kept with the photo
+    // format version 34 (the embedded-metadata sync baseline, what a file was before a write): kept with the photo
     ops.push(Op::SetEmbeddedStamp { id: ids[0], stamp: Some(EmbeddedStamp { catalog: vec![1, 2], file: vec![1, 2], ..Default::default() }) });
+    ops.push(Op::SetRewritten { id: ids[0], rewritten: Some(Box::new(crate::Rewritten { from: "before".into(), to: "after".into() })) });
     ops.push(Catalog::link_remote_op(link(ids[1], "asset-1")));
     ops.push(Op::SetPreview {
         id: ids[1],

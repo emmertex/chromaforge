@@ -115,6 +115,7 @@ impl Photo {
             sha1: _,
             xmp: _,
             embedded: _,
+            rewritten: _,
             preview_only: _,
             preview_checked: _,
             local_baseline: _,
@@ -437,6 +438,7 @@ impl Op {
             | Op::SetKind { id, .. }
             | Op::SetXmpStamp { id, .. }
             | Op::SetEmbeddedStamp { id, .. }
+            | Op::SetRewritten { id, .. }
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
