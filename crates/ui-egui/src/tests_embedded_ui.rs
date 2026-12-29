@@ -68,6 +68,14 @@ pub(crate) fn id_of(h: &Headless, name: &str) -> u64 {
     h.app.session.catalog.photos().find(|p| p.file_name == name).unwrap().id.0
 }
 
+/// Library's grid, whose menu bar has the Metadata menu: with one photo open the app is in Develop, which has none.
+fn in_library(h: &mut Headless) {
+    let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Library);
+}
+
 fn window(h: &Headless) -> Option<Shown> {
     match &h.app.catalog_ui.dialog {
         Some(CatalogDialog::EmbeddedSync(shown)) => Some(shown.clone()),
@@ -474,6 +482,7 @@ fn a_call_with_wrong_parameters_is_refused_and_opens_nothing() {
 fn the_toggle_shows_its_check_mark() {
     const ID: &str = "library.toggleWriteMetadataOnClose";
     let (_dir, _file, mut h) = retitled("toggle");
+    in_library(&mut h);
     let mark = |h: &Headless| menu_bar(&h.app).iter().find_map(|(_, nodes)| check_mark(nodes, ID));
     assert_eq!(mark(&h), Some(false), "it is in the menus, and off");
     run_item(&mut h.app, ID, json!({})).unwrap();
@@ -512,6 +521,7 @@ fn the_quit_option_is_not_offered_on_android() {
         })
     }
     let (_dir, _file, mut h) = retitled("android");
+    in_library(&mut h);
     h.app.session.host = lcc_engine::embedded_sync::Host::Android;
     let offered = |h: &Headless, id: &str| menu_bar(&h.app).iter().find_map(|(_, nodes)| enabled(nodes, id));
     assert_eq!(offered(&h, "library.toggleWriteMetadataOnClose"), Some(false));
