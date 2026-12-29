@@ -29,7 +29,7 @@ fn source_report(s: &mut Session, p: &Value) -> Result<Value> {
             let lcc_catalog::Source::File { path } = &ph.source else { return json!({"id": id.0, "error": "a demo photo has no file"}) };
             let bytes = match &read {
                 Some(read) => read(path),
-                None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
+                None => crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}")),
             };
             match bytes.and_then(|b| crate::source_report::report(&b, &ph.develop.profile.camera)) {
                 Ok(r) => json!({"id": id.0, "path": path, "report": r}),

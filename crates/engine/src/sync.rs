@@ -562,6 +562,9 @@ struct Listed {
     /// Every entry was read, and every name is ASCII: a plain name that is not listed, in any
     /// case, is not there.
     sure: bool,
+    /// The `.xmp` names, lower-cased, whatever the folder holds besides (`None`: the listing was cut short, so it
+    /// can't say which are there).
+    xmp_lower: Option<std::collections::HashSet<String>>,
 }
 
 /// Whether the disk is asked about `name` whatever the listing holds: a name Windows takes for
@@ -589,11 +592,15 @@ impl Listing {
         let mut sure = complete;
         let mut names = HashMap::with_capacity(entries.len());
         let mut lower = std::collections::HashSet::new();
+        let mut xmp_lower = std::collections::HashSet::new();
         for (name, kind) in entries {
             match name.into_string() {
                 Ok(name) => {
                     sure &= name.is_ascii();
                     lower.insert(name.to_ascii_lowercase());
+                    if crate::sidecar_owner::is_xmp(&name) {
+                        xmp_lower.insert(name.to_lowercase());
+                    }
                     names.insert(name, kind);
                 }
                 // (a name that is no text is not one a photo's path can be compared with)
@@ -603,7 +610,8 @@ impl Listing {
         if !sure {
             lower.clear();
         }
-        self.folders.insert(folder.to_path_buf(), Listed { names, lower, sure });
+        let xmp_lower = complete.then_some(xmp_lower);
+        self.folders.insert(folder.to_path_buf(), Listed { names, lower, sure, xmp_lower });
     }
 
     /// What the listing of `path`'s folder says of it: its kind when it is listed under exactly
@@ -622,6 +630,25 @@ impl Listing {
             return Some(Some(*kind));
         }
         (folder.sure && plain_name(name) && !folder.lower.contains(&name.to_ascii_lowercase())).then_some(None)
+    }
+
+    /// The one of `candidates` (sidecar names) that is spelled in another letter case in the folder of `original`,
+    /// matched against this listing: the finder's own, kept for a moment ([`crate::sidecar::find_in_another_case`]),
+    /// can be older than the scan, and is asked only for a folder that was not listed whole.
+    pub(crate) fn in_another_case(&self, original: &Path, candidates: Vec<PathBuf>) -> Option<PathBuf> {
+        let folder = original.parent().and_then(|p| self.folders.get(p));
+        let Some((folder, xmp)) = folder.and_then(|f| Some((f, f.xmp_lower.as_ref()?))) else {
+            return crate::sidecar::find_in_another_case(original, candidates.into_iter(), false);
+        };
+        // (most photos have no such name, which the set says without a pass over the folder's)
+        let lower = |c: &PathBuf| c.file_name().and_then(|n| n.to_str()).map(str::to_lowercase);
+        if xmp.is_empty() || !candidates.iter().filter_map(lower).any(|n| xmp.contains(&n)) {
+            return None;
+        }
+        let (dir, name) = (original.parent()?, original.file_name()?.to_str()?);
+        let mut names: Vec<&str> = folder.names.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        crate::sidecar::match_in_another_case(dir, name, candidates.into_iter(), &names).filter(|p| p.is_file())
     }
 
     pub(crate) fn exists(&self, path: &Path) -> Option<bool> {
@@ -754,17 +781,18 @@ impl Session {
 /// something the library doesn't (what reading it would change: [`crate::sidecar::read_changes`]).
 fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing: &Listing) -> bool {
     let Source::File { path } = &p.source else { return false };
-    // ([`crate::sidecar::find_sidecar`]: each name looked up in the listing before the disk, and only one that is this
-    // photo's own: the stem sidecar of the raw beside a JPEG is the raw's)
+    // (the finder the read uses, [`crate::sidecar::find_sidecar`]: each name looked up in the listing before the disk,
+    // only one that is this photo's own (the stem sidecar of the raw beside a JPEG is the raw's), and one spelled in
+    // another letter case found where the volume keeps the two apart)
     // (a name the listing holds is read for its date next, and one that can't be read is passed
     // over for the next name, as a name that is no file was)
-    let mut claim = crate::sidecar::StemClaim::new(path, naming);
-    let found = crate::sidecar::sidecar_candidates(path, naming).find_map(|c| {
-        let there = listing.or_ask(listing.is_file(&c), || c.is_file());
-        let meta = there.then(|| std::fs::metadata(&c).ok()).flatten().filter(std::fs::Metadata::is_file)?;
-        claim.ours(&c).then_some((c, meta))
+    let readable = |c: &Path| listing.or_ask(listing.is_file(c), || c.is_file()) && std::fs::metadata(c).is_ok_and(|m| m.is_file());
+    let found = crate::sidecar::find_sidecar_with(path, naming, readable, |names| {
+        listing.in_another_case(Path::new(path), std::iter::from_fn(|| names.next()).collect())
     });
-    let Some((file, meta)) = found else { return false };
+    let Some((file, meta)) = found.and_then(|f| std::fs::metadata(&f).ok().filter(std::fs::Metadata::is_file).map(|m| (f, m))) else {
+        return false;
+    };
     if meta.len() > MAX_SIDECAR_BYTES {
         return false;
     }
@@ -1013,7 +1041,12 @@ fn read_sidecar(path: &str, naming: SidecarNaming, photo: &Photo) -> std::result
     if meta.len() > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    // (bounded and a regular file only: the file may have changed since the look above)
+    let text = crate::sidecar::read_sidecar_text(&file, MAX_SIDECAR_BYTES).map_err(|e| format!("{}: {e}", file.display()))?;
+    // one another app is still writing, or one left cut off, would be applied as far as it goes
+    if !crate::sidecar::packet_is_whole(&text) {
+        return Err(format!("{}: empty or cut off (its closing tag is missing); nothing was read from it", file.display()));
+    }
     crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(photo))
         .map(|sc| SidecarFile { data: sc.for_photo(photo, path), stat })
         .map_err(|e| format!("{}: {e}", file.display()))

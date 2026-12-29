@@ -3062,3 +3062,21 @@ fn a_sidecar_that_is_not_utf8_is_kept_byte_for_byte_as_the_backup_before_it_is_r
     assert_eq!(lcc_meta::parse_xmp(&std::fs::read_to_string(src.join("a.xmp")).unwrap()).unwrap().metadata.rating, Some(4));
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A sidecar that is there and can't be read is reported as that, naming it: not as a photo with no XMP.
+#[test]
+fn reading_a_sidecar_that_is_not_utf8_says_which_file_and_why() {
+    let src = temp_dir("utf16-sidecar-read");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    std::fs::write(src.join("a.xmp"), [0xFF, 0xFE, b'<', 0, b'x', 0]).unwrap();
+    for command in ["photo.readMetadataFromFile", "folder.readMetadata"] {
+        let args = if command.starts_with("folder.") { json!({"path": src.to_string_lossy()}) } else { json!({"ids": [id.0]}) };
+        let r = s.execute(command, &args).unwrap();
+        let why = r["failed"][0]["error"].as_str().unwrap_or_default();
+        assert!(why.contains("a.xmp") && why.contains("UTF-8"), "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}

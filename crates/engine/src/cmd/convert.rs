@@ -764,7 +764,7 @@ fn decode_photo(s: &Session, id: lcc_catalog::PhotoId) -> std::result::Result<(S
     }
     let bytes = match s.media.file_bytes.as_ref() {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))?,
     };
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok((path.clone(), raw, bytes))

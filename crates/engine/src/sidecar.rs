@@ -102,9 +102,21 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// never takes the raw's packet (issue #1588, entry 1). That folder is listed only when such a
 /// stem sidecar is there and the photo's own one isn't.
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
+    find_sidecar_with(original, naming, Path::is_file, |names| find_in_another_case(Path::new(original), names, false))
+}
+
+/// [`find_sidecar`] for a caller that already has the folder listed (the folder scan's look for news, [`crate::sync`]):
+/// `is_file` says whether a candidate is a file, and `other_case` finds one of the candidates spelled in another letter
+/// case. One finder, so the scan and the read find the same file.
+pub(crate) fn find_sidecar_with(
+    original: &str,
+    naming: SidecarNaming,
+    mut is_file: impl FnMut(&Path) -> bool,
+    other_case: impl FnOnce(&mut dyn Iterator<Item = PathBuf>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let mut claim = StemClaim::new(original, naming);
-    let found = sidecar_candidates(original, naming).find(|p| p.is_file() && claim.ours(p));
-    found.or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false).filter(|p| claim.ours(p)))
+    let found = sidecar_candidates(original, naming).find(|p| is_file(p) && claim.ours(p));
+    found.or_else(|| other_case(&mut sidecar_candidates(original, naming)).filter(|p| claim.ours(p)))
 }
 
 /// Whether a name [`sidecar_candidates`] lists may be read as `original`'s sidecar: the one rule of ownership that
@@ -164,7 +176,7 @@ static CASE_FOLDERS: std::sync::Mutex<Option<CaseCache>> = std::sync::Mutex::new
 /// case-insensitive volume (where the photo answers to its name in another case) the candidates
 /// already found it: nothing is listed.
 #[cfg(not(target_arch = "wasm32"))]
-fn find_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
+pub(crate) fn find_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = candidates.collect();
     let found = listed_in_another_case(original, candidates.iter().cloned(), fresh)?;
     // a name from a cached listing may be gone by now (moved, deleted): only a file that is there counts
@@ -179,17 +191,24 @@ fn find_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBu
 fn listed_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
     let (dir, name) = (original.parent()?, original.file_name()?.to_str()?);
     let names = case_sensitive_listing(dir, name, fresh)?;
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    match_in_another_case(dir, name, candidates, &names)
+}
+
+/// The path of the name in `names` (those of folder `dir`) that is one of `candidates` but for letter case, and is not
+/// another file's sidecar than `name`'s; in the candidates' order.
+pub(crate) fn match_in_another_case(dir: &Path, name: &str, candidates: impl Iterator<Item = PathBuf>, names: &[&str]) -> Option<PathBuf> {
     let wanted: Vec<String> = candidates.filter_map(|c| c.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)).collect();
-    let others: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != name && !crate::sidecar_owner::is_xmp(n)).collect();
+    let others: Vec<&str> = names.iter().copied().filter(|n| *n != name && !crate::sidecar_owner::is_xmp(n)).collect();
     // in the candidates' order: the preferred naming first
     wanted
         .iter()
         .find_map(|w| {
-            names.iter().find(|n| {
+            names.iter().copied().find(|n| {
                 if n.to_lowercase() != *w {
                     return false;
                 }
-                let base = n.rsplit_once('.').map_or(n.as_str(), |(b, _)| b);
+                let base = n.rsplit_once('.').map_or(*n, |(b, _)| b);
                 !others.iter().any(|o| *o == base || o.rsplit_once('.').is_some_and(|(stem, _)| stem == base))
             })
         })
@@ -197,7 +216,7 @@ fn listed_in_another_case(original: &Path, candidates: impl Iterator<Item = Path
 }
 
 #[cfg(target_arch = "wasm32")]
-fn find_in_another_case(_: &Path, _: impl Iterator<Item = PathBuf>, _: bool) -> Option<PathBuf> {
+pub(crate) fn find_in_another_case(_: &Path, _: impl Iterator<Item = PathBuf>, _: bool) -> Option<PathBuf> {
     None
 }
 
@@ -1993,8 +2012,7 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
                 // as any sidecar that is not XMP.
                 Err(why)
                     if why == lcc_meta::XmpError::TooComplex
-                        || (lcc_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
-                            && !matches!(&why, lcc_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+                        || (lcc_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok() && why != lcc_meta::XmpError::NoRdf) =>
                 {
                     return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
                 }
@@ -2209,6 +2227,18 @@ fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     })
 }
 
+/// The text of the sidecar at `path`, read to at most `max` bytes: an error that says why it can't be had.
+pub(crate) fn read_sidecar_text(path: &Path, max: u64) -> std::io::Result<String> {
+    String::from_utf8(read_capped(path, max)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text (a UTF-16 XMP file is not read)"))
+}
+
+/// Whether `text` holds a whole XMP packet: its closing `rdf:RDF` or `x:xmpmeta` tag is there. The parser is lenient,
+/// so a file cut off in the middle would otherwise be read as far as it goes.
+pub(crate) fn packet_is_whole(text: &str) -> bool {
+    text.contains("</rdf:RDF>") || text.contains("</x:xmpmeta>")
+}
+
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
 pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Option<(String, PathBuf)> {
     read_packet_at(original, kind, find_sidecar(original, naming))
@@ -2219,7 +2249,7 @@ pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Op
 fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> Option<(String, PathBuf)> {
     if let Some(sc) = sidecar {
         // A discovered sidecar keeps precedence even when reading it fails.
-        return read_capped(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
+        return read_sidecar_text(&sc, SIDECAR_READ_MAX).ok().map(|s| (s, sc));
     }
     if kind == MediaKind::Raw {
         let mut file = lcc_readcap::open_read(Path::new(original), lcc_readcap::Follow::Links).ok().map(|(f, _)| f);
@@ -2274,19 +2304,19 @@ pub(crate) fn read_beside(original: &str, naming: SidecarNaming, info: &crate::m
         log::warn!("read originals: {}: the sidecar could not be looked at; it is not compared", found.display());
         return None;
     };
-    let data = match read_packet_at(original, info.kind, Some(found.clone())) {
-        Some((packet, from)) => {
+    let data = match read_sidecar_text(&found, SIDECAR_READ_MAX) {
+        Ok(packet) => {
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
             match parse_sidecar(&packet, target) {
                 Ok(sc) => Some(sc.in_frame_of(info)),
                 Err(e) => {
-                    log::warn!("read originals: {}: {e}", from.display());
+                    log::warn!("read originals: {}: {e}", found.display());
                     None
                 }
             }
         }
-        None => {
-            log::warn!("read originals: {}: the sidecar could not be read", found.display());
+        Err(e) => {
+            log::warn!("read originals: {}: the sidecar could not be read: {e}", found.display());
             None
         }
     };
@@ -2508,9 +2538,10 @@ fn read_jpeg_app1<T>(reader: &mut (impl Read + Seek), header_span: u64, marker_s
 
 /// Photo ids touched by an op (for auto-write).
 pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
+    // no `_` arm: a new kind of op does not compile until it is put on one side or the other. A kind wrongly left
+    // out keeps its old value in the sidecar, and a later folder sync would read that back over the edit.
     match op {
-        // every edit the sidecar carries: a kind left out here keeps its old value in the sidecar,
-        // and a later folder sync would read that back over the edit
+        // every edit the sidecar carries
         Op::SetRating { id, .. }
         | Op::SetFlag { id, .. }
         | Op::SetLabel { id, .. }
@@ -2518,13 +2549,64 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
         | Op::SetMeta { id, .. }
         | Op::SetCaptured { id, .. }
         | Op::SetVideoTrim { id, .. }
-        | Op::SetVideoPoster { id, .. }
-            if !out.contains(id) =>
-        {
-            out.push(*id);
+        | Op::SetVideoPoster { id, .. } => {
+            if !out.contains(id) {
+                out.push(*id);
+            }
         }
         Op::Batch { ops } => ops.iter().for_each(|o| op_photos(o, out)),
-        _ => {}
+        // scores go in a sidecar only when the library asks for them: see `analysis_photos`
+        Op::SetAnalysis { .. } => {}
+        // nothing here writes a sidecar
+        Op::AddPhoto { .. }
+        | Op::RemovePhoto { .. }
+        | Op::SetDeleted { .. }
+        | Op::SetLocal { .. }
+        | Op::SetVersions { .. }
+        | Op::SetHistory { .. }
+        | Op::PushHistory { .. }
+        | Op::SetBefore { .. }
+        | Op::SetExported { .. }
+        | Op::SetMergeSources { .. }
+        | Op::SetCompanion { .. }
+        | Op::SetHistoryCursor { .. }
+        | Op::AddAlbum { .. }
+        | Op::RemoveAlbum { .. }
+        | Op::RenameAlbum { .. }
+        | Op::MoveAlbum { .. }
+        | Op::SetAlbumOrder { .. }
+        | Op::SetAlbumPhotos { .. }
+        | Op::SetAlbumPhotoOrder { .. }
+        | Op::SetAlbumCover { .. }
+        | Op::SetAlbumCreation { .. }
+        | Op::SetAlbumRules { .. }
+        | Op::AddStack { .. }
+        | Op::RemoveStack { .. }
+        | Op::SetStack { .. }
+        | Op::SetCullReport { .. }
+        | Op::SetFile { .. }
+        | Op::Relink { .. }
+        | Op::SetContent { .. }
+        | Op::SetEmbeddedLens { .. }
+        | Op::SetSensorNoise { .. }
+        | Op::SetAsShotWb { .. }
+        | Op::SetVideoMeta { .. }
+        | Op::SetLabelName { .. }
+        | Op::SetBrowsed { .. }
+        | Op::SetKind { .. }
+        | Op::SetSha1 { .. }
+        | Op::SetXmpStamp { .. }
+        | Op::SetRemote { .. }
+        | Op::SetPreview { .. }
+        | Op::SetKeyword { .. }
+        | Op::SetFolderRecord { .. }
+        | Op::SetSavedLocation { .. }
+        | Op::AddVignettingMap { .. }
+        | Op::SetVignettingMapState { .. }
+        | Op::ImportChunk { .. }
+        | Op::ImportUnchunk { .. }
+        | Op::ImportStatus { .. }
+        | Op::ImportDrop { .. } => {}
     }
 }
 
@@ -2855,7 +2937,17 @@ impl Session {
         let Some(orig) = file_path(p) else { return Ok(None) };
         let found = find_sidecar(orig, naming);
         let stat = found.as_deref().and_then(stat_file);
-        let Some((packet, from)) = read_packet_at(orig, p.kind, found) else { return Ok(None) };
+        let (packet, from) = match found {
+            // a sidecar that is there and can't be read is said so: it is not the same as a photo with no XMP
+            Some(sidecar) => match read_sidecar_text(&sidecar, SIDECAR_READ_MAX) {
+                Ok(packet) => (packet, sidecar),
+                Err(e) => return Err(EngineError::Other(format!("{}: {e}", sidecar.display()))),
+            },
+            None => match read_packet_at(orig, p.kind, None) {
+                Some(found) => found,
+                None => return Ok(None),
+            },
+        };
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.for_photo(p, orig);
         let warnings = sc.read_warnings(id, orig, || from.display().to_string());
@@ -2921,8 +3013,7 @@ impl Session {
         // (a regular file only, read bounded and counted; over the cap or empty reads as incomplete: an empty file has no
         // closing tag)
         let Ok(bytes) = read_capped(&f, MAX) else { return false };
-        let text = String::from_utf8_lossy(&bytes);
-        text.contains("</rdf:RDF>") || text.contains("</x:xmpmeta>")
+        packet_is_whole(&String::from_utf8_lossy(&bytes))
     }
 
     /// [`Session::sidecar_stat`] with the photo's sidecar naming already worked out (working it

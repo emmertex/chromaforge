@@ -3797,6 +3797,8 @@ mod tests_face_tiles;
 mod tests_facet_multi;
 #[cfg(test)]
 mod tests_facets;
+#[cfg(all(test, unix))]
+mod tests_fifo_reads;
 #[cfg(test)]
 mod tests_filesystem_history;
 #[cfg(test)]

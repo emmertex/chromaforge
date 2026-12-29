@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 
 /// The longest edge of the developed picture [`prepare`] makes for looking at.
 pub const PREVIEW_EDGE: usize = 3000;
+/// The largest raw read to look for a chart in, or to build a profile from.
+const MAX_CHART_BYTES: u64 = 2 << 30;
 
 /// The light a chart photo's greys measure through the file's colour matrix: information only (the
 /// light a profile is made for is always chosen; a camera's white balance doesn't say it).
@@ -228,11 +230,7 @@ pub struct ChartScan {
 /// Look for a ColorChecker in a raw file without developing it for display: `None` when there is
 /// none (or the file isn't a raw photo).
 pub fn scan_path(path: &str) -> Option<ChartScan> {
-    let len = std::fs::metadata(path).ok()?.len();
-    if len > 2 << 30 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), MAX_CHART_BYTES).ok()?;
     lcc_raw::probe(&bytes)?;
     let raw = lcc_raw::decode(&bytes).ok().filter(|r| !lcc_raw::color::is_rendered_rgb(&r.color))?;
     let frame = frame_of(&raw).ok()?;
@@ -265,11 +263,10 @@ pub fn body_key(serial: Option<&str>, file_name: Option<&str>) -> Option<String>
 
 /// [`prepare`] for a file (refused above 2 GB).
 pub fn prepare_path(path: &str) -> Result<Prepared, String> {
-    let len = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
-    if len > 2 << 30 {
-        return Err(format!("{path}: larger than 2 GB"));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), MAX_CHART_BYTES).map_err(|e| match e {
+        crate::bounded_read::ReadError::TooLarge(_) => format!("{path}: larger than 2 GB"),
+        e => format!("{path}: {e}"),
+    })?;
     let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str());
     prepare_named(&bytes, name)
 }
