@@ -558,7 +558,7 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
     h.app.session.selection.ids = vec![id; 201];
     assert_eq!(h.app.run("printui.print", json!({"path": path})).unwrap()["dialog"], "printReview");
     h.app
-        .run("printui.set", json!({"settings": {"image": {"repeatOne": true}, "layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}}))
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": true}, "layout": {"style": "singleImage", "grid": {"rows": 2, "cols": 1}}}}))
         .unwrap();
     h.app.session.selection.ids = vec![id];
     h.app.pending_job.as_mut().unwrap().1["ids"] = json!(vec![id.0; 300]);
@@ -577,7 +577,7 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
     }
     h.app.ui.dialog = None;
     h.app
-        .run("printui.set", json!({"settings": {"image": {"repeatOne": false}, "layout": {"singleImage": {"grid": {"rows": 1, "cols": 1}}}}}))
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": false}, "layout": {"style": "singleImage", "grid": {"rows": 1, "cols": 1}}}}))
         .unwrap();
 
     // the yes, then something is wrong: it is said

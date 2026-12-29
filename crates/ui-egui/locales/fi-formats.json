@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "Vain esikatselu: muokataan kameran upotettua JPEG-kuvaa ({})",
   "Preview only: {}": "Vain esikatselu: {}",
   "Previews ready for {done} photo{plural}": "Esikatselut valmiina {done} kuvalle{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Tulostusasetuksia ei voitu lukea, joten niiden muutoksia ei tallenneta: {e}",
   "Print settings not saved: {e}": "Tulostusasetuksia ei tallennettu: {e}",
   "Printed {n} page(s) to file": "Tiedostoon tulostettuja sivuja: {n}",
   "Profile {name}": "Profiili {name}",

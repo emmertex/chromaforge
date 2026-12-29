@@ -2527,6 +2527,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/print_ui.rs::center::toast_error::<problem>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/print_ui.rs::persist_reported::toast_error::Print settings not saved: {e}",
    "class": "failure"
   },

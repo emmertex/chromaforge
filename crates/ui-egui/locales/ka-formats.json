@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "მხოლოდ წინასწარი ხედი: რედაქტირდება კამერის ჩაშენებული JPEG ({})",
   "Preview only: {}": "მხოლოდ წინასწარი ხედი: {}",
   "Previews ready for {done} photo{plural}": "წინასწარი ხედები მზადაა ფოტოებისთვის: {done}{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "ბეჭდვის პარამეტრები ვერ წაიკითხა, ამიტომ მათი ცვლილებები არ შეინახება: {e}",
   "Print settings not saved: {e}": "ბეჭდვის პარამეტრები არ შეინახა: {e}",
   "Printed {n} page(s) to file": "ფაილში დაიბეჭდა {n} გვერდი",
   "Profile {name}": "პროფილი: {name}",

@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "Hanya pratinjau: yang diedit adalah JPEG bawaan kamera ({})",
   "Preview only: {}": "Hanya pratinjau: {}",
   "Previews ready for {done} photo{plural}": "Pratinjau untuk {done} foto{plural:.0} sudah siap",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Pengaturan cetak tidak dapat dibaca, sehingga perubahannya tidak akan disimpan: {e}",
   "Print settings not saved: {e}": "Pengaturan cetak tidak tersimpan: {e}",
   "Printed {n} page(s) to file": "{n} halaman dicetak ke file",
   "Profile {name}": "Profil {name}",
