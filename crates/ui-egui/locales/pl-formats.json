@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "Tylko podgląd: edycja pliku JPEG osadzonego przez aparat ({})",
   "Preview only: {}": "Tylko podgląd: {}",
   "Previews ready for {done} photo{plural}": "Podglądy gotowe dla zdjęć: {done}{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Nie udało się odczytać ustawień wydruku, więc ich zmiany nie zostaną zapisane: {e}",
   "Print settings not saved: {e}": "Nie zapisano ustawień drukowania: {e}",
   "Printed {n} page(s) to file": "Wydrukowano do pliku stron: {n}",
   "Profile {name}": "Profil {name}",

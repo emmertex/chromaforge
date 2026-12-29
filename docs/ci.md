@@ -1,7 +1,5 @@
 # CI and landing changes
 
-> **Last updated:** 2026-12-24 (code-owner approval and the `release` PR, as the rulesets have them)
-
 ## Branch & PR workflow (`staging` → `main` → `release`)
 
 - **Default branch**: `staging`. Open PRs against `staging`. PRs to `staging` run fast gate only (no tests), so don't enable auto-merge on them: whoever merges reads the diff first.
@@ -20,7 +18,26 @@
 | Push → `main` | skipped if batch PR marker `ci-tree-<tree>` exists; else full | same; else build + clippy + tests |
 | Push → `release` | none | none |
 
-- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `threads` (`crates/engine/threads.json`: every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure; then `cargo clippy` of `lcc-web` for wasm32 with `ci/wasm-clippy/clippy.toml`, which refuses the std clocks: they compile there and panic in the browser, so use `web_time`), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
+- **`cargo xtask ci --fast`**, one line per step, in the order they run:
+  - `fmt`
+  - `brand`
+  - `quarantine`: `cargo xtask quarantine check`
+  - `docs`
+  - `notes`: release-note entries (`docs/changelog/unreleased/README.md`)
+  - `i18n`: sorted catalogs, one set of them
+  - `windows`: `crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`
+  - `toasts`: `crates/ui-egui/toasts.json` errors ≠ plain toast
+  - `threads`: `crates/engine/threads.json`. Every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked
+  - `process-versions`: the numbers in `crates/develop/src/settings.rs` are V1 to Vn in order, and each has its row in `docs/process-versions.md`
+  - `clippy`: `-D warnings`; denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*` (JSON via `json_ext::JsonExt::field`)
+  - `heif`: clippy of `lcc-codecs` with the `heif` feature
+  - `stamp`: fmt + clippy of `sdk/stamp`; `--quick` runs its clippy only on changes
+  - `parity`
+  - `layers`
+  - `assets`
+  - `deny`
+  - `wasm`: single `cargo check`, per-crate fallback on failure; then `cargo clippy` of `lcc-web` for wasm32 with `ci/wasm-clippy/clippy.toml`, which refuses the std clocks: they compile there and panic in the browser, so use `web_time`
+  - `android`: `cargo xtask android check` (arm64; a full run adds x86_64), and `clippy` on `lcc-android`
 - **SDK tests** (`sdk-test`, full runs and `--quick`, not `--fast`): `cargo test` in every workspace under `sdk/` (the plug-in SDK, the examples, the stamp tool), which the root workspace excludes; `--quick` runs them when a file under `sdk/`, the toolchain or `.cargo/` changed.
 - **SIL**: `cargo xtask sil` (incl. `lcc-sync` proptests). Engine roundtrip (`crates/engine/tests/it/roundtrip.rs`) runs in `cargo test -p lcc-engine`.
 - **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). When `lcc-engine` or `lcc-ui-egui` was among the tested crates, `parity` takes the command and control ids from its test binary instead of building the CLI. Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.

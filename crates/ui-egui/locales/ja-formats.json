@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "プレビューのみ：カメラ内蔵のJPEGを編集中（{}）",
   "Preview only: {}": "プレビューのみ：{}",
   "Previews ready for {done} photo{plural}": "{done}枚のプレビューが完成しました{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "印刷設定を読み込めなかったため、変更は保存されません: {e}",
   "Print settings not saved: {e}": "プリント設定を保存できませんでした：{e}",
   "Printed {n} page(s) to file": "{n} ページをファイルに印刷しました",
   "Profile {name}": "プロファイル {name}",

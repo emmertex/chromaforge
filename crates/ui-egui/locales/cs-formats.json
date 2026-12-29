@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "Pouze náhled: úpravy vloženého JPEG z fotoaparátu ({})",
   "Preview only: {}": "Pouze náhled: {}",
   "Previews ready for {done} photo{plural}": "Připravené náhledy pro fotografie: {done}{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "Nastavení tisku se nepodařilo načíst, takže jeho změny se neuloží: {e}",
   "Print settings not saved: {e}": "Nastavení tisku nebylo uloženo: {e}",
   "Printed {n} page(s) to file": "Vytištěno do souboru, stran: {n}",
   "Profile {name}": "Profil {name}",

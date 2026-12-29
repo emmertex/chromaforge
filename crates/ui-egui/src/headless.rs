@@ -289,6 +289,22 @@ pub struct Headless {
     pub last_cursor: egui::CursorIcon,
     /// Files the pretend host drops on the window in the next frame (as a desktop host reports a drag-and-drop).
     pub dropped: Vec<std::path::PathBuf>,
+    /// Stays the last field: fields drop in this order, so it runs once `app` is gone.
+    #[cfg(test)]
+    _give_back: GiveBack,
+}
+
+/// Gives back what a dropped session's renders left in the GPU's recycled buffers. The pool is the whole process's, so
+/// without this a test that opens several sessions in turn keeps the earlier ones' buffers while it renders the next:
+/// memory that tests run side by side on a 16 GB machine don't have. It does not lower what one large session needs.
+#[cfg(test)]
+struct GiveBack;
+
+#[cfg(test)]
+impl Drop for GiveBack {
+    fn drop(&mut self) {
+        lcc_engine::memory::trim_now();
+    }
 }
 
 /// A file the pretend host drops on the window ([`Headless::dropped`]).
@@ -366,6 +382,8 @@ impl Headless {
             host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
+            #[cfg(test)]
+            _give_back: GiveBack,
         }
     }
 

@@ -416,6 +416,7 @@
   "Preview only: editing the camera's embedded JPEG ({})": "僅供預覽：正在編輯相機內嵌的 JPEG（{}）",
   "Preview only: {}": "僅供預覽：{}",
   "Previews ready for {done} photo{plural}": "已為 {done} 張照片建立預覽{plural:.0}",
+  "Print settings could not be read, so changes to them will not be saved: {e}": "無法讀取列印設定，因此對設定的變更不會儲存：{e}",
   "Print settings not saved: {e}": "列印設定未儲存：{e}",
   "Printed {n} page(s) to file": "已列印 {n} 頁到檔案",
   "Profile {name}": "描述檔 {name}",

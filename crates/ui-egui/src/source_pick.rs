@@ -3,8 +3,8 @@
 //! Collections). Every sidebar (the Classic and the modern one, and the modern source list) goes through
 //! [`clicked`], so they choose alike; what is chosen is a `library.source` call, the gesture's command.
 //!
-//! The rows a range takes are the ones drawn last frame, in the order drawn: what the person sees, folded sections and
-//! collapsed folders left out. Each source row says it was drawn with [`drawn`].
+//! The rows a range takes are the ones listed last frame, in the order listed: those of the open tree, scrolled out of
+//! view or not, folded sections and collapsed folders left out. Each source row says it is there with [`drawn`].
 
 use egui::{Context, Id, Response};
 use lcc_engine::{LibrarySource, Session, UnionMember};
@@ -54,7 +54,8 @@ fn anchor_id() -> Id {
     Id::new("source-pick-anchor")
 }
 
-/// A source row was drawn (call it every frame the row is on screen, in the order of the sidebar).
+/// A source row is in the sidebar (call it every frame, also while the row is scrolled out of view, in the order of the
+/// sidebar).
 pub(crate) fn drawn(ctx: &Context, section: Section, params: &Value) {
     let pass = ctx.cumulative_pass_nr();
     let (pressed, released) = ctx.input(|i| (i.pointer.any_pressed().then_some(i.modifiers), i.pointer.any_released()));

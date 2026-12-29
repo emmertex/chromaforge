@@ -196,6 +196,8 @@ impl DiskPhotos {
 }
 
 impl PhotoSource for PreparedPhotos {
+    /// The render made ahead, whatever `long_side` asks for: [`photo_sizes`] has sized it for every cell of the
+    /// document it was prepared for.
     fn image(&self, photo: &str, _long_side: usize) -> std::result::Result<Rgba8, String> {
         if let Some(disk) = &self.disk {
             return disk.image(photo);
@@ -211,24 +213,83 @@ impl PhotoSource for PreparedPhotos {
     fn image16(&self, photo: &str) -> Option<lcc_layout::render::Rgb16> {
         self.deep.get(photo).cloned()
     }
+    fn image16_size(&self, photo: &str) -> Option<(usize, usize)> {
+        self.deep.get(photo).filter(|d| d.is_valid()).map(|d| (d.width, d.height))
+    }
 }
 
-/// The longest side each photo `doc` places is rendered at: the largest a cell needs at `dpi`.
-fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
-    let k = dpi / lcc_layout::PT_PER_INCH;
-    let mut sizes: HashMap<String, usize> = HashMap::new();
+/// The developed (cropped, turned) width and height of each photo a layout places: what says how large a photo that
+/// fills its cell has to be rendered. A photo that is not here is sized by its cell alone.
+pub type Shapes = HashMap<String, (f64, f64)>;
+
+/// The [`Shapes`] of the library's photos that `doc` places.
+pub fn photo_shapes(s: &Session, doc: &Document) -> Shapes {
+    let mut shapes = Shapes::new();
+    for id in doc.pages.iter().flat_map(|p| &p.cells).filter_map(|c| c.as_photo()?.photo.as_deref()) {
+        if !shapes.contains_key(id)
+            && let Some(photo) = id.parse::<u64>().ok().and_then(|n| s.catalog.photo(PhotoId(n)))
+        {
+            shapes.insert(id.to_string(), crate::export::developed_size(photo));
+        }
+    }
+    shapes
+}
+
+/// The pixels on its long side that `p`'s picture needs to print at `k` pixels a point in a cell `w` by `h` points:
+/// the cell's longer side, or, for a picture that fills the cell, the longer side of the picture as it is scaled to
+/// cover it (longer than the cell's where their shapes differ).
+fn wanted_side(p: &lcc_layout::PhotoCell, shape: Option<&(f64, f64)>, w: f64, h: f64, k: f64) -> usize {
+    let by_cell = lcc_layout::render::cell_long_side(w.max(h), p.zoom, k);
+    let Some(&(iw, ih)) = shape.filter(|_| p.fit == lcc_layout::Fit::Fill) else { return by_cell };
+    // (a float to integer conversion saturates; a developed size is a whole number of pixels, at least 1)
+    let turns = lcc_layout::render::quarter_turns(p, iw as usize, ih as usize, w, h);
+    let (iw, ih) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+    let covering = (w / iw.max(1.0)).max(h / ih.max(1.0)) * iw.max(ih).max(1.0);
+    by_cell.max(lcc_layout::render::cell_long_side(covering, p.zoom, k))
+}
+
+/// How one photo of a job is rendered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RenderSize {
+    /// The side of the square the render is fitted in: its longest side.
+    side: usize,
+    /// The pixels the job counts for it: its largest cell's side squared (a render is counted that size even from a
+    /// smaller photo), or the render's own pixels where covering a cell of another shape makes it larger than that.
+    pixels: u64,
+}
+
+/// How each photo `doc` places is rendered: the largest a cell needs at `dpi`.
+fn photo_sizes(doc: &Document, dpi: f32, shapes: &Shapes) -> HashMap<String, RenderSize> {
+    let k = f64::from(dpi / lcc_layout::PT_PER_INCH);
+    let mut sizes: HashMap<String, RenderSize> = HashMap::new();
     for page in &doc.pages {
         for c in &page.cells {
             if let CellKind::Photo(p) = &c.kind
                 && let Some(id) = &p.photo
             {
-                let side = lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)).clamp(16, MAX_SIDE);
-                let e = sizes.entry(id.clone()).or_insert(0);
-                *e = (*e).max(side);
+                let (w, h) = (f64::from(c.rect.w), f64::from(c.rect.h));
+                let by_cell = lcc_layout::render::cell_long_side(w.max(h), p.zoom, k).clamp(16, MAX_SIDE) as u64;
+                let side = wanted_side(p, shapes.get(id), w, h, k).clamp(16, MAX_SIDE);
+                let e = sizes.entry(id.clone()).or_default();
+                e.side = e.side.max(side);
+                e.pixels = e.pixels.max(by_cell.saturating_mul(by_cell));
             }
         }
     }
+    for (id, size) in &mut sizes {
+        if let Some(&(w, h)) = shapes.get(id) {
+            let aspect = (w.max(h) / w.min(h).max(1.0)).max(1.0);
+            let side = size.side as f64;
+            size.pixels = size.pixels.max((side * side / aspect).ceil() as u64);
+        }
+    }
     sizes
+}
+
+/// [`photo_sizes`]' sides for photos whose shapes are not known.
+#[cfg(test)]
+fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
+    photo_sizes(doc, dpi, &Shapes::new()).into_iter().map(|(id, size)| (id, size.side)).collect()
 }
 
 /// What a job writes, which decides what it holds in memory besides the renders.
@@ -249,21 +310,21 @@ pub enum JobOutput {
 }
 
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
-/// longest side squared, as a render is made that size even from a smaller photo; 4 bytes a pixel, 16 for 16-bit
+/// longest side squared, as a render is made that size even from a smaller photo, or more where a photo of another
+/// shape fills its cell, [`photo_sizes`]; 4 bytes a pixel, 16 for 16-bit
 /// output, which keeps a deep copy and the raw samples too, 22 where a PDF may embed a photo both ways up for Rotate
 /// to Fit), and what `output` holds of the pages (encoded pages are an estimate: half a byte a page pixel), and the
 /// working memory of one render being made ([`render_transient`], which a job is claimed for more of where its grant
 /// has the room).
-pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput) -> u64 {
+pub fn render_need(doc: &Document, shapes: &Shapes, dpi: f32, depth: OutputDepth, output: JobOutput) -> u64 {
     let turned = || doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
     let pixel = match depth {
         OutputDepth::U16 if turned() => 22,
         OutputDepth::U16 => 16,
         _ => 4,
     };
-    let renders =
-        photo_sides(doc, dpi).values().fold(0u64, |sum, side| sum.saturating_add((*side as u64).saturating_mul(*side as u64).saturating_mul(pixel)));
-    renders.saturating_add(page_need(doc, dpi, output)).saturating_add(render_transient(doc, dpi, depth))
+    let renders = photo_sizes(doc, dpi, shapes).values().fold(0u64, |sum, size| sum.saturating_add(size.pixels.saturating_mul(pixel)));
+    renders.saturating_add(page_need(doc, dpi, output)).saturating_add(render_transient(doc, shapes, dpi, depth))
 }
 
 /// What `output` holds of `doc`'s pages ([`render_need`]).
@@ -294,9 +355,9 @@ fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
 /// a byte and a half a pixel, twice that where Rotate to Fit may embed it both ways up) and the pages as in
 /// [`render_need`], and the working memory of one render ([`render_transient`]); on disk, every render. 8-bit only: a
 /// 16-bit PDF keeps its pictures' samples whole.
-pub fn spill_need(doc: &Document, dpi: f32, output: JobOutput) -> (u64, u64) {
+pub fn spill_need(doc: &Document, shapes: &Shapes, dpi: f32, output: JobOutput) -> (u64, u64) {
     let turned = doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
-    let areas: Vec<u64> = photo_sides(doc, dpi).values().map(|side| (*side as u64).saturating_mul(*side as u64)).collect();
+    let areas: Vec<u64> = photo_sizes(doc, dpi, shapes).values().map(|size| size.pixels).collect();
     let all = areas.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
     let largest = areas.iter().copied().max().unwrap_or(0);
     let pictures = all.saturating_mul(if turned { 6 } else { 3 }) / 2;
@@ -305,7 +366,7 @@ pub fn spill_need(doc: &Document, dpi: f32, output: JobOutput) -> (u64, u64) {
         .saturating_mul(SPILL_AT_ONCE)
         .saturating_add(pictures)
         .saturating_add(page_need(doc, dpi, output))
-        .saturating_add(render_transient(doc, dpi, OutputDepth::U8));
+        .saturating_add(render_transient(doc, shapes, dpi, OutputDepth::U8));
     (memory, all.saturating_mul(4))
 }
 
@@ -334,9 +395,11 @@ const SOURCE_MAX_PIXELS: u64 = 64_000_000;
 /// What one render in flight holds besides what the job keeps ([`RENDER_TRANSIENT_8`]), at the largest side `doc`
 /// places at `dpi`, and the decode of the source it comes from where that is more than a preview. A job is claimed for
 /// one of these at least, and for as many more as its grant has room for, which is how many renders it makes at once.
-pub fn render_transient(doc: &Document, dpi: f32, depth: OutputDepth) -> u64 {
-    let largest = photo_sides(doc, dpi).values().copied().max().unwrap_or(0) as u64;
-    render_transient_px(largest.saturating_mul(largest), largest, depth)
+pub fn render_transient(doc: &Document, shapes: &Shapes, dpi: f32, depth: OutputDepth) -> u64 {
+    let sizes = photo_sizes(doc, dpi, shapes);
+    let pixels = sizes.values().map(|size| size.pixels).max().unwrap_or(0);
+    let long = sizes.values().map(|size| size.side as u64).max().unwrap_or(0);
+    render_transient_px(pixels, long, depth)
 }
 
 /// [`render_transient`] for one render of `pixels` pixels whose longest side is `long_side` (a render that is not
@@ -393,6 +456,7 @@ enum Disk {
 /// What the disk can do for a job that memory can't hold; `free_space` is [`lcc_sysmem::free_disk_space`].
 fn disk_for(
     doc: &Document,
+    shapes: &Shapes,
     dpi: f32,
     depth: OutputDepth,
     output: JobOutput,
@@ -404,8 +468,9 @@ fn disk_for(
         return Disk::NoUse;
     }
     let Some(root) = root else { return Disk::NoUse };
-    let (memory, scratch) = spill_need(doc, dpi, output);
-    if memory >= render_need(doc, dpi, depth, output) || !budget.ledger.fits(JobClass::Render, memory, &budget.machine, budget.override_bytes) {
+    let (memory, scratch) = spill_need(doc, shapes, dpi, output);
+    if memory >= render_need(doc, shapes, dpi, depth, output) || !budget.ledger.fits(JobClass::Render, memory, &budget.machine, budget.override_bytes)
+    {
         return Disk::NoUse;
     }
     // what a job that was cut off left doesn't count against this one
@@ -417,8 +482,10 @@ fn disk_for(
 /// [`precheck_job`] for a job that can keep its renders on disk: `Ok(true)` to do so (`asked`, and it helps),
 /// `Ok(false)` to hold them; a refusal offers the disk where it would do, and where it was asked for without the
 /// room says what is missing.
+#[allow(clippy::too_many_arguments)]
 pub fn precheck_print(
     doc: &Document,
+    shapes: &Shapes,
     dpi: f32,
     depth: OutputDepth,
     output: JobOutput,
@@ -426,12 +493,13 @@ pub fn precheck_print(
     root: Option<&std::path::Path>,
     asked: bool,
 ) -> std::result::Result<bool, PrepareError> {
-    precheck_print_with(doc, dpi, depth, output, budget, root, asked, &lcc_sysmem::free_disk_space)
+    precheck_print_with(doc, shapes, dpi, depth, output, budget, root, asked, &lcc_sysmem::free_disk_space)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn precheck_print_with(
     doc: &Document,
+    shapes: &Shapes,
     dpi: f32,
     depth: OutputDepth,
     output: JobOutput,
@@ -440,10 +508,10 @@ fn precheck_print_with(
     asked: bool,
     free_space: &dyn Fn(&std::path::Path) -> Option<u64>,
 ) -> std::result::Result<bool, PrepareError> {
-    match precheck_job(doc, dpi, depth, output, budget) {
+    match precheck_job(doc, shapes, dpi, depth, output, budget) {
         Ok(()) => Ok(false),
         Err(PrepareError::Refusal(mut refusal)) => {
-            match disk_for(doc, dpi, depth, output, budget, root, free_space) {
+            match disk_for(doc, shapes, dpi, depth, output, budget, root, free_space) {
                 Disk::Offer { .. } if asked => return Ok(true),
                 Disk::Offer { scratch, free } => refusal.advice.push(Advice::UseDisk { scratch_bytes: scratch, free_bytes: free }),
                 Disk::NoRoom { scratch, free } if asked => {
@@ -465,14 +533,14 @@ pub fn spill_asked(p: &Value) -> Result<bool> {
     }
 }
 
-/// A warning when some photo would have to be rendered larger than one can be, so prints below `dpi`.
-fn below_resolution(doc: &Document, dpi: f32) -> u64 {
-    let k = dpi / lcc_layout::PT_PER_INCH;
+/// How many photos would have to be rendered larger than one can be, so print below `dpi`.
+fn below_resolution(doc: &Document, shapes: &Shapes, dpi: f32) -> u64 {
+    let k = f64::from(dpi / lcc_layout::PT_PER_INCH);
     let mut over: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for c in doc.pages.iter().flat_map(|p| &p.cells) {
         if let CellKind::Photo(p) = &c.kind
             && let Some(id) = &p.photo
-            && lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)) > MAX_SIDE
+            && wanted_side(p, shapes.get(id), f64::from(c.rect.w), f64::from(c.rect.h), k) > MAX_SIDE
         {
             over.insert(id);
         }
@@ -480,8 +548,8 @@ fn below_resolution(doc: &Document, dpi: f32) -> u64 {
     over.len() as u64
 }
 
-fn below_resolution_warning(doc: &Document, dpi: f32) -> Option<String> {
-    let n = below_resolution(doc, dpi);
+fn below_resolution_warning(doc: &Document, shapes: &Shapes, dpi: f32) -> Option<String> {
+    let n = below_resolution(doc, shapes, dpi);
     (n > 0).then(|| format!("{n} photo(s) print below the resolution asked for: a photo is rendered at most {MAX_SIDE} pixels on its long side"))
 }
 
@@ -621,8 +689,15 @@ fn pressure_stop(held: u64) -> Refusal {
 
 /// Refuses a job this computer can't hold, without reserving anything: asked before the person is asked about the job
 /// or about a file name.
-pub fn precheck_job(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput, budget: &JobBudget) -> std::result::Result<(), PrepareError> {
-    let need = render_need(doc, dpi, depth, output);
+pub fn precheck_job(
+    doc: &Document,
+    shapes: &Shapes,
+    dpi: f32,
+    depth: OutputDepth,
+    output: JobOutput,
+    budget: &JobBudget,
+) -> std::result::Result<(), PrepareError> {
+    let need = render_need(doc, shapes, dpi, depth, output);
     budget.ledger.precheck(JobClass::Render, need, &budget.machine, budget.override_bytes).map_err(PrepareError::Refusal)
 }
 
@@ -652,7 +727,7 @@ pub fn review_of(
         pages: doc.pages.len() as u64,
         library_size: s.catalog.photos().count() as u64,
         basis,
-        reduced: below_resolution(doc, dpi),
+        reduced: below_resolution(doc, &photo_shapes(s, doc), dpi),
         area_limit_mm2: s.print_confirm_area_mm2,
     })
 }
@@ -750,16 +825,17 @@ fn prepare(
     owner: &'static str,
     spill: Option<&std::path::Path>,
 ) -> std::result::Result<Prepared, PrepareError> {
-    let sizes = photo_sides(doc, dpi);
+    let shapes = photo_shapes(s, doc);
+    let sizes = photo_sizes(doc, dpi, &shapes);
     if sizes.len() > MAX_PHOTOS {
         return Err(PrepareError::Failed(format!("a layout renders at most {MAX_PHOTOS} photos")));
     }
     let need = match spill {
-        Some(_) => spill_need(doc, dpi, output).0,
-        None => render_need(doc, dpi, depth, output),
+        Some(_) => spill_need(doc, &shapes, dpi, output).0,
+        None => render_need(doc, &shapes, dpi, depth, output),
     };
     let at_once = sizes.len().min(render_width()).max(1);
-    let each = render_transient(doc, dpi, if spill.is_some() { OutputDepth::U8 } else { depth });
+    let each = render_transient(doc, &shapes, dpi, if spill.is_some() { OutputDepth::U8 } else { depth });
     let (claim, more) = budget
         .ledger
         .try_claim_up_to(JobClass::Render, need, each, (at_once - 1) as u64, owner, &budget.machine, budget.override_bytes)
@@ -770,13 +846,15 @@ fn prepare(
     let mut jobs = Vec::with_capacity(sizes.len());
     let mut infos = HashMap::new();
     let numbers = photo_numbers(doc);
-    for (key, side) in sizes {
+    for (key, size) in sizes {
         let id = PhotoId(key.parse::<u64>().map_err(|_| PrepareError::Failed(format!("{key:?} is not a photo id")))?);
         let photo = s.catalog.photo(id).ok_or_else(|| PrepareError::Failed(format!("no photo {key}")))?;
         infos.insert(key.clone(), photo_info_at(photo, numbers.get(key.as_str()).copied().unwrap_or(0)));
-        jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
+        let job =
+            s.export_job(id, size.side, size.side, OutputSpace::Srgb, depth).map_err(|why| PrepareError::Failed(format!("photo {key}: {why}")))?;
+        jobs.push((key, job));
     }
-    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width, held })
+    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, &shapes, dpi), finish: None, scratch, width, held })
 }
 
 /// Runs the jobs from [`prepare_jobs`].
@@ -846,7 +924,7 @@ pub fn run_jobs_watched(
             })
         };
         for (key, image) in done {
-            let (mut image, d) = image.map_err(RenderStop::Failed)?;
+            let (mut image, d) = image.map_err(|why| RenderStop::Failed(format!("photo {key}: {why}")))?;
             if let Some(finish) = &finish {
                 finish.apply8(&mut image);
             }
@@ -882,18 +960,28 @@ pub fn render_document(
     opt: &RenderOptions,
     budget: &JobBudget,
 ) -> std::result::Result<(Vec<Rendered>, Option<String>, Option<Claim>), PrepareError> {
+    render_counted(s, doc, &page_counts(doc), opt, budget)
+}
+
+/// [`render_document`] with each page's `{Page}` and `{Pages}` given ([`page_counts`]).
+fn render_counted(
+    s: &mut Session,
+    doc: &Document,
+    counts: &[(usize, usize)],
+    opt: &RenderOptions,
+    budget: &JobBudget,
+) -> std::result::Result<(Vec<Rendered>, Option<String>, Option<Claim>), PrepareError> {
     let failed = |e: String| PrepareError::Failed(e);
     doc.validate().map_err(|e| failed(e.to_string()))?;
     let output = JobOutput::Raster { bleed: opt.include_bleed };
     let prepared = prepare_jobs(s, doc, opt.dpi, output, budget, "page render")?;
     let mut photos = run_jobs(prepared).map_err(PrepareError::from)?;
     let text = shaped_text(doc.kind);
-    let counts = page_counts(doc);
     let pages = doc
         .pages
         .iter()
         .zip(counts)
-        .map(|(p, (page, pages))| {
+        .map(|(p, &(page, pages))| {
             render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, ..*opt }).map_err(|e| failed(e.to_string()))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -941,7 +1029,10 @@ fn render_refused(command: &str, e: PrepareError) -> EngineError {
     }
 }
 
-/// The catalog name of a creation kind (`Creation::kind`).
+/// Every creation kind.
+const KINDS: [CreationKind; 4] = [CreationKind::Print, CreationKind::Book, CreationKind::Slideshow, CreationKind::Web];
+
+/// The catalog name of a creation kind (`Creation::kind`): the one table of the names, which [`kind_of`] reads back.
 pub fn kind_name(k: CreationKind) -> &'static str {
     match k {
         CreationKind::Print => "print",
@@ -965,7 +1056,7 @@ fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) ->
         let name = p.get("template").and_then(Value::as_str).ok_or_else(|| bad(c, "give a `template` name or a `document`"))?;
         let t = find_template(name).ok_or_else(|| bad(c, format!("no template named {name:?} (see layout.templates)")))?;
         let ids: Vec<String> = s.targets(p)?.into_iter().map(|id| id.0.to_string()).collect();
-        let repeat = p.get("repeatOne").and_then(Value::as_bool).unwrap_or(false);
+        let repeat = flag_param(c, p, "repeatOne")?;
         t.instantiate(&ids, repeat).map_err(|e| bad(c, e.to_string()))?
     };
     if let Some(k) = kind
@@ -977,16 +1068,52 @@ fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) ->
 }
 
 fn templates(_: &mut Session, p: &Value) -> Result<Value> {
-    let kind = p.get("kind").and_then(Value::as_str);
+    let kind = kind_param("layout.templates", p)?;
     let list: Vec<Value> = builtin_templates()
         .into_iter()
-        .filter(|t| kind.is_none_or(|k| kind_name(t.document.kind) == k))
+        .filter(|t| kind.is_none_or(|k| t.document.kind == k))
         .map(|t| {
             let slots: usize = t.document.pages.iter().map(|p| p.photo_cells().count()).sum();
             json!({"name": t.name, "kind": kind_name(t.document.kind), "builtin": t.builtin, "pages": t.document.pages.len(), "photoCells": slots, "page": {"w": t.document.page.size.w, "h": t.document.page.size.h}})
         })
         .collect();
     Ok(json!({"templates": list}))
+}
+
+/// What a page render writes, told by the end of its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageFile {
+    Pdf,
+    Png,
+    Jpeg,
+}
+
+/// The [`PageFile`] `path` names: `.pdf`, `.png`, `.jpg` / `.jpeg` / `.jpe` (in any case) or no extension, which is
+/// JPEG. Any other extension is refused: JPEG bytes under a `.tif` name are a file nothing reads as what it says.
+fn page_file(path: &str) -> std::result::Result<PageFile, String> {
+    let ext = crate::export::split_file_name(path).2.map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => Ok(PageFile::Pdf),
+        Some("png") => Ok(PageFile::Png),
+        None | Some("" | "jpg" | "jpeg" | "jpe") => Ok(PageFile::Jpeg),
+        Some(other) => Err(format!("a \".{other}\" file can't be written: give a path ending in .jpg, .png or .pdf")),
+    }
+}
+
+/// The layout a render of `doc` draws from. A saved book whose cells are still the ones its carried book produces is
+/// drawn where the book's own pages and export put things (bleed and empty slots included); what a layout cannot say is
+/// named in the second value. Any other layout is drawn as it is.
+fn as_drawn(doc: Document, bleed: bool, guides: bool) -> (Document, Option<String>) {
+    if doc.kind != CreationKind::Book {
+        return (doc, None);
+    }
+    match lcc_book::layoutdoc::restore(&doc, "") {
+        Ok(r) if r.fidelity == lcc_book::layoutdoc::Fidelity::Exact => {
+            let left = lcc_book::layoutdoc::not_in_layout(&r.book).map(|what| format!("not drawn here (book.export draws them): {what}"));
+            (lcc_book::layoutdoc::render_layout(&r.book, bleed, guides), left)
+        }
+        _ => (doc, None),
+    }
 }
 
 fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result<Value> {
@@ -999,25 +1126,27 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
     if !(dpi.is_finite() && dpi > 0.0) {
         return Err(bad(c, "dpi must be a positive number"));
     }
-    let opt = RenderOptions {
-        dpi,
-        include_bleed: p.get("bleed").and_then(Value::as_bool).unwrap_or(false),
-        show_guides: p.get("guides").and_then(Value::as_bool).unwrap_or(false),
-        ..RenderOptions::default()
-    };
+    let file = page_file(path).map_err(|e| bad(c, e))?;
+    let opt = RenderOptions { dpi, include_bleed: flag_param(c, p, "bleed")?, show_guides: flag_param(c, p, "guides")?, ..RenderOptions::default() };
+    let crop_marks = flag_param(c, p, "cropMarks")?;
     let as_bad = |e: EngineError| match e {
         EngineError::Other(msg) => bad(c, msg),
         e => e,
     };
     // (only a print to PDF uses it, but a wrong value is an error everywhere)
     let asked = spill_asked(p).map_err(as_bad)?;
+    // (on the document as given: its cell numbers are the caller's)
     check_photos(s, &doc).map_err(|e| bad(c, e))?;
+    // the pages are numbered from the document as given too
+    let counts = page_counts(&doc);
+    // (a PDF page always has its bleed)
+    let (doc, not_drawn) = as_drawn(doc, opt.include_bleed || file == PageFile::Pdf, opt.show_guides);
     // one reading of the machine, for the check and the claim
     let budget = JobBudget::here(s.job_memory_override, None);
     // a large print is asked about, once the computer is known to hold it (books have their own page limit)
     let mut spill = false;
     if kind == CreationKind::Print {
-        let pdf = path.to_ascii_lowercase().ends_with(".pdf");
+        let pdf = file == PageFile::Pdf;
         let (at, output) = if pdf {
             (dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI), JobOutput::Pdf)
         } else {
@@ -1027,20 +1156,22 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let named = p.get("ids").is_some() || p.get("document").is_some() || !s.selection.ids.is_empty();
         let basis = if named { SelectionBasis::Selection } else { SelectionBasis::AllVisible };
         let review = review_of(s, &doc, at, destination, 1, basis);
+        let shapes = photo_shapes(s, &doc);
         if pdf {
-            spill = precheck_print(&doc, at, OutputDepth::U8, output, &budget, s.scratch_dir.as_deref(), asked).map_err(|e| render_refused(c, e))?;
+            spill = precheck_print(&doc, &shapes, at, OutputDepth::U8, output, &budget, s.scratch_dir.as_deref(), asked)
+                .map_err(|e| render_refused(c, e))?;
         } else if review.is_some() {
-            precheck_job(&doc, at, OutputDepth::U8, output, &budget).map_err(|e| render_refused(c, e))?;
+            precheck_job(&doc, &shapes, at, OutputDepth::U8, output, &budget).map_err(|e| render_refused(c, e))?;
         }
         confirmed(p, review).map_err(as_bad)?;
     }
-    if path.to_ascii_lowercase().ends_with(".pdf") {
+    if file == PageFile::Pdf {
         // vector PDF: photos at `dpi` (36–1200), shaped text with embedded fonts, optional crop marks.
         // The call has no print settings, so its page is a Single Image: `cropMarks` always applies.
         s.check_write_target(path).map_err(|e| bad(c, e))?;
         let mut settings = lcc_print::PrintSettings::default();
         settings.job.dpi = dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI);
-        settings.options.crop_marks = p.get("cropMarks").and_then(Value::as_bool).unwrap_or(false);
+        settings.options.crop_marks = crop_marks;
         let prepared = prepare_jobs_spilling(s, &doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, &budget, "page render", spill)
             .map_err(|e| render_refused(c, e))?;
         let photos = run_jobs(prepared).map_err(|e| render_refused(c, e.into()))?;
@@ -1049,11 +1180,12 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
             &settings,
             &photos,
             &shaped_text(doc.kind),
-            &lcc_print::output::PdfOptions { page_counts: page_counts(&doc), ..Default::default() },
+            &lcc_print::output::PdfOptions { page_counts: counts, ..Default::default() },
             &mut |_, _| true,
         )
         .map_err(|e| bad(c, e.to_string()))?;
         out.warnings.extend(photos.warning().map(str::to_string));
+        out.warnings.extend(not_drawn);
         let bytes = out.files.into_iter().next().ok_or_else(|| bad(c, "the PDF was not written"))?;
         // checked again: the render took a while
         s.check_write_target(path).map_err(|e| bad(c, e))?;
@@ -1064,15 +1196,15 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
     if dpi > lcc_layout::render::MAX_DPI {
         return Err(bad(c, format!("dpi must be at most {} for JPEG and PNG pages", lcc_layout::render::MAX_DPI)));
     }
-    let format = if path.to_ascii_lowercase().ends_with(".png") { ExportFormat::Png } else { ExportFormat::Jpeg };
-    let (pages, warning, _claim) = render_document(s, &doc, &opt, &budget).map_err(|e| render_refused(c, e))?;
+    let format = if file == PageFile::Png { ExportFormat::Png } else { ExportFormat::Jpeg };
+    let (pages, warning, _claim) = render_counted(s, &doc, &counts, &opt, &budget).map_err(|e| render_refused(c, e))?;
     // every file is checked before the first is written: a page numbered onto an original leaves no partial set
     let targets = page_paths(path, pages.len(), 3, None);
     for target in &targets {
         s.check_write_target(target).map_err(|e| bad(c, e))?;
     }
     let mut written = Vec::new();
-    let mut warnings: Vec<String> = warning.into_iter().collect();
+    let mut warnings: Vec<String> = warning.into_iter().chain(not_drawn).collect();
     for (page, target) in pages.iter().zip(targets) {
         let bytes = encode_image(&page.image, &ExportOptions { format, quality: 92, ..Default::default() }).map_err(|e| bad(c, e))?;
         crate::export::write_file(&target, &bytes).map_err(|e| bad(c, e))?;
@@ -1116,13 +1248,30 @@ pub fn page_paths(path: &str, pages: usize, width: usize, default_ext: Option<&s
     (1..=pages).map(|n| numbered_page_path(path, n, width, default_ext)).collect()
 }
 
+/// A call's `kind` parameter: `None` when absent or null; anything but the name of a kind is an error.
+fn kind_param(c: &str, p: &Value) -> Result<Option<CreationKind>> {
+    match p.get("kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(kind_of).map(Some).ok_or_else(|| bad(c, format!("unknown kind {v} (print, book, slideshow or web)"))),
+    }
+}
+
+/// The kind `creation.save` makes: `kind`, else the one its `document` or `template` is. Never assumed: a call that
+/// says nothing about it is refused, not saved as a print.
 fn creation_kind(c: &str, p: &Value) -> Result<CreationKind> {
-    match p.get("kind").and_then(Value::as_str).unwrap_or("print") {
-        "print" => Ok(CreationKind::Print),
-        "book" => Ok(CreationKind::Book),
-        "slideshow" => Ok(CreationKind::Slideshow),
-        "web" => Ok(CreationKind::Web),
-        k => Err(bad(c, format!("unknown kind {k:?} (print, book, slideshow or web)"))),
+    if let Some(k) = kind_param(c, p)? {
+        return Ok(k);
+    }
+    let of_document = || p.get("document")?.get("kind")?.as_str().and_then(kind_of);
+    let of_template = || p.get("template")?.as_str().and_then(find_template).map(|t| t.document.kind);
+    of_document().or_else(of_template).ok_or_else(|| bad(c, "missing kind (print, book, slideshow or web)"))
+}
+
+/// A yes-or-no parameter: false when absent or null, an error for anything that is not `true` or `false`.
+fn flag_param(c: &str, p: &Value, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| bad(c, format!("`{key}` must be true or false, not {v}"))),
     }
 }
 
@@ -1132,11 +1281,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?;
     if settings_kind(kind) && p.get("document").is_none() && p.get("template").is_none() {
         let settings = p.get("settings").cloned().unwrap_or_else(|| json!({}));
-        let photos = s.targets(p)?.into_iter().filter(|i| s.catalog.photo(*i).is_some()).collect();
+        let (photos, missing) = in_library(s, s.targets(p)?);
         let id = save_settings(s, kind, name, settings, photos)?;
-        return Ok(json!({"id": id.0, "kind": kind_name(kind), "pages": 0}));
+        return Ok(with_missing(json!({"id": id.0, "kind": kind_name(kind), "pages": 0}), missing));
     }
     let doc = document_from(s, c, p, Some(kind))?;
+    if settings_kind(kind) && doc.settings.is_none() {
+        return Err(bad(c, format!("the document has no settings: a {} is its settings", kind_name(kind))));
+    }
     let photos = placed_photos(s, c, &doc)?;
     let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
     let id = s.catalog.alloc_album_id();
@@ -1190,21 +1342,25 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if p.get("document").is_none() && settings_kind(kind) {
         let settings = p.get("settings").cloned().ok_or_else(|| bad(c, "missing document or settings"))?;
-        let photos = ids_param(s, p);
+        let (photos, missing) = ids_param(s, c, p)?;
         update_settings(s, id, kind, settings, photos)?;
-        return Ok(json!({"id": id.0, "pages": 0}));
+        return Ok(with_missing(json!({"id": id.0, "pages": 0}), missing));
     }
     let d = p.get("document").ok_or_else(|| bad(c, "missing document"))?;
     let doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
     if doc.kind != kind {
         return Err(bad(c, "the document's kind differs from the creation's"));
     }
+    // a settings creation given as a whole document must bring its settings: none would erase the stored ones
+    if settings_kind(kind) && doc.settings.is_none() {
+        return Err(bad(c, "the document has no settings; give `settings`, or a document that has them"));
+    }
     if doc.pages.is_empty() && settings_kind(kind) {
-        // a settings creation given as a whole document: the photos stay unless `ids` are given
+        // the photos stay unless `ids` are given
         let settings = doc.settings.clone().unwrap_or_else(|| json!({}));
-        let photos = ids_param(s, p);
+        let (photos, missing) = ids_param(s, c, p)?;
         update_settings(s, id, kind, settings, photos)?;
-        return Ok(json!({"id": id.0, "pages": 0}));
+        return Ok(with_missing(json!({"id": id.0, "pages": 0}), missing));
     }
     let photos = placed_photos(s, c, &doc)?;
     let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
@@ -1221,13 +1377,7 @@ pub fn settings_kind(k: CreationKind) -> bool {
 
 /// The kind a catalog `Creation::kind` names.
 pub fn kind_of(name: &str) -> Option<CreationKind> {
-    match name {
-        "print" => Some(CreationKind::Print),
-        "book" => Some(CreationKind::Book),
-        "slideshow" => Some(CreationKind::Slideshow),
-        "web" => Some(CreationKind::Web),
-        _ => None,
-    }
+    KINDS.into_iter().find(|k| kind_name(*k) == name)
 }
 
 fn settings_document(kind: CreationKind, settings: Value) -> Result<String> {
@@ -1253,11 +1403,17 @@ pub fn creations_of(s: &Session, kind: Option<CreationKind>) -> Vec<SavedCreatio
         .albums()
         .filter_map(|a| {
             let cr = a.creation.as_ref()?;
-            let k = kind_of(&cr.kind)?;
+            let Some(k) = kind_of(&cr.kind) else {
+                log::warn!("saved creation {}: unknown kind {:?} (made by a newer version?); it is not listed", a.id.0, cr.kind);
+                return None;
+            };
             if kind.is_some_and(|want| want != k) {
                 return None;
             }
-            let settings = serde_json::from_str::<Value>(&cr.document).ok().and_then(|d| d.get("settings").cloned()).unwrap_or(Value::Null);
+            let stored = serde_json::from_str::<Value>(&cr.document)
+                .inspect_err(|e| log::warn!("saved creation {}: the stored layout is damaged: {e}", a.id.0))
+                .ok();
+            let settings = stored.and_then(|d| d.get("settings").cloned()).unwrap_or(Value::Null);
             Some(SavedCreation { id: a.id, name: a.name.clone(), kind: k, settings, photos: s.catalog.album_photo_order(a.id) })
         })
         .collect()
@@ -1288,17 +1444,44 @@ pub fn update_settings(s: &mut Session, id: AlbumId, kind: CreationKind, setting
     s.commit(&format!("Edit {}", kind.label()), Op::Batch { ops })
 }
 
-/// The `ids` a call gives (photos not in the catalog dropped); `None` without `ids`.
-fn ids_param(s: &Session, p: &Value) -> Option<Vec<PhotoId>> {
-    let a = p.get("ids")?.as_array()?;
-    Some(a.iter().filter_map(Value::as_u64).map(PhotoId).filter(|i| s.catalog.photo(*i).is_some()).collect())
+/// The photos a call's `ids` replace a creation's with (`None` without `ids`), and how many of them are no longer in the
+/// library. Anything but a list of photo ids is an error ([`Session::targets`]' rule), never a shorter list, and so is a
+/// list of which no photo is left: it would empty the collection, which only an empty list asks for.
+fn ids_param(s: &Session, c: &str, p: &Value) -> Result<(Option<Vec<PhotoId>>, usize)> {
+    match p.get("ids") {
+        None | Some(Value::Null) => Ok((None, 0)),
+        Some(_) => {
+            let asked = s.targets(p)?;
+            let none_asked = asked.is_empty();
+            let (photos, missing) = in_library(s, asked);
+            if photos.is_empty() && !none_asked {
+                return Err(bad(c, "none of those photos is in the library"));
+            }
+            Ok((Some(photos), missing))
+        }
+    }
+}
+
+/// `ids` without the photos that are not in the library, and how many those were.
+fn in_library(s: &Session, mut ids: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
+    let asked = ids.len();
+    ids.retain(|i| s.catalog.photo(*i).is_some());
+    let missing = asked - ids.len();
+    (ids, missing)
+}
+
+/// `reply` saying how many of the photos asked for were left out, when some were.
+fn with_missing(mut reply: Value, missing: usize) -> Value {
+    if missing > 0
+        && let Some(o) = reply.as_object_mut()
+    {
+        o.insert("missingPhotos".into(), json!(missing));
+    }
+    reply
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = match p.get("kind").and_then(Value::as_str) {
-        Some(k) => Some(kind_of(k).ok_or_else(|| bad("creation.list", format!("unknown kind {k:?} (print, book, slideshow or web)")))?),
-        None => None,
-    };
+    let kind = kind_param("creation.list", p)?;
     let v: Vec<Value> = creations_of(s, kind)
         .into_iter()
         .map(|c| json!({"id": c.id.0, "name": c.name, "kind": kind_name(c.kind), "photos": c.photos.len()}))
@@ -1451,7 +1634,8 @@ fn admit_contact_sheet(s: &mut Session, p: &Value, budget: &JobBudget) -> Result
     let (doc, settings, photos) = lay_out_contact_sheet(s, p).map_err(EngineError::Other)?;
     check_photos(s, &doc).map_err(EngineError::Other)?;
     let root = s.scratch_dir.as_deref();
-    let spill = precheck_print(&doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, budget, root, spill_asked(p)?)
+    let shapes = photo_shapes(s, &doc);
+    let spill = precheck_print(&doc, &shapes, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, budget, root, spill_asked(p)?)
         .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
     let basis =
         if p.get("ids").is_some() || p.get("id").is_some() || !s.selection.ids.is_empty() { SelectionBasis::Selection } else { SelectionBasis::One };
@@ -1582,17 +1766,17 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
         cmd!(query "print.render", "Render Print Pages", [], None,
-            "{path (.jpg, .png or .pdf, anything else is JPEG; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
+            "{path (.jpg, .png or .pdf; no extension is JPEG, any other extension is refused; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
             always, |s, p| render_cmd(s, p, "print.render", CreationKind::Print)),
         cmd!(query "book.render", "Render Book Pages", [], None,
-            "as print.render, for book layouts",
+            "as print.render, for book layouts: a saved book's pages as its export places them, without photo captions, page text and page numbers (the reply's warnings say so; book.export draws them)",
             always, |s, p| render_cmd(s, p, "book.render", CreationKind::Book)),
         cmd!(
             "creation.save",
             "Save Creation",
             [],
             None,
-            "{kind (print|book|slideshow|web), name, template + ids? or document; slideshow/web: settings + ids? (else the selection)} → {id, kind, pages}: a collection holding the photos and the layout or settings",
+            "{kind? (print|book|slideshow|web; else the template's or document's), name, template + ids? or document; slideshow/web: settings + ids? (else the selection)} → {id, kind, pages, missingPhotos?}: a collection holding the photos and the layout or settings",
             always,
             save
         ),
@@ -1603,7 +1787,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Creation",
             [],
             None,
-            "{id, document | settings (slideshow/web), ids?} → {id, pages}: replaces the layout (the photos follow it) or the settings (the photos change only with ids)",
+            "{id, document | settings (slideshow/web), ids?} → {id, pages, missingPhotos?}: replaces the layout (the photos follow it) or the settings (the photos change only with ids)",
             always,
             update
         ),
@@ -2167,11 +2351,11 @@ mod tests {
     /// shorter, and not for a cell that is exactly as big as a render can be.
     #[test]
     fn the_below_resolution_warning_is_about_the_longer_side_of_a_cell() {
-        assert_eq!(below_resolution(&cell_of(12_001.0, 100.0), 72.0), 1, "a wide cell past the limit");
-        assert_eq!(below_resolution(&cell_of(100.0, 12_001.0), 72.0), 1, "a tall one");
-        assert_eq!(below_resolution(&cell_of(12_000.0, 100.0), 72.0), 0, "at the limit");
-        assert_eq!(below_resolution(&cell_of(100.0, 100.0), 72.0), 0, "small");
-        assert_eq!(below_resolution(&cell_of(8640.0, 10.0), 100.0), 0, "12,000 whole pixels is not past 12,000");
+        assert_eq!(below_resolution(&cell_of(12_001.0, 100.0), &Shapes::new(), 72.0), 1, "a wide cell past the limit");
+        assert_eq!(below_resolution(&cell_of(100.0, 12_001.0), &Shapes::new(), 72.0), 1, "a tall one");
+        assert_eq!(below_resolution(&cell_of(12_000.0, 100.0), &Shapes::new(), 72.0), 0, "at the limit");
+        assert_eq!(below_resolution(&cell_of(100.0, 100.0), &Shapes::new(), 72.0), 0, "small");
+        assert_eq!(below_resolution(&cell_of(8640.0, 10.0), &Shapes::new(), 100.0), 0, "12,000 whole pixels is not past 12,000");
     }
 
     /// Every route to a printer is held to the same number of copies: the print crate's (which is the spooler's) and the
@@ -2205,7 +2389,7 @@ mod tests {
     /// A render larger than a preview decodes its source whole, counted as that many pixels up to a cap.
     #[test]
     fn a_render_beyond_a_preview_counts_the_decode_of_its_source() {
-        let transient = |side: f32, depth| render_transient(&sided(side), 72.0, depth);
+        let transient = |side: f32, depth| render_transient(&sided(side), &Shapes::new(), 72.0, depth);
         let px = |side: u64| side * side;
         // at a preview (2,560 px) and one pixel past it
         assert_eq!(transient(2560.0, OutputDepth::U8), px(2560) * 36, "decoded at preview size: nothing more");
@@ -2215,16 +2399,23 @@ mod tests {
         assert_eq!(transient(8000.0, OutputDepth::U8), px(8000) * 36 + 64_000_000 * 56);
         assert_eq!(transient(8001.0, OutputDepth::U8), px(8001) * 36 + 64_000_000 * 56, "capped");
         assert_eq!(transient(12000.0, OutputDepth::U8), px(12000) * 36 + 64_000_000 * 56);
-        assert_eq!(render_transient(&sided(1.0), f32::NAN, OutputDepth::U8), px(16) * 36, "a NaN resolution is the smallest render, not a panic");
+        assert_eq!(
+            render_transient(&sided(1.0), &Shapes::new(), f32::NAN, OutputDepth::U8),
+            px(16) * 36,
+            "a NaN resolution is the smallest render, not a panic"
+        );
     }
 
     #[test]
     fn a_jobs_need_counts_renders_and_what_the_output_holds() {
         let doc = square(3, 1.0);
-        let need = |depth, output| render_need(&doc, 100.0, depth, output);
+        let need = |depth, output| render_need(&doc, &Shapes::new(), 100.0, depth, output);
         // one render in flight beside them: 100 × 100 pixels at 36 bytes (16 for a 16-bit job); not one for each photo
         let (flight8, flight16) = (10_000 * 36, 10_000 * 16);
-        assert_eq!((render_transient(&doc, 100.0, OutputDepth::U8), render_transient(&doc, 100.0, OutputDepth::U16)), (flight8, flight16));
+        assert_eq!(
+            (render_transient(&doc, &Shapes::new(), 100.0, OutputDepth::U8), render_transient(&doc, &Shapes::new(), 100.0, OutputDepth::U16)),
+            (flight8, flight16)
+        );
         // three renders of 100 × 100, three pages of 10,000 pixels at half a byte encoded
         assert_eq!(need(OutputDepth::U8, JobOutput::Pdf), 3 * 40_000 + 15_000 + flight8);
         assert_eq!(need(OutputDepth::U16, JobOutput::Pdf), 3 * 160_000 + 15_000 + flight16, "16 bytes a pixel");
@@ -2239,16 +2430,16 @@ mod tests {
                 p.rotate_to_fit = true;
             }
         }
-        assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000 + flight16, "both ways up");
+        assert_eq!(render_need(&turning, &Shapes::new(), 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000 + flight16, "both ways up");
         assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000 + flight8, "every page bitmap");
         // a book export states its own pipeline: its working set once, what each page leaves held for each page
         let book = JobOutput::Book { working: 1_000_000, kept_per_page: 7_000 };
         assert_eq!(need(OutputDepth::U8, book), 3 * 40_000 + 1_000_000 + 3 * 7_000 + flight8);
         assert_eq!(need(OutputDepth::U8, JobOutput::Book { working: 5, kept_per_page: u64::MAX }), u64::MAX, "saturates");
-        assert_eq!(render_transient(&square(0, 1.0), 100.0, OutputDepth::U8), 0, "no photo, no render");
-        let huge = render_need(&doc, f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
+        assert_eq!(render_transient(&square(0, 1.0), &Shapes::new(), 100.0, OutputDepth::U8), 0, "no photo, no render");
+        let huge = render_need(&doc, &Shapes::new(), f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
         assert!(huge > 1 << 40, "saturates, no overflow: {huge}");
-        assert!(render_need(&doc, f32::NAN, OutputDepth::U8, JobOutput::Pdf) < 1 << 20);
+        assert!(render_need(&doc, &Shapes::new(), f32::NAN, OutputDepth::U8, JobOutput::Pdf) < 1 << 20);
     }
 
     /// Renders made at once follow the room the grant has: one more for each two `render_transient` it leaves (half of
@@ -2258,8 +2449,8 @@ mod tests {
         let mut s = Session::with_demo();
         let (doc, _) = sheet_of(&s, 4, false);
         let (dpi, output) = (40.0, JobOutput::Pdf);
-        let need = render_need(&doc, dpi, OutputDepth::U8, output);
-        let each = render_transient(&doc, dpi, OutputDepth::U8);
+        let need = render_need(&doc, &Shapes::new(), dpi, OutputDepth::U8, output);
+        let each = render_transient(&doc, &Shapes::new(), dpi, OutputDepth::U8);
         let width_with = |grant: u64, s: &mut Session| {
             let budget = JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory::default(), override_bytes: Some(grant) };
             prepare_jobs(s, &doc, dpi, output, &budget, "t").map(|p| p.width)
@@ -2397,9 +2588,12 @@ mod tests {
     #[test]
     fn a_photo_over_the_render_limit_is_said() {
         // 120 in at 100 dpi is 12,000 px, the most one render is; a little more prints below the resolution
-        assert_eq!((below_resolution(&square(1, 120.0), 100.0), below_resolution_warning(&square(1, 120.0), 100.0)), (0, None));
-        assert_eq!(below_resolution(&square(2, 120.0), 100.1), 2);
-        let over = below_resolution_warning(&square(2, 120.0), 100.1).unwrap();
+        assert_eq!(
+            (below_resolution(&square(1, 120.0), &Shapes::new(), 100.0), below_resolution_warning(&square(1, 120.0), &Shapes::new(), 100.0)),
+            (0, None)
+        );
+        assert_eq!(below_resolution(&square(2, 120.0), &Shapes::new(), 100.1), 2);
+        let over = below_resolution_warning(&square(2, 120.0), &Shapes::new(), 100.1).unwrap();
         assert!(over.starts_with("2 photo(s)") && over.contains("12000"), "{over}");
     }
 
@@ -2475,6 +2669,14 @@ mod tests {
         for (id, deep) in &plain {
             assert_ne!(deep.data, finished[id].data, "{id}");
         }
+        // print sharpening alone reaches the deep renders too, and leaves their size
+        let sharpen = PrintFinish { sharpening: lcc_print::PrintSharpening::High, media: lcc_print::PrintMedia::Matte, color: Default::default() };
+        let sharpened = run(Some(sharpen));
+        for (id, deep) in &plain {
+            let got = &sharpened[id];
+            assert_eq!((got.width, got.height, got.data.len()), (deep.width, deep.height, deep.data.len()), "{id}");
+            assert_ne!(deep.data, got.data, "{id}");
+        }
     }
 
     /// A render that can't be read back stops the job: it never becomes a grey box on paper.
@@ -2507,12 +2709,12 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lc-spill-offer");
         let root = Some(dir.path());
         let (doc, _) = sheet_of(&s, 24, false);
-        let need = render_need(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf);
-        let (spilled, scratch) = spill_need(&doc, 40.0, JobOutput::Pdf);
+        let need = render_need(&doc, &Shapes::new(), 40.0, OutputDepth::U8, JobOutput::Pdf);
+        let (spilled, scratch) = spill_need(&doc, &Shapes::new(), 40.0, JobOutput::Pdf);
         assert!(spilled < need, "{spilled} {need}");
         assert!(scratch > 0);
         let budget = |bytes| JobBudget { override_bytes: Some(bytes), ..roomy() };
-        let ask = |bytes, asked, depth, output, root| precheck_print(&doc, 40.0, depth, output, &budget(bytes), root, asked);
+        let ask = |bytes, asked, depth, output, root| precheck_print(&doc, &Shapes::new(), 40.0, depth, output, &budget(bytes), root, asked);
         let offered = |r: std::result::Result<bool, PrepareError>| match r {
             Err(PrepareError::Refusal(refusal)) => Some(refusal.disk_offer()),
             _ => None,
@@ -2535,12 +2737,12 @@ mod tests {
         }
         // a single photo takes more on disk than in memory
         let (one, _) = sheet_of(&s, 1, false);
-        let need_one = render_need(&one, 40.0, u8_, pdf);
-        let r = precheck_print(&one, 40.0, u8_, pdf, &budget(need_one - 1), root, true);
+        let need_one = render_need(&one, &Shapes::new(), 40.0, u8_, pdf);
+        let r = precheck_print(&one, &Shapes::new(), 40.0, u8_, pdf, &budget(need_one - 1), root, true);
         assert_eq!(offered(r), Some(None));
         // nor where Rotate to Fit has a PDF keep both ways up of every photo: nothing to gain
         let (turned, _) = sheet_of(&s, 12, true);
-        assert!(spill_need(&turned, 40.0, pdf).0 >= render_need(&turned, 40.0, u8_, pdf));
+        assert!(spill_need(&turned, &Shapes::new(), 40.0, pdf).0 >= render_need(&turned, &Shapes::new(), 40.0, u8_, pdf));
     }
 
     /// The disk's room is the need and 1 GiB to spare; asked for without it, the reason is given.
@@ -2549,18 +2751,26 @@ mod tests {
         let s = Session::with_demo();
         let dir = lcc_testkit::TempDir::new("lc-spill-room");
         let (doc, _) = sheet_of(&s, 24, false);
-        let need = render_need(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf);
-        let scratch = spill_need(&doc, 40.0, JobOutput::Pdf).1;
+        let need = render_need(&doc, &Shapes::new(), 40.0, OutputDepth::U8, JobOutput::Pdf);
+        let scratch = spill_need(&doc, &Shapes::new(), 40.0, JobOutput::Pdf).1;
         let budget = JobBudget { override_bytes: Some(need - 1), ..roomy() };
-        let with = |free: u64| disk_for(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| Some(free));
+        let with = |free: u64| disk_for(&doc, &Shapes::new(), 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| Some(free));
         assert_eq!(with(scratch + DISK_SPARE), Disk::Offer { scratch, free: scratch + DISK_SPARE });
         assert_eq!(with(scratch + DISK_SPARE - 1), Disk::NoRoom { scratch, free: scratch + DISK_SPARE - 1 });
-        let unknown = disk_for(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| None);
+        let unknown = disk_for(&doc, &Shapes::new(), 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| None);
         assert_eq!(unknown, Disk::NoUse);
         // asked for without the room: still the refusal, with what is missing; not asked, nothing about the disk
-        let advice = |asked: bool| match precheck_print_with(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), asked, &|_| {
-            Some(scratch)
-        }) {
+        let advice = |asked: bool| match precheck_print_with(
+            &doc,
+            &Shapes::new(),
+            40.0,
+            OutputDepth::U8,
+            JobOutput::Pdf,
+            &budget,
+            Some(dir.path()),
+            asked,
+            &|_| Some(scratch),
+        ) {
             Err(PrepareError::Refusal(refusal)) => (refusal.disk_offer(), refusal.advice),
             other => panic!("{asked}: {:?}", other.map_err(|e| e.into_engine("x", "y").to_string())),
         };
@@ -2729,10 +2939,10 @@ mod tests {
         };
         let open = budget(None);
         let work = prepare_contact_sheet_within(&mut s, &p, &open).unwrap();
-        let need = render_need(&work.doc, work.settings.job.dpi, OutputDepth::U8, JobOutput::Pdf);
+        let need = render_need(&work.doc, &Shapes::new(), work.settings.job.dpi, OutputDepth::U8, JobOutput::Pdf);
         assert!(need > 0 && work.len() == 3);
         // the least it can run on, and one more render at once for as many as this computer makes (at most two more)
-        let each = render_transient(&work.doc, work.settings.job.dpi, OutputDepth::U8);
+        let each = render_transient(&work.doc, &Shapes::new(), work.settings.job.dpi, OutputDepth::U8);
         let claimed = open.ledger.claims().iter().map(|c| c.bytes).collect::<Vec<_>>();
         assert!(claimed.len() == 1 && claimed[0] >= need && claimed[0] <= need + 2 * each && (claimed[0] - need).is_multiple_of(each), "{claimed:?}");
         let doc = work.run(&|_| true).unwrap();
@@ -3065,5 +3275,339 @@ mod tests {
         let e = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": pdf.to_string_lossy(), "dpi": 36})).unwrap_err();
         assert!(e.to_string().contains("original"), "{e}");
         assert!(!pdf.exists());
+    }
+
+    /// The first demo photo and its developed width and height, a landscape.
+    fn demo_photo(s: &Session) -> (u64, f64, f64) {
+        let p = s.catalog.photos().next().unwrap();
+        let (w, h) = crate::export::developed_size(p);
+        assert!(w > h, "these tests want a landscape photo");
+        (p.id.0, w, h)
+    }
+
+    fn one_cell(photo: u64, w: f32, h: f32, change: impl FnOnce(&mut lcc_layout::PhotoCell)) -> Document {
+        let mut doc = cell_of(w, h);
+        let p = doc.pages[0].cells[0].as_photo_mut().unwrap();
+        p.photo = Some(photo.to_string());
+        p.fit = lcc_layout::Fit::Fill;
+        change(p);
+        doc
+    }
+
+    /// A photo that fills a cell of another shape is scaled to cover it, past the cell's longer side: it is rendered that
+    /// large, so it is not enlarged on the page. A photo that fits inside its cell, and one whose shape is not known, are
+    /// rendered for the cell.
+    #[test]
+    fn a_photo_that_fills_a_cell_of_another_shape_is_rendered_to_cover_it() {
+        let s = Session::with_demo();
+        let (id, w, h) = demo_photo(&s);
+        let key = id.to_string();
+        let side = |doc: &Document| photo_sizes(doc, 72.0, &photo_shapes(&s, doc))[&key].side;
+        let covering = |points: f64| lcc_layout::render::cell_long_side(points * w / h, 1.0, 1.0);
+        let square = one_cell(id, 1000.0, 1000.0, |_| {});
+        assert_eq!(side(&square), covering(1000.0), "a square cell: the photo's short side covers it");
+        assert_eq!(photo_sides(&square, 72.0)[&key], 1000, "shape unknown: the cell's");
+        assert_eq!(side(&one_cell(id, 1000.0, 1000.0, |p| p.fit = lcc_layout::Fit::Fit)), 1000);
+        assert_eq!(side(&one_cell(id, w as f32, h as f32, |_| {})), w.max(h) as usize, "a cell of the photo's shape");
+        assert_eq!(side(&one_cell(id, 1000.0, 1000.0, |p| p.zoom = 2.0)), 2 * covering(1000.0));
+        // turned to the cell, the photo covers a tall cell with less
+        let tall = |turn: bool| side(&one_cell(id, 1000.0, 1500.0, |p| p.rotate_to_fit = turn));
+        assert_eq!(tall(false), covering(1500.0));
+        assert_eq!(tall(true), lcc_layout::render::cell_long_side(1500.0f64.max(1000.0 * w / h), 1.0, 1.0));
+        assert!(tall(true) < tall(false));
+    }
+
+    /// The render a fill cell gets through the whole job is as large as it is drawn.
+    #[test]
+    fn a_fill_cells_render_and_the_memory_counted_for_it_match() {
+        let mut s = Session::with_demo();
+        let (id, w, h) = demo_photo(&s);
+        let doc = one_cell(id, 100.0, 100.0, |_| {});
+        let want = lcc_layout::render::cell_long_side(100.0 * w / h, 1.0, 1.0);
+        assert!(want > 100);
+        let prepared = prepare_jobs(&mut s, &doc, 72.0, JobOutput::Pdf, &roomy(), "t").unwrap();
+        let photos = run_jobs(prepared).unwrap();
+        let image = photos.image(&id.to_string(), 100).unwrap();
+        assert_eq!(image.width.max(image.height), want);
+        assert!(image.width.min(image.height) >= 100, "{}×{} covers the cell", image.width, image.height);
+
+        // the need counts the larger render (at most the pixels it can have), for one in flight too
+        let shapes = photo_shapes(&s, &doc);
+        let pixels = photo_sizes(&doc, 72.0, &shapes)[&id.to_string()].pixels;
+        assert!(pixels >= (image.width * image.height) as u64 && pixels < (want * want) as u64, "{pixels}");
+        let need = |shapes: &Shapes| render_need(&doc, shapes, 72.0, OutputDepth::U8, JobOutput::Pdf);
+        assert_eq!(need(&shapes) - need(&Shapes::new()), (pixels - 10_000) * (4 + 36));
+        assert_eq!(render_transient(&doc, &shapes, 72.0, OutputDepth::U8), pixels * 36);
+
+        // past what a render can be, it says so; fitted inside the cell it would not be
+        let large = one_cell(id, 10_000.0, 10_000.0, |_| {});
+        assert_eq!(below_resolution(&large, &photo_shapes(&s, &large), 72.0), 1);
+        assert_eq!(below_resolution(&large, &Shapes::new(), 72.0), 0);
+    }
+
+    #[test]
+    fn creation_ids_are_a_list_of_photos_in_the_library_or_nothing_changes() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+        let saved = s.execute("creation.save", &json!({"kind": "web", "name": "Site", "ids": [ids[0], ids[1], 999_999_999u64]})).unwrap();
+        assert_eq!(saved["missingPhotos"], 1);
+        let id = saved["id"].as_u64().unwrap();
+        let held = |s: &Session| s.catalog.album(AlbumId(id)).unwrap().photos.clone();
+        assert_eq!(held(&s).len(), 2);
+        for bad in [json!("1"), json!(1), json!({}), json!([ids[0], "2"]), json!([-1]), json!([1.5])] {
+            for (command, params) in [
+                ("creation.save", json!({"kind": "web", "name": "Other", "ids": bad})),
+                ("creation.update", json!({"id": id, "settings": {"a": 1}, "ids": bad})),
+            ] {
+                assert!(s.execute(command, &params).is_err(), "{command} {bad}");
+            }
+        }
+        // a list of photos that have all left the library would empty the collection
+        assert!(s.execute("creation.update", &json!({"id": id, "settings": {"a": 1}, "ids": [999_999_999u64]})).is_err());
+        assert_eq!(creations_of(&s, None).len(), 1);
+        assert_eq!(held(&s).len(), 2, "a refused update changed nothing");
+        let updated = s.execute("creation.update", &json!({"id": id, "settings": {}, "ids": [ids[1], 999_999_999u64]})).unwrap();
+        assert_eq!(updated["missingPhotos"], 1);
+        assert_eq!(held(&s), vec![PhotoId(ids[1])]);
+        // an empty list empties it, as asked
+        let emptied = s.execute("creation.update", &json!({"id": id, "settings": {}, "ids": []})).unwrap();
+        assert!(emptied.get("missingPhotos").is_none() && held(&s).is_empty());
+        // a new creation replaces nothing: it is saved (a saved slideshow whose photos are all gone still moves over)
+        let new = s.execute("creation.save", &json!({"kind": "slideshow", "name": "Old", "settings": {}, "ids": [999_999_999u64]})).unwrap();
+        assert_eq!(new["missingPhotos"], 1);
+    }
+
+    #[test]
+    fn a_creations_kind_is_never_assumed() {
+        for kind in KINDS {
+            assert_eq!(kind_of(kind_name(kind)), Some(kind));
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind_name(kind), "the stored layout's name is the catalog's");
+        }
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+        for kind in [json!(5), json!("poster"), json!(["print"])] {
+            for command in ["creation.save", "creation.list", "layout.templates"] {
+                let e = s.execute(command, &json!({"kind": kind, "name": "x", "template": "Triptych", "ids": ids})).unwrap_err().to_string();
+                assert!(e.contains("unknown kind"), "{command} {kind}: {e}");
+            }
+        }
+        let e = s.execute("creation.save", &json!({"name": "x", "ids": ids})).unwrap_err().to_string();
+        assert!(e.contains("missing kind"), "{e}");
+        let templated = s.execute("creation.save", &json!({"name": "From template", "template": "Triptych", "ids": ids})).unwrap();
+        assert_eq!(templated["kind"], kind_name(find_template("Triptych").unwrap().document.kind));
+        let doc = lcc_book::layoutdoc::to_layout(&lcc_book::Book::default());
+        let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(s.execute("creation.save", &json!({"name": "A book", "document": doc})).unwrap()["kind"], "book");
+        let all = s.execute("layout.templates", &json!({})).unwrap();
+        let prints = s.execute("layout.templates", &json!({"kind": "print"})).unwrap();
+        let count = |v: &Value| v["templates"].as_array().map_or(0, Vec::len);
+        assert!(count(&prints) > 0 && count(&prints) < count(&all), "{} of {}", count(&prints), count(&all));
+    }
+
+    /// A slideshow or web creation is its settings: a document that brings none does not erase them.
+    #[test]
+    fn a_document_without_settings_does_not_erase_a_creations_settings() {
+        let mut s = Session::with_demo();
+        let saved = s.execute("creation.save", &json!({"kind": "slideshow", "name": "Trip", "settings": {"seconds": 3}})).unwrap();
+        let id = saved["id"].as_u64().unwrap();
+        let empty = Document::new(CreationKind::Slideshow, Page::new(Size { w: 960.0, h: 540.0 }));
+        let mut paged = empty.clone();
+        paged.pages.push(lcc_layout::PageLayout::default());
+        for doc in [empty, paged] {
+            let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+            for (command, params) in [
+                ("creation.update", json!({"id": id, "document": doc})),
+                ("creation.save", json!({"kind": "slideshow", "name": "Two", "document": doc})),
+            ] {
+                let e = s.execute(command, &params).unwrap_err().to_string();
+                assert!(e.contains("no settings"), "{command}: {e}");
+            }
+        }
+        assert_eq!(creations_of(&s, None).len(), 1);
+        assert_eq!(creations_of(&s, None)[0].settings, json!({"seconds": 3}));
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_creation_is_refused_and_listed_as_it_can_be() {
+        let mut s = Session::with_demo();
+        let saved = s.execute("creation.save", &json!({"kind": "web", "name": "Site", "settings": {"a": 1}})).unwrap();
+        let id = saved["id"].as_u64().unwrap();
+        let store = |s: &mut Session, kind: &str, document: &str| {
+            let creation = Some(Creation { kind: kind.into(), document: document.into() });
+            s.commit("test", Op::SetAlbumCreation { id: AlbumId(id), creation }).unwrap();
+        };
+        // an update is for the kind the creation is
+        let print = serde_json::from_str::<Value>(&square(1, 1.0).to_json().unwrap()).unwrap();
+        assert!(s.execute("creation.update", &json!({"id": id, "document": print})).is_err());
+        store(&mut s, "web", "{ not json");
+        let e = s.execute("creation.get", &json!({"id": id})).unwrap_err().to_string();
+        assert!(e.contains("damaged"), "{e}");
+        assert_eq!(creations_of(&s, None)[0].settings, Value::Null);
+        // (the catalog takes no kind it does not know, so a creation never carries one)
+        assert!(
+            s.commit("test", Op::SetAlbumCreation { id: AlbumId(id), creation: Some(Creation { kind: "hologram".into(), document: "{}".into() }) })
+                .is_err()
+        );
+        // a plain album is no creation
+        let album = s.catalog.alloc_album_id();
+        s.commit("test", Op::AddAlbum { album: Album::new(album, "Plain") }).unwrap();
+        for (command, params) in [("creation.get", json!({"id": album.0})), ("creation.update", json!({"id": album.0, "settings": {}}))] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("not a saved creation"), "{command}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_page_file_is_told_by_its_extension_or_refused() {
+        for (path, want) in [
+            ("a.pdf", PageFile::Pdf),
+            ("a.PDF", PageFile::Pdf),
+            ("a.png", PageFile::Png),
+            ("a.jpg", PageFile::Jpeg),
+            ("a.JPEG", PageFile::Jpeg),
+            ("a.jpe", PageFile::Jpeg),
+            ("a", PageFile::Jpeg),
+            ("a.", PageFile::Jpeg),
+            ("v1.2/page", PageFile::Jpeg),
+            ("v1.2\\page", PageFile::Jpeg),
+        ] {
+            assert_eq!(page_file(path), Ok(want), "{path}");
+        }
+        for path in ["a.tif", "a.tiff", "a.webp", "a.pdf.bak", "a.jp2"] {
+            assert!(page_file(path).is_err(), "{path}");
+        }
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("cf-page-ext");
+        let path = dir.join("page.tif");
+        let e = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains(".tif"), "{e}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn yes_or_no_parameters_take_no_other_value() {
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("cf-flags");
+        let path = dir.join("page.png").to_string_lossy().into_owned();
+        for key in ["bleed", "guides", "cropMarks"] {
+            for bad in [json!("true"), json!(1), json!([])] {
+                let mut params = json!({"template": "2×2 Cells, A4", "path": path, "dpi": 30});
+                params[key] = bad.clone();
+                let e = s.execute("print.render", &params).unwrap_err().to_string();
+                assert!(e.contains(key) && e.contains("true or false"), "{key} {bad}: {e}");
+            }
+        }
+        let e = s.execute("creation.save", &json!({"name": "x", "template": "Triptych", "repeatOne": "yes"})).unwrap_err().to_string();
+        assert!(e.contains("repeatOne"), "{e}");
+        assert!(s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path, "dpi": 30, "bleed": null, "guides": false})).is_ok());
+    }
+
+    /// A photo whose file cannot be read is named, not only its error.
+    #[test]
+    fn a_render_that_fails_names_the_photo() {
+        let dir = lcc_testkit::TempDir::new("cf-render-names");
+        let file = dir.join("one.png");
+        crate::tests_xmp::write_png(&file, 1);
+        let mut s = Session::with_demo();
+        let before: std::collections::HashSet<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().map(|p| p.id.0).find(|i| !before.contains(i)).unwrap();
+        std::fs::write(&file, b"not a picture any more").unwrap();
+        let out = dir.join("page.jpg");
+        let e = s.execute("print.render", &json!({"document": square_doc(id, 72.0), "path": out.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains(&format!("photo {id}")), "{e}");
+        assert!(!out.exists());
+    }
+
+    /// A job takes as many distinct photos as the print job's limit, not one more.
+    #[test]
+    fn a_job_takes_at_most_the_photo_limit() {
+        let mut s = Session::with_demo();
+        let mut refusal = |n: usize| {
+            let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 72.0, h: 72.0 }));
+            let cells = (0..n)
+                .map(|i| {
+                    let mut c = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, 1.0, 1.0));
+                    if let Some(p) = c.as_photo_mut() {
+                        p.photo = Some((1_000_000 + i).to_string());
+                    }
+                    c
+                })
+                .collect();
+            doc.pages.push(lcc_layout::PageLayout { cells, guides: Vec::new() });
+            match prepare_jobs(&mut s, &doc, 72.0, JobOutput::Pdf, &roomy(), "t") {
+                Ok(_) => panic!("{n} photos that are not there rendered"),
+                Err(e) => e.into_message("t", "t"),
+            }
+        };
+        // at the limit the count is accepted: it is the first missing photo that stops the job
+        assert!(refusal(MAX_PHOTOS).starts_with("no photo "));
+        assert!(refusal(MAX_PHOTOS + 1).contains(&format!("at most {MAX_PHOTOS} photos")));
+    }
+
+    #[test]
+    fn print_sharpening_and_media_pick_the_export_sharpening() {
+        use crate::export::{SharpenAmount, SharpenFor};
+        use lcc_print::{PrintMedia, PrintSharpening};
+        let finish = |sharpening, media| PrintFinish { sharpening, media, color: Default::default() };
+        for (media, target) in [(PrintMedia::Glossy, SharpenFor::Glossy), (PrintMedia::Matte, SharpenFor::Matte)] {
+            for (sharpening, amount) in [
+                (PrintSharpening::Low, SharpenAmount::Low),
+                (PrintSharpening::Standard, SharpenAmount::Standard),
+                (PrintSharpening::High, SharpenAmount::High),
+            ] {
+                assert_eq!(finish(sharpening, media).amount(), Some((target, amount)));
+            }
+            assert_eq!(finish(PrintSharpening::Off, media).amount(), None);
+        }
+    }
+
+    /// The layout `book.render` draws from puts photos where the book's own pages do: into the bleed, with no grey slot
+    /// for an empty cell, and it says what it leaves out.
+    #[test]
+    fn book_render_places_photos_as_the_book_does_and_says_what_it_leaves_out() {
+        let mut s = Session::with_demo();
+        let photo = s.catalog.photos().next().unwrap().id.0.to_string();
+        let mut book = lcc_book::Book::default();
+        book.settings.cover = lcc_book::CoverType::None;
+        book.settings.size = lcc_book::BookSize::SmallSquare;
+        book.settings.bleed = 9.0;
+        let mut page = lcc_book::templates::page("1-full").unwrap();
+        if let lcc_book::CellContent::Photo { photo: p, fill, text, .. } = &mut page.cells[0].content {
+            *p = Some(photo);
+            *fill = true;
+            *text = Some(lcc_book::PhotoText { text: "A caption".into(), ..Default::default() });
+        }
+        // and an empty slot, over the middle of the page
+        page.cells.push(lcc_book::BookCell::photo(lcc_book::NRect::new(0.4, 0.4, 0.2, 0.2)));
+        book.pages.push(page);
+        let doc: Value = serde_json::from_str(&lcc_book::layoutdoc::to_layout(&book).to_json().unwrap()).unwrap();
+        let dir = lcc_testkit::TempDir::new("cf-book-render");
+        let path = dir.join("page.png");
+        let dpi = 72.0;
+        let r = s.execute("book.render", &json!({"document": doc, "path": path.to_string_lossy(), "dpi": dpi, "bleed": true})).unwrap();
+        let warnings = r["warnings"].to_string();
+        assert!(warnings.contains("1 photo caption(s)") && warnings.contains("book.export"), "{warnings}");
+        // the file read back as 8-bit sRGB
+        let file = lcc_codecs::decode(&std::fs::read(&path).unwrap(), Default::default()).unwrap().image;
+        let srgb = |l: f32| {
+            let v = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        let drawn: Vec<[u8; 3]> = file.data.iter().map(|p| p.map(srgb)).collect();
+
+        let mut plain = book.clone();
+        plain.pages[0].cells.pop();
+        let prepared = prepare_jobs(&mut s, &lcc_book::layoutdoc::to_layout(&plain), dpi, JobOutput::Raster { bleed: true }, &roomy(), "t").unwrap();
+        let photos = run_jobs(prepared).unwrap();
+        let mut engine = lcc_text::TextEngine::new();
+        let opt = lcc_book::render::Options { dpi, bleed: true, text: false, ..Default::default() };
+        let own = lcc_book::render::render_page(&plain, lcc_book::PageRef::Page(0), &photos, &mut engine, &opt).unwrap().image;
+        assert_eq!((file.width, file.height), (own.width, own.height));
+        let diff: u64 = drawn.iter().zip(&own.data).map(|(a, b)| (0..3).map(|k| u64::from(a[k].abs_diff(b[k]))).sum::<u64>()).sum();
+        let mean = diff as f64 / (3.0 * own.data.len() as f64);
+        assert!(mean < 2.0, "mean difference {mean:.2} of 255");
+        // the corner is in the bleed: the photo, not the page's white
+        assert_ne!(drawn[2 * file.width + 2], [255, 255, 255]);
     }
 }

@@ -2055,7 +2055,7 @@ mod tests {
         (m, r)
     }
 
-    /// What merging by name does, rule by rule (the sentence in docs/whats-new/2026-12-12-old-print-templates-merge-by-name.md).
+    /// What merging by name does, rule by rule.
     #[test]
     fn print_templates_merge_by_name_rules_are_pinned() {
         use serde_json::json;
