@@ -1930,7 +1930,7 @@ impl EmbeddedJob {
                 Some(file) => {
                     // at once, file by file: the file is replaced whatever becomes of the rest of the job
                     let mut ops = vec![Op::SetEmbeddedStamp { id, stamp: Some(stamp) }];
-                    let sha1 = file.sha1.clone().filter(|_| s.catalog.photo(id).is_some_and(crate::cmd::convert::takes_sha1));
+                    let sha1 = file.sha1.clone().filter(|_| s.catalog.photo(id).is_some_and(|p| crate::cmd::convert::takes_sha1(p)));
                     let named = sha1.is_some();
                     ops.extend(sha1.map(|sha1| Op::SetSha1 { id, sha1: Some(sha1) }));
                     let family = describe_rewritten(&s.catalog, id, &file, &mut ops);
