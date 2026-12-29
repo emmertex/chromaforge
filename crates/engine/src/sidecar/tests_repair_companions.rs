@@ -126,13 +126,18 @@ fn partial_move_companions_allow_save_and_autowrite_without_weakening_collisions
                     }
                     // AutoWrite is the first successful repair when enabled; explicit save otherwise.
                     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
-                    if !auto {
-                        assert_eq!(save(&mut s)["failed"].as_array().unwrap().len(), 0);
-                    }
-                    assert!(queues(&s).is_empty());
-                    assert!(!full_a.exists());
                     let (written, untouched, expected) =
                         if naming == SidecarNaming::Stem { (&stem_b, &full_b, &full_bytes) } else { (&full_b, &stem_b, &stem_bytes) };
+                    if auto {
+                        // the repair is made, but the library never read this packet: it is not written over unasked
+                        assert!(queues(&s).is_empty());
+                        let packet = if naming == SidecarNaming::Stem { &stem_bytes } else { &full_bytes };
+                        assert_eq!(std::fs::read_to_string(written).unwrap(), *packet);
+                        assert!(s.catalog.photo(PhotoId(1)).unwrap().xmp.is_some_and(|x| x.disagrees));
+                    }
+                    assert_eq!(save(&mut s)["failed"].as_array().unwrap().len(), 0);
+                    assert!(queues(&s).is_empty());
+                    assert!(!full_a.exists());
                     assert_fresh(written);
                     assert_eq!(std::fs::read_to_string(untouched).unwrap(), *expected);
                     assert_eq!(parse_sidecar(&std::fs::read_to_string(written).unwrap(), crate::crs::Target::Rendered).unwrap().rating, Some(4));
@@ -155,6 +160,42 @@ fn partial_move_companions_allow_save_and_autowrite_without_weakening_collisions
                 }
             }
         }
+    }
+}
+
+/// The first automatic write after a half-done rename judges the packet the rename left behind, not the empty place it
+/// is bound for.
+#[test]
+fn an_automatic_write_looks_at_the_stranded_packet_before_it_repairs_and_writes() {
+    // `tried`: an earlier first write recorded the photo, with no sidecar file, and then did not happen
+    for (naming, tried) in [(SidecarNaming::Stem, false), (SidecarNaming::Full, false), (SidecarNaming::Stem, true), (SidecarNaming::Full, true)] {
+        let dir = crate::tests_xmp::temp_dir(&format!("stranded-unread-{naming:?}-{tried}"));
+        let a = dir.join("a.jpg");
+        let b = dir.join("Trip.jpg");
+        std::fs::write(&a, b"physical fixture").unwrap();
+        let old = sidecar_path(&a.to_string_lossy(), naming);
+        let new = sidecar_path(&b.to_string_lossy(), naming);
+        let mut s = session(&a);
+        s.xmp.naming = naming;
+        if tried {
+            assert!(s.before_first_write(PhotoId(1), &old));
+            assert!(s.catalog.photo(PhotoId(1)).unwrap().xmp.is_some_and(|x| x.file.is_none() && !x.disagrees));
+        }
+        std::fs::write(&old, packet("unread")).unwrap();
+        let fs = Faults(vec![old.clone(), b.clone()]);
+        let plans = s.plan_rename_with(&fs, &[PhotoId(1)], "Trip", 1);
+        assert!(s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).is_err());
+        assert_eq!(queues(&s).len(), 1);
+        assert!(!new.exists());
+
+        s.xmp.auto_write = true;
+        s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+        assert!(queues(&s).is_empty(), "{naming:?} {tried}");
+        assert!(!old.exists(), "{naming:?} {tried}");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), packet("unread"), "{naming:?} {tried}");
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().xmp.is_some_and(|x| x.disagrees), "{naming:?} {tried}");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

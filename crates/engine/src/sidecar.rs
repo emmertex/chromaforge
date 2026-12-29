@@ -3070,12 +3070,16 @@ impl Session {
         Ok((preferred, candidates))
     }
 
+    /// A separated packet is still the photo's metadata: repair it before a fresh write occupies its destination. A
+    /// failure preserves the queue and both existing packets.
+    fn repair_before_save(&mut self, preferred: &Path, candidates: &[PathBuf]) -> Result<()> {
+        self.repair_sidecars_for_paths(candidates, &crate::rename::RealFs)
+            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))
+    }
+
     pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
         let (preferred, candidates) = self.sidecar_places(id, owners)?;
-        // A separated packet is still the photo's metadata. Repair it before a fresh write
-        // occupies its destination; a failure preserves the queue and both existing packets.
-        self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
-            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
+        self.repair_before_save(&preferred, &candidates)?;
         let original = PathBuf::from(self.catalog.photo(id).and_then(|p| file_path(p)).unwrap_or_default());
         let path = sidecar_target(candidates, preferred, &original);
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
@@ -3522,6 +3526,17 @@ impl Session {
     /// The save of [`Session::save_sidecar_recorded`] without its stamp: the guard `foreign` asks for, then the write.
     fn save_sidecar_guarded(&mut self, id: PhotoId, owners: &StemOwners, foreign: ForeignChange) -> Result<SidecarSaveOutcome> {
         if foreign == ForeignChange::Respect {
+            // A photo with no sidecar file on record is judged by what is on disk, so a packet a rename left behind is put
+            // in place first: without it the photo looks as if it had none, and the write that moves it there would replace
+            // what it states unchecked. A photo in step with a file takes an empty destination as no change, and a repair
+            // that copies gives the packet a new time: judged after it, the library's own packet would look changed. A repair
+            // that fails ends the write here, with nothing recorded: what stands at the new name is not the photo's packet.
+            if self.catalog.photo(id).is_some_and(|p| p.xmp.is_none_or(|x| x.file.is_none() && !x.disagrees))
+                && !self.no_sidecar_repairs()
+                && let Ok((preferred, candidates)) = self.sidecar_places(id, owners)
+            {
+                self.repair_before_save(&preferred, &candidates)?;
+            }
             match self.catalog.photo(id).and_then(|p| p.xmp) {
                 Some(x) if x.disagrees || changed_by_another_app(self.sidecar_stat(id), x.file, None) => {
                     self.mark_xmp_conflict(id, &format!("photo {}'s sidecar", id.0));
@@ -3544,7 +3559,7 @@ impl Session {
     /// Before the first automatic write for a photo the library has no record of being in step with: what is at `path`
     /// is looked at once. A sidecar that states something the write would replace is left for the person, and the photo
     /// shows as a conflict. Otherwise its extra keywords are kept (issue #1310) and the photo is recorded as changed in
-    /// the catalog against the file as it is, so a write that fails or never runs still shows. Whether to write.
+    /// the catalog against the file as it is, so a write that then fails or never runs still shows. Whether to write.
     fn before_first_write(&mut self, id: PhotoId, path: &Path) -> bool {
         // (looked at before the file is read: one saved meanwhile is then newer than the record, and left. Only a file
         // has an identity, as the status queries take it)
