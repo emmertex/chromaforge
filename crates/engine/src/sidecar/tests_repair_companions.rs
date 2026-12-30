@@ -215,7 +215,8 @@ fn rollback_repair_and_shared_copy_keep_known_companions() {
             std::fs::write(&full_a, packet("full-keep")).unwrap();
             // When the photo cannot roll back, the stem is copied for the physical sibling.
             if !rollback {
-                std::fs::write(dir.join("a.CR3"), b"physical stem sibling").unwrap();
+                // (no raw: a raw beside the JPEG keeps its stem packet, which a rename then neither copies nor moves)
+                std::fs::write(dir.join("a.bmp"), b"physical stem sibling").unwrap();
             }
             let mut s = session(&a);
             let fs = Faults(vec![full_a.clone(), if rollback { stem_b.clone() } else { b.clone() }]);

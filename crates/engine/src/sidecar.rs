@@ -23,7 +23,9 @@
 //! (`IMG_0001.JPG.xmp`) for writing and reading, so neither overwrites the other. An import ranks
 //! the files it is adding against the library the same way ([`ImportStems`]): a JPEG or a TIFF
 //! arriving beside its raw's `IMG_0001.xmp` reads its own `<file>.xmp`, never the raw's packet
-//! (issue #1905).
+//! (issue #1905). The folder has a say too ([`crate::sidecar_owner`]), in reads, imports, writes and
+//! renames: beside a raw the library was never given (only the JPEGs imported), the JPEG still uses
+//! its own.
 //!
 //! **Read** (on import, and `photo.readMetadataFromFile`): the sidecar wins for metadata (GPS
 //! included: a position in the sidecar replaces the one the camera embedded, as the MWG guidelines
@@ -96,11 +98,12 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
 ///
-/// Under Full naming (a photo whose stem sidecar another catalogued file owns, or the library's
-/// choice) the stem one, `IMG_1.xmp`, is read only by the file that owns it among those beside it
-/// sharing its stem, a raw first ([`crate::sidecar_owner`]): reading the JPEG of a raw + JPEG pair
-/// never takes the raw's packet (issue #1588, entry 1). That folder is listed only when such a
-/// stem sidecar is there and the photo's own one isn't.
+/// Under either naming the stem one, `IMG_1.xmp`, is not read by a file a raw beside it holds it
+/// from ([`crate::sidecar_owner::raw_owns_stem_at`]): reading the JPEG of a raw + JPEG pair never
+/// takes the raw's packet (issue #1588, entry 1). Under Full naming (a photo whose stem sidecar
+/// another catalogued file owns, or the library's choice) it is read only by the file that owns it
+/// among those beside it, raw or not. The folder is looked at only when such a stem sidecar is
+/// there and comes first among the names.
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
     find_sidecar_with(original, naming, Path::is_file, |names| find_in_another_case(Path::new(original), names, false))
 }
@@ -112,11 +115,15 @@ pub(crate) fn find_sidecar_with(
     original: &str,
     naming: SidecarNaming,
     mut is_file: impl FnMut(&Path) -> bool,
-    other_case: impl FnOnce(&mut dyn Iterator<Item = PathBuf>) -> Option<PathBuf>,
+    mut other_case: impl FnMut(&mut dyn Iterator<Item = PathBuf>) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let mut claim = StemClaim::new(original, naming);
     let found = sidecar_candidates(original, naming).find(|p| is_file(p) && claim.ours(p));
-    found.or_else(|| other_case(&mut sidecar_candidates(original, naming)).filter(|p| claim.ours(p)))
+    found.or_else(|| match other_case(&mut sidecar_candidates(original, naming)) {
+        // a stem sidecar that is another file's: the file's own may be spelled in another case too
+        Some(p) if !claim.ours(&p) => other_case(&mut sidecar_candidates(original, naming).filter(|c| claim.ours(c))),
+        found => found,
+    })
 }
 
 /// Whether a name [`sidecar_candidates`] lists may be read as `original`'s sidecar: the one rule of ownership that
@@ -124,29 +131,33 @@ pub(crate) fn find_sidecar_with(
 /// sidecar the read would refuse (the JPEG of a raw + JPEG pair, whose stem sidecar is the raw's: issue #1588).
 pub(crate) struct StemClaim<'a> {
     original: &'a str,
-    /// The stem sidecar's names, when the naming is Full (the stem one is then somebody else's unless `original` owns it).
-    stem_names: Option<Vec<PathBuf>>,
-    /// Whether `original` owns its stem's sidecar, worked out (a listing of its folder) the first time it is needed.
+    /// The stem sidecar's names (somebody else's unless `original` owns it).
+    stem_names: [PathBuf; 3],
+    naming: SidecarNaming,
+    /// Whether `original` owns its stem's sidecar, worked out (from its folder's listing) the first time it is needed.
     owns: Option<bool>,
 }
 
 impl<'a> StemClaim<'a> {
     pub(crate) fn new(original: &'a str, naming: SidecarNaming) -> StemClaim<'a> {
-        let stem_names = (naming == SidecarNaming::Full).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)).into());
-        StemClaim { original, stem_names, owns: None }
+        StemClaim { original, stem_names: xmp_cases(sidecar_path(original, SidecarNaming::Stem)), naming, owns: None }
     }
 
     pub(crate) fn ours(&mut self, candidate: &Path) -> bool {
-        if !self.stem_names.as_ref().is_some_and(|s| s.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(candidate.as_os_str()))) {
+        if !self.stem_names.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(candidate.as_os_str())) {
             return true;
         }
-        let original = self.original;
-        *self.owns.get_or_insert_with(|| owns_stem_beside(Path::new(original)))
+        let (original, naming) = (Path::new(self.original), self.naming);
+        // Under Full naming the stem one is somebody else's unless this file owns it among all those beside it; under
+        // Stem naming only a raw takes it away.
+        *self
+            .owns
+            .get_or_insert_with(|| !crate::sidecar_owner::raw_owns_stem_at(original) && (naming == SidecarNaming::Stem || owns_stem_beside(original)))
     }
 }
 
 /// Whether the file at `original` owns its stem's sidecar among the files beside it (a folder that can't be listed:
-/// it does, as before).
+/// it does).
 fn owns_stem_beside(original: &Path) -> bool {
     let (Some(dir), Some(name)) = (original.parent(), original.file_name()) else { return true };
     crate::sidecar_owner::list(dir).is_none_or(|names| crate::sidecar_owner::owns_stem(&name.to_string_lossy(), &names))
@@ -289,7 +300,8 @@ fn case_sensitive_listing(dir: &Path, name: &str, fresh: bool) -> Option<std::sy
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str, listing: &mut FolderListing) -> Option<PathBuf> {
     // a sidecar spelled in another letter case on a case-sensitive volume (`img_1.xmp` beside `IMG_1.PNG`) is read
     // too, as a save would merge into it (issue #1588)
-    if stems.owns(original) {
+    // (`stems` ranks the library's files and the arriving ones; a raw beside it that is neither owns the stem sidecar too)
+    if stems.owns(original) && !crate::sidecar_owner::raw_owns_stem_at(Path::new(original)) {
         return sidecar_candidates(original, naming)
             .find(|p| listing.is_file(p))
             .or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false));
@@ -2081,6 +2093,24 @@ pub(crate) enum SidecarSaveOutcome {
 pub(crate) const LEFT_AS_IS_REASON: &str =
     "the sidecar was changed by another app and not read yet: it was left as it is (Read Metadata from File, or Save Metadata to File, settles it)";
 
+/// A `<stem>.xmp` that is a raw's by the folder's listing is left to it, whatever the catalog says (a raw the
+/// library never took in, beside the JPEG it did): a photo's places to save into then hold its full name only. The read
+/// side's [`StemClaim`].
+fn leave_stem_to_its_owner(original: &Path, preferred: &mut PathBuf, candidates: &mut Vec<PathBuf>) {
+    let original_text = original.to_string_lossy();
+    let stem = xmp_cases(sidecar_path(&original_text, SidecarNaming::Stem));
+    if !stem.contains(preferred) && !candidates.iter().any(|c| stem.contains(c)) {
+        return;
+    }
+    if !crate::sidecar_owner::raw_owns_stem_at(original) {
+        return;
+    }
+    candidates.retain(|c| !stem.contains(c));
+    if stem.contains(preferred) {
+        *preferred = sidecar_path(&original_text, SidecarNaming::Full);
+    }
+}
+
 /// The sidecar to write among `candidates` (the spellings an existing packet may have), else `preferred`. An existing
 /// packet keeps its spelling and style, so foreign properties survive the save and later Undo / Redo writes. On a
 /// case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder lists comes first, so the atomic
@@ -2249,7 +2279,10 @@ pub(crate) fn write_job(job: &crate::sidecar_writer::Job, own: Option<SidecarSta
     if !job.original.exists() {
         return Ok(Written::Gone);
     }
-    let path = sidecar_target(job.candidates.clone(), job.preferred.clone(), &job.original);
+    // (here, on the writer's thread: the folder is looked at, and an edit must not wait for a slow share)
+    let (mut preferred, mut candidates) = (job.preferred.clone(), job.candidates.clone());
+    leave_stem_to_its_owner(&job.original, &mut preferred, &mut candidates);
+    let path = sidecar_target(candidates, preferred, &job.original);
     // (before the sidecar is read to be merged: see [`Session::save_sidecar_with`])
     let seen = stat_file(&path);
     if let Some(expect) = job.expect
@@ -3036,15 +3069,16 @@ impl Session {
     }
 
     /// Where photo `id`'s sidecar goes: the preferred path and the spellings an existing packet may have (a shared stem
-    /// owned by another photo left out). Catalog only; no file is looked at.
+    /// owned by another file left out, by the catalog's rule and, for a raw beside the photo, the folder's).
     fn sidecar_places(&self, id: PhotoId, owners: &StemOwners) -> Result<(PathBuf, Vec<PathBuf>)> {
-        let places = self.sidecar_paths(id, owners)?;
+        let (mut preferred, mut candidates) = self.sidecar_paths(id, owners)?;
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
         let orig = file_path(p).unwrap_or_default();
         if !Path::new(orig).is_file() {
             return Err(EngineError::Other(format!("{}: the original {orig} is missing; no XMP sidecar is written", p.file_name)));
         }
-        Ok(places)
+        leave_stem_to_its_owner(Path::new(orig), &mut preferred, &mut candidates);
+        Ok((preferred, candidates))
     }
 
     /// [`Self::sidecar_places`] from the catalog alone, without looking at the disk: a background write checks the
@@ -3267,6 +3301,22 @@ impl Session {
         find_sidecar(file_path(p)?, naming)
     }
 
+    /// Whether the sidecar found for photo `id` is a leftover rather than a change: not known to be the file the photo
+    /// was in step with, and older than that one (a `<file>.xmp` from long ago, or a raw's `<stem>.xmp` that is its
+    /// JPEG's again once the raw is gone). An automatic read must not put it over the library.
+    pub(crate) fn sidecar_is_a_leftover(&self, id: PhotoId) -> bool {
+        let Some(p) = self.catalog.photo(id) else { return false };
+        let Some((x, was)) = p.xmp.and_then(|x| x.file.map(|was| (x, was))) else { return false };
+        let Some(original) = file_path(p) else { return false };
+        let Some(path) = find_sidecar(original, self.sidecar_naming(id)) else { return false };
+        // only where two files may have been its sidecar: a raw beside it, or both spellings there. A lone sidecar
+        // put back with an older date is a change like any other.
+        x.stated_in != lcc_catalog::XmpStamp::sidecar_key(&path)
+            && stat_file(&path).is_some_and(|now| now.mtime < was.mtime)
+            && (crate::sidecar_owner::raw_owns_stem_at(Path::new(original))
+                || [SidecarNaming::Stem, SidecarNaming::Full].iter().all(|n| xmp_cases(sidecar_path(original, *n)).iter().any(|c| c.is_file())))
+    }
+
     /// The metadata-vs-XMP state of photo `id` (see [`lcc_catalog::xmp_state`]).
     pub fn xmp_status(&self, id: PhotoId) -> XmpStatus {
         match self.catalog.photo(id) {
@@ -3427,9 +3477,10 @@ impl Session {
                 }
                 // a photo never in step with its sidecar: only these have their sidecar looked at here, once
                 if p.xmp.is_none()
-                    && let Ok((preferred, candidates)) = self.sidecar_paths(id, &owners)
+                    && let Ok((mut preferred, mut candidates)) = self.sidecar_paths(id, &owners)
                 {
                     let original = PathBuf::from(file_path(p).unwrap_or_default());
+                    leave_stem_to_its_owner(&original, &mut preferred, &mut candidates);
                     let path = sidecar_target(candidates, preferred, &original);
                     if !self.before_first_write(id, &path) {
                         continue;
@@ -5806,12 +5857,10 @@ mod tests_write_guards {
         }
     }
 
-    /// Pinned, not endorsed (finding 074, which evidence decides who owns a shared `<stem>.xmp` is the maintainer's): a
-    /// catalogued JPEG whose raw sibling is not catalogued. A read goes by the folder's files and refuses the raw's
-    /// `IMG.xmp` (under Full naming); a save goes by the catalog's files and merges into it. When the two rules are one,
-    /// this test is the one to change.
+    /// The library's rule gives a catalogued JPEG `IMG_1.xmp`; the raw beside it, which the library never held, takes it
+    /// from both the read and the save.
     #[test]
-    fn a_catalogued_jpeg_beside_an_uncatalogued_raw_reads_and_saves_by_different_owners() {
+    fn a_catalogued_jpeg_beside_an_uncatalogued_raw_reads_and_saves_past_the_raws_sidecar() {
         let base = dir("owner-split");
         let jpg = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 9) as u8, 7, 255]);
         let bytes =
@@ -5827,10 +5876,10 @@ mod tests_write_guards {
         let orig = file_path(s.catalog.photo(id).unwrap()).unwrap().to_string();
         std::fs::write(base.join("IMG_1.xmp"), foreign_xmp(2, "the raw's")).unwrap();
         let owners = s.stem_owners();
-        let (preferred, candidates) = s.sidecar_paths(id, &owners).unwrap();
+        let (preferred, candidates) = s.sidecar_places(id, &owners).unwrap();
         let target = sidecar_target(candidates, preferred, Path::new(&orig));
         assert_eq!(find_sidecar(&orig, SidecarNaming::Full), None, "a read leaves the raw's sidecar to the raw");
-        assert_eq!(target, base.join("IMG_1.xmp"), "a save merges into it");
+        assert_eq!(target, base.join("IMG_1.jpg.xmp"), "nor does a save write it");
     }
 
     /// Lightroom writes "Enable Profile Corrections" off for a camera whose own correction it applies anyway, so that
