@@ -9,7 +9,7 @@ use lcc_classic_slideshow::settings::{
     template_name_taken, template_names_match,
 };
 use lcc_classic_slideshow::timeline::{Plan, Segment, pan_zoom};
-use lcc_classic_slideshow::tokens::{SlideInfo, TOKENS, expand};
+use lcc_classic_slideshow::tokens::{MORE_TOKENS, SlideInfo, TOKENS, expand};
 use lcc_classic_slideshow::{SavedSlideshow, Settings, Template, builtin_templates};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -940,7 +940,12 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
         }
     }
 
-    let info = app.session.catalog.photo(id).map(|ph| SlideInfo::from_photo(ph, i + 1, photos.len())).unwrap_or_default();
+    let info = app
+        .session
+        .catalog
+        .photo(id)
+        .map(|ph| SlideInfo::from_photo(&app.session.catalog, ph, s.text_codes, i + 1, photos.len()))
+        .unwrap_or_default();
     let v = &s.overlays;
     if v.identity_plate {
         let text = if v.plate_text.trim().is_empty() { plate.clone() } else { v.plate_text.clone() };
@@ -1474,17 +1479,28 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
                         ch = true;
                     }
                     ui.menu_button(crate::i18n::tr("Tokens"), |ui| {
-                        for tok in TOKENS {
-                            if ui.button(*tok).clicked() {
+                        let mut add = |ui: &mut egui::Ui, tok: &str| {
+                            if ui.button(tok).clicked() {
                                 match o.texts.last_mut() {
                                     Some(t) => t.text.push_str(&format!("{{{tok}}}")),
                                     None => o.texts.push(TextOverlay { text: format!("{{{tok}}}"), ..TextOverlay::default() }),
                                 }
                                 ch = true;
                             }
+                        };
+                        for tok in TOKENS {
+                            add(ui, tok);
+                        }
+                        if s.text_codes.is_current() {
+                            ui.menu_button(crate::i18n::tr("More"), |ui| {
+                                for tok in MORE_TOKENS {
+                                    add(ui, tok);
+                                }
+                            });
                         }
                     });
                 });
+                ch |= crate::widgets::text_codes_checkbox(ui, "slideTextCodes", &mut s.text_codes);
             }
             PanelId::SlideBackdrop => {
                 let b = &mut s.backdrop;

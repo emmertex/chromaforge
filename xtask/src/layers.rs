@@ -134,6 +134,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
+    // the gallery's settings record which rules their text codes follow, a number `meta` defines
+    &["meta", "webgallery"],
     // the recorder, the model runtime and the pairing file read their own files up to a cap
     &["readcap", "diag"],
     &["readcap", "onnxrt"],

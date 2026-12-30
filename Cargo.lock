@@ -4771,6 +4771,7 @@ dependencies = [
  "lcc-color",
  "lcc-engine",
  "lcc-fuzzkit",
+ "lcc-layout",
  "lcc-pdf",
  "lcc-pipeline",
  "lcc-raster",
@@ -5963,6 +5964,7 @@ name = "lcc-webgallery"
 version = "26.52.1"
 dependencies = [
  "lcc-fuzzkit",
+ "lcc-meta",
  "russh",
  "russh-sftp",
  "serde",

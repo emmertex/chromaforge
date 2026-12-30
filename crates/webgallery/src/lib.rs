@@ -17,7 +17,7 @@ pub mod sftp;
 pub mod sftp_testserver;
 
 pub use settings::{Appearance, GallerySettings, ImageInfo, MetadataMode, Output, Palette, Server, SiteInfo, Template};
-pub use site::{GalleryPhoto, ImageRequest, Site, SiteFile, generate};
+pub use site::{Filled, GalleryPhoto, ImageRequest, Site, SiteFile, generate};
 
 /// HTML-escapes text for element content and attribute values.
 pub fn escape(s: &str) -> String {
