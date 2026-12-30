@@ -518,7 +518,7 @@ fn print_render_writes_a_pdf_and_the_old_dialog_commands_are_gone() {
             "--import",
             input.to_str().unwrap(),
             "print.render",
-            "template=1 Large, Letter",
+            "template=1 Large with Stroke",
             "dpi=72",
             "cropMarks=true",
             &format!("path={}", out.display()),

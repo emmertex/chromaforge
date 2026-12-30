@@ -19,8 +19,10 @@
 //! catalog lists them, which this module takes as back to front.
 //!
 //! What has no equivalent (identity plate, watermark, a package's photo border, a printer profile
-//! named by the printer driver, a contact sheet's fixed cell size) is reported as a note; the
-//! original stays in the source catalog.
+//! named by the printer driver, a contact sheet's fixed cell size) is reported as a note, as is a
+//! value this module does not know or has to bring into range; the original stays in the source
+//! catalog. Lightroom's full set of keys is not known here: a key that is neither read nor in the
+//! lists of those deliberately left out ([`ROOT_KEYS`] and after) is logged ([`unread_keys`]).
 //!
 //! Sources: own design, read from the Lua literals of saved prints in a user's own catalog (rows
 //! dumped with `sqlite3` and shared by that user); no Adobe code or data.
@@ -35,6 +37,80 @@ use crate::preset_import::{Lua, parse_lua};
 const GRID: &str = "com.adobe.lightroom.print.engine.grid";
 const PICTURE_PACKAGE: &str = "com.adobe.lightroom.print.engine.package.quick";
 const CUSTOM_PACKAGE: &str = "com.adobe.lightroom.print.engine.package.custom";
+
+/// The root keys read, and those left out on purpose: `_contentFilter` (which photos the print takes: the collection's
+/// own are imported), `_orientation` (the page sizes are already turned), `_paperID` (the paper's name: its size is the
+/// page's) and `_printInfoBase64` (the printer driver's own settings).
+const ROOT_KEYS: &[&str] = &[
+    "_engineIdentifier",
+    "_engineSettings",
+    "_globalSettings",
+    "_pageDimensions_x",
+    "_pageDimensions_y",
+    "_margin_top",
+    "_margin_right",
+    "_margin_bottom",
+    "_margin_left",
+    "_contentFilter",
+    "_orientation",
+    "_paperID",
+    "_printInfoBase64",
+];
+/// A layout style's keys (all styles together).
+const STYLE_KEYS: &[&str] = &[
+    "autofillLetterboxing",
+    "autorotate",
+    "borderWidth",
+    "cutLinesOn",
+    "identityPlateActive",
+    "imageBorderColor",
+    "innerStrokeBorder",
+    "innerStrokeColor",
+    "innerStrokeWidth",
+    "margin_e_top",
+    "margin_e_right",
+    "margin_e_bottom",
+    "margin_e_left",
+    "numLayoutPages",
+    "oneImagePerPage",
+    "pageBackgroundColor",
+    "pageBackgroundColorActive",
+    "pages",
+    "photoBorder",
+    "printCropMarks",
+    "printImageBorder",
+    "printPageInfo",
+    "printPageNumbers",
+    "template_cells_h",
+    "template_cells_v",
+    "template_size_h",
+    "template_size_v",
+    "template_spacing_h",
+    "template_spacing_v",
+    "watermarkingEnabled",
+    "zoomToFillFrame",
+];
+/// A cell's keys. `cellScreenBounds`, `imageWidth` and `imageHeight` are left out: what Lightroom drew on its own screen.
+const CELL_KEYS: &[&str] = &["bounds", "page", "imageID", "cellScreenBounds", "imageWidth", "imageHeight"];
+/// The Print Job panel's keys (`_globalSettings`).
+const JOB_KEYS: &[&str] = &[
+    "draftModePrinting",
+    "imageSharpening",
+    "imageSharpeningOn",
+    "jpegFileQuality",
+    "mediaType",
+    "outputAdjustmentsOn",
+    "outputBrightness",
+    "outputClarity",
+    "printDestination",
+    "printingFileProfile",
+    "printingFileResolution",
+    "printingProfile",
+    "printingResolution",
+    "renderingIntent",
+    "sixteenBitPrinting",
+    "usePrintingResolution",
+];
 
 /// A saved print as a Saved Print: the layout document (JSON, with its print settings) and notes
 /// on what didn't carry over.
@@ -54,11 +130,11 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
     }
     let mut notes = Vec::new();
     let mut s = PrintSettings::default();
-    let size = Size::new(num(&root, "_pageDimensions_x").unwrap_or(0.0) as f32, num(&root, "_pageDimensions_y").unwrap_or(0.0) as f32);
-    if !(size.w.is_finite() && size.h.is_finite() && size.w >= 1.0 && size.h >= 1.0 && size.w <= MAX_PAGE_PT && size.h <= MAX_PAGE_PT) {
+    let size = Size::new(root.num("_pageDimensions_x").unwrap_or(0.0) as f32, root.num("_pageDimensions_y").unwrap_or(0.0) as f32);
+    s.page = Page::new(size);
+    if s.page.validate().is_err() {
         return Err("its page size is missing or out of range".into());
     }
-    s.page = Page::new(size);
     set_margins(&mut s.page, margins(&root, "_margin_"), &mut notes);
     let engine = root.get("_engineIdentifier").and_then(Lua::str).unwrap_or_default();
     let es = root.get("_engineSettings").and_then(|e| e.get(engine)).ok_or_else(|| format!("no settings for its layout style {engine:?}"))?;
@@ -66,17 +142,17 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
     match engine {
         CUSTOM_PACKAGE | PICTURE_PACKAGE => {
             let custom = engine == CUSTOM_PACKAGE;
-            s.image.zoom_to_fill = flag(es, "zoomToFillFrame");
-            s.image.rotate_to_fit = flag(es, "autorotate");
-            if flag(es, "innerStrokeBorder") {
+            s.image.zoom_to_fill = es.flag("zoomToFillFrame");
+            s.image.rotate_to_fit = es.flag("autorotate");
+            if es.flag("innerStrokeBorder") {
                 s.image.stroke =
                     Some(Stroke { width: width(es, "innerStrokeWidth", &mut notes), color: color(es, "innerStrokeColor", [0, 0, 0, 255]) });
             }
-            if flag(es, "photoBorder") {
+            if es.flag("photoBorder") {
                 notes.push("its photo border has no equivalent and is left out".into());
             }
             // a package's cut lines are its Cut Guides (a package has no page crop marks)
-            if flag(es, "cutLinesOn") {
+            if es.flag("cutLinesOn") {
                 s.options.cut_guides = CutGuides::Lines;
             }
             let fit = if s.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
@@ -91,20 +167,33 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
             s.layout = LayoutStyle::CustomPackage { pages };
         }
         GRID => {
-            s.image.zoom_to_fill = flag(es, "autofillLetterboxing");
-            s.image.rotate_to_fit = flag(es, "autorotate");
-            s.image.repeat_one = flag(es, "oneImagePerPage");
-            if flag(es, "printImageBorder") {
+            s.image.zoom_to_fill = es.flag("autofillLetterboxing");
+            s.image.rotate_to_fit = es.flag("autorotate");
+            s.image.repeat_one = es.flag("oneImagePerPage");
+            if es.flag("printImageBorder") {
                 s.image.stroke = Some(Stroke { width: width(es, "borderWidth", &mut notes), color: color(es, "imageBorderColor", [0, 0, 0, 255]) });
             }
-            set_margins(&mut s.page, margins(es, "margin_e_"), &mut notes);
-            let count = |k: &str| num(es, k).filter(|n| (1.0..=100.0).contains(n)).map(|n| n.round() as u32);
+            // the grid's own margins, where the style has any; else the page's stand
+            if es.keys().any(|k| k.starts_with("margin_e_")) {
+                set_margins(&mut s.page, margins(es, "margin_e_"), &mut notes);
+            }
+            let count = |k: &str| es.num(k).filter(|n| (1.0..=100.0).contains(n)).map(|n| n.round() as u32);
             let (Some(cols), Some(rows)) = (count("template_cells_h"), count("template_cells_v")) else {
                 return Err("its grid needs 1 to 100 rows and columns".into());
             };
-            let gap = |k: &str| num(es, k).filter(|n| *n >= 0.0 && *n <= f64::from(MAX_PAGE_PT)).unwrap_or(0.0) as f32;
-            let grid = Grid { gutter_x: gap("template_spacing_h"), gutter_y: gap("template_spacing_v"), ..Grid::new(rows, cols) };
-            if let (Some(w), Some(h), Ok(cells)) = (num(es, "template_size_h"), num(es, "template_size_v"), grid.rects(s.page.content()))
+            let mut gap = |k: &str| match es.get(k) {
+                None => 0.0,
+                Some(_) => es.num(k).filter(|n| (0.0..=f64::from(MAX_PAGE_PT)).contains(n)).map_or_else(
+                    || {
+                        notes.push(format!("its {k} is out of range; no gap is used"));
+                        0.0
+                    },
+                    |n| n as f32,
+                ),
+            };
+            let (gutter_x, gutter_y) = (gap("template_spacing_h"), gap("template_spacing_v"));
+            let grid = Grid { gutter_x, gutter_y, ..Grid::new(rows, cols) };
+            if let (Some(w), Some(h), Ok(cells)) = (es.num("template_size_h"), es.num("template_size_v"), grid.rects(s.page.content()))
                 && let Some(first) = cells.first()
                 && ((f64::from(first.w) - w).abs() > 1.0 || (f64::from(first.h) - h).abs() > 1.0)
             {
@@ -114,19 +203,19 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
                 ));
             }
             s.layout = LayoutStyle::SingleImage { grid };
-            s.options.crop_marks = flag(es, "printCropMarks");
+            s.options.crop_marks = es.flag("printCropMarks");
         }
         other => return Err(format!("its layout style {other:?} is unknown")),
     }
-    s.options.page_numbers = flag(es, "printPageNumbers");
-    s.options.page_info = flag(es, "printPageInfo");
-    if flag(es, "pageBackgroundColorActive") {
+    s.options.page_numbers = es.flag("printPageNumbers");
+    s.options.page_info = es.flag("printPageInfo");
+    if es.flag("pageBackgroundColorActive") {
         s.options.background = color(es, "pageBackgroundColor", lcc_layout::WHITE);
     }
-    if flag(es, "identityPlateActive") {
+    if es.flag("identityPlateActive") {
         notes.push("its identity plate is left out (set it again in the Page panel)".into());
     }
-    if flag(es, "watermarkingEnabled") {
+    if es.flag("watermarkingEnabled") {
         notes.push("its watermark is left out (prints have no watermark here)".into());
     }
     if let Some(g) = root.get("_globalSettings") {
@@ -139,7 +228,35 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
     if document.len() > lcc_catalog::MAX_CREATION_BYTES {
         return Err("its layout is too large".into());
     }
+    let unread = unread_keys(&root, es);
+    if !unread.is_empty() {
+        log::info!("Lightroom saved print: keys not read: {}", unread.join(", "));
+    }
     Ok(SavedPrint { document, notes })
+}
+
+/// The keys of a layout that are neither read nor listed as left out ([`ROOT_KEYS`] and after), sorted, once each.
+fn unread_keys(root: &Lua, es: &Lua) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut note = |place: &str, t: &Lua, known: &[&str]| {
+        out.extend(t.keys().filter(|k| !known.contains(k)).map(|k| format!("{place}.{k}")));
+    };
+    note("print", root, ROOT_KEYS);
+    note("style", es, STYLE_KEYS);
+    if let Some(g) = root.get("_globalSettings") {
+        note("job", g, JOB_KEYS);
+    }
+    if let Some(Lua::Table(pages, _)) = es.get("pages") {
+        for page in pages {
+            note("page", page, &["cells"]);
+            if let Some(Lua::Table(cells, _)) = page.get("cells") {
+                for cell in cells {
+                    note("cell", cell, CELL_KEYS);
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The pages of a package: each cell where `bounds` puts it, on the page it names. `photo` (a
@@ -149,9 +266,13 @@ fn package_pages(es: &Lua, fit: Fit, photo: Option<&dyn Fn(i64) -> Option<PhotoI
         Some(Lua::Table(pages, _)) => pages.as_slice(),
         _ => &[],
     };
-    let wanted = num(es, "numLayoutPages").filter(|n| n.is_finite() && *n >= 1.0).map_or(1.0, |n| n.min(MAX_PAGES as f64)) as usize;
+    let said = es.num("numLayoutPages").filter(|n| *n >= 1.0);
+    if es.get("numLayoutPages").is_some() && said.is_none_or(|n| n > MAX_PAGES as f64) {
+        notes.push(format!("its page count is not one of 1 to {MAX_PAGES}"));
+    }
+    let wanted = said.map_or(1.0, |n| n.min(MAX_PAGES as f64)) as usize;
     let mut pages: Vec<PageLayout> = vec![PageLayout::default(); wanted.max(listed.len()).clamp(1, MAX_PAGES)];
-    let (mut bad, mut unplaced, mut dropped) = (0usize, 0usize, 0usize);
+    let (mut bad, mut unplaced, mut dropped, mut misnumbered, mut beyond) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for (at, page) in listed.iter().enumerate() {
         let cells = match page.get("cells") {
             Some(Lua::Table(cells, _)) => cells.as_slice(),
@@ -163,15 +284,25 @@ fn package_pages(es: &Lua, fit: Fit, photo: Option<&dyn Fn(i64) -> Option<PhotoI
                 continue;
             };
             // the cell's own 1-based page wins over the list it is in
-            let index = num(cell, "page").filter(|n| *n >= 1.0 && *n <= MAX_PAGES as f64).map_or(at, |n| n as usize - 1);
+            let own = cell.num("page").filter(|n| n.fract() == 0.0 && (1.0..=MAX_PAGES as f64).contains(n));
+            if own.is_none() && cell.get("page").is_some() {
+                misnumbered += 1;
+            }
+            let index = own.map_or(at, |n| n as usize - 1);
+            if index >= MAX_PAGES {
+                beyond += 1;
+                continue;
+            }
             if index >= pages.len() {
                 pages.resize(index + 1, PageLayout::default());
             }
             let mut c = Cell::photo(rect);
             if let CellKind::Photo(p) = &mut c.kind {
                 p.fit = fit;
-                if let (Some(resolve), Some(id)) = (photo, num(cell, "imageID")) {
-                    p.photo = resolve(id as i64).map(|id| id.0.to_string());
+                if let Some(resolve) = photo
+                    && cell.get("imageID").is_some()
+                {
+                    p.photo = cell.num("imageID").filter(|id| id.fract() == 0.0).and_then(|id| resolve(id as i64)).map(|id| id.0.to_string());
                     unplaced += usize::from(p.photo.is_none());
                 }
             }
@@ -187,69 +318,94 @@ fn package_pages(es: &Lua, fit: Fit, photo: Option<&dyn Fn(i64) -> Option<PhotoI
     if bad > 0 {
         notes.push(format!("{bad} of its cells have no readable position and are left out"));
     }
+    if misnumbered > 0 {
+        notes.push(format!("{misnumbered} of its cells name no page from 1 to {MAX_PAGES} and are placed by the page they are listed on"));
+    }
     if unplaced > 0 {
         notes.push(format!("{unplaced} of its cells hold a photo that wasn't imported and are left empty"));
     }
     if dropped > 0 {
         notes.push(format!("{dropped} of its cells are past {MAX_CELLS} on a page and are left out"));
     }
+    if beyond > 0 {
+        notes.push(format!("{beyond} of its cells are past page {MAX_PAGES} and are left out"));
+    }
     Ok(pages)
+}
+
+/// `value` kept between `low` and `high`, with a note when that changes it.
+fn in_range(value: f64, low: f64, high: f64, what: &str, notes: &mut Vec<String>) -> f64 {
+    let kept = value.clamp(low, high);
+    if kept != value {
+        notes.push(format!("its {what} of {value} is out of range; {kept} is used"));
+    }
+    kept
 }
 
 /// Print Job: destination, resolution, sharpening, media, colour management and adjustment.
 fn job(s: &mut PrintSettings, g: &Lua, notes: &mut Vec<String>) {
+    // a value this module does not know is said, not quietly taken for the default
+    let mut unknown = |what: &str, value: &str, used: &str| notes.push(format!("its {what} “{value}” is not known here; {used} is used"));
     s.destination = match g.get("printDestination").and_then(Lua::str) {
         Some("jpeg") => Destination::Jpeg,
-        _ => Destination::Printer,
+        Some("printer") | None => Destination::Printer,
+        Some(other) => {
+            unknown("print destination", other, "the printer");
+            Destination::Printer
+        }
+    };
+    s.job.media = match g.get("mediaType").and_then(Lua::str) {
+        Some("matte") => PrintMedia::Matte,
+        Some("glossy") | None => PrintMedia::Glossy,
+        Some(other) => {
+            unknown("media type", other, "Glossy");
+            PrintMedia::Glossy
+        }
+    };
+    let c = &mut s.job.color;
+    let intent = g.get("renderingIntent").and_then(Lua::str);
+    c.intent = match intent.map(str::to_ascii_lowercase) {
+        Some(i) if i.starts_with("relative") => PrintIntent::Relative,
+        Some(i) if i == "perceptual" => PrintIntent::Perceptual,
+        None => PrintIntent::Perceptual,
+        Some(_) => {
+            unknown("rendering intent", intent.unwrap_or_default(), "Perceptual");
+            PrintIntent::Perceptual
+        }
     };
     let dpi = if s.destination == Destination::Jpeg {
-        num(g, "printingFileResolution")
+        g.num("printingFileResolution")
     } else {
-        num(g, "printingResolution").filter(|_| flag(g, "usePrintingResolution"))
+        g.num("printingResolution").filter(|_| g.flag("usePrintingResolution"))
     };
     if let Some(dpi) = dpi {
-        s.job.dpi = dpi.clamp(72.0, 720.0) as f32;
+        let (low, high) = (f64::from(lcc_print::job::MIN_DPI), f64::from(lcc_print::job::MAX_DPI));
+        s.job.dpi = in_range(dpi, low, high, "print resolution", notes) as f32;
     }
-    if let Some(q) = num(g, "jpegFileQuality") {
-        s.job.jpeg_quality = q.clamp(1.0, 100.0).round() as u8;
+    if let Some(q) = g.num("jpegFileQuality") {
+        s.job.jpeg_quality = in_range(q, 1.0, 100.0, "JPEG quality", notes).round() as u8;
     }
-    s.job.draft = flag(g, "draftModePrinting");
+    s.job.draft = g.flag("draftModePrinting");
     // the strength counts from 1: Low, Standard, High (a saved print showing Low stores 1)
-    s.job.sharpening = match num(g, "imageSharpening").map(f64::round) {
-        _ if !flag(g, "imageSharpeningOn") => PrintSharpening::Off,
+    s.job.sharpening = match g.num("imageSharpening").map(f64::round) {
+        _ if !g.flag("imageSharpeningOn") => PrintSharpening::Off,
         Some(n) if n <= 1.0 => PrintSharpening::Low,
         Some(n) if n >= 3.0 => PrintSharpening::High,
         _ => PrintSharpening::Standard,
     };
-    s.job.media = if g.get("mediaType").and_then(Lua::str) == Some("matte") { PrintMedia::Matte } else { PrintMedia::Glossy };
     let c = &mut s.job.color;
-    c.intent = match g.get("renderingIntent").and_then(Lua::str) {
-        Some(i) if i.to_ascii_lowercase().starts_with("relative") => PrintIntent::Relative,
-        _ => PrintIntent::Perceptual,
-    };
-    c.adjust = flag(g, "outputAdjustmentsOn");
-    c.brightness = num(g, "outputBrightness").map_or(0.0, |v| v.clamp(-100.0, 100.0) as f32);
-    c.contrast = num(g, "outputClarity").map_or(0.0, |v| v.clamp(-100.0, 100.0) as f32);
-    c.bit16 = flag(g, "sixteenBitPrinting");
+    c.adjust = g.flag("outputAdjustmentsOn");
+    c.brightness = g.num("outputBrightness").map_or(0.0, |v| in_range(v, -100.0, 100.0, "print brightness", notes) as f32);
+    c.contrast = g.num("outputClarity").map_or(0.0, |v| in_range(v, -100.0, 100.0, "print contrast", notes) as f32);
+    c.bit16 = g.flag("sixteenBitPrinting");
     let profile = if s.destination == Destination::Jpeg { "printingFileProfile" } else { "printingProfile" };
     if let Some(p) = g.get(profile).and_then(Lua::str).map(str::trim).filter(|p| !p.is_empty() && *p != "(none)" && *p != "sRGB") {
         notes.push(format!("its colour profile “{p}” is not chosen here (choose it again in Print Job)"));
     }
 }
 
-fn num(t: &Lua, key: &str) -> Option<f64> {
-    match t.get(key) {
-        Some(Lua::Num(n)) if n.is_finite() => Some(*n),
-        _ => None,
-    }
-}
-
-fn flag(t: &Lua, key: &str) -> bool {
-    matches!(t.get(key), Some(Lua::Bool(true)))
-}
-
 fn width(t: &Lua, key: &str, notes: &mut Vec<String>) -> f32 {
-    match num(t, key) {
+    match t.num(key) {
         Some(w) if (0.0..=72.0).contains(&w) => w as f32,
         _ => {
             notes.push(format!("its {key} is out of range; 1 pt is used"));
@@ -273,7 +429,7 @@ fn color(t: &Lua, key: &str, default: Color) -> Color {
 }
 
 fn margins(t: &Lua, prefix: &str) -> Insets {
-    let m = |side: &str| num(t, &format!("{prefix}{side}")).filter(|v| *v >= 0.0).unwrap_or(0.0) as f32;
+    let m = |side: &str| t.num(&format!("{prefix}{side}")).filter(|v| *v >= 0.0).unwrap_or(0.0) as f32;
     Insets { top: m("top"), right: m("right"), bottom: m("bottom"), left: m("left") }
 }
 
@@ -286,11 +442,11 @@ fn set_margins(page: &mut Page, m: Insets, notes: &mut Vec<String>) {
     }
 }
 
-/// `bounds = AgMutableRect( left, top, right, bottom )` → a rectangle on the page.
+/// `bounds = AgMutableRect( left, top, right, bottom )` → a rectangle on the page. Exactly four numbers: a list with
+/// anything else in it is not read as the four that are left.
 fn bounds(cell: &Lua) -> Option<Rect> {
     let Some(Lua::Table(parts, _)) = cell.get("bounds") else { return None };
-    let v: Vec<f64> = parts.iter().filter_map(|p| if let Lua::Num(n) = p { Some(*n) } else { None }).collect();
-    let [x1, y1, x2, y2] = v.as_slice() else { return None };
+    let [Lua::Num(x1), Lua::Num(y1), Lua::Num(x2), Lua::Num(y2)] = parts.as_slice() else { return None };
     let limit = f64::from(MAX_PAGE_PT) * 2.0;
     if ![x1, y1, x2, y2].iter().all(|v| v.is_finite() && v.abs() <= limit) {
         return None;
@@ -512,41 +668,53 @@ mod tests {
     }
 
     /// Damaged, hostile or foreign layouts are refused with a reason (the collection then imports
-    /// as a plain one), or lose only the cells that can't be read; never a panic.
+    /// as a plain one), or lose only what can't be read; never a panic. Each case's outcome is pinned.
     #[test]
     fn hostile_layouts_never_panic() {
         let huge = format!("{}", f64::MAX);
-        let cases: Vec<String> = vec![
-            String::new(),
-            "s = 3".into(),
-            "s = {".into(),
-            "s = { _pageDimensions_x = 612, _pageDimensions_y = 792 }".into(),
-            custom("").replace("1984.251953125", "-5"),
-            custom("").replace("1984.251953125", &huge),
-            custom("").replace("1984.251953125", "0/0"),
-            custom(""),
-            custom("{ bounds = AgMutableRect( 1, 2 ), page = 1 },"),
-            custom("{ bounds = AgMutableRect( 0, 0, 1e308, 5 ), page = 1 },"),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(i64::MAX), 1)),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(-1), 99_999_999)),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 3)).replace("numLayoutPages = 1", "numLayoutPages = 1e300"),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1)).replace("innerStrokeWidth = 0.2", "innerStrokeWidth = -4"),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1)).replace("AgColor( 0, 0, 0, 1 )", "AgColor( 7, -3 )"),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1)).replace("_margin_top = 0", "_margin_top = 5000"),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1)).replace("package.custom\",", "package.unknown\","),
-            custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1)).replace("printingFileResolution = 300", "printingFileResolution = 1e9"),
-            "s = { _engineIdentifier = \"com.adobe.lightroom.print.engine.grid\", _engineSettings = { [\"com.adobe.lightroom.print.engine.grid\"] = { template_cells_h = 1e9, template_cells_v = 0 } }, _pageDimensions_x = 612, _pageDimensions_y = 792 }".into(),
-            "s = { AgMutableRect( AgColor( AgColor( (((( ".into(),
+        let one = || cell(0.0, 0.0, 10.0, 10.0, Some(100), 1);
+        let deep = format!("s = {}{}", "{ a = ".repeat(80), "} ".repeat(80));
+        let padded = |n: usize| format!("{}{}", custom(&one()), " ".repeat(n));
+        // `Err`: the reason's words; `Ok`: the words of a note it must carry (empty: none needed)
+        let cases: Vec<(String, std::result::Result<&str, &str>)> = vec![
+            (String::new(), Err("")),
+            ("s = 3".into(), Err("not a table")),
+            ("s = {".into(), Err("")),
+            ("s = { AgMutableRect( AgColor( AgColor( (((( ".into(), Err("")),
+            (deep, Err("nesting")),
+            (padded(17 << 20), Err("16 MiB")),
+            ("s = { _pageDimensions_x = 612, _pageDimensions_y = 792 }".into(), Err("no settings for its layout style")),
+            (custom(&one()).replace("1984.251953125", "-5"), Err("page size")),
+            (custom(&one()).replace("1984.251953125", &huge), Err("page size")),
+            (custom(&one()).replace("1984.251953125", "0/0"), Err("")),
+            (custom(""), Err("no cells")),
+            (custom("{ bounds = AgMutableRect( 1, 2 ), page = 1 },"), Err("no cells")),
+            (custom("{ bounds = AgMutableRect( 0, 0, 1e308, 5 ), page = 1 },"), Err("no cells")),
+            (custom(&cell(0.0, 0.0, 10.0, 10.0, Some(i64::MAX), 1)), Ok("")),
+            (custom(&one()).replace("imageID = 100", "imageID = \"100\""), Ok("1 of its cells hold a photo that wasn't imported")),
+            (custom(&one()).replace("imageID = 100", "imageID = 100.5"), Ok("1 of its cells hold a photo that wasn't imported")),
+            (custom(&cell(0.0, 0.0, 10.0, 10.0, Some(-1), 99_999_999)), Ok("name no page")),
+            (custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 3)).replace("numLayoutPages = 1", "numLayoutPages = 1e300"), Ok("page count")),
+            (custom(&one()).replace("innerStrokeWidth = 0.2", "innerStrokeWidth = -4"), Ok("innerStrokeWidth")),
+            (custom(&one()).replace("AgColor( 0, 0, 0, 1 )", "AgColor( 7, -3 )"), Ok("")),
+            (custom(&one()).replace("_margin_top = 0", "_margin_top = 5000"), Ok("margins leave no room")),
+            (custom(&one()).replace("package.custom\",", "package.unknown\","), Err("no settings for its layout style")),
+            (custom(&one()).replace("printingFileResolution = 300", "printingFileResolution = 1e9"), Ok("print resolution")),
+            (
+                "s = { _engineIdentifier = \"com.adobe.lightroom.print.engine.grid\", _engineSettings = { [\"com.adobe.lightroom.print.engine.grid\"] = { template_cells_h = 1e9, template_cells_v = 0 } }, _pageDimensions_x = 612, _pageDimensions_y = 792 }".into(),
+                Err("1 to 100 rows and columns"),
+            ),
         ];
-        for (i, text) in cases.iter().enumerate() {
-            match saved_print(text, &photos, &[PhotoId(1)]) {
-                Ok(p) => {
+        for (i, (text, want)) in cases.iter().enumerate() {
+            match (saved_print(text, &photos, &[PhotoId(1)]), want) {
+                (Ok(p), Ok(note)) => {
                     let d = doc(&p);
                     assert!(d.validate().is_ok(), "case {i}");
-                    let s = settings(&d);
-                    assert!(s.validate().is_ok(), "case {i}");
+                    assert!(settings(&d).validate().is_ok(), "case {i}");
+                    assert!(note.is_empty() || p.notes.iter().any(|n| n.contains(note)), "case {i}: {:?}", p.notes);
                 }
-                Err(why) => assert!(!why.is_empty(), "case {i}"),
+                (Err(why), Err(words)) => assert!(!why.is_empty() && why.contains(words), "case {i}: {why}"),
+                (got, want) => panic!("case {i}: {got:?} instead of {want:?}"),
             }
         }
         // many cells on one page: the ones past the limit are dropped with a note
@@ -554,5 +722,268 @@ mod tests {
         let p = saved_print(&custom(&many), &photos, &[]).unwrap();
         assert_eq!(doc(&p).pages[0].cells.len(), MAX_CELLS);
         assert!(p.notes.iter().any(|n| n.contains("3 of its cells are past")), "{:?}", p.notes);
+    }
+
+    /// One cell on one page, with `from` replaced by `to` in the layout.
+    fn with(from: &str, to: &str) -> SavedPrint {
+        let content = custom(&cell(0.0, 0.0, 100.0, 100.0, Some(100), 1));
+        assert!(content.contains(from), "{from}");
+        saved_print(&content.replace(from, to), &photos, &[]).unwrap()
+    }
+
+    fn said(p: &SavedPrint, words: &str) -> bool {
+        p.notes.iter().any(|n| n.contains(words))
+    }
+
+    /// The resolution is kept within what a job renders, and a changed value is said; a printer's counts only when the
+    /// layout says to use it.
+    #[test]
+    fn the_print_resolution_is_kept_in_the_jobs_range_and_a_change_is_said() {
+        let (low, high) = (lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI);
+        for (given, want) in [
+            (f64::from(low) - 1.0, low),
+            (f64::from(low), low),
+            (f64::from(low) + 1.0, low + 1.0),
+            (f64::from(high) - 1.0, high - 1.0),
+            (f64::from(high), high),
+            (f64::from(high) + 1.0, high),
+        ] {
+            let p = with("printingFileResolution = 300", &format!("printingFileResolution = {given}"));
+            assert_eq!(settings(&doc(&p)).job.dpi, want, "{given}");
+            assert_eq!(said(&p, "print resolution"), given != f64::from(want), "{given}: {:?}", p.notes);
+        }
+        let printer = |use_it: &str| {
+            let p = with("printDestination = \"jpeg\",", &format!("printDestination = \"printer\",\n\t\t{use_it}\n\t\tprintingResolution = 600,"));
+            let s = settings(&doc(&p));
+            (s.destination, s.job.dpi)
+        };
+        assert_eq!(printer("usePrintingResolution = true,"), (Destination::Printer, 600.0));
+        let unused = PrintSettings::default().job.dpi;
+        assert_eq!(printer("usePrintingResolution = false,"), (Destination::Printer, unused));
+        assert_eq!(printer(""), (Destination::Printer, unused));
+    }
+
+    #[test]
+    fn job_values_out_of_range_are_clamped_and_said() {
+        let quality = |q: &str| {
+            let p = with("jpegFileQuality = 100", &format!("jpegFileQuality = {q}"));
+            (settings(&doc(&p)).job.jpeg_quality, said(&p, "JPEG quality"))
+        };
+        assert_eq!([quality("0"), quality("1"), quality("100"), quality("101")], [(1, true), (1, false), (100, false), (100, true)]);
+        let adjust = |key: &str, v: &str| {
+            let p = with("jpegFileQuality = 100,", &format!("jpegFileQuality = 100,\n\t\toutputAdjustmentsOn = true,\n\t\t{key} = {v},"));
+            let c = settings(&doc(&p)).job.color;
+            assert!(c.adjust);
+            (if key == "outputBrightness" { c.brightness } else { c.contrast }, !p.notes.is_empty())
+        };
+        for key in ["outputBrightness", "outputClarity"] {
+            for (given, want) in [("-101", (-100.0, true)), ("-100", (-100.0, false)), ("100", (100.0, false)), ("101", (100.0, true))] {
+                assert_eq!(adjust(key, given), want, "{key} {given}");
+            }
+        }
+        for (strength, want) in
+            [("0", PrintSharpening::Low), ("1.5", PrintSharpening::Standard), ("2.5", PrintSharpening::High), ("3.5", PrintSharpening::High)]
+        {
+            let p = with("imageSharpening = 1,", &format!("imageSharpening = {strength},"));
+            assert_eq!(settings(&doc(&p)).job.sharpening, want, "{strength}");
+        }
+        assert_eq!(settings(&doc(&with("imageSharpening = 1,", ""))).job.sharpening, PrintSharpening::Standard, "on, strength missing");
+    }
+
+    #[test]
+    fn words_this_module_does_not_know_are_said_not_taken_for_the_default() {
+        let intent = |v: &str| {
+            let p = with("renderingIntent = \"Perceptual\"", &format!("renderingIntent = \"{v}\""));
+            (settings(&doc(&p)).job.color.intent, said(&p, "rendering intent"))
+        };
+        assert_eq!(intent("Relative"), (PrintIntent::Relative, false));
+        assert_eq!(intent("relativeColorimetric"), (PrintIntent::Relative, false));
+        assert_eq!(intent("Perceptual"), (PrintIntent::Perceptual, false));
+        assert_eq!(intent("AbsoluteColorimetric"), (PrintIntent::Perceptual, true));
+        assert_eq!(intent(""), (PrintIntent::Perceptual, true));
+        let glossy = with("mediaType = \"matte\"", "mediaType = \"glossy\"");
+        assert!(glossy.notes.is_empty() && settings(&doc(&glossy)).job.media == PrintMedia::Glossy, "{:?}", glossy.notes);
+        let luster = with("mediaType = \"matte\"", "mediaType = \"luster\"");
+        assert!(said(&luster, "media type “luster”") && settings(&doc(&luster)).job.media == PrintMedia::Glossy, "{:?}", luster.notes);
+        let fax = with("printDestination = \"jpeg\"", "printDestination = \"fax\"");
+        assert!(said(&fax, "print destination “fax”") && settings(&doc(&fax)).destination == Destination::Printer, "{:?}", fax.notes);
+        // a colour keeps the default for the parts it lacks, and its parts are kept from 0 to 1
+        let odd = with("innerStrokeColor = AgColor( 0, 0, 0, 1 )", "innerStrokeColor = AgColor( 7, -3 )");
+        assert_eq!(settings(&doc(&odd)).image.stroke.map(|s| s.color), Some([255, 0, 0, 255]));
+        // only `true` is yes
+        for v in ["\"true\"", "1", "false"] {
+            let p = with("autorotate = true", &format!("autorotate = {v}"));
+            assert!(!settings(&doc(&p)).image.rotate_to_fit, "{v}");
+        }
+    }
+
+    /// Every setting a custom package is read for, each at a value that is not the default.
+    #[test]
+    fn every_flag_and_field_reaches_its_setting() {
+        let content = custom(&cell(0.0, 0.0, 100.0, 100.0, Some(100), 1))
+            .replace("autorotate = true,", "autorotate = true,\n\t\t\tcutLinesOn = true,\n\t\t\tprintPageNumbers = true,\n\t\t\tprintPageInfo = true,\n\t\t\twatermarkingEnabled = true,\n\t\t\tidentityPlateActive = true,")
+            .replace("photoBorder = false", "photoBorder = true")
+            .replace("pageBackgroundColorActive = false", "pageBackgroundColorActive = true")
+            .replace("pageBackgroundColor = AgColor( 0, 0, 0, 1 )", "pageBackgroundColor = AgColor( 1, 0.5, 0, 1 )")
+            .replace("innerStrokeColor = AgColor( 0, 0, 0, 1 )", "innerStrokeColor = AgColor( 0, 1, 0, 0.5 )")
+            .replace("printingFileProfile = \"sRGB\"", "printingFileProfile = \"Canvas.icc\",\n\t\tdraftModePrinting = true,\n\t\tsixteenBitPrinting = true");
+        let p = saved_print(&content, &photos, &[]).unwrap();
+        let s = settings(&doc(&p));
+        assert!(s.options.page_numbers && s.options.page_info);
+        assert_eq!(s.options.background, [255, 128, 0, 255]);
+        assert_eq!(s.image.stroke.map(|s| s.color), Some([0, 255, 0, 128]));
+        assert!(s.job.draft && s.job.color.bit16);
+        for words in ["photo border", "identity plate", "watermark", "colour profile “Canvas.icc”"] {
+            assert!(said(&p, words), "{words}: {:?}", p.notes);
+        }
+        assert_eq!(p.notes.len(), 4, "{:?}", p.notes);
+    }
+
+    /// A grid's page options, and the printer's profile, reach their settings.
+    #[test]
+    fn a_grids_page_options_and_a_printer_profile_are_read() {
+        let text = format!(
+            "s = {{ _engineIdentifier = \"{GRID}\", _engineSettings = {{ [\"{GRID}\"] = {{ template_cells_h = 1, template_cells_v = 1, printCropMarks = true, printPageNumbers = true }} }}, _globalSettings = {{ printDestination = \"printer\", printingProfile = \"Paper.icc\" }}, _pageDimensions_x = 612, _pageDimensions_y = 792 }}"
+        );
+        let p = saved_print(&text, &photos, &[PhotoId(1)]).unwrap();
+        let s = settings(&doc(&p));
+        assert!(s.options.crop_marks && s.options.page_numbers && !s.options.page_info);
+        assert!(said(&p, "colour profile “Paper.icc”"), "{:?}", p.notes);
+    }
+
+    /// A cell with no readable position is left out and counted; one off the page is kept where Lightroom put it (it
+    /// draws nothing on the paper).
+    #[test]
+    fn unreadable_cells_are_counted_and_cells_off_the_page_are_kept() {
+        let cells = [
+            cell(0.0, 0.0, 10.0, 10.0, None, 1),
+            cell(5.0, 5.0, 5.0, 50.0, None, 1),
+            "{ page = 1 },".to_string(),
+            cell(5000.0, 5000.0, 5100.0, 5100.0, None, 1),
+        ];
+        let p = saved_print(&custom(&cells.concat()), &photos, &[]).unwrap();
+        assert!(said(&p, "2 of its cells have no readable position"), "{:?}", p.notes);
+        let d = doc(&p);
+        let xs: Vec<f32> = d.pages[0].cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect.x).collect();
+        assert_eq!(xs, [0.0, 5000.0]);
+    }
+
+    #[test]
+    fn a_grids_margins_gaps_and_counts_are_checked() {
+        let grid = |extra: &str, cols: &str, rows: &str| {
+            format!(
+                "s = {{ _engineIdentifier = \"{GRID}\", _engineSettings = {{ [\"{GRID}\"] = {{ template_cells_h = {cols}, template_cells_v = {rows}, {extra} }} }}, _margin_top = 30, _margin_left = 20, _pageDimensions_x = 612, _pageDimensions_y = 792 }}"
+            )
+        };
+        let read = |extra: &str| {
+            let p = saved_print(&grid(extra, "2", "2"), &photos, &[PhotoId(1)]).unwrap();
+            let s = settings(&doc(&p));
+            let LayoutStyle::SingleImage { grid } = s.layout else { panic!() };
+            (s.page.margins.top, s.page.margins.left, grid.gutter_x, p.notes)
+        };
+        assert_eq!(read(""), (30.0, 20.0, 0.0, Vec::new()), "no cell margins: the page's stand");
+        assert_eq!(read("margin_e_top = 5,"), (5.0, 0.0, 0.0, Vec::new()), "the style's own win");
+        let (top, left, gap, notes) = read("margin_e_top = 5000, template_spacing_h = -1,");
+        assert_eq!((top, left, gap), (30.0, 20.0, 0.0));
+        assert!(notes.iter().any(|n| n.contains("margins leave no room")) && notes.iter().any(|n| n.contains("template_spacing_h")), "{notes:?}");
+        for (count, ok) in [("0.5", false), ("1", true), ("100", true), ("100.4", false)] {
+            let tiny = grid("", count, "1").replace("_margin_top = 30, _margin_left = 20, ", "");
+            let got = saved_print(&tiny, &photos, &[PhotoId(1)]).map(|_| ());
+            assert_eq!(got.is_ok(), ok, "{count}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn cell_bounds_are_four_numbers_of_a_cell_at_least_a_point_a_side() {
+        let read = |parts: &str| {
+            let cell = parse_lua(&format!("s = {{ bounds = AgMutableRect( {parts} ) }}")).unwrap();
+            bounds(&cell).map(|r| (r.x, r.y, r.w, r.h))
+        };
+        assert_eq!(read("10, 20, 0, 0"), Some((0.0, 0.0, 10.0, 20.0)), "either corner first");
+        assert_eq!(read("0, 0, 1, 1"), Some((0.0, 0.0, 1.0, 1.0)));
+        assert_eq!(read("0, 0, 0.99, 5"), None);
+        assert_eq!(read("0, 0, 5, 0.99"), None);
+        assert_eq!(read("0, 0, 0, 0"), None);
+        assert_eq!(read("0, 0, 10"), None);
+        assert_eq!(read("0, 0, 10, 10, 10"), None);
+        assert_eq!(read("0, \"x\", 0, 10, 10"), None, "not the four that are left");
+        assert_eq!(read("0, \"0\", 10, 10"), None);
+        let limit = f64::from(MAX_PAGE_PT) * 2.0;
+        assert!(read(&format!("0, 0, {limit}, 10")).is_some());
+        assert_eq!(read(&format!("0, 0, {}, 10", limit + 1.0)), None);
+    }
+
+    #[test]
+    fn page_sizes_at_the_limits() {
+        for (w, ok) in [(0.99, false), (1.0, true), (f64::from(MAX_PAGE_PT), true), (f64::from(MAX_PAGE_PT) + 1.0, false)] {
+            let content = custom(&cell(0.0, 0.0, 1.0, 1.0, None, 1)).replace("1984.251953125", &w.to_string());
+            assert_eq!(saved_print(&content, &photos, &[]).is_ok(), ok, "{w}");
+        }
+        let content = custom(&cell(0.0, 0.0, 1.0, 1.0, None, 1)).replace("_pageDimensions_y = 2976.3779296875,", "");
+        assert!(saved_print(&content, &photos, &[]).unwrap_err().contains("page size"));
+    }
+
+    #[test]
+    fn page_numbers_outside_the_range_are_said_and_never_grow_past_it() {
+        // (the cell's `page` replaces the list it is in; this one is listed on the first)
+        let pages = |page: &str| {
+            let p = with("page = 1,", page);
+            (doc(&p).pages.len(), said(&p, "name no page"))
+        };
+        assert_eq!(pages("page = 1,"), (1, false));
+        assert_eq!(pages("page = 2,"), (2, false));
+        assert_eq!(pages(&format!("page = {MAX_PAGES},")), (MAX_PAGES, false));
+        assert_eq!(pages(&format!("page = {},", MAX_PAGES + 1)), (1, true));
+        assert_eq!(pages("page = 0,"), (1, true));
+        assert_eq!(pages("page = 1.5,"), (1, true));
+        assert_eq!(pages("page = -1,"), (1, true));
+        assert_eq!(pages("page = \"2\","), (1, true));
+        assert_eq!(pages(""), (1, false), "a cell without one is where it is listed");
+
+        let count = |n: &str| {
+            let p = with("numLayoutPages = 1", &format!("numLayoutPages = {n}"));
+            (doc(&p).pages.len(), said(&p, "page count"))
+        };
+        assert_eq!(count("0"), (1, true));
+        assert_eq!(count("1"), (1, false));
+        assert_eq!(count("2"), (2, false));
+        assert_eq!(count(&MAX_PAGES.to_string()), (MAX_PAGES, false));
+        assert_eq!(count(&(MAX_PAGES + 1).to_string()), (MAX_PAGES, true));
+
+        // more pages listed than a document holds: the rest are left out and counted
+        let page = format!("{{ cells = {{ {} }} }},", cell(0.0, 0.0, 10.0, 10.0, None, 1).replace("page = 1,", ""));
+        let content = custom("").replace("pages = {", &format!("pages = {{\n{}", page.repeat(MAX_PAGES + 2)));
+        let p = saved_print(&content, &photos, &[]).unwrap();
+        assert_eq!(doc(&p).pages.len(), MAX_PAGES);
+        assert!(said(&p, "2 of its cells are past page"), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn a_layout_too_large_to_save_is_refused() {
+        // a cell is far more bytes as layout JSON than as written here: enough of them pass the catalog's limit
+        let cells = "{bounds=AgMutableRect(0,0,9,9)},".repeat(MAX_CELLS);
+        let page = format!("{{cells={{{cells}}}}},");
+        let content = custom("").replace("pages = {", &format!("pages = {{\n{}", page.repeat(100)));
+        assert!(content.len() < 16 << 20, "{}", content.len());
+        assert_eq!(saved_print(&content, &photos, &[]).unwrap_err(), "its layout is too large");
+    }
+
+    /// Keys that are not read are either named as left out on purpose or listed.
+    #[test]
+    fn keys_nothing_reads_are_listed() {
+        let unread = |content: &str| {
+            let root = parse_lua(content).unwrap();
+            let engine = root.get("_engineIdentifier").and_then(Lua::str).unwrap();
+            let es = root.get("_engineSettings").and_then(|e| e.get(engine)).unwrap();
+            unread_keys(&root, es)
+        };
+        let content = custom(&cell(0.0, 0.0, 10.0, 10.0, Some(100), 1));
+        assert!(unread(&content).is_empty(), "{:?}", unread(&content));
+        let more = content
+            .replace("_orientation", "_newRoot = 1,\n\t_orientation")
+            .replace("autorotate = true,", "autorotate = true,\n\t\t\tnewStyle = 1,")
+            .replace("jpegFileQuality", "newJob = 1,\n\t\tjpegFileQuality")
+            .replace("page = 1,", "page = 1, rotation = 90,");
+        assert_eq!(unread(&more), ["cell.rotation", "job.newJob", "print._newRoot", "style.newStyle"]);
     }
 }

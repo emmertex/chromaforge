@@ -12,11 +12,11 @@
 //! - [`Document`]: one or more page layouts; a [`Template`] is a document without photos, saved
 //!   as JSON (user templates) or built in ([`builtin_templates`], our own designs);
 //!   [`Template::instantiate`] fills its photo cells from a list of photos, repeating its pages.
-//! - [`tokens`]: token text, the export naming tokens plus layout ones (`{Caption}`,
+//! - [`tokens`]: token text, the names of the export naming tokens plus layout ones (`{Caption}`,
 //!   `{Exposure}`, `{Page}`…).
 //! - [`render`]: a raster renderer of a page. Photos come from a [`render::PhotoSource`] (the
-//!   engine plugs its render/export pipeline in), text from a [`render::TextRenderer`] (a
-//!   placeholder until the `text` crate's shaper is plugged in).
+//!   engine plugs its render/export pipeline in), text from a [`render::TextRenderer`]
+//!   (`lcc-print`'s uses the `text` crate's shaper).
 //!
 //! Every input (template JSON, agent arguments) is validated: sizes are finite and bounded, counts
 //! are capped, and nothing panics on hostile values.
@@ -36,7 +36,7 @@ mod template;
 pub mod tokens;
 
 pub use model::*;
-pub use template::{Template, builtin_templates};
+pub use template::{Template, builtin_templates, fill_slots};
 
 /// Errors from validating or rendering a layout.
 #[derive(Debug, thiserror::Error, PartialEq)]
