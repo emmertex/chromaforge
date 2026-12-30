@@ -1879,6 +1879,8 @@ mod tests {
             "Imported Photos",
         ]);
         labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+        // why a photo's image file was not read or written
+        labels.extend(lcc_engine::embedded_sync::reasons::ALL);
         // the sections of the release notes
         labels.extend(lcc_notes::SECTIONS.iter().filter(|section| !lcc_notes::NOT_IN_APP.contains(section)));
         // and every literal the source hands to `tr` or a helper that translates (`tr_format!`

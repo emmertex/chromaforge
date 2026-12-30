@@ -146,6 +146,8 @@ pub(crate) fn virtual_copy(s: &mut Session, src: PhotoId, name: &str) -> Result<
     c.versions.clear();
     c.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: c.develop.clone(), batch: None }];
     c.deleted = false;
+    // the baseline describes the master's file; a copy has none of its own
+    c.embedded = None;
     let mut ops = vec![Op::AddPhoto { photo: Box::new(c) }];
     for a in s.catalog.albums().filter(|a| !a.is_smart() && a.photos.contains(&src)) {
         let mut photos = a.photos.clone();

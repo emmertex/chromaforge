@@ -464,6 +464,12 @@
       "reason": "worker/pool/debounced writer owned by the session"
     },
     {
+      "file": "crates/engine/src/embedded_sync.rs",
+      "thread": "lc-image-metadata",
+      "sort": "caller",
+      "reason": "works on the files of one EmbeddedJob, which holds the row; it can outlive a job that was stopped by the file in hand"
+    },
+    {
       "file": "crates/engine/src/enhance.rs",
       "thread": "enhance",
       "sort": "row"
