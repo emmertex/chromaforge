@@ -905,7 +905,7 @@ fn abort_unsent_breaks_off_an_upload_but_not_the_wait_for_its_reply() {
     });
     let url = format!("http://127.0.0.1:{port}/");
     let failed = c.post(&url).body("application/octet-stream", vec![7; 32 << 20]).abort_unsent(flag).send_staged();
-    assert_eq!(failed.err().map(|(e, stage)| (e, stage)), Some((NetError::Cancelled, Stage::Send)));
+    assert_eq!(failed.err(), Some((NetError::Cancelled, Stage::Send)));
     drop(release);
     h.join().unwrap();
 
