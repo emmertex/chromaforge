@@ -18,12 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lcc_catalog::PhotoId;
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::EngineError;
+use crate::Session;
 #[cfg(target_arch = "wasm32")]
 use crate::genfill::Generated;
 use crate::genfill::JobState;
-use crate::{EngineError, Session};
 
 /// How long a plan may wait for its Send before it is made again.
 pub const PLAN_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -174,6 +177,7 @@ pub fn set_key_by_user(s: &mut Session, provider: &str, key: Option<&str>) -> Re
 }
 
 /// Run a person's action with the library guards every command has.
+#[cfg(not(target_arch = "wasm32"))]
 fn person(s: &mut Session, id: &str, f: impl FnOnce(&mut Session) -> Result<(), String>) -> Result<(), String> {
     s.execute_fn(id, |s| f(s).map(|()| json!({})).map_err(EngineError::Other)).map(|_| ()).map_err(|e| match e {
         EngineError::Other(msg) => msg,

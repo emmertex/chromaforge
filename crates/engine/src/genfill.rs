@@ -847,6 +847,7 @@ impl crate::Session {
     /// that spot went meanwhile (spots added or deleted before it), else back on its stroke (the spot was moved or
     /// resized meanwhile), else on a spot of its own again (the spot was deleted). Generate Again keeps the spot's
     /// earlier generations. Returns a note when the spot had changed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn genfill_apply(&mut self, photo: PhotoId, at: usize, stroke: u64, spot_at: &Spot, fill: &GenFill) -> Result<Option<String>, String> {
         let mut d = (*self.develop_of(photo).ok_or("the photo is gone")?).clone();
         let same = |s: &Spot| s.stroke_key() == stroke && s.mode == SpotMode::Generate;
