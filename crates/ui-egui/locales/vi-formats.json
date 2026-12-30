@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "Tự động nhập: đã thêm {} ảnh{:.0}",
   "Auto Sync: edits apply to {n} photos": "Đồng bộ tự động: chỉnh sửa áp dụng cho {n} ảnh",
   "Automatic ({} MB)": "Tự động ({} MB)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "Đã sao lưu qua liên kết, nên việc khôi phục sẽ dừng cho đến khi các mục này là tệp hoặc thư mục thật: {names}",
   "Base curve files not used ({n}): {reasons}": "Tệp đường cong cơ sở không dùng được ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "Cả hai bảng đều đặt ở {light}; hãy đặt bảng thứ hai ở {other}.",
   "Build 1:1 Previews ({scope})": "Tạo xem trước 1:1 ({scope})",

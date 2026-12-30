@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "ავტოიმპორტი: დაემატა ფოტო: {}{:.0}",
   "Auto Sync: edits apply to {n} photos": "ავტოსინქრონიზაცია: ცვლილებები ვრცელდება ფოტოებზე: {n}",
   "Automatic ({} MB)": "ავტომატური ({} MB)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "რეზერვი შეიქმნა ბმულის გავლით, ამიტომ აღდგენა შეჩერდება, სანამ ესენი ნამდვილი ფაილები ან საქაღალდეები არ გახდება: {names}",
   "Base curve files not used ({n}): {reasons}": "გამოუყენებელი საბაზისო მრუდის ფაილები ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "ორივე სამიზნის განათება: {light}; მეორისთვის აირჩიეთ {other}.",
   "Build 1:1 Previews ({scope})": "1:1 წინასწარი ხედების შექმნა ({scope})",

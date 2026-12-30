@@ -525,7 +525,7 @@ fn keep_owner(_: &Path, _: &Path) -> io::Result<bool> {
 /// (setuid/setgid/sticky are stripped). The attributes go FIRST: once `tmp` carries a read-only mode (0444, 0400) it
 /// can no longer be written, so a `setxattr` after the `chmod` fails for exactly the files whose owner made them
 /// read-only (and on Linux an ACL set after the `chmod` can rewrite the mode bits again).
-fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
     keep_xattrs(tmp, path);
     #[cfg(unix)]
     {
@@ -718,7 +718,10 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
     r
 }
 
-/// Atomically publish `tmp` at `path` via hard link, falling back to `create_new` + rename.
+/// Publish `tmp` at `path` without replacing a file there: by hard link, which is atomic. Where the volume has no hard
+/// links (FAT, exFAT, many network shares) the name is claimed with an empty file and `tmp` renamed over it, so a kill
+/// or power loss between the two leaves an empty file at `path`, and a reader at that moment sees one: std has no
+/// atomic exclusive rename.
 pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(test)]
     trace::record(path, trace::Step::Publish);

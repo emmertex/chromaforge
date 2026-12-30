@@ -454,7 +454,7 @@ impl Session {
         };
         let read: ByteReader = match &self.media.file_bytes {
             Some(r) => r.clone(),
-            None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
+            None => Arc::new(|path: &str| crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))),
         };
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();

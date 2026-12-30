@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "Автоимпорт: добавлено фото: {}{:.0}",
   "Auto Sync: edits apply to {n} photos": "Автосинхронизация: правки применяются к фото: {n}",
   "Automatic ({} MB)": "Автоматически ({} МБ)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "Скопировано по ссылке, поэтому восстановление остановится, пока это не будут настоящие файлы или папки: {names}",
   "Base curve files not used ({n}): {reasons}": "Неиспользованные файлы базовых кривых ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "Для обеих мишеней выбрано «{light}»; для второй выберите «{other}».",
   "Build 1:1 Previews ({scope})": "Создать просмотры 1:1 ({scope})",

@@ -2755,12 +2755,17 @@ impl ImportJob {
         let beside = crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp);
         let own_packet = beside.is_none() && !self.opts.ignore_xmp;
         let packet = match beside {
-            Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
-            None => info.xmp.as_ref().filter(|_| own_packet).cloned(),
+            Some(f) => {
+                std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok().map(|x| (x, Some(f)))
+            }
+            None => info.xmp.as_ref().filter(|_| own_packet).map(|x| (x.clone(), None)),
         };
         let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-        let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
+        let sidecar = packet.and_then(|(x, file)| match crate::sidecar::parse_sidecar(&x, target) {
             Ok(mut sc) => {
+                if let Some(file) = &file {
+                    sc = sc.read_from(file);
+                }
                 // (the context string is made only for a sidecar that has something to say)
                 sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
                 Some(sc)
@@ -3653,6 +3658,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
+    // what each new photo's sidecar states, for the stamp that records the photo in step with it
+    let mut sidecar_stated: HashMap<PhotoId, crate::sidecar::Stated> = HashMap::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to
@@ -3840,6 +3847,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                         warning
                     }));
                 }
+                // (one that says nothing has still been read: its photo is in step with it)
+                if sidecar.as_ref().is_some_and(|sc| sc.is_blank() && sc.settings_error.is_none() && !sc.cut_off) {
+                    sidecar_stated.insert(id, Default::default());
+                }
                 let sidecar = sidecar.filter(|sc| !sc.is_blank());
                 // the photo is upright as the file's own orientation turns it, when the file states one
                 let sidecar = sidecar.map(|sc| sc.in_frame_of(&info));
@@ -3904,6 +3915,10 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 if let Some(sc) = &sidecar {
                     if !sc.plugin_fields.is_empty() {
                         plugin_fields.push((id, sc.plugin_fields.clone()));
+                    }
+                    // (one that is cut off is not recorded as read: an automatic write then judges it first)
+                    if !sc.cut_off {
+                        sidecar_stated.insert(id, sc.stated());
                     }
                     crate::sidecar::merge_into(&mut p, sc, &now);
                     // a flat-field map our own sidecar carried is stored ahead of the photo that uses it
@@ -4039,7 +4054,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // photos that came with an XMP sidecar start in step with it (the metadata-vs-file badge)
     // (not browsed Local records: a stamp would count as a change the user made and keep them)
     let with_xmp: Vec<PhotoId> = report.imported.iter().map(|i| PhotoId(*i)).filter(|id| s.catalog.photo(*id).is_some_and(|p| !p.local)).collect();
-    s.record_xmp_stamps(&with_xmp, true);
+    // (a sidecar that was not read, or not whole, or set aside by the import's options, does not put its photo in step:
+    // the first automatic write looks at it before writing. A catalog import keeps every stamp, since it compares each
+    // photo with its sidecar afterwards, the same whether the originals are read then or later.)
+    let read: Vec<PhotoId> = with_xmp.iter().copied().filter(|id| opts.keep_sidecars || sidecar_stated.contains_key(id)).collect();
+    s.record_xmp_stamps_stating(&read, true, Some(&sidecar_stated));
     // Edit In versions (TIFF/PSD with an xmpMM:DerivedFrom link) stack on their source again
     crate::cmd::edit_in::stack_derived(s, &with_xmp);
     if s.import_defaults.remove_dust {

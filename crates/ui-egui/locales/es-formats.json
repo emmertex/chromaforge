@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "Importación automática: {0} foto{1} añadida{1}",
   "Auto Sync: edits apply to {n} photos": "Sincronización automática: las ediciones se aplican a {n} fotos",
   "Automatic ({} MB)": "Automático ({} MB)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "Copiado a través de un enlace, por lo que una restauración se detendrá hasta que estos sean archivos o carpetas reales: {names}",
   "Base curve files not used ({n}): {reasons}": "Archivos de curva base sin usar ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "Las dos cartas están en {light}; pon la segunda en {other}.",
   "Build 1:1 Previews ({scope})": "Generar vistas previas 1:1 ({scope})",

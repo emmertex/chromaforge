@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "Automatický import: přidáno fotografií: {}{:.0}",
   "Auto Sync: edits apply to {n} photos": "Automatická synchronizace: úpravy se použijí na fotografie: {n}",
   "Automatic ({} MB)": "Automatické ({} MB)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "Zálohováno přes odkaz, takže obnovení se zastaví, dokud z těchto položek nebudou skutečné soubory nebo složky: {names}",
   "Base curve files not used ({n}): {reasons}": "Soubory základních křivek, které nebyly použity ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "Obě tabulky mají nastaveno {light}; druhou nastavte na {other}.",
   "Build 1:1 Previews ({scope})": "Vytvořit náhledy 1:1 ({scope})",

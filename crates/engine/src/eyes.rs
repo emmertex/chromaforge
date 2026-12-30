@@ -1170,7 +1170,7 @@ pub fn load(source: &EyeSource) -> Option<Rgba8> {
     match source {
         EyeSource::Embedded(path, loader) => loader(path, usize::MAX),
         EyeSource::File(path) => {
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = crate::bounded_read::read_media(path).ok()?;
             let d = lcc_codecs::decode(&bytes, Default::default()).ok()?;
             let o = lcc_geom::Orientation::from_exif(d.orientation);
             Some(d.to_srgb8().oriented(o))

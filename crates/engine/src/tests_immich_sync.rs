@@ -1244,6 +1244,12 @@ fn newest_wins_goes_by_when_the_catalog_was_edited() {
         let midnight = std::time::UNIX_EPOCH + Duration::from_secs(1_791_590_400);
         std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(midnight + Duration::from_secs(secs_after_midnight)).unwrap();
         s.record_xmp_stamps(&[id], true);
+        // photo one's record as a library from before the fingerprint rule changed holds it: it still dates the edit
+        if id == one {
+            let p = s.catalog.photo(id).unwrap();
+            let old = lcc_catalog::XmpStamp { fingerprint: p.xmp_fingerprint_by(0), rule: 0, ..p.xmp.unwrap() };
+            s.apply_system(lcc_catalog::Op::SetXmpStamp { id, stamp: Some(old) }).unwrap();
+        }
     };
     let immich_rates = |asset: &str, rating: u8, at: &str| {
         let mut st = state.lock().unwrap();

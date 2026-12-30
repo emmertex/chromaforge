@@ -715,6 +715,15 @@ pub(crate) trait MoveFs {
     /// Another photo file beside the stem-named sidecar `sidecar` that shares its stem (e.g.
     /// `IMG_1.JPG` for `IMG_1.xmp`), which still uses that sidecar.
     fn stem_sibling(&self, sidecar: &Path) -> Option<String>;
+    /// Whether the stem sidecar beside the photo file `photo` is a raw's there and not its own
+    /// ([`crate::sidecar_owner::raw_owns_instead`]). A folder that can't be listed: no.
+    fn stem_is_a_raws(&self, photo: &Path) -> bool {
+        let (Some(dir), Some(name)) = (photo.parent(), photo.file_name()) else { return false };
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let Some(names) = self.list_dir(dir, MAX_STEM_LISTING) else { return false };
+        let names: Vec<String> = names.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+        crate::sidecar_owner::raw_owns_instead(&name.to_string_lossy(), &names)
+    }
     /// The folder lists an entry spelled exactly like `p` (letter case included). On a
     /// case-insensitive volume `a.XMP` "exists" when only `a.xmp` is there; this tells the two
     /// apart. When the folder can't be listed: `true`, so nothing is skipped.
@@ -1235,6 +1244,9 @@ impl std::fmt::Display for MoveError {
     }
 }
 
+/// The most names of a folder looked through for the raw a stem sidecar may belong to.
+const MAX_STEM_LISTING: usize = 1_000_000;
+
 /// Move `from` to `to` (never over an existing file) together with its sidecars. On error the
 /// moves are undone; whatever can't be undone is named in the error (see [`MoveError`]).
 pub fn move_file(from: &str, to: &str) -> std::result::Result<(), MoveError> {
@@ -1261,12 +1273,17 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     // what was done, and whether it only dropped a source its destination already held
     let mut done: Vec<(SidecarMove, bool)> = Vec::new();
-    let mut remaining = sidecars(from).into_iter().filter(present).map(|(sc, naming, upper)| {
+    let mut remaining = sidecars(from).into_iter().filter(present).filter_map(|(sc, naming, upper)| {
         let dst = sidecar_name(to, naming, upper);
         // A stem sidecar another photo still uses is copied, not taken away (issue #92); so is one the history says
         // the step being reversed dropped a source beside ([`MoveFs::keeps`]).
-        let copied = (naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some()) || fs.keeps(&sc);
-        SidecarMove { from: sc, to: dst, copied, companions: Vec::new() }
+        let shared = naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some();
+        // ... except a raw's, which is not this file's to carry: the copy would be read as its own under the new name
+        if shared && fs.stem_is_a_raws(Path::new(from)) {
+            return None;
+        }
+        let copied = shared || fs.keeps(&sc);
+        Some(SidecarMove { from: sc, to: dst, copied, companions: Vec::new() })
     });
     while let Some(m) = remaining.next() {
         if !m.needed(fs) {
@@ -1523,7 +1540,7 @@ pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep
     let listed = ListedSources::new(fs, moves).keeping(keep);
     let fs: &dyn MoveFs = &listed;
     let mut done: Vec<&(String, String)> = Vec::new();
-    for m in moves {
+    for m in beside_raws_first(moves) {
         let Err(e) = move_file_with(fs, &m.0, &m.1) else {
             done.push(m);
             continue;
@@ -1548,6 +1565,22 @@ pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep
         return Err(BatchMoveError { message, stuck, pending_sidecars });
     }
     Ok(listed.retired.take())
+}
+
+/// `moves` in the order they run: a file that is no raw goes ahead of the raw of its stem leaving the same folder, so
+/// that raw's `<stem>.xmp` is still seen to be the raw's ([`MoveFs::stem_is_a_raws`]) and leaves with it. Moves that
+/// take a name another frees keep their order.
+fn beside_raws_first(moves: &[(String, String)]) -> Vec<&(String, String)> {
+    let stem = |path: &str| folded_path(&Path::new(path).with_extension("").to_string_lossy());
+    let sources: HashSet<String> = moves.iter().map(|m| folded_path(&m.0)).collect();
+    let chained = moves.iter().any(|(from, to)| folded_path(to) != folded_path(from) && sources.contains(&folded_path(to)));
+    let raws: HashSet<String> = moves.iter().filter(|m| crate::import::is_raw_pair_name(&m.0)).map(|m| stem(&m.0)).collect();
+    let mut order: Vec<&(String, String)> = moves.iter().collect();
+    if !chained {
+        // (stable: everything else runs as it was asked)
+        order.sort_by_key(|m| crate::import::is_raw_pair_name(&m.0) || !raws.contains(&stem(&m.0)));
+    }
+    order
 }
 
 /// Final `SetFile` and `SetCompanion` per photo (nested batches included), filtered by destination

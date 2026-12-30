@@ -2627,7 +2627,9 @@ impl LccApp {
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
                     let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
+                    let copied = serde_json::from_value::<Vec<String>>(v["linkedCopied"].clone()).unwrap_or_default();
+                    let said = left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter();
+                    for message in said.chain(backup_ui::linked_message(&linked)).chain(backup_ui::read_through_message(&copied)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }

@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "自動匯入：已新增 {} 張照片{:.0}",
   "Auto Sync: edits apply to {n} photos": "自動同步：編輯會套用至 {n} 張照片",
   "Automatic ({} MB)": "自動（{} MB）",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "已透過連結備份，因此在下列項目變成實際的檔案或資料夾之前，復原作業會中止：{names}",
   "Base curve files not used ({n}): {reasons}": "未使用的基礎曲線檔案（{n}）：{reasons}",
   "Both charts are set to {light}; set the second to {other}.": "兩張色卡都設為{light}；請將第二張設為{other}。",
   "Build 1:1 Previews ({scope})": "建立 1:1 預覽（{scope}）",

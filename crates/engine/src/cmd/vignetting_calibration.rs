@@ -246,7 +246,7 @@ pub fn flat_field_check(n: &lcc_raw::Normalized) -> std::result::Result<Plausibi
 /// Measure the raw at `path` (the photo's `file_name` and `captured` go into the map's source) as a vignetting reference.
 /// A raw that clearly isn't a flat-field reference is refused ([`flat_field_check`]) before a map is made.
 pub fn measure(path: &str, file_name: &str, captured: Option<String>) -> std::result::Result<Measured, MeasureError> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))?;
     let Reference { raw, meta, normalized: n, window, sha1 } = decode_reference(&bytes)?;
     drop(bytes);
     drop(raw);

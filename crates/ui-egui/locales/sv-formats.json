@@ -104,6 +104,7 @@
   "Auto Import: added {} photo{}": "Automatisk import: lade till {} foto{}",
   "Auto Sync: edits apply to {n} photos": "Automatisk synkning: ändringar gäller {n} foton",
   "Automatic ({} MB)": "Automatisk ({} MB)",
+  "Backed up through a link, so a restore will stop until these are real files or folders: {names}": "Säkerhetskopierat via en länk, så en återställning stoppar tills dessa är riktiga filer eller mappar: {names}",
   "Base curve files not used ({n}): {reasons}": "Basviskurvfiler som inte användes ({n}): {reasons}",
   "Both charts are set to {light}; set the second to {other}.": "Båda korten är inställda på {light}; ställ in det andra på {other}.",
   "Build 1:1 Previews ({scope})": "Bygg 1:1-förhandsgranskningar ({scope})",
