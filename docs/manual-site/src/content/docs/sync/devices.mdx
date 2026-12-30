@@ -6,71 +6,96 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
-import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 
 Paired devices sync directly, on the same network or over a VPN. No account, no cloud.
 
-<Shot name="settings-sync" alt="Settings ▸ Sync: this device's name and the search for devices on the network, before any device is paired" />
+<NeedsImage what="Settings ▸ Sync in a wide window: the main page with two paired devices and their status lines, beside Sharing from this device (made-up devices)" />
 
-<NeedsImage what="Settings ▸ Sync with a paired device online, the catalog syncing and the Collections table with its choices and pills" />
+## The page
+**Settings ▸ Sync** has a main page and the pages it leads to. On a phone, or in a narrow window, tap a row to open its page; the arrow at the top of the page, **Esc** or Back on Android returns to the main page. A wide window shows the main page at the left and the chosen page at the right, **Sharing from this device** first. A search in Settings opens the page that has the words.
+
+- **This device**: the row **Sharing from this device**, with what it shares underneath.
+- **Other devices**: one row per device, with a dot (filled while it is online) and [a status line](#status-lines); **Pair a device**; syncing the open catalog; [Immich albums](#immich-albums).
+- **Storage & downloads**: **Download full preview after** and **Previews kept on this device**.
+
+<NeedsImage what="Settings ▸ Sync on a phone: the main page, and the page of one other device" />
 
 ## Setup
-- Open **Settings ▸ Sync** on both devices. Devices on the same network appear under *Devices* while the tab is open; one on another network is [paired by its address](#devices-on-another-network-vpn).
-- **Name**: every device needs its own name. Change it at the top of the tab; a name another device already has is refused, with the reason next to the field.
+- Open **Settings ▸ Sync** on both devices and click **Pair a device**. The page opens by itself while there is no other device, and when another device asks to pair. Devices on the same network are listed there while the tab is open; one on another network is [paired by its address](#devices-on-another-network-vpn).
+- **Name**: every device needs its own name. Change it under **Sharing from this device**; a name another device already has is refused, with the reason next to the field.
 - **Pair**: click **Pair** beside the other device. Both screens show a six-digit code; click **Codes Match** on both. **Cancel** ends a pairing at any stage.
-- A paired device shows *Online* or *Offline*. *Not paired on the other device* means it was removed there: pair again.
-- **Remove…** forgets a device (you are asked first). It also stops syncing the open catalog with it.
-- Nothing found after ten seconds? The tab lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN (a device that has an address is tried every minute, VPN or not). A device on another network is never listed: enter its address.
+- **Remove…**, at the end of a device's page, forgets the device (you are asked first). It also stops syncing the open catalog with it.
+- Nothing found after ten seconds? The page lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN (a device that has an address is tried every minute, VPN or not). A device on another network is never listed: enter its address.
 
 ## Devices on another network (VPN)
 Devices find each other by announcing themselves on the local network, which does not cross a VPN such as Tailscale. Pair such a device by its address, once.
 
-1. Open **Settings ▸ Sync** on both devices.
-2. On one of them, look under *This Device*, at **Address for other devices**: one line for each IPv4 address of that machine, with its port, and a **Copy** button (the app doesn't accept connections over IPv6). The port is picked the first time and kept from then on (a new one only if another program has taken it).
-3. On the other, type one of those lines under *Devices*, in **Device not listed? Enter its address:**, and click **Pair** or press Return. A name can stand in place of the IP address: `100.64.0.7:4711` or `desk.tailnet.ts.net:4711`.
+1. Open **Settings ▸ Sync** on both devices and click **Pair a device**.
+2. On one of them, look at **Address for other devices** (also under **Sharing from this device**): one line for each IPv4 address of that machine, with its port, and a **Copy** button (the app doesn't accept connections over IPv6). The port is picked the first time and kept from then on (a new one only if another program has taken it).
+3. On the other, type one of those lines in **Device not listed? Enter its address:**, and click **Pair** or press Return. A name can stand in place of the IP address: `100.64.0.7:4711` or `desk.tailnet.ts.net:4711`.
 4. Compare the six-digit code and click **Codes Match** on both, as on a local network.
 
-<NeedsImage what="Settings ▸ Sync with an address typed in the box for a device that isn't listed, and the addresses of this device (made-up ones) under This Device" />
+<NeedsImage what="Settings ▸ Sync ▸ Pair a device with an address typed in the box for a device that isn't listed, and this device's addresses (made-up ones) below it" />
 
-- An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field. If the pairing fails, the tab says what to check: nothing answers at the address, the other device isn't looking (its Sync tab is closed), or the address is this device's own.
+- An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field. If the pairing fails, the page says what to check: nothing answers at the address, the other device isn't looking (its Sync tab is closed), or the address is this device's own.
 - Both devices then remember each other's address: the one you typed on keeps what you typed, the other one keeps where the connection came from, unless it has an address for that device already.
-- It is in the **Address** field of each paired device, under *Devices*. Change it there if it changes; press Return (or leave the field) to save it, and clear the field to remove it.
+- It is in the **Address** field on each paired device's page. Change it there if it changes; press Return (or leave the field) to save it, and clear the field to remove it.
 
-The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Only a device you paired is accepted.
+The app tries the address once a minute when the device isn't found on the network, and shows it as online while that works. Only a device you paired is accepted.
 
 If the other device runs an older version of the app, it doesn't get this device's address by itself: type it into the **Address** field there. With an address on one side only, changes still travel both ways: that side looks in by itself, within a minute or so. After the app was in the background it tries the address again at once.
 
 ## Sync a catalog
-Under *This Catalog*, click **Sync with ‹device›…** and choose:
+On the main page, click **Sync with ‹device›…** (shown while the catalog isn't syncing and a device is paired) and choose:
 
 - **The whole catalog**: one catalog on both devices. Choose whose catalog is kept; the other device starts from a new, empty catalog (**New Catalog…** is offered when the open one has photos). Every collection is listed on every device.
 - **Collections only**: each device keeps its own catalog and sees only the collections it is allowed and takes.
 
-The other device gets an invitation under *This Catalog* with **Join** and **Decline**; the cloud in the top bar shows a count while one waits.
+The other device gets an invitation at the top of its main page with **Join** and **Decline**; the cloud in the top bar shows a count while one waits.
 
-While syncing, the tab shows the mode, each device with its last exchange (and its error, if the last one failed), **Sync Now**, **Invite ‹device›** for paired devices not in the sync yet, and **Stop Syncing This Catalog…** (nothing is deleted on any device).
+While syncing, the main page shows the mode, how much of what this device takes it has, **Sync Now**, **Invite ‹device›** for paired devices not in the sync yet, and **Stop Syncing This Catalog…** (nothing is deleted on any device).
 
-## Choose per collection
-*Collections* lists one row per collection, with its owner, photo count and pill under the name and the choice at the right: the shared collections, each device's photos in no collection (*Not in a collection on ‹device›*) and this catalog's collections not shared yet. On a narrow screen the choice moves under the name. The owner picks what the others may have:
+## Status lines
+Each device has one line, on its row and on its page. The first of these that applies:
 
-| Choice | Meaning |
+| Line | Meaning |
 |---|---|
-| None | Not shared. |
-| Allow Preview | Others get previews to develop; only the owner adds photos. |
-| Allow Serve | Others may also fetch the originals; only the owner adds photos. |
-| Allow Sync | Every device keeps the originals and can add photos. |
+| *Not paired on the other device: pair again*, or *Not paired with this device* | Pair the two again, or pair them. |
+| A message in red | Something only you can put right: versions or clocks that don't match, files that failed, a refusal, or an exchange that keeps being cut off. |
+| *Getting the list of photos: ‹n› so far* | An exchange is running and no photo's details have arrived yet. |
+| *Getting photo details: ‹n› of ‹total›* | The photo records are arriving. |
+| *Thumbnails ‹n› of ‹total›* (or *Previews*, *Originals*) | Files are arriving; the largest kind still missing is shown. |
+| *Syncing…* | An exchange is running with nothing left to fetch. |
+| *Paused: carries on by itself while both apps are open* | The last exchange was cut off. There is nothing to do. |
+| *Live · synced …* or *Offline · last synced …* | Whether the device is reachable now, and the last exchange. |
 
-Every other device picks what it takes, up to what the owner allows: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too). The device that holds the originals makes the thumbnails and previews in the background before they are asked for. On Linux and Android, this work respects any lower scheduling priority you already set for the app.
+A device's page also shows how many changes and files the running or last exchange sent and received.
+
+## What this device shares
+Open **Sharing from this device**. What you share is for every synced device: there is no choice per device.
+
+- **Share everything on this device** shares all its collections, and its photos in no collection, at one level. Ticking it shares everything as **Originals**, unless everything is already shared at one level. The tick shows only while everything is shared at the same level, and ticking it brings every collection to one level: where one lets others add photos and the rest don't, the page says that ticking stops that. Unticking it changes nothing by itself: it lists the collections, each with its own choice. A new collection still asks.
+- Under the list or the level are the **Sync this device's camera roll** tick (while the catalog syncs), the device's **Name** and its addresses.
+
+| Level | Meaning |
+|---|---|
+| None | Not shared (per collection only). |
+| Previews only | Others get previews to develop; only this device adds photos. |
+| Originals | Others may also fetch the originals; only this device adds photos. |
+| Originals, and others can add photos | Every device keeps the originals and can add photos. |
+
+## What this device keeps of another
+Open the other device's page. **Shares with you** says what it lets you have, up to which level. Under **Keep on this device**, **Everything** sets every one of its collections at once, each up to what its owner allows; it shows *Mixed* when they differ. **Per collection** sets one: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too). A collection shared later keeps nothing until you choose. The device that holds the originals makes the thumbnails and previews in the background before they are asked for. On Linux and Android, this work respects any lower scheduling priority you already set for the app.
 
 A photo that is only a thumbnail on this device shows a small note while it is open ("Thumbnail", "Fetching preview…" or "Offline: editing thumbnail"). Once it has been on screen for a moment (**Settings ▸ Sync ▸ Download full preview after**, 2 seconds unless you choose otherwise), or at once when you zoom in, a device that has it is asked for its preview, ahead of the other thumbnails, and the picture sharpens when the preview arrives, with your edits as they were. Photos you swipe past are not downloaded. If no device is reachable you can go on editing the thumbnail: edits are saved and sync back as usual, and the preview is asked for again when a device is. Previews fetched this way are kept up to **Previews kept on this device** (Automatic scales with this device's storage); beyond that, those you viewed longest ago are removed and the photo is a thumbnail again until you open it again. The photo on screen, photos with edits still to sync and previews a collection takes are never removed.
 
-A collection created while the whole catalog syncs is asked about at once: share it with one of the choices above, **Keep on This Device**, or **Decide Later** (also Esc, or Back on Android).
+A collection created while the whole catalog syncs is asked about at once: share it at one of the levels above (the one your shared collections all have is highlighted, else **Previews only**), **Keep on This Device**, or **Decide Later** (also Esc, or Back on Android).
 
 Right-click a collection in the left panel and choose **Sync…** to open this tab.
 
 ## Immich albums
-If this device is connected to an Immich server, turn on **Sync Immich albums** on the account card in **Settings ▸ Connections** (**Choose Albums…** there opens this tab). Every album on the server then appears under *Collections* in the folded line **Immich albums: ‹count›, ‹kept› kept on this device**, on every device that has the account; tap it to choose per album.
+If this device is connected to an Immich server, turn on **Sync Immich albums** on the account card in **Settings ▸ Connections** (**Choose Albums…** there opens this tab). Every album on the server then appears on the main page of **Settings ▸ Sync**, in the folded line **Immich albums: ‹count›, ‹kept› kept on this device**, on every device that has the account; tap it to choose per album.
 
 This is the album sync: an album set to **Previews** or **Full Quality** stays in step with Immich both ways. **Import…** on the account card only brings photos in once.
 
@@ -81,10 +106,10 @@ This is the album sync: an album set to **Previews** or **Full Quality** stays i
 - Add a photo to such a collection on any device and it goes to the Immich album. If Immich already has it (for example the Immich phone app uploaded it), it is linked, not uploaded again.
 
 ## Camera roll
-Turn on **Sync this device's camera roll** under *This Device* (while the catalog syncs). On a computer, choose the folder your phone's photos arrive in; on Android it is the phone's camera roll, and turning this on also turns on **Watch for new photos** (the watch is how the app sees new photos there).
+Turn on **Sync this device's camera roll** under **Sharing from this device** (while the catalog syncs). On a computer, choose the folder your phone's photos arrive in; on Android it is the phone's camera roll, and turning this on also turns on **Watch for new photos** (the watch is how the app sees new photos there).
 
 - New photos in the folder are imported as they arrive and go into the collection **Camera Roll - ‹this device's name›**; it is renamed with the device.
-- Share it from the *Collections* table like any other collection.
+- Share it under **Sharing from this device** like any other collection.
 - If the Immich app also uploads your camera roll, nothing is stored twice: the same photo is recognised by its checksum, whichever arrives first.
 
 ## Pills
@@ -107,7 +132,7 @@ Hover a pill for the same in words.
 - Devices on the same network find each other by themselves; across networks (a VPN) you type an address once, to pair them. Importing identical bytes a second time doesn't sync as a new photo.
 
 ## Privacy
-- Only your paired devices are contacted. Remove every device in **Settings ▸ Sync** to stop. See [Privacy](../../platforms/settings-and-privacy/).
+- Only your paired devices are contacted. **Remove…** every device on its page in **Settings ▸ Sync** to stop. See [Privacy](../../platforms/settings-and-privacy/).
 
 <Aside type="note" title="Modern layout">
   **Edit ▸ Settings… ▸ Sync**. On Android the Modern layout is the default; the same tab is in its Settings.

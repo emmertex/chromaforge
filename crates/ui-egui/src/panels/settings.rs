@@ -368,7 +368,8 @@ fn tab_strip(ui: &mut egui::Ui, t: &Tokens, tab: &mut String) {
 
 /// The tabs that lay out their own cards ([`super::settings_cards::Cards`]); the others are one stream
 /// of rows, which the new look puts in a single card.
-const CARD_TABS: &[&str] = &["general", "import", "performance", "display", "interface", "profiles", "genfill"];
+// ("sync" draws its own cards: one set in each of its columns)
+const CARD_TABS: &[&str] = &["general", "import", "performance", "display", "interface", "profiles", "genfill", "sync"];
 
 pub(crate) fn tab_body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tab: &str) {
     crate::settings_search::around(app, ui, tab, |app, ui| {
@@ -491,7 +492,8 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
         if !first {
             ui.add_space(look.grid.step * 2.0);
         }
-        let indent = crate::dialog_frame::label_width(ui) + 8.0;
+        // (rows that stack have no label column to line up with)
+        let indent = if crate::dialog_frame::stacked(ui) { 0.0 } else { crate::dialog_frame::label_width(ui) + 8.0 };
         ui.horizontal(|ui| {
             ui.add_space(indent.min(ui.available_width() * 0.5));
             let r = ui.label(name);

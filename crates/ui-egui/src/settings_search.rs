@@ -96,6 +96,35 @@ impl Drop for OffScreen<'_> {
     }
 }
 
+/// Lays `draw` out off screen for `tab`, as [`ensure`] does, adds what it says to the search's index and returns it
+/// folded: for a tab whose settings stand on more than one page, only one of them on screen.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_apart(app: &mut LccApp, ui: &mut Ui, tab: &str, salt: &str, draw: impl FnOnce(&mut LccApp, &mut Ui)) -> String {
+    let ctx = ui.ctx().clone();
+    let layer = LayerId::new(Order::Background, Id::new("settings-search-offscreen"));
+    let room = Rect::from_min_size(pos2(-60000.0, -60000.0), vec2(560.0, 40000.0));
+    let mut child = ui.new_child(UiBuilder::new().id_salt(("settingsSearchApart", salt)).layer_id(layer).max_rect(room));
+    child.set_clip_rect(room);
+    let first = ctx.graphics_mut(|g| g.entry(layer).next_idx()).0;
+    let registered = ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(registry_id()).0.len());
+    let was = off_screen(&ctx);
+    ctx.data_mut(|d| d.insert_temp(indexing_id(), true));
+    crate::dialog_frame::plain_form(&mut child, crate::panels::settings::LABEL_W, |ui| {
+        crate::dialog_frame::group_begin(ui, None);
+        draw(app, ui);
+    });
+    ctx.data_mut(|d| d.insert_temp(indexing_id(), was));
+    let texts = drawn_text(&ctx, layer, first);
+    let ids: Vec<String> = ctx.data_mut(|d| {
+        let registry = d.get_temp_mut_or_default::<Registry>(registry_id());
+        let ids = registry.0.iter().skip(registered).filter_map(|(id, _)| command_id(id)).collect();
+        registry.0.truncate(registered);
+        ids
+    });
+    remember(&ctx, tab, &texts, ids);
+    texts.iter().map(|(_, _, g)| fold(g.text())).collect::<Vec<_>>().join("\n")
+}
+
 pub fn ensure(app: &mut LccApp, ui: &mut Ui, open: &str, sections: &[&'static str]) {
     let ctx = ui.ctx().clone();
     for section in sections.iter().copied().filter(|s| *s != open && !indexed(&ctx, s)) {
