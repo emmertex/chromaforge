@@ -11,6 +11,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress, scan_with_subfolders};
 use lcc_engine::rename::TemplateKind;
@@ -1880,7 +1881,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let rows = n.div_ceil(cols);
     let grid_h = grid_height(ui.available_height(), DEFAULT_BELOW_GRID, cell + 26.0);
-    egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport_following(ui, |ui, viewport| {
         let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
         for i in 0..n {
             let (c, r) = (i % cols, i / cols);
@@ -2610,7 +2611,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
                 .color(t.text_dim)
                 .small(),
         );
-        egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show_following(ui, |ui| {
             egui::Grid::new((key, "tag-grid")).num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
                 for (i, tok) in kind.tokens().iter().enumerate() {
                     let r = ui.add(egui::Button::new(egui::RichText::new(tok.tag).monospace().color(t.text)).small()).on_hover_text(
@@ -2786,7 +2787,7 @@ fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], valu
         let width = rect.width();
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(width);
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(300.0).show_following(ui, |ui| {
                 for (o, name) in options {
                     ui.selectable_value(value, o.clone(), name);
                 }

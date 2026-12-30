@@ -1,0 +1,136 @@
+# The tests that read the corpus (docs/ci.md, "Corpus tests"). `cargo xtask corpus lint`, a step of `ci`, checks this file.
+
+# The files of `cargo xtask corpus test --scope fast`: one per decoder and per case worth seeing on every change,
+# the smallest that shows it. Each has to be pinned (`cargo xtask corpus`).
+[[fast]]
+file = "raw/arw-sony-a200-arw1.arw"
+covers = "Sony ARW 1: the oldest compression, an A-mount body"
+[[fast]]
+file = "raw/arw-sony-a7s-shade.arw"
+covers = "Sony ARW 2 at 12 MP, white balance read from the Shade preset"
+[[fast]]
+file = "raw/arw-sony-a7m4-14bit.arw"
+covers = "Sony with DRO on: the camera's JPEG has lifted shadows"
+[[fast]]
+file = "raw/arw-sony-a7m4-lossless-s.arw"
+covers = "Sony lossless compressed at the small size"
+[[fast]]
+file = "raw/arw6-sony-ilce7rm6-apsc-land-hq.arw"
+covers = "Sony ARW 6"
+[[fast]]
+file = "raw/srf-sony-dsc-f828.srf"
+covers = "Sony SRF: encrypted, not a plain TIFF"
+[[fast]]
+file = "raw/cr2-canon-eos-20d.cr2"
+covers = "Canon CR2, lossless JPEG slices"
+[[fast]]
+file = "raw/cr2-canon-5d3-sraw2.cr2"
+covers = "Canon sRAW: subsampled YCbCr, not a mosaic"
+[[fast]]
+file = "raw/cr3-canon-r6-craw.cr3"
+covers = "Canon CR3 C-RAW, with a calibrated camera profile"
+[[fast]]
+file = "raw/cr3-canon-rp-raw-crop.cr3"
+covers = "Canon CR3 lossless, with an in-camera crop"
+[[fast]]
+file = "raw/crw-canon-g2.crw"
+covers = "Canon CRW: a CIFF container"
+[[fast]]
+file = "raw/nef-nikon-d2h.nef"
+covers = "Nikon NEF, compressed, a small early file"
+[[fast]]
+file = "raw/nef-nikon-d5100-uncompressed.nef"
+covers = "Nikon NEF, uncompressed; the source of the DNG conversion and export tests"
+[[fast]]
+file = "raw/nef-nikon-d90.nef"
+covers = "Nikon with a bundled camera profile"
+[[fast]]
+file = "raw/nef-nikon-zf-he.nef"
+covers = "Nikon High Efficiency"
+[[fast]]
+file = "raw/nrw-nikon-coolpix-p950.nrw"
+covers = "Nikon Coolpix NRW"
+[[fast]]
+file = "raw/raf-fuji-xt20-compressed.raf"
+covers = "Fujifilm X-Trans, compressed"
+[[fast]]
+file = "raw/raf-fuji-finepix-s5000.raf"
+covers = "Fujifilm Super CCD: a rotated mosaic"
+[[fast]]
+file = "raw/rw2-panasonic-gh1.rw2"
+covers = "Panasonic RW2 shot with the lens correction off"
+[[fast]]
+file = "raw/rw2-panasonic-gx80.rw2"
+covers = "Panasonic RW2 with lens distortion data"
+[[fast]]
+file = "raw/raw-panasonic-fz8.raw"
+covers = "Panasonic RAW, the format before RW2"
+[[fast]]
+file = "raw/orf-olympus-e-10.orf"
+covers = "Olympus ORF, an early uncompressed file"
+[[fast]]
+file = "raw/orf-olympus-em1.orf"
+covers = "Olympus ORF, compressed"
+[[fast]]
+file = "raw/pef-pentax-k10d.pef"
+covers = "Pentax PEF"
+[[fast]]
+file = "raw/srw-samsung-nxmini.srw"
+covers = "Samsung SRW"
+[[fast]]
+file = "raw/mrw-minolta-a1.mrw"
+covers = "Minolta MRW"
+[[fast]]
+file = "raw/erf-epson-rd1.erf"
+covers = "Epson ERF"
+[[fast]]
+file = "raw/gpr-hero5-936.gpr"
+covers = "GoPro GPR: a VC-5 wavelet"
+[[fast]]
+file = "raw/dng-canon-5d3-14bit-small.dng"
+covers = "DNG, the smallest file"
+[[fast]]
+file = "raw/dng-adobe-canon-5d3-lossy.dng"
+covers = "DNG with lossy JPEG tiles"
+[[fast]]
+file = "raw/dng-leica-m8.dng"
+covers = "DNG written by a camera"
+[[fast]]
+file = "video/h264-aac-720p-nps-elk.mp4"
+covers = "H.264 with AAC sound"
+[[fast]]
+file = "people/pd-two-curie-1895.jpg"
+covers = "Two people close together"
+
+# A corpus path or variable a test may spell out itself, instead of going through `lcc_testkit::corpus`: `path` and the
+# `text` of the string.
+[[literal]]
+path = "apps/cli/tests/sil.rs"
+text = "SIL_CORPUS"
+reason = "names a folder of your own raws for the raw workflow; without it the test uses the helper"
+[[literal]]
+path = "crates/fuzzkit/src/lib.rs"
+text = "LCC_FUZZ_CORPUS"
+reason = "extra fuzz seeds, set by `cargo xtask fuzz`; no test reads them otherwise"
+[[literal]]
+path = "crates/engine/tests/denoise_builtin_quality.rs"
+text = "../../corpus/raw/arw-sony-a7m3-compressed.arw"
+reason = "an ignored benchmark, run by hand; the raw it takes unless you name another"
+[[literal]]
+path = "crates/engine/tests/denoise_noise_estimate.rs"
+text = "LC_CORPUS"
+reason = "an ignored measurement, run by hand on a folder you name"
+[[literal]]
+path = "crates/engine/tests/denoise_noise_estimate.rs"
+text = "../../corpus/raw"
+reason = "the default folder of the same measurement"
+[[literal]]
+path = "crates/raw/tests/it/corpus.rs"
+text = "corpus/raw/{name}"
+reason = "how docs/raf-corpus.sha256 writes a file's path; the file is read through the helper"
+
+# A test that reads several files and stops at the first that fails, and why it can't check them one by one.
+[[stops_at_first]]
+path = "apps/cli/tests/sil.rs"
+test = "sil_raw_corpus_workflow"
+reason = "one running app imports, edits, exports and reopens the photos together"

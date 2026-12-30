@@ -920,7 +920,7 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
             let src = editable_path(s, id, C)?;
             let ext = Path::new(&src).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
             let dir = out_dir(&ph.source, p, C)?;
-            let bytes = std::fs::read(&src).map_err(|e| bad(C, format!("can't read {src}: {e}")))?;
+            let bytes = crate::bounded_read::read_media(&src).map_err(|e| bad(C, format!("can't read {src}: {e}")))?;
             let dest = write_new_copy(&dir, &stem, &[&ext], &bytes, C)?;
             let n = add_copy(s, &ph, &dest, pr.stack)?;
             (dest, Some(n))

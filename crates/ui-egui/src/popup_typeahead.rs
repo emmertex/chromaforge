@@ -11,6 +11,10 @@
 //! the menu bar's menus): see [`navigate`]. A popup holds the keyboard for navigation, so egui's
 //! own arrow and Tab moves, which look for the nearest widget on any layer, never take the focus
 //! out of it.
+//!
+//! A list opened from the keyboard in a dialog or window gives the focus back when it closes, so that
+//! it can be filled in field by field: after Esc to its button, after a choice to the field Tab would
+//! reach from there. The menus and dropdowns of the main window leave the keys to its shortcuts.
 
 use egui::{Context, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Response, Ui, WidgetText};
 
@@ -134,6 +138,122 @@ fn nav_id() -> Id {
 
 fn with_nav<R>(ctx: &Context, f: impl FnOnce(&mut Nav) -> R) -> R {
     ctx.data_mut(|d| f(d.get_temp_mut_or_default::<Nav>(nav_id())))
+}
+
+/// What closing a list with the keyboard does with the focus.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    /// Back to the button the list was opened from.
+    Back,
+    /// On to the field after that button.
+    Onward,
+}
+
+/// The button a list was opened from with the keyboard.
+#[derive(Clone, Copy)]
+struct Opener {
+    id: Id,
+    layer: LayerId,
+    /// What this pass's input asks for if the list closes on it; `None` when no such key was pressed (a click).
+    leave: Option<Leave>,
+    /// The list has closed with a choice and the button has the focus: the next pass steps on.
+    step_on: bool,
+}
+
+fn opener_id() -> Id {
+    Id::new("popup-opener")
+}
+
+/// At the end of the pass on which Enter or Space clicked a focused button and a popup opened. Only
+/// while a dialog or window is up: a focused menu title or toolbar button of the main window would
+/// hold its single-key shortcuts.
+fn remember_opener(ctx: &Context, in_window: bool) {
+    if !in_window || !egui::Popup::is_any_open(ctx) || with_nav(ctx, |nav| nav.front.is_some()) {
+        return;
+    }
+    let keyed = ctx.input(|i| (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) && i.modifiers.is_none() && !i.pointer.any_click());
+    let Some(id) = ctx.memory(|m| m.focused()).filter(|_| keyed) else { return };
+    let Some(layer) = ctx.viewport(|v| v.this_pass.widgets.order(id)).map(|(layer, _)| layer) else { return };
+    if ctx.read_response(id).is_some_and(|r| r.clicked()) {
+        ctx.data_mut(|d| d.insert_temp(opener_id(), Opener { id, layer, leave: None, step_on: false }));
+    }
+}
+
+/// The key that closed a list, while it is still held down.
+fn held_id() -> Id {
+    Id::new("popup-held-key")
+}
+
+/// The key that closed a list, while it is still held down: the app keeps it for [`drop_held`].
+pub fn held_key(ctx: &Context) -> Option<Key> {
+    let held = ctx.data(|d| d.get_temp::<Key>(held_id()))?;
+    if ctx.input(|i| i.key_down(held)) {
+        return Some(held);
+    }
+    ctx.data_mut(|d| d.remove::<Key>(held_id()));
+    None
+}
+
+/// A key held on from closing a list doesn't repeat into what has the focus now: a repeating Enter
+/// would press the dialog's next button, a Space type into its next text box, an Esc take the focus
+/// back from the dropdown. Every press until the release is a repeat (the window backends don't mark
+/// them, and egui marks them only after this), so the input is cleared of them before egui reads it.
+pub fn drop_held(raw: &mut egui::RawInput, held: &mut Option<Key>) {
+    raw.events.retain(|e| match e {
+        Event::Key { key, pressed, .. } if Some(*key) == *held => {
+            if !*pressed {
+                *held = None;
+            }
+            !*pressed
+        }
+        Event::Text(t) => !(*held == Some(Key::Space) && t == " "),
+        _ => true,
+    });
+}
+
+/// At the start of each pass: note how an open list is being left, and once it has closed, move the
+/// focus. The key that closed it was used on the pass before, so it can't act on the field reached.
+fn follow_opener(ctx: &Context) {
+    let Some(mut opener) = ctx.data(|d| d.get_temp::<Opener>(opener_id())) else { return };
+    if opener.step_on {
+        ctx.data_mut(|d| d.remove::<Opener>(opener_id()));
+        if ctx.memory(|m| m.focused()) == Some(opener.id) {
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::Next));
+            ctx.request_repaint();
+        }
+        return;
+    }
+    if egui::Popup::is_any_open(ctx) {
+        opener.leave = ctx.input(|i| {
+            let plain = |key: Key| i.key_pressed(key) && i.modifiers.is_none();
+            if plain(Key::Escape) {
+                Some(Leave::Back)
+            } else if plain(Key::Enter) || plain(Key::Space) {
+                Some(Leave::Onward)
+            } else {
+                None
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(opener_id(), opener));
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<Opener>(opener_id()));
+    // (a choice that opened a dialog over the button leaves the focus to that dialog)
+    let Some(leave) = opener.leave else { return };
+    if let Some(key) = [Key::Escape, Key::Enter, Key::Space].into_iter().find(|k| ctx.input(|i| i.key_down(*k))) {
+        ctx.data_mut(|d| d.insert_temp(held_id(), key));
+    }
+    if !ctx.memory(|m| m.allows_interaction(opener.layer)) {
+        return;
+    }
+    ctx.memory_mut(|m| m.request_focus(opener.id));
+    // egui's step on is from a button that had the focus on the pass before: a combo box's button is
+    // registered twice in a pass, and would take the focus straight back
+    if leave == Leave::Onward {
+        opener.step_on = true;
+        ctx.data_mut(|d| d.insert_temp(opener_id(), opener));
+    }
+    ctx.request_repaint();
 }
 
 /// Record a row of an open popup, so the arrows can move the highlight over it. Does nothing
@@ -268,6 +388,7 @@ fn step_from(list: &[Row], from: usize, dx: f32, dy: f32) -> Option<Row> {
 /// and a popup whose contents read the arrows themselves says so with [`own_arrows`]. A text field
 /// with the focus keeps ← → and ↑ (the cursor); ↓ takes the highlight from it.
 pub fn navigate(ctx: &Context) {
+    follow_opener(ctx);
     if !egui::Popup::is_any_open(ctx) {
         with_nav(ctx, |nav| *nav = Nav { bar: std::mem::take(&mut nav.bar), ..Nav::default() });
         return;
@@ -425,7 +546,7 @@ pub fn navigate(ctx: &Context) {
 /// lets a requested focus wait a frame for its widget (a menu that closed as an arrow moved the
 /// highlight, a window that lost the focus and took its popups with it), but the accessibility tree
 /// has no node for it, and the renderer panics.
-pub fn settle(ctx: &Context) {
+pub fn settle(ctx: &Context, in_window: bool) {
     if let Some(front) = with_nav(ctx, |nav| nav.front).filter(|_| egui::Popup::is_any_open(ctx)) {
         let labels: Vec<(egui::Rect, String)> = ctx.graphics(|g| {
             g.get(front)
@@ -442,6 +563,7 @@ pub fn settle(ctx: &Context) {
         });
         with_nav(ctx, |nav| nav.labels = labels);
     }
+    remember_opener(ctx, in_window);
     close_after_keyboard_choice(ctx);
     let Some(focused) = ctx.memory(|m| m.focused()) else { return };
     if !ctx.viewport(|v| v.this_pass.widgets.contains(focused)) {

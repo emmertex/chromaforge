@@ -18,6 +18,8 @@ pub mod colour_source;
 mod container;
 pub mod cr3;
 mod datetime;
+mod text_codes;
+pub use text_codes::{MONTHS, TextCodes};
 mod exif;
 pub mod fits;
 pub mod focus;
@@ -54,7 +56,7 @@ pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
-pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
+pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp, merge_original_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use nikon_notes::CameraNotes;
 pub use positions::{UnverifiablePosition, stated_positions};
@@ -102,8 +104,8 @@ pub struct Flash {
 }
 
 /// A named region of interest on a photo (MWG Region Guidelines, `mwg-rs:Regions`): most often a face,
-/// drawn by Lightroom, digiKam, Picasa or similar tools. Read-only for now — the app does not write
-/// regions yet (see `docs/xmp-interop.md`).
+/// drawn by Lightroom, digiKam, Picasa or similar tools. Read from sidecars and embedded XMP, and written
+/// through [`regions_element`] (see `docs/xmp-interop.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     /// Normalized to the image's full, oriented frame (`Metadata::width`/`height`), y-down, 0..1 on

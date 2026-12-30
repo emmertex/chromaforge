@@ -298,7 +298,7 @@ const PARALLEL_FROM: usize = 20_000;
 fn par_filter<'a>(v: &[&'a Photo], keep: &(dyn Fn(&&Photo) -> bool + Sync)) -> Vec<&'a Photo> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let threads = crate::db::worker_threads();
         let chunk = v.len().div_ceil(threads).max(1);
         let parts: Option<Vec<Vec<&'a Photo>>> = std::thread::scope(|s| {
             let jobs: Vec<_> = v.chunks(chunk).map(|c| s.spawn(move || c.iter().copied().filter(|p| keep(p)).collect::<Vec<_>>())).collect();
@@ -316,7 +316,7 @@ fn par_filter<'a>(v: &[&'a Photo], keep: &(dyn Fn(&&Photo) -> bool + Sync)) -> V
 fn par_each<'a>(v: &[&'a Photo], f: &(dyn Fn(usize, &&'a Photo) + Sync)) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let threads = crate::db::worker_threads();
         let chunk = v.len().div_ceil(threads).max(1);
         let done: Option<Vec<()>> = std::thread::scope(|s| {
             let jobs: Vec<_> =
@@ -632,7 +632,7 @@ fn sort_photos<'a>(v: Vec<&'a Photo>, sort: &Sort) -> Vec<PhotoId> {
 fn par_map_photos<'a, R: Send>(v: &[&'a Photo], f: &(dyn Fn(&&'a Photo) -> R + Sync)) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     if v.len() >= PARALLEL_FROM {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let threads = crate::db::worker_threads();
         let chunk = v.len().div_ceil(threads).max(1);
         let parts: Option<Vec<Vec<R>>> = std::thread::scope(|s| {
             let jobs: Vec<_> = v.chunks(chunk).map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
@@ -652,7 +652,7 @@ type Cmp<'c, T> = &'c (dyn Fn(&T, &T) -> std::cmp::Ordering + Sync);
 fn par_sort<T: Send>(mut v: Vec<T>, cmp: Cmp<'_, T>) -> Vec<T> {
     #[cfg(not(target_arch = "wasm32"))]
     if v.len() >= PARALLEL_FROM {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let threads = crate::db::worker_threads();
         let chunk = v.len().div_ceil(threads).max(1);
         let mut runs = Vec::with_capacity(threads);
         while v.len() > chunk {

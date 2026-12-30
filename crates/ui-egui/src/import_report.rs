@@ -6,6 +6,7 @@
 //! Fork-owned.
 
 use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{RichText, vec2};
@@ -383,17 +384,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                 chosen = Some(ids);
                             }
                             let row = ui.text_style_height(&egui::TextStyle::Body);
-                            egui::ScrollArea::vertical().id_salt(("import-warning-paths", i)).max_height(180.0).auto_shrink([false, true]).show_rows(
-                                ui,
-                                row,
-                                g.photos.len(),
-                                |ui, range| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("import-warning-paths", i))
+                                .max_height(180.0)
+                                .auto_shrink([false, true])
+                                .show_rows_following(ui, row, g.photos.len(), |ui, range| {
                                     for (path, _) in g.photos.get(range).unwrap_or_default() {
                                         ui.add(egui::Label::new(RichText::new(short_path(path)).color(t.text_dim).small()).truncate())
                                             .on_hover_text(path);
                                     }
-                                },
-                            );
+                                });
                         },
                     );
                 }

@@ -2,6 +2,7 @@
 //! alignment, drawn into rasters (preview, JPEG) or PDF pages (vector, embedded fonts). Also the
 //! built-in text style presets.
 
+use lcc_layout::tokens::{Place, TextCodes};
 use lcc_raster::Rgba8;
 use lcc_text::{CharStyle, ParagraphRun, ParagraphStyle, TextAlign, TextBlock, TextEngine, TextLayout, TextRun, TextShape, Xform};
 
@@ -26,20 +27,20 @@ pub fn find_preset(book: &crate::Book, name: &str) -> Option<TypeStyle> {
 /// Manual kerning in laid-out text: (byte offset of the left char, 1/1000 em), sorted.
 pub type Kerns = Vec<(usize, f32)>;
 
-/// Expand `template` tokens like [`lcc_layout::tokens::expand`], mapping kern pairs (char indices
+/// Expand `template` tokens under the book's `rules` ([`lcc_layout::tokens::Place::Page`]), mapping kern pairs (char indices
 /// in `template`) to byte offsets in the expanded text. A pair sits after the last character a token
 /// expands to; after an escape (`{{`, `}}`) it may name either of its two characters. A pair inside
 /// a token, or after one that expands to nothing, has no place and is dropped.
-pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs: &[KernPair]) -> (String, Kerns) {
+pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs: &[KernPair], rules: TextCodes) -> (String, Kerns) {
     if pairs.is_empty() {
-        return (lcc_layout::tokens::expand(template, info), Vec::new());
+        return (lcc_layout::tokens::expand_in(Place::Page(rules), template, info), Vec::new());
     }
     let kern = |i: usize| u32::try_from(i).ok().and_then(|i| pairs.iter().find(|k| k.at == i)).map(|k| k.amount);
     let mut out = String::with_capacity(template.len());
     let mut kerns = Vec::new();
     // the template character the next piece starts at
     let mut i = 0;
-    for (chars, piece) in lcc_layout::tokens::expand_pieces(template, info) {
+    for (chars, piece) in lcc_layout::tokens::expand_pieces(template, info, rules) {
         let start = out.len();
         out.push_str(&piece);
         // (two characters that give one: an escape)
@@ -291,13 +292,16 @@ mod tests {
         let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
         let k = |at, amount| KernPair { at, amount };
         // "A{Title}B": 0 'A', 1..=7 token, 8 'B'; kerns after A/token count, inside the token ignored
-        let (t, kerns) = expand_kerned("A{Title}B", &info, &[k(0, 50.0), k(7, -20.0), k(3, 99.0)]);
+        let (t, kerns) = expand_kerned("A{Title}B", &info, &[k(0, 50.0), k(7, -20.0), k(3, 99.0)], TextCodes::CURRENT);
         assert_eq!(t, "AÉtéB");
         assert_eq!(kerns, vec![(0, 50.0), ("AÉt".len(), -20.0)]);
         // escapes, a trailing pair, an index past the end, hostile templates
-        assert_eq!(expand_kerned("{{x}}", &info, &[k(1, 10.0), k(4, 5.0), k(99, 1.0)]), ("{x}".into(), vec![(0, 10.0), (2, 5.0)]));
-        assert_eq!(expand_kerned("{", &info, &[k(0, 1.0)]).0, "{");
-        assert_eq!(expand_kerned("a{b{c}", &info, &[k(1, 1.0)]).0, lcc_layout::tokens::expand("a{b{c}", &info));
+        assert_eq!(
+            expand_kerned("{{x}}", &info, &[k(1, 10.0), k(4, 5.0), k(99, 1.0)], TextCodes::CURRENT),
+            ("{x}".into(), vec![(0, 10.0), (2, 5.0)])
+        );
+        assert_eq!(expand_kerned("{", &info, &[k(0, 1.0)], TextCodes::CURRENT).0, "{");
+        assert_eq!(expand_kerned("a{b{c}", &info, &[k(1, 1.0)], TextCodes::CURRENT).0, lcc_layout::tokens::expand("a{b{c}", &info));
 
         let mut e = TextEngine::new();
         let style = TypeStyle { size: 100.0, ..TypeStyle::default() };
@@ -344,7 +348,7 @@ mod tests {
         let mut stack = vec![String::new()];
         while let Some(t) = stack.pop() {
             let pairs: Vec<KernPair> = (0..=t.chars().count() as u32).map(|at| KernPair { at, amount: 1.0 + at as f32 }).collect();
-            let (text, kerns) = expand_kerned(&t, &info, &pairs);
+            let (text, kerns) = expand_kerned(&t, &info, &pairs, TextCodes::CURRENT);
             assert_eq!(text, lcc_layout::tokens::expand(&t, &info), "template {t:?}");
             assert!(kerns.len() <= t.chars().count(), "{t:?}: a kern per input character at most");
             let mut last = None;
@@ -355,7 +359,7 @@ mod tests {
                 last = Some(o);
             }
             // the same template without kern pairs is the plain expansion
-            assert_eq!(expand_kerned(&t, &info, &[]), (text, Vec::new()), "template {t:?}");
+            assert_eq!(expand_kerned(&t, &info, &[], TextCodes::CURRENT), (text, Vec::new()), "template {t:?}");
             checked += 1;
             if t.chars().count() < 5 {
                 stack.extend(atoms.iter().map(|a| format!("{t}{a}")));
@@ -369,12 +373,12 @@ mod tests {
         let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
         let k = |at, amount| KernPair { at, amount };
         // "{{": the escape is one output char `{`; the pair may sit on either of its two input chars
-        assert_eq!(expand_kerned("{{a", &info, &[k(0, 7.0)]).1, vec![(0, 7.0)]);
-        assert_eq!(expand_kerned("{{a", &info, &[k(1, 7.0)]).1, vec![(0, 7.0)]);
+        assert_eq!(expand_kerned("{{a", &info, &[k(0, 7.0)], TextCodes::CURRENT).1, vec![(0, 7.0)]);
+        assert_eq!(expand_kerned("{{a", &info, &[k(1, 7.0)], TextCodes::CURRENT).1, vec![(0, 7.0)]);
         // an unclosed `{` is a literal character
-        assert_eq!(expand_kerned("{a", &info, &[k(0, 3.0)]), ("{a".into(), vec![(0, 3.0)]));
+        assert_eq!(expand_kerned("{a", &info, &[k(0, 3.0)], TextCodes::CURRENT), ("{a".into(), vec![(0, 3.0)]));
         // a token that expands to nothing carries no kern
-        assert_eq!(expand_kerned("a{Nope}b", &info, &[k(1, 3.0), k(6, 4.0)]).0, lcc_layout::tokens::expand("a{Nope}b", &info));
+        assert_eq!(expand_kerned("a{Nope}b", &info, &[k(1, 3.0), k(6, 4.0)], TextCodes::CURRENT).0, lcc_layout::tokens::expand("a{Nope}b", &info));
     }
 
     #[test]

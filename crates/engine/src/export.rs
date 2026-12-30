@@ -90,10 +90,10 @@ fn copies_original(path: &str, read_by_host: bool, dng: bool, location_checked: 
 /// [`SOURCE_READ_CHUNK`] pieces with `check` before each, so a cancelled export stops within a
 /// large file (a movie) rather than after it. Its buffer is reserved for the file's size
 /// fallibly ([`source_buffer`]): a file larger than memory allows is an error, not an abort.
-fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let len = f.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    // a plain file only: a pipe would be waited on for ever
+    let (mut f, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).map_err(|e| format!("{path}: {e}"))?;
     let mut bytes = source_buffer(path, len)?;
     loop {
         check()?;
@@ -9019,11 +9019,18 @@ mod tests {
         // and the export of such a photo says it in its warnings
         let mut s = crate::Session::with_demo();
         let id = s.visible_cloned()[0];
+        let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
+        assert!(job.notes.is_empty(), "{:?}", job.notes);
+        // preparing the enlarged one is refused on a computer with less memory than the job needs
+        // (`too_big_for_memory`, "about 18 GB")
+        const NEEDS_GIB: usize = 18;
+        if let Some(ram) = crate::memory::total_ram().map(|ram| ram >> 30).filter(|ram| *ram < NEEDS_GIB) {
+            lcc_testkit::skip!(Memory, "the enlarged export needs {NEEDS_GIB} GiB, this computer has {ram}");
+            return;
+        }
         let o = ExportOptions { resize: Some(enlarge(10_000.0)), ..Default::default() };
         let job = prepare_export(&mut s, id, &o, 1).unwrap();
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
-        let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
-        assert!(job.notes.is_empty(), "{:?}", job.notes);
     }
 
     /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`

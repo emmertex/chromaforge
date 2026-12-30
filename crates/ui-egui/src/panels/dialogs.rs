@@ -3,6 +3,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
 use lcc_engine::rename::TemplateKind;
 use serde_json::json;
@@ -239,6 +240,16 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
 /// Help ▸ What's New: the entries not released yet and the newest releases' changelogs, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
+/// The dialogs that keep their size and place across restarts, and the name each is saved under (`cargo xtask windows`
+/// reads this). Any other has what is usual for its kind.
+fn kept(dialog: &Dialog) -> Option<&'static str> {
+    match dialog {
+        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
+        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
+        _ => None,
+    }
+}
+
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
 pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
     use crate::dialog_window::Kind;
@@ -256,7 +267,7 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::LightroomQuestion { .. }
         | Dialog::LightroomStopped { .. }
         | Dialog::DeleteEffects { .. }
-        | Dialog::GenfillConsent { .. }
+        | Dialog::GenfillSend { .. }
         | Dialog::StopWaiting { .. }
         | Dialog::VignettingCreateAnyway { .. }
         | Dialog::VignettingReplace { .. }
@@ -498,7 +509,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => lcc_brand::msgid("Install the SAM 3 Model"),
         Dialog::SamModel { .. } => lcc_brand::msgid("Download the SAM 3 Model?"),
         Dialog::AiModels { .. } => lcc_brand::msgid("AI Models"),
-        Dialog::GenfillConsent { .. } => lcc_brand::msgid("Generative Fill"),
+        Dialog::GenfillSend { .. } => lcc_brand::msgid("Generative Fill"),
         Dialog::About => lcc_brand::msgid("About {app}"),
         Dialog::Update => lcc_brand::msgid("Check for Updates"),
         Dialog::Shortcuts => lcc_brand::msgid("Keyboard Shortcuts"),
@@ -535,11 +546,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
     // The two managers' lists fill the window and never widen it; each keeps its size and place across restarts.
-    let manager = match dlg {
-        Dialog::PresetsManager { .. } => Some(crate::panels::presets_manager::KEPT),
-        Dialog::ProfileManager { .. } => Some(crate::panels::profile_manager::KEPT),
-        _ => None,
-    };
+    let manager = kept(&dlg);
     let window_id = window_id(&dlg);
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
@@ -1425,7 +1432,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !details.is_empty() {
                         ui.add_space(8.0);
                         // every warning, scrolled and copyable (#1309)
-                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(list_height(ui, 320.0)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(list_height(ui, 320.0)).show_following(ui, |ui| {
                             for detail in details.iter() {
                                 ui.add(egui::Label::new(detail).wrap().selectable(true));
                             }
@@ -1457,7 +1464,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(heading).color(t.text_dim));
-                        egui::ScrollArea::vertical().id_salt(heading).max_height(files_h).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(heading).max_height(files_h).show_following(ui, |ui| {
                             for line in lines.iter() {
                                 ui.add(egui::Label::new(line.as_str()).wrap().selectable(true));
                             }
@@ -1534,7 +1541,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let now = (app.session.clock)();
                     let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
                     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
-                    egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show_following(ui, |ui| {
                         crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
                     });
                     let n = view.count;
@@ -2059,9 +2066,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::ChartProfile { opts } => crate::chart_profile::body(app, ui, opts),
                 Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
                 Dialog::AiModels { error } => crate::panels::ai_models::body(app, ui, error),
-                Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
-                    crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *fill, *variations)
-                }
+                Dialog::GenfillSend { plan } => crate::panels::genfill_send::body(app, ui, plan),
                 Dialog::KeywordTag {
                     editing,
                     name,
@@ -2676,8 +2681,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
                     Dialog::SamModel { error, .. } if error.is_some() || sam_failed => "Try Again",
                     Dialog::SamModel { .. } => "Download",
-                    Dialog::GenfillConsent { fill: true, .. } => "Generate",
-                    Dialog::GenfillConsent { .. } => "Remove",
+                    Dialog::GenfillSend { .. } => "Cancel",
                     Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
@@ -3634,10 +3638,7 @@ pub(crate) fn album_entries(cat: &lcc_catalog::Catalog, editing: Option<u64>) ->
 
 pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
-        Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
-            app.run("genfill.consent", json!({"provider": provider, "accept": true}))?;
-            crate::panels::genfill::send(app, provider, *index, prompt, *fill, *variations)
-        }
+        Dialog::GenfillSend { .. } => Err(lcc_engine::genfill_send::NEEDS_PRESS.into()),
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
                 app.run("library.source", json!({"kind": "all"}))?;
@@ -4557,7 +4558,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
     let rows_h = (max_h - 116.0).max(60.0);
     let mut chosen = None;
     egui::Frame::NONE.fill(t.inset).stroke(egui::Stroke::new(1.0, t.divider)).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt("export-preset-list").max_height(rows_h).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("export-preset-list").max_height(rows_h).auto_shrink([false, true]).show_following(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for (heading, builtin) in [("Built-in", true), ("User Presets", false)] {
                 let group: Vec<_> = presets.iter().filter(|(_, b)| *b == builtin).collect();
@@ -4846,7 +4847,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         };
         let mut page = ui.new_child(egui::UiBuilder::new().max_rect(column.shrink2(egui::vec2(16.0, 0.0))));
         page.ctx().data_mut(|d| d.insert_temp(egui::Id::new(EXPORT_SCREEN), true));
-        egui::ScrollArea::vertical().id_salt("export-page").auto_shrink([false, false]).show(&mut page, |ui| {
+        egui::ScrollArea::vertical().id_salt("export-page").auto_shrink([false, false]).show_following(&mut page, |ui| {
             ui.add_space(12.0);
             ui.set_width((ui.available_width() - 12.0).max(120.0));
             let stacked = column.width() < 520.0;
@@ -6644,7 +6645,8 @@ fn only_shows(dlg: &Dialog) -> bool {
     matches!(dlg, Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none())
         || matches!(
             dlg,
-            Dialog::About
+            Dialog::GenfillSend { .. }
+            | Dialog::About
             | Dialog::Shortcuts
             | Dialog::ViewOptions
             | Dialog::Settings { .. }

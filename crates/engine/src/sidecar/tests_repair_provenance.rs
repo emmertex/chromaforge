@@ -82,7 +82,8 @@ fn partial(style: SidecarNaming, upper_stem: bool, upper_full: bool, shared: boo
     std::fs::write(&stem_a, packet("observed-stem")).unwrap();
     std::fs::write(&full_a, packet("observed-full")).unwrap();
     if shared {
-        std::fs::write(dir.join("a.CR3"), b"shared physical sibling").unwrap();
+        // (no raw: a raw beside the JPEG keeps its stem packet, which a rename then neither copies nor moves)
+        std::fs::write(dir.join("a.bmp"), b"shared physical sibling").unwrap();
     }
     let mut s = session(&a);
     s.xmp.naming = style;
@@ -269,12 +270,12 @@ fn own_atomic_shared_packet_writes_advance_retained_versions_and_failures_do_not
     let shared = path(&f.a, SidecarNaming::Stem, false);
     let shared_before = std::fs::read(&shared).unwrap();
     let copied_before = std::fs::read(&f.companion).unwrap();
-    let raw = f.dir.join("a.CR3");
-    let mut photo = Photo::new(PhotoId(2), Source::File { path: raw.to_string_lossy().into_owned() }, "a.CR3", "CR3", 4, 3, "");
-    photo.kind = MediaKind::Raw;
+    let sibling = f.dir.join("a.bmp");
+    let mut photo = Photo::new(PhotoId(2), Source::File { path: sibling.to_string_lossy().into_owned() }, "a.bmp", "BMP", 4, 3, "");
+    photo.kind = MediaKind::Image;
     photo.meta.title = "Legitimate shared packet write".into();
     f.s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    // A missing repair for the moved JPEG must not block a healthy save by its raw sibling.
+    // A missing repair for the moved JPEG must not block a healthy save by its sibling that owns the stem.
     let held = f.dir.join("unavailable-source.xmp");
     std::fs::rename(&f.source, &held).unwrap();
     let before = queued(&f.s);

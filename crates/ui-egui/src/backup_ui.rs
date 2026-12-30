@@ -63,6 +63,14 @@ pub(crate) fn linked_message(names: &[String]) -> Option<String> {
     })
 }
 
+/// What to say of the library's files a backup read through a link; nothing when there are none.
+pub(crate) fn read_through_message(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        let names = names.join(", ");
+        crate::i18n::tr_format!("Backed up through a link, so a restore will stop until these are real files or folders: {names}", names = names)
+    })
+}
+
 /// What to say of the caches a backup left out; nothing when it holds them all.
 pub(crate) fn left_out_messages(left: lcc_catalog::manifest::CachesLeftOut) -> Vec<String> {
     let mut said = Vec::new();
@@ -81,6 +89,7 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, after: After, event: BackupEvent
             app.toast(ctx, format!("{} {}", crate::i18n::tr("Catalog backed up to"), folder.display()));
             let mut said = left_out.map(left_out_messages).unwrap_or_default();
             said.extend(linked_message(&lcc_engine::catalog_backup_linked_left_out(&folder)));
+            said.extend(read_through_message(&app.session.linked_into_backup()));
             for message in &said {
                 app.toast_error(ctx, message.clone());
             }

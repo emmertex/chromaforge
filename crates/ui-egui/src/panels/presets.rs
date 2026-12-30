@@ -3,6 +3,7 @@
 //! committed), optional live thumbnails, amount slider, create/favourite, import/export of preset
 //! files.
 
+use crate::widgets::FollowFocus as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -258,7 +259,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
         collect_all_user_folders(&groups, &mut all_user_folders);
         all_user_folders.sort();
 
-        let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let visible = ui.clip_rect().expand(row_h);
             show_groups(app, ui, &groups, &all_user_folders, row_h, visible, &last, &marked, thumbs, amt_id);
@@ -963,7 +964,7 @@ pub fn picker_rows(ui: &mut egui::Ui, salt: &str, session: &lcc_engine::Session,
     ui.set_min_width(want.min((ui.ctx().content_rect().width() - 2.0 * PICKER_MARGIN).max(160.0)));
     let mut out = None;
     let mut fold: Option<(String, bool)> = None;
-    egui::ScrollArea::vertical().id_salt(("preset-picker", salt)).max_height(300.0).auto_shrink([false, true]).show_rows(
+    egui::ScrollArea::vertical().id_salt(("preset-picker", salt)).max_height(300.0).auto_shrink([false, true]).show_rows_following(
         ui,
         row_h,
         rows.len(),

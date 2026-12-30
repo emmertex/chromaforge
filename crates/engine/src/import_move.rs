@@ -299,8 +299,9 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
         match copy_verified(src, &d, expect) {
             Ok(()) => {
                 // the copy's contents are on disk; its name in the folder must be too before it counts as imported, or a
-                // crash after the card is wiped could lose it (as for a move, issue #1501)
-                if let Err(e) = sync_dir(dir) {
+                // crash after the card is wiped could lose it (as for a move, issue #1501). A volume that can't be asked
+                // to flush a folder is accepted here: the original stays (a move asks again, strictly, before it goes)
+                if let Err(e) = flush_new_names(dir) {
                     let why = format!(
                         "copy {}: could not make the copy's folder durable ({e}); nothing was imported from it, the original is untouched",
                         src.display()
@@ -521,6 +522,15 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// [`sync_dir`] where the source is not removed on its word: a folder the volume won't let be opened or flushed
+/// (`lcc_catalog::safe_file::try_sync_dir`) is not an error, so a copy to such a volume is kept, not taken back.
+fn flush_new_names(dir: &Path) -> io::Result<()> {
+    if injected(Fault::FailDirSync) {
+        return Err(io::Error::other("folder sync failed (injected)"));
+    }
+    lcc_catalog::safe_file::try_sync_dir(dir)
+}
+
 /// [`fs::create_dir_all`], with every folder it creates made durable: each new folder's entry is in its parent, so
 /// the parent is synced too.
 fn create_dir_durable(dir: &Path) -> io::Result<()> {
@@ -535,7 +545,7 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
     for d in &missing {
         // (a relative top folder's parent is the current one)
         let parent = d.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        if let Err(e) = sync_dir(parent) {
+        if let Err(e) = flush_new_names(parent) {
             // nothing is left at the destination on failure: the folders made here go again, deepest first
             for d in &missing {
                 let _ = fs::remove_dir(d);

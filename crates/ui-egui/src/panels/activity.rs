@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_engine::activity::{BatchSummary, Controls, TaskInfo, Unit, fill};
 use serde_json::json;
@@ -294,7 +295,7 @@ fn rows(ui: &mut egui::Ui, t: &Tokens, tasks: &[(&TaskInfo, u8, usize)], open: &
     };
     ui.set_width(inner);
     ui.spacing_mut().item_spacing.y = 3.0;
-    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show_following(ui, |ui| {
         for (i, (task, depth, kids)) in tasks.iter().enumerate() {
             if i > 0 {
                 ui.add_space(6.0);

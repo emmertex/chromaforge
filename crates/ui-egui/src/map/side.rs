@@ -1,5 +1,6 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, RichText};
 use serde_json::{Value, json};
 
@@ -291,7 +292,7 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
                 let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                 let extra = if app.map.prefs.online_consent { 1.5 } else { 0.0 };
                 let tall = ((names.len() as f32 + extra) * row).min(10.0 * row);
-                egui::ScrollArea::vertical().min_scrolled_height(tall).max_height(tall).show(ui, |ui| {
+                egui::ScrollArea::vertical().min_scrolled_height(tall).max_height(tall).show_following(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                         for name in &names {
                             let b = ui.pick_label(false, name);

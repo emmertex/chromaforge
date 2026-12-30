@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Id, Rect, Sense, Ui, vec2};
 
 pub const ARROW: f32 = 16.0;
@@ -62,7 +63,7 @@ pub fn level(ui: &mut Ui, depth: usize, bar_bottom: Option<f32>, rows: impl FnOn
         .min_scrolled_height(height)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .scroll_source(egui::containers::scroll_area::ScrollSource::ALL)
-        .show(ui, rows);
+        .show_following(ui, rows);
     let down = over.then(|| ui.allocate_exact_size(vec2(0.0, ARROW), Sense::hover()).0);
     ctx.data_mut(|d| d.insert_temp(key, out.content_size.y));
     crate::widgets::register(&ctx, format!("menu-level:{depth}"), ui.min_rect());

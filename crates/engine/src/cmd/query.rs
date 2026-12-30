@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let read = match &s.media.file_bytes {
                 Some(r) => r(path),
-                None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
+                None => crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}")),
             };
             let bytes = match read {
                 Ok(bytes) => bytes,

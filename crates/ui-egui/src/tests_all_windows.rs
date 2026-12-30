@@ -107,7 +107,7 @@ fn samples() -> Vec<Value> {
         json!({"kind": "presetsManager", "query": "", "confirm": null, "rename": null}),
         json!({"kind": "profileManager", "query": "", "confirm": null, "rename": null}),
         json!({"kind": "deleteEffects", "names": ["Soft skin", "Bright eyes"]}),
-        json!({"kind": "genfillConsent", "provider": "a provider", "index": 0, "prompt": "a rowing boat on the lake", "fill": true, "variations": 3}),
+        json!({"kind": "genfillSend", "plan": "no plan is waiting"}),
         json!({"kind": "stopWaiting", "id": 1, "task": "Moving photos", "warning": "The files already copied stay where they are."}),
         json!({"kind": "vignettingCreateAnyway", "photo": 1, "reasons": "The frame isn't evenly lit."}),
         json!({"kind": "vignettingReplace", "photo": 1, "question": "This lens has a calibration at 35 mm, f/2 already. Replace it?"}),
@@ -275,7 +275,27 @@ pub(crate) fn more_windows() -> Vec<(&'static str, fn(&mut Headless))> {
             h.app.catalog_ui.dialog = Some(C::XmpConflict { command: "photo.saveMetadataToFile".into(), ids: vec![1], affected: 1 });
         }),
         ("Restore Catalog from Backup", |h| h.app.catalog_ui.dialog = Some(C::RestoreCatalog(backups()))),
+        ("Metadata in Image Files", |h| h.app.catalog_ui.dialog = Some(C::EmbeddedSync(image_file_preview()))),
     ]
+}
+
+/// A preview of a synchronization with photos in every state, and every choice there is.
+fn image_file_preview() -> crate::embedded_ui::Shown {
+    let photos: Vec<Value> = (0..30)
+        .map(|i| json!({"id": i, "state": "conflict", "changed": ["title", "keywords", "copyright"], "held": ["people", "gps"], "why": "both sides changed: say which one wins"}))
+        .collect();
+    let report = json!({
+        "command": "photo.syncMetadataWithImageFiles", "preview": true, "total": 88, "done": 88, "cancelled": false, "ids": [1], "photos": photos,
+        "counts": {"inSync": 11, "catalogNewer": 11, "fileNewer": 11, "conflict": 11, "unknown": 11, "unsupported": 11, "missing": 11, "unreadable": 11},
+        "plan": {"write": 11, "read": 11, "left": 22, "differing": 44}, "truncated": false, "pending": 11,
+    });
+    crate::embedded_ui::Shown {
+        command: "photo.syncMetadataWithImageFiles".into(),
+        report: std::sync::Arc::new(report),
+        overwrite: false,
+        conflicts: "skip".into(),
+        scope: Some("selection".into()),
+    }
 }
 
 /// Thirty backups to choose from.

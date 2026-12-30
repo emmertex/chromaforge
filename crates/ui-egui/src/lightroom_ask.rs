@@ -4,6 +4,7 @@
 //! A question holds the command that was run and what it said: an answer runs it again with the answer added, so the engine
 //! asks and decides, and the dialog only shows.
 
+use crate::widgets::FollowFocus as _;
 use lcc_catalog::imports::{FailKind, ImportKind};
 use lcc_engine::import_question::{ImportQuestion, StartOverCounts, UnfinishedImport, UnfinishedState};
 use lcc_engine::lightroom_import::{FORGET, IMPORT, START_OVER};
@@ -290,7 +291,7 @@ fn unfinished_body(
         tr("An import into this catalog is not finished. Until it is, no other can begin, and the originals of the imported photos are not read."),
     );
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("lightroom_unfinished").max_height(280.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("lightroom_unfinished").max_height(280.0).show_following(ui, |ui| {
         for (n, import) in imports.iter().enumerate() {
             ui.add_space(6.0);
             ui.add(egui::Label::new(egui::RichText::new(file_name(&import.source)).strong()).wrap());
@@ -529,7 +530,7 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
 pub(crate) fn stopped_body(ui: &mut egui::Ui, summary: &str, details: &[String]) {
     ui.add(egui::Label::new(summary).wrap().selectable(true));
     ui.add_space(8.0);
-    egui::ScrollArea::vertical().id_salt("lightroom_stopped_details").max_height(320.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("lightroom_stopped_details").max_height(320.0).show_following(ui, |ui| {
         for detail in details {
             ui.add(egui::Label::new(detail).wrap().selectable(true));
         }

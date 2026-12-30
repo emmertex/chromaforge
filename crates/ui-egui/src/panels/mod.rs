@@ -28,6 +28,7 @@ pub mod filterbar;
 pub mod folders;
 pub(crate) mod footer_table;
 pub mod genfill;
+pub(crate) mod genfill_send;
 pub mod grid;
 pub mod grid_look;
 pub mod grid_zoom;
@@ -195,6 +196,11 @@ pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: c
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         let t = Tokens::get(ui.ctx());
         ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, pid)).vline(edge_x, col.y_range(), egui::Stroke::new(2.0, t.accent));
+    }
+    let grow = if left { egui::Key::ArrowRight } else { egui::Key::ArrowLeft };
+    if let Some((step, shift)) = crate::widgets::resize_keys(ui, &r, grow) {
+        let width = (col.width() + step).clamp(limits.min, max.max(limits.min));
+        return Some(SideDrag { width, shift, both });
     }
     if !r.dragged() {
         return None;

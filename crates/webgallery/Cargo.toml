@@ -6,6 +6,7 @@ license.workspace = true
 description = "Web gallery generator (L1): our own static HTML/CSS/JS templates, settings, token captions, SFTP upload"
 
 [dependencies]
+lcc-meta = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

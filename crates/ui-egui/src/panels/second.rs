@@ -108,6 +108,8 @@ pub struct Host {
     hold_until: Option<f64>,
     /// The grid drawn at its last frame: None while it shows anything but the Grid (the keys read it).
     grid: Option<GridShape>,
+    /// A menu was open in this window when this frame began: a click then only closes it.
+    menu_was_open: bool,
 }
 
 /// The Secondary Display's grid as drawn: `tiles` photos (the first of the main window's list) in rows of `cols`.
@@ -129,6 +131,7 @@ impl Default for Host {
             move_to: None,
             hold_until: None,
             grid: None,
+            menu_was_open: false,
         }
     }
 }
@@ -180,7 +183,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
         if class != egui::ViewportClass::EmbeddedWindow {
+            crate::focus_ring::paint(ctx);
             follow(app, ctx);
+            // (the main window's own pass of this looks at its own menus only)
+            crate::popup_guard::end(app, ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
                 app.ui.second_window = false;
             }
@@ -238,7 +244,9 @@ const MODES: &[(&str, &str, SecondMode)] = &[
     ("second.slideshow", "Slideshow", SecondMode::Slideshow),
 ];
 
-fn body(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui) {
+    // this window's input skips the main window's click-away shield (`popup_guard::Shield`)
+    app.second_host.menu_was_open = egui::Popup::is_any_open(ui.ctx());
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
     let mut area = full;
@@ -256,6 +264,26 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     view(app, ui, area);
 }
 
+/// A click that works what is under it: not one that only closes a menu.
+fn clicked(app: &LccApp, resp: &egui::Response) -> bool {
+    resp.clicked() && !app.second_host.menu_was_open
+}
+
+/// The main window's photo menu, on a right-click of `resp`. `in_grid`: this window's grid, whose right-click leaves
+/// the active photo alone; elsewhere the photo clicked becomes active where the main window's would.
+fn photo_menu(app: &mut LccApp, resp: &egui::Response, id: PhotoId, in_grid: bool) {
+    if !in_grid {
+        super::compare::activate_on_right_click(app, resp, id);
+    }
+    crate::widgets::context_menu(resp, |ui| {
+        if in_grid {
+            super::grid::beside_menu(app, ui, id);
+        } else {
+            super::grid::context_menu(app, ui, id);
+        }
+    });
+}
+
 fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
     ui.painter().rect_filled(bar, 0.0, Color32::from_gray(24));
     let mut x = bar.left() + 8.0;
@@ -266,7 +294,7 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         let on = app.ui.second_mode == *mode;
         let resp = ui.put(r, egui::Button::new(egui::RichText::new(text).size(12.0)).selected(on));
         register(ui.ctx(), format!("secondMode:{}", cmd.trim_start_matches("second.")), r);
-        if resp.clicked() {
+        if clicked(app, &resp) {
             // a click on the mode already shown keeps it (only the commands and keys close the window)
             run(app, ui.ctx(), cmd, json!({"toggle": false}));
         }
@@ -279,7 +307,7 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         let r = Rect::from_min_size(pos2(bar.right() - 90.0, bar.top() + 4.0), vec2(82.0, BAR_H - 8.0));
         let resp = ui.put(r, egui::Button::new(egui::RichText::new(crate::i18n::tr("Filmstrip")).size(12.0)).selected(app.ui.second_filmstrip));
         register(ui.ctx(), "secondFilmstripToggle", r);
-        if resp.clicked() {
+        if clicked(app, &resp) {
             run(app, ui.ctx(), "second.filmstrip", json!({}));
         }
     }
@@ -308,9 +336,11 @@ fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, film: Rect) {
             ui.painter().rect_stroke(cell, 2.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
         }
         register(ui.ctx(), format!("secondFilm:{}", id.0), cell);
-        if ui.interact(cell, egui::Id::new(("second-film", id.0)), Sense::click()).clicked() {
+        let resp = ui.interact(cell, egui::Id::new(("second-film", id.0)), Sense::click());
+        if clicked(app, &resp) {
             run(app, ui.ctx(), "library.select", json!({"ids": [id.0]}));
         }
+        photo_menu(app, &resp, *id, false);
     }
 }
 
@@ -376,6 +406,12 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     };
     if photos.len() == 1 && app.ui.second_mode != SecondMode::Grid {
         loupe(app, ui, area, first);
+        // (none on a slide: the photo changes under the menu)
+        if app.ui.second_mode != SecondMode::Slideshow {
+            // the id holds the photo, so the menu goes when another one is shown
+            let resp = ui.interact(area, egui::Id::new(("second-loupe", first.0)), Sense::click());
+            photo_menu(app, &resp, first, false);
+        }
         return;
     }
     // tiles: Compare two side by side, Survey as the main window tiles it, Grid near-square
@@ -396,12 +432,15 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
         } else {
             ui.painter().rect_filled(cell, 2.0, Color32::from_gray(30));
         }
-        if app.ui.second_mode == SecondMode::Grid {
+        let resp = ui.interact(cell, egui::Id::new(("second-tile", id.0)), Sense::click());
+        let in_grid = app.ui.second_mode == SecondMode::Grid;
+        if in_grid {
             register(ui.ctx(), format!("secondTile:{}", id.0), cell);
-            if ui.interact(cell, egui::Id::new(("second-tile", id.0)), Sense::click()).clicked() {
+            if clicked(app, &resp) {
                 run(app, ui.ctx(), "library.select", json!({"ids": [id.0]}));
             }
         }
+        photo_menu(app, &resp, id, in_grid);
     }
     // a capped list says how many are shown of how many
     if total > n && matches!(app.ui.second_mode, SecondMode::Grid | SecondMode::Survey) {

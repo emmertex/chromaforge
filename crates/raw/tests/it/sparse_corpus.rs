@@ -1,5 +1,5 @@
 //! [`lcc_raw::sparse::header_plan`] over `corpus/raw/**` (git-ignored CC0 samples from raw.pixls.us, fetched with
-//! `cargo xtask corpus --download`; `<PREFIX>_CORPUS` overrides the root). Skips cleanly when absent.
+//! `cargo xtask corpus --download`). Skips cleanly when absent.
 //!
 //! For every file the plan reaches `Ready` on, observing the partly loaded buffer must equal observing the whole file —
 //! with skipped bytes 0 and again 0xFF, so any read of skipped data is caught. `observe` covers the header probe,
@@ -10,12 +10,8 @@
 use crate::sparse_common::observe;
 use lcc_raw::sparse::{HeaderPlan, Ranges, header_plan, preview_plan};
 use lcc_raw::{embedded_preview, probe};
+use lcc_testkit::corpus;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
-fn corpus_root() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
 
 /// Run the plan (with the embedded preview when `preview`), loading from `file` what it asks for
 /// into a buffer whose other bytes are `fill`.
@@ -54,26 +50,11 @@ fn describe_header(bytes: &[u8]) -> crate::sparse_common::Seen {
 
 #[test]
 fn partial_reads_describe_raws_as_whole_files_do() {
-    let dir = corpus_root().join("raw");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(corpus_root().join("leica"))
-        .into_iter()
-        .chain(std::fs::read_dir(&dir))
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && !p.extension().is_some_and(|e| e == "part" || e == "txt" || e == "md"))
-        .collect();
-    if paths.is_empty() {
-        lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-        return;
-    }
-    paths.sort();
     // format → (files ready, bytes read, bytes total, files read whole)
     let mut stats: BTreeMap<String, (usize, u64, u64, usize)> = BTreeMap::new();
     let mut preview_stats: BTreeMap<String, (usize, u64, u64, usize)> = BTreeMap::new();
-    for p in paths {
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        let file = std::fs::read(&p).unwrap();
+    corpus::each_file("raw", |name, p| {
+        let file = std::fs::read(p).unwrap();
         let format = probe(&file).map_or("?".to_string(), |f| format!("{f:?}"));
         let whole = describe(&file);
         let preview = embedded_preview(&file);
@@ -128,7 +109,7 @@ fn partial_reads_describe_raws_as_whole_files_do() {
             }
             (HeaderPlan::Need(_), _, _) => unreachable!(),
         }
-    }
+    });
     for (format, (ready, read, total, whole)) in stats {
         eprintln!("{format:>10}: {ready} described from {:.1} % of their bytes, {whole} read whole", read as f64 * 100.0 / total.max(1) as f64);
     }

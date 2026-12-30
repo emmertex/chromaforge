@@ -112,6 +112,7 @@ impl Client {
             secret_headers: Vec::new(),
             body: Body::Empty,
             cancel: None,
+            abort_unsent: None,
             progress: None,
             error: None,
             accept_gzip: true,
@@ -173,6 +174,7 @@ pub struct Request<'a> {
     secret_headers: Vec<String>,
     body: Body,
     cancel: Option<Arc<AtomicBool>>,
+    abort_unsent: Option<Arc<AtomicBool>>,
     progress: Option<Progress<'a>>,
     error: Option<NetError>,
     accept_gzip: bool,
@@ -253,6 +255,14 @@ impl<'a> Request<'a> {
         self
     }
 
+    /// Until the whole request is written, `flag` (in place of [`Request::cancel`]'s) breaks it off with
+    /// [`NetError::Cancelled`]; from then on it is not looked at, so the reply to a request that reached the server is
+    /// still read.
+    pub fn abort_unsent(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.abort_unsent = Some(flag);
+        self
+    }
+
     /// Report upload progress.
     pub fn progress(mut self, f: Progress<'a>) -> Self {
         self.progress = Some(f);
@@ -275,7 +285,7 @@ impl<'a> Request<'a> {
     /// [`not_delivered`]) whether sending a request that must not run twice again is safe.
     pub fn send_staged(self) -> Result<Response, (NetError, Stage)> {
         let at = |stage: Stage| move |e: NetError| (e, stage);
-        let Request { client, mut method, url, mut headers, secret_headers, mut body, cancel, mut progress, error, accept_gzip } = self;
+        let Request { client, mut method, url, mut headers, secret_headers, mut body, cancel, abort_unsent, mut progress, error, accept_gzip } = self;
         if let Some(e) = error {
             return Err((e, Stage::Connect));
         }
@@ -288,7 +298,7 @@ impl<'a> Request<'a> {
             let opts = ConnectOptions {
                 connect_timeout: client.config.connect_timeout,
                 stall: client.config.stall_timeout,
-                cancel: cancel.clone(),
+                cancel: abort_unsent.clone().or_else(|| cancel.clone()),
                 proxy: client.proxy.as_ref(),
                 tls: Some(client.tls.clone()),
             };
@@ -370,7 +380,10 @@ impl<'a> Request<'a> {
                 Err(e) if e == NetError::Cancelled => return Err((e, Stage::Send)),
                 Err(e) => return Err((w.get_mut().alert().unwrap_or(e), Stage::Send)),
             };
-            let conn = w.into_inner().map_err(|e| (NetError::Io(e.to_string()), Stage::Send))?;
+            let mut conn = w.into_inner().map_err(|e| (NetError::Io(e.to_string()), Stage::Send))?;
+            if abort_unsent.is_some() {
+                conn.set_cancel(cancel.clone());
+            }
             let mut r = BufReader::with_capacity(64 * 1024, conn);
             let head = http::read_head(&mut r).map_err(at(Stage::Receive))?;
 

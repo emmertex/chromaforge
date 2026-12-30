@@ -3,6 +3,7 @@
 //! and details; Rename, Group, Hide and Delete show on hover, without key frames. Rename edits in the
 //! row and Delete asks in the row. Same commands and ids as the list of the Classic layout.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -462,7 +463,7 @@ fn item_row(
             let r = r.on_hover_text(tr("Group"));
             egui::Popup::menu(&r).show(|ui| {
                 ui.set_min_width(200.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
                     for other in look_groups {
                         if ui.selectable_label(*other == g.name, other.as_str()).clicked() {
                             actions.push(("profile.setGroup", json!({"id": id, "group": other})));

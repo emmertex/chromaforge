@@ -83,6 +83,8 @@
 //! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
 //! | 32 | a lens correction the camera applies itself (Nikon Z) starts on for photos imported with it, which the record keeps | `EmbeddedLens.on_by_default` |
 //! | 33 | the journal of a streamed import (a catalog import that can stop and go on) | `Op::ImportChunk`, `Op::ImportUnchunk`, `Op::ImportStatus`, `Op::ImportDrop`, `Catalog.imports` (store tables `import_header`, `import_chunk`, `import_before`, `import_exceptions`; not in the JSON form) |
+//! | 34 | embedded-metadata sync baseline per photo, and what a file was before metadata was written into it (issue #2258) | `Op::SetEmbeddedStamp`, `Op::SetRewritten`, `Photo.embedded`, `Photo.rewritten` |
+//! | 35 | what a sidecar stamp records: the rule its fingerprint was made by, which properties the sidecar stated and in which file, and its time to the nanosecond | `XmpStamp.rule`, `XmpStamp.stated`, `XmpStamp.stated_in`, `SidecarStat.nanos` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -118,7 +120,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 35;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]

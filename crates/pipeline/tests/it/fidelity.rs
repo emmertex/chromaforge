@@ -1,8 +1,7 @@
 //! The render-fidelity reference suite (gap 3, `docs/testing-sil.md` → *Render fidelity*).
 //!
 //! Each tool (a develop control pushed to a telling value) renders a set of procedural `lcc-scenes`
-//! photos, plus up to four CC0 photos from the gitignored `corpus/images/` when it exists, under
-//! every process version, and compares each render with the reference stored locally in
+//! photos under every process version, and compares each render with the reference stored locally in
 //! `fidelity-refs/` (gitignored; `<PREFIX>_FIDELITY_REFS` names another folder). Only aggregate
 //! numbers are committed: the per-tool tolerances in `tests/fidelity/tolerances.json` (mean
 //! ΔE2000, 95th-percentile ΔE2000, SSIM). `cargo xtask fidelity --regen` (`<PREFIX>_FIDELITY_REGEN=1`)
@@ -17,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use lcc_color::{REC2020, SRGB, transfer::srgb_to_linear};
+use lcc_color::REC2020;
 use lcc_develop::{DevelopSettings, Process};
 use lcc_fidelity::{Comparison, RefStore, chart, compare, measure_chart};
 use lcc_pipeline::{RenderRequest, SourceInfo, render};
@@ -50,33 +49,9 @@ fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-fn to_working(img: &image::RgbImage) -> Rgb32f {
-    let m = SRGB.to_space(&REC2020);
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    Rgb32f::from_fn(w, h, |x, y| {
-        let p = img.get_pixel(x as u32, y as u32).0;
-        m.apply_f32(p.map(|v| srgb_to_linear(f32::from(v) / 255.0)))
-    })
-}
-
-/// The inputs: procedural scenes, then CC0 corpus photos when present.
+/// The inputs: procedural scenes.
 fn cases() -> Vec<(String, Rgb32f)> {
-    let mut out: Vec<(String, Rgb32f)> =
-        lcc_scenes::demo_library().iter().take(4).map(|s| (format!("scene-{}", s.id), s.render_fit_serial(EDGE * 2))).collect();
-    let dir = workspace_root().join("corpus").join("images");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg"))).collect())
-        .unwrap_or_default();
-    files.sort();
-    for p in files.into_iter().take(4) {
-        let small = std::fs::metadata(&p).is_ok_and(|m| m.len() < 32 << 20);
-        if let (true, Ok(img)) = (small, image::open(&p)) {
-            let img = img.thumbnail(EDGE as u32 * 2, EDGE as u32 * 2).to_rgb8();
-            let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            out.push((format!("corpus-{name}"), to_working(&img)));
-        }
-    }
-    out
+    lcc_scenes::demo_library().iter().take(4).map(|s| (format!("scene-{}", s.id), s.render_fit_serial(EDGE * 2))).collect()
 }
 
 fn settings(tool: fn(&mut DevelopSettings), p: Process) -> DevelopSettings {

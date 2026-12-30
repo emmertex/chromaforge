@@ -59,6 +59,7 @@ jobs:
           }
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: aarch64-pc-windows-msvc
       # The runner account can't write to Program Files: the .NET SDK and WiX go into the runner's own
       # tool cache.

@@ -482,8 +482,12 @@ impl Headless {
     /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
     /// queued input)?
     pub fn busy(&self) -> bool {
-        self.app.renderer.in_flight() > 0
-            || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+        self.app.renderer.in_flight() > 0 || self.busy_besides_renders()
+    }
+
+    /// [`Self::busy`] without the renderer's own jobs.
+    fn busy_besides_renders(&self) -> bool {
+        crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()
@@ -546,11 +550,23 @@ impl Headless {
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in
     /// a row, or `timeout` passes. Returns whether it settled.
     pub fn settle(&mut self, timeout: Duration) -> bool {
+        self.run_until_quiet(timeout, Self::busy)
+    }
+
+    /// [`Self::settle`] without waiting for work done ahead of need (the originals of the photos
+    /// around the open one, decoded for a later step), for a test that only reads the screen and
+    /// runs many app sessions.
+    #[cfg(test)]
+    pub(crate) fn settle_drawn(&mut self, timeout: Duration) -> bool {
+        self.run_until_quiet(timeout, |h| h.app.renderer.drawing_pending() || h.busy_besides_renders())
+    }
+
+    fn run_until_quiet(&mut self, timeout: Duration, busy: impl Fn(&Self) -> bool) -> bool {
         let t0 = Instant::now();
         let mut quiet = 0;
         loop {
             self.step();
-            if self.busy() {
+            if busy(self) {
                 quiet = 0;
                 std::thread::sleep(Duration::from_millis(1));
             } else {

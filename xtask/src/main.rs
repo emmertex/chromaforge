@@ -4,10 +4,12 @@ mod android;
 mod apk;
 mod assets;
 mod bench;
+mod big_tests;
 mod brand;
 mod ci_lock;
 mod ci_quick;
 mod ci_report;
+mod corpus;
 mod dist;
 mod docs;
 mod fuzz;
@@ -21,6 +23,7 @@ mod package_size;
 mod parity;
 mod process_versions;
 mod quarantine;
+mod ram_disk;
 mod rename;
 mod run_alone;
 mod sdk;
@@ -56,7 +59,7 @@ commands:
                   software-in-the-loop: drive the real app headless through user workflows and a seeded
                   monkey, checking invariants (docs/testing-sil.md)
   fidelity [--regen] [--baseline] [--refs DIR]
-                  render-fidelity suite: tools × processes × scenes/corpus against local references
+                  render-fidelity suite: tools × processes × scenes against local references
                   (default fidelity-refs/); --regen writes them from the current renderer; --baseline
                   rewrites the committed process-retune gate (tests/fidelity/process-baseline.json)
                   (docs/testing-sil.md)
@@ -157,8 +160,15 @@ commands:
                   clippy -D warnings on the packages changed since the merge base with origin/staging (or REF)
                   and their dependents (all when a workspace-wide file changed; none for a docs-only
                   change); the macOS / Windows PR jobs (docs/ci.md)
-  corpus [--download]
-                  show where test corpora live; --download fetches PngSuite, CC0 raw samples (raw.pixls.us) and public-domain / CC-BY video clips into corpus/ and checks their sha256
+  corpus [--download | --check]
+                  show where the test corpus lives; --download fetches the CC0 raw samples (raw.pixls.us), the
+                  public-domain / CC-BY video clips and the public-domain portraits into corpus/ (or
+                  <PREFIX>_CORPUS) and checks their sha256; --check compares the folders with the pinned
+                  list: missing, extra, another hash, unreadable (docs/ci.md)
+  corpus test [--scope full|fast]
+                  run the tests that read the corpus, and no others, on the files that are there; fast: only
+                  the files ci/corpus-tests.toml lists
+  corpus lint     no test reads the corpus in a way `corpus test` can't see; ci/corpus-tests.toml is valid
   upstream-review [--ref REF] | --done [REF]
                   (retired 2026-11-30: upstream is reference-only; kept for provenance) list the upstream
                   commits since the last review, grouped by area
@@ -221,7 +231,7 @@ fn main() -> ExitCode {
         Some("affected-tests") => cmd_affected_tests(&rest),
         Some("affected-clippy") => cmd_affected_clippy(&rest),
         Some("skips") => skip_gate::run(&root(), &rest),
-        Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("corpus") => corpus::run(&root(), &rest),
         Some("upstream-merge") => upstream::merge(&root(), &rest),
         Some("upstream-pr") => upstream::pr(&root(), &rest),
         Some("upstream-review") => upstream::review(&root(), &rest),
@@ -274,11 +284,7 @@ pub fn cargo() -> Command {
     // tests run. Scope these overridable defaults to CI, including parity/WASM
     // subprocesses, without changing ordinary developer builds or GPU coverage.
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
-        static JOBS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let jobs = JOBS.get_or_init(|| {
-            let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())).to_string()
-        });
+        let jobs = ci_memory_and_jobs().1.to_string();
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
         // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
         // nextest is capped at 4: at one thread per core, full CI runs timed out tests and the Linux
@@ -308,6 +314,17 @@ fn keep_demo_scenes(c: &mut Command) {
             c.env(key, dist::target_dir(&root()).join("tmp").join("demo-scenes"));
         }
     }
+}
+
+/// The memory free when CI starts, in MB (half of what is installed where free memory can't be read), and the build
+/// jobs and test threads it gets ([`ci_jobs`]). Measured once: the threads and what a big test claims of them
+/// ([`big_tests`]) come from the same figure.
+pub(crate) fn ci_memory_and_jobs() -> (Option<u64>, usize) {
+    static MEASURED: std::sync::OnceLock<(Option<u64>, usize)> = std::sync::OnceLock::new();
+    *MEASURED.get_or_init(|| {
+        let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
+        (ram_mb, ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())))
+    })
 }
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -499,6 +516,8 @@ fn test_selected(
     }
     // as many threads as cores, fewer on a machine short of memory; the tests that can't take that are listed
     let threads = ci_jobs(available_ram_mb(), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // detached when this returns; only made when a program that gains from it is among these
+    let ram_disk = ram_disk::for_tests(binaries.iter().any(|(name, ..)| ram_disk::wanted(name)), available_ram_mb());
     let mut failed = Vec::new();
     let mut flaky = Vec::new();
     for (name, manifest, exe, target) in &binaries {
@@ -507,6 +526,9 @@ fn test_selected(
             let mut c = Command::new(exe);
             c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
             keep_demo_scenes(&mut c);
+            if let Some(disk) = ram_disk.as_ref().filter(|_| ram_disk::wanted(name)) {
+                c.env("TMPDIR", disk.tmp());
+            }
             c
         };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -946,6 +968,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),
         ("process-versions", Box::new(|| process_versions::check(&root))),
+        ("corpus", Box::new(|| corpus::lint(&root))),
         (
             "clippy",
             Box::new(|| {
@@ -3960,14 +3983,21 @@ const PEOPLE_SAMPLES: &[PeopleSample] = &[
     },
 ];
 
-fn cmd_corpus(download: bool) -> Result<(), String> {
-    let corpus = root().join("corpus");
+/// Every pinned file of the corpus: its folder, name and sha256.
+pub(crate) fn pinned_corpus() -> Vec<(&'static str, &'static str, &'static str)> {
+    let raw = RAW_SAMPLES.iter().map(|(name, _, sha256)| ("raw", *name, *sha256));
+    let video = VIDEO_SAMPLES.iter().map(|(name, _, sha256, _)| ("video", *name, *sha256));
+    let people = PEOPLE_SAMPLES.iter().map(|p| ("people", p.name, p.sha256));
+    raw.chain(video).chain(people).collect()
+}
+
+/// Says what the corpus holds and where its files come from.
+pub(crate) fn describe_corpus(corpus: &Path) {
     println!(
-        "Test corpora live under {} (git-ignored, never committed).
-Tests that use a corpus skip cleanly when it is absent.
+        "The test corpus lives under {} (git-ignored, never committed).
+Tests that use it skip cleanly when it is absent (docs/ci.md, Corpus tests).
 
   corpus/raw/        raw.pixls.us samples (CC0) — lcc-raw decodes every file.
-  corpus/images/     CC0 / public-domain JPEG/PNG/TIFF/HEIC samples (optional)
   corpus/video/      public-domain / CC-BY test clips (see VIDEO_SAMPLES in xtask for provenance)
   corpus/people/     public-domain / CC0 portraits from Wikimedia Commons (PEOPLE_SAMPLES) for People masks
 ",
@@ -3976,9 +4006,10 @@ Tests that use a corpus skip cleanly when it is absent.
     for p in PEOPLE_SAMPLES {
         println!("  people/{}: {}, {} ({}; {}) — {}", p.name, p.title, p.author, p.licence, p.page, p.covers);
     }
-    if !download {
-        return Ok(());
-    }
+}
+
+/// Downloads the pinned files that are missing and checks every hash.
+pub(crate) fn download_corpus(corpus: &Path) -> Result<(), String> {
     let mut bad = Vec::new();
     let raw: Vec<_> = RAW_SAMPLES.iter().map(|(n, u, h)| (*n, *u, *h)).collect();
     fetch_pinned(&corpus.join("raw"), &raw, &mut bad)?;

@@ -99,12 +99,83 @@ fn the_mock_endpoint_must_be_local_and_follow_ups_must_stay_with_the_provider() 
     assert!(Endpoint::real(Provider::Fal).follow(Provider::Fal, "https://notfal.run.example/x").is_err());
 }
 
+/// Prices from each service's formula, at and one past each megapixel step.
+#[test]
+fn prices_follow_the_services_formulas() {
+    use Provider::{Bfl, Fal, Local, OpenAi};
+    let at = |p, intent, size, images| price_for(false, p, intent, size, size, images).unwrap();
+    let is = |got: Price, usd: f64, upper_bound: bool| {
+        assert!((got.usd - usd).abs() < 1e-9 && got.upper_bound == upper_bound, "{got:?}, want {usd} {upper_bound}");
+    };
+    let mib = 1_048_576;
+    // BFL: megapixels of 2^20 px, rounded up, input and output each
+    is(at(Bfl, Intent::Fill, (1024, 1024), 1), 0.045, false);
+    is(at(Bfl, Intent::Fill, (mib, 1), 1), 0.045, false);
+    is(at(Bfl, Intent::Fill, (mib + 1, 1), 1), 0.075, false);
+    is(at(Bfl, Intent::Edit, (1536, 1024), 1), 0.075, false);
+    is(at(Bfl, Intent::Fill, (2048, 2048), 1), 0.135, false);
+    is(at(Bfl, Intent::Fill, (2048, 2048), 4), 0.54, false);
+    is(at(Bfl, Intent::Erase, (1024, 1024), 1), 0.034, true);
+    is(at(Bfl, Intent::Erase, (2048, 2048), 1), 0.058, true);
+    // fal fill: megapixels of 10^6 px, rounded up per image
+    is(at(Fal, Intent::Fill, (1000, 1000), 1), 0.05, true);
+    is(at(Fal, Intent::Fill, (1_000_001, 1), 1), 0.10, true);
+    is(at(Fal, Intent::Fill, (2048, 2048), 2), 0.50, true);
+    // fal erase: per request, whatever the size
+    is(at(Fal, Intent::Erase, (2048, 2048), 3), 0.072, false);
+    // OpenAI: input tokens per request of up to four, output tokens per image, more for a square one
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 1), 0.054088, false);
+    is(at(OpenAi, Intent::Fill, (1024, 1536), 1), 0.054088, false);
+    is(at(OpenAi, Intent::Fill, (1024, 1024), 1), 0.065608, false);
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 4), 0.012928 + 4.0 * 0.04116, false);
+    is(at(OpenAi, Intent::Fill, (1536, 1024), 5), 2.0 * 0.012928 + 5.0 * 0.04116, false);
+    is(at(Local, Intent::Fill, (1024, 1024), 4), 0.0, false);
+    // a model of the user's own has no known price; the others are not OpenAI's
+    assert_eq!(price_for(true, OpenAi, Intent::Fill, (8, 8), (8, 8), 1), None);
+    assert!(price_for(true, Bfl, Intent::Fill, (8, 8), (8, 8), 1).is_some());
+    // nothing is free for being small or empty, and nothing overflows for being huge
+    is(at(Bfl, Intent::Fill, (0, 0), 1), 0.045, false);
+    assert!(at(Fal, Intent::Fill, (usize::MAX, usize::MAX), 1).usd.is_finite());
+    assert_eq!(PRICES_CHECKED.len(), 10);
+}
+
+/// The mock setting: unset or blank is the service; anything else must be a loopback address or nothing is sent.
+#[test]
+fn an_unusable_mock_setting_is_an_error_never_the_paid_service() {
+    let resolve = |v: Option<&str>| Endpoint::from_setting(Provider::OpenAi, "X_GENFILL_MOCK", v.map(std::ffi::OsStr::new));
+    for unset in [None, Some(""), Some("  ")] {
+        assert_eq!(resolve(unset), Ok(Endpoint::real(Provider::OpenAi)), "{unset:?}");
+    }
+    for mock in ["http://127.0.0.1:18510", " http://localhost:18510/ ", "http://[::1]:18510"] {
+        assert!(resolve(Some(mock)).is_ok_and(|e| e.is_mock()), "{mock}");
+    }
+    for bad in [
+        "127.0.0.1:18510",
+        "18510",
+        "yes",
+        "http://example.com",
+        "http://localhost.example.com",
+        "http://127.example.com",
+        "http://127.0.0.1.example.com",
+        "http://127.0.0.2",
+        "http://127.0.0.1@example.com",
+    ] {
+        let e = resolve(Some(bad)).expect_err(bad);
+        assert!(e.contains("GENFILL_MOCK"), "{bad}: {e}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(Endpoint::from_setting(Provider::Bfl, "X_GENFILL_MOCK", Some(std::ffi::OsStr::from_bytes(b"\xff"))).is_err());
+    }
+}
+
 #[test]
 fn provider_facts_are_complete() {
     for p in SERVICES {
         let i = p.info();
         assert_eq!(Provider::from_id(i.id), Some(p));
-        assert!(i.max_side >= 1024 && i.usd_per_image > 0.0 && i.policy.url.starts_with("https://") && i.key_url.starts_with("https://"));
+        assert!(i.max_side >= 1024 && i.policy.url.starts_with("https://") && i.key_url.starts_with("https://"));
         assert!(!i.policy.summary.is_empty());
     }
     // this computer: listed first, free, no key page, its policy page the model's
@@ -112,7 +183,7 @@ fn provider_facts_are_complete() {
     assert_eq!(ALL[0], Provider::Local);
     assert_eq!(Provider::from_id("local"), Some(Provider::Local));
     assert!(Provider::Local.is_local() && !SERVICES.iter().any(|p| p.is_local()));
-    assert!(l.usd_per_image == 0.0 && l.key_url.is_empty() && l.policy.url.starts_with("https://") && !l.policy.trains_by_default);
+    assert!(l.key_url.is_empty() && l.policy.url.starts_with("https://") && !l.policy.trains_by_default);
     assert_eq!(requests_for(Provider::OpenAi, 3, true), 1);
     assert_eq!(requests_for(Provider::Bfl, 3, true), 3);
     assert_eq!(openai_size(300, 100), "1536x1024");

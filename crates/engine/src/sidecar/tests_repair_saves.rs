@@ -142,6 +142,12 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     s.execute("photo.setMeta", &json!({"title": "Final title"})).unwrap();
                     assert!(queued(&s).is_empty());
                     assert!(!old.exists());
+                    if switch {
+                        // this library never read the packet: it is moved into place and left for the person to settle
+                        assert_eq!(std::fs::read(&destination).unwrap(), FOREIGN);
+                        assert!(s.catalog.photo(id).unwrap().xmp.is_some_and(|x| x.disagrees));
+                        assert!(s.execute("photo.saveMetadataToFile", &json!({})).unwrap()["failed"].as_array().unwrap().is_empty());
+                    }
                     let packet = std::fs::read_to_string(&destination).unwrap();
                     assert!(packet.contains("fixture:Marker=\"keep-me\""));
                     let parsed = parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
@@ -165,6 +171,42 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
             }
         }
     }
+}
+
+/// A repair that copies (a stem sidecar a sibling shares) gives the packet a new time. The library's own packet, repaired
+/// so, is still written automatically: no other app changed it.
+#[test]
+fn a_copying_repair_is_not_taken_for_another_apps_change() {
+    let root = crate::tests_xmp::temp_dir("repair-save-copied");
+    let a = root.join("a.CR3");
+    let b = root.join("Trip.CR3");
+    std::fs::write(&a, b"physical raw").unwrap();
+    std::fs::write(root.join("a.jpg"), b"physical stem sibling").unwrap();
+    let old = sidecar_path(&a.to_string_lossy(), SidecarNaming::Stem);
+    let new = sidecar_path(&b.to_string_lossy(), SidecarNaming::Stem);
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: a.to_string_lossy().into_owned() }, "a.CR3", "CR3", 4, 3, "");
+    photo.content_hash = Some("read".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = crate::Selection::single(id);
+    s.xmp.naming = SidecarNaming::Stem;
+    assert!(s.execute("photo.saveMetadataToFile", &json!({})).unwrap()["failed"].as_array().unwrap().is_empty());
+    let fs = PartialRename { sidecar: old.clone(), photo: b.clone() };
+    let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
+    assert!(s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).is_err());
+    assert_eq!(queued(&s).len(), 1);
+    assert!(!new.exists());
+
+    s.xmp.auto_write = true;
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert!(queued(&s).is_empty());
+    assert!(old.exists(), "the sibling keeps its copy: the repair was a copy");
+    let packet = std::fs::read_to_string(&new).unwrap();
+    assert_eq!(parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().rating, Some(4));
+    assert!(!s.catalog.photo(id).unwrap().xmp.is_some_and(|x| x.disagrees));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

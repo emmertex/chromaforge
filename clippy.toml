@@ -6,4 +6,7 @@ allow-indexing-slicing-in-tests = true
 disallowed-methods = [
     { path = "wgpu::Instance::new", reason = "use lcc_gpu::new_instance (lcc_engine::gpu::new_instance): one at a time, with the Vulkan loader kept loaded" },
     { path = "wgpu::util::DeviceExt::create_buffer_init", reason = "panics when the device is out of memory or lost (issue #1029): use lcc_gpu's upload::buffer_init" },
+    { path = "egui::ScrollArea::show", reason = "follow the keyboard focus: use widgets::FollowFocus's show_following" },
+    { path = "egui::ScrollArea::show_viewport", reason = "follow the keyboard focus: use widgets::FollowFocus's show_viewport_following" },
+    { path = "egui::ScrollArea::show_rows", reason = "follow the keyboard focus: use widgets::FollowFocus's show_rows_following" },
 ]

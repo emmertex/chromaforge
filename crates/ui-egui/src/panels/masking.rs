@@ -2,6 +2,7 @@
 
 use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
@@ -1387,7 +1388,7 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
         .keeps(crate::window_memory::Keeps::AcrossRestarts, "masks")
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());
-            egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show_following(ui, |ui| {
                 hovered = mask_rows(app, ui, id, d, popup_open_at_start, true);
             });
         });

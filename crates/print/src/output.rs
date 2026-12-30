@@ -245,7 +245,7 @@ pub fn to_pdf(
                     }
                 }
                 CellKind::Text(t) => {
-                    let s = lcc_layout::tokens::text_of(t, &infos, num, total);
+                    let s = lcc_layout::tokens::text_of(t, &infos, num, total, doc.text_codes);
                     if s.is_empty() || cell.rect.w <= 0.0 || cell.rect.h <= 0.0 {
                         continue;
                     }
@@ -413,7 +413,8 @@ pub fn to_jpeg_icc(
         if !progress(i, n) {
             return Err(PrintError::Cancelled);
         }
-        let opt = RenderOptions { dpi: settings.job.dpi, include_bleed: false, show_guides: false, page: i + 1, pages: n };
+        let opt =
+            RenderOptions { dpi: settings.job.dpi, include_bleed: false, show_guides: false, page: i + 1, pages: n, text_codes: doc.text_codes };
         let r = render_page(&doc.page, p, photos, text, &opt)?;
         source_ok(photos)?;
         out.warnings.extend(r.warnings.into_iter().map(|w| format!("page {}: {w}", i + 1)));

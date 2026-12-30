@@ -40,8 +40,9 @@ pub(crate) enum StartFrom<'a> {
     Library { live: &'a Photo, added_now: bool },
     /// A virtual copy the library doesn't have: a new record from its master's.
     Master { id: PhotoId, master: &'a Photo },
-    /// Another original with the same content is in the library: a new record from that photo's.
-    SameContent { id: PhotoId, twin: &'a Photo },
+    /// Another original with the same content is in the library, or was before the app wrote metadata into it: a new
+    /// record from that photo's. `file`: the content hash and the size of this original, when the import read it.
+    SameContent { id: PhotoId, twin: &'a Photo, file: Option<&'a (String, u64)> },
     /// Nothing but the catalog's own data: an original that is missing, or not read yet (issue #1303).
     Catalog { id: PhotoId },
 }
@@ -261,6 +262,7 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
             let mut p = master.clone();
             p.id = id;
             p.copy_of = Some(master.id);
+            p.embedded = None;
             if ctx.capture_one {
                 // nothing of the master's own edits comes along: the copy has the camera's defaults, and only its own
                 // variant's settings go on top
@@ -275,12 +277,24 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
             }
             p
         }
-        StartFrom::SameContent { id, twin } => {
+        StartFrom::SameContent { id, twin, file } => {
             // Catalogs can contain distinct originals with identical bytes and independent edits.
             let mut p = twin.clone();
             p.id = id;
             p.source = Source::File { path: src.path.clone() };
             p.file_name = file_name();
+            // (the twin's baseline is of its own file, and of its own values)
+            p.embedded = None;
+            // The twin's file has metadata the app wrote into it, and this one is what it was before: the record is of
+            // this file. Its content hash is still the one the twin's previews are kept under (the picture is the same).
+            if let Some((hash, size)) = file
+                && p.content_hash.as_deref().map(crate::sync::base_hash) != Some(hash.as_str())
+            {
+                let earlier = twin.earlier_content_hash().filter(|h| crate::sync::base_hash(h) == hash.as_str());
+                p.content_hash = Some(earlier.unwrap_or_else(|| hash.clone()));
+                p.file_size = *size;
+                p.rewritten = None;
+            }
             p
         }
         StartFrom::Catalog { id } => {

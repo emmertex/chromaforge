@@ -4391,11 +4391,8 @@ pub(crate) mod tests {
     fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
         use lcc_geom::{Orientation, Point};
         use lcc_pipeline::optics::Warp;
-        let root = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
-        for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"] {
-            let Ok(mut bytes) = std::fs::read(root.join("raw").join(name)) else { continue };
+        let files = ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"];
+        lcc_testkit::corpus::each_case("raw", &files, |name, mut bytes, _| {
             let off = lcc_raw::probe_info(&bytes).unwrap();
             assert!(embedded_lens(&off).is_none());
             let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
@@ -4427,26 +4424,23 @@ pub(crate) mod tests {
                     }
                 }
             }
-        }
+        });
+    }
+
+    /// Issue #256: a public DMC-GH1 raw shot with the camera's correction off carries no correction.
+    #[test]
+    fn corpus_rw2_shot_with_the_correction_off_carries_none() {
+        let Some(gh1) = lcc_testkit::corpus::bytes("raw", "rw2-panasonic-gh1.rw2") else { return };
+        assert_eq!(probe_bytes("gh1.rw2", &gh1).unwrap().embedded_lens, None, "correction off: nothing to apply");
+        assert_eq!(load_bytes(&gh1, 320).unwrap().1.lens, None);
     }
 
     /// Issue #256: public Panasonic / Leica raws (skipped without the corpus) are corrected for distortion the way the
     /// camera corrected its own JPEG (tag 0x0119): at the corners of the frame, the render with "Enable Profile
     /// Corrections" lines up with the embedded JPEG within 2 px at 640 px, while the uncorrected render of the wide
-    /// lenses is far off. A file shot with the camera's correction off (DMC-GH1) carries no correction.
+    /// lenses is far off.
     #[test]
     fn corpus_rw2_distortion_matches_the_camera_jpeg() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        let Ok(gh1) = std::fs::read(dir.join("rw2-panasonic-gh1.rw2")) else {
-            lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-            return;
-        };
-        assert_eq!(probe_bytes("gh1.rw2", &gh1).unwrap().embedded_lens, None, "correction off: nothing to apply");
-        assert_eq!(load_bytes(&gh1, 320).unwrap().1.lens, None);
-
         // (file, how far off (px) the uncorrected corners are at the least, if they match within ±R at all)
         let files = [
             ("rw2-panasonic-fz1000m2-4x3.rw2", 8), // 9.1 mm, ~13 % at the corners
@@ -4459,8 +4453,7 @@ pub(crate) mod tests {
         const EDGE: usize = 640;
         const P: usize = 64;
         const R: i64 = 12;
-        for (name, off_at_least) in files {
-            let bytes = std::fs::read(dir.join(name)).unwrap();
+        lcc_testkit::corpus::each_case("raw", &files, |name, bytes, &(_, off_at_least)| {
             let probed = probe_bytes(name, &bytes).unwrap();
             assert!(probed.embedded_lens.is_some_and(|l| l.warp.is_some()), "{name}: no distortion correction read");
             let (src, info) = load_bytes(&bytes, 2 * EDGE).unwrap();
@@ -4506,7 +4499,7 @@ pub(crate) mod tests {
                 }
             }
             assert!(measured >= 2, "{name}: only {measured} corners with detail");
-        }
+        });
     }
 
     /// A CR3-shaped file (not decodable yet) whose only content is a `PRVW` preview box.
@@ -4980,14 +4973,7 @@ pub(crate) mod tests {
     /// on one side of the tree and a magenta one on the other (Highlights -100 or the issue's edit show them).
     #[test]
     fn corpus_clipped_sky_beside_a_tree_has_no_coloured_halo() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        let Ok(bytes) = std::fs::read(dir.join("arw-sony-a7rm4-14bit-compressed.arw")) else {
-            lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-            return;
-        };
+        let Some(bytes) = lcc_testkit::corpus::bytes("raw", "arw-sony-a7rm4-14bit-compressed.arw") else { return };
         let (img, _) = load_bytes(&bytes, 1600).unwrap();
         let (w, h) = (img.width, img.height);
         let lum = |p: [f32; 3]| lcc_color::luminance_2020(p);

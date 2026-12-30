@@ -194,6 +194,20 @@ fn prores_export_honours_trim_and_grade() {
     check_export(ClipFormat::ProResMov, true);
 }
 
+/// An export folder on an SMB share (issue #1407) refuses the full flush: the clip is kept, not removed.
+#[test]
+fn a_clip_is_exported_where_the_full_flush_is_refused() {
+    let dir = scratch("smb");
+    let src = dir.join("in.mp4");
+    make_clip(&src, false);
+    let out = dir.join("out.mp4");
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+    export_clip(&src, (0.0, None), &|_: &mut RgbFrame| {}, &opts(out.clone(), ClipFormat::H264Mp4), &AtomicBool::new(false), &|_| {}).unwrap();
+    assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+    assert!(out.is_file());
+}
+
 #[test]
 fn max_side_downscales() {
     let dir = scratch("scale");

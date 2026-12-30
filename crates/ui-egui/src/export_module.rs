@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_engine::export::{DngCompression, ExportFormat};
 use serde_json::json;
@@ -139,6 +140,9 @@ impl Module for ExportModule {
         if drag.dragged() {
             col_w = (col_w - drag.drag_delta().x).clamp(COLUMN_MIN_W.min(max_w), max_w);
         }
+        if let Some((step, _)) = crate::widgets::resize_keys(ui, &drag, egui::Key::ArrowLeft) {
+            col_w = (col_w + step).clamp(COLUMN_MIN_W.min(max_w), max_w);
+        }
         ui.data_mut(|d| d.insert_persisted(width_id(), col_w));
 
         let preview_rect = Rect::from_min_max(area.min, pos2(area.right() - col_w, area.bottom()));
@@ -153,7 +157,7 @@ impl Module for ExportModule {
         let body = Rect::from_min_max(col_rect.min, pos2(col_rect.right(), col_rect.bottom() - FOOTER_H));
         let foot = Rect::from_min_max(pos2(col_rect.left(), body.bottom()), col_rect.max);
         let mut col = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(10.0, 8.0))).id_salt("export-module-settings"));
-        egui::ScrollArea::both().id_salt("export-module-scroll").auto_shrink([false, false]).show(&mut col, |ui| {
+        egui::ScrollArea::both().id_salt("export-module-scroll").auto_shrink([false, false]).show_following(&mut col, |ui| {
             let label_w = (ui.available_width() * 0.4).clamp(110.0, 180.0);
             crate::dialog_frame::form(ui, label_w, |ui| {
                 let f = crate::panels::dialogs::ExportForm {
