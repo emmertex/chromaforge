@@ -43,6 +43,20 @@
 - **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). When `lcc-engine` or `lcc-ui-egui` was among the tested crates, `parity` takes the command and control ids from its test binary instead of building the CLI. Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
 - **Deduplication & other triggers**: green full-gate Linux PR uploads `ci-tree-<tree>` (14d) so `main` push skips; `main` runs `cancel-in-progress`. Brand test (`cargo xtask brand test`) runs on `main`-targeted PRs; Windows ARM64 weekly/dispatch; Manual/Nix/Packaging on `main` push.
 
+## Rust version
+
+CI, the release builds and local builds use Rust **1.100.1**, pinned in `rust-toolchain.toml`: a new stable release changes nothing until a PR upgrades it. rustup fetches the version, `clippy`, `rustfmt` and the `wasm32-unknown-unknown` target on the first `cargo` run in a checkout. Any other target belongs to one version of Rust: after an upgrade, run `rustup target add` for it again inside the checkout (Android: [`android.md`](android.md)). `rust-version` in `Cargo.toml` is separate: the oldest Rust the code supports.
+
+To upgrade, change all of these in one PR and fix the new lints in it:
+
+1. `rust-toolchain.toml`: `channel`.
+2. Every `dtolnay/rust-toolchain` step in `.github/workflows/`: `toolchain:`. The step installs its extra targets for the version it names, so another one here leaves the pinned version without them.
+3. The jobs that install Rust with rustup's script: `package-size.yml`, and Linux, Flatpak and FreeBSD in `release.yml`.
+4. The container images: two `rust:…-bookworm` in `nightly.yml`, one in `print.yml`. Images come out some days after a release, so wait for the matching one: with an older image, rustup downloads the pinned version on every run.
+5. This section, and the images in the Nightly table below.
+
+`rg -n '1\.100\.1' rust-toolchain.toml .github docs/ci.md` lists them. `freebsd.yml` runs a workflow from another repository, which reads `rust-toolchain.toml`. Two builds don't read it: Nix (`flake.lock`) and the Flathub manifest (`packaging/linux/flatpak/`, the SDK's `rust-stable` extension).
+
 ## Caches & test execution
 
 - **sccache**: `~/.cache/sccache` (`C:\lcc-ci\sccache`), `RUSTC_WRAPPER=sccache`.
@@ -62,9 +76,9 @@
 | Job | Runner | Scope |
 |---|---|---|
 | Corpus + fonts | self-hosted Linux | `cargo xtask corpus --download`, craft-fonts, `photocraft-corpus` (`SHA256SUMS`), full `ci` + `skips check`, uploads `nightly-ci-report` |
-| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3), nextest profile `gpu-software`: one process per test, no retries, a test is killed after 6m, the first failure ends the run |
+| GPU lavapipe / WARP | `rust:1.100.1-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3), nextest profile `gpu-software`: one process per test, no retries, a test is killed after 6m, the first failure ends the run |
 | macOS / Windows full | mac0 / win0 | `cargo build --workspace` + `cargo xtask quarantine test` |
-| Web smoke | `rust:1.100.0-bookworm` | `packaging/web/smoke.sh` (`cargo xtask web --dev`, headless Chromium `?store=memory`) |
+| Web smoke | `rust:1.100.1-bookworm` | `packaging/web/smoke.sh` (`cargo xtask web --dev`, headless Chromium `?store=memory`) |
 | Package size | self-hosted Linux, `ubuntu:22.04` | `package-size.yml`: `packaging/linux/package.sh` (AppImage, deb, rpm, tar.gz) then `cargo xtask package-size` against `packaging/size-budget.toml`; own `lcc-nightly-*` volumes, no release, upload or secrets. Dispatch it alone to check a budget fix on its branch (`gh workflow run package-size.yml --ref <branch>`; one package build, a cold first run takes longer; needs the workflow on the default branch) |
 | Report | self-hosted Linux | Opens/updates or closes `"Nightly full run failing"` issue |
 
