@@ -148,9 +148,10 @@ fn string_end(json: &[u8], at: usize) -> Option<usize> {
 }
 
 /// Copies the value at `at` of compact JSON (as `serde_json` writes it) to `out`, leaving out every object member that
-/// says nothing (null, `false`, zero, an empty string or list, an object of such), so a field a later version adds at
-/// nothing leaves every fingerprint as it was. Returns the index past the value and whether it says nothing. `None`:
-/// not such JSON.
+/// says nothing (null, an empty string, an empty list), so a field a later version adds that way leaves every
+/// fingerprint as it was. `false`, zero and an object are kept: each can be a setting that differs from the default (a
+/// correction turned off, a position at `0, 0`), so a later field of that kind is left out of the JSON at its default
+/// (`skip_serializing_if`). Returns the index past the value and whether it says nothing. `None`: not such JSON.
 fn copy_canonical(json: &[u8], at: usize, depth: u32, out: &mut Vec<u8>) -> Option<(usize, bool)> {
     if depth > MAX_JSON_DEPTH {
         return None;
@@ -160,7 +161,8 @@ fn copy_canonical(json: &[u8], at: usize, depth: u32, out: &mut Vec<u8>) -> Opti
             let (object, close) = if open == b'{' { (true, b'}') } else { (false, b']') };
             out.push(open);
             let mut i = at.checked_add(1)?;
-            let mut nothing = true;
+            // (an object is never nothing: it being there says it is set)
+            let mut nothing = !object;
             loop {
                 match *json.get(i)? {
                     c if c == close => break,
@@ -200,7 +202,7 @@ fn copy_canonical(json: &[u8], at: usize, depth: u32, out: &mut Vec<u8>) -> Opti
             let len = rest.iter().position(|c| matches!(c, b',' | b'}' | b']')).unwrap_or(rest.len());
             let scalar = rest.get(..len)?;
             out.extend_from_slice(scalar);
-            Some((at.checked_add(len)?, matches!(scalar, b"null" | b"false" | b"0" | b"0.0" | b"-0.0")))
+            Some((at.checked_add(len)?, scalar == b"null"))
         }
     }
 }
@@ -267,6 +269,21 @@ impl Photo {
 mod tests {
     use super::*;
     use crate::{PhotoId, Source};
+
+    /// Zero, off and `0, 0` are settings, not the lack of one: a change to any of them is a change.
+    #[test]
+    fn a_setting_at_zero_or_off_is_a_change() {
+        let p = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00");
+        let mut off = p.clone();
+        std::sync::Arc::make_mut(&mut off.develop).sensor.pixel_fix = 0.0;
+        assert_ne!(off.xmp_fingerprint(), p.xmp_fingerprint(), "hot pixel removal turned off");
+        let mut none = p.clone();
+        std::sync::Arc::make_mut(&mut none.develop).optics.vignetting_calibration_amount = 0.0;
+        assert_ne!(none.xmp_fingerprint(), p.xmp_fingerprint(), "a correction taken to nothing");
+        let mut there = p.clone();
+        there.meta.gps = Some((0.0, 0.0));
+        assert_ne!(there.xmp_fingerprint(), p.xmp_fingerprint(), "a position at 0, 0");
+    }
 
     #[test]
     fn badge_follows_both_sides() {
@@ -424,8 +441,8 @@ mod tests {
     }
     const GOLDEN_BARE: u64 = 8949740005528431213;
     const GOLDEN_EDITED: u64 = 12100841911654070788;
-    const GOLDEN_1_BARE: u64 = 14373500685926182591;
-    const GOLDEN_1_EDITED: u64 = 15183868250813446509;
+    const GOLDEN_1_BARE: u64 = 5039366237617173619;
+    const GOLDEN_1_EDITED: u64 = 12209854726740107458;
 
     /// A stamp is compared by its own rule, and a member at nothing is the same as one not there.
     #[test]
@@ -442,7 +459,10 @@ mod tests {
         assert_eq!(p.xmp_status(Some(st)), XmpStatus::InSync);
         let form = |json: &str| String::from_utf8(canonical(json.as_bytes()).unwrap()).unwrap();
         let bare = form(r#"{"a":1,"s":"x}\",y","l":[0,null]}"#);
-        assert_eq!(form(r#"{"a":1,"b":null,"c":"","d":[],"e":{"f":false,"g":0.0},"s":"x}\",y","l":[0,null]}"#), bare);
+        assert_eq!(form(r#"{"a":1,"b":null,"c":"","d":[],"s":"x}\",y","l":[0,null]}"#), bare);
+        for said in [r#""f":false"#, r#""f":0"#, r#""f":0.0"#, r#""f":{}"#, r#""f":{"g":null}"#] {
+            assert_ne!(form(&format!(r#"{{"a":1,{said},"s":"x}}\",y","l":[0,null]}}"#)), bare, "{said}");
+        }
         assert_eq!(bare, r#"{"a":1,"s":"x}\",y","l":[0,null,],}"#);
         assert_ne!(form(r#"{"a":2,"s":"x}\",y","l":[0,null]}"#), bare);
         // cut off or nested past the bound: no form, never a panic

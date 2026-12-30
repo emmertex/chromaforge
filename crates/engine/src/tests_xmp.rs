@@ -2097,6 +2097,83 @@ fn a_first_automatic_write_leaves_a_sidecar_that_says_something_else() {
     assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
 }
 
+/// A sidecar that can't be understood has not been read, so nothing says it agrees: an automatic write leaves it,
+/// whether it appeared after the import or was there unread at import.
+#[test]
+fn a_sidecar_that_could_not_be_read_is_not_written_over_automatically() {
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("<x:xmpmeta/>".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let cut_off: Vec<u8> =
+        br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Desc"#.to_vec();
+    for (what, theirs) in [("utf16", utf16), ("cut-off", cut_off)] {
+        for before_import in [false, true] {
+            let case = format!("{what}, there at import: {before_import}");
+            let src = temp_dir(&format!("sidecar-unreadable-{what}-{before_import}"));
+            write_png(&src.join("a.png"), 8);
+            let sidecar = src.join("a.xmp");
+            if before_import {
+                std::fs::write(&sidecar, &theirs).unwrap();
+            }
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            if !before_import {
+                std::fs::write(&sidecar, &theirs).unwrap();
+            }
+            s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+            s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Mine"})).unwrap();
+            assert_eq!(std::fs::read(&sidecar).unwrap(), theirs, "{case}");
+            assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::Conflict, "{case}");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+}
+
+/// A photo that is away when it is edited says nothing about its sidecar: the sidecar is judged once it is back, not
+/// taken for one that appeared since.
+#[test]
+fn a_first_background_write_judges_the_sidecar_once_the_photo_is_back() {
+    let src = temp_dir("auto-background-away-sidecar");
+    let (card, gone) = (src.join("card"), src.join("gone"));
+    std::fs::create_dir_all(&card).unwrap();
+    write_png(&card.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [card.to_string_lossy()]})).unwrap();
+    // another app's sidecar with nothing the library would lose
+    other_apps_sidecar(&card.join("a.xmp"), "", None, &["sand"]);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    std::fs::rename(&card, &gone).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    s.flush_sidecar_writes();
+    std::fs::rename(&gone, &card).unwrap();
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r, json!({"written": 1, "waiting": 0}));
+    let written = std::fs::read_to_string(card.join("a.xmp")).unwrap();
+    assert!(written.contains("<xmp:Rating>3</xmp:Rating>") && written.contains("sand"), "{written}");
+    s.set_background_sidecar_writes(false);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A whole sidecar that states nothing the app reads has still been read: its photo is in step with it, so what
+/// another app adds later is seen as a change on disk.
+#[test]
+fn an_import_is_in_step_with_a_sidecar_that_says_nothing() {
+    let src = temp_dir("sidecar-says-nothing");
+    write_png(&src.join("a.png"), 9);
+    std::fs::write(
+        src.join("a.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/" xmpMM:DocumentID="xmp.did:1"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn a_first_automatic_write_over_a_sidecar_with_nothing_to_lose_is_made() {
     let src = temp_dir("sidecar-agrees");

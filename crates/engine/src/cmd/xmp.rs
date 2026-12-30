@@ -113,7 +113,10 @@ pub(crate) fn auto_read_sidecars(s: &mut Session, ids: Vec<PhotoId>) -> Result<A
         match s.xmp_status(id) {
             XmpStatus::ChangedOnDisk if !s.sidecar_complete(id) => skipped.push((id, SyncSkipWhy::Incomplete)),
             // an old file that took the sidecar's place: for the person to settle, as a change on both sides is
-            XmpStatus::ChangedOnDisk if s.sidecar_is_a_leftover(id) => conflicts.push(id),
+            XmpStatus::ChangedOnDisk if s.sidecar_is_a_leftover(id) => {
+                s.mark_xmp_conflict(id, &format!("photo {}'s sidecar", id.0));
+                conflicts.push(id);
+            }
             XmpStatus::ChangedOnDisk => changed.push(id),
             XmpStatus::Conflict => conflicts.push(id),
             other => skipped.extend(SyncSkipWhy::of(other).map(|why| (id, why))),

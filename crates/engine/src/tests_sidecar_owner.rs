@@ -303,6 +303,8 @@ fn an_old_sidecar_that_takes_the_stem_ones_place_is_not_read_automatically() {
         crate::sidecar_owner::forget_listings();
         s.execute("photo.autoReadMetadata", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(rating_of(&s, "IMG_1.JPG"), if read { 5 } else { 2 }, "{offset}");
+        // one held back is marked for the person to settle, as Synchronize says it is
+        assert_eq!(s.xmp_status(id) == lcc_catalog::XmpStatus::Conflict, !read, "{offset}");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

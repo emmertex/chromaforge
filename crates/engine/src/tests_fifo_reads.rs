@@ -51,6 +51,14 @@ fn a_fifo_in_place_of_a_photo_is_refused_not_waited_on() {
     assert!(lcc_testkit::within(20, move || crate::chart_profiling::scan_path(&p).is_none()).expect("scan_path"));
     let p = path.clone();
     assert!(lcc_testkit::within(20, move || crate::cmd::vignetting_calibration::measure(&p, "pipe.nef", None).is_err()).expect("measure"));
+    let p = path.clone();
+    assert!(
+        lcc_testkit::within(20, move || matches!(crate::dng_validate::check_file(&p), lcc_raw::dngdigest::DngCheck::Damaged(_))).expect("dng check")
+    );
+    let p = path.clone();
+    assert!(lcc_testkit::within(20, move || crate::cmd::missing::file_hash(&p).is_none()).expect("file_hash"));
+    let p = path.clone();
+    assert!(lcc_testkit::within(20, move || crate::export::read_source_file(&p, &|| Ok(())).is_err()).expect("export source"));
     let p = path;
     assert!(lcc_testkit::within(20, move || crate::eyes::load(&crate::eyes::EyeSource::File(p)).is_none()).expect("eyes::load"));
     assert!(Path::new(&fifo).exists(), "the FIFO is left as it was");

@@ -90,10 +90,10 @@ fn copies_original(path: &str, read_by_host: bool, dng: bool, location_checked: 
 /// [`SOURCE_READ_CHUNK`] pieces with `check` before each, so a cancelled export stops within a
 /// large file (a movie) rather than after it. Its buffer is reserved for the file's size
 /// fallibly ([`source_buffer`]): a file larger than memory allows is an error, not an abort.
-fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source_file(path: &str, check: &dyn Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let len = f.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    // a plain file only: a pipe would be waited on for ever
+    let (mut f, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).map_err(|e| format!("{path}: {e}"))?;
     let mut bytes = source_buffer(path, len)?;
     loop {
         check()?;

@@ -155,6 +155,34 @@ fn a_log_with_no_start_and_no_snapshot_is_refused_and_left_as_it_was() {
     assert!(!s.path().join(DB_FILE).exists() && !s.path().join(SNAPSHOT).exists(), "nothing was made");
     assert!(kept(s.path(), "before-v").is_empty(), "nothing copied");
     assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), line);
+    // an import reads no more of it than an open does
+    let e = crate::transfer::load_readonly(s.path()).expect_err("refused");
+    assert!(e.to_string().contains(DB_FILE), "{e}");
+    // a first line that doesn't read, or an empty one, says nothing about where the log starts: the next one does
+    for head in ["not a record", ""] {
+        let damaged = format!("{head}\n{line}");
+        std::fs::write(s.path().join(LOG), &damaged).unwrap();
+        let e = open(s.path()).err().expect("refused");
+        assert!(e.to_string().contains(DB_FILE), "{head:?}: {e}");
+        assert!(!s.path().join(DB_FILE).exists() && !s.path().join(SNAPSHOT).exists(), "{head:?}: nothing was made");
+        assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), damaged);
+    }
+}
+
+/// A log that does start at its first change is not refused: not when a failed append and its retry share the first
+/// line, and not when the first line is longer than is checked (the replay reads it).
+#[test]
+fn a_log_that_starts_at_its_start_is_not_taken_for_one_that_does_not() {
+    let mut c = Catalog::new();
+    let record = |c: &mut Catalog, seq: u64, i: u64| crate::journal::encode_record(seq, &Op::AddPhoto { photo: Box::new(photo(c, i)) });
+    let (one, two) = (record(&mut c, 1, 0), record(&mut c, 2, 1));
+    let torn = one.get(..one.len() / 2).unwrap();
+    let s = Scratch::new("keep-v3-retried");
+    std::fs::write(s.path().join(LOG), format!("{torn}{one}\n{two}\n")).unwrap();
+    assert_eq!(crate::transfer::load_readonly(s.path()).unwrap().photos().count(), 2);
+    let long = "x".repeat(crate::journal::MAX_CHECKED_LINE);
+    std::fs::write(s.path().join(LOG), format!("{long}\n{two}\n")).unwrap();
+    crate::library::refuse_log_without_its_start(s.path()).unwrap();
 }
 
 /// `library::prepare_upgrade` upgrades off-thread with monotonic byte-level progress.

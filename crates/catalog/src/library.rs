@@ -217,7 +217,7 @@ pub fn linked_into_backup(dir: &Path) -> Vec<String> {
     let options = CatalogSettings::load(dir).backup_options();
     // (a folder that can't be listed fails the backup itself, which says so)
     let Ok(names) = backup_names(dir, &options) else { return Vec::new() };
-    names
+    crate::upgrade_backup::with_entry_and_settings(dir, &names)
         .into_iter()
         .filter(|name| {
             let path = dir.join(name);
@@ -752,8 +752,9 @@ fn snapshot_header(snapshot: &Path) -> Option<std::result::Result<u32, serde_jso
 
 /// Refuse a folder whose log starts past its first change and has no snapshot before it. A v3 log starts at 1 until its
 /// first snapshot is written, so this is the log of a library whose [`DB_FILE`] and [`SNAPSHOT`] are gone: replayed
-/// alone it would be migrated into a nearly empty library. A first line that doesn't read is left to the replay.
-fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
+/// alone it would be migrated into a nearly empty library. The first record that reads says where the log starts: a
+/// line before it that is empty or damaged says nothing.
+pub(crate) fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
     use std::io::{BufRead, Read};
     if dir.join(SNAPSHOT).exists() {
         return Ok(());
@@ -761,15 +762,28 @@ fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
     let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? else {
         return Ok(());
     };
-    let mut first = Vec::new();
-    std::io::BufReader::new(log).take(crate::journal::MAX_CHECKED_LINE as u64).read_until(b'\n', &mut first).map_err(ioe)?;
-    let record = std::str::from_utf8(&first).ok().and_then(|line| crate::journal::decode_record(line.trim_end()));
-    match record {
-        Some((seq, _)) if seq > 1 => Err(CatalogError::Corrupt(format!(
+    let mut log = std::io::BufReader::new(log);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if log.by_ref().take(crate::journal::MAX_CHECKED_LINE as u64).read_until(b'\n', &mut line).map_err(ioe)? == 0 {
+            return Ok(());
+        }
+        // (a line longer than is checked says nothing here: the replay reads it)
+        if line.len() >= crate::journal::MAX_CHECKED_LINE && line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        // (a torn start of a failed append and its retry on one line read as the retry, as the replay reads them)
+        let Some((seq, _)) = crate::journal::decode_line_or_resync(line.strip_suffix(b"\n").unwrap_or(&line), 0) else {
+            continue;
+        };
+        if seq <= 1 {
+            return Ok(());
+        }
+        return Err(CatalogError::Corrupt(format!(
             "{LOG} starts at change {seq}, but neither {DB_FILE} nor {SNAPSHOT} is here to hold the ones before it; \
              put {DB_FILE} back, or restore the library from a backup"
-        ))),
-        _ => Ok(()),
+        )));
     }
 }
 
@@ -1932,6 +1946,11 @@ mod tests {
         // (one that leads nowhere is left out of the copy, and said to be by the backup itself)
         std::os::unix::fs::symlink(s.path().join("nothing"), dir.join("people.json")).unwrap();
         assert_eq!(linked_into_backup(&dir), ["presets.json"]);
+        // the settings file is copied too, though it is not one of the listed library files
+        std::fs::write(s.path().join("shared-settings.json"), b"{}").unwrap();
+        let _ = std::fs::remove_file(dir.join(SETTINGS_FILE));
+        std::os::unix::fs::symlink(s.path().join("shared-settings.json"), dir.join(SETTINGS_FILE)).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json", SETTINGS_FILE]);
     }
 
     /// A linked folder with nothing of the backup's behind it leaves nothing out.

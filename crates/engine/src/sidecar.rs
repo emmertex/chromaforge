@@ -471,6 +471,8 @@ pub struct SidecarData {
     pub file: u32,
     /// The packet held more properties than are read: one left out is not one removed.
     pub truncated: bool,
+    /// The packet's end is missing: what was read is only as far as it goes.
+    pub cut_off: bool,
     /// The parts of the `lc:settings` block that were dropped, by name (the closed form of `settings_error`):
     /// `lc:settings` when the whole block was refused, else `lc:settings.<key>` for each key of it that could not be read.
     pub settings_dropped: Vec<String>,
@@ -508,7 +510,7 @@ pub enum DevelopPatch {
 /// as-shot white for everything developed relative to it).
 pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Result<SidecarData, String> {
     let d = lcc_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
-    Ok(sidecar_from_xmp(&d, target))
+    Ok(SidecarData { cut_off: !packet_is_whole(xmp), ..sidecar_from_xmp(&d, target) })
 }
 
 /// [`parse_sidecar`] of a packet already parsed, for a caller that adjusts the packet first (a Lightroom catalog's
@@ -519,6 +521,8 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
     let mut out = SidecarData {
         plugin_fields: lcc_meta::plugin_fields(d),
         truncated: d.properties_truncated,
+        // (a caller that has the text says: [`parse_sidecar`])
+        cut_off: false,
         // read a few more than fit, so skipped malformed entries don't hide good ones after them
         plugin_filters: lcc_meta::plugin_filters(d, lcc_develop::MAX_PLUGIN_FILTERS.saturating_mul(4))
             .map(|e| crate::cmd::plugin_filters::stack_from_xmp(&e)),
@@ -1212,6 +1216,10 @@ fn write_would_replace(p: &Photo, sc: &SidecarData, now: &str) -> bool {
     if sc.plugin_fields.iter().any(|(plugin, key, text)| held(plugin, key).as_ref() != Some(text)) {
         return true;
     }
+    // a save by a photo with no capture time at all takes the file's out
+    if p.captured.is_none() && sc.captured.is_some() {
+        return true;
+    }
     // a save writes the library's capture time over the file's, whichever a read would keep
     if p.captured_stated().zip(sc.captured.as_deref()).is_some_and(|(ours, theirs)| !keeps_capture_time(ours, theirs)) {
         return true;
@@ -1349,7 +1357,7 @@ impl SidecarData {
             return false;
         }
         let mut bare = self.clone();
-        (bare.file, bare.truncated) = (0, false);
+        (bare.file, bare.truncated, bare.cut_off) = (0, false, false);
         bare.settings_error = None;
         bare.settings_dropped.clear();
         bare.warnings.retain(|w| w.code != crate::import::ImportWarningCode::SettingsUnreadable);
@@ -2497,7 +2505,17 @@ pub(crate) fn read_sidecar_text(path: &Path, max: u64) -> std::io::Result<String
 /// Whether `text` holds a whole XMP packet: its closing `rdf:RDF` or `x:xmpmeta` tag is there. The parser is lenient,
 /// so a file cut off in the middle would otherwise be read as far as it goes.
 pub(crate) fn packet_is_whole(text: &str) -> bool {
-    text.contains("</rdf:RDF>") || text.contains("</x:xmpmeta>")
+    text.contains("</rdf:RDF>") || text.contains("</x:xmpmeta>") || is_empty_packet(text)
+}
+
+/// Whether `text` is a packet of one self-closing `x:xmpmeta` or `rdf:RDF` element: it says nothing, and all of it is
+/// there.
+fn is_empty_packet(text: &str) -> bool {
+    ["<x:xmpmeta", "<rdf:RDF"].iter().any(|open| {
+        let Some((tag, rest)) = text.split_once(open).and_then(|(_, after)| after.split_once('>')) else { return false };
+        let rest = rest.trim();
+        tag.ends_with('/') && (rest.is_empty() || (rest.starts_with("<?") && rest.ends_with("?>")))
+    })
 }
 
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
@@ -3480,6 +3498,11 @@ impl Session {
                     && let Ok((mut preferred, mut candidates)) = self.sidecar_paths(id, &owners)
                 {
                     let original = PathBuf::from(file_path(p).unwrap_or_default());
+                    // (a photo that is away says nothing about its sidecar: it is judged once it is back)
+                    if !original.is_file() {
+                        self.unsaved_sidecars.insert(id);
+                        continue;
+                    }
                     leave_stem_to_its_owner(&original, &mut preferred, &mut candidates);
                     let path = sidecar_target(candidates, preferred, &original);
                     if !self.before_first_write(id, &path) {
@@ -3616,12 +3639,23 @@ impl Session {
         // has an identity, as the status queries take it)
         let file = stat_file(path).filter(|_| path.is_file());
         let Some(p) = self.catalog.photo(id).filter(|p| p.xmp.is_none() && p.copy_of.is_none()) else { return true };
-        let theirs = read_sidecar_text(path, SIDECAR_READ_MAX).ok().and_then(|text| {
-            let sc = parse_sidecar(&text, crate::crs::Target::for_photo(p)).ok()?;
-            Some(sc.for_photo(p, file_path(p).unwrap_or_default()).resolve_label(&self.catalog))
-        });
-        if theirs.is_some_and(|sc| write_would_replace(p, &sc, &(self.clock)())) {
-            log::warn!("auto-write XMP: {} says something else than the library and has not been read; it is left as it is", path.display());
+        // why the file is left: it can't be understood (so nothing says it agrees), or it says something else. One that
+        // is not there or not reachable is neither: the write finds out, and never replaces what it can't read.
+        let held = match read_sidecar_text(path, SIDECAR_READ_MAX) {
+            Ok(text) if text.trim().is_empty() => None,
+            Ok(text) if !packet_is_whole(&text) => Some("is cut off".to_string()),
+            Ok(text) => match parse_sidecar(&text, crate::crs::Target::for_photo(p)) {
+                Ok(sc) => {
+                    let sc = sc.for_photo(p, file_path(p).unwrap_or_default()).resolve_label(&self.catalog);
+                    write_would_replace(p, &sc, &(self.clock)()).then(|| "says something else than the library".to_string())
+                }
+                Err(why) => Some(format!("can't be read as XMP ({why})")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(format!("can't be read ({e})")),
+            Err(_) => None,
+        };
+        if let Some(why) = held {
+            log::warn!("auto-write XMP: {} {why} and has not been read; it is left as it is", path.display());
             let stamp = lcc_catalog::XmpStamp { disagrees: true, ..p.xmp_stamp_now(file) };
             self.apply_stamp_op(Op::SetXmpStamp { id, stamp: Some(stamp) });
             return false;
@@ -3637,7 +3671,7 @@ impl Session {
 
     /// An automatic write left photo `id`'s sidecar alone because another app changed it: the photo shows as a
     /// conflict (its stamp otherwise as it was), and the skip is logged. App bookkeeping, journaled but not an undo step.
-    fn mark_xmp_conflict(&mut self, id: PhotoId, sidecar: &str) {
+    pub(crate) fn mark_xmp_conflict(&mut self, id: PhotoId, sidecar: &str) {
         let Some(x) = self.catalog.photo(id).and_then(|p| p.xmp) else { return };
         log::warn!("auto-write XMP: {sidecar} was changed by another app and not read yet; it is left as it is");
         if x.disagrees {
@@ -4098,6 +4132,7 @@ mod tests {
             cleared: _,
             file: _,
             truncated: _,
+            cut_off: _,
         } = SidecarData::default();
         let diagnostics: [fn(&mut SidecarData); 3] = [
             |sc| sc.settings_error = Some("light: invalid type".into()),
@@ -6104,6 +6139,22 @@ mod comparison_tests {
         assert!(write_would_replace(&p, &newer, ""));
         let field = SidecarData { plugin_fields: vec![("com.example".into(), "client".into(), "Acme".into())], ..Default::default() };
         assert!(write_would_replace(&p, &field, ""));
+        // a save by a photo with no capture time takes the file's out
+        let dated = SidecarData { captured: Some("2020-05-01T10:00:00".into()), ..Default::default() };
+        p.captured = None;
+        assert!(write_would_replace(&p, &dated, ""));
+        assert!(!write_would_replace(&p, &SidecarData::default(), ""));
+    }
+
+    /// A packet is whole with its closing tag, or when it is one empty element; one cut off anywhere else is not.
+    #[test]
+    fn a_packet_is_whole_when_all_of_it_is_there() {
+        for whole in ["<x:xmpmeta></x:xmpmeta>", "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>", "<?xpacket begin?><rdf:RDF a=\"1\"/> <?xpacket end?>"] {
+            assert!(packet_is_whole(whole), "{whole}");
+        }
+        for cut in ["<x:xmpmeta", "<x:xmpmeta><rdf:RDF><rdf:Description a=\"1\"/>", "<x:xmpmeta><dc:title/>", "text", ""] {
+            assert!(!packet_is_whole(cut), "{cut}");
+        }
     }
 
     /// Nothing is cleared on the word of another file than the one the record was made from, or of a packet read only

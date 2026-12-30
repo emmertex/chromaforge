@@ -475,6 +475,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         cat.revision = 0;
         return Ok((cat, report));
     }
+    // (newest changes with nothing before them would read as an empty library with nothing left out)
+    library::refuse_log_without_its_start(&dir)?;
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
         if let Some(b) = read_other(&dir.join(f))? {

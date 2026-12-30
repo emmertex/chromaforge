@@ -608,6 +608,7 @@ fn an_import_is_refused_while_a_program_has_the_other_library_open() {
     assert!(!s.path().join(crate::lock::LOCK).exists(), "reading makes no lock file");
     let held = crate::lock::LibraryLock::acquire(s.path(), "test").unwrap();
     if !held.held() {
+        lcc_testkit::skip!(System, "this file system takes no lock");
         return;
     }
     let e = crate::transfer::load_readonly(s.path()).expect_err("open elsewhere");
