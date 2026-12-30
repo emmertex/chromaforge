@@ -124,7 +124,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         t,
         "Photo ▸ Edit In lists every editor here. The first two are built in; add as many as you like, and click a row to change what it hands over.",
     );
-    editor_row(app, ui, t, "default", "Default editor", |app, ui, t| {
+    editor_row(app, ui, t, "default", lcc_brand::msgid("Default editor"), |app, ui, t| {
         hint(ui, t, "the operating system's application for the file type: Edit in Default Editor renders the copy and hands it over");
         file_rows(ui, t, "defaultFile", &mut app.ui.settings.default_file);
     });
@@ -229,7 +229,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 fn editor_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label: &str, add: impl FnOnce(&mut LccApp, &mut egui::Ui, &Tokens)) {
     let open = page(|pg| pg.open.as_deref() == Some(key));
     row(ui, t, "", |ui| {
-        let text = RichText::new(format!("{} {label}", if open { "▾" } else { "▸" })).strong();
+        let text = RichText::new(format!("{} {}", if open { "▾" } else { "▸" }, crate::i18n::tr(label))).strong();
         let r = ui.add(egui::Button::new(text).frame(false));
         crate::widgets::register(ui.ctx(), format!("button:editorRow-{key}"), r.rect);
         if r.clicked() {

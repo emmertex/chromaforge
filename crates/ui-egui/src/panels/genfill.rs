@@ -151,8 +151,9 @@ fn earlier_fills(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 fn short_name(p: &Value) -> String {
-    let name = p["name"].as_str().unwrap_or_default();
-    name.split(" (").next().unwrap_or(name).to_string()
+    let name = crate::i18n::tr(p["name"].as_str().unwrap_or_default());
+    // (Chinese and Japanese open the aside with a full-width bracket)
+    name.split(['(', '（']).next().unwrap_or(name).trim_end().to_string()
 }
 
 fn current(app: &LccApp, configured: &[Value]) -> Option<Value> {
@@ -614,7 +615,7 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
     if p.field("policy").field("trainsByDefault") == true
         && let Some(c) = p.field("caveat").as_str().filter(|c| !c.is_empty())
     {
-        ui.label(RichText::new(c).size(11.0).color(t.caution));
+        ui.label(RichText::new(crate::i18n::tr(c)).size(11.0).color(t.caution));
     }
     ui.add_space(2.0);
     egui::CollapsingHeader::new(crate::i18n::tr("Details")).id_salt("genfill-consent-details").default_open(false).show(ui, |ui| {
@@ -623,9 +624,9 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
                 .size(11.0)
                 .color(t.text_label),
         );
-        ui.label(RichText::new(p.field("policy").field("summary").as_str().unwrap_or_default()).size(11.0).color(t.text_label));
+        ui.label(RichText::new(crate::i18n::tr(p.field("policy").field("summary").as_str().unwrap_or_default())).size(11.0).color(t.text_label));
         if let Some(pv) = p.field("policy").field("provenance").as_str().filter(|v| !v.is_empty()) {
-            ui.label(RichText::new(pv).size(11.0).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr(pv)).size(11.0).color(t.text_label));
         }
         ui.label(
             RichText::new(crate::i18n::tr(
@@ -637,7 +638,7 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
         if p.field("policy").field("trainsByDefault") != true
             && let Some(c) = p.field("caveat").as_str().filter(|c| !c.is_empty())
         {
-            ui.label(RichText::new(c).size(11.0).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr(c)).size(11.0).color(t.text_label));
         }
         let url = p.field("policy").field("url").as_str().unwrap_or_default().to_string();
         let r = ui.link(crate::i18n::tr_format!("Read {name}'s policy", name = name));
@@ -721,7 +722,7 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
         .to_string(),
     );
     if let Some(pv) = p.field("policy").field("provenance").as_str().filter(|v| !v.is_empty()) {
-        row(ui, "Marks added:", pv.to_string());
+        row(ui, "Marks added:", crate::i18n::tr(pv).to_string());
     }
 }
 
@@ -839,7 +840,7 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
         }
     });
     if p.field("policy").field("trainsByDefault") == true {
-        super::settings::hint(ui, t, p.field("policy").field("summary").as_str().unwrap_or_default());
+        super::settings::hint(ui, t, crate::i18n::tr(p.field("policy").field("summary").as_str().unwrap_or_default()));
     }
 }
 

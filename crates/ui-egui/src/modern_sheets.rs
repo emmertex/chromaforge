@@ -254,12 +254,9 @@ fn hand_off(app: &mut LccApp, files: &[String], then: Then) -> Result<(), String
     let share = then == Then::Share;
     let save = app.services.save_to_gallery.as_mut().ok_or("no gallery on this platform")?;
     let rx = save(files, share)?;
-    let label = if share { "Sharing" } else { "Saving to Pictures" };
-    let guard = app.session.activity.start(
-        "export",
-        crate::i18n::tr(label),
-        Cancel::MustFinish("the OS has the files (Pictures, the share sheet) and can't be stopped"),
-    );
+    let label = if share { lcc_brand::msgid("Sharing") } else { lcc_brand::msgid("Saving to Pictures") };
+    let guard =
+        app.session.activity.start("export", label, Cancel::MustFinish("the OS has the files (Pictures, the share sheet) and can't be stopped"));
     app.modern_sheets.gallery = Some(Gallery { rx, _guard: guard, share });
     Ok(())
 }

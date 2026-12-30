@@ -66,7 +66,7 @@ pub(crate) fn library_bar(app: &LccApp) -> Bar {
     LIBRARY_BAR
 }
 /// Develop's bar: Copy… / Paste.
-pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
+pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", lcc_brand::msgid("Copy…"), "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
 
 /// Lightroom Classic's bar under the left column: two buttons sharing its width.
 fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, buttons: Bar) {
@@ -301,7 +301,7 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
     for (id, icon, label, count, s) in [
         ("all", Icon::Photos, "All Photographs", Some(total), LibrarySource::All),
         ("quickCollection", Icon::Album, "Quick Collection", Some(quick), LibrarySource::QuickCollection),
-        ("previousImport", Icon::Clock, "Previous Import", None, LibrarySource::PreviousImport),
+        ("previousImport", Icon::Clock, lcc_brand::msgid("Previous Import"), None, LibrarySource::PreviousImport),
         ("recentlyAdded", Icon::Clock, "Recently Added", None, LibrarySource::RecentlyAdded),
         ("picks", Icon::FlagPick, "Picks", Some(picks), LibrarySource::Picks),
         ("memories", Icon::Clock, "On This Day", None, LibrarySource::Memories),

@@ -706,30 +706,36 @@ pub struct ExportPreset {
 /// The group a built-in preset sits in.
 pub fn builtin_group(name: &str) -> &'static str {
     match name {
-        "JPEG (Large)" | "Full Resolution Master" => "Full size",
-        "Original + Settings" | "DNG" => "Originals",
-        _ => "Web and social",
+        "JPEG (Large)" | "Full Resolution Master" => lcc_brand::msgid("Full size"),
+        "Original + Settings" | "DNG" => lcc_brand::msgid("Originals"),
+        _ => lcc_brand::msgid("Web and social"),
     }
 }
 
 /// The built-in groups, in the order shown.
-pub const BUILTIN_GROUPS: [&str; 3] = ["Full size", "Web and social", "Originals"];
+pub const BUILTIN_GROUPS: [&str; 3] = [lcc_brand::msgid("Full size"), lcc_brand::msgid("Web and social"), lcc_brand::msgid("Originals")];
 
 /// The built-in export presets (File → Export with Preset).
 pub fn builtin_presets() -> Vec<ExportPreset> {
     let p = |name: &str, params: serde_json::Value| ExportPreset { name: name.into(), params, ..Default::default() };
     vec![
-        p("JPEG (Small)", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb"})),
-        p("JPEG (Large)", serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
-        p("Original + Settings", serde_json::json!({"format": "original"})),
+        p(lcc_brand::msgid("JPEG (Small)"), serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb"})),
+        p(lcc_brand::msgid("JPEG (Large)"), serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
+        p(lcc_brand::msgid("Original + Settings"), serde_json::json!({"format": "original"})),
         p("DNG", serde_json::json!({"format": "dng"})),
-        p("Instagram Feed", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1080, "colorSpace": "srgb", "sharpen": "screen"})),
         p(
-            "Instagram Story / Reel",
+            lcc_brand::msgid("Instagram Feed"),
+            serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1080, "colorSpace": "srgb", "sharpen": "screen"}),
+        ),
+        p(
+            lcc_brand::msgid("Instagram Story / Reel"),
             serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1920, "colorSpace": "srgb", "sharpen": "screen"}),
         ),
-        p("Web / Portfolio", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb", "metadata": "copyright"})),
-        p("Full Resolution Master", serde_json::json!({"format": "jpeg", "quality": 95, "longEdge": 0, "colorSpace": "displayP3"})),
+        p(
+            lcc_brand::msgid("Web / Portfolio"),
+            serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb", "metadata": "copyright"}),
+        ),
+        p(lcc_brand::msgid("Full Resolution Master"), serde_json::json!({"format": "jpeg", "quality": 95, "longEdge": 0, "colorSpace": "displayP3"})),
     ]
 }
 

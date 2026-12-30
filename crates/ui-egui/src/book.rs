@@ -1472,7 +1472,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = match app.ui.book.book.settings.kind {
                     lcc_book::BookKind::Pdf => "Export Book to PDF…",
-                    lcc_book::BookKind::Jpeg => "Export Book to JPEG…",
+                    lcc_book::BookKind::Jpeg => lcc_brand::msgid("Export Book to JPEG…"),
                 };
                 let resp = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), "book:export", resp.rect);
@@ -1988,7 +1988,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp) {
             match c {
                 lcc_book::CoverType::Hardcover => "Hardcover",
                 lcc_book::CoverType::Softcover => "Softcover",
-                lcc_book::CoverType::None => "No Cover",
+                lcc_book::CoverType::None => lcc_brand::msgid("No Cover"),
             }
             .into()
         })
@@ -2104,9 +2104,9 @@ fn guides_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     for (key, label, v) in [
         ("show", "Show Guides", g.show),
         ("bleed", "Page Bleed", g.bleed),
-        ("textSafe", "Text Safe Area", g.text_safe),
-        ("photoCells", "Photo Cells", g.photo_cells),
-        ("fillerText", "Filler Text", g.filler_text),
+        ("textSafe", lcc_brand::msgid("Text Safe Area"), g.text_safe),
+        ("photoCells", lcc_brand::msgid("Photo Cells"), g.photo_cells),
+        ("fillerText", lcc_brand::msgid("Filler Text"), g.filler_text),
     ] {
         let mut on = v;
         if ui.checkbox(&mut on, crate::i18n::tr(label)).changed() {

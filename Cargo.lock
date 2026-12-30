@@ -4678,6 +4678,7 @@ name = "lcc-book"
 version = "26.52.1"
 dependencies = [
  "hayro",
+ "lcc-brand",
  "lcc-codecs",
  "lcc-color",
  "lcc-fuzzkit",

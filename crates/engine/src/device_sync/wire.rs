@@ -322,7 +322,8 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
         return Ok(0);
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let task = hub.activity.start("sync", &format!("Syncing photos with {}", peer.name), Cancel::Flag(cancel.clone()));
+    let task = hub.activity.start("sync", "Syncing photos with {peer}", Cancel::Flag(cancel.clone()));
+    task.name("peer", &peer.name);
     let mut total = wants.len();
     task.progress(0, total as u64);
     let (mut done, mut asked) = (0usize, 0usize);

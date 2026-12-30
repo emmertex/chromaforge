@@ -550,7 +550,7 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         custom_aspect(app, ui);
         ui.separator();
     }
-    if text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing).clicked() {
+    if text_button(ui, "cropAspectEdit", if editing { "Done" } else { lcc_brand::msgid("Edit List") }, editing).clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, !editing));
     }
 }

@@ -16,7 +16,7 @@ pub const PRESETS: [(&str, &str); 7] = [
     ("iptc", "IPTC"),
     ("iptcExtension", "IPTC Extension"),
     ("location", "Location"),
-    ("largeCaption", "Large Caption"),
+    ("largeCaption", lcc_brand::msgid("Large Caption")),
     ("minimal", "Minimal"),
 ];
 
@@ -34,7 +34,12 @@ pub(crate) fn show_dense(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 /// What `<mixed>` reads as.
-pub const MIXED: &str = "< mixed >";
+pub const MIXED: &str = lcc_brand::msgid("< mixed >");
+
+/// [`MIXED`] as it is painted.
+pub(crate) fn mixed_text() -> &'static str {
+    crate::i18n::tr(MIXED)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
@@ -337,10 +342,11 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "{} {} · {} {MIXED}",
+                    "{} {} · {} {}",
                     photos.len(),
                     crate::i18n::tr("selected photos"),
-                    crate::i18n::tr("differing values show")
+                    crate::i18n::tr("differing values show"),
+                    mixed_text()
                 ))
                 .size(11.5)
                 .color(t.text_dim),
@@ -499,7 +505,7 @@ fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
         let (r, _) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.5), t.text_dim);
         let (text, color) = match v {
-            None => (MIXED.to_string(), t.text_dim),
+            None => (mixed_text().to_string(), t.text_dim),
             Some("") => (String::new(), t.text_dim),
             Some(v) => (v.to_string(), t.text_label),
         };
@@ -524,7 +530,7 @@ pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Phot
     } else {
         crate::text_field::TextField::singleline(&widget, &mut text)
     };
-    let field = if shared.is_none() { field.hint(MIXED) } else { field };
+    let field = if shared.is_none() { field.hint(mixed_text()) } else { field };
     let r = field.width(f32::INFINITY).show(ui);
     crate::access::label(&r.response, label);
     let targets_id = id.with("targets");
@@ -550,7 +556,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     small(ui, "Copyright Status");
     let current = photos.first().map(|p| p.meta.copyright_status).unwrap_or_default();
     let mixed = common(photos, "copyrightStatus").is_none();
-    let text = if mixed { MIXED.to_string() } else { crate::i18n::tr(current.label()).to_string() };
+    let text = if mixed { mixed_text().to_string() } else { crate::i18n::tr(current.label()).to_string() };
     let r = egui::ComboBox::from_id_salt("info-copyright-status").selected_text(text).show_ui(ui, |ui| {
         for st in lcc_catalog::CopyrightStatus::ALL {
             if ui.pick_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
@@ -565,7 +571,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
 fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     let t = Tokens::get(ui.ctx());
     small(ui, "File Name");
-    let name = common(photos, "fileName").unwrap_or_else(|| MIXED.into());
+    let name = common(photos, "fileName").unwrap_or_else(|| mixed_text().into());
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if crate::widgets::icon_button(ui, "infoRename", Icon::Pencil, vec2(20.0, 20.0), false, true, "Rename…").clicked() {
             let _ = app.run("dialog.rename", json!({}));
@@ -606,7 +612,7 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
 fn folder(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     let t = Tokens::get(ui.ctx());
     small(ui, "Folder");
-    let path = common(photos, "folder").unwrap_or_else(|| MIXED.into());
+    let path = common(photos, "folder").unwrap_or_else(|| mixed_text().into());
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(egui::RichText::new(path).size(12.0).color(t.text_label)).truncate());
         if crate::menus::ui_enabled(app, "app.showInFinder") {
@@ -625,7 +631,7 @@ fn captured(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     let t = Tokens::get(ui.ctx());
     small(ui, "Capture Time");
     let cap = match common(photos, "captured") {
-        None => MIXED.to_string(),
+        None => mixed_text().to_string(),
         Some(c) if c.is_empty() => String::new(),
         Some(c) => crate::i18n::display_time(&c),
     };
@@ -647,7 +653,7 @@ pub(crate) fn gps(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], id
     let gid = egui::Id::new("info-gps");
     small(ui, "GPS");
     let mut text: String = ui.data(|d| d.get_temp(gid)).unwrap_or_else(|| gps.clone());
-    let hint = if shared.is_none() { MIXED } else { crate::i18n::tr("latitude, longitude") };
+    let hint = if shared.is_none() { mixed_text() } else { crate::i18n::tr("latitude, longitude") };
     let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(hint).desired_width(f32::INFINITY));
     register(ui.ctx(), "field:gps", r.rect);
     crate::access::label(&r, "GPS");
@@ -706,7 +712,7 @@ pub(crate) fn rating(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>])
             let _ = app.run("photo.rate", params);
         }
         if shared.is_none() {
-            ui.label(egui::RichText::new(MIXED).size(11.5).color(t.text_dim));
+            ui.label(egui::RichText::new(mixed_text()).size(11.5).color(t.text_dim));
         }
     });
     ui.add_space(6.0);
@@ -741,7 +747,7 @@ pub(crate) fn label(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
                 ui.label(egui::RichText::new(app.session.catalog.label_name(l)).color(t.text_label));
             }
             (None, None) => {
-                ui.label(egui::RichText::new(MIXED).size(11.5).color(t.text_dim));
+                ui.label(egui::RichText::new(mixed_text()).size(11.5).color(t.text_dim));
             }
             _ => {}
         }

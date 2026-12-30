@@ -279,7 +279,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Panels"),
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
-    ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
+    ("tool.radial", lcc_brand::msgid("Radial Gradient"), Some("R"), "Window>Tools"),
     // {new?: bool, toggle?: bool}: arms the Path (points and curves) or Lasso (a freehand outline) for a new mask (#1613)
     ("tool.path", "Path Mask", None, "Window>Tools"),
     ("tool.lasso", "Lasso Mask", None, "Window>Tools"),
@@ -3294,7 +3294,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let Some(folder) = folder else { return Some(Ok(Value::Null)) };
             // the search (checking every photo's file, walking the folder) runs on a worker thread;
             // the relinking happens back here, as one undo step
-            const LABEL: &str = "Find Missing Photos";
+            const LABEL: &str = lcc_brand::msgid("Find Missing Photos");
             if app.tasks.is_running(LABEL) {
                 return Some(Err("Find Missing Photos is already searching".into()));
             }
@@ -3371,7 +3371,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "library.validateDng" => {
             // Library ▸ Validate DNG Files: the selection's DNGs have their raw-image digest recomputed on a worker
             // thread (cancel from the activity row); the answer is a dialog listing the damaged and unverifiable files
-            const LABEL: &str = "Validate DNG Files";
+            const LABEL: &str = lcc_brand::msgid("Validate DNG Files");
             let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
             if app.tasks.is_running(LABEL) {
                 return Some(Err("Validate DNG Files is already running".into()));

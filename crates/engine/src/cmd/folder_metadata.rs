@@ -165,8 +165,8 @@ impl FolderMetadataJob {
             Direction::Read => Naming::Read(s.sidecar_namings(&ids)),
         };
         let (kind, label) = match direction {
-            Direction::Save => ("saveMetadata", "Saving metadata to files"),
-            Direction::Read => ("readMetadata", "Reading metadata from files"),
+            Direction::Save => ("saveMetadata", lcc_brand::msgid("Saving metadata to files")),
+            Direction::Read => ("readMetadata", lcc_brand::msgid("Reading metadata from files")),
         };
         let task = s.activity.start(kind, label, Cancel::Yes);
         task.progress(0, items.len() as u64);

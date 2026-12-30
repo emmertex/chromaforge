@@ -759,7 +759,7 @@ fn import_menu(app: &mut LccApp, ui: &egui::Ui, right_top: Pos2) {
     let mut items: Vec<(&str, &str, &str)> =
         vec![("modern:import:photos", "Import Photos…", "file.addPhotos"), ("modern:import:folder", "Import Folder…", "file.addFolder")];
     if app.services.camera_roll.is_some() {
-        items.push(("modern:import:cameraRoll", "Camera Roll", "file.addCameraRoll"));
+        items.push(("modern:import:cameraRoll", lcc_brand::msgid("Camera Roll"), "file.addCameraRoll"));
     }
     if crate::import_tab::enabled(app) {
         items.push(("modern:import:tab", "Browse Tab", "view.importTab"));

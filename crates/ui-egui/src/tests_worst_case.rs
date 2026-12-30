@@ -37,7 +37,7 @@ const MORE_KEYS: [&str; 13] = [
 
 /// A window under test: a `Dialog` by its kind, or one the surveys open.
 #[derive(Clone)]
-enum Opens {
+pub(crate) enum Opens {
     Dialog(Box<Dialog>),
     Step(fn(&mut Headless)),
 }
@@ -54,8 +54,8 @@ fn windows(dense: bool) -> Vec<(String, Opens)> {
 
 /// A text the last frame painted in a window, where, and what of it may show.
 #[derive(Clone, PartialEq, Debug)]
-struct Painted {
-    text: String,
+pub(crate) struct Painted {
+    pub(crate) text: String,
     rect: Rect,
     clip: Rect,
     /// Its lines (one that starts beside a key is indented).
@@ -122,7 +122,7 @@ fn painted(h: &Headless) -> Vec<Painted> {
 }
 
 /// Opens `window` in an app of `size`, and the texts in it.
-fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &str, window: &Opens) -> (Headless, Vec<Painted>) {
+pub(crate) fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &str, window: &Opens) -> (Headless, Vec<Painted>) {
     crate::i18n::set_language(language);
     // (the key that opens the custom metadata window is scrolled out of the smallest window)
     let opens_at = if name == "the custom metadata window" { [size[0], size[1].max(1400.0)] } else { size };
@@ -283,11 +283,11 @@ fn whole_texts(h: &Headless) -> Vec<String> {
 }
 
 /// A window with a report of what is wrong with it.
-type Check = fn(&str, &Opens, bool, &mut Vec<String>);
+pub(crate) type Check = fn(&str, &Opens, bool, &mut Vec<String>);
 
 /// `check` for every window in both layouts, a few at a time and one test at a time: the tests beside these wait for
 /// workers of their own.
-fn every_window(check: Check) -> Vec<String> {
+pub(crate) fn every_window(check: Check) -> Vec<String> {
     use std::sync::{Mutex, PoisonError};
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);

@@ -109,7 +109,7 @@ pub const LOCAL: &[ControlSpec] = &[
     spec("saturation", "Saturation", -100.0, 100.0, 1.0, 0, Track::Gradient { from: "#7a7a7a", to: "#e04a3a" }),
     spec("sharpness", "Sharpness", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("noise", "Noise", -100.0, 100.0, 1.0, 0, Track::Centered),
-    spec("moire", "Moiré", -100.0, 100.0, 1.0, 0, Track::Centered),
+    spec("moire", lcc_brand::msgid("Moiré"), -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("defringe", "Defringe", -100.0, 100.0, 1.0, 0, Track::Centered),
 ];
 
@@ -168,7 +168,7 @@ impl GradeZone {
             GradeZone::Shadows => "Shadows",
             GradeZone::Midtones => "Midtones",
             GradeZone::Highlights => "Highlights",
-            GradeZone::Global => "Global",
+            GradeZone::Global => lcc_brand::msgid("Global"),
         }
     }
 

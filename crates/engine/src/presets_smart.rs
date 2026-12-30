@@ -9,7 +9,7 @@
 use lcc_develop::Preset;
 use serde_json::{Value, json};
 
-pub const GROUP: &str = "Smart Masks";
+pub const GROUP: &str = lcc_brand::msgid("Smart Masks");
 
 fn p(id: &str, name: &str, masks: Value) -> Preset {
     Preset {
@@ -46,7 +46,7 @@ fn suit_blues() -> Value {
 }
 
 /// The group the adaptive presets are listed under.
-pub const ADAPTIVE_GROUP: &str = "Smart Masks: Adaptive";
+pub const ADAPTIVE_GROUP: &str = lcc_brand::msgid("Smart Masks: Adaptive");
 
 /// An adaptive preset: a global look (`settings`) plus mask recipes computed on each photo.
 fn adaptive_preset(id: &str, name: &str, mut settings: Value, masks: Value) -> Preset {

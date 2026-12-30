@@ -91,6 +91,7 @@
   "Already in “{}”": "Уже в «{}»",
   "Alternatives to {name}": "Альтернативы для {name}",
   "An earlier template file was left out: {problem}": "Файл прежнего шаблона пропущен: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Настройки приложения, сочетания клавиш и загрузки. Задайте {variable}, чтобы хранить их в другом месте.",
   "Applied culling badges: {n}": "Применено значков отбора: {n}",
   "Applied {name}": "Применено: {name}",
   "Apply to {n} Selected": "Применить к выбранным ({n})",

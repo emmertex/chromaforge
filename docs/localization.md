@@ -30,6 +30,9 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 
 ## Lookup, contexts, formats, and placeholders
 
+- **Every language, best effort:** new on-screen text gets an entry in every catalog in the same change. A machine translation is enough; native speakers improve it later, and no one waits for their review.
+- **Text looked up later:** a string kept in a table, a `match` arm or a preset and passed to `tr` elsewhere is marked where it is written, `lcc_brand::msgid("…")`, so that the source scan asks for its translations. It returns the text unchanged.
+- **Background tasks:** an activity label or detail line that carries a value is a template with a catalog entry (`"Editing in {who}…"`, filled with `TaskGuard::name`), not a finished `format!` string. Agents get the English; the frontend translates the template.
 - **Presentation-only:** `tr("Exposure")` / `tr_format!` fall back to English when missing. Command IDs, filenames, and user-entered metadata are never translated.
 - **Contextual keys** (`"<context>|<English>"`, lowercase context, registered in `CONTEXTUAL` in `crates/ui-egui/src/i18n.rs`): override plain translation only in languages that need disambiguation (e.g. `ja`: `"smart album value|Yes": "あり"`; `sv`: `"focus|Tracking": "Spårning"`). Missing contextual entries do not fail coverage/gaps; mismatches between `CONTEXTUAL`, catalogs, and source literals fail `contextual_entries_name_a_lookup_in_the_code` or `every_contextual_lookup_is_asked_for_in_the_code`.
 
@@ -78,6 +81,7 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 |---|---|
 | Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. the release notes' bullets; their section names count) | `i18n::tests::no_language_has_translation_gaps` |
 | Untranslated literal in `tr`, `tr_format!`, `crate::button::Button`, `.tip(`, `section_header`/`hint`/`row`, or `trf!` | `tests_i18n_coverage::ui_text_is_in_every_catalog` |
+| English painted on any window or toured screen in Georgian, unless the test's list allows it with a reason | `tests_i18n_english::no_window_or_screen_shows_english_in_another_script` |
 | Toured screens painting English where translation exists (missed `tr` on runtime/table strings) | `tests_i18n_sweep` |
 | `tr_format!` written with escapes or `r"…"` | `tests_i18n_coverage::format_messages_are_spelled_as_their_macro_arms` |
 | Catalog contextual key absent from `CONTEXTUAL` | `tests_i18n_coverage::contextual_entries_name_a_lookup_in_the_code` |
@@ -85,7 +89,7 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 | Invalid JSON, duplicate key, or mismatched placeholders | `i18n::tests::catalogs_load`, `…::catalogs_agree_on_placeholders` |
 | Unsorted or malformatted catalog, or a second catalog folder | `cargo xtask i18n --check` |
 
-- `crates/ui-egui/src/i18n_scan.rs` inspects direct string literals; runtime/table strings are caught by `tests_i18n_sweep`. `translation_gaps_report` always passes and prints untranslated What's New lines (only allowed gap).
+- `crates/ui-egui/src/i18n_scan.rs` inspects direct string literals, texts marked with `msgid`, and activity labels and detail lines, in every crate; runtime/table strings are caught by `tests_i18n_sweep`. `translation_gaps_report` always passes and prints untranslated What's New lines (only allowed gap).
 - Preview headless or via control channel (`--control 7980`):
   ```sh
   CHROMAFORGE_LANGUAGE=zh-hans chromaforge-cli snapshot --demo --script tour.jsonl -o out.png --size 1600x1000

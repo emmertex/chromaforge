@@ -91,6 +91,7 @@
   "Already in “{}”": "Jo kohteessa ”{}”",
   "Alternatives to {name}": "Vaihtoehdot kohteelle {name}",
   "An earlier template file was left out: {problem}": "Aiempi mallipohjatiedosto jätettiin pois: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Sovelluksen asetukset, pikanäppäimet ja lataukset. Säilytä ne muualla asettamalla {variable}.",
   "Applied culling badges: {n}": "Karsintamerkkejä käytetty: {n}",
   "Applied {name}": "{name} käytetty",
   "Apply to {n} Selected": "Käytä valittuihin ({n})",

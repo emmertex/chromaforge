@@ -8,6 +8,12 @@ use std::sync::Mutex;
 
 include!(concat!(env!("OUT_DIR"), "/brand.rs"));
 
+/// Marks a text that is kept here and translated where it is painted (a table, a `match` arm, a name another crate
+/// hands the UI), so that the UI's source scan asks every catalog for it. It returns `text` as it is.
+pub const fn msgid(text: &'static str) -> &'static str {
+    text
+}
+
 pub fn env_var(name: &str) -> String {
     format!("{ENV_PREFIX}_{name}")
 }

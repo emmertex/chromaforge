@@ -45,7 +45,7 @@ pub const COMMAND: &str = "library.importLightroomPublish";
 /// The activity row's kind: a Lightroom catalog task, as the catalog import's (one runs at a time).
 pub const KIND: &str = "lightroom";
 /// The activity row's label (translated by the app).
-pub const LABEL: &str = "Importing Lightroom publish services";
+pub const LABEL: &str = lcc_brand::msgid("Importing Lightroom publish services");
 /// The publish tables [`prepare`] reads before the catalog import's own, for the row's count.
 const PUBLISH_TABLES: usize = 5;
 /// The tables (and validation stage) the catalog import counts (`lightroom_catalog::read_with_progress`).

@@ -44,7 +44,7 @@ fn samples() -> Vec<Value> {
             "params": {}, "key": "name"}),
         json!({"kind": "captureTime", "mode": "shift", "time": "2026-06-20 14:00:00", "days": 0, "hours": 1, "minutes": 0, "zone": 0.0}),
         json!({"kind": "import", "opts": {"sources": [folder], "copy": true}}),
-        json!({"kind": "labelNames", "names": ["Red", "Yellow", "Green", "Blue", "Purple"], "save_as": ""}),
+        json!({"kind": "labelNames", "names": ["Main", "Travel 2026", "Garden", "Deserts", "Night Sky"], "save_as": ""}),
         json!({"kind": "renamePhoto", "id": 1, "name": "DSC_0001.NEF"}),
         json!({"kind": "rename", "template": "{date}-{text:Event}-{seq:3}", "start": 1}),
         json!({"kind": "renamePerson", "from": "Anna", "to": "Anna B", "merge": true}),
@@ -173,7 +173,10 @@ pub(crate) fn no_window(name: &str, dense: bool) -> bool {
 }
 
 pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
-    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), size, 1.0);
+    let mut session = lcc_engine::Session::with_demo();
+    // no actions or editor presets that another test saved in the settings folder
+    session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
+    let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), size, 1.0);
     h.app.ui.settings.ui_font_size = font;
     h.app.ui.settings.compact_layout = dense;
     h.settle(T);

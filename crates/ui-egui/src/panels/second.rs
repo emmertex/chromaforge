@@ -231,7 +231,7 @@ fn follow(app: &mut LccApp, ctx: &egui::Context) {
 const MODES: &[(&str, &str, SecondMode)] = &[
     ("second.grid", "Grid", SecondMode::Grid),
     ("second.loupe", "Normal", SecondMode::Loupe),
-    ("second.live", "Live", SecondMode::Live),
+    ("second.live", lcc_brand::msgid("Live"), SecondMode::Live),
     ("second.locked", "Locked", SecondMode::Locked),
     ("second.compare", "Compare", SecondMode::Compare),
     ("second.survey", "Survey", SecondMode::Survey),
@@ -370,7 +370,7 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     let now = ui.ctx().input(|i| i.time);
     let Shown { photos, total } = shown(app, ui.ctx(), now);
     let Some(first) = photos.first().copied() else {
-        let msg = if app.ui.second_mode == SecondMode::Grid { "No photos match the filter" } else { "No photo selected" };
+        let msg = if app.ui.second_mode == SecondMode::Grid { lcc_brand::msgid("No photos match the filter") } else { "No photo selected" };
         ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, crate::i18n::tr(msg), egui::FontId::proportional(14.0), Color32::GRAY);
         return;
     };

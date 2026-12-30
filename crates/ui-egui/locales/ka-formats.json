@@ -91,6 +91,7 @@
   "Already in “{}”": "უკვე „{}“-შია",
   "Alternatives to {name}": "{name}-ის ალტერნატივები",
   "An earlier template file was left out: {problem}": "ძველი შაბლონის ფაილი გამოტოვებულია: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "აპის პარამეტრები, კლავიშების განლაგებები და ჩამოტვირთვები. სხვაგან შესანახად მიუთითეთ {variable}.",
   "Applied culling badges: {n}": "გამოყენებული გადარჩევის ნიშნები: {n}",
   "Applied {name}": "გამოყენებულია: {name}",
   "Apply to {n} Selected": "{n} მონიშნულზე გამოყენება",

@@ -437,16 +437,16 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     });
     if f.immich.is_some() || !app.session.catalog.remote_links().is_empty() {
         let current = match f.immich.as_deref() {
-            Some("linked") => "In Immich",
+            Some("linked") => lcc_brand::msgid("In Immich"),
             Some("probable") => "Immich: probable",
-            Some(_) => "Not in Immich",
+            Some(_) => lcc_brand::msgid("Not in Immich"),
             None => "Immich: any",
         };
         picker(app, ui, "immich", current, f.immich.is_some(), |_| {
             [
                 ("Immich: any", Value::Null),
-                ("In Immich", json!("linked")),
-                ("Not in Immich", json!("notLinked")),
+                (lcc_brand::msgid("In Immich"), json!("linked")),
+                (lcc_brand::msgid("Not in Immich"), json!("notLinked")),
                 ("Immich: probable", json!("probable")),
             ]
             .into_iter()

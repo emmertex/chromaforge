@@ -713,7 +713,7 @@ pub struct ScanTask {
 
 /// The activity row of a scan: the review's ("Scanning folder") or the Local view's ("Reading folder").
 fn scan_guard(app: &LccApp, progress: &ScanProgress, browse: bool) -> lcc_engine::activity::TaskGuard {
-    let label = if browse { "Reading folder" } else { "Scanning folder" };
+    let label = if browse { lcc_brand::msgid("Reading folder") } else { "Scanning folder" };
     app.session.activity.start("scan", label, lcc_engine::activity::Cancel::Flag(progress.cancel.clone()))
 }
 
@@ -1384,7 +1384,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
                 // (reading a folder to browse it is not the user's own work the way an import is:
                 // the photos being culled meanwhile are prepared, and their neighbours made ahead;
                 // as an "import" it held all of that back for the whole read, 90 s for a wedding)
-                let (kind, label) = if task.browse { (BROWSE_READ_KIND, "Reading folder") } else { ("import", "Importing") };
+                let (kind, label) =
+                    if task.browse { (BROWSE_READ_KIND, lcc_brand::msgid("Reading folder")) } else { ("import", lcc_brand::msgid("Importing")) };
                 task.guard = Some(app.session.activity.start(kind, label, lcc_engine::activity::Cancel::Flag(run.cancel.clone())));
                 task.run = Some(run);
             }
@@ -2202,7 +2203,14 @@ pub(crate) fn recipe_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
     let mut open = ui.ctx().data(|m| m.get_temp::<bool>(open_id)).unwrap_or(false);
     field(ui, "Batch edits", |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if crate::widgets::text_button(ui, "importRecipeToggle", if open { "Hide adjustments" } else { "Adjust…" }, open).clicked() {
+        if crate::widgets::text_button(
+            ui,
+            "importRecipeToggle",
+            if open { lcc_brand::msgid("Hide adjustments") } else { lcc_brand::msgid("Adjust…") },
+            open,
+        )
+        .clicked()
+        {
             open = !open;
         }
         let n = d.recipe.len();
@@ -3035,14 +3043,14 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
         }
     };
     if d.presets.len() > 1 {
-        help(ui, "Applied in this order: each sets its settings on top of the one before, as its own History step.");
+        help(ui, lcc_brand::msgid("Applied in this order: each sets its settings on top of the one before, as its own History step."));
     }
     if !d.presets.is_empty() {
         let text = crate::i18n::tr("Presets may change the camera profile").to_string();
         let r = if screen { crate::dialog_frame::checkbox(ui, &mut d.preset_profile, text) } else { ui.checkbox(&mut d.preset_profile, text) };
         register(ui.ctx(), "check:importPresetProfile", r.rect);
         if !d.preset_profile {
-            help(ui, "Each raw keeps its camera body's profile, whatever profile a preset names.");
+            help(ui, lcc_brand::msgid("Each raw keeps its camera body's profile, whatever profile a preset names."));
         }
     }
 }

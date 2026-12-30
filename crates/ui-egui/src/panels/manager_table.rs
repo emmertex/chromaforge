@@ -432,12 +432,15 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     {
         *renaming = Some((h.name.to_string(), rename_text.to_string()));
     }
-    let (icon, tip) =
-        if h.all_hidden { (Icon::EyeOff, "Show the group in the Presets panel") } else { (Icon::Eye, "Hide the group from the Presets panel") };
+    let (icon, tip) = if h.all_hidden {
+        (Icon::EyeOff, lcc_brand::msgid("Show the group in the Presets panel"))
+    } else {
+        (Icon::Eye, lcc_brand::msgid("Hide the group from the Presets panel"))
+    };
     if rr.in_col(ui, Col::Hide, |ui| icon_button(ui, &group_widget(h.key, "Hide", h.name), icon, sz, h.all_hidden, h.count > 0, tip)).clicked() {
         out = Some(GroupAction::Hide(!h.all_hidden));
     }
-    let tip = if h.deletable { "Delete Group" } else { "Groups with built-in presets can be hidden, not deleted" };
+    let tip = if h.deletable { "Delete Group" } else { lcc_brand::msgid("Groups with built-in presets can be hidden, not deleted") };
     if rr.in_col(ui, Col::Delete, |ui| icon_button(ui, &group_widget(h.key, "Delete", h.name), Icon::Trash, sz, false, h.deletable, tip)).clicked() {
         out = Some(GroupAction::Delete);
     }
