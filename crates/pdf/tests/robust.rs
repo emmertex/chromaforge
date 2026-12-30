@@ -26,7 +26,15 @@ fn jpeg(w: u16, h: u16, n: u8) -> Vec<u8> {
     v
 }
 
-fn write_with_image(img: Image) {
+/// The bytes read back as a PDF of one page: a writer's output that only starts and ends like one is not enough.
+fn assert_complete(bytes: &[u8]) {
+    assert!(bytes.starts_with(b"%PDF-") && bytes.trim_ascii_end().ends_with(b"%%EOF"));
+    let read = lopdf::Document::load_mem(bytes);
+    assert_eq!(read.map(|d| d.get_pages().len()).ok(), Some(1));
+}
+
+/// `true` when a PDF was written.
+fn write_with_image(img: Image) -> bool {
     let mut doc = Document::new();
     if let Ok(id) = doc.add_image(img) {
         let mut page = Page::new(200.0, 100.0);
@@ -34,15 +42,20 @@ fn write_with_image(img: Image) {
         if doc.push_page(page).is_ok()
             && let Ok(bytes) = doc.to_bytes()
         {
-            assert!(bytes.starts_with(b"%PDF-") && bytes.trim_ascii_end().ends_with(b"%%EOF"));
+            assert_complete(&bytes);
+            return true;
         }
     }
+    false
 }
 
 #[test]
 fn hostile_jpegs_never_panic() {
     let seeds = [jpeg(64, 48, 3), jpeg(1, 1, 1), jpeg(9, 9, 4)];
     let refs: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+    for (seed, color) in seeds.iter().zip([ColorSpace::Rgb, ColorSpace::Gray, ColorSpace::Cmyk]) {
+        assert!(write_with_image(Image::jpeg(seed.clone(), color)), "the undamaged seeds are written");
+    }
     lcc_fuzzkit::run("pdf.jpeg", &refs, 4000, |b| {
         let info = jpeg_info(b);
         let components = info.as_ref().map_or(3, |i| i.components as u8);
@@ -55,6 +68,7 @@ fn hostile_jpegs_never_panic() {
 #[test]
 fn mismatched_samples_and_alpha_never_panic() {
     let mut rng = lcc_fuzzkit::Rng::new(11);
+    let mut written = 0;
     for _ in 0..2000 {
         let (w, h) = (rng.below(5) as u32 * [1, 1000, 1 << 20][rng.below(3)], rng.below(5) as u32);
         let len = rng.below(64);
@@ -65,18 +79,25 @@ fn mismatched_samples_and_alpha_never_panic() {
             ColorSpace::Icc { profile: Arc::new(vec![0; rng.below(200)]), components: rng.byte() },
         ][rng.below(4)]
         .clone();
-        let mut img = if rng.chance(2) { Image::samples8(w, h, color, vec![7; len]) } else { Image::samples16(w, h, color, &vec![7; len]) };
+        let eight = rng.chance(2);
+        // half the time the right number of samples (when that is small), so that the writing is reached too
+        let fits = (w as usize).saturating_mul(h as usize).saturating_mul(color.components());
+        let right = rng.chance(2) && fits <= 4096;
+        let len = if right { fits } else { len };
+        let mut img = if eight { Image::samples8(w, h, color, vec![7; len]) } else { Image::samples16(w, h, color, &vec![7; len]) };
         if rng.chance(2) {
-            img.alpha = Some(vec![255; rng.below(64)]);
+            img.alpha = Some(vec![255; if right { (w as usize).saturating_mul(h as usize).min(4096) } else { rng.below(64) }]);
         }
-        write_with_image(img);
+        written += usize::from(write_with_image(img));
     }
+    assert!(written > 100, "{written}");
 }
 
 #[test]
 fn hostile_fonts_never_panic() {
     // a damaged font file in the user's fonts: registered (or refused), laid out, embedded
     let text = "Hamburgefonstiv ÄÖÜ ﬁ → 123 漢字";
+    let mut written = 0;
     lcc_fuzzkit::run("pdf.font", &[INTER], 48, |b| {
         let mut e = TextEngine::new();
         let names = e.fonts.register_font_data(b.to_vec());
@@ -89,7 +110,9 @@ fn hostile_fonts_never_panic() {
         if doc.push_page(page).is_ok()
             && let Ok(bytes) = doc.to_bytes()
         {
-            assert!(bytes.trim_ascii_end().ends_with(b"%%EOF"));
+            assert_complete(&bytes);
+            written += 1;
         }
     });
+    assert!(written > 0);
 }

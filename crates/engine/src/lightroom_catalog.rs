@@ -2477,7 +2477,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // file's XMP: the catalog's settings apply to them.
     let changed: HashSet<_> = files.promoted_changed.iter().collect();
     let added: HashSet<_> = files.imported.iter().filter(|id| !changed.contains(id)).copied().map(PhotoId).collect();
-    let duplicates: HashMap<_, _> = files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), PhotoId(id)))).collect();
+    let duplicates: HashMap<_, _> =
+        files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_ref())))).collect();
     let mut by_path: HashMap<_, _> =
         s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
     let mut ids = HashMap::new();
@@ -2556,8 +2557,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
                 let master = from.or_else(|| s.catalog.photo(master_id).map(|p| &**p)).ok_or_else(|| error("virtual copy master is unavailable"))?;
                 StartFrom::Master { id, master }
-            } else if let Some(twin) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
-                StartFrom::SameContent { id, twin }
+            } else if let Some((twin, file)) = duplicates.get(&key(&src.path)).and_then(|(id, file)| Some((s.catalog.photo(*id)?, *file))) {
+                StartFrom::SameContent { id, twin, file }
             } else {
                 StartFrom::Catalog { id }
             }
@@ -2604,6 +2605,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if mapped.was_local && promoted.insert(p.id) {
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
+                // (as `import::promote_ops`: a baseline from when it was browsed would have the catalog's values wait to
+                // be written into the file)
+                if old.embedded.is_some() {
+                    ops.push(Op::SetEmbeddedStamp { id: p.id, stamp: None });
+                }
             }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },
@@ -3941,15 +3947,16 @@ pub(crate) mod tests {
         assert_eq!(creation.kind, "print");
         // what Print ▸ Saved Prints opens: the cells where Lightroom put them, each with its photo
         let doc = lcc_layout::Document::from_json(&creation.document).unwrap();
-        let cells: Vec<_> = doc.pages[0].cells.iter().filter_map(|c| Some((c.rect, c.as_photo()?.photo.clone()))).collect();
+        assert!(doc.pages.is_empty(), "a saved print is its settings");
+        let settings = lcc_print::PrintSettings::from_json(&doc.settings.unwrap().to_string()).unwrap();
+        let lcc_print::LayoutStyle::CustomPackage { pages } = &settings.layout else { panic!("a custom package") };
+        let cells: Vec<_> = pages[0].cells.iter().filter_map(|c| Some((c.rect, c.as_photo()?.photo.clone()))).collect();
         let photo_of = |source: i64| r["mapping"][source.to_string()].as_u64().map(|id| id.to_string());
         assert_eq!(cells.len(), 3);
         assert_eq!(cells[0].1, photo_of(2));
         assert_eq!(cells[1].1, photo_of(1));
         assert!((cells[1].0.x - 250.0).abs() < 1e-3 && (cells[1].0.h - 642.0).abs() < 1e-3);
         assert_eq!(cells[2].1, None, "a cell whose image isn't imported stays empty");
-        let settings = lcc_print::PrintSettings::from_json(&doc.settings.unwrap().to_string()).unwrap();
-        assert!(matches!(settings.layout, lcc_print::LayoutStyle::CustomPackage { .. }));
         assert_eq!(settings.destination, lcc_print::Destination::Jpeg);
         let w = warnings_naming(&r, "Collage");
         assert!(w.len() == 1 && w[0].contains("wasn't imported"), "{w:?}");

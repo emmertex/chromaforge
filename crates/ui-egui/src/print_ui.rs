@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use crate::json_ext::JsonExt as _;
 use lcc_engine::creations::JobOutput;
 use lcc_engine::job_memory::JobBudget;
@@ -8,7 +11,7 @@ use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_layout::tokens::PhotoInfo;
-use lcc_layout::{Align, CellKind, Document, Fit};
+use lcc_layout::{Align, CellKind, Document};
 use lcc_print::job::{PAPERS, builtin_templates};
 use lcc_print::{Destination, LayoutStyle, PrintSettings};
 use serde_json::{Value, json};
@@ -85,6 +88,8 @@ pub struct UserTemplate {
     pub name: String,
     pub folder: Option<String>,
     pub settings: PrintSettings,
+    /// Keys of its `print.json` entry this version doesn't know, written back as they were.
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl lcc_engine::template_folders::Foldered for UserTemplate {
@@ -157,7 +162,48 @@ pub struct PrintUi {
     pub new_cell: (f32, f32),
 
     pub open_paper: bool,
+
+    pub store: Store,
 }
+
+/// What `print.json` holds that isn't in the fields of [`PrintUi`], and whether it may be written.
+#[derive(Clone, Debug, Default)]
+pub struct Store {
+    /// Keys this version doesn't know.
+    keys: serde_json::Map<String, Value>,
+    /// Saved templates and certificates that couldn't be read, kept as they were.
+    templates: Vec<Value>,
+    certificates: Vec<Value>,
+    hold: Hold,
+    /// What couldn't be read, in words for the person; reported by `printui.state`.
+    pub problem: Option<String>,
+    /// `problem` hasn't been shown on screen yet.
+    unshown: bool,
+    /// Why the last write of the file failed.
+    pub error: Option<String>,
+}
+
+/// What must happen before `print.json` is written.
+#[derive(Clone, Debug, Default)]
+enum Hold {
+    #[default]
+    None,
+    /// Part of the file couldn't be read: keep a copy of these, its bytes, first.
+    CopyFirst(Vec<u8>),
+    /// The file couldn't be read at all, so what writing it would lose isn't known: don't.
+    Unreadable(String),
+}
+
+/// The layout of `print.json`. A file from a later one is copied before it is rewritten.
+const STORE_VERSION: u64 = 1;
+/// Most saved print templates `printui.saveTemplate` adds. Every one in the file is loaded.
+const MAX_USER_TEMPLATES: usize = 500;
+/// Largest `print.json` read or written.
+const MAX_STORE_BYTES: u64 = 64 << 20;
+/// Most trusted printer certificates used; more are kept in the file.
+const MAX_CERTIFICATES: usize = 500;
+/// Most copies of an unreadable `print.json` kept beside it.
+const MAX_STORE_COPIES: u32 = 100;
 
 impl Default for PrintUi {
     fn default() -> Self {
@@ -197,6 +243,7 @@ impl Default for PrintUi {
             selected: None,
             new_cell: (360.0, 504.0),
             open_paper: false,
+            store: Store::default(),
         }
     }
 }
@@ -230,9 +277,24 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.cell", "Print Cell Size", None, ""),
 ];
 
-fn apply_trust(pu: &PrintUi) {
-    lcc_print::ipp::set_trusted_certificates(&pu.trusted_certs);
-    lcc_print::ipp::set_trust_on_first_use(pu.trust_on_first_use);
+/// Adds the certificates of `print.json` to the process's trust list; returns how many couldn't be. Those are
+/// kept in [`PrintUi::store`], so that they stay in the file.
+fn apply_trust(pu: &mut PrintUi) -> usize {
+    let mut refused = Vec::new();
+    pu.trusted_certs.retain(|(printer, fingerprint)| {
+        lcc_print::ipp::trust_certificate(printer, fingerprint)
+            .inspect_err(|e| {
+                log::warn!("a saved trusted certificate for {printer} was not used: {e}");
+                refused.push(json!({"printer": printer, "fingerprint": fingerprint}));
+            })
+            .is_ok()
+    });
+    let count = refused.len();
+    pu.store.certificates.extend(refused);
+    if pu.trust_on_first_use {
+        lcc_print::ipp::set_trust_on_first_use(true);
+    }
+    count
 }
 
 fn sync_trust(pu: &mut PrintUi) {
@@ -294,6 +356,77 @@ pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Resul
     })
 }
 
+/// `p[key]`, if it was given, as `read` takes it; a value it doesn't take is refused, not skipped.
+fn param<'a, T>(p: &'a Value, key: &str, what: &str, read: impl FnOnce(&'a Value) -> Option<T>) -> Result<Option<T>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => read(v).map(Some).ok_or_else(|| format!("{key} must be {what}, not {v}")),
+    }
+}
+
+fn string_param<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    param(p, key, "text", Value::as_str)
+}
+
+fn bool_param(p: &Value, key: &str) -> Result<Option<bool>, String> {
+    param(p, key, "true or false", Value::as_bool)
+}
+
+/// The saved template `name` names, ignoring case (as folders and moving do).
+fn user_template_at(list: &[UserTemplate], name: &str) -> Option<usize> {
+    list.iter().position(|t| t.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Longest name a new saved template takes, in characters.
+const MAX_TEMPLATE_NAME: usize = 80;
+
+/// Saves the module's settings as the template `name`: a new one, or, only with `replace`, over the one of that name
+/// (any case; its spelling stays, and its folder unless `folder` moves it). The rule of the slideshow's templates: a
+/// name typed in the box never overwrites another template's settings.
+fn save_template(pu: &mut PrintUi, name: &str, folder: Option<Option<String>>, replace: bool) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("missing name".into());
+    }
+    let settings = pu.settings.clone();
+    let named = |v: &Value| v.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(name));
+    let at = user_template_at(&pu.user_templates, name);
+    // (an entry this version couldn't read is a template of the person's too)
+    if !replace && (at.is_some() || pu.store.templates.iter().any(named)) {
+        return Err(crate::i18n::tr_format!(
+            "A template named {name} already exists: choose another name, or to save over it apply it, type its name in the Template Browser and press + (a script can give `replace: true`)",
+            name = name
+        ));
+    }
+    let stored = match at.and_then(|i| pu.user_templates.get_mut(i)) {
+        Some(t) => {
+            t.settings = settings;
+            if let Some(f) = folder {
+                t.folder = f;
+            }
+            t.name.clone()
+        }
+        None => {
+            if name.chars().count() > MAX_TEMPLATE_NAME || name.chars().any(char::is_control) {
+                return Err(format!("a template name is 1 to {MAX_TEMPLATE_NAME} characters without control characters"));
+            }
+            if builtin_templates().iter().any(|t| t.0.eq_ignore_ascii_case(name)) {
+                return Err(format!("{name} is a built-in template; choose another name"));
+            }
+            if pu.user_templates.len() >= MAX_USER_TEMPLATES {
+                return Err(format!("at most {MAX_USER_TEMPLATES} templates; delete one first"));
+            }
+            let (folder, name) = (folder.flatten(), name.to_string());
+            pu.user_templates.push(UserTemplate { name: name.clone(), folder, settings, extra: Default::default() });
+            name
+        }
+    };
+    // an unread entry of this name is replaced too, or a later version would see two
+    pu.store.templates.retain(|v| !v.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(&stored)));
+    pu.template = Some(stored);
+    Ok(())
+}
+
 /// The photos a print takes: the active one, else the selection, else everything shown.
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
@@ -315,22 +448,29 @@ fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
     crate::book::photo_info(app, id)
 }
 
+/// The photos a Custom Package already has in a cell ([`PrintSettings::placed_photos`]): an id written some other
+/// way than [`ids_text`] writes it is not one of them, as in the job itself.
+fn placed_ids(settings: &PrintSettings) -> HashSet<u64> {
+    settings.placed_photos().iter().filter_map(|p| p.parse().ok().filter(|id: &u64| id.to_string() == *p)).collect()
+}
+
+/// The photos a job deals into its cells, in order: the selection, else everything shown, less the placed ones.
+fn dealt_photos<'a>(settings: &PrintSettings, session: &'a mut lcc_engine::Session) -> Cow<'a, [PhotoId]> {
+    let placed = placed_ids(settings);
+    let all: &[PhotoId] = if session.selection.ids.is_empty() { session.visible() } else { &session.selection.ids };
+    if placed.is_empty() { all.into() } else { all.iter().filter(|id| !placed.contains(&id.0)).copied().collect() }
+}
+
 /// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
 /// listed, so a job of the whole catalog costs no more to preview than a short one.
 fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usize), String> {
     let count = job_count(app, false);
     check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
-    let pages = app.print.settings.page_count(count).map_err(|e| e.to_string())?;
-    let page = page.min(pages.saturating_sub(1));
     let settings = &app.print.settings;
-    let doc = if app.session.selection.ids.is_empty() {
-        let photos = app.session.visible();
-        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
-    } else {
-        let photos = &app.session.selection.ids;
-        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
-    }
-    .map_err(|e| e.to_string())?;
+    let photos = dealt_photos(settings, &mut app.session);
+    let pages = settings.page_count(photos.len()).map_err(|e| e.to_string())?;
+    let page = page.min(pages.saturating_sub(1));
+    let doc = settings.build_page(photos.len(), page, |range| ids_text(photos.get(range).unwrap_or_default())).map_err(|e| e.to_string())?;
     Ok((doc, page, pages))
 }
 
@@ -338,29 +478,20 @@ fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usiz
 fn job_size(app: &mut LccApp) -> Result<(usize, usize), String> {
     let count = job_count(app, false);
     check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
-    Ok((app.print.settings.page_count(count).map_err(|e| e.to_string())?, count))
+    let placed = placed_ids(&app.print.settings);
+    let dealt = if placed.is_empty() {
+        count
+    } else {
+        let all: &[PhotoId] = if app.session.selection.ids.is_empty() { app.session.visible() } else { &app.session.selection.ids };
+        all.iter().filter(|id| !placed.contains(&id.0)).count()
+    };
+    Ok((app.print.settings.page_count(dealt).map_err(|e| e.to_string())?, count))
 }
 
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
     let ids = job_photos(app, false);
     let doc = app.print.settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     Ok((doc, ids))
-}
-
-fn merge(a: &mut Value, b: &Value) {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (k, v) in b {
-                match a.get_mut(k) {
-                    Some(x) if x.is_object() && v.is_object() => merge(x, v),
-                    _ => {
-                        a.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (a, b) => *a = b.clone(),
-    }
 }
 
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
@@ -395,103 +526,346 @@ fn store_path(_app: &LccApp) -> Option<std::path::PathBuf> {
     None
 }
 
+/// The Guides panel's switches: (`printui.guides` and `print.json` key, label, value).
+fn guide_flags(pu: &mut PrintUi) -> [(&'static str, &'static str, &mut bool); 6] {
+    [
+        ("show", "Show Guides", &mut pu.show),
+        ("rulers", "Rulers", &mut pu.rulers),
+        ("margins", "Margins and Gutters", &mut pu.margins),
+        ("cells", "Image Cells", &mut pu.cells),
+        ("bleed", "Page Bleed", &mut pu.bleed),
+        ("dimensions", "Dimensions", &mut pu.dimensions),
+    ]
+}
+
+fn guides_json(pu: &PrintUi) -> serde_json::Map<String, Value> {
+    // only the switches are copied: this runs on every frame, and `pu` can hold a whole unread settings file
+    let mut copy = PrintUi {
+        show: pu.show,
+        rulers: pu.rulers,
+        margins: pu.margins,
+        cells: pu.cells,
+        bleed: pu.bleed,
+        dimensions: pu.dimensions,
+        ..PrintUi::default()
+    };
+    guide_flags(&mut copy).into_iter().map(|(k, _, v)| (k.to_string(), Value::Bool(*v))).collect()
+}
+
 fn stored_json(pu: &PrintUi) -> Value {
-    json!({
+    let certificates = pu.trusted_certs.iter().map(|(h, f)| json!({"printer": h, "fingerprint": f}));
+    let templates = pu.user_templates.iter().map(|t| {
+        let mut v = t.extra.clone();
+        v.insert("name".into(), json!(t.name));
+        v.insert("settings".into(), serde_json::to_value(&t.settings).unwrap_or(Value::Null));
+        if let Some(f) = &t.folder {
+            v.insert("folder".into(), json!(f));
+        }
+        Value::Object(v)
+    });
+    let mut out = pu.store.keys.clone();
+    let known = json!({
+        "version": STORE_VERSION,
         "settings": serde_json::to_value(&pu.settings).unwrap_or(Value::Null),
         "template": pu.template,
-        "userTemplates": pu.user_templates.iter().map(|t| {
-            let mut v = json!({"name": t.name, "settings": serde_json::to_value(&t.settings).unwrap_or(Value::Null)});
-            if let (Some(f), Some(o)) = (&t.folder, v.as_object_mut()) {
-                o.insert("folder".into(), json!(f));
-            }
-            v
-        }).collect::<Vec<_>>(),
+        "userTemplates": templates.chain(pu.store.templates.iter().cloned()).collect::<Vec<_>>(),
         "templateFolders": pu.template_folders,
         "printerUri": pu.printer_uri,
         "cupsServer": pu.cups_server,
-        "trustedCertificates": pu.trusted_certs.iter().map(|(h, f)| json!({"printer": h, "fingerprint": f})).collect::<Vec<_>>(),
+        "trustedCertificates": certificates.chain(pu.store.certificates.iter().cloned()).collect::<Vec<_>>(),
         "trustOnFirstUse": pu.trust_on_first_use,
         "units": pu.units,
         "snap": pu.snap,
         "gridSize": pu.grid_size,
+        "guides": guides_json(pu),
         "infoOverlay": pu.info_overlay,
-    })
+    });
+    if let Value::Object(known) = known {
+        out.extend(known);
+    }
+    Value::Object(out)
 }
 
-fn apply_stored(pu: &mut PrintUi, v: &Value) {
-    let settings = |x: &Value| PrintSettings::from_json(&x.to_string()).ok().filter(|s| s.validate().is_ok());
-    if let Some(s) = v.get("settings").and_then(settings) {
-        pu.settings = s;
-    }
-    if let Some(t) = v.get("template") {
-        pu.template = t.as_str().map(str::to_string);
-    }
-    if let Some(list) = v.get("userTemplates").and_then(Value::as_array) {
-        pu.user_templates = list
-            .iter()
-            .filter_map(|t| {
-                Some(UserTemplate {
-                    name: t.get("name")?.as_str()?.trim().to_string(),
-                    folder: t.get("folder").and_then(Value::as_str).map(str::to_string),
-                    settings: settings(t.get("settings")?)?,
-                })
-            })
-            .filter(|t| !t.name.is_empty())
-            .take(500)
-            .collect();
-    }
-    if let Some(list) = v.get("templateFolders").and_then(Value::as_array) {
-        pu.template_folders = list.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
-    }
+/// The template names already taken while `print.json` is read. Looking one up stays quick however many templates
+/// share a name, so no file can hold up the Print module.
+#[derive(Default)]
+struct Names {
+    /// Every name taken, in lower case: names differ by more than case.
+    taken: HashSet<String>,
+    /// Per shared name, the next number to try.
+    next: HashMap<String, usize>,
+}
 
-    lcc_engine::template_folders::tidy_folders(&mut pu.template_folders, &mut pu.user_templates);
-    if let Some(u) = v.get("printerUri").and_then(Value::as_str) {
-        pu.printer_uri = u.to_string();
+impl Names {
+    /// `name` if it isn't taken (any case), else the first of `name 2`, `name 3`… that isn't; taken from now on.
+    fn take(&mut self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if self.taken.insert(key.clone()) {
+            return name.to_string();
+        }
+        let i = self.next.entry(key).or_insert(2);
+        loop {
+            let free = format!("{name} {i}");
+            *i = i.saturating_add(1);
+            if self.taken.insert(free.to_ascii_lowercase()) {
+                return free;
+            }
+        }
     }
-    if let Some(u) = v.get("cupsServer").and_then(Value::as_str).filter(|u| !u.trim().is_empty()) {
-        pu.cups_server = u.to_string();
+}
+
+/// What [`apply_stored`] couldn't use of a `print.json`.
+#[derive(Default)]
+struct Unread {
+    /// Writing the settings would change or drop these: the file is copied first.
+    lost: Vec<String>,
+    /// Templates and certificates that are written back as they were.
+    kept: Vec<String>,
+    /// How many templates were renamed because their name was taken: the file is copied first too.
+    renamed: usize,
+}
+
+/// Reads `print.json`'s contents into `pu`. Templates and certificates that can't be read, and keys of the
+/// file or of a template entry that this version doesn't know, are kept in [`PrintUi::store`] and written back.
+fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
+    let mut problems = Vec::new();
+    let mut kept = Vec::new();
+    let mut renamed = 0usize;
+    let Some(root) = v.as_object() else {
+        return Unread { lost: vec!["it does not hold a JSON object".into()], kept, renamed: 0 };
+    };
+    let known = stored_json(&PrintUi::default());
+    pu.store.keys = root.iter().filter(|(k, _)| known.get(k.as_str()).is_none()).map(|(k, v)| (k.clone(), v.clone())).collect();
+
+    /// The settings `x` holds, and a key of it that they would drop.
+    fn settings(x: &Value) -> Result<(PrintSettings, Option<String>), String> {
+        let s = PrintSettings::from_json(&x.to_string()).map_err(|e| e.to_string())?;
+        let dropped = s.dropped_key(x);
+        Ok((s, dropped))
     }
-    if let Some(list) = v.get("trustedCertificates").and_then(Value::as_array) {
-        pu.trusted_certs = list
-            .iter()
-            .filter_map(|c| Some((c.get("printer")?.as_str()?.to_string(), c.get("fingerprint")?.as_str()?.to_string())))
-            .filter(|(_, f)| lcc_print::ipp::is_fingerprint(f))
-            .take(500)
-            .collect();
+    fn typed<T>(root: &serde_json::Map<String, Value>, key: &str, problems: &mut Vec<String>, read: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+        let v = root.get(key)?;
+        let out = read(v);
+        if out.is_none() {
+            problems.push(format!("{key} can't be read"));
+        }
+        out
     }
-    if let Some(on) = v.get("trustOnFirstUse").and_then(Value::as_bool) {
+    let flag = |x: &Value| x.as_bool();
+    let text = |x: &Value| x.as_str().map(str::to_string);
+    let list = |x: &Value| x.as_array().cloned();
+
+    if let Some(n) = typed(root, "version", &mut problems, Value::as_u64)
+        && n > STORE_VERSION
+    {
+        problems.push(format!("it is from a later version (format {n})"));
+    }
+    if let Some(x) = root.get("settings") {
+        match settings(x) {
+            Ok((s, dropped)) => {
+                pu.settings = s;
+                problems.extend(dropped.map(|k| format!("settings.{k} is unknown")));
+            }
+            Err(e) => problems.push(format!("settings: {e}")),
+        }
+    }
+    if let Some(t) = typed(root, "template", &mut problems, |x| (x.is_null() || x.is_string()).then(|| text(x))) {
+        pu.template = t;
+    }
+    if let Some(entries) = typed(root, "userTemplates", &mut problems, list) {
+        let mut names = Names::default();
+        for t in builtin_templates() {
+            names.take(&t.0);
+        }
+        pu.user_templates.clear();
+        pu.store.templates.clear();
+        for entry in entries {
+            let read = entry.as_object().ok_or_else(|| "not an object".to_string()).and_then(|o| {
+                let name = o.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("no name")?;
+                let folder = match o.get("folder") {
+                    None | Some(Value::Null) => None,
+                    Some(f) => Some(f.as_str().ok_or("folder is not a name")?.to_string()),
+                };
+                let (s, dropped) = settings(o.get("settings").ok_or("no settings")?)?;
+                let extra = o.iter().filter(|(k, _)| !matches!(k.as_str(), "name" | "folder" | "settings"));
+                Ok((name.to_string(), folder, s, extra.map(|(k, v)| (k.clone(), v.clone())).collect(), dropped))
+            });
+            match read {
+                Ok((name, folder, settings, extra, dropped)) => {
+                    problems.extend(dropped.map(|k| format!("a saved template: {k} is unknown")));
+                    // a name two templates share, or a built-in's, would leave one that can't be applied
+                    let free = names.take(&name);
+                    if free != name {
+                        renamed = renamed.saturating_add(1);
+                    }
+                    pu.user_templates.push(UserTemplate { name: free, folder, settings, extra });
+                }
+                Err(e) => {
+                    kept.push(format!("a saved template: {e}"));
+                    pu.store.templates.push(entry);
+                }
+            }
+        }
+    }
+    if let Some(entries) = typed(root, "templateFolders", &mut problems, list) {
+        pu.template_folders = entries.iter().filter_map(text).collect();
+        let listed = pu.template_folders.clone();
+        lcc_engine::template_folders::tidy_folders(&mut pu.template_folders, &mut pu.user_templates);
+        let lost = listed.len() != entries.len() || listed.iter().any(|f| !pu.template_folders.iter().any(|k| k.eq_ignore_ascii_case(f.trim())));
+        if lost {
+            problems.push("a template folder can't be read".into());
+        }
+    } else {
+        lcc_engine::template_folders::tidy_folders(&mut pu.template_folders, &mut pu.user_templates);
+    }
+    if let Some(u) = typed(root, "printerUri", &mut problems, text) {
+        pu.printer_uri = u;
+    }
+    if let Some(u) = typed(root, "cupsServer", &mut problems, text)
+        && !u.trim().is_empty()
+    {
+        pu.cups_server = u;
+    }
+    if let Some(entries) = typed(root, "trustedCertificates", &mut problems, list) {
+        pu.trusted_certs.clear();
+        pu.store.certificates.clear();
+        for entry in entries {
+            let pair = entry.get("printer").and_then(Value::as_str).zip(entry.get("fingerprint").and_then(Value::as_str));
+            match pair.filter(|(_, f)| lcc_print::ipp::is_fingerprint(f)) {
+                Some((h, f)) if pu.trusted_certs.len() < MAX_CERTIFICATES => pu.trusted_certs.push((h.to_string(), f.to_string())),
+                Some(_) => {
+                    kept.push(format!("more than {MAX_CERTIFICATES} trusted certificates"));
+                    pu.store.certificates.push(entry);
+                }
+                None => {
+                    kept.push("a trusted certificate can't be read".into());
+                    pu.store.certificates.push(entry);
+                }
+            }
+        }
+    }
+    if let Some(on) = typed(root, "trustOnFirstUse", &mut problems, flag) {
         pu.trust_on_first_use = on;
     }
-    if let Some(u) = v.get("units").and_then(|u| serde_json::from_value::<Unit>(u.clone()).ok()) {
+    if let Some(u) = typed(root, "units", &mut problems, |x| serde_json::from_value::<Unit>(x.clone()).ok()) {
         pu.units = u;
     }
-    if let Some(s) = v.get("snap").and_then(|s| serde_json::from_value::<Snap>(s.clone()).ok()) {
+    if let Some(s) = typed(root, "snap", &mut problems, |x| serde_json::from_value::<Snap>(x.clone()).ok()) {
         pu.snap = s;
     }
-    if let Some(g) = v.get("gridSize").and_then(Value::as_f64).map(|g| g as f32).filter(|g| (MIN_GRID_PT..=MAX_GRID_PT).contains(g)) {
+    let grid = |x: &Value| x.as_f64().map(|g| g as f32).filter(|g| (MIN_GRID_PT..=MAX_GRID_PT).contains(g));
+    if let Some(g) = typed(root, "gridSize", &mut problems, grid) {
         pu.grid_size = g;
     }
-    if let Some(on) = v.get("infoOverlay").and_then(Value::as_bool) {
+    if let Some(flags) = typed(root, "guides", &mut problems, |x| x.as_object().cloned()) {
+        for (key, _, v) in guide_flags(pu) {
+            if let Some(on) = typed(&flags, key, &mut problems, flag) {
+                *v = on;
+            }
+        }
+    }
+    if let Some(on) = typed(root, "infoOverlay", &mut problems, flag) {
         pu.info_overlay = on;
     }
+    Unread { lost: problems, kept, renamed }
 }
 
 pub fn ensure_loaded(app: &mut LccApp) {
+    use lcc_engine::bounded_read::ReadError;
     if app.print.loaded {
         return;
     }
     app.print.loaded = true;
     let Some(path) = store_path(app) else { return };
-    match std::fs::read(&path) {
-        Ok(b) => match serde_json::from_slice::<Value>(&b) {
-            Ok(v) => apply_stored(&mut app.print, &v),
-            Err(e) => log::warn!("{}: {e}; using the default print settings", path.display()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!("{}: {e}", path.display()),
+    let pu = &mut app.print;
+    match lcc_engine::bounded_read::read_bounded(&path, MAX_STORE_BYTES) {
+        Ok(bytes) => {
+            let mut unread = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => apply_stored(pu, &v),
+                Err(e) => Unread { lost: vec![e.to_string()], ..Unread::default() },
+            };
+            let refused = apply_trust(pu);
+            if refused > 0 {
+                unread.kept.push(format!("{refused} trusted certificate(s) can't be used"));
+            }
+            // a copy only when something would be lost: one made for entries that stay in the file would be made
+            // again every session, until no more could be and nothing was saved
+            let message = if !unread.lost.is_empty() {
+                log::warn!("{}: {}; a copy is kept before it is rewritten", path.display(), [unread.lost, unread.kept].concat().join("; "));
+                pu.store.hold = Hold::CopyFirst(bytes);
+                Some(
+                    crate::i18n::tr("Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.")
+                        .to_string(),
+                )
+            } else {
+                let mut said = Vec::new();
+                if unread.renamed > 0 {
+                    log::warn!(
+                        "{}: {} templates renamed, their names were taken; a copy is kept before it is rewritten",
+                        path.display(),
+                        unread.renamed
+                    );
+                    pu.store.hold = Hold::CopyFirst(bytes);
+                    said.push(
+                        crate::i18n::tr(
+                            "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.",
+                        )
+                        .to_string(),
+                    );
+                }
+                if !unread.kept.is_empty() {
+                    log::warn!("{}: {}; left in the file", path.display(), unread.kept.join("; "));
+                    said.push(crate::i18n::tr("Some saved print settings could not be read. They are left in print.json, unused.").to_string());
+                }
+                (!said.is_empty()).then(|| said.join(" "))
+            };
+            if let Some(message) = message {
+                pu.store.problem = Some(message.to_string());
+                pu.store.unshown = true;
+            }
+        }
+        Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn!("{}: {e}; print settings will not be saved", path.display());
+            let message = crate::i18n::tr_format!("Print settings could not be read, so changes to them will not be saved: {e}", e = e);
+            pu.store.hold = Hold::Unreadable(message.clone());
+            pu.store.problem = Some(message);
+            pu.store.unshown = true;
+        }
     }
-    apply_trust(&app.print);
     app.print.stored = Some(stored_json(&app.print));
+}
+
+/// Writes `bytes`, a `print.json` this version couldn't read in full, to a name beside it that holds nothing else.
+fn keep_copy(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    for i in 1..=MAX_STORE_COPIES {
+        let copy = path.with_file_name(if i == 1 { "print-unread.json".to_string() } else { format!("print-unread-{i}.json") });
+        let held = lcc_engine::bounded_read::read_bounded(&copy, MAX_STORE_BYTES);
+        if held.is_ok_and(|held| held == bytes) || lcc_engine::export::write_file_new_durable(&copy.to_string_lossy(), bytes)? {
+            return Ok(());
+        }
+    }
+    Err(format!("{}: too many print-unread copies are beside it", path.display()))
+}
+
+fn write_store(pu: &mut PrintUi, path: &std::path::Path, now: &Value) -> Result<(), String> {
+    match &pu.store.hold {
+        Hold::None => {}
+        // (with nothing at the path any more, writing loses nothing)
+        Hold::Unreadable(why) => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => pu.store.hold = Hold::None,
+            _ => return Err(why.clone()),
+        },
+        Hold::CopyFirst(bytes) => {
+            keep_copy(path, bytes)?;
+            pu.store.hold = Hold::None;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(now).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("the print settings and templates are too large to save".into());
+    }
+    lcc_engine::export::write_file_durable(&path.to_string_lossy(), &bytes)
 }
 
 const SAVE_ATTEMPTS: u32 = 3;
@@ -508,13 +882,11 @@ pub fn persist(app: &mut LccApp) -> Result<(), String> {
         return Ok(());
     }
     let Some(path) = store_path(app) else { return Ok(()) };
-    let r = serde_json::to_vec_pretty(&now)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| lcc_engine::export::write_file_durable(&path.to_string_lossy(), &bytes));
-    match r {
+    match write_store(&mut app.print, &path, &now) {
         Ok(()) => {
             app.print.stored = Some(now);
             app.print.save_failed = None;
+            app.print.store.error = None;
             Ok(())
         }
         Err(e) => {
@@ -523,7 +895,9 @@ pub fn persist(app: &mut LccApp) -> Result<(), String> {
                 _ => 1,
             };
             app.print.save_failed = Some((now, n));
-            Err(format!("{}: {e}", path.display()))
+            let e = format!("{}: {e}", path.display());
+            app.print.store.error = Some(e.clone());
+            Err(e)
         }
     }
 }
@@ -543,6 +917,10 @@ fn state_json(app: &mut LccApp) -> Value {
         Err(e) => (0, 0, Some(e)),
     };
     let pu = &app.print;
+    let mut guides = guides_json(pu);
+    for (k, v) in [("units", json!(pu.units)), ("snap", json!(pu.snap)), ("gridSize", json!(pu.grid_size)), ("gridSizeUnit", json!("pt"))] {
+        guides.insert(k.into(), v);
+    }
     json!({
         "template": pu.template,
         "settings": serde_json::to_value(&pu.settings).unwrap_or(Value::Null),
@@ -551,7 +929,7 @@ fn state_json(app: &mut LccApp) -> Value {
         "photos": photos,
         "error": err,
         "infoOverlay": pu.info_overlay,
-        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units, "snap": pu.snap, "gridSize": pu.grid_size, "gridSizeUnit": "pt"},
+        "guides": guides,
         "selectedCell": pu.selected,
         "printer": pu.printer_uri,
         "profileName": pu.profile_name,
@@ -573,6 +951,8 @@ fn state_json(app: &mut LccApp) -> Value {
         "untrustedCertificate": pu.untrusted.as_ref().map(|(h, f)| json!({"printer": h, "fingerprint": f})),
         "trustedCertificates": pu.trusted_certs.iter().map(|(h, f)| json!({"printer": h, "fingerprint": f})).collect::<Vec<_>>(),
         "trustOnFirstUse": pu.trust_on_first_use,
+        "storeWarning": pu.store.problem,
+        "saveError": pu.store.error,
     })
 }
 
@@ -642,12 +1022,34 @@ fn check_side(key: &str, pt: f32, unit: Unit) -> Result<f32, String> {
     }
 }
 
-fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, String> {
+/// Which of a Custom Package's pages the preview's page `shown` is, and so the one its cells are edited on:
+/// the job repeats the pages in turn.
+fn package_page(pages: usize, shown: usize) -> usize {
+    shown % pages.max(1)
+}
+
+/// The preview's page, within the job.
+fn shown_page(app: &mut LccApp) -> usize {
+    job_size(app).map_or(app.print.page, |(pages, _)| app.print.page.min(pages.saturating_sub(1)))
+}
+
+/// Holds cell rectangle `r` to a page of `size`.
+fn place_on_page(r: &mut lcc_layout::Rect, size: lcc_layout::Size) {
+    r.w = r.w.min(size.w);
+    r.h = r.h.min(size.h);
+    r.x = r.x.clamp(0.0, (size.w - r.w).max(0.0));
+    r.y = r.y.clamp(0.0, (size.h - r.h).max(0.0));
+}
+
+fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit, shown: usize) -> Result<Value, String> {
     let index = match p.get("index") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or("index must be a cell number from 0")? as usize),
     };
-    let remove = p.get("remove").and_then(Value::as_bool).unwrap_or(false);
+    let remove = bool_param(p, "remove")?.unwrap_or(false);
+    if remove && index.is_none() {
+        return Err("remove needs the index of the cell".into());
+    }
     let w = len_param(p, "w", unit)?.map(|v| check_side("w", v, unit)).transpose()?;
     let h = len_param(p, "h", unit)?.map(|v| check_side("h", v, unit)).transpose()?;
     let x = len_param(p, "x", unit)?;
@@ -689,14 +1091,8 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
             if pages.is_empty() {
                 pages.push(lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() });
             }
-            let Some(pg) = pages.first_mut() else { return Err("no page".into()) };
-
-            let place = |r: &mut lcc_layout::Rect| {
-                r.w = r.w.min(size.w);
-                r.h = r.h.min(size.h);
-                r.x = r.x.clamp(0.0, (size.w - r.w).max(0.0));
-                r.y = r.y.clamp(0.0, (size.h - r.h).max(0.0));
-            };
+            let at = package_page(pages.len(), shown);
+            let Some(pg) = pages.get_mut(at) else { return Err("no page".into()) };
             let i = match (index, remove) {
                 (None, _) => {
                     if pg.cells.len() >= MAX_CELLS {
@@ -704,7 +1100,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                     }
                     let (w, h) = w.zip(h).ok_or("a new cell needs w and h")?;
                     let mut r = lcc_layout::Rect::new(x.unwrap_or(content.x), y.unwrap_or(content.y), w, h);
-                    place(&mut r);
+                    place_on_page(&mut r, size);
                     pg.cells.push(lcc_layout::Cell::photo(r));
                     pg.cells.len() - 1
                 }
@@ -722,7 +1118,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                     r.h = h.unwrap_or(r.h);
                     r.x = x.unwrap_or(r.x);
                     r.y = y.unwrap_or(r.y);
-                    place(r);
+                    place_on_page(r, size);
                     i
                 }
             };
@@ -731,6 +1127,20 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
     };
     let index = (!remove).then_some(index);
     Ok(json!({"index": index, "cells": cells, "unit": unit}))
+}
+
+/// Drops what was read of the chosen printer (its paper sizes and options).
+fn forget_printer(pu: &mut PrintUi) {
+    pu.media.clear();
+    pu.options = Default::default();
+    pu.untrusted = None;
+}
+
+/// Whether `printer`'s paper sizes and options are asked for over IPP: not for a Windows printer name,
+/// which goes to the system's spooler.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the web build asks no printer
+fn asks_over_ipp(printer: &str, windows: bool) -> bool {
+    !(windows && lcc_print::send::is_system_printer(printer))
 }
 
 fn new_cell_row(ui: &mut egui::Ui, ctx: &egui::Context, cell: &mut (f32, f32), unit: Unit) -> bool {
@@ -755,7 +1165,7 @@ fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
     let r = crate::text_field::TextField::singleline(id, &mut text).width(52.0).select_on_focus(true).show(ui);
-    let out = if r.committed() {
+    let out = if r.committed() && text != fmt_num(pt, unit) {
         let t = text.trim();
         if t.trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim().parse::<f32>() == Ok(0.0) { Some(0.0) } else { parse_len(t, unit) }
     } else {
@@ -783,7 +1193,8 @@ fn len_field_in(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit, limits: (f32, 
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
     let r = crate::text_field::TextField::singleline(id, &mut text).width(52.0).select_on_focus(true).show(ui);
-    let out = if r.committed() { commit_len(&text, unit, limits) } else { None };
+    // (leaving a box as it was shown must not round the length to what is shown)
+    let out = if r.committed() && text != fmt_num(pt, unit) { commit_len(&text, unit, limits) } else { None };
     if r.editing && !r.committed() && !r.cancelled() {
         ui.data_mut(|d| d.insert_temp(key, text));
     } else {
@@ -795,11 +1206,12 @@ fn len_field_in(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit, limits: (f32, 
 fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     match id {
         "printui.template" => {
-            let name = p.get("name").and_then(Value::as_str).ok_or("missing name")?;
-            let found = builtin_templates()
-                .into_iter()
-                .chain(app.print.user_templates.iter().map(|t| (t.name.clone(), t.settings.clone())))
-                .find(|(n, _)| n == name);
+            let name = p.get("name").and_then(Value::as_str).ok_or("missing name")?.trim();
+            let builtin = builtin_templates().into_iter().find(|t| t.0.eq_ignore_ascii_case(name));
+            let found = builtin.or_else(|| {
+                let t = app.print.user_templates.get(user_template_at(&app.print.user_templates, name)?)?;
+                Some((t.name.clone(), t.settings.clone()))
+            });
             let (n, s) = found.ok_or_else(|| format!("no print template named {name}"))?;
             app.print.settings = s;
             app.print.template = Some(n);
@@ -807,43 +1219,51 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "printui.set" => {
             let patch = p.get("settings").unwrap_or(p);
-            let mut cur = serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?;
-            merge(&mut cur, patch);
-            let s = PrintSettings::from_json(&cur.to_string()).map_err(|e| e.to_string())?;
-            app.print.settings = s;
+            app.print.settings = app.print.settings.patched(patch).map_err(|e| e.to_string())?;
         }
         "printui.pageSetup" => {
-            let cur = app.print.settings.page.size;
-            let landscape = p.get("landscape").and_then(Value::as_bool).unwrap_or(cur.w > cur.h);
-            let (size, margins) = match (p.get("paper").and_then(Value::as_str), p.get("media").and_then(Value::as_str)) {
-                (Some(k), _) => (lcc_print::job::paper(k).ok_or_else(|| format!("unknown paper {k}"))?.size, None),
+            let mut s = app.print.settings.clone();
+            let cur = s.page.size;
+            let landscape = bool_param(p, "landscape")?.unwrap_or(cur.w > cur.h);
+            let (size, margins) = match (string_param(p, "paper")?, string_param(p, "media")?) {
+                (Some(_), Some(_)) => return Err("give paper or media, not both".into()),
+                (Some(k), None) => (lcc_print::job::paper(k).ok_or_else(|| format!("unknown paper {k}"))?.size, None),
                 (None, Some(m)) => match app.print.media.iter().find(|x| x.name == m) {
                     Some(x) => (x.size, Some(x.margins)),
                     None => (lcc_print::ipp::pwg_media_size(m).ok_or_else(|| format!("unknown printer paper {m}"))?, None),
                 },
                 (None, None) => (cur, None),
             };
-            let s = &mut app.print.settings;
             s.set_paper(size, landscape);
-
             if let Some(m) = margins {
                 s.fit_printer_margins(m);
             }
-
+            // a refused size leaves the layout as it was
             s.validate().map_err(|e| e.to_string())?;
+            app.print.settings = s;
         }
         "printui.page" => {
-            let n = job_size(app).map(|s| s.0).unwrap_or(1).max(1);
-            let want = match (p.get("page").and_then(Value::as_u64), p.get("delta").and_then(Value::as_i64)) {
-                (Some(pg), _) => (pg as usize).saturating_sub(1),
-                (None, Some(d)) => (app.print.page as i64 + d).clamp(0, n as i64 - 1) as usize,
-                _ => app.print.page,
+            let int = |key| param(p, key, "a whole number", Value::as_i64);
+            let (page, delta) = (int("page")?, int("delta")?);
+            let last = i64::try_from(job_size(app)?.0.max(1) - 1).unwrap_or(i64::MAX);
+            let want = match (page, delta) {
+                (Some(pg), _) => Some(pg.saturating_sub(1)),
+                (None, Some(d)) => Some(i64::try_from(app.print.page).unwrap_or(i64::MAX).saturating_add(d)),
+                (None, None) => None,
             };
-            app.print.page = want.min(n - 1);
+            if let Some(want) = want {
+                let want = usize::try_from(want.clamp(0, last)).unwrap_or(0);
+                if want != app.print.page {
+                    // the selected cell was one of the page left behind
+                    app.print.selected = None;
+                }
+                app.print.page = want;
+            }
         }
         "printui.infoOverlay" => {
+            let on = bool_param(p, "on")?;
             let pu = &mut app.print;
-            pu.info_overlay = p.get("on").and_then(Value::as_bool).unwrap_or(!pu.info_overlay);
+            pu.info_overlay = on.unwrap_or(!pu.info_overlay);
         }
         "printui.guides" => {
             // everything is read and checked first, so a refused call changes nothing
@@ -872,19 +1292,12 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 None => None,
             };
             // the flags: a value that is not true or false is refused, not skipped
-            let flags = ["show", "rulers", "margins", "cells", "bleed", "dimensions"];
-            if let Some((k, v)) = flags.iter().find_map(|k| p.get(k).filter(|v| !v.is_boolean()).map(|v| (k, v))) {
+            let flags = guides_json(&app.print);
+            if let Some((k, v)) = flags.keys().find_map(|k| p.get(k).filter(|v| !v.is_boolean()).map(|v| (k, v))) {
                 return Err(format!("{k} must be true or false, not {v}"));
             }
             let pu = &mut app.print;
-            for (k, f) in [
-                ("show", &mut pu.show),
-                ("rulers", &mut pu.rulers),
-                ("margins", &mut pu.margins),
-                ("cells", &mut pu.cells),
-                ("bleed", &mut pu.bleed),
-                ("dimensions", &mut pu.dimensions),
-            ] {
+            for (k, _, f) in guide_flags(pu) {
                 if let Some(v) = p.get(k).and_then(Value::as_bool) {
                     *f = v;
                 }
@@ -900,22 +1313,21 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 Some(u) => serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?,
                 None => app.print.units,
             };
-            let out = edit_cell(&mut app.print.settings, p, unit)?;
+            let shown = shown_page(app);
+            let out = edit_cell(&mut app.print.settings, p, unit, shown)?;
             if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
                 app.print.selected = out.get("index").and_then(Value::as_u64).map(|i| i as usize);
             }
             return Ok(out);
         }
         "printui.saveTemplate" => {
-            let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
-            let settings = app.print.settings.clone();
-            let given = crate::template_browser::folder_param(&app.print.template_folders, p)?;
-
-            let kept = app.print.user_templates.iter().find(|t| t.name == name).and_then(|t| t.folder.clone());
-            let folder = given.unwrap_or(kept);
-            app.print.user_templates.retain(|t| t.name != name);
-            app.print.user_templates.push(UserTemplate { name: name.clone(), folder, settings });
-            app.print.template = Some(name);
+            let name = p.get("name").and_then(Value::as_str).ok_or("missing name")?;
+            let folder = crate::template_browser::folder_param(&app.print.template_folders, p)?;
+            let replace = match p.get("replace") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().ok_or_else(|| format!("`replace` must be true or false, not {v}"))?,
+            };
+            save_template(&mut app.print, name, folder, replace)?;
         }
         "printui.createTemplateFolder" | "printui.renameTemplateFolder" | "printui.deleteTemplateFolder" | "printui.moveTemplate" => {
             let op = match id {
@@ -929,30 +1341,37 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "printui.deleteTemplate" => {
             let name = p.get("name").and_then(Value::as_str).ok_or("missing name")?;
-            let before = app.print.user_templates.len();
-            app.print.user_templates.retain(|t| t.name != name);
-            if app.print.user_templates.len() == before {
-                return Err(format!("no user print template named {name}"));
-            }
-            if app.print.template.as_deref() == Some(name) {
+            let at = user_template_at(&app.print.user_templates, name).ok_or_else(|| format!("no user print template named {name}"))?;
+            let gone = app.print.user_templates.remove(at).name;
+            if app.print.template.as_deref() == Some(gone.as_str()) {
                 app.print.template = None;
             }
         }
         "printui.media" => {
-            let uri = p.get("uri").and_then(Value::as_str).unwrap_or(&app.print.printer_uri).trim().to_string();
+            let uri = string_param(p, "uri")?.unwrap_or(&app.print.printer_uri).trim().to_string();
             if uri.is_empty() {
                 return Err("no printer: give uri or choose one (printui.printers)".into());
             }
             app.print.printer_uri = uri.clone();
+            // what was read of the printer before is not this one's
+            forget_printer(&mut app.print);
             #[cfg(not(target_arch = "wasm32"))]
             {
+                if !asks_over_ipp(&uri, cfg!(windows)) {
+                    return Ok(state_json(app));
+                }
+                let asked = uri.clone();
                 crate::tasks::spawn(
                     app,
                     "Reading printer paper sizes",
                     crate::tasks::Row::Show("printer", lcc_engine::activity::Cancel::Drop("asks the printer about itself; writes nothing")),
                     move || lcc_print::ipp::printer_info(&uri),
-                    |app, ctx, r| {
+                    move |app, ctx, r| {
                         sync_trust(&mut app.print);
+                        // another printer was chosen while this one was being asked
+                        if app.print.printer_uri.trim() != asked {
+                            return;
+                        }
                         match r {
                             Ok(info) => {
                                 let n = info.media.len();
@@ -982,7 +1401,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     None => Ok(None),
                     Some(Value::Null) => Ok(Some(None)),
                     Some(Value::String(v)) if v.trim().is_empty() => Ok(Some(None)),
-                    Some(Value::String(v)) if v.len() <= 255 && v.chars().all(|c| c.is_ascii_graphic()) => Ok(Some(Some(v.clone()))),
+                    Some(Value::String(v)) if lcc_print::ipp::is_keyword(v) => Ok(Some(Some(v.clone()))),
                     Some(_) => Err(format!("{k} must be a printer keyword (no spaces) or null")),
                 }
             };
@@ -1007,7 +1426,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                             Some("high") => Some(5),
                             _ => None,
                         })
-                        .filter(|q| (3..=5).contains(q))
+                        .filter(|&q| i32::try_from(q).is_ok_and(|q| lcc_print::ipp::QUALITIES.contains(&q)))
                         .ok_or("printQuality must be 3 (draft), 4 (normal), 5 (high), their names, or null")?;
                     d.print_quality = Some(q as i32);
                 }
@@ -1015,8 +1434,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.print.settings.job.driver = d;
         }
         "printui.trustCertificate" => {
-            let uri = p.get("uri").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
-            let fp = match p.get("fingerprint").and_then(Value::as_str) {
+            let uri = string_param(p, "uri")?.map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
+            let fp = match string_param(p, "fingerprint")? {
                 Some(f) => f.to_string(),
                 None => app.print.untrusted.as_ref().map(|u| u.1.clone()).ok_or("no refused printer certificate: give fingerprint")?,
             };
@@ -1031,7 +1450,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "printui.trustOnFirstUse" => {
             let on = p.get("on").and_then(Value::as_bool).ok_or("on must be true or false")?;
             app.print.trust_on_first_use = on;
-            apply_trust(&app.print);
+            lcc_print::ipp::set_trust_on_first_use(on);
         }
         "printui.profile" => {
             let path = match p.get("path") {
@@ -1039,7 +1458,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                 Some(_) => return Err("path must be an ICC profile file or null".into()),
                 None => {
-                    let req = crate::pick::PickRequest::file("Choose Printer Profile", "ICC profile", &["icc", "icm"]);
+                    let req =
+                        crate::pick::PickRequest::file(crate::i18n::tr("Choose Printer Profile"), crate::i18n::tr("ICC profile"), &["icc", "icm"]);
                     match crate::pick::ask(app, id, p, "path", req, |_| None) {
                         crate::pick::Picked::Now(paths) => Some(paths.into_iter().next().ok_or("cancelled")?),
                         crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
@@ -1054,7 +1474,10 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.print.profile_name = job.profile_name;
         }
         "printui.printers" => {
-            let server = p.get("server").and_then(Value::as_str).unwrap_or(&app.print.cups_server).to_string();
+            let server = string_param(p, "server")?.unwrap_or(&app.print.cups_server).trim().to_string();
+            if server.is_empty() {
+                return Err("server must name a print server, such as localhost:631".into());
+            }
             app.print.cups_server = server.clone();
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1086,12 +1509,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let count = job_count(app, false);
             check_job_count(count, "a saved print", MAX_SAVED_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
-            let (mut doc, ids) = document(app)?;
+            let (_, ids) = document(app)?;
             if ids.is_empty() {
                 return Err("no photos to save in the print".into());
             }
-            doc.settings = Some(serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?);
-            let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+            let settings = serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?;
 
             let same = app.print.creation.filter(|c| {
                 app.session
@@ -1101,11 +1523,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             });
             let cid = match same {
                 Some(c) => {
-                    app.run("creation.update", json!({"id": c, "document": document}))?;
+                    app.run("creation.update", json!({"id": c, "settings": settings, "ids": ids}))?;
                     c
                 }
                 None => app
-                    .run("creation.save", json!({"kind": "print", "name": name, "document": document}))?
+                    .run("creation.save", json!({"kind": "print", "name": name, "settings": settings, "ids": ids}))?
                     .get("id")
                     .and_then(Value::as_u64)
                     .ok_or("the print was not saved")?,
@@ -1174,7 +1596,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if let Some(gone) = ids.iter().find(|id| app.session.catalog.photo(**id).is_none()) {
         return Err(format!("no photo {}", gone.0).into());
     }
-    let printer = p.get("printer").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
+    let printer = string_param(p, "printer")?.map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
+    let given_path = string_param(p, "path")?.map(str::to_string).filter(|s| !s.trim().is_empty());
     let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     // what needs no file and no printer: the address's form, then whether this computer can hold the job, then
     // whether a large one is wanted; only then is a file name asked for
@@ -1198,32 +1621,30 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     };
     let root = app.session.scratch_dir.clone();
     let asked = lcc_engine::creations::spill_asked(p).map_err(|e| e.to_string())?;
-    let spill = lcc_engine::creations::precheck_print(&doc, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
+    let shapes = lcc_engine::creations::photo_shapes(&app.session, &doc);
+    let spill = lcc_engine::creations::precheck_print(&doc, &shapes, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
     let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
     lcc_engine::creations::confirmed(p, review)?;
     let path = match settings.destination {
         Destination::Printer => String::new(),
-        Destination::Pdf | Destination::Jpeg => {
-            let given = p.get("path").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
-            match given {
-                Some(path) => path,
-                None => {
-                    let (ext, filter): (&'static [&'static str], &str) =
-                        if settings.destination == Destination::Pdf { (&["pdf"], "PDF") } else { (&["jpg", "jpeg"], "JPEG") };
-                    let name = if settings.destination == Destination::Pdf { "Print.pdf" } else { "Print.jpg" };
-                    let req = crate::pick::PickRequest::save("Print to File", filter, ext, name);
-                    let mut params = p.clone();
-                    if let Some(o) = params.as_object_mut() {
-                        o.insert("destination".into(), serde_json::to_value(&settings.destination).unwrap_or(Value::Null));
-                    }
-                    match crate::pick::ask(app, id, &params, "path", req, |_| None) {
-                        crate::pick::Picked::Now(paths) => paths.into_iter().next().ok_or("cancelled")?,
-                        crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
-                        crate::pick::Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
-                    }
+        Destination::Pdf | Destination::Jpeg => match given_path {
+            Some(path) => path,
+            None => {
+                let (ext, filter): (&'static [&'static str], &str) =
+                    if settings.destination == Destination::Pdf { (&["pdf"], "PDF") } else { (&["jpg", "jpeg"], "JPEG") };
+                let name = if settings.destination == Destination::Pdf { "Print.pdf" } else { "Print.jpg" };
+                let req = crate::pick::PickRequest::save(crate::i18n::tr("Print to File"), filter, ext, name);
+                let mut params = p.clone();
+                if let Some(o) = params.as_object_mut() {
+                    o.insert("destination".into(), serde_json::to_value(&settings.destination).unwrap_or(Value::Null));
+                }
+                match crate::pick::ask(app, id, &params, "path", req, |_| None) {
+                    crate::pick::Picked::Now(paths) => paths.into_iter().next().ok_or("cancelled")?,
+                    crate::pick::Picked::Later => return Ok(json!({"pending": "path"})),
+                    crate::pick::Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
                 }
             }
-        }
+        },
     };
     // every file this print writes, not only the one the user named: a JPEG print of several
     // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
@@ -1450,7 +1871,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp) {
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("{photos} photo(s) selected for print", photos = photos)).color(t.text_dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let s = app.print.settings.page.size;
-                    ui.label(egui::RichText::new(format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0)).color(t.text_dim));
+                    ui.label(egui::RichText::new(size_text(s, app.print.units)).color(t.text_dim));
                 });
             });
         });
@@ -1460,6 +1881,11 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     ensure_loaded(app);
+    if std::mem::take(&mut app.print.store.unshown)
+        && let Some(problem) = app.print.store.problem.clone()
+    {
+        app.toast_error(&ctx, problem);
+    }
     if !ctx.input(|i| i.pointer.any_down()) {
         persist_reported(app, Some(&ctx));
     }
@@ -1536,15 +1962,24 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                 ui.horizontal(|ui| {
                     let id = egui::Id::new("print-new-template");
                     let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-                    let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Template name")).desired_width(120.0));
-                    crate::access::label(&r, "Template name");
-                    app.text_focus |= r.has_focus();
+                    let r = crate::text_field::TextField::singleline("print:templateName", &mut name)
+                        .hint(crate::i18n::tr("Template name"))
+                        .width(120.0)
+                        .show(ui);
+                    app.text_focus |= r.response.has_focus();
                     ui.data_mut(|d| d.insert_temp(id, name.clone()));
                     let b = ui.button("+");
                     register(&ctx, "print:saveTemplate", b.rect);
                     if b.clicked() && !name.trim().is_empty() {
-                        cmd(app, &ctx, "printui.saveTemplate", json!({"name": name}));
-                        ui.data_mut(|d| d.insert_temp(id, String::new()));
+                        // only the applied template is saved over; any other name that is taken is refused
+                        let at = |n: &str| user_template_at(&app.print.user_templates, n.trim());
+                        let replace = at(&name).is_some() && app.print.template.as_deref().and_then(at) == at(&name);
+                        let saved = app.run("printui.saveTemplate", json!({"name": name, "replace": replace}));
+                        // a refused name stays in the box to be changed
+                        if saved.is_ok() {
+                            ui.data_mut(|d| d.insert_temp(id, String::new()));
+                        }
+                        app.report(&ctx, saved);
                     }
                 });
             }
@@ -1560,9 +1995,9 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                 ui.horizontal(|ui| {
                     let id = egui::Id::new("print-new-creation");
                     let mut name: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-                    let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("Name")).desired_width(120.0));
-                    crate::access::label(&r, "Name");
-                    app.text_focus |= r.has_focus();
+                    let r =
+                        crate::text_field::TextField::singleline("print:savedName", &mut name).hint(crate::i18n::tr("Name")).width(120.0).show(ui);
+                    app.text_focus |= r.response.has_focus();
                     ui.data_mut(|d| d.insert_temp(id, name.clone()));
                     let b = ui.button(crate::i18n::tr("Create Saved Print"));
                     register(&ctx, "print:saveCreation", b.rect);
@@ -1574,14 +2009,7 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
             }
             PanelId::PrintGuides => {
                 let g = &mut app.print;
-                for (k, label, v) in [
-                    ("show", "Show Guides", &mut g.show),
-                    ("rulers", "Rulers", &mut g.rulers),
-                    ("margins", "Margins and Gutters", &mut g.margins),
-                    ("cells", "Image Cells", &mut g.cells),
-                    ("bleed", "Page Bleed", &mut g.bleed),
-                    ("dimensions", "Dimensions", &mut g.dimensions),
-                ] {
+                for (k, label, v) in guide_flags(g) {
                     let r = ui.checkbox(v, crate::i18n::tr(label));
                     register(&ctx, format!("print:guide:{k}"), r.rect);
                 }
@@ -1620,38 +2048,40 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
     );
 }
 
+/// The layout styles the Layout Style panel offers, each as choosing it starts it on `page`.
+fn default_layouts(page: &lcc_layout::Page) -> [LayoutStyle; 3] {
+    let c = page.content();
+    let cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, c.w / 2.0, c.h / 2.0));
+    [
+        LayoutStyle::SingleImage { grid: lcc_layout::grid::Grid::new(1, 1) },
+        LayoutStyle::PicturePackage(lcc_print::PackageSpec { cells: vec![lcc_layout::Size::inches(5.0, 7.0)], gap: 9.0 }),
+        LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() }] },
+    ]
+}
+
+/// A settings slider. A value from a command, a template or an import that is outside the slider's
+/// range is kept until the slider is moved.
+fn slider<'a, N: egui::emath::Numeric>(value: &'a mut N, range: std::ops::RangeInclusive<N>) -> egui::Slider<'a> {
+    egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits)
+}
+
 fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
     let ctx = ui.ctx().clone();
     let before = app.print.settings.clone();
     let unit = app.print.units;
     let mut selected = app.print.selected;
     let mut new_cell = app.print.new_cell;
+    let shown = shown_page(app);
     // (Layout or Cells: the one that doesn't apply to the layout style isn't drawn)
     crate::panels::classic::stack(app, ui, crate::module::PRINT_RIGHT, "print-settings", crate::module::panel_applies, |app, ui, p| match p {
         PanelId::PrintStyle => {
             let s = &mut app.print.settings;
-            let style = match s.layout {
-                LayoutStyle::SingleImage { .. } => 0,
-                LayoutStyle::PicturePackage(_) => 1,
-                LayoutStyle::CustomPackage { .. } => 2,
-            };
-            for (i, label) in ["Single Image / Contact Sheet", "Picture Package", "Custom Package"].into_iter().enumerate() {
-                let r = ui.radio(style == i, crate::i18n::tr(label));
+            for (i, layout) in default_layouts(&s.page).into_iter().enumerate() {
+                let on = std::mem::discriminant(&layout) == std::mem::discriminant(&s.layout);
+                let r = ui.radio(on, crate::i18n::tr(layout.label()));
                 register(&ctx, format!("print:style:{i}"), r.rect);
-                if r.clicked() && style != i {
-                    s.layout = match i {
-                        0 => LayoutStyle::SingleImage { grid: lcc_layout::grid::Grid::new(1, 1) },
-                        1 => LayoutStyle::PicturePackage(lcc_print::PackageSpec { cells: vec![lcc_layout::Size::inches(5.0, 7.0)], gap: 9.0 }),
-                        _ => {
-                            let c = s.page.content();
-                            LayoutStyle::CustomPackage {
-                                pages: vec![lcc_layout::PageLayout {
-                                    cells: vec![lcc_layout::Cell::photo(lcc_layout::Rect::new(c.x, c.y, c.w / 2.0, c.h / 2.0))],
-                                    guides: Vec::new(),
-                                }],
-                            }
-                        }
-                    };
+                if r.clicked() && !on {
+                    s.layout = layout;
                 }
             }
         }
@@ -1666,17 +2096,17 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 im.stroke = stroke.then_some(lcc_layout::Stroke { width: 1.0, color: lcc_layout::BLACK });
             }
             if let Some(st) = &mut im.stroke {
-                ui.add(egui::Slider::new(&mut st.width, 0.25..=20.0).text(crate::i18n::tr("Width (pt)")));
+                ui.add(slider(&mut st.width, 0.25..=20.0).text(crate::i18n::tr("Width (pt)")));
             }
         }
         PanelId::PrintLayout => {
             let s = &mut app.print.settings;
             if let LayoutStyle::SingleImage { grid } = &mut s.layout {
                 {
-                    ui.add(egui::Slider::new(&mut grid.rows, 1..=15).text(crate::i18n::tr("Rows")));
-                    ui.add(egui::Slider::new(&mut grid.cols, 1..=15).text(crate::i18n::tr("Columns")));
-                    ui.add(egui::Slider::new(&mut grid.gutter_y, 0.0..=72.0).text(crate::i18n::tr("Vertical Gutter (pt)")));
-                    ui.add(egui::Slider::new(&mut grid.gutter_x, 0.0..=72.0).text(crate::i18n::tr("Horizontal Gutter (pt)")));
+                    ui.add(slider(&mut grid.rows, 1..=15).text(crate::i18n::tr("Rows")));
+                    ui.add(slider(&mut grid.cols, 1..=15).text(crate::i18n::tr("Columns")));
+                    ui.add(slider(&mut grid.gutter_y, 0.0..=72.0).text(crate::i18n::tr("Vertical Gutter (pt)")));
+                    ui.add(slider(&mut grid.gutter_x, 0.0..=72.0).text(crate::i18n::tr("Horizontal Gutter (pt)")));
                     ui.checkbox(&mut grid.keep_square, crate::i18n::tr("Keep Square"));
                 }
             }
@@ -1690,7 +2120,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         for (w, h) in [(2.0, 2.5), (2.5, 3.5), (3.0, 7.0), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
                             let r = ui.button(format!("{w}×{h}"));
                             register(&ctx, format!("print:addCell:{w}x{h}"), r.rect);
-                            if r.clicked() && spec.cells.len() < 64 {
+                            if r.clicked() && spec.cells.len() < MAX_CELLS {
                                 spec.cells.push(lcc_layout::Size::inches(w, h));
                             }
                         }
@@ -1722,15 +2152,17 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                     if ui.button(crate::i18n::tr("Clear Layout")).clicked() {
                         spec.cells.clear();
                     }
-                    ui.add(egui::Slider::new(&mut spec.gap, 0.0..=36.0).text(crate::i18n::tr("Gap (pt)")));
+                    ui.add(slider(&mut spec.gap, 0.0..=36.0).text(crate::i18n::tr("Gap (pt)")));
                 }
                 LayoutStyle::CustomPackage { pages } => {
+                    let at = package_page(pages.len(), shown);
                     ui.label(crate::i18n::tr("Drag cells on the page to move them."));
                     ui.label(crate::i18n::tr("Click a cell, then drag its corner to resize it."));
                     ui.horizontal_wrapped(|ui| {
                         for (w, h) in [(2.5, 3.5), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0)] {
                             if ui.button(format!("{w}×{h}")).clicked()
-                                && let Some(pg) = pages.first_mut()
+                                && let Some(pg) = pages.get_mut(at)
+                                && pg.cells.len() < MAX_CELLS
                             {
                                 let c = s.page.content();
                                 let sz = lcc_layout::Size::inches(w, h);
@@ -1739,7 +2171,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         }
                     });
                     if new_cell_row(ui, &ctx, &mut new_cell, unit)
-                        && let Some(pg) = pages.first_mut()
+                        && let Some(pg) = pages.get_mut(at)
                         && pg.cells.len() < MAX_CELLS
                     {
                         let c = s.page.content();
@@ -1747,7 +2179,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                         selected = Some(pg.cells.len() - 1);
                     }
                     let size = s.page.size;
-                    if let Some(pg) = pages.first_mut()
+                    if let Some(pg) = pages.get_mut(at)
                         && let Some(i) = selected.filter(|i| *i < pg.cells.len())
                     {
                         ui.label(crate::i18n::tr_format!("Selected cell {n}", n = i + 1));
@@ -1784,8 +2216,10 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                             selected = None;
                         }
                     }
-                    if ui.button(crate::i18n::tr("Clear Layout")).clicked()
-                        && let Some(pg) = pages.first_mut()
+                    let b = ui.button(crate::i18n::tr("Clear Layout"));
+                    register(&ctx, "print:clearLayout", b.rect);
+                    if b.clicked()
+                        && let Some(pg) = pages.get_mut(at)
                     {
                         pg.cells.clear();
                         selected = None;
@@ -1797,7 +2231,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
             let s = &mut app.print.settings;
             let m = &mut s.page.margins;
             for (label, v) in [("Left", &mut m.left), ("Right", &mut m.right), ("Top", &mut m.top), ("Bottom", &mut m.bottom)] {
-                ui.add(egui::Slider::new(v, 0.0..=216.0).text(crate::i18n::tr(label)));
+                ui.add(slider(v, 0.0..=216.0).text(crate::i18n::tr(label)));
             }
         }
         PanelId::PrintPage => {
@@ -1819,10 +2253,11 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 o.identity_plate = plate.then(|| lcc_print::job::IdentityPlate { text: lcc_brand::DISPLAY_NAME.to_string(), ..Default::default() });
             }
             if let Some(pl) = &mut o.identity_plate {
-                let r = ui.text_edit_singleline(&mut pl.text);
-                app.text_focus |= r.has_focus();
-                ui.add(egui::Slider::new(&mut pl.opacity, 0.0..=1.0).text(crate::i18n::tr("Opacity")));
-                ui.add(egui::Slider::new(&mut pl.size, 6.0..=96.0).text(crate::i18n::tr("Size")));
+                let r =
+                    crate::text_field::TextField::singleline("print:identityText", &mut pl.text).label(crate::i18n::tr("Identity Plate")).show(ui);
+                app.text_focus |= r.response.has_focus();
+                ui.add(slider(&mut pl.opacity, 0.0..=1.0).text(crate::i18n::tr("Opacity")));
+                ui.add(slider(&mut pl.size, 6.0..=96.0).text(crate::i18n::tr("Size")));
                 ui.checkbox(&mut pl.every_image, crate::i18n::tr("Render on every image"));
             }
             let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
@@ -1858,7 +2293,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                     }
                 });
             }
-            ui.add(egui::Slider::new(&mut o.font_size, 4.0..=24.0).text(crate::i18n::tr("Font Size")));
+            ui.add(slider(&mut o.font_size, 4.0..=24.0).text(crate::i18n::tr("Font Size")));
         }
         PanelId::PrintJob => {
             let s = &mut app.print.settings;
@@ -1873,7 +2308,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                 }
             });
             ui.checkbox(&mut s.job.draft, crate::i18n::tr("Draft Mode Printing"));
-            ui.add(egui::Slider::new(&mut s.job.dpi, 72.0..=720.0).step_by(1.0).text(crate::i18n::tr("Print Resolution (ppi)")));
+            ui.add(slider(&mut s.job.dpi, 72.0..=720.0).step_by(1.0).text(crate::i18n::tr("Print Resolution (ppi)")));
             ui.horizontal(|ui| {
                 use lcc_print::PrintSharpening;
                 let mut on = s.job.sharpening != PrintSharpening::Off;
@@ -1907,14 +2342,21 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
             color_management(ui, app, &ctx);
             let s = &mut app.print.settings;
             if s.destination == Destination::Jpeg {
-                ui.add(egui::Slider::new(&mut s.job.jpeg_quality, 10..=100).text(crate::i18n::tr("JPEG Quality")));
+                ui.add(slider(&mut s.job.jpeg_quality, 10..=100).text(crate::i18n::tr("JPEG Quality")));
             }
             if s.destination == Destination::Printer {
-                ui.add(egui::Slider::new(&mut s.job.copies, 1..=99).text(crate::i18n::tr("Copies")));
+                ui.add(slider(&mut s.job.copies, 1..=lcc_print::job::MAX_COPIES).logarithmic(true).text(crate::i18n::tr("Copies")));
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut app.print.printer_uri).hint_text("ipp://host/printers/name").desired_width(190.0));
-                    crate::access::label(&r, "Printer address");
-                    app.text_focus |= r.has_focus();
+                    let r = crate::text_field::TextField::singleline("print:printerUri", &mut app.print.printer_uri)
+                        .hint("ipp://host/printers/name")
+                        .label(crate::i18n::tr("Printer address"))
+                        .width(190.0)
+                        .show(ui);
+                    app.text_focus |= r.response.has_focus();
+                    if r.response.changed() {
+                        // the paper sizes on show are the other address's
+                        forget_printer(&mut app.print);
+                    }
                     let b = ui.button(crate::i18n::tr("Find"));
                     register(&ctx, "print:findPrinters", b.rect);
                     if b.clicked() {
@@ -2112,8 +2554,8 @@ fn color_management(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     let r = ui.checkbox(&mut c.adjust, crate::i18n::tr("Print Adjustment"));
     register(ctx, "print:adjust", r.rect);
     if c.adjust {
-        ui.add(egui::Slider::new(&mut c.brightness, -100.0..=100.0).step_by(1.0).text(crate::i18n::tr("Brightness")));
-        ui.add(egui::Slider::new(&mut c.contrast, -100.0..=100.0).step_by(1.0).text(crate::i18n::tr("Contrast")));
+        ui.add(slider(&mut c.brightness, -100.0..=100.0).step_by(1.0).text(crate::i18n::tr("Brightness")));
+        ui.add(slider(&mut c.contrast, -100.0..=100.0).step_by(1.0).text(crate::i18n::tr("Contrast")));
     }
 }
 
@@ -2122,9 +2564,8 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let s = app.print.settings.page.size;
     let landscape = s.w > s.h;
-    let cur = lcc_print::job::paper_for(s)
-        .map(|p| crate::i18n::tr(p.label).to_string())
-        .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
+    let units = app.print.units;
+    let cur = paper_text(s, units);
     child.label(crate::i18n::tr("Page Setup:"));
     let resp = egui::ComboBox::from_id_salt("print-paper").selected_text(cur).width(200.0).show_ui(&mut child, |ui| {
         for p in PAPERS {
@@ -2136,7 +2577,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
             ui.separator();
             ui.label(egui::RichText::new(crate::i18n::tr("Printer paper")).small().weak());
             for m in app.print.media.clone() {
-                let label = format!("{}  ({:.2} × {:.2} in)", m.name, m.size.w / 72.0, m.size.h / 72.0);
+                let label = format!("{}  ({})", m.name, size_text(m.size, units));
                 if ui.pick_label(false, label).clicked() {
                     cmd(app, &ctx, "printui.pageSetup", json!({"media": m.name, "landscape": landscape}));
                 }
@@ -2172,17 +2613,28 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         }
     };
     app.print.page = shown;
+    let (output, doc) = as_output(&app.print.settings, doc, &mut |id| {
+        id.parse::<u64>().ok().and_then(|n| app.renderer.thumb(PhotoId(n))).map(|t| (t.size[0], t.size[1]))
+    });
     let Some(layout) = doc.pages.first() else { return };
     let page = &doc.page;
     let rulers = app.print.rulers;
+    let warning = app.print.settings.captions_crowded(layout, page.size).then(|| {
+        let text = crate::i18n::tr("Photo Info has no room under some photos on this page").to_string();
+        p.layout(text, t.font(12.0), t.caution, area.width() - 24.0)
+    });
+    // the warning has its own lines under the page number
+    let below = 24.0 + warning.as_ref().map_or(0.0, |g| g.size().y + 4.0);
     let inner = Rect::from_min_max(
         pos2(area.left() + 24.0 + if rulers { RULER } else { 0.0 }, bar.bottom() + 12.0 + if rulers { RULER } else { 0.0 }),
-        area.max - vec2(24.0, 24.0),
+        area.max - vec2(24.0, below),
     );
     if inner.width() < 20.0 || inner.height() < 20.0 {
         return;
     }
-    let k = (inner.width() / page.size.w).min(inner.height() / page.size.h);
+    // the crop marks a PDF adds around the page are kept in view
+    let reach = crop_mark_reach(&output);
+    let k = (inner.width() / (page.size.w + 2.0 * reach)).min(inner.height() / (page.size.h + 2.0 * reach));
     let sheet = Rect::from_center_size(inner.center(), vec2(page.size.w * k, page.size.h * k));
     let to = |x: f32, y: f32| pos2(sheet.left() + x * k, sheet.top() + y * k);
     let rect = |r: &lcc_layout::Rect| Rect::from_min_size(to(r.x, r.y), vec2(r.w * k, r.h * k));
@@ -2218,7 +2670,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
     let pi = app.print.page;
-    for (i, cell) in layout.cells.iter().enumerate() {
+    for cell in &layout.cells {
         let r = rect(&cell.rect);
         match &cell.kind {
             CellKind::Photo(ph) => {
@@ -2227,7 +2679,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                     continue;
                 };
                 crate::panels::grid::request_thumb(app, id, 512, 6);
-                draw_photo(&p, app, id, r, ph);
+                draw_photo(&p, app, id, r, ph, k);
                 if show_cells {
                     p.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(150)), StrokeKind::Inside);
                 }
@@ -2239,26 +2691,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                     p.galley(br.min + vec2(3.0, 1.0), g, Color32::WHITE);
                 }
             }
-            CellKind::Graphic(g) => {
-                // cut guides are hairlines: at least a pixel wide on screen
-                let r = if r.width() < 1.0 || r.height() < 1.0 {
-                    r.expand2(vec2((1.0 - r.width()).max(0.0) / 2.0, (1.0 - r.height()).max(0.0) / 2.0))
-                } else {
-                    r
-                };
-                if let Some(f) = g.fill {
-                    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(f[0], f[1], f[2], f[3]));
-                }
-                if let Some(s) = g.stroke.filter(|s| s.width.is_finite() && s.width > 0.0) {
-                    let c = s.color;
-                    p.rect_stroke(
-                        r,
-                        0.0,
-                        Stroke::new((s.width * k).max(1.0), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])),
-                        StrokeKind::Inside,
-                    );
-                }
-            }
+            CellKind::Graphic(g) => draw_graphic(&p, r, g, k),
             CellKind::Text(tc) => {
                 let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
                 let c = tc.style.color;
@@ -2271,18 +2704,20 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                     );
                     continue;
                 }
-                let (x, al) = match tc.style.align {
-                    Align::Left => (r.left(), Align2::LEFT_TOP),
-                    Align::Center => (r.center().x, Align2::CENTER_TOP),
-                    Align::Right => (r.right(), Align2::RIGHT_TOP),
+                let (x, halign) = match tc.style.align {
+                    Align::Left => (r.left(), egui::Align::LEFT),
+                    Align::Center => (r.center().x, egui::Align::Center),
+                    Align::Right => (r.right(), egui::Align::RIGHT),
                 };
-                let clip = p.with_clip_rect(r.expand(1.0).intersect(area));
-                clip.text(pos2(x, r.top()), al, s, t.font(size), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+                // wrapped to the cell's width, as the export wraps it
+                let mut job = egui::text::LayoutJob::simple(s, t.font(size), rgba(c), r.width());
+                job.halign = halign;
+                let galley = p.layout_job(job);
+                p.with_clip_rect(r.expand(1.0).intersect(area)).galley(pos2(x, r.top()), galley, rgba(c));
             }
         }
-        let _ = i;
     }
-    for seg in crop_mark_segments(&app.print.settings, sheet) {
+    for seg in crop_mark_segments(&output, sheet, k) {
         p.line_segment(seg, Stroke::new(1.0, Color32::from_gray(200).gamma_multiply(0.8)));
     }
     // the snap grid, while cells can be dragged onto it
@@ -2310,19 +2745,22 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         };
     }
     if rulers {
-        draw_rulers(&p, &t, sheet, k, page.size, app.print.units);
+        draw_rulers(&p, &t, sheet, 6.0 + reach * k, k, page.size, app.print.units);
     }
     if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
-        custom_drag(ui, app, sheet, k);
+        custom_drag(ui, app, sheet, k, shown);
     }
 
     p.text(
-        pos2(sheet.center().x, sheet.bottom() + 12.0),
+        pos2(sheet.center().x, sheet.bottom() + 12.0 + reach * k),
         Align2::CENTER_CENTER,
         crate::i18n::tr_format!("Page {page} of {pages}", page = pi + 1, pages = n),
         t.font(11.0),
         t.text_dim,
     );
+    if let Some(g) = warning {
+        p.galley(pos2(area.center().x - g.size().x / 2.0, sheet.bottom() + 22.0 + reach * k), g, t.caution);
+    }
     if app.print.info_overlay {
         let rows = info_rows(&app.print, page.size, pi, n);
         if let Some(r) = crate::overlay::paint(&ui.painter_at(area), &t, area, crate::overlay::Corner::BottomLeft, vec2(0.0, 0.0), &rows) {
@@ -2335,6 +2773,11 @@ fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
     if let Some(p) = lcc_print::job::paper_for(size) {
         return crate::i18n::tr(p.label).to_string();
     }
+    size_text(size, unit)
+}
+
+/// A page's width and height in `unit`.
+fn size_text(size: lcc_layout::Size, unit: Unit) -> String {
     let per = unit.per_inch() as f32 / 72.0;
     format!("{:.2} × {:.2} {}", size.w * per, size.h * per, unit.label())
 }
@@ -2354,7 +2797,38 @@ pub fn info_rows(pu: &PrintUi, size: lcc_layout::Size, page: usize, pages: usize
     ]
 }
 
-fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_layout::PhotoCell) {
+fn rgba(c: lcc_layout::Color) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+/// A rectangle or ellipse cell, `k` egui points a page point; its stroke lies inside its edge.
+fn draw_graphic(p: &egui::Painter, r: Rect, g: &lcc_layout::GraphicCell, k: f32) {
+    // cut guides are hairlines: at least a pixel wide on screen
+    let r = r.expand2(vec2((1.0 - r.width()).max(0.0) / 2.0, (1.0 - r.height()).max(0.0) / 2.0));
+    let stroke = g.stroke.filter(|s| s.width.is_finite() && s.width > 0.0).map(|s| Stroke::new((s.width * k).max(1.0), rgba(s.color)));
+    match g.shape {
+        lcc_layout::Shape::Rect => {
+            if let Some(f) = g.fill {
+                p.rect_filled(r, 0.0, rgba(f));
+            }
+            if let Some(s) = stroke {
+                p.rect_stroke(r, 0.0, s, StrokeKind::Inside);
+            }
+        }
+        lcc_layout::Shape::Ellipse => {
+            let radius = r.size() / 2.0;
+            if let Some(f) = g.fill {
+                p.add(egui::epaint::EllipseShape::filled(r.center(), radius, rgba(f)));
+            }
+            if let Some(s) = stroke {
+                let mid = (radius - vec2(s.width, s.width) / 2.0).max(vec2(0.0, 0.0));
+                p.add(egui::epaint::EllipseShape::stroke(r.center(), mid, s));
+            }
+        }
+    }
+}
+
+fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_layout::PhotoCell, k: f32) {
     let Some(tex) = app.renderer.thumb(id) else {
         p.rect_filled(r, 0.0, Color32::from_gray(120));
         return;
@@ -2388,13 +2862,19 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     p.add(egui::Shape::mesh(mesh));
-    if let Some(st) = ph.stroke {
-        let c = st.color;
-        let k = r.width() / cell.w.max(1.0);
-        let _ = k;
-        p.rect_stroke(vis, 0.0, Stroke::new(st.width.max(0.5), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])), StrokeKind::Inside);
+    if let Some(st) = ph.stroke.filter(|s| s.width.is_finite() && s.width > 0.0) {
+        p.rect_stroke(vis, 0.0, Stroke::new((st.width * k).max(1.0), rgba(st.color)), StrokeKind::Inside);
     }
-    let _ = Fit::Fit;
+}
+
+/// The page and settings as they come out: a printer is sent a page the size of the paper, with any crop marks on
+/// it at each picture's corners ([`PrintSettings::for_paper`]), so none are drawn around the sheet.
+fn as_output(settings: &PrintSettings, doc: Document, size_of: &mut dyn FnMut(&str) -> Option<(usize, usize)>) -> (PrintSettings, Document) {
+    if settings.destination != Destination::Printer {
+        return (settings.clone(), doc);
+    }
+    let (settings, doc, _) = settings.for_paper(&doc, size_of);
+    (settings, doc)
 }
 
 /// Whether the page has crop (trim) marks at all, so whether the Page panel offers the Crop Marks
@@ -2404,32 +2884,44 @@ fn page_has_crop_marks(layout: &LayoutStyle) -> bool {
     matches!(layout, LayoutStyle::SingleImage { .. })
 }
 
-/// The preview's crop mark segments around `sheet`: the marks the PDF draws, none when it draws none.
-fn crop_mark_segments(settings: &PrintSettings, sheet: Rect) -> Vec<[Pos2; 2]> {
+/// How far out from the page a saved PDF's crop marks start (points); `None` when the output has none
+/// around its page (a JPEG draws none, and a printer job carries them on the page itself).
+fn crop_mark_offset(settings: &PrintSettings) -> Option<f32> {
+    let drawn = settings.destination == Destination::Pdf && settings.page_crop_marks();
+    drawn.then(|| (lcc_print::output::MARK_OFFSET as f32).max(settings.page.bleed.max(0.0)))
+}
+
+/// The paper (points) a saved PDF adds on each side of the page for its crop marks.
+fn crop_mark_reach(settings: &PrintSettings) -> f32 {
+    crop_mark_offset(settings).map_or(0.0, |offset| offset + lcc_print::output::MARK_LENGTH as f32)
+}
+
+/// The preview's crop mark segments around `sheet`, `k` egui points a page point: where the PDF draws them.
+fn crop_mark_segments(settings: &PrintSettings, sheet: Rect, k: f32) -> Vec<[Pos2; 2]> {
     let mut out = Vec::new();
-    if !settings.page_crop_marks() {
-        return out;
-    }
-    let m = 12.0;
+    let Some(offset) = crop_mark_offset(settings) else { return out };
+    let (near, far) = (offset * k, crop_mark_reach(settings) * k);
     for (x, dx) in [(sheet.left(), -1.0), (sheet.right(), 1.0)] {
         for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
-            out.push([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)]);
-            out.push([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))]);
+            out.push([pos2(x + dx * near, y), pos2(x + dx * far, y)]);
+            out.push([pos2(x, y + dy * near), pos2(x, y + dy * far)]);
         }
     }
     out
 }
 
-fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_layout::Size, unit: Unit) {
-    let top = Rect::from_min_max(pos2(sheet.left(), sheet.top() - RULER - 6.0), pos2(sheet.right(), sheet.top() - 6.0));
-    let left = Rect::from_min_max(pos2(sheet.left() - RULER - 6.0, sheet.top()), pos2(sheet.left() - 6.0, sheet.bottom()));
+/// Rulers above and left of `sheet`, `gap` egui points out (clear of any crop marks).
+fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, gap: f32, k: f32, size: lcc_layout::Size, unit: Unit) {
+    let top = Rect::from_min_max(pos2(sheet.left(), sheet.top() - RULER - gap), pos2(sheet.right(), sheet.top() - gap));
+    let left = Rect::from_min_max(pos2(sheet.left() - RULER - gap, sheet.top()), pos2(sheet.left() - gap, sheet.bottom()));
     for r in [top, left] {
         p.rect_filled(r, 0.0, t.chrome);
     }
     let col = t.text_dim;
 
     let (major, subs, per) = match unit {
-        Unit::Inches | Unit::Points => (72.0, 4u32, 1u32),
+        Unit::Inches => (72.0, 4u32, 1u32),
+        Unit::Points => (72.0, 4, 72),
         Unit::Centimeters => (pt_per(Unit::Centimeters), 2, 1),
         Unit::Millimeters => (pt_per(Unit::Centimeters), 2, 10),
     };
@@ -2482,12 +2974,13 @@ pub fn snap_targets(snap: Snap, grid: f32, page: &lcc_layout::Page, layout: &lcc
     }
 }
 
-fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
+fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32, shown: usize) {
     let page = app.print.settings.page.clone();
     let (snap, grid) = (app.print.snap, app.print.grid_size);
     let mut selected = app.print.selected;
     let LayoutStyle::CustomPackage { pages } = &mut app.print.settings.layout else { return };
-    let Some(pg) = pages.first_mut() else { return };
+    let at = package_page(pages.len(), shown);
+    let Some(pg) = pages.get_mut(at) else { return };
     let n = pg.cells.len();
     if selected.is_some_and(|i| i >= n) {
         selected = None;
@@ -2516,6 +3009,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             if let Some(c) = pg.cells.get_mut(i) {
                 let moved = lcc_layout::Rect::new(raw[0], raw[1], c.rect.w, c.rect.h);
                 c.rect = lcc_layout::snap::snap_move(moved, &targets, tol).0;
+                place_on_page(&mut c.rect, page.size);
             }
         }
         if resp.hovered() {
@@ -2577,13 +3071,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_patches_nested_settings() {
-        let mut a = json!({"page": {"size": {"w": 1, "h": 2}}, "job": {"dpi": 240}});
-        merge(&mut a, &json!({"job": {"dpi": 300}, "page": {"size": {"w": 5}}}));
-        assert_eq!(a, json!({"page": {"size": {"w": 5, "h": 2}}, "job": {"dpi": 300}}));
-    }
-
-    #[test]
     fn template_folders_group_user_templates_and_persist() {
         let dir = lcc_testkit::TempDir::new("lcc-print-folders");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2608,7 +3095,7 @@ mod tests {
         app.run("printui.saveTemplate", json!({"name": "Sheet", "folder": "weddings"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Plain"})).unwrap();
 
-        app.run("printui.saveTemplate", json!({"name": "Sheet"})).unwrap();
+        app.run("printui.saveTemplate", json!({"name": "Sheet", "replace": true})).unwrap();
         assert_eq!(app.print.user_templates.iter().find(|t| t.name == "Sheet").and_then(|t| t.folder.clone()).as_deref(), Some("Weddings"));
         let r = app.run("printui.moveTemplate", json!({"name": "Plain", "folder": "Proofs"})).unwrap();
         assert_eq!(r["moved"], true);
@@ -2874,7 +3361,8 @@ mod tests {
         for (name, mut s) in builtin_templates() {
             for crop in [false, true] {
                 s.options.crop_marks = crop;
-                let drawn = !crop_mark_segments(&s, sheet).is_empty();
+                s.destination = Destination::Pdf;
+                let drawn = !crop_mark_segments(&s, sheet, 1.0).is_empty();
                 assert_eq!(drawn, s.page_crop_marks(), "{name} with Crop Marks {crop}");
                 // the box is offered where the setting means something
                 assert_eq!(
@@ -2890,18 +3378,47 @@ mod tests {
             offered.push(page_has_crop_marks(&s.layout));
         }
         assert!(offered.contains(&true) && offered.contains(&false), "single and package layouts both covered");
-        let mut single = PrintSettings::default();
+        let mut single = PrintSettings { destination: Destination::Pdf, ..PrintSettings::default() };
         single.options.crop_marks = true;
-        let segs = crop_mark_segments(&single, sheet);
-        assert_eq!(segs.len(), 8, "two marks at each corner");
-        assert!(segs.iter().all(|[a, b]| !sheet.contains(*a) || !sheet.contains(*b)) && segs.iter().all(|[a, _]| a.x.is_finite()));
+        // where the PDF draws them: 9 pt out (or the bleed, when that is wider) and 18 pt long, zoomed
+        for (bleed, k, near) in [(0.0, 1.0, 9.0), (0.0, 0.5, 4.5), (8.9, 1.0, 9.0), (9.0, 1.0, 9.0), (9.1, 1.0, 9.1), (30.0, 2.0, 60.0)] {
+            single.page.bleed = bleed;
+            let segs = crop_mark_segments(&single, sheet, k);
+            assert_eq!(segs.len(), 8, "two marks at each corner");
+            let [a, b] = segs[0];
+            assert!((sheet.left() - a.x - near).abs() < 1e-3 && (a.x - b.x - 18.0 * k).abs() < 1e-3, "bleed {bleed} zoom {k}: {a} {b}");
+            assert_eq!(a.y, sheet.top());
+        }
+        // a JPEG file has none
+        single.destination = Destination::Jpeg;
+        assert!(crop_mark_segments(&single, sheet, 1.0).is_empty());
         // a package saved with Crop Marks on draws none
         let mut package = builtin_templates().into_iter().map(|(_, s)| s).find(|s| matches!(s.layout, LayoutStyle::PicturePackage(_))).unwrap();
         package.options.crop_marks = true;
-        assert!(crop_mark_segments(&package, sheet).is_empty());
+        package.destination = Destination::Pdf;
+        assert!(crop_mark_segments(&package, sheet, 1.0).is_empty());
         let mut custom = package.clone();
         custom.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() }] };
-        assert!(crop_mark_segments(&custom, sheet).is_empty());
+        assert!(crop_mark_segments(&custom, sheet, 1.0).is_empty());
+    }
+
+    #[test]
+    fn the_preview_of_a_printer_job_has_its_crop_marks_on_the_page() {
+        let sheet = Rect::from_min_max(pos2(0.0, 0.0), pos2(612.0, 792.0));
+        let mut s = PrintSettings::default();
+        s.options.crop_marks = true;
+        let drawn = |destination: Destination| {
+            let mut s = s.clone();
+            s.destination = destination;
+            let doc = s.build(&["1".to_string()]).unwrap();
+            let (output, doc) = as_output(&s, doc, &mut |_| Some((3, 2)));
+            let on_page = doc.pages[0].cells.iter().filter(|c| matches!(c.kind, CellKind::Graphic(_))).count();
+            (crop_mark_segments(&output, sheet, 1.0).len(), on_page)
+        };
+        assert_eq!(drawn(Destination::Printer), (0, 8));
+        assert_eq!(drawn(Destination::Pdf), (8, 0));
+        // a JPEG file draws none
+        assert_eq!(drawn(Destination::Jpeg), (0, 0));
     }
 
     #[test]
@@ -2940,6 +3457,543 @@ mod tests {
         let mut broken = open();
         assert!(broken.run("printui.state", json!({})).unwrap()["userTemplates"].as_array().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn store_dir(name: &str) -> lcc_testkit::TempDir {
+        let dir = lcc_testkit::TempDir::new(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An app whose `print.json` is in `dir`.
+    fn app_in(dir: &std::path::Path) -> LccApp {
+        let mut s = lcc_engine::Session::with_demo();
+        s.remote.connections_path = Some(dir.join("connections.json"));
+        LccApp::new(s, crate::Services::default())
+    }
+
+    fn template_entry(name: &str) -> Value {
+        json!({"name": name, "settings": serde_json::to_value(PrintSettings::default()).unwrap()})
+    }
+
+    fn read_json(path: &std::path::Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Entries, keys and values this version can't read are not lost when the file is rewritten, and
+    /// the file as it was is copied beside it first. Opening alone writes nothing.
+    #[test]
+    fn what_print_json_holds_that_cannot_be_read_is_kept() {
+        let dir = store_dir("lcc-print-unread");
+        let newer = json!({"name": "Newer", "settings": {"destination": "hologram"}});
+        let file = json!({
+            "userTemplates": [
+                {"name": "Good", "settings": serde_json::to_value(PrintSettings::default()).unwrap(), "note": "mine"},
+                newer,
+                17,
+                {"name": "  ", "settings": {}},
+                {"name": "No settings"},
+                {"name": "Odd folder", "folder": 3, "settings": {}},
+            ],
+            "trustedCertificates": [{"printer": "p:631", "fingerprint": "zz"}, "text"],
+            "units": "furlong",
+            "fromALaterVersion": {"a": [1, 2]},
+        });
+        let bytes = serde_json::to_vec(&file).unwrap();
+        std::fs::write(dir.join("print.json"), &bytes).unwrap();
+
+        let mut app = app_in(&dir);
+        let st = app.run("printui.state", json!({})).unwrap();
+        assert_eq!(st["userTemplates"], json!(["Good"]));
+        assert!(st["storeWarning"].as_str().is_some_and(|w| w.contains("print.json")), "{st}");
+        assert_eq!(std::fs::read(dir.join("print.json")).unwrap(), bytes, "opening writes nothing");
+        assert!(!dir.join("print-unread.json").exists());
+
+        app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), bytes, "the file as it was");
+        let now = read_json(&dir.join("print.json"));
+        assert_eq!(now["fromALaterVersion"], json!({"a": [1, 2]}));
+        assert_eq!(now["userTemplates"][0]["note"], "mine", "a key of an entry this version doesn't know");
+        for kept in file["userTemplates"].as_array().unwrap().iter().skip(1) {
+            assert!(now["userTemplates"].as_array().unwrap().contains(kept), "{kept} is kept: {now}");
+        }
+        assert_eq!(now["trustedCertificates"], file["trustedCertificates"]);
+        app.run("printui.set", json!({"settings": {"job": {"dpi": 201}}})).unwrap();
+        assert!(!dir.join("print-unread-2.json").exists(), "one copy a damaged file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Entries that stay in the file are no reason to copy it: a copy made for them would be made again every
+    /// session, until no more could be and nothing was saved. A setting that would be dropped is.
+    #[test]
+    fn print_json_is_copied_only_when_writing_it_would_lose_something() {
+        let dir = store_dir("lcc-print-kept-only");
+        let newer = json!({"name": "Newer", "settings": {"destination": "hologram"}});
+        let refused = json!({"printer": "ipp://[", "fingerprint": "0".repeat(64)});
+        std::fs::write(dir.join("print.json"), json!({"userTemplates": [newer], "trustedCertificates": [refused]}).to_string()).unwrap();
+        for dpi in [200, 201] {
+            let mut app = app_in(&dir);
+            let st = app.run("printui.state", json!({})).unwrap();
+            assert!(st["storeWarning"].as_str().is_some_and(|w| w.contains("print.json")), "{st}");
+            app.run("printui.set", json!({"settings": {"job": {"dpi": dpi}}})).unwrap();
+            let now = read_json(&dir.join("print.json"));
+            assert_eq!(now["userTemplates"], json!([newer]));
+            assert_eq!(now["trustedCertificates"], json!([refused]));
+        }
+        assert!(!dir.join("print-unread.json").exists());
+
+        let mut later = serde_json::to_value(PrintSettings::default()).unwrap();
+        later["job"]["foil"] = json!("gold");
+        for file in [json!({"settings": later}), json!({"userTemplates": [{"name": "Foil", "settings": later}]})] {
+            let _ = std::fs::remove_file(dir.join("print-unread.json"));
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(dir.join("print.json"), &bytes).unwrap();
+            app_in(&dir).run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+            assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), bytes, "{file}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_print_json_is_copied_before_it_is_replaced() {
+        let dir = store_dir("lcc-print-damaged");
+        let damaged: [&[u8]; 8] = [
+            b"{not json",
+            b"",
+            b"[]",
+            b"null",
+            br#"{"settings": {"job": {"dpi": -5}}}"#,
+            br#"{"userTemplates": {"Mine": 1}}"#,
+            br#"{"templateFolders": [1]}"#,
+            br#"{"version": 2}"#,
+        ];
+        let copy = |i: usize| dir.join(if i == 0 { "print-unread.json".to_string() } else { format!("print-unread-{}.json", i + 1) });
+        for (i, bytes) in damaged.iter().enumerate() {
+            std::fs::write(dir.join("print.json"), bytes).unwrap();
+            let mut app = app_in(&dir);
+            app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+            assert_eq!(std::fs::read(copy(i)).unwrap(), *bytes, "{}", String::from_utf8_lossy(bytes));
+            assert_eq!(read_json(&dir.join("print.json"))["settings"]["job"]["dpi"].as_f64(), Some(200.0));
+        }
+        // the same damage again is already copied
+        std::fs::write(dir.join("print.json"), damaged[0]).unwrap();
+        app_in(&dir).run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        assert!(!copy(damaged.len()).exists());
+        // no copy can be made: the file stays as it is
+        let dir2 = store_dir("lcc-print-no-copy");
+        std::fs::write(dir2.join("print.json"), b"{not json").unwrap();
+        for i in 1..=MAX_STORE_COPIES {
+            let name = if i == 1 { "print-unread.json".to_string() } else { format!("print-unread-{i}.json") };
+            std::fs::create_dir(dir2.join(name)).unwrap();
+        }
+        let mut app = app_in(&dir2);
+        app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        assert_eq!(std::fs::read(dir2.join("print.json")).unwrap(), b"{not json");
+        assert!(app.run("printui.state", json!({})).unwrap()["saveError"].is_string());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    /// A file that can't be read (not a plain file, or past the cap) is never written over.
+    #[test]
+    fn a_print_json_that_cannot_be_read_is_not_written() {
+        let dir = store_dir("lcc-print-too-large");
+        let path = dir.join("print.json");
+        let size = |n: u64| std::fs::File::create(&path).unwrap().set_len(n).unwrap();
+        size(MAX_STORE_BYTES);
+        let mut at = app_in(&dir);
+        ensure_loaded(&mut at);
+        assert!(matches!(at.print.store.hold, Hold::CopyFirst(_)), "at the cap the file is read");
+        size(MAX_STORE_BYTES + 1);
+        let mut over = app_in(&dir);
+        over.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_STORE_BYTES + 1);
+        let st = over.run("printui.state", json!({})).unwrap();
+        assert!(st["saveError"].is_string() && st["storeWarning"].is_string(), "{st}");
+
+        // once it is out of the way there is nothing to lose, and saving resumes
+        std::fs::remove_file(&path).unwrap();
+        over.run("printui.set", json!({"settings": {"job": {"dpi": 201}}})).unwrap();
+        assert_eq!(read_json(&path)["settings"]["job"]["dpi"].as_f64(), Some(201.0));
+        assert!(over.run("printui.state", json!({})).unwrap()["saveError"].is_null());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut folder = app_in(&dir);
+        folder.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        assert!(matches!(folder.print.store.hold, Hold::Unreadable(_)));
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every saved template is loaded and written back, however many; trusted certificates past the
+    /// most used stay in the file.
+    #[test]
+    fn a_long_print_json_is_not_truncated() {
+        for n in [MAX_CERTIFICATES - 1, MAX_CERTIFICATES, MAX_CERTIFICATES + 1] {
+            let dir = store_dir("lcc-print-long");
+            let fingerprint = vec!["AB"; 32].join(":");
+            let certificates: Vec<Value> = (0..n).map(|i| json!({"printer": format!("long{i}:631"), "fingerprint": fingerprint})).collect();
+            let templates: Vec<Value> = (0..n).map(|i| template_entry(&format!("T{i}"))).collect();
+            let file = json!({"userTemplates": templates, "trustedCertificates": certificates});
+            std::fs::write(dir.join("print.json"), file.to_string()).unwrap();
+            let mut app = app_in(&dir);
+            ensure_loaded(&mut app);
+            assert_eq!(app.print.user_templates.len(), n);
+            assert_eq!(app.print.trusted_certs.len(), n.min(MAX_CERTIFICATES));
+            assert_eq!(app.print.store.problem.is_some(), n > MAX_CERTIFICATES, "{n}");
+            app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+            let now = read_json(&dir.join("print.json"));
+            assert_eq!(now["userTemplates"].as_array().unwrap().len(), n);
+            assert_eq!(now["trustedCertificates"].as_array().unwrap().len(), n);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn templates_that_share_a_name_are_told_apart_and_guides_persist() {
+        let dir = store_dir("lcc-print-names");
+        let names = ["Mine", "mine", "2×2 Cells", "Mine 2"];
+        let file = json!({"userTemplates": names.map(template_entry)}).to_string();
+        std::fs::write(dir.join("print.json"), &file).unwrap();
+        let mut app = app_in(&dir);
+        let st = app.run("printui.state", json!({})).unwrap();
+        assert_eq!(st["userTemplates"], json!(["Mine", "mine 2", "2×2 Cells 2", "Mine 2 2"]));
+        assert!(st["storeWarning"].as_str().is_some_and(|w| w.contains("renamed")), "{st}");
+        assert!(!dir.join("print-unread.json").exists(), "opening writes nothing");
+
+        for key in ["show", "rulers", "margins", "cells", "bleed"] {
+            app.run("printui.guides", json!({ key: false })).unwrap();
+        }
+        app.run("printui.guides", json!({"dimensions": true})).unwrap();
+        assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), file.as_bytes(), "the names as they were");
+        let mut again = app_in(&dir);
+        let g = again.run("printui.state", json!({})).unwrap()["guides"].clone();
+        for (key, want) in [("show", false), ("rulers", false), ("margins", false), ("cells", false), ("bleed", false), ("dimensions", true)] {
+            assert_eq!(g[key], want, "{key}: {g}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// However many templates share a name, the file is read: looking for a free name doesn't try every number again
+    /// for each of them.
+    #[test]
+    fn a_file_of_templates_with_one_name_is_read() {
+        let mut names = Names::default();
+        for (given, got) in [("A", "A"), ("A 2", "A 2"), ("a", "a 3"), ("A", "A 4"), ("A 2", "A 2 2")] {
+            assert_eq!(names.take(given), got);
+        }
+        let entry = json!({"name": "Same", "settings": {}});
+        let mut pu = PrintUi::default();
+        let unread = apply_stored(&mut pu, &json!({"userTemplates": vec![entry; 50_000]}));
+        assert_eq!((pu.user_templates.len(), unread.renamed), (50_000, 49_999));
+        assert_eq!(pu.user_templates.last().map(|t| t.name.as_str()), Some("Same 50000"));
+    }
+
+    /// A template that can't be read is still told of when another one is renamed.
+    #[test]
+    fn a_rename_does_not_hide_an_unread_template() {
+        let dir = store_dir("lcc-print-rename-unread");
+        let unreadable = json!({"name": "Broken"});
+        let file = json!({"userTemplates": [template_entry("Mine"), template_entry("mine"), unreadable]}).to_string();
+        std::fs::write(dir.join("print.json"), file).unwrap();
+        let mut app = app_in(&dir);
+        let st = app.run("printui.state", json!({})).unwrap();
+        let warning = st["storeWarning"].as_str().unwrap_or_default();
+        assert!(warning.contains("renamed") && warning.contains("left in print.json"), "{st}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn demo_app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default())
+    }
+
+    /// The Print module counts and previews the pages the job will have: a placed photo isn't dealt again.
+    #[test]
+    fn the_preview_does_not_deal_a_placed_photo_again() {
+        let mut app = demo_app();
+        // nothing selected: the job is everything shown
+        app.session.selection.ids.clear();
+        let shown = app.session.visible().to_vec();
+        let cell = |x: f32, photo: Option<String>| {
+            let mut c = lcc_layout::Cell::photo(lcc_layout::Rect::new(x, 36.0, 100.0, 100.0));
+            c.as_photo_mut().unwrap().photo = photo;
+            c
+        };
+        let placed = shown[0].0.to_string();
+        let cells = vec![cell(36.0, Some(placed.clone())), cell(236.0, None)];
+        app.print.settings.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells, guides: Vec::new() }] };
+
+        let dealt = shown.len() - 1;
+        assert_eq!(job_size(&mut app).unwrap(), (dealt, shown.len()));
+        let (doc, at, pages) = page_document(&mut app, dealt - 1).unwrap();
+        assert_eq!((at, pages), (dealt - 1, dealt));
+        let held: Vec<_> = doc.pages[0].photo_cells().filter_map(|c| c.photo.clone()).collect();
+        assert_eq!(held, [placed, shown[dealt].0.to_string()]);
+    }
+
+    /// An argument of the wrong type is refused: none is replaced by the current value or the printer,
+    /// the certificate or the file the caller didn't name.
+    #[test]
+    fn commands_refuse_wrong_arguments_and_change_nothing() {
+        let mut app = demo_app();
+        app.run("printui.template", json!({"name": "(2) 5×7"})).unwrap();
+        app.print.printer_uri = "ipp://127.0.0.1:9/ipp/print".into();
+        app.print.untrusted = Some(("127.0.0.1:9".into(), ["AB"; 32].join(":")));
+        let before = (app.print.settings.clone(), app.print.printer_uri.clone(), app.print.cups_server.clone(), app.print.info_overlay);
+        for (id, p, says) in [
+            ("printui.page", json!({"page": "2"}), "page"),
+            ("printui.page", json!({"delta": 1.5}), "delta"),
+            ("printui.page", json!({"page": 1, "delta": true}), "delta"),
+            ("printui.pageSetup", json!({"landscape": "yes"}), "landscape"),
+            ("printui.pageSetup", json!({"paper": 4}), "paper"),
+            ("printui.pageSetup", json!({"media": []}), "media"),
+            ("printui.pageSetup", json!({"paper": "a4", "media": "iso_a5_148x210mm"}), "not both"),
+            ("printui.pageSetup", json!({"paper": "napkin"}), "unknown paper"),
+            ("printui.pageSetup", json!({"media": "bogus"}), "unknown printer paper"),
+            ("printui.infoOverlay", json!({"on": "yes"}), "on"),
+            ("printui.media", json!({"uri": 3}), "uri"),
+            ("printui.trustCertificate", json!({"uri": 1}), "uri"),
+            ("printui.trustCertificate", json!({"fingerprint": 5}), "fingerprint"),
+            ("printui.printers", json!({"server": 3}), "server"),
+            ("printui.printers", json!({"server": "  "}), "server"),
+            ("printui.print", json!({"destination": "printer", "printer": 3}), "printer must be"),
+            ("printui.print", json!({"destination": "pdf", "path": 3}), "path must be"),
+            ("printui.cell", json!({"index": 0, "remove": "true"}), "remove"),
+            ("printui.cell", json!({"index": 0, "remove": 1}), "remove"),
+            ("printui.cell", json!({"remove": true}), "index"),
+            ("printui.cell", json!({"remove": true, "w": 2, "h": 2}), "index"),
+        ] {
+            let e = app.run(id, p.clone()).map(|v| v.to_string()).expect_err(&format!("{id} {p}"));
+            assert!(e.contains(says), "{id} {p}: {e}");
+            let now = (app.print.settings.clone(), app.print.printer_uri.clone(), app.print.cups_server.clone(), app.print.info_overlay);
+            assert_eq!(now, before, "{id} {p}");
+        }
+        assert!(app.print.trusted_certs.is_empty() && !app.print.busy);
+    }
+
+    #[test]
+    fn a_refused_paper_leaves_the_page_as_it_was() {
+        let mut app = demo_app();
+        app.run("printui.set", json!({"settings": {"page": {"margins": {"top": 150, "right": 150, "bottom": 150, "left": 150}}}})).unwrap();
+        let before = app.print.settings.clone();
+        assert!(app.run("printui.pageSetup", json!({"paper": "business-card"})).is_err(), "the margins are wider than the paper");
+        assert_eq!(app.print.settings, before);
+        // the orientation is kept when none is named
+        app.run("printui.pageSetup", json!({"paper": "tabloid", "landscape": true})).unwrap();
+        app.run("printui.pageSetup", json!({"paper": "super-b"})).unwrap();
+        let size = app.print.settings.page.size;
+        assert_eq!((size.w, size.h), (19.0 * 72.0, 13.0 * 72.0));
+    }
+
+    #[test]
+    fn preview_pages_stop_at_the_first_and_last() {
+        let mut app = demo_app();
+        let ids: Vec<u64> = app.session.catalog.photos().take(5).map(|p| p.id.0).collect();
+        app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
+        app.run("printui.template", json!({"name": "2×2 Cells"})).unwrap();
+        let go = |app: &mut LccApp, p: Value| app.run("printui.page", p.clone()).unwrap_or_else(|e| panic!("{p}: {e}"))["page"].as_u64();
+        for (p, page) in [
+            (json!({"page": 0}), 1),
+            (json!({"page": 1}), 1),
+            (json!({"page": 2}), 2),
+            (json!({"page": 3}), 2),
+            (json!({"page": i64::MAX}), 2),
+            (json!({"page": -4}), 1),
+            (json!({"delta": -1}), 1),
+            (json!({"delta": 1}), 2),
+            (json!({"delta": 1}), 2),
+            (json!({"delta": i64::MAX}), 2),
+            (json!({"delta": i64::MIN}), 1),
+            (json!({}), 1),
+        ] {
+            assert_eq!(go(&mut app, p.clone()), Some(page), "{p}");
+        }
+        app.print.page = usize::MAX;
+        assert_eq!(go(&mut app, json!({"delta": i64::MAX})), Some(2), "no overflow from a page past the end");
+    }
+
+    #[test]
+    fn template_names_are_checked_and_matched_ignoring_case() {
+        let mut app = demo_app();
+        let save = |app: &mut LccApp, name: &str| app.run("printui.saveTemplate", json!({ "name": name })).map(|_| ());
+        for bad in ["", "   ", "a\nb", "tab\there", "2×2 Cells", "fine art mat", &"x".repeat(MAX_TEMPLATE_NAME + 1)] {
+            assert!(save(&mut app, bad).is_err(), "{bad:?}");
+        }
+        assert!(app.print.user_templates.is_empty());
+        save(&mut app, &"é".repeat(MAX_TEMPLATE_NAME)).unwrap();
+        save(&mut app, "Mine").unwrap();
+        app.run("printui.set", json!({"settings": {"job": {"dpi": 200}}})).unwrap();
+        // a taken name, in any case, is saved over only when asked to
+        let replace = |app: &mut LccApp, name: &str| app.run("printui.saveTemplate", json!({"name": name, "replace": true})).map(|_| ());
+        let refused = save(&mut app, " mine ").unwrap_err();
+        assert!(refused.contains("already exists") && refused.contains("replace"), "{refused}");
+        assert_ne!(app.print.user_templates[1].settings.job.dpi, 200.0);
+        assert!(app.run("printui.saveTemplate", json!({"name": "Mine", "replace": "yes"})).is_err());
+        replace(&mut app, " mine ").unwrap();
+        let names: Vec<&str> = app.print.user_templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!((names[1], app.print.user_templates[1].settings.job.dpi), ("Mine", 200.0));
+        assert_eq!(app.print.template.as_deref(), Some("Mine"));
+        app.run("printui.template", json!({"name": "2×2 cells"})).unwrap();
+        app.run("printui.template", json!({"name": "MINE"})).unwrap();
+        assert_eq!((app.print.template.as_deref(), app.print.settings.job.dpi), (Some("Mine"), 200.0));
+        app.run("printui.deleteTemplate", json!({"name": "mINE"})).unwrap();
+        assert_eq!((app.print.user_templates.len(), app.print.template.as_deref()), (1, None));
+
+        // the most kept, one under it, and replacing when full
+        let one = app.print.user_templates[0].clone();
+        app.print.user_templates = (0..MAX_USER_TEMPLATES - 1).map(|i| UserTemplate { name: format!("T{i}"), ..one.clone() }).collect();
+        save(&mut app, "Last").unwrap();
+        assert_eq!(app.print.user_templates.len(), MAX_USER_TEMPLATES);
+        assert!(save(&mut app, "Too many").is_err());
+        replace(&mut app, "t0").unwrap();
+        assert_eq!(app.print.user_templates.len(), MAX_USER_TEMPLATES);
+    }
+
+    #[test]
+    fn cell_counts_sizes_and_driver_values_are_held_at_their_limits() {
+        let mut app = demo_app();
+        let cell = |app: &mut LccApp, p: Value| app.run("printui.cell", p).map(|_| ());
+        for name in ["Custom Centered", "(2) 5×7"] {
+            app.run("printui.template", json!({ "name": name })).unwrap();
+            let count = |app: &LccApp| match &app.print.settings.layout {
+                LayoutStyle::CustomPackage { pages } => pages[0].cells.len(),
+                LayoutStyle::PicturePackage(spec) => spec.cells.len(),
+                LayoutStyle::SingleImage { .. } => 0,
+            };
+            while count(&app) < MAX_CELLS {
+                cell(&mut app, json!({"w": 72, "h": 72, "unit": "pt"})).unwrap();
+            }
+            assert!(cell(&mut app, json!({"w": 72, "h": 72, "unit": "pt"})).is_err(), "{name}");
+            assert_eq!(count(&app), MAX_CELLS);
+            for (side, ok) in [(7.19, false), (7.2, true), (7.21, true), (2159.9, true), (2160.0, true), (2160.1, false)] {
+                for key in ["w", "h"] {
+                    let r = cell(&mut app, json!({"index": 0, key: side, "unit": "pt"}));
+                    assert_eq!(r.is_ok(), ok, "{name} {key} {side}: {r:?}");
+                }
+            }
+        }
+        let driver = |app: &mut LccApp, p: Value| app.run("printui.driver", p).is_ok();
+        assert!(driver(&mut app, json!({"mediaType": "m".repeat(255)})));
+        assert!(!driver(&mut app, json!({"mediaType": "m".repeat(256)})));
+        for (q, ok) in [(2, false), (3, true), (5, true), (6, false)] {
+            assert_eq!(driver(&mut app, json!({ "printQuality": q })), ok, "{q}");
+        }
+    }
+
+    #[test]
+    fn commands_are_enabled_and_the_view_switches_toggle() {
+        let mut app = demo_app();
+        assert_eq!(enabled(&app, "printui.print"), Some(true));
+        assert_eq!(enabled(&app, "printui.printOne"), Some(true));
+        app.print.busy = true;
+        assert_eq!((enabled(&app, "printui.print"), enabled(&app, "printui.printOne")), (Some(false), Some(false)));
+        assert_eq!(enabled(&app, "printui.set"), Some(true));
+        assert_eq!(enabled(&app, "library.select"), None);
+        let empty = LccApp::new(lcc_engine::Session::new(), crate::Services::default());
+        assert_eq!(enabled(&empty, "printui.print"), Some(false));
+
+        let rulers = app.print.rulers;
+        app.run("printui.toggleRulers", json!({})).unwrap();
+        assert_eq!(app.print.rulers, !rulers);
+        assert!(app.run("printui.trustOnFirstUse", json!({})).is_err());
+        assert_eq!(app.run("printui.trustOnFirstUse", json!({"on": true})).unwrap()["trustOnFirstUse"], true);
+        assert_eq!(app.run("printui.trustOnFirstUse", json!({"on": false})).unwrap()["trustOnFirstUse"], false);
+    }
+
+    /// Choosing another printer drops the paper sizes of the one before, also when it can't be read
+    /// or when the earlier answer arrives late.
+    #[test]
+    fn a_printers_paper_is_never_shown_for_another() {
+        use lcc_print::testprinter::{TestPrinter, TestPrinterConfig};
+        assert!(!asks_over_ipp("Office Laser", true));
+        assert!(asks_over_ipp("Office Laser", false) && asks_over_ipp("ipp://host/printers/a", true));
+        let printer = TestPrinter::start(TestPrinterConfig::default()).unwrap();
+        let gone = "ipp://127.0.0.1:1/ipp/print";
+        let mut h = crate::headless::Headless::new(demo_app(), [1200.0, 800.0], 1.0);
+        let wait = |h: &mut crate::headless::Headless, done: &dyn Fn(&LccApp) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done(&h.app) && std::time::Instant::now() < deadline {
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(done(&h.app));
+        };
+        h.app.run("printui.media", json!({"uri": printer.uri()})).unwrap();
+        wait(&mut h, &|a| !a.print.media.is_empty());
+        h.app.run("printui.media", json!({"uri": gone})).unwrap();
+        assert!(h.app.print.media.is_empty() && h.app.print.options.media_types.is_empty());
+
+        // asked for one printer, then another before the first answer is taken
+        h.app.run("printui.media", json!({"uri": printer.uri()})).unwrap();
+        h.app.run("printui.media", json!({"uri": gone})).unwrap();
+        for _ in 0..50 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(h.app.print.printer_uri, gone);
+        assert!(h.app.print.media.is_empty(), "{:?}", h.app.print.media.len());
+
+        // Find Printers asks the server it is given, and keeps it
+        let server = printer.uri().trim_start_matches("ipp://").split('/').next().unwrap().to_string();
+        h.app.run("printui.printers", json!({ "server": server })).unwrap();
+        wait(&mut h, &|a| !a.print.printers.is_empty());
+        assert_eq!(h.app.print.cups_server, server);
+    }
+
+    #[test]
+    fn length_text_is_read_and_written_strictly() {
+        let cm = pt_per(Unit::Centimeters);
+        for (text, pt) in [
+            ("5\"", 360.0),
+            (".5", 36.0),
+            ("5.", 360.0),
+            ("1,5", 108.0),
+            // a comma is a decimal point, never a thousands separator
+            ("1,000", 72.0),
+            ("1cm", cm),
+            ("1 cm", cm),
+            ("  2 mm  ", cm / 5.0),
+            ("0.0001", 0.0072),
+        ] {
+            let read = parse_len(text, Unit::Inches).unwrap_or_else(|| panic!("{text:?}"));
+            assert!((read - pt).abs() < 1e-3, "{text:?} → {read}");
+        }
+        for bad in ["", "cm", "1e3", "1,000,5", "1.000,5", "１", "٥", "1 c m", "5''", "5 px", "-0.5", "0", "NaN", "inf"] {
+            assert_eq!(parse_len(bad, Unit::Inches), None, "{bad:?}");
+        }
+        let mm = cm / 10.0;
+        for (pt, unit, shown) in [
+            (10.04, Unit::Points, "10"),
+            (10.06, Unit::Points, "10.1"),
+            (12.34 * mm, Unit::Millimeters, "12.3"),
+            (1.234 * cm, Unit::Centimeters, "1.23"),
+            (1.236 * 72.0, Unit::Inches, "1.24"),
+            (720.0, Unit::Inches, "10"),
+        ] {
+            assert_eq!(fmt_num(pt, unit), shown);
+        }
+        for unit in [Unit::Inches, Unit::Centimeters, Unit::Millimeters, Unit::Points] {
+            for pt in [MIN_CELL_PT, 72.0, 100.123, MAX_CELL_PT] {
+                let back = parse_len(&fmt_num(pt, unit), unit).unwrap();
+                assert!((back - pt).abs() <= 0.4, "{pt} in {unit:?} → {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_print_opens_with_the_settings_it_was_saved_with() {
+        let mut app = demo_app();
+        app.run("printui.template", json!({"name": "(2) 5×7"})).unwrap();
+        app.run("printui.set", json!({"settings": {"job": {"dpi": 200}, "options": {"pageNumbers": true}}})).unwrap();
+        let saved = app.print.settings.clone();
+        app.run("printui.saveCreation", json!({"name": "Round trip"})).unwrap();
+        let id = app.print.creation.expect("the new Saved Print is the open one");
+        app.run("printui.template", json!({"name": "2×2 Cells"})).unwrap();
+        app.run("printui.openCreation", json!({ "id": id })).unwrap();
+        assert_eq!(app.print.settings, saved);
     }
 
     #[test]
@@ -3304,7 +4358,8 @@ mod tests {
 
         assert!(h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "zz"})).is_err());
         h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "AB".repeat(32)})).unwrap();
-        assert!(stored_json(&h.app.print)["trustedCertificates"][0]["printer"] == "printer.local:631");
-        lcc_print::ipp::set_trusted_certificates(&[]);
+        let stored = stored_json(&h.app.print);
+        let trusted = stored["trustedCertificates"].as_array().unwrap();
+        assert!(trusted.iter().any(|c| c["printer"] == "printer.local:631"), "{trusted:?}");
     }
 }

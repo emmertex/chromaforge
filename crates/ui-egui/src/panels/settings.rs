@@ -1495,6 +1495,57 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    // issue #2258: image files are read and written by the desktop app only
+    if app.session.host.has_files().is_ok() {
+        cards.card(ui, "Metadata in image files", |ui| {
+            const PREFS: &str = "library.embeddedMetadataPreferences";
+            let mut e = app.session.embedded;
+            hint(ui, t, crate::i18n::tr("Only JPEG originals take part. Other photos are reported as not supported."));
+            if app.session.host.writes_when_quitting().is_err() {
+                // (Android: the system ends the app, and no quit asks)
+                hint(
+                    ui,
+                    t,
+                    crate::i18n::tr(
+                        "Android can end {app} without asking: write pending metadata with “Write Pending Metadata Now” in the Metadata menu.",
+                    ),
+                );
+            } else if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
+                let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
+            }
+            hint(ui, t, crate::i18n::tr("Compared, read and written:"));
+            if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
+                let _ = app.run(PREFS, json!({"rating": e.rating}));
+            }
+            if check(ui, "settings.embeddedLabel", &mut e.label, "Label") {
+                let _ = app.run(PREFS, json!({"label": e.label}));
+            }
+            if check(ui, "settings.embeddedPick", &mut e.pick, "Flag") {
+                let _ = app.run(PREFS, json!({"pick": e.pick}));
+            }
+            if check(ui, "settings.embeddedTitle", &mut e.title, "Title") {
+                let _ = app.run(PREFS, json!({"title": e.title}));
+            }
+            if check(ui, "settings.embeddedCaption", &mut e.caption, "Caption") {
+                let _ = app.run(PREFS, json!({"caption": e.caption}));
+            }
+            if check(ui, "settings.embeddedKeywords", &mut e.keywords, "Keywords") {
+                let _ = app.run(PREFS, json!({"keywords": e.keywords}));
+            }
+            if check(ui, "settings.embeddedPeople", &mut e.people, "People") {
+                let _ = app.run(PREFS, json!({"people": e.people}));
+            }
+            if check(ui, "settings.embeddedCreator", &mut e.creator, "Creator") {
+                let _ = app.run(PREFS, json!({"creator": e.creator}));
+            }
+            if check(ui, "settings.embeddedCopyright", &mut e.copyright, "Copyright") {
+                let _ = app.run(PREFS, json!({"copyright": e.copyright}));
+            }
+            if check(ui, "settings.embeddedGps", &mut e.gps, "GPS") {
+                let _ = app.run(PREFS, json!({"gps": e.gps}));
+            }
+        });
+    }
     if app.session.library.is_none() {
         cards.card(ui, "", |ui| hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits.")));
     }
@@ -3070,6 +3121,8 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         "Renaming the catalog",
         lcc_engine::activity::Cancel::MustFinish("closes, renames and reopens the catalog, undoing it on failure"),
     );
+    // (photos kept in the catalog's folder move along with it)
+    app.session.settle_embedded_folders().map_err(|e| format!("{C}: {e}"))?;
     // save and release the catalog (its log file and lock); on failure it stays open as it was
     app.session.close_library().map_err(|e| format!("{C}: the catalog couldn't be saved, so it was not renamed: {e}"))?;
     app.session.library = None;

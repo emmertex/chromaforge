@@ -332,6 +332,41 @@ fn rename_catalog_follows_photos_stored_inside_the_catalog() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The catalog's folder takes the photos kept in it along, so it waits as any folder does for the new file that is being
+/// written beside one of them, also when the write itself was given up.
+#[test]
+fn rename_catalog_waits_for_a_file_being_written_inside_it() {
+    use std::time::{Duration, Instant};
+    let (root, lib, mut app) = rename_app("written");
+    let originals = lib.join("Originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    let file = originals.join("a.jpg");
+    crate::tests_embedded_ui::jpeg(&file, "Before");
+    let id = app.session.catalog.alloc_photo_id();
+    let source = lcc_catalog::Source::File { path: file.to_string_lossy().into() };
+    let photo = lcc_catalog::Photo::new(id, source, "a.jpg", "JPEG", 32, 24, "2026-01-01T10:00:00");
+    app.session.commit("add", lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    app.session.execute("photo.setMeta", &json!({"ids": [id.0], "title": "After"})).unwrap();
+    let write = json!({"ids": [id.0], "confirm": true, "overwrite": true, "background": true});
+    app.session.execute("photo.writeMetadataToImageFiles", &write).unwrap();
+    app.session.hold_embedded_work(Some(lcc_engine::embedded_sync::Stage::Copy));
+    app.session.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 0})).unwrap();
+    let began = Instant::now();
+    while app.session.embedded_work_held() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the file is not written");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.session.embedded_stop();
+    let e = app.run("app.renameLibrary", json!({"name": "Renamed"})).unwrap_err();
+    assert!(e.contains("still being written"), "{e}");
+    assert!(lib.is_dir() && app.session.library.as_ref().is_some_and(|l| l.dir == lib), "it stays open where it is");
+    app.session.hold_embedded_work(None);
+    app.run("app.renameLibrary", json!({"name": "Renamed"})).unwrap();
+    let left: Vec<_> = std::fs::read_dir(root.join("Renamed").join("Originals")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["a.jpg"]);
+    app.session.close_library().unwrap();
+}
+
 #[test]
 fn rename_catalog_refuses_bad_names_and_leaves_the_library_alone() {
     let (root, lib, mut app) = rename_app("bad");

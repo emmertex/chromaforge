@@ -3884,7 +3884,7 @@ pub const MAX_MOVIE_IN_MEMORY: u64 = 2 << 30;
 
 /// Photo `p` as developed (cropped) at full resolution, in whole pixels: a crop's float noise (5999.999… for 6000)
 /// must not decide a half-pixel tie.
-fn developed_size(p: &lcc_catalog::Photo) -> (f64, f64) {
+pub(crate) fn developed_size(p: &lcc_catalog::Photo) -> (f64, f64) {
     let (w, h) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
     (w.round().max(1.0), h.round().max(1.0))
 }

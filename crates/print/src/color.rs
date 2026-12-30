@@ -79,13 +79,14 @@ impl ColorJob {
     /// Reads the printer profile `color.profile` names (if any) and builds the job.
     pub fn load(color: &PrintColor) -> Result<ColorJob> {
         let bytes = match color.profile.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            Some(path) => {
-                let meta = std::fs::metadata(path).map_err(|e| PrintError::Invalid(format!("printer profile {path}: {e}")))?;
-                if meta.len() > MAX_PROFILE_BYTES {
-                    return Err(PrintError::Invalid(format!("printer profile {path}: too large for an ICC profile")));
-                }
-                Some(std::fs::read(path).map_err(|e| PrintError::Invalid(format!("printer profile {path}: {e}")))?)
-            }
+            // the size cap holds while reading: a device or FIFO reports no size
+            Some(path) => Some(lcc_readcap::read_with(std::path::Path::new(path), MAX_PROFILE_BYTES, lcc_readcap::Follow::Links).map_err(|e| {
+                let why = match e {
+                    lcc_readcap::ReadError::TooLarge(_) => "too large for an ICC profile".to_string(),
+                    e => e.to_string(),
+                };
+                PrintError::Invalid(format!("printer profile {path}: {why}"))
+            })?),
             None => None,
         };
         ColorJob::new(color, bytes)
@@ -196,5 +197,92 @@ mod tests {
         let missing = PrintColor { profile: Some("/nonexistent/printer.icc".into()), ..PrintColor::default() };
         assert!(ColorJob::load(&missing).is_err());
         assert!(ColorJob::load(&PrintColor::default()).unwrap().is_identity());
+        let blank = PrintColor { profile: Some("   ".into()), ..PrintColor::default() };
+        assert!(ColorJob::load(&blank).unwrap().is_identity(), "a blank path is no profile");
+    }
+
+    /// The profile is read through a cap that holds: at the largest size the bytes are parsed, a byte over is
+    /// refused unread, and what is not a plain file is never opened.
+    #[test]
+    fn a_profile_path_is_read_with_a_cap() {
+        let dir = std::env::temp_dir().join(format!("lcc-print-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |path: &std::path::Path| {
+            let c = PrintColor { profile: Some(path.to_string_lossy().into_owned()), ..PrintColor::default() };
+            ColorJob::load(&c).unwrap_err().to_string()
+        };
+        let sized = |name: &str, len: u64| {
+            let p = dir.join(name);
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            p
+        };
+        let at = load(&sized("at.icc", MAX_PROFILE_BYTES));
+        assert!(!at.contains("too large"), "{at}");
+        let over = load(&sized("over.icc", MAX_PROFILE_BYTES + 1));
+        // the read cap's own message: the parser has a size check of its own behind it
+        assert!(over.contains("too large for an ICC profile"), "{over}");
+        assert!(load(&dir).contains("not a regular file"), "{}", load(&dir));
+        #[cfg(unix)]
+        {
+            let device = load(std::path::Path::new("/dev/null"));
+            assert!(device.contains("not a regular file"), "{device}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn print_adjustment_is_applied_only_when_on() {
+        let c = PrintColor { adjust: false, brightness: 40.0, contrast: 20.0, ..PrintColor::default() };
+        assert!(ColorJob::new(&c, None).unwrap().is_identity());
+        for c in [PrintColor { brightness: 40.0, ..c.clone() }, PrintColor { contrast: 20.0, brightness: 0.0, ..c.clone() }] {
+            assert!(!ColorJob::new(&PrintColor { adjust: true, ..c }, None).unwrap().is_identity());
+        }
+    }
+
+    #[test]
+    fn brightness_and_contrast_stop_at_100() {
+        for v in [0.1, 0.3, 0.8] {
+            assert_eq!(adjust_value(v, 150.0, 0.0), adjust_value(v, 100.0, 0.0));
+            assert_eq!(adjust_value(v, -150.0, 0.0), adjust_value(v, -100.0, 0.0));
+            assert_eq!(adjust_value(v, 0.0, 150.0), adjust_value(v, 0.0, 100.0));
+            assert_eq!(adjust_value(v, 0.0, -150.0), adjust_value(v, 0.0, -100.0));
+            assert!(adjust_value(v, 99.0, 0.0) < adjust_value(v, 100.0, 0.0), "99 is under the limit");
+        }
+        // the ends of the 16-bit table
+        let job = ColorJob::new(&PrintColor { adjust: true, brightness: 30.0, ..PrintColor::default() }, None).unwrap();
+        let mut d = Rgb16 { width: 1, height: 1, data: vec![0, 65534, 65535] };
+        job.apply16(&mut d);
+        assert!(d.data[0] == 0 && d.data[1] >= 65533 && d.data[2] == 65535, "{:?}", d.data);
+    }
+
+    #[test]
+    fn a_profile_converts_8_and_16_bit_alike() {
+        let p = lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::AdobeRgb);
+        let job = ColorJob::new(&PrintColor::default(), Some(p)).unwrap();
+        let mut a = Rgba8::new(1, 1);
+        a.data[0] = [30, 220, 90, 255];
+        job.apply8(&mut a);
+        let mut d = Rgb16 { width: 1, height: 1, data: vec![30 * 257, 220 * 257, 90 * 257] };
+        job.apply16(&mut d);
+        assert_ne!(d.data, vec![30 * 257, 220 * 257, 90 * 257], "the profile was applied to the 16-bit photo");
+        for k in 0..3 {
+            assert!((i32::from(a.data[0][k]) - i32::from(d.data[k] / 257)).abs() <= 1, "{:?} vs {:?}", a.data[0], d.data);
+        }
+    }
+
+    /// Black point compensation belongs to Relative Colorimetric: a profile whose black is dull has a black point
+    /// to compensate under that intent and none under Perceptual.
+    #[test]
+    fn each_intent_reaches_the_printer_transform() {
+        let mut p = moxcms::ColorProfile::new_from_slice(&lcc_codecs::icc::write_named(lcc_codecs::space::NamedSpace::Srgb)).unwrap();
+        let dull = moxcms::ToneReprCurve::Lut((0..=255u32).map(|i| (3000 + i * (65535 - 3000) / 255) as u16).collect());
+        (p.red_trc, p.green_trc, p.blue_trc) = (Some(dull.clone()), Some(dull.clone()), Some(dull));
+        let bytes = p.encode().unwrap();
+        let black = |intent| {
+            let c = PrintColor { intent, black_point_compensation: true, ..PrintColor::default() };
+            ColorJob::new(&c, Some(bytes.clone())).unwrap().transform.map(|t| t.black_point)
+        };
+        assert!(black(PrintIntent::Relative).is_some_and(|b| b > 0.0), "{:?}", black(PrintIntent::Relative));
+        assert_eq!(black(PrintIntent::Perceptual), Some(0.0));
     }
 }

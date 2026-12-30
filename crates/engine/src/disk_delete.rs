@@ -561,6 +561,11 @@ fn file_identity(path: &Path) -> Option<(u64, u64, String)> {
     }
 }
 
+/// Whether files are being moved to the trash, maybe on a worker.
+pub(crate) fn running(s: &Session) -> bool {
+    s.activity.list().iter().any(|t| t.kind == KIND)
+}
+
 /// `photo.deleteFromDisk`'s checks and plan, on the session thread (nothing is moved yet).
 pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     if p.get("confirm").and_then(Value::as_bool) != Some(true) {
@@ -571,7 +576,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     };
     // one at a time, whichever way it was asked for (the app's background run, `wait: true`, the CLI): a second plan
     // made while the first is moving files would count the first's files as missing
-    if s.activity.list().iter().any(|t| t.kind == KIND) {
+    if running(s) {
         return Err(EngineError::Other(STILL_RUNNING.into()));
     }
     let targets = s.targets(p)?;
@@ -582,6 +587,8 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     // made first, and a write stuck on a share that stopped answering refuses the delete before anything goes
     // (issue #1588, entry 8)
     s.settle_sidecar_writes()?;
+    // the same for metadata being written into one of the files (and none is written while the files go: `running`)
+    s.settle_embedded_write()?;
     // (the command is refused while a backup is built; the app's background run comes here without the command)
     if s.backup_running() {
         return Err(EngineError::Other("a backup of the catalog is being made; delete from disk when it is finished".into()));

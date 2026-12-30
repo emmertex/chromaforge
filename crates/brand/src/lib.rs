@@ -18,14 +18,19 @@ pub fn env(name: &str) -> Option<String> {
 
 /// `{ENV_PREFIX}_{name}` with `LEGACY_ENV_PREFIXES` fallback (warns once to stderr on legacy hit).
 pub fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    env_os_named(name).map(|(_, v)| v)
+}
+
+/// [`env_os`] with the name of the variable the value came from (current or legacy), for a message about it.
+pub fn env_os_named(name: &str) -> Option<(String, std::ffi::OsString)> {
     if let Some(v) = std::env::var_os(env_var(name)) {
-        return Some(v);
+        return Some((env_var(name), v));
     }
     for prefix in LEGACY_ENV_PREFIXES {
         let legacy = format!("{prefix}_{name}");
         if let Some(v) = std::env::var_os(&legacy) {
             warn_legacy_env(&legacy, &env_var(name));
-            return Some(v);
+            return Some((legacy, v));
         }
     }
     None
@@ -173,6 +178,15 @@ pub fn migrate_legacy_settings_file(name: &str) -> std::io::Result<Option<PathBu
 }
 
 pub fn migrate_file_from(current: &std::path::Path, legacy: &[PathBuf], name: &str) -> std::io::Result<Option<PathBuf>> {
+    copy_if_absent(current, legacy, name, false)
+}
+
+/// [`migrate_file_from`] for a file that holds secrets: the copy is private (0600 on Unix) from the moment it exists.
+pub fn migrate_private_file_from(current: &std::path::Path, legacy: &[PathBuf], name: &str) -> std::io::Result<Option<PathBuf>> {
+    copy_if_absent(current, legacy, name, true)
+}
+
+fn copy_if_absent(current: &std::path::Path, legacy: &[PathBuf], name: &str, private: bool) -> std::io::Result<Option<PathBuf>> {
     let dest = current.join(name);
     if std::fs::symlink_metadata(&dest).is_ok() {
         return Ok(None);
@@ -183,7 +197,15 @@ pub fn migrate_file_from(current: &std::path::Path, legacy: &[PathBuf], name: &s
     std::fs::create_dir_all(current)?;
     let mut src = std::fs::File::open(&from)?;
     // Atomic no-overwrite.
-    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut out = match open.open(&dest) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         Err(e) => return Err(e),
@@ -284,6 +306,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_migrated_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = file_mig_base("private");
+        let (old, new) = (base.join("old"), base.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("keys.json"), "{}").unwrap();
+        std::fs::set_permissions(old.join("keys.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        migrate_private_file_from(&new, &[old], "keys.json").unwrap().unwrap();
+        assert_eq!(std::fs::metadata(new.join("keys.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

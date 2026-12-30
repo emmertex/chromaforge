@@ -28,6 +28,7 @@ pub mod filterbar;
 pub mod folders;
 pub(crate) mod footer_table;
 pub mod genfill;
+pub(crate) mod genfill_send;
 pub mod grid;
 pub mod grid_look;
 pub mod grid_zoom;
