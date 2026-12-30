@@ -123,6 +123,9 @@ fn interleave(mode: ColorMode, color: &[Cow<'_, [u8]>], alpha: Option<&[u8]>, pa
     if color.len() != color_channel_count(mode)? || color.iter().any(|p| p.len() != n) || alpha.is_some_and(|p| p.len() != n) {
         return Err(PsdError::invalid("channel size mismatch"));
     }
+    if mode == ColorMode::Indexed && palette.len() < 768 {
+        return Err(PsdError::invalid("indexed pixels without a 768-byte palette"));
+    }
     let len = n
         .checked_mul(4)
         .filter(|&len| len as u64 <= crate::compression::MAX_DECODED_BYTES)
@@ -172,19 +175,32 @@ fn interleave(mode: ColorMode, color: &[Cow<'_, [u8]>], alpha: Option<&[u8]>, pa
 }
 
 fn color_channel_count(mode: ColorMode) -> Result<usize> {
-    match mode {
-        ColorMode::Rgb => Ok(3),
-        ColorMode::Cmyk => Ok(4),
-        ColorMode::Grayscale | ColorMode::Indexed | ColorMode::Bitmap | ColorMode::Duotone => Ok(1),
-        m => Err(PsdError::Unsupported(format!("rgba8 for color mode {m:?}"))),
+    // Lab has a fixed count but no conversion to RGB here
+    match mode.color_channels().filter(|_| mode != ColorMode::Lab) {
+        Some(n) => Ok(usize::from(n)),
+        None => Err(PsdError::Unsupported(format!("rgba8 for color mode {mode:?}"))),
     }
 }
 
 /// One 8-bit sample matted against white at alpha `a`, back to straight colour (rounded, at most
 /// 255). At `a == 0` there is no colour to recover and the sample is kept.
-fn unmatte_u8(c: u8, a: u8) -> u8 {
+///
+/// Photoshop stores a transparent RGB merged image matted against white; this and its 16-bit and
+/// float forms are how every reader of that image takes the matte off.
+pub fn unmatte_u8(c: u8, a: u8) -> u8 {
     let a = u32::from(a);
     ((u32::from(c) + a).saturating_sub(255) * 255 + a / 2).checked_div(a).map_or(c, |straight| straight.min(255) as u8)
+}
+
+/// [`unmatte_u8`] for 16-bit samples.
+pub fn unmatte_u16(c: u16, a: u16) -> u16 {
+    let a = u64::from(a);
+    ((u64::from(c) + a).saturating_sub(65535) * 65535 + a / 2).checked_div(a).map_or(c, |straight| straight.min(65535) as u16)
+}
+
+/// [`unmatte_u8`] for float samples (1.0 is white), unclamped: values past 1 are kept.
+pub fn unmatte_f32(c: f32, a: f32) -> f32 {
+    if a > 0.0 { (c + a - 1.0) / a } else { c }
 }
 
 /// [`unmatte_u8`] of every sample, one row per alpha: `table[a][c]`. Built per call (64 KiB, a
@@ -195,27 +211,21 @@ fn unmatte_u8_table() -> Vec<[u8; 256]> {
 }
 
 fn unmatte_to_u8(color: &[u8], alpha: &[u8], depth: u16) -> Result<Vec<u8>> {
-    let convert = |c: f32, a: f32| {
-        let straight = if a > 0.0 { (c + a - 1.0) / a } else { c };
-        (straight.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    Ok(match depth {
-        16 => color
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(alpha.as_chunks::<2>().0)
-            .map(|(c, a)| convert(f32::from(u16::from_be_bytes(*c)) / 65535.0, f32::from(u16::from_be_bytes(*a)) / 65535.0))
-            .collect(),
-        32 => color
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(alpha.as_chunks::<4>().0)
-            .map(|(c, a)| convert(f32::from_be_bytes(*c), f32::from_be_bytes(*a)))
-            .collect(),
+    let convert = |c: f32, a: f32| (unmatte_f32(c, a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let samples = match depth {
+        16 => color.len() / 2,
+        32 => color.len() / 4,
         d => return Err(PsdError::Unsupported(format!("RGB composite depth {d}"))),
-    })
+    };
+    let mut out = try_buffer(samples)?;
+    if depth == 16 {
+        let pairs = color.as_chunks::<2>().0.iter().zip(alpha.as_chunks::<2>().0);
+        out.extend(pairs.map(|(c, a)| convert(f32::from(u16::from_be_bytes(*c)) / 65535.0, f32::from(u16::from_be_bytes(*a)) / 65535.0)));
+    } else {
+        let pairs = color.as_chunks::<4>().0.iter().zip(alpha.as_chunks::<4>().0);
+        out.extend(pairs.map(|(c, a)| convert(f32::from_be_bytes(*c), f32::from_be_bytes(*a))));
+    }
+    Ok(out)
 }
 
 /// A borrowed view of a layer with the file context needed to decode it.
@@ -263,7 +273,9 @@ impl<'a> Layer<'a> {
                 let bytes = self.channel_bytes(id)?;
                 if depth == 8 { bytes } else { plane_to_u8(&bytes, depth, w, h)? }
             } else {
-                vec![if mode == ColorMode::Cmyk { 255 } else { 0 }; n]
+                let mut fill = try_buffer(n)?;
+                fill.resize(n, if mode == ColorMode::Cmyk { 255 } else { 0 });
+                fill
             };
             if plane.len() != n {
                 return Err(PsdError::invalid("channel size mismatch"));

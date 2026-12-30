@@ -26,7 +26,7 @@ pub struct OutputLuminance {
 /// encoding maximum, over reference white. `None` without a usable reference.
 pub fn headroom_of(l: &OutputLuminance) -> Option<f32> {
     let max = l.target_max.unwrap_or(l.max);
-    (l.reference > 0 && max > 0).then(|| max as f32 / l.reference as f32).filter(|h| h.is_finite())
+    (l.reference > 0 && max > 0).then_some(max as f32 / l.reference as f32).filter(|h| h.is_finite())
 }
 
 /// The output with the largest headroom above 1 (the window may go to any of them; its reference

@@ -4,7 +4,7 @@
 //! the active profile ([`apply`]): only controls with nothing bound get a binding, so a setup the
 //! user made stays as it is.
 //!
-//! Layouts come from the makers' published MIDI maps (named in each layout) and from the bindings
+//! Layouts come from the makers' published MIDI maps and from the bindings
 //! photographers commonly give these controllers in Lightroom (MIDI2LR community kits, read as a
 //! reference for which values go where).
 
@@ -131,7 +131,7 @@ fn x_touch_mini() -> MidiLayout {
         Some(Binding::command("develop.reset")),
         Some(Binding::command("view.clipping")),
         Some(Binding::command("view.maskOverlay")),
-        Some(Binding::command("view.filmstrip")),
+        Some(Binding::command("panel.bottom")),
         None,
         None,
         None,
@@ -449,5 +449,18 @@ mod tests {
         assert_eq!(s.midi.controls["midi.cc.11.3"].name, "Knob 3 A");
         assert!(s.midi.layouts.contains("behringer.xTouchMini"));
         assert_eq!(apply(&mut s, &layout), 0, "a second time adds nothing");
+    }
+
+    #[test]
+    fn the_filmstrip_button_of_a_built_in_layout_is_the_one_with_an_icon() {
+        for layout in layouts() {
+            let mut s = crate::settings::SurfaceSettings::default();
+            apply(&mut s, &layout);
+            let p = s.active_profile().unwrap();
+            for b in p.base.values() {
+                assert_ne!(b, &crate::binding::Binding::command("view.filmstrip"), "{}", layout.name);
+            }
+        }
+        assert!(crate::icons::icon_for(&crate::binding::Binding::command("panel.bottom")).is_some());
     }
 }

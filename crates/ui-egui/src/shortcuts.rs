@@ -306,7 +306,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Space", "view.zoomToggle", "{\"space\":true}"),
     // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
-    ("F7", "view.leftPanel", "{}"),
+    ("F7", "panel.left", "{}"),
     // and F8 the right panel
     ("F8", "view.rightPanel", "{}"),
     ("Shift+M", "version.create", "{}"),
@@ -672,8 +672,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
     let popup_open = popup_open || app.text_focus;
-    // Esc during a sidebar section's drag gives the drag up (`panels::left`), and does not also leave the loupe
-    let popup_open = popup_open || app.ui.dragging_section.is_some();
     // the activity list (`panels::activity`) is a popup too: Esc closes it, and only it; Enter waits
     let popup_open = popup_open || app.activity_list;
     // so is the Map's list of saved locations a search matched (`map::side`): Esc closes it, not the module
@@ -778,10 +776,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     });
     // While the Masking panel is open, a plain H toggles the mask pins (View > Show Mask Pins)
     // instead of opening Remove; a Remove key moved elsewhere still opens it. The full-screen
-    // preview and a hidden tools panel show no panel, so H keeps its own binding there.
+    // preview and a hidden tools panel show no panel, so H keeps its own binding there. So does a
+    // column off screen where H is the Remove key (the Modern layout has no right column to hide);
+    // where it isn't, the pins are all H does.
+    let pins = app.ui.modern.enabled || crate::module::edge_visible(app, crate::module::Edge::Right) || !fire.iter().any(|f| f == "panel.remove");
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Masking
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.maskPins", json!({}));
@@ -791,6 +793,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Remove
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.spotPins", json!({}));
@@ -826,7 +829,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             cull(app, id, params, advance);
         } else if let Err(e) = app.run(id, params)
-            && (matches!(id, "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(id))
+            && (matches!(id, "app.export" | "app.exportPrevious") || crate::menubar::tells_refusal(id))
         {
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             app.toast_error(ctx, e);
@@ -1087,7 +1090,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             if let Err(e) = app.run(&f, json!({}))
-                && (matches!(f.as_str(), "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(&f))
+                && (matches!(f.as_str(), "app.export" | "app.exportPrevious") || crate::menubar::tells_refusal(&f))
             {
                 app.toast_error(ctx, e);
             }

@@ -228,13 +228,20 @@ mod tests {
     #[test]
     fn bad_offsets_are_errors() {
         let b = sample();
+        // cut anywhere, the file either reads as the full file does or says it is malformed: never another value
         for n in 0..b.len() {
-            let t = Table::root(&b[..n]);
-            if let Ok(t) = t {
-                let _ = t.u8(0, 0);
-                let _ = t.i32(1, 0);
-                let _ = t.vector(3, 4).and_then(|v| v.i32s());
+            let Ok(t) = Table::root(&b[..n]) else { continue };
+            if let Ok(v) = t.u8(0, 0) {
+                assert_eq!(v, 7, "cut at {n}");
             }
+            if let Ok(v) = t.i32(1, 0) {
+                assert_eq!(v, -5, "cut at {n}");
+            }
+            match t.vector(3, 4).and_then(|v| v.i32s()) {
+                Ok(v) => assert_eq!(v, vec![1, 2, 3], "cut at {n}"),
+                Err(_) => assert!(n < 56, "the vector ends at 56, but a file of {n} bytes cannot read it"),
+            }
+            assert!(n >= 56 || t.vector(3, 4).is_err(), "cut at {n}");
         }
         let mut bad = sample();
         bad[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -245,5 +252,63 @@ mod tests {
         let mut bad = sample();
         bad[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(Table::root(&bad).is_err());
+    }
+
+    #[test]
+    fn the_smallest_files_and_their_boundaries() {
+        // 8 bytes is the least a file can be: the root offset (4), and the table's vtable offset (4) that puts its
+        // vtable over the root offset ([vtable size 4, table size 0])
+        let mut tiny = Vec::new();
+        tiny.extend(4u32.to_le_bytes());
+        tiny.extend(4i32.to_le_bytes());
+        assert!(Table::root(&tiny).is_ok(), "an empty table in 8 bytes");
+        assert!(Table::root(&tiny[..7]).is_err(), "7 bytes");
+        assert!(Table::root(&[]).is_err());
+        // a vtable of 4 bytes is the least (its size, the table's size), a size of 2 or 3 is not a vtable
+        for vt_len in 0..4u16 {
+            let mut f = Vec::new();
+            f.extend(8u32.to_le_bytes());
+            f.extend(vt_len.to_le_bytes());
+            f.extend(4u16.to_le_bytes());
+            f.extend(4i32.to_le_bytes());
+            assert!(Table::root(&f).is_err(), "a vtable of {vt_len} bytes");
+        }
+        // a table that ends exactly at the end of the file is fine; one byte more than the file holds is not
+        let table_of = |table_len: u16| {
+            let mut f = Vec::new();
+            f.extend(8u32.to_le_bytes());
+            f.extend(4u16.to_le_bytes());
+            f.extend(table_len.to_le_bytes());
+            f.extend(4i32.to_le_bytes());
+            f
+        };
+        assert!(Table::root(&table_of(4)).is_ok(), "a table that ends where the file ends");
+        assert!(Table::root(&table_of(5)).is_err(), "a table one byte past the end of the file");
+    }
+
+    #[test]
+    fn a_vector_may_end_where_the_file_ends() {
+        let b = sample();
+        let t = Table::root(&b[..56]).unwrap();
+        assert_eq!(t.vector(3, 4).unwrap().i32s().unwrap(), vec![1, 2, 3], "ends at the last byte");
+        let t = Table::root(&b[..55]).unwrap();
+        assert!(t.vector(3, 4).is_err(), "one byte short");
+        // a vector whose element count times its element size cannot be counted
+        let mut huge = sample();
+        huge[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Table::root(&huge).unwrap().vector(3, 4).is_err());
+        assert!(Table::root(&huge).unwrap().vector(3, 1).is_err());
+    }
+
+    #[test]
+    fn a_table_that_points_at_itself_is_malformed() {
+        let mut b = sample();
+        // the root offset says 0: the table would start at the offset itself
+        b[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Table::root(&b).is_err());
+        // so does a table-valued field whose offset is 0
+        let mut b = sample();
+        b[28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Table::root(&b).unwrap().table(3).is_err());
     }
 }

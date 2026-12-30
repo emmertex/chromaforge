@@ -109,7 +109,7 @@ fn main() {
             // GENFILL_REAL=1: the real provider, with the key from <PREFIX>_GENFILL_<PROVIDER>_KEY
             // (every run is a paid request)
             let real = std::env::var("GENFILL_REAL").is_ok_and(|v| v == "1");
-            let provider = std::env::var("PROVIDER").unwrap_or_else(|_| if real { "openai".into() } else { "stability".into() });
+            let provider = std::env::var("PROVIDER").unwrap_or_else(|_| if real { "openai".into() } else { "bfl".into() });
             let mut _mock = None;
             if real {
                 s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(None);

@@ -427,7 +427,14 @@ pub struct Imported {
 
 const MAX_BYTES: usize = 32 << 20;
 
-pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<Imported, String> {
+/// The consoles whose profiles can be read. A profile that names no device is taken for one of them.
+const DEVICES: [&str; 2] = ["Loupedeck15", "Loupedeck10"];
+
+/// A workspace's flat lists of actions, by control number.
+const ACTION_LISTS: [(&str, fn(usize) -> String); 2] = [("rotateActions", rotate_id), ("pressActions", press_id)];
+
+/// The profile's JSON: the file itself, or the `ProfileInfo.json` inside an `.lp5`.
+fn profile_json(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() > MAX_BYTES {
         return Err("This file is too large to be a Loupedeck profile.".into());
     }
@@ -437,10 +444,34 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
         bytes.to_vec()
     };
     let text = String::from_utf8_lossy(&json);
-    let text = text.trim_start_matches('\u{feff}');
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("This isn't a Loupedeck profile ({e})."))?;
-    let device = v.get("deviceType").and_then(Value::as_str).unwrap_or_default();
-    if !device.is_empty() && device != "Loupedeck15" && device != "Loupedeck10" {
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("This isn't a Loupedeck profile ({e})."))
+}
+
+fn device_of(profile: &Value) -> &str {
+    profile.get("deviceType").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether [`import`] is the reader for this file: a profile that names one of its consoles or, naming none, has the
+/// flat action lists only they have (a paged console's `.lp5` has pages instead).
+pub fn is_profile(bytes: &[u8]) -> bool {
+    let Ok(v) = profile_json(bytes) else { return false };
+    let device = device_of(&v);
+    if !device.is_empty() {
+        return DEVICES.contains(&device);
+    }
+    let modes = v.pointer("/layout/layoutModes").and_then(Value::as_array);
+    modes
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("workspaces").and_then(Value::as_array))
+        .flatten()
+        .any(|w| ACTION_LISTS.iter().any(|(list, _)| w.get(list).is_some_and(Value::is_array)))
+}
+
+pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<Imported, String> {
+    let v = profile_json(bytes)?;
+    let device = device_of(&v);
+    if !device.is_empty() && !DEVICES.contains(&device) {
         return Err(format!("This profile is for another Loupedeck console ({device}); only Loupedeck+ profiles can be read."));
     }
     let modes = v.pointer("/layout/layoutModes").and_then(Value::as_array).ok_or("This Loupedeck profile has no layout.")?;
@@ -453,7 +484,7 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
     let mut out = Imported { name: v.get("displayName").and_then(Value::as_str).unwrap_or("Loupedeck").to_string(), ..Default::default() };
     let mut seen = std::collections::BTreeSet::new();
     for ws in workspaces.iter().take(2) {
-        for (kind, id_of) in [("rotateActions", rotate_id as fn(usize) -> String), ("pressActions", press_id as fn(usize) -> String)] {
+        for (kind, id_of) in ACTION_LISTS {
             let Some(list) = ws.get(kind).and_then(Value::as_array) else { continue };
             for (n, a) in list.iter().enumerate().take(512) {
                 let Some(raw) = a.as_str() else { continue };
@@ -538,6 +569,26 @@ mod tests {
         assert!(!out.bindings.contains_key("ld.b76"), "macros don't come along");
         assert_eq!(out.report.dropped.len(), 1);
         assert!(out.report.dropped[0].from.contains("Button 76"), "{:?}", out.report.dropped);
+    }
+
+    #[test]
+    fn a_profile_is_told_by_its_device_or_its_action_lists() {
+        let doc = |device: Option<&str>, list: &str| {
+            let mut v = json!({"layout": {"layoutModes": [{"workspaces": [{list: []}]}]}});
+            if let Some(d) = device {
+                v["deviceType"] = json!(d);
+            }
+            v.to_string().into_bytes()
+        };
+        for device in [None, Some(""), Some("Loupedeck15"), Some("Loupedeck10")] {
+            assert!(is_profile(&doc(device, "pressActions")), "{device:?}");
+            assert!(is_profile(&doc(device, "rotateActions")), "{device:?}");
+        }
+        assert!(!is_profile(&doc(Some("Loupedeck70"), "pressActions")));
+        assert!(!is_profile(&doc(None, "pressPages")), "a paged profile");
+        for other in [&b"{}"[..], b"[]", b"not json", b"PK\x03\x04garbage", br#"{"controls": {}}"#] {
+            assert!(!is_profile(other), "{other:?}");
+        }
     }
 
     #[test]

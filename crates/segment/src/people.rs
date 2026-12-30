@@ -7,19 +7,20 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
-pub const PEOPLE_FILE: &str = "selfie_multiclass_256x256.tflite";
+/// Test support for `crates/engine/tests/safetensors_reader_parity.rs` (see `weights::open_for_parity`).
+#[doc(hidden)]
+pub use crate::weights::open_for_parity;
 
-pub const FACE_FILE: &str = "face_landmarker.task";
+pub const PEOPLE_FILE: &str = tflite::models::PEOPLE.files[0].name;
+
+pub const FACE_FILE: &str = tflite::models::FACE.files[0].name;
 
 pub const FACE_THRESHOLD: f32 = 0.65;
 
+/// A model file of `dir` as bytes, only if it is a plain file of at most `max` bytes (a FIFO named like the model would
+/// otherwise block the loader, and a file that grows while it is read would not be stopped by a length looked at before).
 fn read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
-    let p = dir.join(name);
-    let len = std::fs::metadata(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))?.len();
-    if len > max {
-        return Err(Error::Model(format!("{}: unexpectedly large ({len} bytes)", p.display())));
-    }
-    std::fs::read(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))
+    crate::plain_file::read_capped(&dir.join(name), max)
 }
 
 pub struct PeopleModel {
@@ -257,7 +258,7 @@ pub struct FaceModel {
     far: Option<tflite::Model>,
 }
 
-pub const FAR_FILE: &str = "face_detection_full_range.tflite";
+pub const FAR_FILE: &str = tflite::models::FACE.files[1].name;
 
 pub const FAR_THRESHOLD: f32 = 0.5;
 
@@ -281,14 +282,22 @@ impl FaceModel {
         let detector = tflite::Model::from_bytes(entry("face_detector.tflite")?)?;
         let mesh = tflite::Model::from_bytes(entry("face_landmarks_detector.tflite")?)?;
         let (b, m) = (mediapipe::BLAZEFACE_INPUT, mediapipe::MESH_INPUT);
-        if detector.input_shapes() != vec![vec![1, b, b, 3]] || mesh.input_shapes() != vec![vec![1, m, m, 3]] {
+        // the output sizes too: a model that gives less would decode to "no faces" instead of an error
+        if detector.input_shapes() != vec![vec![1, b, b, 3]]
+            || !mediapipe::detector_outputs_fit(&detector.output_shapes(), mediapipe::BLAZEFACE_ANCHORS)
+            || mesh.input_shapes() != vec![vec![1, m, m, 3]]
+            || !mediapipe::mesh_outputs_fit(&mesh.output_shapes())
+        {
             return Err(Error::Model(format!("{}: not the Face Landmarker bundle", dir.join(FACE_FILE).display())));
         }
 
-        let far = read(dir, FAR_FILE, 8 << 20)
-            .ok()
-            .and_then(|b| tflite::Model::from_bytes(&b).ok())
-            .filter(|m| m.input_shapes() == vec![vec![1, mediapipe::FAR_INPUT, mediapipe::FAR_INPUT, 3]]);
+        let far = read(dir, FAR_FILE, 8 << 20).ok().and_then(|b| tflite::Model::from_bytes(&b).ok()).filter(|m| {
+            m.input_shapes() == vec![vec![1, mediapipe::FAR_INPUT, mediapipe::FAR_INPUT, 3]]
+                && mediapipe::detector_outputs_fit(&m.output_shapes(), mediapipe::FAR_ANCHORS)
+        });
+        if far.is_none() && dir.join(FAR_FILE).exists() {
+            log::warn!("faces: {} is not the full-range face detector, small faces are not looked for", dir.join(FAR_FILE).display());
+        }
         Ok(Self { detector, mesh, far })
     }
 
@@ -1359,6 +1368,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fifo_or_a_folder_named_for_a_people_model_is_refused_not_waited_for() {
+        let dir = lcc_testkit::TempDir::new("people-hostile-files");
+        // a folder named like the model, and one named like the face bundle
+        std::fs::create_dir_all(dir.join(PEOPLE_FILE)).unwrap();
+        let err = PeopleModel::load(&dir).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        if !lcc_testkit::make_fifo(&dir.join(FACE_FILE)) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        let got = lcc_testkit::within(10, move || FaceModel::load(&d).err().map(|e| e.to_string())).expect("a FIFO must not be opened");
+        assert!(got.is_some_and(|e| e.contains("not a regular file")));
+    }
+
+    #[test]
     fn overlapping_people_go_to_the_strongest_silhouette() {
         let side = 4;
         let left: Vec<f32> = (0..16).map(|i| if i % 4 < 3 { 2.0 } else { -5.0 }).collect();
@@ -1724,6 +1750,50 @@ mod tests {
         std::fs::write(dir.join(FACE_FILE), b"PK not a zip").unwrap();
         assert!(PeopleModel::load(&dir).is_err());
         assert!(FaceModel::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model that takes a `side`×`side` photo and whose outputs are constants of these shapes.
+    fn constant_model(side: i32, outputs: &[&[i32]]) -> Vec<u8> {
+        use lcc_tflite::fixtures::{Tensor, model};
+        let mut tensors = vec![Tensor::live(&[1, side, side, 3])];
+        tensors.extend(outputs.iter().map(|shape| Tensor::floats(shape, &vec![0.0; shape.iter().product::<i32>() as usize])));
+        model(tensors, &[0], &(1..=outputs.len() as i32).collect::<Vec<_>>(), vec![], &[])
+    }
+
+    #[test]
+    fn face_models_with_outputs_of_the_wrong_size_are_refused_at_load() {
+        let dir = std::env::temp_dir().join(format!("lc-face-shapes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |detector: &[&[i32]], mesh: &[&[i32]]| {
+            let (detector, mesh) = (constant_model(128, detector), constant_model(256, mesh));
+            let bundle = lcc_zipread::fixtures::zip(&[("face_detector.tflite", &detector, false), ("face_landmarks_detector.tflite", &mesh, false)]);
+            std::fs::write(dir.join(FACE_FILE), bundle).unwrap();
+            FaceModel::load(&dir)
+        };
+        // the sizes of the real bundle (tests/data/model-references.json)
+        let detector: &[&[i32]] = &[&[1, 896, 16], &[1, 896, 1]];
+        let mesh: &[&[i32]] = &[&[1, 1, 1, 1434], &[1, 1, 1, 1], &[1, 1]];
+        assert!(!load(detector, mesh).unwrap().has_far());
+        let refused = |got: Result<FaceModel>, what: &str| {
+            let e = got.err().unwrap_or_else(|| panic!("{what}: loaded")).to_string();
+            assert!(e.contains("not the Face Landmarker bundle"), "{what}: {e}");
+        };
+        refused(load(&[&[1, 895, 16], &[1, 896, 1]], mesh), "a regressor row short");
+        refused(load(&[&[1, 896, 16], &[1, 895, 1]], mesh), "a score short");
+        refused(load(&detector[..1], mesh), "no scores");
+        refused(load(detector, &[&[1, 1, 1, 1431], &[1, 1, 1, 1]]), "a mesh point short");
+        refused(load(detector, &mesh[..1]), "no presence");
+
+        // the full-range detector is optional: a wrong one is left out
+        let far = |outputs: &[&[i32]]| {
+            std::fs::write(dir.join(FAR_FILE), constant_model(192, outputs)).unwrap();
+            load(detector, mesh).unwrap().has_far()
+        };
+        assert!(far(&[&[1, 2304, 16], &[1, 2304, 1]]));
+        assert!(!far(&[&[1, 2303, 16], &[1, 2304, 1]]));
+        assert!(!far(&[&[1, 2304, 16], &[1, 2303, 1]]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2141,5 +2211,12 @@ mod tests {
         assert!(is_surface("dining table") && !is_surface("boat"));
         let empty = Surfaces::from_scene(&Scene { width: 3, height: 3, probs: vec![f32::NAN; 5], instances: Vec::new() });
         assert_eq!(empty.at(0.5, 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_loaders_read_the_files_the_downloader_fetches() {
+        let files = |m: &crate::models::ModelInfo| m.files.iter().chain(m.companions.iter().map(|c| &c.file)).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(files(&crate::models::PEOPLE), [PEOPLE_FILE]);
+        assert_eq!(files(&crate::models::FACE), [FACE_FILE, FAR_FILE]);
     }
 }

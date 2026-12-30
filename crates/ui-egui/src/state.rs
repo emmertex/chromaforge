@@ -652,6 +652,10 @@ pub struct AppSettings {
     /// default).
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
+    /// The backup schedule a catalog gets when it is made (never applied to one that already
+    /// exists). A value this version doesn't know reads as the default, once a week.
+    #[serde(deserialize_with = "lenient")]
+    pub new_catalog_backup: lcc_catalog::backup_schedule::BackupSchedule,
     pub startup_view: StartupView,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
@@ -688,8 +692,8 @@ pub struct AppSettings {
     /// The Settings section shown last: Settings… opens there again (LR-PREF-WINDOW).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub settings_tab: String,
-    /// The Settings window's size in points as the user left it (`None`: the default size; fitted
-    /// to the screen when the window opens; OneSlips, LR-PREF-WINDOW).
+    /// The Settings window's size as an earlier version saved it, without its frame: moved to
+    /// `UiState::kept_windows` at the start.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub settings_size: Option<[f32; 2]>,
     /// Where the Settings window lists its categories in the Classic layout (Settings ▸ General ▸
@@ -1015,6 +1019,7 @@ impl Default for AppSettings {
             sam3_dir: String::new(),
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
+            new_catalog_backup: Default::default(),
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
@@ -1179,7 +1184,7 @@ pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
 pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
+pub const LOUPE_EDGE_CEILING: u32 = lcc_engine::media::MAX_VIEW_EDGE as u32;
 
 /// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
 /// than the photos there are (a window holds only what is on screen, so the frame costs nothing).
@@ -1590,6 +1595,9 @@ pub struct ToastAction {
     pub command: String,
     pub params: serde_json::Value,
     pub until: f64,
+    /// The app itself put up this Go Back after updating a plug-in, so a click on it is the user's own Go Back and keeps
+    /// what they allowed. Never set for a button a script describes (`ui.toast`): that runs its command and no more.
+    pub users_go_back: bool,
 }
 
 /// The crop-mask strengths (percent) the Crop panel and `view.cropMaskOpacity` offer; 0 is Off.
@@ -1640,6 +1648,12 @@ pub struct UiState {
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
+    /// Settings ▸ General ▸ Language is System default: `language` is what that resolved to
+    /// ([`Self::follow_system_language`]). On for a new install. A settings file without it was
+    /// written by someone who already had a language, which is kept: hence the field's own default,
+    /// off, over the struct's.
+    #[serde(default)]
+    pub language_system: bool,
     /// The eye focus strip across the top of the loupe (`view.eyeFocus`): each person's sharper
     /// eye at 100 %, with how sharp it is. On and off apart while browsing a folder to cull it (on
     /// at first) and in the library (off at first); see `LccApp::eye_focus_on`.
@@ -1716,12 +1730,14 @@ pub struct UiState {
     /// Widths of the left sidebar and of the right panel in points (dragging their inner edge
     /// resizes them; within [`LEFT_WIDTH`] / [`RIGHT_WIDTH`]).
     pub left_width: f32,
-    /// The Presets Manager's size as the user left it (its content, in points); opened at it
-    /// again, capped to the screen (`panels::presets_manager::window_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The sizes and places of the windows that keep them across restarts ([`crate::window_memory`]).
+    #[serde(skip_serializing_if = "crate::window_memory::KeptWindows::is_empty")]
+    pub kept_windows: crate::window_memory::KeptWindows,
+    /// The Presets Manager's size as an earlier version saved it: moved to `kept_windows` at the start.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub presets_manager_size: Option<[f32; 2]>,
-    /// The Profile Manager's size as the user left it (as `presets_manager_size`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The Profile Manager's, likewise.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub profile_manager_size: Option<[f32; 2]>,
     pub right_width: f32,
     /// Width of the Import tab's settings column in points (its left edge is dragged to resize
@@ -1730,6 +1746,9 @@ pub struct UiState {
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
     /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
+    /// Whether the Import tab shows its Folders column, and its settings column (F7, F8 and Tab there).
+    pub import_sources_shown: bool,
+    pub import_settings_shown: bool,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
@@ -1775,12 +1794,20 @@ pub struct UiState {
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
-    /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
+    /// Solo Mode as settings files held it before it was kept per column: one switch for the module on show.
+    /// [`Self::adopt_panel_folds`] moves it to [`Self::columns`]; always false after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub single_panel: bool,
+    /// Solo Mode and the folded panels of each side column, by its name (`library.left`,
+    /// [`crate::module::columns`]). The Edit panels' folds (`develop.right`) are in [`Self::section_open`].
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "lenient_columns")]
+    pub columns: std::collections::BTreeMap<String, ColumnFolds>,
     /// Solo Mode for the Masking panel's sections (`mask.solo`, issue #1305): opening one of
     /// [`MASK_SECTIONS`] folds the others.
     pub mask_solo: bool,
     pub show_clipping: bool,
+    /// Whether the histogram at the top of the right column is unfolded, in the module on show. Library and Develop each
+    /// keep their own ([`Self::histogram_open`]).
     pub histogram: bool,
     /// Which distribution the Histogram panel draws and how tall its bins are, as the *names* of a
     /// [`lcc_raster::HistogramMode`] / [`lcc_raster::HistogramScale`]
@@ -1849,12 +1876,12 @@ pub struct UiState {
     pub mask_overlay_pinned: bool,
     /// A mask slider is at work until then: no mask overlay covers the photo.
     #[serde(skip)]
-    pub mask_adjusting_until: Option<std::time::Instant>,
+    pub mask_adjusting_until: Option<web_time::Instant>,
     /// A mask was picked (created, selected, an AI click) until then: its overlay shows for a
     /// moment even when it has settings (issue #1109), so the user sees which mask is on; then
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
-    pub mask_peek_until: Option<std::time::Instant>,
+    pub mask_peek_until: Option<web_time::Instant>,
     /// The (photo, mask) the peek is for: another photo or mask ends it.
     #[serde(skip)]
     pub mask_peek_for: Option<(u64, u32)>,
@@ -1935,11 +1962,8 @@ pub struct UiState {
     /// kept for the session (`export.previewMode`).
     #[serde(skip)]
     pub export_preview_hdr: bool,
-    /// The left sidebar's sections: their order, which are hidden and which are folded shut.
-    pub sidebar: crate::sidebar::SidebarLayout,
-    /// The ids of other folded panels (the Classic modules' `panel:<key>` panels), saved here. Settings files
-    /// from before [`UiState::sidebar`] listed the folded sidebar sections here too: [`UiState::sanitized`]
-    /// moves those over, so only the `panel:<key>` ids stay (unknown ids are dropped).
+    /// The folded sidebar sections and side panels (`panel:<key>`) as older settings files listed them.
+    /// [`UiState::sanitized`] moves the panels' to [`UiState::columns`]; always empty after.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_sidebar: Vec<String>,
     /// Preset and profile groups the user folded or unfolded (`preset:<group>`, `profile:<group>`,
@@ -2127,9 +2151,6 @@ pub struct UiState {
     /// An album just made: the Albums tree opens the folders down to it, once.
     #[serde(skip)]
     pub reveal_album: Option<u64>,
-    /// A keyword just made from the sidebar: Keywords opens down to it, once.
-    #[serde(skip)]
-    pub reveal_keyword: Option<String>,
     /// A folder Photo ▸ Show in Folders went to (its Folders row's path): the sidebar's Folders
     /// section opens down to it and scrolls to it, once.
     #[serde(skip)]
@@ -2140,9 +2161,6 @@ pub struct UiState {
     /// A Folders row being dragged (its path): dropped on another folder, it moves there on disk.
     #[serde(skip)]
     pub dragging_folder: Option<String>,
-    /// A sidebar section being dragged by its header (dropped between sections to move it there).
-    #[serde(skip)]
-    pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
     /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
@@ -2348,13 +2366,10 @@ pub struct UiState {
     #[serde(skip)]
     pub peek: crate::module::EdgeFlags,
     /// The right group's order and hidden panels for the module on screen.
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub panel_order: Vec<crate::module::PanelId>,
+    #[serde(deserialize_with = "crate::module::lenient_panels")]
     pub hidden_panels: Vec<crate::module::PanelId>,
-    /// Whether these settings know the Develop module's Classic left column. An older file has
-    /// never seen the optional "My Photos" panel that column offers, so [`Self::sanitized`] keeps
-    /// that panel hidden rather than letting it appear beside the column it works with.
-    #[serde(default)]
-    pub develop_classic: bool,
     pub screen_mode: crate::module::ScreenMode,
     #[serde(skip)]
     pub lights_out: crate::module::LightsOut,
@@ -2669,6 +2684,24 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
+    /// What a catalog import asks before it goes on (`crate::lightroom_ask`).
+    LightroomQuestion {
+        question: Box<lcc_engine::import_question::ImportQuestion>,
+        /// Its figures are being worked out: it can't be answered yet.
+        counting: bool,
+        /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
+        command: String,
+        params: serde_json::Value,
+    },
+    /// A catalog import that began and stopped, with the ways to go on.
+    LightroomStopped {
+        summary: String,
+        details: Vec<String>,
+        /// The command that goes on with it.
+        goes_on: Option<(String, serde_json::Value)>,
+        /// The record it stopped at (`skipRecord`).
+        rejected: Option<serde_json::Value>,
+    },
     ContactSheet {
         options: lcc_engine::creations::ContactSheetOptions,
     },
@@ -2733,11 +2766,6 @@ pub enum Dialog {
         #[serde(default)]
         texts: std::collections::BTreeMap<String, String>,
     },
-    /// Rename a keyword on every photo (children included).
-    RenameKeyword {
-        from: String,
-        to: String,
-    },
     /// Rename every face of `from` to `to`. `merge` is the user's yes to combining with the person
     /// `to` already names.
     RenamePerson {
@@ -2762,9 +2790,6 @@ pub enum Dialog {
         person: bool,
         /// A new keyword is given to the selected photos.
         add_to_selected: bool,
-        /// Opened from the sidebar's Keywords header: the new keyword is shown there once made.
-        #[serde(default)]
-        reveal: bool,
     },
     /// Edit Keyword Set: a set's name and its nine slots (an empty one is an empty slot). `replaces`:
     /// the set being edited (renamed when the name changes); `None` saves a new set (from Recent
@@ -2792,11 +2817,6 @@ pub enum Dialog {
         keyword: String,
         /// Photos that have it (or one below it).
         count: usize,
-    },
-    /// Merge keywords into another one on every photo.
-    MergeKeywords {
-        from: Vec<String>,
-        into: String,
     },
     /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds, and
     /// which file type goes on top of each stack.
@@ -3376,6 +3396,7 @@ impl Default for UiState {
             eye_focus: false,
             eye_focus_import: true,
             language: crate::i18n::default_language(),
+            language_system: true,
             camera_roll_asked: false,
             camera_roll_watch: false,
             preview_build_seen: None,
@@ -3410,11 +3431,14 @@ impl Default for UiState {
             import_shelved_filter: false,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
+            kept_windows: Default::default(),
             presets_manager_size: None,
             profile_manager_size: None,
             right_width: RIGHT_WIDTH.default,
             import_settings_width: RIGHT_WIDTH.default,
             import_sources_width: LEFT_WIDTH.default,
+            import_sources_shown: true,
+            import_settings_shown: true,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
@@ -3441,6 +3465,7 @@ impl Default for UiState {
             open_sections: vec!["light".into(), "primaries".into()],
             open_flyouts: vec![],
             single_panel: false,
+            columns: Default::default(),
             mask_solo: false,
             show_clipping: false,
             histogram: true,
@@ -3476,7 +3501,6 @@ impl Default for UiState {
             draw_faces: false,
             hdr_preview: true,
             export_preview_hdr: false,
-            sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             group_open: Default::default(),
             section_open: Default::default(),
@@ -3538,11 +3562,9 @@ impl Default for UiState {
             quit: false,
             dragging_photos: None,
             reveal_album: None,
-            reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
             dragging_folder: None,
-            dragging_section: None,
             curve_channel: "parametric".into(),
             mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
@@ -3614,11 +3636,7 @@ impl Default for UiState {
             auto_hide: Default::default(),
             peek: Default::default(),
             panel_order: Vec::new(),
-            // Develop's Classic column offers upstream's My Photos sidebar as a panel of its own:
-            // there, but out of the way until it is asked for (the panel header's menu, or
-            // `panel.show {"panel": "sources", "visible": true}`)
-            hidden_panels: vec![crate::module::PanelId::Sources],
-            develop_classic: true,
+            hidden_panels: Vec::new(),
             screen_mode: Default::default(),
             lights_out: Default::default(),
             identity_plate: Default::default(),
@@ -3940,7 +3958,7 @@ impl UiState {
     }
     /// Folds or unfolds the Edit section `id`. In Solo Mode, unfolding one folds the other sections.
     pub fn set_section_open(&mut self, id: &str, open: bool) {
-        if open && self.single_panel {
+        if open && self.solo(crate::module::DEVELOP_RIGHT_COLUMN) {
             self.fold_sections_but(id);
         }
         self.section_open.insert(section_key(id), open);
@@ -4024,13 +4042,119 @@ impl UiState {
             }
         }
     }
-    /// Turns Solo Mode on or off (one setting for every panel, the Edit sections' too). Turning it on keeps only
-    /// the section opened last.
-    pub fn set_single_panel(&mut self, on: bool) {
-        self.single_panel = on;
-        if on {
+    /// Whether Solo Mode is on in the side column named `column` ([`crate::module::Column::name`]).
+    pub fn solo(&self, column: &str) -> bool {
+        self.columns.get(column).is_some_and(|c| c.solo)
+    }
+    /// Turns Solo Mode on or off in one side column. Turning it on for the Edit panels keeps only the one opened last.
+    pub fn set_solo(&mut self, column: &str, on: bool) {
+        self.columns.entry(column.to_string()).or_default().solo = on;
+        if on && column == crate::module::DEVELOP_RIGHT_COLUMN {
             let keep = self.last_opened_section().unwrap_or_default().to_string();
             self.fold_sections_but(&keep);
+        }
+    }
+    /// Whether panel `p` is unfolded in `module`'s side column (a panel of no column: yes).
+    pub fn panel_open(&self, module: crate::module::ModuleId, p: crate::module::PanelId) -> bool {
+        if p.is_edit_section() {
+            return self.section_open(&p.key());
+        }
+        !crate::module::column_of(module, p).and_then(|c| self.columns.get(c.name)).is_some_and(|c| c.folded.contains(&p))
+    }
+    /// Folds or unfolds panel `p` in `module`'s side column. In the column's Solo Mode, unfolding one folds the others.
+    pub fn set_panel_open(&mut self, module: crate::module::ModuleId, p: crate::module::PanelId, open: bool) {
+        if open == self.panel_open(module, p) {
+            return;
+        }
+        if p.is_edit_section() {
+            return self.set_section_open(&p.key(), open);
+        }
+        let Some(column) = crate::module::column_of(module, p) else { return };
+        if open && self.solo(column.name) {
+            self.fold_column(&column, false);
+        }
+        self.fold_panel(&column, p, open);
+    }
+    /// Folds or unfolds every panel of a side column, Solo Mode or not. The folds inside a panel stay as they are.
+    pub fn fold_column(&mut self, column: &crate::module::Column, open: bool) {
+        for p in column.panels {
+            self.fold_panel(column, *p, open);
+        }
+    }
+    /// Folds or unfolds one panel and leaves the rest of its column alone, Solo Mode or not.
+    pub fn fold_panel(&mut self, column: &crate::module::Column, p: crate::module::PanelId, open: bool) {
+        if p.is_edit_section() {
+            let id = p.key();
+            if open {
+                self.open_section_first(&id);
+            } else {
+                self.section_open.insert(section_key(&id), false);
+                self.open_sections.retain(|s| *s != id);
+            }
+            return;
+        }
+        let folded = &mut self.columns.entry(column.name.to_string()).or_default().folded;
+        folded.retain(|q| *q != p);
+        if !open {
+            folded.push(p);
+        }
+    }
+    /// Whether the histogram is unfolded in `module` (Library or Develop: no other has one).
+    pub fn histogram_open(&self, module: crate::module::ModuleId) -> bool {
+        if module == self.module {
+            return self.histogram;
+        }
+        let column = crate::module::columns().find(|c| c.module == module && c.has_histogram());
+        column.and_then(|c| self.columns.get(c.name)?.histogram).unwrap_or(self.histogram)
+    }
+    /// Folds or unfolds the histogram in `module` and leaves the other module's as it is. A module that has none folds or
+    /// unfolds both.
+    pub fn set_histogram_open(&mut self, module: crate::module::ModuleId, open: bool) {
+        let with: Vec<_> = crate::module::columns().filter(crate::module::Column::has_histogram).collect();
+        let both = !with.iter().any(|c| c.module == module);
+        for column in with {
+            let now = if both || column.module == module { open } else { self.histogram_open(column.module) };
+            self.columns.entry(column.name.to_string()).or_default().histogram = Some(now);
+        }
+        if both || module == self.module {
+            self.histogram = open;
+        }
+    }
+    /// The module on show is being left for `to`: it keeps its histogram's fold, and what shows is `to`'s.
+    pub fn swap_histogram(&mut self, to: crate::module::ModuleId) {
+        if crate::module::columns().any(|c| c.module == self.module && c.has_histogram()) {
+            self.set_histogram_open(self.module, self.histogram);
+        }
+        self.histogram = self.histogram_open(to);
+    }
+    /// Moves what older settings held for every module at once into the columns: a folded panel is folded in every
+    /// module that shows it, and a module's Solo Mode is on in both its columns.
+    pub fn adopt_panel_folds(&mut self) {
+        use crate::module::{ModuleId, PanelId, columns};
+        let mut solo: Vec<ModuleId> = Vec::new();
+        if std::mem::take(&mut self.single_panel) {
+            solo.push(self.module);
+        }
+        for (module, layout) in &mut self.layouts {
+            // (the module on show's layout is from when it was last left: the switch above is newer)
+            if std::mem::take(&mut layout.solo) && *module != self.module {
+                solo.push(*module);
+            }
+        }
+        for column in columns().filter(|c| solo.contains(&c.module)) {
+            self.columns.entry(column.name.to_string()).or_default().solo = true;
+        }
+        for id in std::mem::take(&mut self.collapsed_sidebar) {
+            // Develop's Presets folded under a key of its own; one folded under the usual key never showed
+            let p = match id.strip_prefix("panel:") {
+                Some("presets-inline") => Some(PanelId::Presets),
+                Some("presets") | None => None,
+                Some(key) => PanelId::parse(key).filter(|p| !p.is_edit_section()),
+            };
+            let Some(p) = p else { continue };
+            for column in columns().filter(|c| c.panels.contains(&p)) {
+                self.fold_panel(&column, p, false);
+            }
         }
     }
     /// Whether the preset / profile group `key` is unfolded: as the user left it, else open only
@@ -4049,23 +4173,6 @@ impl UiState {
         self.tree_open.insert(key.to_string(), open);
     }
 
-    /// Whether the sidebar section or panel with this id is folded shut (one never folded: no).
-    pub fn sidebar_section_collapsed(&self, id: &str) -> bool {
-        match crate::sidebar::SidebarSection::from_id(id) {
-            Some(s) => self.sidebar.is_collapsed(s),
-            None => self.collapsed_sidebar.iter().any(|c| c == id),
-        }
-    }
-    /// Fold or unfold the sidebar section or panel with this id.
-    pub fn toggle_sidebar_section(&mut self, id: &str) {
-        if let Some(s) = crate::sidebar::SidebarSection::from_id(id) {
-            self.sidebar.toggle_collapsed(s);
-        } else if self.collapsed_sidebar.iter().any(|c| c == id) {
-            self.collapsed_sidebar.retain(|c| c != id);
-        } else {
-            self.collapsed_sidebar.push(id.to_string());
-        }
-    }
     pub fn flyout_open(&self, id: &str) -> bool {
         self.open_flyouts.iter().any(|s| s == id)
     }
@@ -4115,27 +4222,32 @@ impl UiState {
         Some(z)
     }
 
+    /// Choose System default.
+    pub fn follow_system_language(&mut self) {
+        self.language_system = true;
+        self.language = crate::i18n::default_language();
+    }
+
+    /// Choose a language, or System default with None. A language this build left out is English.
+    pub fn choose_language(&mut self, choice: Option<crate::i18n::Locale>) {
+        match choice {
+            Some(language) => {
+                self.language_system = false;
+                self.language = language.or_english();
+            }
+            None => self.follow_system_language(),
+        }
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        // the system's language may have changed since the last run
+        if self.language_system {
+            self.follow_system_language();
+        }
         self.clamp_ranges();
         self.adopt_open_sections();
-        self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
-        self.collapsed_sidebar.retain(|id| id.starts_with("panel:"));
-        // A settings file written before Develop had its Classic column knows nothing of the
-        // "My Photos" panel that column offers (upstream's sidebar, kept for upstream pulls): it
-        // starts hidden there, so the column is what Develop shows, as for a fresh install.
-        if !self.develop_classic {
-            self.develop_classic = true;
-            let hide = |hidden: &mut Vec<crate::module::PanelId>| {
-                if !hidden.contains(&crate::module::PanelId::Sources) {
-                    hidden.push(crate::module::PanelId::Sources);
-                }
-            };
-            hide(&mut self.hidden_panels);
-            for layout in self.layouts.values_mut() {
-                hide(&mut layout.hidden);
-            }
-        }
+        self.adopt_panel_folds();
         // the zoom control's choices: a level of the list, as Lightroom's; a click ratio saved by an older
         // version (1100 %, or any other) becomes the nearest level
         if !ZOOM_LEVELS.iter().any(|l| l.0 == self.zoom_list) {
@@ -4263,6 +4375,34 @@ fn deserialize_section_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<st
     let value = serde_json::Value::deserialize(d)?;
     let Some(map) = value.as_object() else { return Ok(Default::default()) };
     Ok(map.iter().filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b))).take(1024).collect())
+}
+
+/// One side column's Solo Mode and folded panels ([`UiState::columns`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ColumnFolds {
+    pub solo: bool,
+    pub folded: Vec<crate::module::PanelId>,
+    /// Whether the histogram above the panels is unfolded ([`UiState::histogram_open`]); `None`: as the module on show has
+    /// it, for settings from before each module kept its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<bool>,
+}
+
+/// The `columns` map, read leniently: a column that exists, with the panels it has; the rest is ignored.
+fn lenient_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, ColumnFolds>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let mut out = std::collections::BTreeMap::new();
+    for column in crate::module::columns() {
+        let Some(saved) = value.get(column.name).and_then(serde_json::Value::as_object) else { continue };
+        let named = |p: &crate::module::PanelId| {
+            saved.get("folded").and_then(serde_json::Value::as_array).is_some_and(|l| l.iter().any(|v| v.as_str() == Some(p.key().as_str())))
+        };
+        let folded = column.panels.iter().copied().filter(|p| !p.is_edit_section() && named(p)).collect();
+        let solo = saved.get("solo").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let histogram = saved.get("histogram").and_then(serde_json::Value::as_bool).filter(|_| column.has_histogram());
+        out.insert(column.name.to_string(), ColumnFolds { solo, folded, histogram });
+    }
+    Ok(out)
 }
 
 /// A setting read leniently: a value that isn't one of its own (a hand-edited file, a newer

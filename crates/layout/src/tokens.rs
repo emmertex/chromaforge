@@ -1,15 +1,31 @@
 //! Token text for text cells, captions, page info and identity plates.
 //!
-//! The tokens are the export/rename naming tokens (`{name}`, `{date}`, `{date:%Y-%m-%d}`,
-//! `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{ext}`, `{folder}`,
-//! `{seq}`) plus layout ones: `{filename}` (with extension), `{caption}`, `{headline}`,
+//! The tokens share their names with the export/rename naming tokens (`{name}`, `{date}`,
+//! `{date:%Y-%m-%d}`, `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{ext}`,
+//! `{folder}`, `{seq}`) plus layout ones: `{filename}` (with extension), `{caption}`, `{headline}`,
 //! `{exposure}` (`1/250 s at f/8`), `{shutter}`, `{aperture}`, `{focal}`, `{copyright}`,
 //! `{keywords}`, `{dimensions}`, `{page}`, `{pages}`. Names are case-insensitive (`{Title}` and
 //! `{title}` are the same); unknown tokens stay as typed, a missing value expands to nothing.
 //! `{{` and `}}` write literal braces.
 //!
 //! The engine fills a [`PhotoInfo`] from the catalog; this crate sits below the engine, so it has
-//! its own expander rather than calling the rename module.
+//! its own expander rather than calling the rename module. Page text is read by people and a file
+//! name is not, so they differ on purpose, as do web gallery captions; the engine's
+//! `the_token_expanders_differ_only_where_written` test holds each difference:
+//!
+//! | | page text | rename and export names | web gallery captions |
+//! |---|---|---|---|
+//! | `{date}` | `2024-05-01` | `20240501` | the text given |
+//! | `{filename}` | with extension | without | the text given |
+//! | `{iso}` | `ISO 100` | `100` | the text given |
+//! | `{aperture}` | `f/8` | `8` | the text given |
+//! | `{focal}` | `24 mm` | `24mm` | the text given |
+//! | `{rating}` | stars | digit | the text given |
+//! | `{keywords}` | commas | spaces | the text given |
+//! | `{seq}` | three digits | the job's width | none |
+//! | unknown token | stays | stays | nothing |
+//!
+//! Month names (`%B`, `%b`) are the rename tokens' alone.
 
 use serde::{Deserialize, Serialize};
 
@@ -204,52 +220,90 @@ enum Piece<'a> {
     Token(&'a str),
 }
 
-/// A template's pieces, in order: the one reading of the braces, for [`expand`] and [`uses_token`].
-fn pieces(template: &str) -> impl Iterator<Item = Piece<'_>> {
-    let mut rest = template;
-    std::iter::from_fn(move || {
+/// A template's pieces, in order: the one reading of the braces, for [`expand`], [`expand_pieces`] and [`uses_token`].
+fn pieces(template: &str) -> Pieces<'_> {
+    Pieces(template)
+}
+
+/// The iterator of [`pieces`]: what of the template is still to be read.
+struct Pieces<'a>(&'a str);
+
+impl<'a> Pieces<'a> {
+    fn rest(&self) -> &'a str {
+        self.0
+    }
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        let rest = self.0;
         if rest.is_empty() {
             return None;
         }
         if let Some(r) = rest.strip_prefix("{{") {
-            rest = r;
+            self.0 = r;
             Some(Piece::Lit('{'))
         } else if let Some(r) = rest.strip_prefix("}}") {
-            rest = r;
+            self.0 = r;
             Some(Piece::Lit('}'))
         } else if let Some(r) = rest.strip_prefix('{')
-            && let Some(end) = r.find('}')
+            // the next brace of either kind: looking past a second `{` for a `}` would make a long run of them
+            // quadratic
+            && let Some(end) = r.find(['{', '}'])
+            && r.get(end..).is_some_and(|t| t.starts_with('}'))
             && let Some(tok) = r.get(..end)
-            && !tok.contains('{')
         {
-            rest = r.get(end + 1..).unwrap_or("");
+            self.0 = r.get(end + 1..).unwrap_or("");
             Some(Piece::Token(tok))
         } else {
             let mut it = rest.chars();
             let c = it.next()?;
-            rest = it.as_str();
+            self.0 = it.as_str();
             Some(Piece::Lit(c))
         }
-    })
+    }
 }
 
 /// Expands every token of `template` against `p`.
 pub fn expand(template: &str, p: &PhotoInfo) -> String {
     let mut out = String::with_capacity(template.len());
     for piece in pieces(template) {
-        match piece {
-            Piece::Lit(c) => out.push(c),
-            Piece::Token(tok) => match value(tok, p) {
-                Some(v) => out.push_str(&v),
-                None => {
-                    out.push('{');
-                    out.push_str(tok);
-                    out.push('}');
-                }
-            },
-        }
+        push_piece(&mut out, &piece, p);
     }
     out
+}
+
+/// Appends what `piece` stands for: a literal character, a known token's value, or an unknown token as written.
+fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo) {
+    match *piece {
+        Piece::Lit(c) => out.push(c),
+        Piece::Token(tok) => match value(tok, p) {
+            Some(v) => out.push_str(&v),
+            None => {
+                out.push('{');
+                out.push_str(tok);
+                out.push('}');
+            }
+        },
+    }
+}
+
+/// [`expand`] piece by piece, for a caller that places something (manual kerning) by where it stands in the template:
+/// for each character or `{token}`, how many characters of the template it takes and what it expands to. Joined in
+/// order, the texts are [`expand`]'s.
+pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo) -> impl Iterator<Item = (usize, String)> + 'a {
+    let mut rest = pieces(template);
+    std::iter::from_fn(move || {
+        let before = rest.rest();
+        let piece = rest.next()?;
+        let taken = before.len() - rest.rest().len();
+        let chars = before.get(..taken).map_or(0, |t| t.chars().count());
+        let mut out = String::new();
+        push_piece(&mut out, &piece, p);
+        Some((chars, out))
+    })
 }
 
 /// Whether `template` has the token `name` (`seq` for `{Seq}` and `{seq:2}`; not for the literal `{{seq}}`): how a
@@ -485,5 +539,124 @@ mod tests {
     fn the_page_numbers_of_a_text_cell_are_the_ones_asked_for() {
         let infos = page_infos(&layout(vec![photo("a")]), &info_of, 9, 9);
         assert_eq!(text_of(&text(None), &infos, 1, 2), "Ta p1/2");
+    }
+
+    fn exposed() -> PhotoInfo {
+        PhotoInfo {
+            shutter: Some(0.004),
+            aperture: Some(5.6),
+            focal: Some(24.0),
+            iso: Some(100),
+            keywords: vec!["a".into(), "b c".into()],
+            dimensions: Some((6000, 4000)),
+            ..PhotoInfo::default()
+        }
+    }
+
+    #[test]
+    fn exposure_and_the_other_measures_are_written_exactly() {
+        let p = exposed();
+        let of = |p: &PhotoInfo, t: &str| expand(t, p);
+        assert_eq!(of(&p, "{Exposure}"), "1/250 s at f/5.6");
+        assert_eq!(of(&PhotoInfo { aperture: None, ..p.clone() }, "{Exposure}"), "1/250 s");
+        assert_eq!(of(&PhotoInfo { shutter: None, ..p.clone() }, "{Exposure}"), "f/5.6");
+        assert_eq!(of(&PhotoInfo { shutter: None, aperture: None, ..p.clone() }, "{Exposure}"), "");
+        assert_eq!(of(&p, "{Shutter}|{Aperture}|{Focal}|{ISO}"), "1/250 s|f/5.6|24 mm|ISO 100");
+        assert_eq!(of(&p, "{Keywords}"), "a, b c");
+        assert_eq!(of(&p, "{Dimensions}"), "6000 \u{d7} 4000");
+        // whole numbers without a decimal, the rest with one
+        for (v, said) in [(8.0, "8"), (8.000_000_1, "8"), (8.01, "8.0"), (24.5, "24.5"), (1.25, "1.2")] {
+            assert_eq!(format_f(v), said, "{v}");
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let p = PhotoInfo { shutter: None, aperture: Some(bad), focal: Some(bad), ..PhotoInfo::default() };
+            assert_eq!(of(&p, "{Aperture}{Focal}{Exposure}"), "", "{bad}");
+        }
+    }
+
+    #[test]
+    fn braces_are_read_the_same_way_wherever_they_fall() {
+        let p = PhotoInfo { title: "T".into(), ..PhotoInfo::default() };
+        for (template, said) in [
+            ("", ""),
+            ("{{{Title}}}", "{T}"),
+            ("}", "}"),
+            ("}}}", "}}"),
+            ("{}", "{}"),
+            ("{ Title }", "{ Title }"),
+            ("{Title }", "{Title }"),
+            ("{a{Title}", "{aT"),
+            ("{a{b}", "{a{b}"),
+            ("{Title", "{Title"),
+            ("e\u{301}{Title}\u{301}", "e\u{301}T\u{301}"),
+            ("{title} {TITLE} {tItLe}", "T T T"),
+            ("{Title:x}", "T"),
+        ] {
+            assert_eq!(expand(template, &p), said, "{template:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_open_braces_is_read_once() {
+        let p = PhotoInfo::default();
+        let open = "{a".repeat(512 * 1024);
+        let t = std::time::Instant::now();
+        assert_eq!(expand(&open, &p).len(), open.len());
+        // one pass takes milliseconds; looking to the end from every brace takes minutes
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_percent_in_a_date_format_is_written() {
+        let p = PhotoInfo { date: "2024-05-01".into(), ..PhotoInfo::default() };
+        assert_eq!(expand("{date:%Y %%m}", &p), "2024 %m");
+        assert_eq!(expand("{date:%Y%}", &p), "2024%");
+        assert_eq!(expand("{date:}", &p), "", "an empty format asks for nothing");
+        assert_eq!(expand("{date:%H:%M}", &p), "", "a time the date does not have");
+    }
+
+    #[test]
+    fn ratings_sequence_numbers_and_page_numbers_at_their_limits() {
+        let of = |p: PhotoInfo, t: &str| expand(t, &p);
+        for (rating, stars) in [(0, 0), (4, 4), (5, 5), (6, 5), (255, 5)] {
+            assert_eq!(of(PhotoInfo { rating: Some(rating), ..PhotoInfo::default() }, "{Rating}"), "★".repeat(stars), "{rating}");
+        }
+        let seven = || PhotoInfo { seq: 7, ..PhotoInfo::default() };
+        for (template, digits) in
+            [("{seq}", 3), ("{seq:}", 3), ("{seq:abc}", 3), ("{seq:-1}", 3), ("{seq:0}", 1), ("{seq:1}", 1), ("{seq:11}", 11), ("{seq:12}", 12)]
+        {
+            assert_eq!(of(seven(), template), format!("{:0digits$}", 7), "{template}");
+        }
+        assert_eq!(of(seven(), "{seq:13}").len(), 12, "no wider than 12");
+        assert_eq!(of(PhotoInfo::default(), "{Page}/{Pages}"), "0/0");
+    }
+
+    #[test]
+    fn a_name_and_its_extension_split_at_the_last_dot() {
+        for (file, name, ext) in [
+            ("a.NEF", "a", "NEF"),
+            ("a.b.c", "a.b", "c"),
+            (".hidden", ".hidden", ""),
+            (".hidden.jpg", ".hidden", "jpg"),
+            ("file.", "file", ""),
+            ("noext", "noext", ""),
+            ("", "", ""),
+        ] {
+            let p = PhotoInfo { filename: file.into(), ..PhotoInfo::default() };
+            assert_eq!(expand("{Name}|{Ext}|{Filename}", &p), format!("{name}|{ext}|{file}"), "{file:?}");
+        }
+    }
+
+    /// The pieces joined are the expansion, and between them take every character of the template.
+    #[test]
+    fn the_pieces_of_a_template_are_its_expansion_and_cover_it() {
+        let p = PhotoInfo { title: "Tïtle".into(), ..PhotoInfo::default() };
+        for template in ["", "a{Title}b", "{{Title}}", "{Nope}é{", "}{}", "{Title", "{{{Title}}}", "ü{Title}{Title}"] {
+            let pieces: Vec<(usize, String)> = expand_pieces(template, &p).collect();
+            assert_eq!(pieces.iter().map(|(_, t)| t.as_str()).collect::<String>(), expand(template, &p), "{template:?}");
+            assert_eq!(pieces.iter().map(|(n, _)| n).sum::<usize>(), template.chars().count(), "{template:?}");
+        }
+        let pieces: Vec<(usize, String)> = expand_pieces("é{{{Title}", &p).collect();
+        assert_eq!(pieces, [(1, "é".to_string()), (2, "{".to_string()), (7, "Tïtle".to_string())]);
     }
 }

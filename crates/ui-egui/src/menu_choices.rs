@@ -60,7 +60,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
     })
 }
 
-/// Window ▸ Second Histogram (issue #2097): None, then every mode the second histogram can draw.
+/// Window ▸ Histogram (issue #2097): None, then every mode the second histogram can draw.
 fn second_histogram(app: &LccApp) -> Vec<MenuNode> {
     use lcc_raster::HistogramMode;
     let cur = HistogramMode::parse(&app.ui.histogram_second);

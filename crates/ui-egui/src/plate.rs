@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -147,16 +148,12 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
     let t = crate::theme::Tokens::get(ctx);
     let mut actions: Vec<(&str, Value)> = Vec::new();
     let window_id = egui::Id::new("identity-plate-setup");
-    let mut open = true;
+    let mut open = !crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, window_id);
     let shown = egui::Window::new(crate::i18n::tr("Identity Plate Editor"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .default_width(560.0)
-        .max_height(crate::dialog_frame::max_window_height(ctx))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .held(crate::dialog_window::Kind::Form, window_id, 560.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Identity Plate Editor"), Some("identity-plate-setup:close")) {
                 open = false;

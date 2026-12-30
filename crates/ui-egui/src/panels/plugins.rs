@@ -37,6 +37,7 @@
 //! Every other action is an engine `plugin.*` command. State lives in a static here (no app field); the shell only
 //! needs the calls in `run`, `show`, `menu_items`, `after_export` and [`take_drop`].
 
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +81,8 @@ struct Dialog {
     plugin: String,
     command: String,
     label: String,
+    /// The behaviour the plug-in names for the window.
+    keeps: crate::window_memory::Keeps,
     /// The fields (with the options the plug-in gave) and their values.
     fields: Vec<Value>,
     values: Value,
@@ -273,7 +276,15 @@ pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
     let s = match which {
         "approve" => State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() },
         "dialog" => {
-            let d = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+            let d = Dialog {
+                plugin: "p".into(),
+                command: "c".into(),
+                label: "C".into(),
+                keeps: crate::window_memory::Keeps::UntilQuit,
+                fields: Vec::new(),
+                values: json!({}),
+                error: None,
+            };
             State { dialog: Some(d), ..State::default() }
         }
         _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
@@ -580,6 +591,16 @@ fn begin_install(app: &mut LccApp, s: &mut State, path: &str) -> Result<Value, S
     Ok(json!({"pending": path}))
 }
 
+/// The behaviour a command's `dialogKeeps` names; one that names none keeps its window until the app quits.
+fn keeps_of(named: &Value) -> crate::window_memory::Keeps {
+    use crate::window_memory::Keeps;
+    match named.as_str() {
+        Some("fixed") => Keeps::Fixed,
+        Some("acrossRestarts") => Keeps::AcrossRestarts,
+        _ => Keeps::UntilQuit,
+    }
+}
+
 /// Runs a command right away, or opens its dialog. `Value::Null` when the dialog opened. A command
 /// with a `prepare` step is asked first (`plugin.prepare`): it may run at once, explain why it
 /// can't (`{message}`, shown, nothing runs) or give the dialog its own options; the dialog opens
@@ -611,6 +632,7 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
         plugin: plugin.to_string(),
         command: command.to_string(),
         label: decl.field("label").as_str().unwrap_or(command).to_string(),
+        keeps: keeps_of(decl.field("dialogKeeps")),
         fields,
         values: Value::Object(values),
         error: prepared.field("error").as_str().map(str::to_string),
@@ -1160,6 +1182,14 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
     out
 }
 
+/// Go Back, from the plug-in's page or the automatic update's notice: the user's own click keeps what
+/// they allowed; a click the control channel made is the `plugin.rollback` command, which doesn't.
+pub(crate) fn go_back(app: &mut LccApp, p: &Value) -> Result<(), String> {
+    let done =
+        if app.synthetic_frame { app.session.execute("plugin.rollback", p) } else { lcc_engine::cmd::plugins::rollback_by_user(&mut app.session, p) };
+    done.map(drop).map_err(|e| e.to_string())
+}
+
 fn exec(app: &mut LccApp, id: &str, p: Value, msg: &mut String) -> Option<Value> {
     match app.session.execute(id, &p) {
         Ok(v) => Some(v),
@@ -1228,24 +1258,27 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             refresh_page(app, &mut s, e);
         }
         let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
-        // Esc answers the Marketplace's signer question first (its Cancel); closes the window only with none up
+        // Esc answers an update's question or the Marketplace's signer question first (its Cancel); closes the window only with none up
         // (a question is a layer over the manager, but the manager takes the Esc that answers it)
-        let esc = if super::marketplace::asking(&market) || s.update_ask.is_some() {
-            crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx)
-        } else {
-            crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, key())
-        };
-        let open = !esc || super::marketplace::esc_answers(&mut market);
+        let mut own = vec![key()];
+        if super::marketplace::asking(&market) {
+            own.push(super::marketplace::signer_key());
+        }
+        if s.update_ask.is_some() {
+            own.push(update_ask_key());
+        }
+        // (any other window on top, such as Allow Permission, keeps the Esc from the manager)
+        let on_top = crate::widgets::top_modal(ctx).is_none_or(|top| own.contains(&top.id));
+        let esc = on_top && crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+        let open = !esc || s.update_ask.take().is_some() || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
-            .id(key())
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
-            .resizable(true)
-            .default_size(WINDOW_SIZE)
-            // nothing on a page sets the window's width: its text wraps instead
-            .min_size(MIN_SIZE)
+            .held(crate::dialog_window::Kind::Content, key(), WINDOW_SIZE.x)
+            // nothing on a page sets the window's size: its text wraps and its lists scroll instead
+            .sized(WINDOW_SIZE, MIN_SIZE)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
@@ -1335,7 +1368,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.separator();
                 let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
-                if let Some(dir) = list.field("dir").as_str() {
+                let dir = if app.example_machine { Some(crate::example_machine::PLUGINS_DIR) } else { list.field("dir").as_str() };
+                if let Some(dir) = dir {
                     // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new("Show Folder").small().widget("button:pluginShowFolder").show(ui).clicked() {
@@ -1370,8 +1404,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             None => {}
         }
     }
-    approval_ui(ctx, &mut s, &installs, &mut actions);
-    dialog_ui(ctx, &mut s, &mut actions);
+    approval_ui(ctx, app.text_focus, &mut s, &installs, &mut actions);
+    dialog_ui(ctx, app.text_focus, &mut s, &mut actions);
     update_ask_ui(ctx, &mut s, &mut actions);
     for (id, p) in actions {
         s.message.clear();
@@ -1490,12 +1524,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e.to_string();
                 }
             }
-            "plugins.userRollback" if app.synthetic_frame => {
-                exec(app, "plugin.rollback", p, &mut s.message);
-            }
             "plugins.userRollback" => {
-                if let Err(e) = lcc_engine::cmd::plugins::rollback_by_user(&mut app.session, &p) {
-                    s.message = e.to_string();
+                if let Err(e) = go_back(app, &p) {
+                    s.message = e;
                 }
             }
             // from the plug-in's own feed when it has one, else the marketplace's index; as the user's own
@@ -1578,13 +1609,14 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
         ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((ALLOW_AFTER - waited).clamp(0.0, ALLOW_AFTER)).unwrap_or_default());
     }
     let window_id = key().with("ask");
+    // no Esc: Deny is saved for the plug-in, so a stray key must not give it
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, window_id, 420.0)
+        .page((&asking.ask.plugin, &asking.label))
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Allow Permission"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -1691,7 +1723,7 @@ fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
 }
 
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
-fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
+fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     let Some(pending) = s.pending.take() else { return };
     let m = pending.info.field("manifest").clone();
     let installed = pending.info.field("installed").clone();
@@ -1713,14 +1745,13 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
     let downgrade = pending.info.field("downgrade").as_bool() == Some(true);
     // another signer than the pinned one, or none: installing is the user's yes to it
     let signer_changed = pending.info.field("matchesPin") == false;
-    let mut keep = true;
     let window_id = key().with("approve");
+    let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(tr("Install Plug-in"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, window_id, 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Install Plug-in"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -1994,14 +2025,18 @@ impl Row {
     }
 }
 
-fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
+fn dialog_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(mut d) = s.dialog.take() else { return };
-    let mut keep = true;
+    let window_id = key().with("dialog");
+    let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(d.label.clone())
-        .id(key().with("dialog"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
+        .held(crate::dialog_window::Kind::Form, window_id, 420.0)
+        .size_of((&d.plugin, &d.command))
+        .page((&d.plugin, &d.command))
+        .keeps(d.keeps, crate::window_memory::plugin_window(&d.plugin, &d.command))
         .show(ctx, |ui| {
             // the plug-in's own header picture above the command's title
             if let Some(tex) = header_of(ctx, &d.plugin) {
@@ -2009,44 +2044,50 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
                 ui.add_space(4.0);
             }
             crate::dialog_frame::card_header(ui, &d.label, None);
-            if let Some(e) = &d.error {
-                ui.colored_label(ui.visuals().warn_fg_color, e);
-            }
-            let scope = format!("{}:{}", d.plugin, d.command);
-            if crate::look::dense(ui).is_some() {
-                crate::dialog_frame::form(ui, 140.0, |ui| {
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
+                if let Some(e) = &d.error {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+                let scope = format!("{}:{}", d.plugin, d.command);
+                if crate::look::dense(ui).is_some() {
+                    crate::dialog_frame::form(ui, 140.0, |ui| {
+                        for f in &d.fields {
+                            field_ui(ui, &scope, f, &mut d.values);
+                        }
+                    });
+                } else {
                     for f in &d.fields {
                         field_ui(ui, &scope, f, &mut d.values);
                     }
-                });
-            } else {
-                for f in &d.fields {
-                    field_ui(ui, &scope, f, &mut d.values);
                 }
-            }
-            ui.add_space(6.0);
-            if crate::look::dense(ui).is_some() {
-                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
-                    Some(0) => keep = false,
-                    Some(_) => {
-                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                        keep = false;
+            });
+            layout.footer(ui, |ui| {
+                ui.add_space(6.0);
+                if crate::look::dense(ui).is_some() {
+                    match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
+                        Some(0) => keep = false,
+                        Some(_) => {
+                            actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                            keep = false;
+                        }
+                        None => {}
                     }
-                    None => {}
+                } else {
+                    button_row(ui, |ui| {
+                        use crate::button::{Button, Kind};
+                        if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
+                            actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                            keep = false;
+                        }
+                        if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
+                            keep = false;
+                        }
+                    });
                 }
-            } else {
-                button_row(ui, |ui| {
-                    use crate::button::{Button, Kind};
-                    if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
-                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                        keep = false;
-                    }
-                    if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
-                        keep = false;
-                    }
-                });
-            }
+            });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
     // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
@@ -2577,6 +2618,13 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 }
                 _ => {}
             }
+            // the update added write: the read allowed before it still holds, so it can be taken back
+            if state.field("readHeld").as_bool() == Some(true) {
+                ui.weak(tr("reading is still allowed"));
+                if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeRead:{}:{i}", e.id)).show(ui).clicked() {
+                    actions.push(("plugin.revoke", call.clone()));
+                }
+            }
         });
     }
     for (i, r) in chosen.into_iter().enumerate() {
@@ -2877,19 +2925,22 @@ fn saved_server_label(name: &str) -> String {
     tr_format!("Log in to the saved upload server {name} with its saved password or key", name = name)
 }
 
+fn update_ask_key() -> egui::Id {
+    key().with("update-ask")
+}
+
 /// The question an update asks when its file wants permission groups its feed didn't declare:
 /// what it asks for, then **Update Anyway** (downloaded and checked again, then installed; none
 /// of it is granted) or **Cancel**.
 fn update_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(ask) = s.update_ask.take() else { return };
     let mut keep = true;
-    let window_id = key().with("update-ask");
+    let window_id = update_ask_key();
     let shown = egui::Window::new(tr("Update"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, window_id, 380.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, &ask.name, None);
             ui.label(tr("It asks for more than its update feed said:"));
@@ -3520,7 +3571,15 @@ mod tests {
         let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services::default());
         set_state(&ctx, State::default());
         assert!(!modal_open(&app), "nothing is up");
-        let dialog = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+        let dialog = Dialog {
+            plugin: "p".into(),
+            command: "c".into(),
+            label: "C".into(),
+            keeps: crate::window_memory::Keeps::UntilQuit,
+            fields: Vec::new(),
+            values: json!({}),
+            error: None,
+        };
         let ask = || lcc_engine::cmd::plugins::PluginAsk {
             plugin: "p".into(),
             plugin_name: "P".into(),

@@ -16,7 +16,7 @@ use egui::{Align, Layout, Pos2, Rect, Ui, UiBuilder, pos2, vec2};
 
 use crate::look;
 
-/// The narrowest a card is drawn beside another.
+/// The narrowest a card is drawn beside another (with larger text than Medium: more, in proportion).
 const COLUMN_MIN_W: f32 = 380.0;
 /// The widest label column of a card's rows, and the narrowest.
 const LABEL_MAX_W: f32 = 150.0;
@@ -39,7 +39,9 @@ impl Cards {
         let dense = look::active(ui.ctx());
         let width = ui.available_width().max(1.0);
         let gap = if dense { look::style_of(ui).grid.step * 2.0 } else { 0.0 };
-        let columns = if dense && width >= 2.0 * COLUMN_MIN_W + gap { 2 } else { 1 };
+        use crate::theme::UiFontSize::Medium;
+        let least = COLUMN_MIN_W * (crate::theme::ui_font_size(ui.ctx()).scale() / Medium.scale()).max(1.0);
+        let columns = if dense && width >= 2.0 * least + gap { 2 } else { 1 };
         let col_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32).floor();
         let origin = ui.cursor().min;
         Cards { dense, origin, col_w, gap, tops: [origin.y; 2], count: 0, columns }

@@ -629,7 +629,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
 }
 
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
-    let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
+    let fraction = (task.total > 0).then_some((task.done as f64 / task.total as f64) as f32);
     if let (Some(share), Some(s)) = (fraction, crate::look::dense(ui)) {
         let (rect, response) = ui.allocate_exact_size(vec2(width, s.grid.control_h / 2.0), Sense::hover());
         crate::look::Draw::of(ui).progress(rect, share);

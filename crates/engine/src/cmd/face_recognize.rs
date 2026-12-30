@@ -1278,6 +1278,7 @@ mod imp {
     fn collect(s: &mut Session) -> (usize, usize) {
         let finished = s.faces.worker.as_ref().map(Worker::finished).unwrap_or_default();
         let (mut embedded, mut failed) = (0usize, 0usize);
+        let import_holds = s.photos_wait_for_import();
         for d in finished {
             let id = d.id;
             let photo_failed = (d.detect_wanted && d.found.is_none()) || d.results.iter().any(|(r, e, _)| e.is_none() && !d.unaligned.contains(r));
@@ -1285,6 +1286,12 @@ mod imp {
             let unlikely = d.unlikely && d.found.is_some();
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
+            if import_holds && !maintenance {
+                // (begun before the import was: the photo is searched again when the import is over)
+                s.faces.in_flight.remove(&id);
+                s.faces.queue_stamp = None;
+                continue;
+            }
             let (done_embeddings, failed_embeddings) = ingest(s, d);
             if maintenance
                 && let Some(regions) = s.faces.maintenance.as_ref().and_then(|run| run.selected_regions.as_ref())
@@ -2912,8 +2919,15 @@ mod imp {
             s.faces.queue_stamp = None;
         }
         s.skips.save_if_due();
+        // (nor is anything searched while an import is not over: the faces found would count as changes since)
+        let import_holds = s.photos_wait_for_import();
+        if import_holds {
+            s.faces.queue.clear();
+            s.faces.queue_stamp = None;
+        }
         // (the queue waits for the record to be read, so the photos it can't do aren't queued meanwhile)
-        if skips_ready && s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
+        if !import_holds && skips_ready && s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision)
+        {
             // the queue is taken from the end, so it is made last first
             let mut queue = pending(s, &[], true);
             queue.retain(|id| s.catalog.photo(*id).is_some_and(|p| !s.skips.skips(crate::skip_record::Work::Faces, p)));

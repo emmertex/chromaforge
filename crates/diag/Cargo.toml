@@ -13,6 +13,7 @@ lcc-brand = { workspace = true }
 lcc-readcap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+web-time = { workspace = true }
 
 [dev-dependencies]
 lcc-testkit = { workspace = true }

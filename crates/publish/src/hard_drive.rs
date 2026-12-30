@@ -214,7 +214,7 @@ impl PublishService for HardDrive {
         } else {
             self.recorded.insert(name.clone(), sidecars.clone());
         }
-        Ok(Published { remote_id: name, sidecars })
+        Ok(Published { remote_id: name, sidecars, replaced: None })
     }
 
     fn remove(&mut self, remote_id: &str) -> Result<(), PublishError> {

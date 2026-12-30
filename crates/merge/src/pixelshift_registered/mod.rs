@@ -1,5 +1,5 @@
-//! Registered Pixel Shift merge: measuring the frames' sub-pixel positions from the data and reconstructing with them
-//! (work in progress; PR A's placement in [`crate::pixelshift`] is unchanged and stays the fallback).
+//! Registered Pixel Shift merge: measuring the frames' sub-pixel positions from the data and reconstructing with them.
+//! The placement on the camera's own pattern ([`crate::pixelshift`]) is the fallback.
 //!
 //! Foundation: [`fft`] (transforms and phase correlation), [`series`] (the green samples of a series) and [`tiles`]
 //! (tile grid, texture score and selection). Measurement: [`measure`] (one tile against a dense reference),

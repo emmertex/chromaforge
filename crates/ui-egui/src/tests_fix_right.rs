@@ -168,14 +168,13 @@ fn the_sync_bars_key_says_and_does_one_thing_per_state_in_both_layouts() {
     assert_eq!(sent[0], sent[1], "Classic and the new look send the same commands");
 }
 
-/// The catalog (the English words as keys) of one language, the fork's messages over the base ones.
+/// The catalog (the English words as keys) of one language, plain and format messages.
 fn catalog(code: &str) -> std::collections::BTreeMap<String, String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let read = |path: std::path::PathBuf| -> std::collections::BTreeMap<String, String> {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap_or_default()
     };
     let mut messages = read(dir.join(format!("{code}.json")));
-    messages.extend(read(dir.join("fork").join(format!("{code}.json"))));
     messages.extend(read(dir.join(format!("{code}-formats.json"))));
     messages
 }
@@ -404,6 +403,16 @@ fn remove_dust_is_disabled_while_a_sensor_job_runs_in_both_looks() {
         }
         assert_eq!(disabled_after(&mut h, "Remove Dust", 3), Some(false), "compact {compact}: free again when it ends");
     }
+}
+
+// a slow frame is reported without emptying the log of what ran in it
+#[test]
+fn a_slow_frame_keeps_what_ran_in_it() {
+    let mut a = app();
+    a.note_ran("spot.findDust");
+    a.perf.update_ms = 10_000.0;
+    a.note_slow_frame(100);
+    assert!(a.frame_log.iter().any(|c| c == "spot.findDust"), "what ran in a slow frame can still be read: {:?}", a.frame_log);
 }
 
 // #97: both looks' Special section does the same: the cable brush, Visualize Spots, Remove Dust and the Threshold slider
@@ -913,10 +922,11 @@ fn return_on_text_with_no_keyword_keeps_the_field_and_says_why() {
             assert_eq!(r["ok"], true, "{r}");
             let r = h.request("ui.key", json!({"key": "Enter"}), T);
             assert_eq!(r["ok"], true, "{r}");
+            // (looked at before anything waits: on a busy machine `settle` runs long enough for a message to expire)
+            assert!(h.app.ui.toasts.iter().any(|t| t.text.starts_with("Nothing to add")), "compact {compact}: {typed:?}: {:?}", h.app.ui.toasts);
             h.settle(SETTLE);
             let kept = h.view.ctx.data(|d| d.get_temp::<String>(egui::Id::new("kw-input")));
             assert_eq!(kept.as_deref(), Some(typed), "compact {compact}: {typed:?} stays in the field");
-            assert!(h.app.ui.toasts.iter().any(|t| t.text.starts_with("Nothing to add")), "compact {compact}: {typed:?}: {:?}", h.app.ui.toasts);
         }
         let after = h.app.session.catalog.photo(h.app.session.active().expect("active")).expect("photo").meta.keywords.clone();
         assert_eq!(before, after, "compact {compact}: nothing was given");

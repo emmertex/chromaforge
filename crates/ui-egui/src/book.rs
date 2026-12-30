@@ -689,12 +689,14 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     // whether this computer can hold it, before a file name is asked for
     #[cfg(not(target_arch = "wasm32"))]
     let (layout, output, dpi, budget) = {
-        let layout = lcc_book::layoutdoc::to_layout(&book);
+        // the cells as the export draws them (a PDF's pages reach into the bleed), so each photo is rendered big enough
+        let layout = lcc_book::layoutdoc::render_layout(&book, kind == lcc_book::BookKind::Pdf, false);
         // (a page that cannot be drawn is refused before any photo is looked at)
         let output = export_output(&book, kind).map_err(CommandError::from)?;
         let budget = JobBudget::here(app.session.job_memory_override, None);
         let dpi = book.settings.resolution as f32;
-        lcc_engine::creations::precheck_job(&layout, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
+        let shapes = lcc_engine::creations::photo_shapes(&app.session, &layout);
+        lcc_engine::creations::precheck_job(&layout, &shapes, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
         (layout, output, dpi, budget)
     };
     let path = match p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
@@ -2600,12 +2602,16 @@ mod tests {
         let largest = h.app.ui.book.book.clone();
         run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
         run(&mut h, "book.cell", json!({"zoom": 10}));
-        run(&mut h, "book.settings", json!({"resolution": 600}));
+        run(&mut h, "book.settings", json!({"resolution": 600, "cover": "none"}));
+        // only the page with the too-small photo: at 600 dpi the whole book takes minutes on a slow runner
+        h.app.ui.book.book.pages.truncate(1);
         assert_eq!(h.app.run("book.export", json!({})).unwrap()["waiting"], "dialog");
         h.step();
         let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
         assert!(shown.contains("below the resolution"), "{shown:?}");
         assert!(h.step_until(Duration::from_secs(120), |_| !with_status(|s| s.running)));
+        let result = with_status(|s| s.result.clone());
+        assert!(matches!(result, Some(Ok(_))), "the export from the save window should succeed: {result:?}");
         h.app.ui.book.book = largest;
         h.app.services.picker = None;
 

@@ -85,6 +85,15 @@ pub fn fit_long(sw: usize, sh: usize, long: usize) -> (usize, usize) {
     }
 }
 
+/// The height an `sw × sh` image has at width `w`, if that is within `tolerance` (a fraction) of the shape of a
+/// `w × h` grid; `None` otherwise. Checked before a grid of that height is made: a very tall, narrow file would
+/// otherwise ask for billions of cells.
+pub fn height_like(sw: usize, sh: usize, w: usize, h: usize, tolerance: f64) -> Option<usize> {
+    let got = ((sh as f64 * w as f64 / sw.max(1) as f64).round() as usize).max(1);
+    let ratio = h.max(1) as f64 / got as f64;
+    ((ratio - 1.0).abs() <= tolerance).then_some(got)
+}
+
 /// Bilinear sample (pixel centres at +0.5); `None` out of bounds.
 #[inline]
 pub fn bilinear<T: Copy + Default + Lerp>(g: &Grid<T>, x: f32, y: f32) -> Option<T> {

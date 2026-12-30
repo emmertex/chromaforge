@@ -4,7 +4,7 @@
 use candle_core::{D, Device, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, VarBuilder};
 
-use crate::nn::{Attention, Mlp, ln, sdpa_tensors};
+use crate::nn::{Attention, Mlp, expect_blocks, ln, sdpa_tensors};
 use crate::{Error, Result, cpu};
 
 pub const IMAGE: usize = 1008;
@@ -139,6 +139,7 @@ pub struct Vit {
 
 impl Vit {
     pub fn new(vb: VarBuilder) -> Result<Self> {
+        expect_blocks(&vb, "layers", LAYERS, "layer_norm1.weight", "SAM 3 image encoder")?;
         let device = vb.device().clone();
         let cfg = Conv2dConfig { stride: PATCH, ..Default::default() };
         let patch = candle_nn::conv2d_no_bias(3, HIDDEN, PATCH, cfg, vb.pp("embeddings.patch_embeddings.projection"))?;
@@ -234,5 +235,21 @@ mod tests {
 
             assert!(err <= 1e-5, "window {window}: max error {err}");
         }
+    }
+
+    #[test]
+    fn a_grid_the_window_does_not_tile_is_an_error_on_both_paths() {
+        let x = Tensor::randn(0f32, 1.0, (1, 12, 12, HIDDEN), &Device::Cpu).unwrap();
+        let (l, rope) = (layer(5), rope_tables(5, 1.0, &Device::Cpu).unwrap());
+        assert!(l.forward_tensors(&x, &rope).is_err(), "12 is not a multiple of 5");
+        assert!(l.forward_cpu(&x, &rope).is_err());
+    }
+
+    #[test]
+    fn a_deeper_checkpoint_is_refused_before_any_weight_is_read() {
+        let mut t = HashMap::new();
+        t.insert(format!("layers.{LAYERS}.layer_norm1.weight"), Tensor::zeros(2, DType::F32, &Device::Cpu).unwrap());
+        let e = Vit::new(VarBuilder::from_tensors(t, DType::F32, &Device::Cpu)).err().unwrap().to_string();
+        assert!(e.contains(&format!("more than the {LAYERS} blocks")), "{e}");
     }
 }

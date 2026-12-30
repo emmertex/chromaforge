@@ -1,6 +1,6 @@
 # Chromaforge in Indonesian
 
-- **Activation:** **Edit → Language → Bahasa Indonesia** or **Settings → General → Language** (`language: "id"` in `ui.json`, command `app.language.indonesian`). `CHROMAFORGE_LANGUAGE` accepts `id`, `id-ID`, `id_ID.UTF-8` (saved as `id`). Never follows OS locale.
+- **Activation:** **Edit → Language → Bahasa Indonesia** or **Settings → General → Language** (`language: "id"` in `ui.json`, command `app.language.indonesian`). `CHROMAFORGE_LANGUAGE` accepts `id`, `id-ID`, `id_ID.UTF-8` (saved as `id`). Follows the OS language only while System default is chosen.
 - **Coverage:** 2,258 plain + 297 format keys (all existing keys + 69 command labels): menus, shortcuts, library, editing, crop, masks, people, import/export, print, slideshow, settings, built-in presets/profiles, history, date headings, status, smart-album rule editor. Agent-written; 356 labels aligned with PhotoCraft/VectorCraft/FilmCraft/FigCraft; native review pending.
 - **Untranslated:** What's New release notes, lower-layer technical errors, file names, command IDs, template placeholders, user-named albums/presets/metadata.
 

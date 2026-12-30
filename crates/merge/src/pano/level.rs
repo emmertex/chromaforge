@@ -18,7 +18,8 @@
 //! 4. The correction is read bilinearly at every pixel and added in log space before the blend.
 //!
 //! The pyramid blend keeps the fine detail and the sharp seams; only the slow brightness changes are
-//! leveled, a few milliseconds even for a 500 MP canvas (the grid has ≤ [`GRID`] cells along an edge).
+//! leveled. The solve is on a grid of ≤ [`GRID`] cells along an edge; the cell means it starts from and the read back
+//! take time in proportion to the pixels.
 
 use super::Tile;
 

@@ -107,6 +107,25 @@ fn bad(m: impl Into<String>) -> MergeError {
     MergeError::Mismatch(m.into())
 }
 
+/// Whether pixel shift from `camera` (make and model, as a frame's header gives them) has been measured: the placement
+/// table, the registered merge's noise level and its camera-filled rows are all the Z 8's.
+pub fn measured_camera(camera: &str) -> bool {
+    camera.eq_ignore_ascii_case("NIKON CORPORATION NIKON Z 8")
+}
+
+/// The white level of a frame that records none: the top of a 14-bit sensor.
+const DEFAULT_WHITE: f32 = 16383.0;
+
+/// The black and white level every sample of `frame` is read with, or why the frame can't be part of a merge: the one
+/// definition for the plain merge and the registered merge's mosaics, so both accept the same series.
+pub(crate) fn frame_levels(frame: &RawImage) -> std::result::Result<(f32, f32), &'static str> {
+    let b = &frame.black;
+    if !b.delta_h.is_empty() || !b.delta_v.is_empty() || b.values.windows(2).any(|v| v[0] != v[1]) {
+        return Err("the black level of these frames varies by position; not supported");
+    }
+    Ok((b.mean(), frame.white.first().copied().unwrap_or(DEFAULT_WHITE)))
+}
+
 impl Merger {
     /// A merger for frames like `first` (size, active area, crop, levels); `first` itself is not added.
     pub fn new(pattern: &'static Pattern, first: &RawImage) -> Result<Merger> {
@@ -117,10 +136,7 @@ impl Merger {
         if a.width == 0 || a.height == 0 || a.x.saturating_add(a.width) > first.width || a.y.saturating_add(a.height) > first.height {
             return Err(bad("the raw frames have no valid active area"));
         }
-        let b = &first.black;
-        if !b.delta_h.is_empty() || !b.delta_v.is_empty() || b.values.windows(2).any(|v| v[0] != v[1]) {
-            return Err(bad("the black level of these frames varies by position; not supported"));
-        }
+        let (black, white) = frame_levels(first).map_err(bad)?;
         let (w, h) = (a.width.checked_mul(pattern.scale), a.height.checked_mul(pattern.scale));
         let (Some(width), Some(height)) = (w, h) else { return Err(bad("image too large")) };
         let n = width.checked_mul(height).and_then(|v| v.checked_mul(3)).ok_or_else(|| bad("image too large"))?;
@@ -140,8 +156,8 @@ impl Merger {
             crop,
             width,
             height,
-            black: b.mean(),
-            white: first.white.first().copied().unwrap_or(16383.0),
+            black,
+            white,
             data,
             state,
             added: vec![false; pattern.shifts.len()],
@@ -159,7 +175,8 @@ impl Merger {
         if (frame.width, frame.height) != (self.raw_w, self.raw_h) || [a.x, a.y, a.width, a.height] != self.active {
             return Err(bad(format!("frame {} has a different size from the first", index + 1)));
         }
-        if frame.black.mean() != self.black || frame.white.first().copied().unwrap_or(0.0) != self.white {
+        let (black, white) = frame_levels(frame).map_err(|why| bad(format!("frame {}: {why}", index + 1)))?;
+        if black != self.black || white != self.white {
             return Err(bad(format!("frame {} has different black or white levels", index + 1)));
         }
         let (RawData::U16(src), Some(cfa)) = (&frame.data, &frame.cfa) else { return Err(bad("pixel shift needs 16-bit mosaic frames")) };
@@ -565,7 +582,6 @@ mod tests {
             ("zero-width active area", |f| f.active_area = Rect::new(0, 0, 0, 16)),
             ("huge active area", |f| f.active_area = Rect::new(usize::MAX - 1, 0, usize::MAX, 16)),
             ("NaN black", |f| f.black = BlackLevel::uniform(f32::NAN)),
-            ("no white level", |f| f.white.clear()),
             ("wrong frame size", |f| f.width = 15),
         ];
         for (what, spoil) in cases {
@@ -597,6 +613,32 @@ mod tests {
         };
         assert!(merge_series(&SET, 0..4, &mut load, &|_| true).is_err());
         assert!(matches!(merge_series(&SET, 0..0, &mut |_| Err("no frames to load".to_string()), &|_| true), Err(MergeError::TooFew(..))));
+    }
+
+    /// The plain merge and the registered merge's mosaics read a series' levels the same way: a frame that records no
+    /// white level is at the default of both, first or later, and a later frame whose black level varies by position is
+    /// refused by both (its mean alone can equal the first frame's).
+    #[test]
+    fn both_merges_read_the_frames_levels_by_the_same_rule() {
+        use crate::pixelshift_registered::samples::Mosaics;
+        let full = Rect::new(0, 0, 8, 8);
+        let at = |k: usize| frame(&SET, k, 8, 8, "RGGB", full, full);
+        let mut unrecorded = at(1);
+        unrecorded.white.clear();
+        let mut uneven = at(1);
+        uneven.black.values = vec![1006.0, 1010.0, 1006.0, 1010.0];
+        uneven.black.repeat_cols = 2;
+        uneven.black.repeat_rows = 2;
+        assert_eq!(uneven.black.mean(), 1008.0, "the mean alone does not tell it from the others");
+        assert!(Merger::new(&SET, &unrecorded).is_ok() && Mosaics::new(&unrecorded).is_ok(), "as the first frame");
+        for (second, accepted) in [(unrecorded, true), (uneven, false)] {
+            let mut plain = Merger::new(&SET, &at(0)).unwrap();
+            plain.add_frame(0, &at(0)).unwrap();
+            let mut mosaics = Mosaics::new(&at(0)).unwrap();
+            mosaics.push(at(0)).unwrap();
+            assert_eq!(plain.add_frame(1, &second).is_ok(), accepted, "plain merge");
+            assert_eq!(mosaics.push(second).is_ok(), accepted, "registered merge");
+        }
     }
 
     #[test]

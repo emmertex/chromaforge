@@ -140,7 +140,7 @@ impl Placement {
     /// The placement of a render of `p` with `settings` (`apply_crop`: cropped, as the loupe and
     /// the grid show it; else the whole photo, as the crop tool does).
     pub fn of(p: &Photo, settings: &DevelopSettings, apply_crop: bool) -> Placement {
-        let frame = Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, settings, apply_crop, p.embedded_lens.as_deref());
+        let frame = Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, settings, apply_crop, crate::media::render_lens(p));
         let aspect = frame.aspect() as f32;
         let neutral = |d: &DevelopSettings| {
             let mut d = d.clone();

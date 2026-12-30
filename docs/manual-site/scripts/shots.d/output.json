@@ -13,11 +13,12 @@
     "params": {
      "command": "dialog.export"
     }
-   }
+   }, {"method": "ui.clickWidget", "params": {"id": "section:exportFileSettings"}, "only": ["compact"]}
   ]
  },
  {
   "name": "export-tiff",
+  "base": "export-dialog",
   "layouts": [
    "classic",
    "compact"
@@ -33,6 +34,7 @@
  },
  {
   "name": "export-hdr",
+  "base": "export-dialog",
   "layouts": [
    "classic",
    "compact"
@@ -54,6 +56,7 @@
  },
  {
   "name": "export-hdr-gain-map",
+  "base": "export-hdr",
   "layouts": [
    "classic",
    "compact"
@@ -75,17 +78,13 @@
  },
 {
   "name": "export-watermark",
+  "base": "export-dialog",
   "layouts": [
    "classic",
    "compact"
   ],
   "steps": [
-   {
-    "method": "ui.clickWidget",
-    "params": {
-     "id": "check:exportHdr"
-    }
-   },
+   {"method": "ui.clickWidget", "params": {"id": "section:exportWatermark"}, "only": ["compact"]},
    {
     "method": "ui.clickWidget",
     "params": {
@@ -135,6 +134,7 @@
  },
  {
   "name": "print-contact-sheet",
+  "base": "print-module",
   "layouts": [
    "classic",
    "compact"
@@ -150,6 +150,7 @@
  },
  {
   "name": "print-job",
+  "base": "print-contact-sheet",
   "layouts": [
    "classic",
    "compact"
@@ -198,6 +199,7 @@
  },
  {
   "name": "slideshow-template",
+  "base": "slideshow-module",
   "layouts": [
    "classic",
    "compact"
@@ -259,6 +261,7 @@
  },
  {
   "name": "web-export",
+  "base": "web-module",
   "layouts": [
    "classic",
    "compact"

@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const NATIVE: [usize; 2] = [3200, 2400];
 const CANVAS: [f32; 2] = [800.0, 600.0];
 
-type Asked = Rc<RefCell<(Vec<(Slot, RenderJob)>, Vec<(Slot, RenderJob)>)>>;
+pub(crate) type Asked = Rc<RefCell<(Vec<(Slot, RenderJob)>, Vec<(Slot, RenderJob)>)>>;
 
 struct Record(Asked);
 
@@ -40,14 +40,20 @@ impl RenderOffload for Record {
 }
 
 /// A 7.7 MP photo of fine detail, open at 1:1.
-fn zoomed() -> (Headless, Asked) {
+pub(crate) fn zoomed() -> (Headless, Asked) {
     zoomed_in(CANVAS)
 }
 
 /// [`zoomed`] in a window of `canvas` points.
 fn zoomed_in(canvas: [f32; 2]) -> (Headless, Asked) {
+    zoomed_with(canvas, None)
+}
+
+/// [`zoomed_in`], or with `display` as the monitor profile and colours far outside sRGB in the photo.
+fn zoomed_with(canvas: [f32; 2], display: Option<Arc<lcc_engine::display::Display>>) -> (Headless, Asked) {
+    let wide = display.is_some();
     let mut session = lcc_engine::Session::new();
-    session.media.file_loader = Some(Arc::new(|_, _, _| {
+    session.media.file_loader = Some(Arc::new(move |_, _, _| {
         let [w, h] = NATIVE;
         let mut image = lcc_raster::Rgb32f::new(w, h);
         for (i, pixel) in image.data.iter_mut().enumerate() {
@@ -55,6 +61,9 @@ fn zoomed_in(canvas: [f32; 2]) -> (Headless, Asked) {
             let stripe = if (x / 5 + y / 7) % 2 == 0 { 0.08 } else { 0.55 };
             let ramp = (x as f32 / w as f32) * 0.35 + (y as f32 / h as f32) * 0.1;
             *pixel = [stripe + ramp, stripe * 0.8 + ramp + (x % 11) as f32 * 0.006, stripe * 0.6 + ramp + (y % 13) as f32 * 0.005];
+            if wide {
+                *pixel = [0.02 + ramp * 0.1, stripe + ramp, 0.03 + (x % 11) as f32 * 0.002];
+            }
         }
         Ok((image, Default::default()))
     }));
@@ -77,6 +86,9 @@ fn zoomed_in(canvas: [f32; 2]) -> (Headless, Asked) {
     let work = Asked::default();
     app.renderer.set_offload(Box::new(Record(work.clone())));
     let mut h = Headless::new(app, canvas, 1.0);
+    assert!(h.settle(TIMEOUT));
+    // (after the first frame, which applies the settings' profile: none)
+    h.app.renderer.set_display(display);
     assert!(h.settle(TIMEOUT));
     h.app.ui.zoom = Zoom::Percent(100.0);
     assert!(h.settle(TIMEOUT));
@@ -242,6 +254,50 @@ fn a_slow_render_is_shown_even_after_a_hundred_more_slider_steps() {
     gate.borrow_mut().open.push(first);
     h.step();
     assert_eq!(h.app.renderer.window_texture(PANE_AFTER).map(|(t, _)| t.key), Some(key), "the picture follows the drag");
+}
+
+/// Zoomed views were rendered in sRGB and then converted to the monitor profile, so a wide monitor showed nothing
+/// beyond sRGB once zoomed in.
+#[test]
+fn a_zoomed_view_is_rendered_for_the_monitor_profile() {
+    let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3);
+    let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+    let (mut h, work) = zoomed_with(CANVAS, Some(display.clone()));
+    // a pan, so that some tiles come from a strip rather than the window
+    let start = h.app.ui.pan;
+    h.app.ui.pan = (start.0 + 300.0 / NATIVE[0] as f32, start.1 + 200.0 / NATIVE[1] as f32);
+    assert!(h.settle(TIMEOUT));
+    let zoomed: Vec<_> = work
+        .borrow()
+        .0
+        .iter()
+        .filter(|(s, _)| matches!(s, Slot::Window(_) | Slot::Tile { .. }))
+        .map(|(_, j)| j.request.display.map(|d| d.id))
+        .collect();
+    assert!(zoomed.len() >= 2 && zoomed.iter().all(|d| *d == Some(display.space.id)), "{zoomed:?}");
+
+    let view = h.app.region_view.expect("a zoomed view");
+    let mut job = || h.app.session.render_job(PhotoId(1), view.full.0, view.full.1, false, true).unwrap();
+    let (wide, narrow) = (job().with_display(Some(display.clone())).run(), job().run());
+    let (wide, mut narrow) = (wide.rendered.unwrap().image, narrow.rendered.unwrap().image);
+    display.profile.from_srgb(&mut narrow).unwrap();
+    let (mut worst, mut beyond, mut checked) = (0u8, 0u8, 0);
+    for (key, tex) in h.app.renderer.tiles.iter().filter(|(k, _)| k.photo == view.photo && k.look == view.settings && k.full == view.full) {
+        let r = crate::region::tile_rect(view.full, view.tile, key.tile).unwrap();
+        let px = tex.pixels.as_ref().expect("kept pixels");
+        for y in 0..r.h {
+            for x in 0..r.w {
+                let (a, i) = (px.pixels[y * r.w + x].to_array(), (r.y + y) * wide.width + r.x + x);
+                for c in 0..3 {
+                    worst = worst.max(a[c].abs_diff(wide.data[i][c]));
+                    beyond = beyond.max(wide.data[i][c].abs_diff(narrow.data[i][c]));
+                }
+            }
+        }
+        checked += 1;
+    }
+    assert!(beyond > 20, "the photo needs colours sRGB can't hold: {beyond}");
+    assert!(checked >= 12 && worst <= 2, "{checked} tiles, {worst} levels from the render for the monitor");
 }
 
 /// How far the tiles on screen are from the same pixels of a render of the whole photo at its own

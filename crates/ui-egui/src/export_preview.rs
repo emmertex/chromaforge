@@ -40,8 +40,8 @@ const PHOTO_IS_SDR: &str = "This photo has no HDR edit.";
 const DISPLAY_OFF: &str = "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).";
 const PREVIEW_OFF: &str = "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.";
 const SDR_OF_HDR: &str = "Showing the SDR rendition, as SDR displays show this file.";
-const FILE_COPIED: &str = "The file is exported unchanged: the preview shows the photo as developed.";
-const VIDEO: &str = "A video clip is exported as a movie: the preview shows a still of the frame.";
+pub(crate) const FILE_COPIED: &str = "The file is exported unchanged: the preview shows the photo as developed.";
+pub(crate) const VIDEO: &str = "A video clip is exported as a movie: the preview shows a still of the frame.";
 const TASK: &str = "Rendering export preview";
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -121,7 +121,7 @@ pub(crate) fn hdr_state(app: &LccApp, id: lcc_catalog::PhotoId, opts: &ExportOpt
     Hdr::Shown
 }
 
-fn picture_opts(o: &ExportOptions) -> ExportOptions {
+pub(crate) fn picture_opts(o: &ExportOptions) -> ExportOptions {
     ExportOptions {
         format: o.format,
         resize: o.resize,
@@ -209,7 +209,7 @@ fn fit_of(box_pts: egui::Vec2, ppp: f32) -> [usize; 2] {
     [side(box_pts.x), side(box_pts.y)]
 }
 
-fn resize8(img: &lcc_raster::Rgba8, w: usize, h: usize) -> lcc_raster::Rgba8 {
+pub(crate) fn resize8(img: &lcc_raster::Rgba8, w: usize, h: usize) -> lcc_raster::Rgba8 {
     use lcc_raster::resample::{Filter, weights};
     let (w, h) = (w.max(1), h.max(1));
 

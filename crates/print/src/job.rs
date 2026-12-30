@@ -1,8 +1,12 @@
 //! Print job settings and layout builder (`Single Image/Contact Sheet`, `Picture Package`, `Custom Package`).
 
 use lcc_layout::grid::Grid;
-use lcc_layout::{Align, Cell, CellKind, Color, CreationKind, Document, Fit, Insets, Page, PageLayout, Rect, Size, Stroke, TextCell, TextStyle};
+use lcc_layout::render::{photo_placement, quarter_turns};
+use lcc_layout::{
+    Align, Cell, CellKind, Color, CreationKind, Document, Fit, Insets, Page, PageLayout, PhotoCell, Rect, Size, Stroke, TextCell, TextStyle,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{PrintError, Result};
 
@@ -214,6 +218,53 @@ const CUT_LINE_PT: f32 = 0.5;
 const CUT_MARK_PT: f32 = 9.0;
 const CUT_MARK_GAP_PT: f32 = 2.0;
 
+/// Where the Photo Info line of a photo cell goes: just under it. A grid reserves this much (`caption_height`);
+/// a package doesn't, which [`PrintSettings::caption_warning`] says.
+fn caption_rect(photo: Rect, font_size: f32) -> Rect {
+    Rect::new(photo.x, photo.bottom() + font_size * 0.2, photo.w, font_size * 1.6)
+}
+
+/// What rounding may take off a length that fits exactly (points).
+const FIT_SLACK_PT: f32 = 0.01;
+
+/// Whether `a` and `b` share more than rounding.
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.x + FIT_SLACK_PT < b.right() && b.x + FIT_SLACK_PT < a.right() && a.y + FIT_SLACK_PT < b.bottom() && b.y + FIT_SLACK_PT < a.bottom()
+}
+
+/// Puts `under` beneath every cell of `p`, as far as the page has room for cells (returns how many were left out).
+/// Text cells' photo sources move along with the cells.
+fn put_under(p: &mut PageLayout, mut under: Vec<Cell>) -> usize {
+    let room = lcc_layout::MAX_CELLS.saturating_sub(p.cells.len());
+    let left_out = under.len().saturating_sub(room);
+    under.truncate(room);
+    let n = under.len();
+    for c in &mut p.cells {
+        if let CellKind::Text(t) = &mut c.kind
+            && let Some(s) = &mut t.source
+        {
+            *s = s.saturating_add(n);
+        }
+    }
+    under.append(&mut p.cells);
+    p.cells = under;
+    left_out
+}
+
+/// The part of photo cell `cell` the picture covers: all of it, unless a fitted picture leaves a band. `size` is
+/// the picture as the source gave it; `None` (it can't be read) takes the cell.
+fn picture_rect(cell: Rect, p: &PhotoCell, size: Option<(usize, usize)>) -> Rect {
+    let Some((w, h)) = size.filter(|&(w, h)| w > 0 && h > 0 && p.fit == Fit::Fit) else { return cell };
+    let (w, h) = if quarter_turns(p, w, h, f64::from(cell.w), f64::from(cell.h)) % 2 == 1 { (h, w) } else { (w, h) };
+    let (s, x, y) = photo_placement(cell, w as f32, h as f32, p);
+    if !(s.is_finite() && s > 0.0) {
+        return cell;
+    }
+    let (x0, y0) = (x.max(cell.x), y.max(cell.y));
+    let (x1, y1) = ((x + w as f32 * s).min(cell.right()), (y + h as f32 * s).min(cell.bottom()));
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
 /// The graphic cells of `guides` for the photo cells `photos` on `page`: hairlines across the
 /// page (deduplicated) or marks at the corners, clipped to the page. They go under the photos.
 fn cut_guide_cells(guides: CutGuides, page: &Page, photos: &[Rect], ink: Color) -> Vec<Cell> {
@@ -409,6 +460,34 @@ impl PrintSettings {
         Ok(p)
     }
 
+    /// The first key of `saved`, which these settings were read from, that they don't hold: one a later version
+    /// wrote, which writing them back would drop.
+    pub fn dropped_key(&self, saved: &Value) -> Option<String> {
+        unknown_key(saved, &serde_json::to_value(self).ok()?, "")
+    }
+
+    /// These settings with `patch` (part of a settings object) merged in, validated: what a command that sets
+    /// some of them does. Unlike [`Self::from_json`], which reads saved files leniently, a key the settings don't
+    /// have is an error, and so is a change that would have no effect.
+    pub fn patched(&self, patch: &Value) -> Result<PrintSettings> {
+        let invalid = |e: serde_json::Error| PrintError::Invalid(e.to_string());
+        let mut merged = serde_json::to_value(self).map_err(invalid)?;
+        merge(&mut merged, patch);
+        let next = PrintSettings::from_json(&merged.to_string())?;
+        if let Some(key) = unknown_key(patch, &serde_json::to_value(&next).map_err(invalid)?, "") {
+            return Err(PrintError::Invalid(format!("there is no print setting {key}")));
+        }
+        // the page's own colour is replaced by the option's when the pages are built
+        if next.page.background != self.page.background && next.page.background != next.options.background {
+            return Err(PrintError::Invalid("the page colour is set with options.background, not page.background".into()));
+        }
+        let quality = next.job.jpeg_quality;
+        if quality != self.job.jpeg_quality && !(1..=100).contains(&quality) {
+            return Err(PrintError::Invalid("JPEG quality must be 1–100".into()));
+        }
+        Ok(next)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.page.validate()?;
         let j = &self.job;
@@ -589,21 +668,9 @@ impl PrintSettings {
         self.page_count(photos.len())?;
         let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
         let templates = self.templates()?;
-        let mut pages: Vec<PageLayout> = match &self.layout {
-            LayoutStyle::PicturePackage(_) if !photos.is_empty() => {
-                let mut pages = Vec::new();
-                for photo in photos {
-                    for p in &templates {
-                        let mut p = p.clone();
-                        p.cells.iter_mut().filter_map(Cell::as_photo_mut).for_each(|c| c.photo = Some(photo.clone()));
-                        pages.push(p);
-                    }
-                }
-                pages
-            }
-            LayoutStyle::PicturePackage(_) => templates,
-            _ => fill(&templates, photos, self.image.repeat_one)?,
-        };
+        // a picture package is pages of one photo each
+        let repeat_one = self.image.repeat_one || matches!(self.layout, LayoutStyle::PicturePackage(_));
+        let mut pages = fill(&templates, photos, repeat_one)?;
         for p in &mut pages {
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut) {
                 if !matches!(self.layout, LayoutStyle::CustomPackage { .. }) {
@@ -630,22 +697,104 @@ impl PrintSettings {
         if matches!(self.layout, LayoutStyle::SingleImage { .. }) || self.options.cut_guides == CutGuides::Off {
             return;
         }
+        let photos: Vec<Rect> = p.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
+        let guides = cut_guide_cells(self.options.cut_guides, &self.page, &photos, self.guide_ink());
+        put_under(p, guides);
+    }
+
+    /// Black, or white on a dark page background.
+    fn guide_ink(&self) -> Color {
         let [r, g, b, _] = self.options.background;
         let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
-        let ink = if luma < 128.0 { lcc_layout::WHITE } else { lcc_layout::BLACK };
-        let photos: Vec<Rect> = p.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
-        let mut guides = cut_guide_cells(self.options.cut_guides, &self.page, &photos, ink);
-        guides.truncate(lcc_layout::MAX_CELLS.saturating_sub(p.cells.len()));
-        let n = guides.len();
-        for c in &mut p.cells {
-            if let CellKind::Text(t) = &mut c.kind
-                && let Some(s) = &mut t.source
-            {
-                *s = s.saturating_add(n);
-            }
+        if luma < 128.0 { lcc_layout::WHITE } else { lcc_layout::BLACK }
+    }
+
+    /// What a printer is sent: a page the size of the paper. A larger one would be shrunk to fit, so crop marks are
+    /// drawn on the page at each picture's corners and the bleed is left off. A PDF file keeps both outside the page
+    /// ([`crate::output::to_pdf`]). Returns the settings and pages to output, and what to warn about.
+    ///
+    /// `size_of` gives a photo's width and height, or `None` when it can't be read.
+    pub fn for_paper(&self, doc: &Document, size_of: &mut dyn FnMut(&str) -> Option<(usize, usize)>) -> (PrintSettings, Document, Vec<String>) {
+        let (mut settings, mut doc, mut warnings) = (self.clone(), doc.clone(), Vec::new());
+        let marks = self.page_crop_marks();
+        settings.options.crop_marks = false;
+        settings.page.bleed = 0.0;
+        doc.page.bleed = 0.0;
+        if !marks {
+            return (settings, doc, warnings);
         }
-        guides.append(&mut p.cells);
-        p.cells = guides;
+        let need = CUT_MARK_GAP_PT + CUT_MARK_PT - FIT_SLACK_PT;
+        let (w, h) = (doc.page.size.w, doc.page.size.h);
+        let (mut cut_off, mut left_out) = (false, 0);
+        let mut sizes: std::collections::HashMap<String, Option<(usize, usize)>> = std::collections::HashMap::new();
+        for page in &mut doc.pages {
+            let mut pictures = Vec::new();
+            for c in &page.cells {
+                let Some(p) = c.as_photo() else { continue };
+                let Some(id) = p.photo.as_deref() else { continue };
+                // only a fitted picture can stop short of its cell
+                let size = (p.fit == Fit::Fit).then(|| *sizes.entry(id.to_string()).or_insert_with(|| size_of(id))).flatten();
+                let r = picture_rect(c.rect, p, size);
+                cut_off |= r.x < need || r.y < need || w - r.right() < need || h - r.bottom() < need;
+                pictures.push(r);
+            }
+            let cells = cut_guide_cells(CutGuides::CropMarks, &doc.page, &pictures, self.guide_ink());
+            left_out += put_under(page, cells);
+        }
+        if cut_off {
+            let mm = (CUT_MARK_GAP_PT + CUT_MARK_PT) * 25.4 / 72.0;
+            warnings.push(format!(
+                "crop marks need {} pt ({mm:.0} mm) of paper around each picture: some are cut off at the edge of the paper",
+                CUT_MARK_GAP_PT + CUT_MARK_PT
+            ));
+        }
+        if left_out > 0 {
+            warnings.push("some crop marks are left out: the page has too many cells".into());
+        }
+        (settings, doc, warnings)
+    }
+
+    /// A warning when a Photo Info line has no room: it runs into another photo, into the page's footer or off the
+    /// paper. Nothing is moved (the Gap and margins are the person's to set). Names the first such page.
+    pub fn caption_warning(&self, doc: &Document) -> Option<String> {
+        let page = doc.pages.iter().position(|p| self.captions_crowded(p, doc.page.size))?;
+        Some(format!(
+            "page {}: Photo Info has no room under some photos, so it runs into a photo, the footer or off the paper; \
+             allow more space (Gap or margins) or use a smaller Font Size",
+            page + 1
+        ))
+    }
+
+    /// Whether some Photo Info line of `page`, on paper of size `paper`, has no room ([`Self::caption_warning`]).
+    pub fn captions_crowded(&self, page: &PageLayout, paper: Size) -> bool {
+        if self.options.photo_info.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return false;
+        }
+        // where the footer has text: a page number alone takes only the right end of its line
+        let footer = (self.options.page_info || self.options.page_numbers).then(|| {
+            let content = self.page.content();
+            let w = if self.options.page_info { content.w } else { self.number_width() };
+            Rect::new(content.right() - w, self.footer_y(), w, self.options.font_size * 1.6)
+        });
+        let photos: Vec<Rect> = page.cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
+        photos.iter().enumerate().any(|(i, r)| {
+            let line = caption_rect(*r, self.options.font_size);
+            line.bottom() > paper.h + FIT_SLACK_PT
+                || footer.is_some_and(|f| overlap(line, f))
+                || photos.iter().enumerate().any(|(j, other)| i != j && overlap(line, *other))
+        })
+    }
+
+    /// How much of the right end of the footer the page number's text takes.
+    fn number_width(&self) -> f32 {
+        (self.options.font_size * 12.0).min(self.page.content().w / 2.0)
+    }
+
+    /// The top of the footer line: centred in the bottom margin when there is room, else just inside the content.
+    fn footer_y(&self) -> f32 {
+        let line = self.options.font_size * 1.6;
+        let m = self.page.margins;
+        if m.bottom >= line { self.page.size.h - m.bottom + (m.bottom - line) / 2.0 } else { self.page.content().bottom() - line }
     }
 
     /// Page options as text cells.
@@ -658,22 +807,24 @@ impl PrintSettings {
         if let Some(t) = o.photo_info.as_deref().filter(|t| !t.trim().is_empty()) {
             for (i, r) in &photo_cells {
                 p.cells.push(Cell {
-                    rect: Rect::new(r.x, r.bottom() + o.font_size * 0.2, r.w, line),
+                    rect: caption_rect(*r, o.font_size),
                     kind: CellKind::Text(TextCell { text: t.into(), style: TextStyle { align: Align::Center, ..style.clone() }, source: Some(*i) }),
                 });
             }
         }
         let content = self.page.content();
         let m = self.page.margins;
-        // footer: inside the bottom margin when there is room, else just inside the content
-        let fy = if m.bottom >= line { self.page.size.h - m.bottom + (m.bottom - line) / 2.0 } else { content.bottom() - line };
+        let fy = self.footer_y();
+        // page numbers have the right end of the footer to themselves when the page info shares it
+        let numbers = if o.page_info && o.page_numbers { self.number_width() } else { content.w };
         if o.page_info {
             let info = format!("{} · page {{Page}}", self.info_line());
-            p.cells.push(Cell::text(Rect::new(content.x, fy, content.w, line), info, style.clone()));
+            let w = if o.page_numbers { content.w - numbers } else { content.w };
+            p.cells.push(Cell::text(Rect::new(content.x, fy, w, line), info, style.clone()));
         }
         if o.page_numbers {
             p.cells.push(Cell::text(
-                Rect::new(content.x, fy, content.w, line),
+                Rect::new(content.x + content.w - numbers, fy, numbers, line),
                 "Page {Page} of {Pages}",
                 TextStyle { align: Align::Right, ..style.clone() },
             ));
@@ -704,10 +855,6 @@ impl PrintSettings {
     }
 }
 
-/// `templates` filled with `photos`: empty photo cells take the photos in order and the pages
-/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell. More
-/// than [`lcc_layout::MAX_PAGES`] pages is an error: with `repeat_one` found before any page is
-/// copied, otherwise as soon as the page past the limit would be made (at most that many copies).
 /// How photos are spread over a job's pages.
 enum Paging {
     /// No photo to place: the templates as they are.
@@ -718,47 +865,10 @@ enum Paging {
     Filled { slots: Vec<usize>, total: usize },
 }
 
+/// `templates` filled with `photos` by [`lcc_layout::fill_slots`], the rule layout templates use.
 fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
-    let too_many = || PrintError::Invalid("too many pages".into());
-    let slots: usize = templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).sum();
-    if photos.is_empty() || slots == 0 {
-        return Ok(templates.to_vec());
-    }
-    let mut out = Vec::new();
-    if repeat_one {
-        if photos.len().checked_mul(templates.len()).is_none_or(|n| n > lcc_layout::MAX_PAGES) {
-            return Err(too_many());
-        }
-        for photo in photos {
-            for t in templates {
-                let mut p = t.clone();
-                p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()).for_each(|c| c.photo = Some(photo.clone()));
-                out.push(p);
-            }
-        }
-        return Ok(out);
-    }
-    let mut next = photos.iter();
-    let mut left = photos.len();
-    while left > 0 {
-        for t in templates {
-            if left == 0 {
-                break;
-            }
-            if out.len() >= lcc_layout::MAX_PAGES {
-                return Err(too_many());
-            }
-            let mut p = t.clone();
-            for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()) {
-                if let Some(ph) = next.next() {
-                    c.photo = Some(ph.clone());
-                    left -= 1;
-                }
-            }
-            out.push(p);
-        }
-    }
-    Ok(out)
+    // (too many pages is all it refuses)
+    lcc_layout::fill_slots(templates, photos, repeat_one).map_err(|_| PrintError::Invalid("too many pages".into()))
 }
 
 /// Built-in print templates (own designs): (name, settings).
@@ -836,6 +946,52 @@ pub fn builtin_templates() -> Vec<(String, PrintSettings)> {
 
 fn package_cells(inches: &[(f32, f32)]) -> Vec<Size> {
     inches.iter().map(|&(w, h)| inch(w, h)).collect()
+}
+
+/// `b` over `a`: objects key by key, anything else replaced.
+fn merge(a: &mut Value, b: &Value) {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                match a.get_mut(k) {
+                    Some(x) if x.is_object() && v.is_object() => merge(x, v),
+                    _ => {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+/// The first key of `patch` that the settings read from it (`kept`) don't have.
+fn unknown_key(patch: &Value, kept: &Value, at: &str) -> Option<String> {
+    match (patch, kept) {
+        (Value::Object(p), Value::Object(k)) => p.iter().find_map(|(key, v)| {
+            let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
+            match k.get(key) {
+                Some(kv) => unknown_key(v, kv, &path),
+                None => (!(LEFT_OUT_WHEN_EMPTY.contains(&key.as_str()) && says_nothing(v))).then_some(path),
+            }
+        }),
+        (Value::Array(p), Value::Array(k)) => p.iter().zip(k).enumerate().find_map(|(i, (v, kv))| unknown_key(v, kv, &format!("{at}[{i}]"))),
+        _ => None,
+    }
+}
+
+/// The settings that writing leaves out when they hold nothing: given empty, they are no unknown ones.
+const LEFT_OUT_WHEN_EMPTY: [&str; 11] =
+    ["driver", "mediaType", "mediaSource", "printQuality", "sides", "photo", "stroke", "family", "source", "fill", "guides"];
+
+/// A value that a setting left out stands for.
+fn says_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(says_nothing),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1366,5 +1522,222 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused up front: {:?}", start.elapsed());
         // 40 × 50 is the limit too: a page of them still repeats a photo per page
         assert_eq!(grid(40, 50, true).build(&ids(3)).unwrap().pages.len(), 3);
+    }
+
+    /// A command that sets print settings says what it can't set; a saved file with the same keys still loads.
+    /// A page number alone is a warning only where it is: at the right end of the footer.
+    #[test]
+    fn only_the_text_of_the_footer_can_be_run_into() {
+        let mut s = PrintSettings::default();
+        s.options.photo_info = Some("{Filename}".into());
+        s.options.page_numbers = true;
+        let paper = s.page.size;
+        let under = s.footer_y() - s.options.font_size * 0.2;
+        let at = |x: f32| PageLayout { cells: vec![Cell::photo(Rect::new(x, under - 40.0, 60.0, 40.0))], guides: Vec::new() };
+        let right = s.page.content().right() - 60.0;
+        assert!(!s.captions_crowded(&at(s.page.margins.left), paper), "nothing is at the left");
+        assert!(s.captions_crowded(&at(right), paper), "the page number is");
+        s.options.page_info = true;
+        assert!(s.captions_crowded(&at(s.page.margins.left), paper), "the page info is");
+    }
+
+    #[test]
+    fn a_patch_with_a_setting_that_does_not_exist_is_refused() {
+        use serde_json::json;
+        let base = PrintSettings::default();
+        let dpi = base.patched(&json!({"job": {"dpi": 300}, "page": {"size": {"w": 500}}})).unwrap();
+        assert_eq!((dpi.job.dpi, dpi.page.size.w, dpi.page.size.h), (300.0, 500.0, base.page.size.h), "merged key by key");
+        for (patch, key) in [
+            (json!({"job": {"ppi": 300}}), "job.ppi"),
+            (json!({"copys": 2}), "copys"),
+            (json!({"options": {"cropMark": false}}), "options.cropMark"),
+            (json!({"options": {"photoInfoo": null}}), "options.photoInfoo"),
+            (json!({"job": {"color": {"sixteenBit": true}}}), "job.color.sixteenBit"),
+            (json!({"layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}), "layout.singleImage"),
+        ] {
+            let e = base.patched(&patch).unwrap_err().to_string();
+            assert!(e.contains(key), "{patch}: {e}");
+        }
+        // a whole settings object, and a value that stands for "left out", are fine
+        let whole = serde_json::to_value(&dpi).unwrap();
+        assert_eq!(base.patched(&whole).unwrap(), dpi);
+        assert!(base.patched(&json!({"job": {"driver": {"mediaType": null}}})).is_ok());
+        let grid = base.patched(&json!({"layout": {"style": "singleImage", "grid": {"rows": 2, "cols": 3}}})).unwrap();
+        assert!(matches!(grid.layout, LayoutStyle::SingleImage { ref grid } if grid.cols == 3));
+        assert!(PrintSettings::from_json(r#"{"job":{"ppi":300},"copys":2}"#).is_ok(), "saved files load as before");
+    }
+
+    #[test]
+    fn a_patch_that_would_do_nothing_is_refused() {
+        use serde_json::json;
+        let base = PrintSettings::default();
+        let e = base.patched(&json!({"page": {"background": [0, 0, 0, 255]}})).unwrap_err().to_string();
+        assert!(e.contains("options.background"), "{e}");
+        assert!(base.patched(&json!({"page": {"background": [0, 0, 0, 255]}, "options": {"background": [0, 0, 0, 255]}})).is_ok());
+        // settings that already hold two colours (an import) can be given back as they are
+        let mut imported = base.clone();
+        imported.options.background = [10, 10, 10, 255];
+        assert_eq!(imported.patched(&serde_json::to_value(&imported).unwrap()).unwrap(), imported);
+        for (quality, ok) in [(0, false), (1, true), (100, true), (101, false), (255, false)] {
+            assert_eq!(base.patched(&json!({"job": {"jpegQuality": quality}})).is_ok(), ok, "{quality}");
+        }
+    }
+
+    /// The printer's margins are for paper fed portrait, so a landscape page turns them.
+    #[test]
+    fn printer_margins_turn_with_the_page_and_never_shrink_a_margin() {
+        let fitted = |size: Size, printer: [f32; 4]| {
+            let mut s = PrintSettings::default();
+            s.page.size = size;
+            s.page.margins = Insets::all(0.0);
+            s.fit_printer_margins(printer);
+            let m = s.page.margins;
+            [m.top, m.right, m.bottom, m.left]
+        };
+        let printer = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(fitted(Size::new(400.0, 600.0), printer), [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(fitted(Size::new(600.0, 400.0), printer), [20.0, 30.0, 40.0, 10.0]);
+        assert_eq!(fitted(Size::new(500.0, 500.0), printer), printer, "a square page is portrait");
+        // at most a quarter of the short side; nothing that isn't a positive number
+        assert_eq!(fitted(Size::new(100.0, 600.0), [24.9, 25.0, 25.1, 900.0]), [24.9, 25.0, 25.0, 25.0]);
+        assert_eq!(fitted(Size::new(400.0, 600.0), [-5.0, f32::NAN, f32::INFINITY, 0.0]), [0.0; 4]);
+        let mut s = PrintSettings::default();
+        s.fit_printer_margins([10.0, 50.0, 36.0, 0.0]);
+        let m = s.page.margins;
+        assert_eq!([m.top, m.right, m.bottom, m.left], [36.0, 50.0, 36.0, 36.0]);
+    }
+
+    #[test]
+    fn a_long_page_info_keeps_off_the_page_number() {
+        let footer = |info: bool, numbers: bool| {
+            let mut s = PrintSettings::default();
+            s.options.page_info = info;
+            s.options.page_numbers = numbers;
+            let doc = s.build(&["a".to_string()]).unwrap();
+            let content = s.page.content();
+            let rects: Vec<Rect> = doc.pages[0].cells.iter().filter(|c| matches!(c.kind, CellKind::Text(_))).map(|c| c.rect).collect();
+            (content, rects)
+        };
+        let (content, both) = footer(true, true);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].x, content.x);
+        assert!((both[0].x + both[0].w - both[1].x).abs() < 0.01 && both[1].w > 0.0 && both[0].w > 0.0, "{both:?}");
+        assert!((both[1].x + both[1].w - content.right()).abs() < 0.01);
+        for (content, alone) in [footer(true, false), footer(false, true)] {
+            assert_eq!((alone.len(), alone[0].x, alone[0].w), (1, content.x, content.w));
+        }
+    }
+
+    /// Two 400 × 300 pt pictures, one under the other with `gap` between them, each with its Photo Info line.
+    fn stacked_package(gap: f32) -> PrintSettings {
+        let mut s = PrintSettings {
+            layout: LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(400.0, 300.0); 2], gap }),
+            ..PrintSettings::default()
+        };
+        s.options.photo_info = Some("{Filename}".into());
+        s
+    }
+
+    fn crowded(s: &PrintSettings) -> bool {
+        s.caption_warning(&s.build(&["1".to_string()]).unwrap()).is_some()
+    }
+
+    #[test]
+    fn a_caption_that_reaches_the_next_picture_is_warned_about() {
+        // the line starts 0.2 of the font size under its picture and is 1.6 of it high
+        let need = 8.0 * 1.8;
+        assert!(crowded(&stacked_package(9.0)), "the default gap and font");
+        assert!(crowded(&stacked_package(need - 0.1)));
+        assert!(!crowded(&stacked_package(need)));
+        assert!(!crowded(&stacked_package(need + 0.1)));
+        let mut off = stacked_package(9.0);
+        off.options.photo_info = None;
+        assert!(!crowded(&off), "no Photo Info, nothing to warn about");
+        off.options.photo_info = Some("  ".into());
+        assert!(!crowded(&off));
+    }
+
+    #[test]
+    fn a_caption_under_the_last_picture_is_warned_about_only_when_it_hits_the_footer_or_leaves_the_paper() {
+        let custom = |bottom: f32| {
+            let mut s = PrintSettings::default();
+            // as wide as the content, so the footer's right end is under it
+            let cell = Rect::new(36.0, 100.0, 540.0, bottom - 100.0);
+            s.layout = LayoutStyle::CustomPackage { pages: vec![PageLayout { cells: vec![Cell::photo(cell)], guides: Vec::new() }] };
+            s.options.photo_info = Some("{Filename}".into());
+            s
+        };
+        let end = 792.0 - 8.0 * 1.8;
+        assert!(!crowded(&custom(end)), "the line ends at the paper's edge");
+        assert!(crowded(&custom(end + 0.1)));
+        // with page numbers, the footer sits in the bottom margin, under a picture that fills the content
+        let mut s = custom(756.0);
+        assert!(!crowded(&s));
+        s.options.page_numbers = true;
+        assert!(crowded(&s), "the line and the page numbers share the margin");
+    }
+
+    #[test]
+    fn a_grid_reserves_room_for_its_captions() {
+        let mut s = PrintSettings { layout: LayoutStyle::SingleImage { grid: Grid::new(2, 3) }, ..PrintSettings::default() };
+        s.options.photo_info = Some("{Filename}".into());
+        let photos: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        assert_eq!(s.caption_warning(&s.build(&photos).unwrap()), None);
+    }
+
+    /// The crop mark cells of the first page: thin black graphics.
+    fn marks(doc: &Document) -> Vec<Rect> {
+        doc.pages[0].cells.iter().filter(|c| matches!(c.kind, CellKind::Graphic(_))).map(|c| c.rect).collect()
+    }
+
+    fn with_marks(margin: f32, fill: bool) -> PrintSettings {
+        let mut s = PrintSettings::default();
+        s.page = s.page.with_margins(Insets::all(margin));
+        s.options.crop_marks = true;
+        s.image.zoom_to_fill = fill;
+        s.image.rotate_to_fit = false;
+        s
+    }
+
+    #[test]
+    fn a_printer_page_stays_the_paper_size_with_marks_at_the_picture_corners() {
+        let mut s = with_marks(36.0, false);
+        s.page.bleed = 9.0;
+        let doc = s.build(&["1".to_string()]).unwrap();
+        let (settings, sent, warnings) = s.for_paper(&doc, &mut |_| Some((30, 20)));
+        assert_eq!(sent.page.size, s.page.size);
+        assert_eq!((sent.page.bleed, settings.page.bleed, settings.page_crop_marks()), (0.0, 0.0, false));
+        assert_eq!(warnings, Vec::<String>::new());
+        let m = marks(&sent);
+        assert_eq!(m.len(), 8, "two at each corner");
+        // a 3:2 picture fitted in 540 × 720 is 540 × 360, in the middle: 180 pt below the cell's top
+        let top = 36.0 + 180.0;
+        assert!(m.iter().any(|r| *r == Rect::new(36.0 - 11.0, top - 0.25, 9.0, 0.5)), "{m:?}");
+        assert!(m.iter().any(|r| *r == Rect::new(36.0 - 0.25, top - 11.0, 0.5, 9.0)), "{m:?}");
+        // filled, the picture is the cell
+        let s = with_marks(36.0, true);
+        let (_, sent, _) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &mut |_| Some((30, 20)));
+        assert!(marks(&sent).contains(&Rect::new(25.0, 35.75, 9.0, 0.5)), "{:?}", marks(&sent));
+    }
+
+    #[test]
+    fn marks_that_do_not_fit_on_the_paper_are_warned_about() {
+        let said = |margin: f32| {
+            let s = with_marks(margin, true);
+            let (_, sent, warnings) = s.for_paper(&s.build(&["1".to_string()]).unwrap(), &mut |_| Some((30, 20)));
+            (marks(&sent).len(), warnings.iter().any(|w| w.contains("cut off")))
+        };
+        assert_eq!(said(11.0), (8, false));
+        assert_eq!(said(10.9), (8, true), "shortened at the edge");
+        assert_eq!(said(11.1), (8, false));
+        assert_eq!(said(0.0), (0, true), "a borderless page has no room for any");
+    }
+
+    #[test]
+    fn a_page_without_crop_marks_is_sent_as_it_is() {
+        let s = PrintSettings::default();
+        let doc = s.build(&["1".to_string()]).unwrap();
+        let (settings, sent, warnings) = s.for_paper(&doc, &mut |_| Some((30, 20)));
+        assert_eq!((settings, sent, warnings), (s, doc, Vec::new()));
     }
 }

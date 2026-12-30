@@ -46,7 +46,7 @@ fn headless(session: lcc_engine::Session) -> Headless {
     let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
     h.view.ctx.enable_accesskit();
     // (the Navigator closed, so the collections fit the column)
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -178,9 +178,9 @@ fn every_module_shows_and_highlights_the_sources_chosen_in_the_library() {
         let r = h.request("ui.set", set, T);
         assert_eq!(r["ok"], true, "{module}: {r}");
         h.settle(SETTLE);
-        // (Develop's sources are in its My Photos panel; the other modules show their own columns' panels again)
+        // (Develop keeps its source panels; the other modules show their own columns' panels again)
         if module == "develop" {
-            crate::tests_panels::my_photos_only(&mut h);
+            crate::tests_panels::sources_only(&mut h);
         } else {
             h.app.ui.hidden_panels.clear();
             h.settle(SETTLE);

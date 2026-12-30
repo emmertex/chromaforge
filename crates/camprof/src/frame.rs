@@ -64,6 +64,20 @@ impl RawFrame {
         Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
     }
 
+    /// The pixel window `[x0, y0, x1, y1]` of the square `centre ± half`, for [`Self::block_means`]; `None` when the
+    /// square lies wholly outside the frame (on any side) or isn't finite.
+    pub fn window(&self, centre: [f64; 2], half: [f64; 2]) -> Option<[usize; 4]> {
+        let [left, top] = [centre[0] - half[0], centre[1] - half[1]];
+        let [right, bottom] = [centre[0] + half[0], centre[1] + half[1]];
+        let inside = right > 0.0 && bottom > 0.0 && left < self.width as f64 && top < self.height as f64;
+        if !inside || ![left, top, right, bottom].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (x0, y0) = (left.floor().max(0.0) as usize, top.floor().max(0.0) as usize);
+        let (x1, y1) = (right.ceil() as usize, bottom.ceil() as usize);
+        Some([x0, y0, x1.min(self.width).max(x0.saturating_add(1)), y1.min(self.height).max(y0.saturating_add(1))])
+    }
+
     /// Averages `factor × factor` blocks (`factor.max(1)`) in clamped `window` `[x0, y0, x1, y1]`;
     /// returns `(blocks_row_major, across, down)`.
     pub fn block_means(&self, factor: usize, window: [usize; 4]) -> (Vec<Vec3>, usize, usize) {

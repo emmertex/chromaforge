@@ -31,8 +31,7 @@ pub struct Chosen {
 /// The library open now is not the one the interface was showing (a restore, an undo of one, a finish or a roll back): what the
 /// interface held of the other is dropped.
 pub fn library_replaced(app: &mut LccApp) {
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;
@@ -127,22 +126,19 @@ fn when(b: &Value) -> String {
 }
 
 /// The window's body: the backups to choose from, what restoring the chosen one does, and the choice about the caches.
-pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &mut Chosen, close: &mut bool, action: &mut Option<(String, Value)>) {
-    ui.set_width(460.0);
+pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &mut Chosen) {
     let dim = |s: &str| egui::RichText::new(crate::i18n::tr(s)).color(t.text_dim);
     if c.backups.is_empty() {
         ui.label(crate::i18n::tr_format!("No backup to restore from was found in {folder}.", folder = c.folder.as_str()));
         if c.unusable > 0 {
             ui.label(crate::i18n::tr_format!("{n} backups there can't be used: {why}", n = c.unusable, why = c.why_unusable.as_str()));
         }
-        if crate::catalog_ui::buttons(ui, "Close", "button:restoreClose", close) {
-            *close = true;
-        }
         return;
     }
     ui.label(egui::RichText::new(crate::i18n::tr("Choose the backup to restore:")).strong());
     let mut picked = None;
-    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+    let list_h = crate::panels::dialogs::list_height(ui, 150.0);
+    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show(ui, |ui| {
         for (i, b) in c.backups.iter().enumerate() {
             let before_upgrade = b.field("kind") == "beforeUpgrade";
             let label = if before_upgrade { crate::i18n::tr_format!("{when} (before an upgrade)", when = when(b)) } else { when(b) };
@@ -157,14 +153,11 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
         c.selected = i;
         c.plan = c.backups.get(i).and_then(|b| b.field("path").as_str()).map(|p| plan_of(app, c.library.as_deref(), p));
     }
-    let chosen_path = c.backups.get(c.selected).and_then(|b| b.field("path").as_str()).unwrap_or_default().to_string();
-    let mut can = false;
     match &c.plan {
         Some(Err(e)) => {
             ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::from_rgb(230, 90, 80)));
         }
         Some(Ok(plan)) => {
-            can = true;
             let items = plan.field("items").as_array().cloned().unwrap_or_default();
             let count = |a: &str| items.iter().filter(|i| i.field("action") == a).count();
             let from_backup = count("replace") + count("add");
@@ -201,6 +194,16 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
         }
         None => {}
     }
+}
+
+/// The keys at the window's foot: Restore for a backup that can be restored.
+pub fn foot(ui: &mut egui::Ui, c: &Chosen, close: &mut bool, action: &mut Option<(String, Value)>) {
+    if c.backups.is_empty() {
+        *close |= crate::catalog_ui::buttons(ui, "Close", "button:restoreClose", close);
+        return;
+    }
+    let chosen_path = c.backups.get(c.selected).and_then(|b| b.field("path").as_str()).unwrap_or_default().to_string();
+    let can = matches!(c.plan, Some(Ok(_)));
     ui.add_space(4.0);
     let mut go = false;
     ui.horizontal(|ui| {
@@ -347,17 +350,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     true
 }
 
-fn size(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b >> 10),
-        b => format!("{b} B"),
-    }
-}
-
 pub(crate) fn progress_text(status: &RestoreStatus) -> String {
-    let (done, total) = (size(status.done), size(status.total));
+    let (done, total) = (crate::i18n::file_size(status.done), crate::i18n::file_size(status.total));
     match status.phase {
         RestorePhase::Staging => crate::i18n::tr_format!("Copying {done} of {total}…", done = done, total = total),
         RestorePhase::Reworking => crate::i18n::tr("Checking what the catalog keeps…").to_string(),

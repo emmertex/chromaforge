@@ -167,7 +167,7 @@ fn make_named_device(backends: wgpu::Backends, key: &AdapterKey) -> Result<Dev, 
     desc.backend_options = crate::backend::backend_options();
     desc.flags = crate::backend::instance_flags_from_env(desc.flags);
     let instance = crate::new_instance(desc);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::backend::enumerate("for AI search", &instance, backends);
     let entries = crate::remember_adapters(&adapters);
     let idx = crate::cards::find_card(&entries, key, |e| e.usable)
         .ok_or_else(|| format!("selected graphics card ({}) is not available or not usable", key.name))?;

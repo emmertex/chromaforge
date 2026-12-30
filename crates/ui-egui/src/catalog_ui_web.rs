@@ -24,3 +24,10 @@ pub fn enabled(_: &LccApp, id: &str) -> Option<bool> {
 }
 
 pub fn show(_: &mut LccApp, _: &egui::Context) {}
+
+/// The browser keeps one catalog, with no backup schedule to give it.
+pub(crate) fn is_new_catalog(_: &std::path::Path) -> bool {
+    false
+}
+
+pub(crate) fn apply_new_catalog_defaults(_: &mut LccApp, _: &std::path::Path) {}

@@ -205,7 +205,7 @@ fn sources_of_unknown_making_and_older_processes_measure_nothing() {
 }
 
 /// V16 is V15 and the noise of merges: a source decoded for V16 renders a V15 edit exactly as V15's own decode does, and V16
-/// renders it differently; one decoded for V15 does not serve a V16 edit of a merge (it lacks the noise). A mosaic raw's does:
+/// renders it differently; one decoded for V15 does not serve a V16 edit of a merge (it lacks the noise). A raw is decoded for its own process (its look and profile entries depend on it); on a mosaic raw
 /// V16 reads the same noise there and gives V15's picture, also where the lens correction and the straightening resample it.
 #[test]
 fn a_v15_decode_of_a_merge_is_not_reused_for_v16() {
@@ -222,7 +222,7 @@ fn a_v15_decode_of_a_merge_is_not_reused_for_v16() {
     for merge in [pixel_shift(&[]), photo_merge(lcc_merge::DngSamples::Half, &[], Orientation::Normal, None)] {
         let (old, new) = (source(&merge, Process::V15), source(&merge, Process::V16));
         assert!(old.serves(&v15) && !old.serves(&v16), "a V15 decode has no noise for V16");
-        assert!(new.serves(&v15) && new.serves(&v16));
+        assert!(new.serves(&v16) && !new.serves(&v15), "a raw's decode is made for its own process");
         assert!(render(&old, Process::V15) == render(&new, Process::V15), "V15 renders the same from either decode");
         for turned in [false, true] {
             assert!(turn(&new, Process::V16, turned) != turn(&new, Process::V15, turned), "V16 uses the merge's noise");
@@ -230,7 +230,7 @@ fn a_v15_decode_of_a_merge_is_not_reused_for_v16() {
     }
     let mosaic = crate::tests_sensor_noise::noisy_dng(640, 480, 5);
     let (old, new) = (source(&mosaic, Process::V15), source(&mosaic, Process::V16));
-    assert!(old.serves(&v16) && new.serves(&v15), "a mosaic raw is not decoded again");
+    assert!(!old.serves(&v16) && !new.serves(&v15), "a raw's decode is made for its own process");
     assert!(new.info.as_ref().unwrap().linear_noise.is_none());
     for turned in [false, true] {
         assert!(turn(&old, Process::V15, turned) == turn(&new, Process::V16, turned), "a mosaic raw looks the same on V15 and V16, turned {turned}");
@@ -248,7 +248,7 @@ fn a_merges_noise_is_not_written_to_the_catalog() {
     let mut s = crate::Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
     let id = PhotoId(r["imported"][0].as_u64().unwrap());
-    assert_eq!(s.catalog.photo(id).unwrap().develop.process.process(), Process::V16, "a new photo is on the latest process");
+    assert_eq!(s.catalog.photo(id).unwrap().develop.process.process(), Process::LATEST, "a new photo is on the latest process");
     let copy = crate::cmd::organize::virtual_copy(&mut s, id, "Copy 1").unwrap().unwrap();
     let undo = s.undo.len();
     let develop = s.catalog.photo(id).unwrap().develop.clone();

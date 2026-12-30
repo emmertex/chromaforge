@@ -118,7 +118,7 @@ fn harris(lvl: &Plane) -> Vec<(f32, f32, f32)> {
         let tr = a + b;
         r.data[i] = if tr > 1e-12 { (a * b - c * c) / tr } else { 0.0 };
     }
-    // threshold relative to the level's strongest response (robust to image contrast)
+    // threshold relative to the level's 99.5th-percentile response (robust to image contrast and to a few extremes)
     let mut sorted: Vec<f32> = r.data.iter().copied().step_by(7).collect();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let top = sorted.get(sorted.len() / 200).copied().unwrap_or(0.0);
@@ -218,8 +218,9 @@ fn descriptor(img: &Plane, x: f32, y: f32, angle: f32) -> Option<[f32; DESC_LEN]
 
 #[inline]
 pub fn bilinear(img: &Plane, x: f32, y: f32) -> f32 {
-    let fx = x - 0.5;
-    let fy = y - 0.5;
+    // held to a pixel past the edges: further out reads the same, and the indices below cannot overflow
+    let fx = (x - 0.5).clamp(-1.0, img.width as f32);
+    let fy = (y - 0.5).clamp(-1.0, img.height as f32);
     let x0 = fx.floor();
     let y0 = fy.floor();
     let (tx, ty) = (fx - x0, fy - y0);
@@ -278,6 +279,16 @@ pub fn match_features(a: &Features, b: &Features, ratio: f32) -> Vec<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Positions far outside the plane, from a wild alignment, read its edge.
+    #[test]
+    fn bilinear_reads_the_edge_however_far_outside() {
+        let mut p = Plane::new(3, 2);
+        p.data.copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        for (x, y, want) in [(1e30, 1e30, 6.0), (-1e30, -1e30, 1.0), (f32::INFINITY, 0.5, 3.0), (0.5, f32::NEG_INFINITY, 1.0), (1.5, 0.5, 2.0)] {
+            assert_eq!(bilinear(&p, x, y), want, "({x}, {y})");
+        }
+    }
 
     fn pattern(w: usize, h: usize, dx: f32, dy: f32) -> Plane {
         Plane::from_fn(w, h, |x, y| {

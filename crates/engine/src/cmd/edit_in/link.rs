@@ -39,12 +39,14 @@ pub struct Link {
 /// A fresh `xmp.did:` id (128 bits from the time, the process and `seed`).
 pub fn new_document_id(seed: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let mut parts = [0u64; 2];
     for (i, p) in parts.iter_mut().enumerate() {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write(seed.as_bytes());
         h.write_u128(now);
+        // (the browser has no process ids: std panics there)
+        #[cfg(not(target_arch = "wasm32"))]
         h.write_u32(std::process::id());
         h.write_usize(i);
         *p = h.finish();
@@ -209,7 +211,8 @@ fn tiff_xmp(f: &mut std::fs::File) -> Option<String> {
     None
 }
 
-/// PSD/PSB: the XMP image resource (1060), scanned within the image resources section.
+/// PSD/PSB: the XMP image resource (1060), as the metadata reader takes it. Only the header and
+/// the image resources are read.
 fn psd_xmp(f: &mut std::fs::File) -> Option<String> {
     let h = read_range(f, 0, 30)?;
     if h.get(..4)? != b"8BPS" {
@@ -220,7 +223,13 @@ fn psd_xmp(f: &mut std::fs::File) -> Option<String> {
     let color_mode = be(&h, 26)?;
     let res_at = 30u64.checked_add(color_mode)?;
     let len = be(&read_range(f, res_at, 4)?, 0)?;
-    scan_packet(&read_range(f, res_at + 4, len)?)
+    let resources = read_range(f, res_at + 4, len)?;
+    // the file without its colour mode data, ending after the resources
+    let mut head = h.get(..26)?.to_vec();
+    head.extend_from_slice(&[0; 4]);
+    head.extend_from_slice(&u32::try_from(resources.len()).ok()?.to_be_bytes());
+    head.extend_from_slice(&resources);
+    scan_packet(lcc_meta::embedded(&head).xmp?.as_bytes())
 }
 
 /// The main XMP packet embedded in a TIFF, PSD or JPEG file (`None` for other files or when it
@@ -394,6 +403,21 @@ mod tests {
             let p = d.join(name);
             std::fs::write(&p, bytes).unwrap();
             assert!(file_xmp(&p).is_none(), "{name}");
+        }
+    }
+    /// The packet is the XMP resource's, not the first thing in the resources that looks like one.
+    #[test]
+    fn a_psds_packet_is_taken_from_the_xmp_resource() {
+        let d = lcc_testkit::TempDir::new("edit-link-psd");
+        let other = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">another resource's</x:xmpmeta>";
+        for version in [lcc_psd::Version::Psd, lcc_psd::Version::Psb] {
+            let mut file = lcc_psd::PsdBuilder::new(1, 1).version(version).build().unwrap();
+            file.resources.insert(0, lcc_psd::ImageResource::new(4000, other.as_bytes().to_vec()));
+            file.resources.push(lcc_psd::ImageResource::new(lcc_psd::resources::ids::XMP, PACKET.as_bytes().to_vec()));
+            let path = d.join("a.psd");
+            std::fs::write(&path, file.to_bytes().unwrap()).unwrap();
+            let got = file_xmp(&path).unwrap();
+            assert!(got.contains("<xmp:Rating>3</xmp:Rating>"), "{got}");
         }
     }
     #[test]

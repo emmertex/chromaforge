@@ -32,6 +32,7 @@ pub mod cards;
 pub mod clip;
 #[cfg(not(target_arch = "wasm32"))]
 mod ctx;
+pub mod deadline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod demosaic;
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,6 +57,8 @@ mod params;
 mod render;
 #[cfg(not(target_arch = "wasm32"))]
 mod slot;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod steps;
 #[cfg(not(target_arch = "wasm32"))]
 mod strokes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1045,11 +1048,22 @@ pub fn env_off_reason() -> Option<String> {
     Some(format!("disabled by {}=0", lcc_brand::env_var("GPU")))
 }
 
+/// The words that switch a GPU setting off (trimmed, any case): the one vocabulary `{ENV_PREFIX}_GPU`, `{ENV_PREFIX}_GPU_BACKEND`
+/// ([`backend::parse_backends`], which also takes `cpu`: a backend name for "compute on the CPU") and the helper card's setting
+/// and `{ENV_PREFIX}_GPU_HELPER` ([`cards::HelperChoice`]) all read, so a word that turns one off turns every one off.
+pub(crate) const OFF_WORDS: [&str; 5] = ["off", "none", "no", "0", "false"];
+
+/// Whether `text` is one of the [`OFF_WORDS`].
+pub(crate) fn is_off_word(text: &str) -> bool {
+    let word = text.trim();
+    OFF_WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// `{ENV_PREFIX}_GPU=0` (or `{ENV_PREFIX}_GPU_BACKEND=off`): no GPU for the whole process.
 fn env_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| {
-        let off = lcc_brand::env("GPU").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        let off = lcc_brand::env("GPU").is_some_and(|v| is_off_word(&v));
         #[cfg(not(target_arch = "wasm32"))]
         let off = off || backend::env_off();
         off
@@ -1112,10 +1126,12 @@ fn kind_across<T: Send + 'static>(
 /// card and suits, else one of its own on it.
 #[cfg(not(target_arch = "wasm32"))]
 fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, backend::CreateFailure> {
-    let instance = ctx::instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let (_instance, adapters) = backend::list_adapters("for editing", backends);
     let entries = remember_adapters(&adapters);
     let saved = cards::card();
+    if backend::stuck().intersects(backends) && entries.is_empty() {
+        return Err(backend::CreateFailure::Other("the graphics driver did not answer while its cards were listed".into()));
+    }
     let res = cards::resolve_card(&entries, backend::wanted_adapter().as_deref(), saved.as_ref());
     if let Some(k) = res.missing.as_ref().filter(|k| cards::first_report_of_missing(k)) {
         slot::event(
@@ -1184,12 +1200,54 @@ pub fn adapters() -> Vec<cards::AdapterEntry> {
     cards::listed().unwrap_or_default()
 }
 
+/// The graphics cards as last listed, or `None` while nobody has listed them yet; a thread then does it, once. For a
+/// status the UI thread asks for: it never waits for a driver.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn adapters_or_list_later() -> Option<Vec<cards::AdapterEntry>> {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if let Some(listed) = cards::listed() {
+        return Some(listed);
+    }
+    let done = list_in_background(&STARTED, &DONE, || {
+        if let Some(_work) = exit::enter() {
+            refresh_adapters();
+        }
+    });
+    // (a listing that found the GPU switched off remembers nothing)
+    done.then(Vec::new)
+}
+
+/// Run `list` once on a thread of its own, and say whether it has finished. Never waits for it.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_in_background(started: &'static AtomicBool, done: &'static AtomicBool, list: impl FnOnce() + Send + 'static) -> bool {
+    if done.load(Ordering::Acquire) {
+        return true;
+    }
+    if !started.swap(true, Ordering::AcqRel) {
+        let spawned = std::thread::Builder::new().name("lc-gpu-list".into()).spawn(move || {
+            list();
+            done.store(true, Ordering::Release);
+        });
+        if spawned.is_err() {
+            started.store(false, Ordering::Release);
+        }
+    }
+    false
+}
+
+/// How long a driver is given to answer at start-up before it is given up on (`<PREFIX>_GPU_INIT_TIMEOUT`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stall_limit() -> std::time::Duration {
+    init::limit()
+}
+
 /// List the graphics cards again (asks the drivers: not on the UI thread).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refresh_adapters() -> Vec<cards::AdapterEntry> {
+    steps::note_driver_ask();
     let Some(backends) = backend::compute_backends() else { return Vec::new() };
-    let instance = ctx::instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let (_instance, adapters) = backend::list_adapters("again", backends);
     remember_adapters(&adapters)
 }
 
@@ -1252,8 +1310,7 @@ fn start_helper() {
         return;
     }
     let Some(backends) = backend::compute_backends() else { return helper::stop() };
-    let instance = ctx::instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let (_instance, adapters) = backend::list_adapters("for the second card", backends);
     let entries = remember_adapters(&adapters);
     let editing = EDITING_CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let primary = editing.and_then(|k| entries.iter().position(|e| e.key == k));
@@ -1268,7 +1325,7 @@ fn start_helper() {
 /// card, else wgpu's high-performance pick.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ai_adapter(instance: &wgpu::Instance, backends: wgpu::Backends) -> Result<wgpu::Adapter, String> {
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = backend::enumerate("for AI", instance, backends);
     let entries = remember_adapters(&adapters);
     let res = cards::resolve_card(&entries, backend::wanted_adapter().as_deref(), cards::card().as_ref());
     let editing = EDITING_CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -1289,7 +1346,7 @@ pub(crate) fn ai_adapter(instance: &wgpu::Instance, backends: wgpu::Backends) ->
 /// ([`ai::Card`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ai_adapter_on(instance: &wgpu::Instance, backends: wgpu::Backends, second: bool) -> Result<wgpu::Adapter, String> {
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = backend::enumerate("for AI", instance, backends);
     let entries = remember_adapters(&adapters);
     let res = cards::resolve_card(&entries, backend::wanted_adapter().as_deref(), cards::card().as_ref());
     let editing = EDITING_CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -2293,5 +2350,22 @@ mod tests {
         assert!(!super::handles(OutputDepth::U16, false, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod list_later_tests {
+    use super::*;
+
+    #[test]
+    fn asking_for_the_cards_never_waits_for_a_stuck_listing() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let before = std::time::Instant::now();
+        for _ in 0..3 {
+            // far longer than any frame: a driver that never answers
+            assert!(!list_in_background(&STARTED, &DONE, || std::thread::sleep(std::time::Duration::from_secs(5))));
+        }
+        assert!(before.elapsed() < std::time::Duration::from_secs(2), "asking waited for the driver");
     }
 }

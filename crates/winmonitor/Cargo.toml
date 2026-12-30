@@ -1,0 +1,18 @@
+[package]
+name = "lcc-winmonitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows monitors (L0): which monitor a window is on, and which registry entry that monitor's colour profiles are kept under. One of the crates allowed `unsafe` (three user32 calls); answers nothing elsewhere."
+
+# Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the single
+# `win` module below; every other crate root has `#![forbid(unsafe_code)]`. See CLAUDE.md.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] } # MIT OR Apache-2.0

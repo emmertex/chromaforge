@@ -406,7 +406,7 @@ impl RefCovariance {
                 c1 += c * tri(lx as f64 - kp) * wy;
             }
         }
-        (c0 > 0.0).then(|| c1 / c0)
+        (c0 > 0.0).then_some(c1 / c0)
     }
 }
 

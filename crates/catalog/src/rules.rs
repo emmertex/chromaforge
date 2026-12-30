@@ -1735,7 +1735,7 @@ impl Rule {
             "extension" => text_op(op, p.extension(), want.trim_start_matches('.')),
             "duration" => num_op(op, p.duration.filter(|d| d.is_finite()), value),
             // megabytes (10⁶ bytes); a photo whose size isn't known (0) has none
-            "fileSize" => num_op(op, (p.file_size > 0).then(|| p.file_size as f64 / 1e6), value),
+            "fileSize" => num_op(op, (p.file_size > 0).then_some(p.file_size as f64 / 1e6), value),
             "filePath" => {
                 // `/` and `\` both separate, whatever platform the catalog came from; demo photos have no path
                 let path = match &p.source {

@@ -987,10 +987,20 @@ fn the_addresses_listed_are_reachable_ones_with_the_port() {
         assert_eq!(sa.port(), port, "{addr}");
         match sa.ip() {
             IpAddr::V4(ip) => assert!(!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(), "{addr}"),
-            IpAddr::V6(ip) => assert!(ip.segments()[0] & 0xe000 == 0x2000, "{addr}"),
+            IpAddr::V6(_) => panic!("{addr} is listed, but the listener is IPv4 only"),
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listener is bound to an IPv4 address, so an IPv6 one of this machine (global, unique-local as a VPN's, or
+/// link-local) is no address to type on another device.
+#[test]
+fn no_ipv6_address_is_listed() {
+    let ips = |all: &[&str]| all.iter().map(|a| a.parse::<IpAddr>().unwrap()).collect::<Vec<_>>();
+    let all = ips(&["127.0.0.1", "192.168.1.5", "2a02:8109:b0b::5", "100.64.0.7", "fd7a:115c:a1e0::7", "fe80::1", "169.254.3.4", "::1"]);
+    assert_eq!(listed_addrs(all), ips(&["192.168.1.5", "100.64.0.7"]));
+    assert!([Reach::Lan, Reach::Loopback].iter().all(|r| SocketAddr::from((r.bind_ip(), 0)).is_ipv4()));
 }
 
 #[test]
@@ -1096,4 +1106,381 @@ fn hostname_lookups_left_running_are_capped() {
     wait("the stuck lookups to end", || OUT.load(Ordering::Acquire) == 0);
     let ok = SocketAddr::from(([10, 0, 0, 3], 1));
     assert_eq!(resolve_within("fine:1", Duration::from_secs(2), &OUT, move |_| Ok(vec![ok])).ok(), Some(ok));
+}
+
+// ── pairing by a typed address ───────────────────────────────────────────────────────────────
+
+/// Two devices that can't find each other (each on a multicast port of its own).
+fn strangers(tag: &str, k: u16) -> (Service, Service, PathBuf) {
+    let dir = temp_dir(tag);
+    let a = start(&dir, "Desk", k);
+    let b = start(&dir, "Tablet", k + 1);
+    (a, b, dir)
+}
+
+fn typed(s: &Service) -> String {
+    format!("127.0.0.1:{}", s.inner.tcp_port)
+}
+
+fn address_of(s: &Service, device_id: &str) -> Option<String> {
+    paired_entry(s, device_id).and_then(|p| p.address)
+}
+
+fn both_show_the_code(a: &Service, b: &Service) {
+    wait("both to show the code", || stage_of(a) == Some(Stage::Confirm) && stage_of(b) == Some(Stage::Confirm));
+    let (pa, pb) = (a.status().pairing.unwrap(), b.status().pairing.unwrap());
+    assert!(pa.code.is_some() && pa.code == pb.code);
+}
+
+/// `a` types `address`, at which `b` answers; both say yes.
+fn pair_at(a: &Service, address: &str, b: &Service) {
+    a.pair_address(address).unwrap();
+    both_show_the_code(a, b);
+    a.confirm(true).unwrap();
+    b.confirm(true).unwrap();
+    wait("both paired", || stage_of(a) == Some(Stage::Paired) && stage_of(b) == Some(Stage::Paired));
+    a.clear_pairing();
+    b.clear_pairing();
+}
+
+/// How a pairing by address ends when it fails: the error, which left nothing behind.
+fn fails_at(a: &Service, address: &str) -> (String, Option<&'static str>) {
+    a.pair_address(address).unwrap();
+    wait("the pairing to fail", || failure_of(a).is_some());
+    let p = a.status().pairing.unwrap();
+    assert!(p.code.is_none(), "no code was shown");
+    let Stage::Failed(why) = p.stage else { panic!("{:?}", p.stage) };
+    a.clear_pairing();
+    (why, p.problem)
+}
+
+/// Neither device sees the other on the network. The typed address leads to the same code on both screens; nothing
+/// is stored until both people said yes; then each side has the other's address and reaches it there.
+#[test]
+fn two_devices_pair_by_a_typed_address_and_keep_each_others() {
+    let (a, b, dir) = strangers("byaddress", 20);
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    let (a_port, b_port) = (a.inner.tcp_port, b.inner.tcp_port);
+    assert!(a.pair(&b_id).is_err(), "it isn't in the found list");
+    a.pair_address(&format!("  localhost:{b_port}\n")).unwrap();
+    both_show_the_code(&a, &b);
+    let (pa, pb) = (a.status().pairing.unwrap(), b.status().pairing.unwrap());
+    assert_eq!((pa.name.as_str(), pa.device_id.as_str(), pa.incoming), ("Tablet", b_id.as_str(), false));
+    assert_eq!((pb.name.as_str(), pb.device_id.as_str(), pb.incoming), ("Desk", a_id.as_str(), true));
+    let nothing_stored = || {
+        ["desk.json", "tablet.json"].iter().all(|f| Store::load_or_create(&dir.join(f), "x").unwrap().peers.is_empty())
+            && a.status().paired.is_empty()
+            && b.status().paired.is_empty()
+    };
+    assert!(nothing_stored());
+    a.confirm(true).unwrap();
+    wait("a to wait for b", || stage_of(&a) == Some(Stage::Waiting));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(stage_of(&b), Some(Stage::Confirm));
+    assert!(nothing_stored(), "one yes stores nothing on either side");
+    b.confirm(true).unwrap();
+    wait("both paired", || stage_of(&a) == Some(Stage::Paired) && stage_of(&b) == Some(Stage::Paired));
+    // what was typed (not what it resolved to), and where the connection came from with the port a listens on
+    let (b_address, a_address) = (format!("localhost:{b_port}"), format!("127.0.0.1:{a_port}"));
+    assert_eq!(address_of(&a, &b_id), Some(b_address.clone()));
+    assert_eq!(address_of(&b, &a_id), Some(a_address.clone()));
+    let on_disk = |f: &str, id: &str| Store::load_or_create(&dir.join(f), "x").unwrap().peer(id).unwrap().address.clone();
+    assert_eq!((on_disk("desk.json", &b_id), on_disk("tablet.json", &a_id)), (Some(b_address), Some(a_address)));
+    // so each finds the other by itself, and either can start an exchange
+    wait("each to reach the other", || a.online_peers().len() == 1 && b.online_peers().len() == 1);
+    a.connect(&b_id).unwrap();
+    b.connect(&a_id).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_address_nobody_answers_at_says_what_to_check() {
+    use std::io::Write as _;
+    let (a, b, dir) = strangers("nobody", 22);
+    for bad in ["", "  ", "desk", "desk:0", "desk:70000", ":4711", "fd7a::1:4711", "de sk:1"] {
+        assert!(matches!(a.pair_address(bad), Err(Error::Protocol(_))), "{bad}");
+        assert!(a.status().pairing.is_none(), "{bad}: no pairing starts");
+    }
+    let unreachable = (Error::Unreachable.to_string(), Some("unreachable"));
+    // nothing listens there
+    assert_eq!(fails_at(&a, &format!("127.0.0.1:{}", free_port())), unreachable);
+    // another program does
+    let ssh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = ssh.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = ssh.accept().unwrap();
+        let _ = s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n");
+        let _ = std::io::Read::read(&mut s, &mut [0u8; 1]);
+    });
+    assert_eq!(fails_at(&a, &format!("127.0.0.1:{port}")), unreachable);
+    t.join().unwrap();
+    assert!(a.status().paired.is_empty());
+    // a failed one doesn't stand in the way of the next
+    pair_at(&a, &typed(&b), &b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_devices_own_address_is_refused() {
+    let dir = temp_dir("own");
+    let a = start(&dir, "Desk", 24);
+    assert_eq!(fails_at(&a, &typed(&a)), (Error::Itself.to_string(), Some("itself")));
+    assert!(a.status().paired.is_empty() && a.status().pairing.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_device_that_isnt_looking_takes_no_pairing_by_address() {
+    let (a, b, dir) = strangers("notlooking", 25);
+    b.set_finding(false);
+    assert_eq!(fails_at(&a, &typed(&b)), (Error::NotLooking.to_string(), Some("notLooking")));
+    assert!(b.status().pairing.is_none(), "nothing shows there");
+    b.set_finding(true);
+    pair_at(&a, &typed(&b), &b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// There is no advert to compare with, but a device known here still has to have its key, on either side.
+#[test]
+fn a_known_device_with_another_key_is_refused_at_a_typed_address() {
+    let (a, b, dir) = strangers("otherkey", 27);
+    let b_id = b.device_id();
+    let stranger = Identity::generate("S").unwrap().public_key().unwrap();
+    let known = Peer { device_id: b_id.clone(), name: "Tablet".into(), public_key: stranger, paired_at: 1, address: None };
+    lock(&a.inner.store).add_peer(known.clone());
+    let (why, problem) = fails_at(&a, &typed(&b));
+    assert!(why.contains("unpair it first") && problem.is_none(), "{why}");
+    let (why, _) = fails_at(&b, &typed(&a));
+    assert!(why.contains("another key"), "{why}");
+    assert_eq!(lock(&a.inner.store).peers, [known], "what was stored is untouched, the address too");
+    assert!(b.status().paired.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pairing the same two devices again: the side that types has a new address for the other, the other side keeps
+/// the one it has. One that is declined changes neither, and one from the found list neither sends nor stores any.
+#[test]
+fn pairing_again_updates_the_typed_address_only() {
+    let (a, b, dir) = strangers("again", 29);
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    introduce(&a, &b);
+    a.pair(&b_id).unwrap();
+    both_show_the_code(&a, &b);
+    a.confirm(true).unwrap();
+    b.confirm(true).unwrap();
+    wait("both paired", || stage_of(&a) == Some(Stage::Paired) && stage_of(&b) == Some(Stage::Paired));
+    assert_eq!((address_of(&a, &b_id), address_of(&b, &a_id)), (None, None));
+
+    a.set_address(&b_id, Some("old.example.ts.net:4711".into())).unwrap();
+    b.set_address(&a_id, Some("desk.example.ts.net:4711".into())).unwrap();
+    a.pair_address(&typed(&b)).unwrap();
+    both_show_the_code(&a, &b);
+    b.confirm(false).unwrap();
+    wait("a to see the refusal", || failure_of(&a).is_some());
+    assert_eq!(address_of(&a, &b_id).as_deref(), Some("old.example.ts.net:4711"));
+
+    pair_at(&a, &typed(&b), &b);
+    assert_eq!(address_of(&a, &b_id), Some(typed(&b)));
+    assert_eq!(address_of(&b, &a_id).as_deref(), Some("desk.example.ts.net:4711"));
+    assert_eq!((a.status().paired.len(), b.status().paired.len()), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A relay to `to` for one caller. `connected` hears when it called; it is put through only once `go` is told.
+struct Held {
+    address: String,
+    connected: Receiver<()>,
+    go: Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+fn held_relay(to: u16) -> Held {
+    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = format!("127.0.0.1:{}", relay.local_addr().unwrap().port());
+    let ((go, held), (here, connected)) = (channel::<()>(), channel::<()>());
+    let thread = std::thread::spawn(move || {
+        let (near, _) = relay.accept().unwrap();
+        here.send(()).unwrap();
+        let _ = held.recv();
+        let far = TcpStream::connect((Ipv4Addr::LOCALHOST, to)).unwrap();
+        let (mut n, mut f) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+        let up = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut n, &mut f);
+            let _ = f.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut n, mut f) = (near, far);
+        let _ = std::io::copy(&mut f, &mut n);
+        let _ = n.shutdown(std::net::Shutdown::Both);
+        up.join().unwrap();
+    });
+    Held { address, connected, go, thread }
+}
+
+/// Cancelled before the other device answered: gone at once, a new pairing can start, and when the connection comes
+/// through after all, the other device isn't even asked.
+#[test]
+fn a_pairing_cancelled_while_connecting_goes_no_further() {
+    let (a, b, dir) = strangers("cancelconnect", 31);
+    let relay = held_relay(b.inner.tcp_port);
+    a.pair_address(&relay.address).unwrap();
+    relay.connected.recv_timeout(Duration::from_secs(10)).unwrap();
+    let p = a.status().pairing.unwrap();
+    assert_eq!((p.stage, p.name.as_str(), p.device_id.as_str()), (Stage::Connecting, relay.address.as_str(), ""));
+    assert_eq!(a.pair_address(&typed(&b)), Err(Error::Busy), "one at a time");
+    assert!(a.cancel_pairing());
+    assert!(a.status().pairing.is_none());
+    relay.go.send(()).unwrap();
+    // b saw a finished handshake and then a closed connection
+    wait("the late connection to end", || lock(&b.inner.abandoned).len() == 1);
+    relay.thread.join().unwrap();
+    assert!(a.status().pairing.is_none() && b.status().pairing.is_none());
+
+    // the same with another pairing going on by then: it is left alone
+    let relay = held_relay(b.inner.tcp_port);
+    a.pair_address(&relay.address).unwrap();
+    relay.connected.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(a.cancel_pairing());
+    a.pair_address(&typed(&b)).unwrap();
+    both_show_the_code(&a, &b);
+    let code = a.status().pairing.unwrap().code;
+    relay.go.send(()).unwrap();
+    wait("the late connection to end", || lock(&b.inner.abandoned).len() == 2);
+    relay.thread.join().unwrap();
+    both_show_the_code(&a, &b);
+    assert_eq!(a.status().pairing.unwrap().code, code);
+    assert!(a.status().paired.is_empty() && b.status().paired.is_empty());
+
+    // cancelled while the name was looked up: no connection is made
+    let quiet = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    quiet.set_nonblocking(true).unwrap();
+    let wanted = Wanted::At(format!("localhost:{}", quiet.local_addr().unwrap().port()));
+    assert_eq!(connect_to_pair(&a.inner, 0, &wanted).err(), Some(cancelled()));
+    assert_eq!(quiet.accept().map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::WouldBlock));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A typed address takes the slot as a choice from the found list does.
+#[test]
+fn a_typed_address_replaces_an_unanswered_request() {
+    let (a, b, dir) = strangers("typedslot", 33);
+    let c = start(&dir, "Squatter", 35);
+    c.pair_address(&typed(&a)).unwrap();
+    both_show_the_code(&c, &a);
+    a.pair_address(&typed(&b)).unwrap();
+    wait_within("c to be told", AT_ONCE, || failure_of(&c).is_some());
+    both_show_the_code(&a, &b);
+    assert_eq!(a.status().pairing.unwrap().device_id, b.device_id());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_address_back_is_the_connections_own_and_only_one_that_can_be_dialled() {
+    let back = |ip: &str, reach| address_back(ip.parse().unwrap(), 4711, reach);
+    for (ip, address) in [
+        ("100.64.0.7", "100.64.0.7:4711"),
+        ("192.168.1.5", "192.168.1.5:4711"),
+        ("::ffff:192.168.1.5", "192.168.1.5:4711"),
+        ("fd7a:115c:a1e0::7", "[fd7a:115c:a1e0::7]:4711"),
+    ] {
+        assert_eq!(back(ip, Reach::Lan).as_deref(), Some(address));
+        assert_eq!(parse_address(address), Ok(Some(address.to_string())), "stored as a typed one is");
+    }
+    for ip in ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", "::ffff:0.0.0.0", "169.254.1.2", "::ffff:169.254.1.2", "fe80::1"]
+    {
+        assert_eq!(back(ip, Reach::Lan), None, "{ip}");
+    }
+    assert_eq!(back("127.0.0.1", Reach::Loopback).as_deref(), Some("127.0.0.1:4711"), "tests are on loopback");
+}
+
+/// A new device sends `opening` to `s`, both say yes; returns that device as `s` stored it.
+fn asked_with(s: &Service, opening: &impl Serialize) -> Peer {
+    let me = Identity::generate("Phone").unwrap();
+    let mut ch = Channel::handshake(TcpStream::connect((Ipv4Addr::LOCALHOST, s.inner.tcp_port)).unwrap(), &me, true).unwrap();
+    ch.set_deadline(Duration::from_secs(10));
+    ch.send_json(opening).unwrap();
+    assert!(matches!(ch.recv_json::<Reply>(), Ok(Reply::Ready { name }) if name == "Desk"));
+    wait("the request to show", || stage_of(s) == Some(Stage::Confirm));
+    ch.send_json(&Reply::Decision { ok: true }).unwrap();
+    s.confirm(true).unwrap();
+    assert!(matches!(ch.recv_json::<Reply>(), Ok(Reply::Decision { ok: true })));
+    wait("it to be paired", || stage_of(s) == Some(Stage::Paired));
+    s.clear_pairing();
+    lock(&s.inner.store).peer(&me.device_id).cloned().unwrap()
+}
+
+/// The port is the only thing taken from the message: a bad one counts as none and doesn't stop the pairing, and an
+/// address in it is ignored.
+#[test]
+fn only_a_good_port_is_taken_from_a_pairing_request() {
+    use serde_json::json;
+    for port in [json!(0), json!(65536), json!(-1), json!(1.5), json!(1e300), json!("4711"), json!(null), json!([1]), json!({"port": 1}), json!(true)]
+    {
+        let read = serde_json::from_value::<Opening>(json!({"t": "pair", "name": "Phone", "port": port}));
+        assert!(matches!(read, Ok(Opening::Pair { port: None, .. })), "{port}");
+    }
+    let dir = temp_dir("badport");
+    let s = start(&dir, "Desk", 36);
+    assert_eq!(asked_with(&s, &json!({"t": "pair", "name": "Phone", "port": 70000})).address, None);
+    let told = json!({"t": "pair", "name": "Phone", "port": 4711, "address": "10.0.0.1:80", "ip": "10.0.0.1", "host": "evil.example"});
+    assert_eq!(asked_with(&s, &told).address.as_deref(), Some("127.0.0.1:4711"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first message as versions up to 26.52 have it (copied from there): no port in a pairing request.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "camelCase")]
+enum OldOpening {
+    Pair {
+        name: String,
+    },
+    Hello {
+        #[serde(default)]
+        name: String,
+    },
+    Check {
+        #[serde(default)]
+        name: String,
+    },
+}
+
+#[test]
+fn an_older_version_can_ask_to_pair() {
+    let dir = temp_dir("oldasks");
+    let s = start(&dir, "Desk", 37);
+    let peer = asked_with(&s, &OldOpening::Pair { name: "Phone".into() });
+    assert_eq!((peer.name.as_str(), peer.address), ("Phone", None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_older_version_can_be_paired_by_address() {
+    let dir = temp_dir("oldanswers");
+    let a = start(&dir, "Desk", 38);
+    // the other side as the older version is: it reads the request with its own type
+    let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = format!("127.0.0.1:{}", old.local_addr().unwrap().port());
+    let t = std::thread::spawn(move || {
+        let me = Identity::generate("Tablet").unwrap();
+        let mut ch = Channel::handshake(old.accept().unwrap().0, &me, false).unwrap();
+        ch.set_deadline(Duration::from_secs(20));
+        let sent = ch.recv().unwrap();
+        assert!(String::from_utf8_lossy(&sent).contains("\"port\":"), "the request has the new field");
+        let Ok(OldOpening::Pair { name }) = serde_json::from_slice(&sent) else { panic!("the older version can't read the request") };
+        ch.send_json(&Reply::Ready { name: "\u{7}Tab\nlet".into() }).unwrap();
+        ch.send_json(&Reply::Decision { ok: true }).unwrap();
+        assert!(matches!(ch.recv_json::<Reply>(), Ok(Reply::Decision { ok: true })));
+        (name, me.device_id)
+    });
+    a.pair_address(&address).unwrap();
+    wait("the code to show", || stage_of(&a) == Some(Stage::Confirm));
+    a.confirm(true).unwrap();
+    wait("a to be paired", || stage_of(&a) == Some(Stage::Paired));
+    let (name, id) = t.join().unwrap();
+    assert_eq!(name, "Desk");
+    let entry = paired_entry(&a, &id).unwrap();
+    assert_eq!((entry.name.as_str(), entry.address), ("Tablet", Some(address)));
+    // a choice from the found list sends what it always did
+    let (new, old) = (Opening::Pair { name: "Desk".into(), port: None }, OldOpening::Pair { name: "Desk".into() });
+    assert_eq!(serde_json::to_string(&new).unwrap(), serde_json::to_string(&old).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
