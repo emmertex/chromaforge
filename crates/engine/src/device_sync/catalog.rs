@@ -69,7 +69,7 @@ pub(super) fn index(s: &Session, lib: &mut Lib) {
             lib.ids.insert(p.id, k);
         }
     }
-    wanting(lib);
+    lib.wanting = wanted_now(lib);
 }
 
 fn reindex(s: &Session, lib: &mut Lib, id: PhotoId) {
@@ -185,16 +185,22 @@ pub(super) fn keep_was(s: &Session, lib: &mut Lib, key: &str, info: &Value) {
     lib.alias.entry(was).or_insert_with(|| key.to_string());
 }
 
-/// The photos this device should hold more of than it does.
-fn wanting(lib: &mut Lib) {
-    let (r, opened) = (&lib.replica, &lib.opened);
+/// The photos this device should hold more of than it does. Gone through collection by collection, not photo by
+/// photo: asking each of a large library's photos which collections hold it costs many times as much.
+fn wanted_now(lib: &Lib) -> BTreeSet<String> {
+    let r = &lib.replica;
+    let short = |key: &str, wanted: Depth| lib.keys.contains_key(key) && r.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.have < wanted);
+    let mut out = BTreeSet::new();
+    for (id, e) in &r.collections {
+        let wanted = e.c.depth_for(&r.device);
+        if wanted == Depth::None {
+            continue;
+        }
+        out.extend(r.members_of(id).filter(|k| short(k, wanted)).cloned());
+    }
     // (an opened photo is wanted at a preview at least: `Lib::depth_wanted`)
-    let wanted = |k: &String| {
-        let d = r.depth_wanted(k);
-        if opened.contains(k) { d.max(Depth::Preview) } else { d }
-    };
-    lib.wanting =
-        r.photos.iter().filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < wanted(k)).map(|(k, _)| k.clone()).collect();
+    out.extend(lib.opened.iter().filter(|k| short(k, Depth::Preview)).cloned());
+    out
 }
 
 fn in_group(lib: &Lib) -> Option<Mode> {
@@ -746,6 +752,11 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
     if !idle {
         reconcile(s, lib);
     }
+    // (what was left as it was must be what a walk would have found)
+    #[cfg(test)]
+    if idle {
+        assert_eq!(lib.wanting, wanted_now(lib), "the photos still wanted, kept up to date without a walk");
+    }
     if let Some(t) = ahead
         && lib.held_told.insert(from.to_string())
     {
@@ -797,8 +808,9 @@ pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<Pa
 }
 
 /// A photo another device told of comes into the catalogue (its file follows).
-fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) {
-    let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return };
+/// `false`: the catalogue couldn't take it, and it is to be tried again.
+fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) -> bool {
+    let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return true };
     if let Some(id) = lib.keys.get(key).copied() {
         // imported here meanwhile: the same photo, met for the first time
         let (from, told) = lib.replica.photos.get(key).map_or_else(Default::default, |e| {
@@ -813,7 +825,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
             take_fields(s, lib, key, id, told.iter(), &from, &name, now_ms());
             keep_was(s, lib, key, &ghost.info);
         }
-        return;
+        return met;
     }
     let name = ghost.info.get("file_name").and_then(Value::as_str).unwrap_or_default().to_string();
     let id = s.catalog.alloc_photo_id();
@@ -826,7 +838,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
         Err(e) => {
             log::warn!("sync: `{name}` from another device can't be listed: {e}");
             // (not tried again every time: the record stays as it was told)
-            return;
+            return true;
         }
     };
     let at = match &photo.source {
@@ -835,7 +847,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
     };
     if let Err(e) = s.apply_system(Op::AddPhoto { photo: Box::new(photo) }) {
         log::warn!("sync: `{name}` from another device can't be listed: {e}");
-        return;
+        return false;
     }
     if let (Some(at), Some(listed)) = (at, listed.as_mut()) {
         listed.insert(at);
@@ -855,13 +867,20 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
         s.catalog.photo(id).map(|p| record::digests(p, &s.catalog).into_iter().map(|(n, d, _)| (n, d)).collect()).unwrap_or_default();
     lib.replica.adopt(key, &digests, Depth::None);
     keep_was(s, lib, key, &ghost.info);
+    true
 }
 
 /// Brings the catalogue in line with the replica: the collections other devices own, the photos
 /// they told of that this device takes, and which photos are in each shared collection.
 pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
+    #[cfg(test)]
+    {
+        lib.walks.reconcile += 1;
+    }
     let Some(mode) = in_group(lib) else { return };
     let me = lib.replica.device.clone();
+    // whether something couldn't be brought in line: the next round then tries again
+    let mut failed = false;
     // collections of other devices → collections of the catalogue (sets first)
     let mut ids: Vec<(bool, String)> = lib.replica.collections.iter().map(|(id, e)| (e.c.kind != CollectionKind::Set, id.clone())).collect();
     ids.sort();
@@ -912,10 +931,12 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
                     lib.replica.albums.insert(id.clone(), aid.0);
                     lib.replica.asked.insert(aid.0);
                     lib.base.insert(id.clone(), BTreeSet::new());
+                } else {
+                    failed = true;
                 }
             }
             (false, Some(a)) => {
-                let _ = s.apply_system(Op::RemoveAlbum { id: AlbumId(a) });
+                failed |= s.apply_system(Op::RemoveAlbum { id: AlbumId(a) }).is_err();
                 lib.replica.albums.remove(&id);
                 lib.base.remove(&id);
                 lib.album_sig.remove(&a);
@@ -923,7 +944,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             (true, Some(a)) => {
                 let name = display_name(lib, &c);
                 if s.catalog.album(AlbumId(a)).is_some_and(|x| x.name != name) {
-                    let _ = s.apply_system(Op::RenameAlbum { id: AlbumId(a), name });
+                    failed |= s.apply_system(Op::RenameAlbum { id: AlbumId(a), name }).is_err();
                 }
             }
             (false, None) => {}
@@ -936,7 +957,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Thumb).cloned().collect();
     let mut listed = None;
     for key in ghosts {
-        adopt(s, lib, &mut listed, &key);
+        failed |= !adopt(s, lib, &mut listed, &key);
     }
     // a collection's photo that is held here comes into the replica: the other devices are told what is set on it
     // here, and it isn't asked for
@@ -948,7 +969,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         .collect();
     let now = now_ms();
     for key in held {
-        enter(s, lib, &key, false, now);
+        failed |= !enter(s, lib, &key, false, now);
     }
     // which photos are in each shared collection
     let mapped: Vec<(String, u64)> = lib.replica.albums.iter().map(|(id, a)| (id.clone(), *a)).collect();
@@ -972,6 +993,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             }
         }
         if changed && s.apply_system(Op::SetAlbumPhotos { id: AlbumId(album), photos }).is_err() {
+            failed = true;
             continue;
         }
         // (a collection `scan` hasn't looked at yet keeps its first look: what is in it now is new to the replica)
@@ -984,8 +1006,8 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             lib.base.insert(id, now);
         }
     }
-    wanting(lib);
-    lib.reconciled = Some((s.catalog.revision, lib.generation));
+    lib.wanting = wanted_now(lib);
+    lib.reconciled = (!failed).then_some((s.catalog.revision, lib.generation));
 }
 
 /// The files to ask `peer` for.

@@ -24,6 +24,39 @@ fn scan(s: &mut Session) {
     s.device_sync.lib = Some(lib);
 }
 
+/// A round with nothing to say: `b` asks what it has for `a`, `a` confirms it, `b` takes `a`'s empty batch.
+fn empty_round(b: &mut Session, a: &lcc_peer::Peer) {
+    let (tx, rx) = channel();
+    answer(b, super::Job::Prepare { peer: a.device_id.clone(), reply: tx });
+    let (_, out) = rx.recv().unwrap();
+    answer(b, super::Job::Confirm { peer: a.device_id.clone(), out });
+    let (tx, rx) = channel();
+    answer(b, super::Job::Apply { peer: a.clone(), batch: Box::new(Batch::default()), reply: tx });
+    rx.recv().unwrap().unwrap();
+}
+
+/// Thumbnails that come leave the catalogue in line with the replica: the rounds between them walk nothing, and what is
+/// still wanted stays right (`Job::Apply` checks it in tests).
+#[test]
+fn a_round_in_which_only_files_came_walks_nothing() {
+    let dir = lcc_testkit::TempDir::new("lc-sync-pace-files");
+    let (_a, ap, mut b, _bp, ..) = shared_n(&dir, "thumbnails", 20);
+    empty_round(&mut b, &ap);
+    let wants = wants_of(&mut b, &ap.device_id);
+    assert_eq!(wants.len(), 20);
+    let before = walks(&b);
+    let bytes = proxy_bytes(64, 40, true);
+    for some in wants.chunks(10) {
+        for w in some {
+            deliver(&mut b, w, &bytes);
+        }
+        empty_round(&mut b, &ap);
+    }
+    assert_eq!(walks(&b), before);
+    assert!(b.device_sync.lib.as_ref().unwrap().wanting.is_empty());
+    assert!(wants_of(&mut b, &ap.device_id).is_empty());
+}
+
 /// Photo details from another device put photos into the catalogue and its albums: the next tick looks at those, not at
 /// every photo there is. What is taken out of the collection here afterwards is still noticed.
 #[test]

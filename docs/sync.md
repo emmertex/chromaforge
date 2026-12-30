@@ -153,8 +153,10 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 1. Starts on demand (`sync.find`, or at launch if paired). App uses `Reach::Lan` (`with_default_peers`); all other sessions bind `127.0.0.1` (`Reach::Loopback`).
 2. Per-peer thread: handshake hello (app version, clock, group, invitation) → record batch exchange until quiescent → missing file transfers (thumbnails, smart previews or originals) in 1 MiB frames into resumable `.part` files.
 3. Threads never access the catalog directly; `sync.tick` (called 1/s by app while sync runs) services requests on the single catalog writer.
-   - The catalogue's scan looks at the photos that changed (`Catalog::photos_touched_since`) and compares the albums
-     itself, so albums changing with each batch of photo details doesn't make it look at every photo.
+   - What a round costs follows what came. The library is walked (`catalog::reconcile`) after records, members,
+     collections or the catalogue changed, not after files arrived or an empty batch was confirmed. The catalogue's scan
+     looks at the photos that changed (`Catalog::photos_touched_since`) and compares the albums itself, so albums
+     changing with each batch of photo details doesn't make it look at every photo.
 4. Trigger cadence: ~2 s after local change, 20 s idle, or immediate via **Sync Now**.
 5. Peer input is hostile: a message is an error, never a panic, when cut short, naming a depth other than `none`/`thumb`/`preview`/`full`, asking for more than `MAX_GETS` (64) files, or declaring a file larger than `proto::max_blob(depth)` (`MAX_THUMB` 32 MiB for a thumbnail, else `MAX_BLOB`); checked before any byte is read, and by the sender before sending.
 6. Checking what arrives: a preview by its header; an original against its key, or against `Blob.sha1` when the sender states one.

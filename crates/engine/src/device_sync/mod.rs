@@ -366,6 +366,8 @@ pub(crate) struct Lib {
 pub(crate) struct Walks {
     /// `catalog::index`.
     pub index: u64,
+    /// `catalog::reconcile`.
+    pub reconcile: u64,
 }
 
 impl Drop for Lib {
@@ -397,6 +399,17 @@ impl Lib {
         self.opened.retain(|k| k != key);
         self.opened.insert(0, key.to_string());
         self.opened.truncate(OPENED_KEEP);
+    }
+
+    /// Makes a change that `catalog::reconcile` has nothing to do for (a file came, a device confirmed a batch): the
+    /// pills and counts may show something else, so [`Lib::generation`] may count up, but a catalogue that was in line
+    /// with the replica still is, and the next round doesn't walk the library to find that out.
+    fn keeping_in_line(&mut self, change: impl FnOnce(&mut Lib)) {
+        let in_line = self.reconciled.is_some_and(|(_, at)| at == self.generation);
+        change(self);
+        if in_line && let Some((_, at)) = &mut self.reconciled {
+            *at = self.generation;
+        }
     }
 
     /// Whether an opened photo is still to be asked of `peer` (not held, and `peer` hasn't said it lacks it).
@@ -1568,9 +1581,15 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         }
         Job::Confirm { peer, out } => {
             if let Some(lib) = &mut s.device_sync.lib {
-                lib.replica.confirmed(&peer, &out);
-                lib.dirty = true;
-                lib.generation = lib.generation.wrapping_add(1);
+                // (an empty batch confirmed, as every round of files has: nothing to save or show again)
+                let nothing = out.resent.is_empty() && lib.replica.cursors.get(&peer).is_some_and(|c| c.acked >= out.upto);
+                if !nothing {
+                    lib.keeping_in_line(|lib| {
+                        lib.replica.confirmed(&peer, &out);
+                        lib.dirty = true;
+                        lib.generation = lib.generation.wrapping_add(1);
+                    });
+                }
             }
         }
         Job::Apply { peer, batch, reply } => {
@@ -1614,34 +1633,36 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         Job::Got { key, depth, original } => {
             let mut on_open = false;
             if let Some(mut lib) = s.device_sync.lib.take() {
-                let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
-                let have = old.max(depth);
-                lib.replica.set_have(&key, have);
-                // (an opened photo's preview is held now: it stays, and the photo is no longer waited for)
-                if have >= Depth::Preview {
-                    lib.opened.retain(|k| *k != key);
-                }
-                if have >= lib.depth_wanted(&key) {
-                    lib.wanting.remove(&key);
-                }
-                // a grid cell that failed while the preview (or the original) was not there asks again
-                if let Some(id) = lib.keys.get(&key).copied() {
-                    // (first: what follows goes by the file the photo has now)
-                    if let Some(file) = &original {
-                        // (its content hash may change now: the name it had with it is kept)
-                        catalog::keep_was(s, &mut lib, &key, &Value::Null);
-                        catalog::original_arrived(s, id, file);
+                lib.keeping_in_line(|lib| {
+                    let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                    let have = old.max(depth);
+                    lib.replica.set_have(&key, have);
+                    // (an opened photo's preview is held now: it stays, and the photo is no longer waited for)
+                    if have >= Depth::Preview {
+                        lib.opened.retain(|k| *k != key);
                     }
-                    s.media.note_arrived(id);
-                    if let Some(p) = s.catalog.photo(id) {
-                        arrived_file(&mut s.media, p, old, depth);
+                    if have >= lib.depth_wanted(&key) {
+                        lib.wanting.remove(&key);
                     }
-                }
-                // (what the replica holds: it may not know the photo)
-                let held = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
-                progress::got(&mut lib, &key, old, held);
-                // a preview no collection takes (the photo was opened): kept under the budget for those
-                on_open = depth == Depth::Preview && kept::arrived(s, &mut lib, &key);
+                    // a grid cell that failed while the preview (or the original) was not there asks again
+                    if let Some(id) = lib.keys.get(&key).copied() {
+                        // (first: what follows goes by the file the photo has now)
+                        if let Some(file) = &original {
+                            // (its content hash may change now: the name it had with it is kept)
+                            catalog::keep_was(s, lib, &key, &Value::Null);
+                            catalog::original_arrived(s, id, file);
+                        }
+                        s.media.note_arrived(id);
+                        if let Some(p) = s.catalog.photo(id) {
+                            arrived_file(&mut s.media, p, old, depth);
+                        }
+                    }
+                    // (what the replica holds: it may not know the photo)
+                    let held = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                    progress::got(lib, &key, old, held);
+                    // a preview no collection takes (the photo was opened): kept under the budget for those
+                    on_open = depth == Depth::Preview && kept::arrived(s, lib, &key);
+                });
                 s.device_sync.lib = Some(lib);
             }
             if on_open {
