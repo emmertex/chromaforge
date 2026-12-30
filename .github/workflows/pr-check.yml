@@ -1,0 +1,46 @@
+# Advisory: says what a pull request's title and description are missing
+# (.github/scripts/pr-check.py, docs/ci.md). Not a required check.
+#
+# pull_request_target runs without a maintainer's approval, in the base
+# repository. So this job checks out the default branch only, never the pull
+# request's head, and reads the pull request from the API as data. Keep it so.
+name: pr-check
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+    branches: [staging]
+
+permissions: {}
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  description:
+    name: PR description (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Check the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/pr.json"
+          gh api --paginate "repos/$REPO/pulls/$NUMBER/files?per_page=100" > "$RUNNER_TEMP/files.json"
+          status=0
+          python3 -I .github/scripts/pr-check.py .github/PULL_REQUEST_TEMPLATE.md \
+            "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/files.json" > "$RUNNER_TEMP/report.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/report.md"
+          exit "$status"
