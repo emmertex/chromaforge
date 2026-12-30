@@ -488,6 +488,11 @@ impl<'a> One<'a> {
         if mapped.photo.kind == MediaKind::Video {
             merged.kind = MediaKind::Video;
         }
+        // (as `import::promote_ops`: a baseline from when the photo was browsed would have the catalog's values wait to be
+        // written into its file)
+        if live.local && !merged.local {
+            merged.embedded = None;
+        }
         let (lines, counts) = self.report(&mapped, kept_time);
         let unchanged = merged.kind == live.kind && is_unchanged(&live, &merged);
         if unchanged && (!(self.named || !lines.is_empty()) || lookups.is_known(self.src.source_id, &self.identity, live.id)) {
