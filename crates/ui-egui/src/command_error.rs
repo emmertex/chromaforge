@@ -107,7 +107,7 @@ fn translated_said(text: &str, depth: u8) -> Option<String> {
         .map(|(key, value)| {
             // a reason (`why`) may also be a fixed message; other values are names and numbers, never looked up
             let fixed = || crate::i18n::lookup(crate::i18n::language(), &value).filter(|_| key == "why").map(str::to_string);
-            let inner = if depth < 2 { translated_said(&value, depth + 1).or_else(fixed) } else { None };
+            let inner = if depth < 3 { translated_said(&value, depth + 1).or_else(fixed) } else { None };
             changed |= inner.is_some();
             (key, inner.unwrap_or(value))
         })

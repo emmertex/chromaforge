@@ -922,7 +922,7 @@ fn prompt_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value, CommandError> {
     let id = "app.contactSheet";
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let mut params = p.clone();
     if p.get("path").is_none() {

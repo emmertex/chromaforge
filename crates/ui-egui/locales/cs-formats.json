@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} byl poškozen. Byl odložen jako {kept} a používá se nastavení nové knihovny.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (a {n} dalších)",
   "{f} folders (and their subfolders)": "složky: {f} (a jejich podsložky)",
   "{f} folder{}": "složek: {f}{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "Skupin: {groups}; kopií jiných fotek: {n}. Nejlepší kopie každé skupiny je první a neoznačená; kliknutím na fotku označení změníte.{0:.0}{1:.0}",

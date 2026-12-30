@@ -113,7 +113,9 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 return;
             }
-            Err(e) => app.toast_error(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e)),
+            Err(e) => {
+                app.toast_error(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = crate::command_error::in_language(&e)))
+            }
         }
     }
 }
@@ -207,7 +209,7 @@ fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Valu
 
 pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;

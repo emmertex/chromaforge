@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} が破損していました。{kept} として退避し、新しいライブラリの設定を使用します。",
   "{file} · {published}": "{file} ・{published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first}（ほか {n} 件）",
   "{f} folders (and their subfolders)": "{f}個のフォルダとそのサブフォルダ",
   "{f} folder{}": "{f}個のフォルダ{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "グループ数: {groups}、他の写真のコピー: {n} 枚。各グループの最良のコピーが先頭にあり、チェックされていません。写真をクリックするとチェックを変更できます。{0:.0}{1:.0}",

@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} 已损坏。它已另存为 {kept}，现使用新资料库的设置。",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first}（另有 {n} 项）",
   "{f} folders (and their subfolders)": "{f} 个文件夹（及其子文件夹）",
   "{f} folder{}": "{f} 个文件夹{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "分组数:{groups},副本照片:{n} 张。每组中最佳的副本排在最前且未勾选;点击照片可更改标记。{0:.0}{1:.0}",

@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "Файл {file} був пошкоджений. Його відкладено як {kept}, використовуються налаштування нової бібліотеки.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (і ще {n})",
   "{f} folders (and their subfolders)": "Тек: {f} (і їхніх вкладених тек)",
   "{f} folder{}": "тек: {f}{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "Груп: {groups}; фотографій-копій: {n}. Найкраща копія кожної групи стоїть першою і не позначена; клацніть фотографію, щоб змінити позначку.{0:.0}{1:.0}",

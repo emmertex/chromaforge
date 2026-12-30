@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} oli vioittunut. Se siirrettiin sivuun nimellä {kept}, ja uuden kirjaston asetukset ovat käytössä.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (ja {n} muuta)",
   "{f} folders (and their subfolders)": "Kansioita: {f} (ja niiden alikansiot)",
   "{f} folder{}": "kansioita: {f}{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "Ryhmiä: {groups}; kopiokuvia: {n}. Kunkin ryhmän paras kopio on ensimmäisenä ilman merkintää; napsauta kuvaa vaihtaaksesi merkintää.{0:.0}{1:.0}",

@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} estaba dañado. Se apartó como {kept} y se usan los ajustes de una biblioteca nueva.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (y {n} más)",
   "{f} folders (and their subfolders)": "{f} carpetas (y sus subcarpetas)",
   "{f} folder{}": "{f} carpeta{}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "{groups} grupo{}: {n} foto{} son copias de otra foto. La mejor copia de cada grupo va primero y sin marcar; haz clic en una foto para cambiar la marcación.",

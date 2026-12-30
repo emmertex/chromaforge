@@ -217,6 +217,42 @@ fn the_activity_summary_translates_the_reason_and_not_the_name() {
     assert_eq!(summary.reasons, [why], "what agents read stays English");
 }
 
+/// The German toasts after an export of one demo photo with `params`, which is refused.
+fn refused_export(mut params: serde_json::Value) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("export-refused-{}-{}", std::process::id(), params["format"].as_str().unwrap_or("")));
+    let mut app = app();
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let id = app.session.catalog.photos().next().map(|p| p.id.0).unwrap();
+    params["ids"] = json!([id]);
+    params["dir"] = json!(dir.to_string_lossy());
+    set_language(Locale::De);
+    let message = app.run("app.export", params).unwrap_err();
+    app.toast_error(&egui::Context::default(), message);
+    let toasts = errors(&app);
+    set_language(Locale::En);
+    let _ = std::fs::remove_dir_all(&dir);
+    toasts
+}
+
+#[test]
+fn an_export_refused_for_one_photo_says_why_in_the_language() {
+    let toasts = refused_export(json!({"format": "original"}));
+    assert!(toasts.iter().any(|t| t.ends_with("ist ein erzeugtes Demofoto: es hat keine Originaldatei zum Exportieren")), "{toasts:?}");
+}
+
+#[test]
+fn a_fixed_reason_about_a_photo_is_translated_after_its_name() {
+    let toasts = refused_export(json!({"format": "jpeg", "subfolder": "a/b"}));
+    assert!(toasts.iter().any(|t| t.contains(": der Unterordner muss ein einzelner Ordnername sein")), "{toasts:?}");
+}
+
+#[test]
+fn a_reason_inside_a_wrapper_is_translated_with_it() {
+    let toasts = refused_export(json!({"format": "png", "watermark": {"image": "/no/such/logo.png"}}));
+    let wrapped = "ie Wasserzeichengrafik kann nicht verwendet werden (/no/such/logo.png kann nicht gelesen werden";
+    assert!(toasts.iter().any(|t| t.contains(wrapped)), "{toasts:?}");
+}
+
 #[test]
 fn an_agent_reads_the_english_reason_in_any_language() {
     let mut h = Headless::new(app(), [1200.0, 800.0], 1.0);

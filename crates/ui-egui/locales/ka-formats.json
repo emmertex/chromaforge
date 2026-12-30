@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} დაზიანებული იყო. ის გადაიდო როგორც {kept} და გამოიყენება ახალი ბიბლიოთეკის პარამეტრები.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (და კიდევ {n})",
   "{f} folders (and their subfolders)": "საქაღალდე: {f} (ქვესაქაღალდეებით)",
   "{f} folder{}": "საქაღალდე: {f}{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "ჯგუფები: {groups}; სხვა ფოტოების ასლები: {n}. თითოეული ჯგუფის საუკეთესო ასლი პირველია და მოუნიშნავი; ნიშნის შესაცვლელად დააწკაპუნეთ ფოტოზე.{0:.0}{1:.0}",

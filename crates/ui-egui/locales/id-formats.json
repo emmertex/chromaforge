@@ -696,6 +696,7 @@
   "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.": "{file} rusak. File itu dipindahkan sebagai {kept}, dan pengaturan pustaka baru digunakan.",
   "{file} · {published}": "{file} · {published}",
   "{file} · {size}": "{file} · {size}",
+  "{first} (and {n} more)": "{first} (dan {n} lagi)",
   "{f} folders (and their subfolders)": "{f} folder (beserta subfoldernya)",
   "{f} folder{}": "{f} folder{:.0}",
   "{groups} group{}: {n} photo{} are copies of another photo. The best copy of each group is first and unmarked; click a photo to change what is marked.": "Grup: {groups}; foto salinan foto lain: {n}. Salinan terbaik tiap grup ada di awal dan tidak ditandai; klik foto untuk mengubah tanda.{0:.0}{1:.0}",
