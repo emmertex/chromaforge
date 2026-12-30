@@ -301,6 +301,7 @@ fn hint(need: &str) -> &'static str {
         "model" => "the model files the reasons name",
         "input" => "the input files the reasons name",
         "system" => "what the operating system provides",
+        "memory" => "a computer with more memory",
         "feature" => "support this build doesn't have yet",
         _ => "what the reasons name",
     }

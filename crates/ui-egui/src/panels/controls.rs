@@ -14,6 +14,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_surface as ls;
 use ls::{Binding, PageGroup};
@@ -246,18 +247,18 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let max_h = (ui.ctx().content_rect().height() * 0.62).max(220.0);
     match section.as_str() {
         "pages" => {
-            egui::ScrollArea::vertical().id_salt("surfacePages").max_height(max_h).show(ui, |ui| pages_section(app, ui, t));
+            egui::ScrollArea::vertical().id_salt("surfacePages").max_height(max_h).show_following(ui, |ui| pages_section(app, ui, t));
         }
         "feel" => {
-            egui::ScrollArea::vertical().id_salt("surfaceFeel").max_height(max_h).show(ui, |ui| feel(app, ui, t));
+            egui::ScrollArea::vertical().id_salt("surfaceFeel").max_height(max_h).show_following(ui, |ui| feel(app, ui, t));
         }
         "readout" => {
-            egui::ScrollArea::vertical().id_salt("surfaceReadout").max_height(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("surfaceReadout").max_height(max_h).show_following(ui, |ui| {
                 timing_and_readout(app, ui, t);
             });
         }
         "setup" => {
-            egui::ScrollArea::vertical().id_salt("surfaceSetup").max_height(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("surfaceSetup").max_height(max_h).show_following(ui, |ui| {
                 plugin_section(app, ui, t);
                 profiles(app, ui, t);
                 connection(app, ui, t);
@@ -798,13 +799,13 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
             let w = (ui.available_width() - 310.0).max(300.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h).show(ui, |ui| grid(app, ui));
+                egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h).show_following(ui, |ui| grid(app, ui));
             });
             ui.add_space(10.0);
             ui.vertical(|ui| editor_panel(app, ui, t, BASE, max_h));
         });
     } else {
-        egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h * 0.6).show(ui, |ui| grid(app, ui));
+        egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h * 0.6).show_following(ui, |ui| grid(app, ui));
         ui.add_space(6.0);
         editor_panel(app, ui, t, BASE, max_h);
     }
@@ -968,7 +969,7 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             let w = (ui.available_width() - 310.0).max(300.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h).show(ui, |ui| grid(app, ui, &mut clicked));
+                egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h).show_following(ui, |ui| grid(app, ui, &mut clicked));
             });
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -977,7 +978,7 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             });
         });
     } else {
-        egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h * 0.6).show(ui, |ui| grid(app, ui, &mut clicked));
+        egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h * 0.6).show_following(ui, |ui| grid(app, ui, &mut clicked));
         ui.add_space(6.0);
         midi_control_editor(app, ui, t);
         editor_panel(app, ui, t, &page_key, max_h);
@@ -1608,7 +1609,7 @@ fn action_picker(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, control: &str,
     }
     let current_key = current.map(ls::catalog::key_of);
     let mut picked = None;
-    egui::ScrollArea::vertical().id_salt("surfaceActions").max_height(height.max(140.0)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("surfaceActions").max_height(height.max(140.0)).auto_shrink([false, true]).show_following(ui, |ui| {
         let mut shown = 0usize;
         for g in &groups {
             let rows: Vec<_> = items.iter().filter(|it| &it.0 == g && matches(&it.1, &it.3, &it.0)).collect();

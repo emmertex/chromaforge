@@ -1,4 +1,5 @@
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::RichText;
 
 use crate::dialog_frame;
@@ -527,7 +528,7 @@ fn pick_row(ui: &mut egui::Ui, id: &str, label: &str, chosen: &mut Vec<String>, 
                     ui.label(RichText::new(tr("Nothing in the library matches")).weak());
                 }
                 let row = ui.spacing().interact_size.y;
-                egui::ScrollArea::vertical().max_height(280.0).show_rows(ui, row, listed.len(), |ui, rows| {
+                egui::ScrollArea::vertical().max_height(280.0).show_rows_following(ui, row, listed.len(), |ui, rows| {
                     for v in listed.get(rows).unwrap_or_default() {
                         let mut on = chosen.iter().any(|c| c.eq_ignore_ascii_case(v));
                         let r = ui.checkbox(&mut on, shown_value(v));
@@ -579,7 +580,7 @@ mod section_tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut draw = |ui: &mut egui::Ui| section(ui, "asTest", "Test", value, |_, _| shown = true);
             if scrolled {
-                egui::ScrollArea::vertical().id_salt("body").show(ui, |ui| draw(ui));
+                egui::ScrollArea::vertical().id_salt("body").show_following(ui, |ui| draw(ui));
             } else {
                 ui.scope(|ui| draw(ui));
             }

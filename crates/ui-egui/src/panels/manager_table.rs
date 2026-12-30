@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 
 use crate::i18n::tr;
@@ -524,7 +525,7 @@ pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut dra
         }
         ui.ctx().request_repaint();
     }
-    let out = area.show_viewport(ui, |ui, view| {
+    let out = area.show_viewport_following(ui, |ui, view| {
         ui.set_height(total);
         let (first, end) = rows_in_view(&tops, view.top(), view.bottom());
         drawn = first..end;

@@ -1,4 +1,5 @@
 use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::LccApp;
@@ -428,7 +429,7 @@ fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f3
 
     frame.spacing_mut().scroll.dormant_handle_opacity = 0.6;
     let shown = section_of(tab);
-    egui::ScrollArea::both().id_salt(("settingsTab", shown)).auto_shrink([false, false]).show(&mut frame, |ui| {
+    egui::ScrollArea::both().id_salt(("settingsTab", shown)).auto_shrink([false, false]).show_following(&mut frame, |ui| {
         ui.set_max_width((ui.available_width() - 12.0).max(120.0));
         crate::dialog_frame::plain_form(ui, crate::panels::settings::LABEL_W, |ui| {
             crate::dialog_frame::group_begin(ui, None);
@@ -445,7 +446,7 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
     let (item_h, radius, icon, text) = if dense { (LIST_ITEM_H, 6.0, 16.0, 13.0) } else { (ITEM_H, 12.0, 20.0, 14.0) };
     let inset = if dense { vec2(0.0, 0.0) } else { vec2(8.0, 10.0) };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(inset)));
-    egui::ScrollArea::vertical().id_salt("settings-rail").auto_shrink([false, false]).show(&mut child, |ui| {
+    egui::ScrollArea::vertical().id_salt("settings-rail").auto_shrink([false, false]).show_following(&mut child, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let words = crate::settings_search::words(&app.modern_sheets.settings.search);
         if wide && !words.is_empty() {
@@ -523,7 +524,7 @@ fn rows(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, open: &str, asked: &str
 
     register(ui.ctx(), "settings:rows", column);
     let was = crate::dialog_frame::set_finger_sized(ui.ctx(), true);
-    egui::ScrollArea::vertical().id_salt(("settings-rows", open)).auto_shrink([false, false]).show(&mut inner, |ui| {
+    egui::ScrollArea::vertical().id_salt(("settings-rows", open)).auto_shrink([false, false]).show_following(&mut inner, |ui| {
         let s = ui.spacing_mut();
         s.item_spacing = vec2(10.0, 10.0);
         s.interact_size = vec2(44.0, 36.0);

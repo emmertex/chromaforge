@@ -16,6 +16,7 @@
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
 use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, vec2};
@@ -1519,7 +1520,7 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
                 let list_h = crate::panels::dialogs::list_height(ui, 300.0);
-                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for (i, library) in chooser.libraries.iter().enumerate() {
                         let open = open_now.as_deref() == Some(Path::new(&library.path));

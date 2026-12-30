@@ -1,6 +1,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -1047,7 +1048,7 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     (Vec::new(), None)
                 }
             };
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(260.0).show_following(ui, |ui| {
                 if actions.is_empty() {
                     ui.label(tr("No actions yet: record one below."));
                 }

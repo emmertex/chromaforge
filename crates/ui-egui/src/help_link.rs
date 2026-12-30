@@ -130,9 +130,6 @@ fn draw(ui: &mut Ui, rect: Rect, topic: &str) -> egui::Response {
         }
         p.circle_stroke(c, radius, Stroke::new(1.0, ink));
         p.text(c + vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "?", t.semibold(10.0), ink);
-        if r.has_focus() {
-            p.circle_stroke(c, radius + 1.5, Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
-        }
     }
     if r.clicked() {
         let topic = topic.to_string();

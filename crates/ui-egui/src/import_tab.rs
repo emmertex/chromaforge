@@ -18,6 +18,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -824,7 +825,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     scroll.spacing_mut().item_spacing.y = 0.0;
     crate::panels::left::in_own_column(&mut scroll, body, |scroll| {
-        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(scroll, |ui| {
+        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show_following(scroll, |ui| {
             if dense.is_some() {
                 ui.add_space(crate::look::style_of(ui).grid.step);
             }
@@ -1284,7 +1285,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
     // (one ordered stack: a single preset from older settings goes first, the import preset's name stays)
     app.ui.settings.import_tab.opts.fold_preset();
     let mut s = app.ui.settings.import_tab.clone();
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.add_space(12.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Import Settings")).color(t.text).size(14.0).strong());
         ui.add_space(6.0);
@@ -1330,7 +1331,7 @@ fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut s = app.ui.settings.import_tab.clone();
     let Some(style) = crate::look::dense(ui) else { return };
     let was = crate::dialog_frame::set_lib_form(ui.ctx(), true);
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let g = style.grid;
         let (head, _) = ui.allocate_exact_size(vec2(ui.max_rect().width(), g.header_h), Sense::hover());

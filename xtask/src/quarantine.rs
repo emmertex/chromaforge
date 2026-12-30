@@ -277,8 +277,21 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
         crate::test_workspace(root, &ci_report::skip_log(root, "test"))?;
     }
     let listed: Vec<String> = crate::run_alone::load(root)?.iter().map(crate::run_alone::Entry::filter).collect();
+    let mut runs = ci_test_runs(root, &active, &listed, nextest);
+    if nextest && let Some(TestRun { command, what, .. }) = runs.first_mut() {
+        // the big tests (ci/big-tests.toml) are held back where memory is short
+        let (available_mb, _) = crate::ci_memory_and_jobs();
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let inherited = std::env::var_os(crate::big_tests::THREADS_VAR);
+        let threads = crate::big_tests::test_threads(command, inherited.as_deref(), cpus);
+        let dir = crate::dist::target_dir(root).join("tmp");
+        if let Some(config) = crate::big_tests::tool_config(root, &dir, threads, available_mb)? {
+            command.args(["--tool-config-file", &config]);
+            *what = format!("{what} --tool-config-file '{config}'");
+        }
+    }
     let mut result = Ok(());
-    for TestRun { command, what, quarantined } in ci_test_runs(root, &active, &listed, nextest) {
+    for TestRun { command, what, quarantined } in runs {
         let ran = crate::run(command, &what);
         match quarantined {
             None => result = result.and(ran),

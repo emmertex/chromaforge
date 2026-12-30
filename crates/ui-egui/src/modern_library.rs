@@ -9,6 +9,7 @@
 //!
 //! Own design.
 
+use crate::widgets::FollowFocus as _;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, WidgetType, pos2, vec2};
@@ -308,7 +309,7 @@ fn info_card(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
                 return;
             }
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("modern-info-scroll").max_height(max_h - 60.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("modern-info-scroll").max_height(max_h - 60.0).show_following(ui, |ui| {
                 ui.set_width(w - 24.0);
                 crate::panels::metadata::rating(app, ui, &photos);
                 flag_row(app, ui, &photos);

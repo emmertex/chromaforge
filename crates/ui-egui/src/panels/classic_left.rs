@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, pos2, vec2};
 use lcc_catalog::AlbumId;
 use lcc_engine::LibrarySource;
@@ -149,7 +150,7 @@ fn tray_gap(ui: &mut egui::Ui) {
 
 /// The column's panels under the pinned Navigator, in their scroll area.
 fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total: usize, picks: usize, deleted: usize) {
-    egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport_following(ui, |ui, viewport| {
         super::drag_auto_scroll(app, ui);
         // rows are as wide as the widest one needs (last frame), at least the panel
         // (the new look keeps everything inside the margins: long names are cut instead)
@@ -163,7 +164,6 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
         });
         columns(app, ui, viewport, side, total, picks, deleted);
         ui.data_mut(|d| d.remove::<String>(egui::Id::new(super::SCROLL_TO_ROW)));
-        crate::widgets::follow_focus(ui);
         let next = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-content-width-next"))).unwrap_or(0.0);
         if (next - super::content_width(ui.ctx())).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(egui::Id::new("left-content-width"), next));
