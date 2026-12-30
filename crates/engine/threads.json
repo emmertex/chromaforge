@@ -558,6 +558,24 @@
       "sort": "row"
     },
     {
+      "file": "crates/engine/src/import/check.rs",
+      "thread": "fn start",
+      "sort": "caller",
+      "reason": "the open import review holds the Scanning folder row until the check has finished"
+    },
+    {
+      "file": "crates/engine/src/import/check.rs",
+      "thread": "fn run",
+      "sort": "scoped",
+      "reason": "ends before the check thread goes on"
+    },
+    {
+      "file": "crates/engine/src/import/check.rs",
+      "thread": "fn run#2",
+      "sort": "scoped",
+      "reason": "ends before the check thread goes on"
+    },
+    {
       "file": "crates/engine/src/instance.rs",
       "thread": "instance-handoff",
       "sort": "infra",
