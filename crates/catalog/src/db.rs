@@ -1896,11 +1896,16 @@ impl CatalogDb {
                 self.unreadable_records()
             )));
         }
-        let tmp = self.path.with_extension("redb.rewrite");
+        // (a link at the store is written through, as it is followed when read: the new file is made beside the real one)
+        let real = crate::safe_file::replace_target(&self.path).map_err(|e| CatalogError::Io(e.to_string()))?;
+        let tmp = real.with_extension("redb.rewrite");
         let _ = std::fs::remove_file(&tmp);
         let written = CatalogDb::create(&tmp).and_then(|mut fresh| guarded("rewrite", || fresh.write_tables(cat, seq, true)).map(|_| fresh));
         let fresh = match written.and_then(|f| {
-            std::fs::rename(&tmp, &self.path).map(|()| f).map_err(|e| CatalogError::Io(format!("replace {}: {e}", self.path.display())))
+            crate::safe_file::keep_mode_if_possible(&tmp, &real);
+            crate::safe_file::rename_into_place(&tmp, &real)
+                .map(|()| f)
+                .map_err(|e| CatalogError::Io(format!("replace {}: {e}", self.path.display())))
         }) {
             Ok(f) => f,
             Err(e) => {
@@ -1908,11 +1913,13 @@ impl CatalogDb {
                 return Err(e);
             }
         };
+        // (the new file is the store from here on; the rename is flushed before anything is written that relies on it)
+        let flushed = crate::safe_file::try_sync_dir(crate::safe_file::parent_of(&real));
         let CatalogDb { generation, version, known, base, last, .. } = fresh;
         (self.generation, self.version, self.known, self.base, self.last) = (generation, version, known, base, last);
         // (the new file's head is `cat`'s)
         self.head_behind = false;
-        Ok(())
+        flushed.map_err(|e| CatalogError::Io(format!("{} was rewritten, but its folder could not be flushed to disk: {e}", self.path.display())))
     }
 
     /// redb's own consistency check (checksums of every page). `Ok(true)`: intact.
