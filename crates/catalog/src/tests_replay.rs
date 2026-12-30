@@ -74,7 +74,7 @@ fn every_reader_of_a_log_follows_it_the_same_way() {
     let (seven, eight) = (rating(HELD + 1, 1, 1), rating(HELD + 2, 2, 2));
     let torn_start = &seven[..12];
     // (the log, the ratings it leaves, whether the import says something was left out)
-    let cases: [(&str, String, [u8; 3], bool); 12] = [
+    let cases: [(&str, String, [u8; 3], bool); 13] = [
         ("in order", format!("{seven}{eight}"), [1, 2, 0], false),
         ("blank lines", format!("\n{seven}  \r\n{eight}\n"), [1, 2, 0], false),
         ("no newline at the end", format!("{seven}{}", eight.trim_end()), [1, 2, 0], false),
@@ -83,6 +83,7 @@ fn every_reader_of_a_log_follows_it_the_same_way() {
         ("a torn start and its retry", format!("{torn_start}{seven}{eight}"), [1, 2, 0], false),
         ("a torn end", format!("{seven}{torn_start}"), [1, 0, 0], false),
         ("two lines that don't read at the end", format!("{seven}garbage\n{torn_start}"), [1, 0, 0], false),
+        ("damage before a retried record", format!("{seven}garbage\n{torn_start}{eight}"), [1, 0, 0], true),
         ("damage before a record", format!("{seven}garbage\n{eight}"), [1, 0, 0], true),
         ("a number skipped", format!("{seven}{}", rating(HELD + 3, 2, 2)), [1, 0, 0], true),
         ("a change that doesn't apply", format!("{}{eight}", rating(HELD + 1, 99, 1)), [0, 2, 0], true),

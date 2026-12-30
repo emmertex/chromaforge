@@ -485,6 +485,11 @@ impl<'a, T> Follow<'a, T> {
         std::str::from_utf8(line).map_or(Line::Bad, |l| (self.decode)(l.trim_end_matches('\r')))
     }
 
+    /// Whether a line ends with a whole record after a torn start, whatever its number.
+    fn holds_a_record(&self, line: &[u8]) -> bool {
+        resync(line, u64::MAX, self.decode).is_some()
+    }
+
     /// The end at the line at `self.pos`, which doesn't follow; `skips` when it is a record past the next number. Such
     /// a record is not a torn tail: the log belongs to a later state than the one held (a store restored from an older
     /// copy over a log that routinely holds records).
@@ -495,7 +500,8 @@ impl<'a, T> Follow<'a, T> {
                 Line::Record(..) => record_follows = true,
                 // (refused before anything is modified)
                 Line::Newer(seq) => return LogEnd::Newer(seq),
-                Line::Bad => {}
+                // (a record retried after a torn start is a record too)
+                Line::Bad => record_follows |= self.holds_a_record(l),
             }
         }
         if !record_follows {
