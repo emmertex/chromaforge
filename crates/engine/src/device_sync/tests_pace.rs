@@ -40,10 +40,10 @@ fn empty_round(b: &mut Session, a: &lcc_peer::Peer) {
 #[test]
 fn a_round_in_which_only_files_came_walks_nothing() {
     let dir = lcc_testkit::TempDir::new("lc-sync-pace-files");
-    let (_a, ap, mut b, _bp, ..) = shared_n(&dir, "thumbnails", 20);
+    let (_a, ap, mut b, _bp, ..) = shared_n(&dir, "thumbnails", 30);
     empty_round(&mut b, &ap);
     let wants = wants_of(&mut b, &ap.device_id);
-    assert_eq!(wants.len(), 20);
+    assert_eq!(wants.len(), 30, "one turn asks for more than 24 thumbnails");
     let before = walks(&b);
     let bytes = proxy_bytes(64, 40, true);
     for some in wants.chunks(10) {

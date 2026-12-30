@@ -167,10 +167,17 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
    - The receiver keeps the key and records the content hash, size and dimensions of the file that came (`catalog::original_arrived`), so it can pass the file on.
    - A file that fails its check is thrown away, logged and named as the device's error until it comes whole (for 11 minutes at most, unless it fails again: `Hub::failed_from`); the files after it still come. It is not asked for again for 10 minutes, or at once from its start when it was carried on from a `.part` file.
 7. One file doesn't hold up the rest:
-   - The `.part` file is opened before the file is asked for. One that can't be written here, or can't take its place once it came, is named and left for 10 minutes; the rest go on. Only a full drive ends the exchange.
+   - The `.part` file is tried before the file is asked for, and opened when the file's turn to be received comes, so no more than one is open per exchange however many are asked for ahead. One that can't be written here, or can't take its place once it came, is named and left for 10 minutes; the rest go on. Only a full drive ends the exchange.
+   - One exchange at a time receives a photo's file. Another doesn't ask for it meanwhile; what it had asked for already, or what comes after the first put it in place, is read and dropped.
    - The protocol has no message for a file that stops being readable halfway, so that ends the exchange, as a lost connection does. The next one carries on from the `.part` file. The sender reads the first MiB from there before it announces the file, and answers "not here" if it can't.
    - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read).
    - On Windows a photo's file in `Synced` gets a name Windows allows (`what?.jpg` becomes `what-.jpg`).
+8. Pace of the file transfers (all on the asking side; a sender only has to answer its messages in turn):
+   - A turn is planned as up to 512 thumbnails, or 24 previews or originals (`catalog::wants`). After 3 s nothing more
+     is asked for: what is on its way comes, then records are exchanged again.
+   - Thumbnails are asked for ahead: the next `Gets` is sent while the last one's files are still coming, with at most
+     128 files on their way. Previews and originals are asked for only once nothing else is.
+   - After 64 files in a row answered "later" (still being made) no more is asked for in that turn.
 
 ## Thumbnails and previews
 
@@ -208,9 +215,10 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   an opened photo to `Depth::Preview`; the collection's take, the replica and the Sync screen's counts are not
   touched (`progress` counts by what the collections take), so the preview is an extra, not a change of level.
 - `catalog::wants` puts the opened photos first (latest first), ahead of the bulk thumbnails, in the next batch of
-  an exchange. `fetch` asks for files a few at a time (24 thumbnails, 3 previews or 1 original per `Gets`), and
-  `sync_open` sets `Hub::replan`: before its next few the fetch asks the session for the list again (`Job::Wants`,
-  which clears the flag), so the photo on screen waits behind at most the files already asked for. The other
+  an exchange. `fetch` asks for files a few at a time (up to 64 thumbnails, 3 previews or 1 original per `Gets`, see
+  *Exchange protocol*, 8), and `sync_open` sets `Hub::replan`: before it asks for more the fetch asks the session for
+  the list again (`Job::Wants`, which clears the flag), so the photo on screen waits behind at most the files already
+  asked for (128 thumbnails, three previews or one original); once the turn's 3 s have passed it can also wait for the other side's turn. The other
   side sends everything a `Gets` names, so a request can't be cut short; the protocol is unchanged. `sync_open` calls `sync_now`, and `tick`
   starts an exchange with each reachable device that has not said it lacks an opened photo
   (`Lib::open_pending`; again every 5 s while one stays unanswered, `OPEN_RETRY`). A device that says "not

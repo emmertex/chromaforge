@@ -26,8 +26,11 @@ use crate::Session;
 const UNFILED_EVERY: Duration = Duration::from_secs(5);
 /// A batch stays under this size (frames carry up to 64 MiB).
 const MAX_BATCH_BYTES: usize = 24 << 20;
-/// Files asked of a device at a time.
-const WANTS: usize = 24;
+/// Thumbnails asked of a device in one turn (the turn ends sooner when they take long, [`super::wire`]); before the
+/// next turn both sides tell each other what changed.
+const WANTS: usize = 512;
+/// Larger files (smart previews, originals) asked in one turn.
+const BIG_WANTS: usize = 24;
 /// How long a device that said it lacks a file isn't asked for it again.
 pub(super) const ASK_AGAIN: Duration = Duration::from_secs(600);
 
@@ -1018,8 +1021,10 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     let mut out = Vec::new();
     // photos opened in the editor first (latest first), then the rest in order
     let opened = lib.opened.iter().filter(|k| lib.wanting.contains(*k));
+    // what is left of the turn, in thumbnails
+    let mut room = WANTS;
     for key in opened.chain(lib.wanting.iter().filter(|k| !lib.opened.contains(*k))) {
-        if out.len() >= WANTS {
+        if room == 0 {
             break;
         }
         if lib.missing.contains_key(&(peer.to_string(), key.clone())) {
@@ -1027,6 +1032,7 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
         }
         let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { continue };
         let Source::File { path } = &p.source else { continue };
+        let had = out.len();
         match lib.depth_from_peers(key) {
             // (a link-only photo's original comes from Immich, and its file here is the preview)
             Depth::Full if !path.is_empty() && !crate::remote::is_link_only(p) => {
@@ -1043,6 +1049,9 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
                 }
             }
             _ => {}
+        }
+        if let Some(w) = out.get(had..).and_then(<[Want]>::first) {
+            room = room.saturating_sub(if w.depth == Depth::Thumb { 1 } else { WANTS.div_ceil(BIG_WANTS) });
         }
     }
     out
