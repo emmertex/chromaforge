@@ -37,6 +37,8 @@ mod tests;
 mod tests_fp;
 #[cfg(test)]
 mod tests_log;
+#[cfg(test)]
+mod tests_own_values;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

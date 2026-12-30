@@ -169,6 +169,21 @@ fn holds(s: &Session) -> Value {
     json!({"albums": albums, "photos": photos, "shared": shared})
 }
 
+/// Takes the mark "another device has heard it" off the stamps from before a photo was shared: a device sets it itself
+/// once a batch of its own is confirmed, and nothing is sent for it.
+fn without_heard(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("t").and_then(Value::as_u64).is_some_and(|t| t <= 2) {
+                o.remove("c");
+            }
+            o.values_mut().for_each(without_heard);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_heard),
+        _ => {}
+    }
+}
+
 /// The stamps of everything `s` knows: they move when another device sends it a change.
 fn stamps(s: &Session) -> Value {
     let r = &s.device_sync.lib.as_ref().unwrap().replica;
@@ -176,7 +191,9 @@ fn stamps(s: &Session) -> Value {
     let members: BTreeMap<&String, BTreeMap<&String, Value>> =
         r.members.iter().map(|(c, m)| (c, m.iter().map(|(k, e)| (k, serde_json::to_value(&e.on).unwrap())).collect())).collect();
     let takes: BTreeMap<&String, Value> = r.collections.iter().map(|(id, e)| (id, serde_json::to_value(&e.c).unwrap())).collect();
-    json!({"photos": photos, "members": members, "collections": takes})
+    let mut all = json!({"photos": photos, "members": members, "collections": takes});
+    without_heard(&mut all);
+    all
 }
 
 /// What `sync.tick` does when nothing is arriving: looks, and saves.

@@ -91,6 +91,16 @@ fn every_kind_of_change_is_in_its_line() {
     d.save();
     d.r.take_held("b");
     d.save();
+    // (a value from before the photo was shared, now heard by the other device: marked without being sent again)
+    let mut c = d.r.collection("c").cloned().unwrap();
+    c.takes.insert("b".into(), crate::Lww::new(crate::model::Take::FullSync, crate::Stamp { t: 110, c: 0, d: 9 }));
+    assert!(d.r.merge_collection(&c, "b", 111));
+    photo(&mut d, "h5", 4, 111);
+    d.r.set_member("c", "h5", true, 112);
+    d.save();
+    let out = d.r.outgoing("b", 100);
+    assert_eq!(d.r.confirmed("b", &out), ["h5"]);
+    d.save();
     d.r.set_collection_deleted("c", true, 120).unwrap();
     d.r.camera_roll = Some("/roll".into());
     d.r.private_immich.insert("u".into());

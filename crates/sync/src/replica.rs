@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::clock::{Clock, Lww, Stamp};
+use crate::clock::{Clock, Lww, Stamp, device_tag};
 use crate::model::{Collection, CollectionKind, DeviceInfo, Grant, Group, Mode, Take, clean};
 use crate::pill::Depth;
 
@@ -72,6 +72,106 @@ fn coll_stamps(c: &Collection) -> Vec<Stamp> {
     let mut v = vec![c.meta.s, c.grant.s, c.deleted.s];
     v.extend(c.takes.values().map(|t| t.s));
     v
+}
+
+/// The `t` of a value a photo had when it was first entered: at its first meeting with another device's, or on its own.
+/// Both are before any time, so every edit beats them. Of such a stamp `c` only says whether another device has heard
+/// it: it has no part in which of two values is the later one.
+const MEETING: u64 = 1;
+const OWN_ENTRY: u64 = 2;
+
+/// Whether the value (`s`, fingerprint `d`) of a photo's field replaces (`than`, `than_d`). Every comparison of two
+/// field stamps is this one.
+fn later(s: Stamp, d: u64, than: Stamp, than_d: u64) -> bool {
+    let order = if s.t <= OWN_ENTRY && than.t <= OWN_ENTRY { (s.t, s.d).cmp(&(than.t, than.d)) } else { s.cmp(&than) };
+    order.then(d.cmp(&than_d)).is_gt()
+}
+
+/// A first word of the device tagged `device` that no other device has confirmed.
+fn first_word(s: Stamp, device: u32) -> bool {
+    (MEETING..=OWN_ENTRY).contains(&s.t) && s.c == 0 && s.d == device
+}
+
+/// What to do with another device's value of a field ([`Replica::merge_field`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Merge {
+    Keep,
+    /// write this, with the stamp it came with ([`Replica::accept_field`])
+    Take(Value),
+    /// write this: more than what came, and this device's own value from now ([`Replica::new_field`])
+    New(Value),
+}
+
+/// The parts of `meta` that are lists of entries. (`gps` and `gps_removed` are arrays too: one position each.)
+const LISTS: [&str; 3] = ["keywords", "supplemental_categories", "subject_code"];
+
+/// `over` (the later `meta`) with its empty parts filled from `under`, and the lists both have together. The position
+/// is one part, the one set and the one removed: `under`'s only where `over` says nothing of either, so a location
+/// `over` removed stays removed.
+fn join_meta(over: &Value, under: &Value) -> Value {
+    let mut out = over.as_object().cloned().unwrap_or_default();
+    let placed = ["gps", "gps_removed"].iter().any(|k| out.get(*k).is_some_and(|v| !is_empty(v)));
+    for (k, v) in under.as_object().into_iter().flatten() {
+        if placed && (k == "gps" || k == "gps_removed") {
+            continue;
+        }
+        match (out.get_mut(k), v) {
+            (Some(Value::Array(a)), Value::Array(b)) if LISTS.contains(&k.as_str()) => {
+                let had = a.len();
+                // (a set: another device says how long its list is)
+                let mut seen: BTreeSet<String> = a.iter().map(Value::to_string).collect();
+                a.extend(b.iter().filter(|x| seen.insert(x.to_string())).cloned());
+                // (lists put together have one order, whichever device did it)
+                if a.len() > had {
+                    a.sort_by_cached_key(Value::to_string);
+                }
+            }
+            (Some(Value::Object(a)), Value::Object(b)) => {
+                for (k, x) in b {
+                    if a.get(k).is_none_or(is_empty) {
+                        a.insert(k.clone(), x.clone());
+                    }
+                }
+            }
+            (Some(x), _) if !is_empty(x) => {}
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether two `meta` say the same, lists in any order.
+fn same(a: &Value, b: &Value) -> bool {
+    // (`gps_removed` is each catalogue's own note of what it cleared: it can't be taken over)
+    let part = |k: &str, x: &Value, y: &Value| match (x, y) {
+        (Value::Array(x), Value::Array(y)) if LISTS.contains(&k) => {
+            x.len() == y.len()
+                && (x == y || {
+                    let y: BTreeSet<String> = y.iter().map(Value::to_string).collect();
+                    x.iter().all(|v| y.contains(&v.to_string()))
+                })
+        }
+        _ => x == y,
+    };
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            let parts = |o: &serde_json::Map<String, Value>| o.keys().filter(|k| *k != "gps_removed").count();
+            parts(a) == parts(b) && a.iter().filter(|(k, _)| *k != "gps_removed").all(|(k, x)| b.get(k).is_some_and(|y| part(k, x, y)))
+        }
+        _ => a == b,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,7 +728,20 @@ impl Replica {
             return false;
         }
         self.touch_member(coll, key, Some(from));
+        if on.v {
+            self.answer(key, from);
+        }
         true
+    }
+
+    /// `from` has put `key` into a collection: what this device stamped on that photo before is sent to it too (it may
+    /// not have been one `from` was told of then).
+    fn answer(&mut self, key: &str, from: &str) {
+        let me = device_tag(&self.device);
+        let says = self.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.fields.values().any(|f| f.s.d == me));
+        if says {
+            self.cursors.entry(from.to_string()).or_default().resend.insert(Ref::Photo(key.to_string()));
+        }
     }
 
     fn touch_photo(&mut self, key: &str, via: Option<&str>) {
@@ -654,7 +767,11 @@ impl Replica {
         let mut stamps = Vec::with_capacity(changed.len());
         for (name, d, default) in changed {
             let first = self.photos.get(key).is_none_or(|e| !e.fields.contains_key(&name));
-            let s = if first && default { Stamp::ZERO } else { self.stamp(now_ms) };
+            let s = match (first, default) {
+                (true, true) => Stamp::ZERO,
+                (true, false) => self.early(OWN_ENTRY),
+                (false, _) => self.stamp(now_ms),
+            };
             stamps.push((name, FieldState { d, s }));
         }
         let e = self.photos.entry(key.to_string()).or_default();
@@ -671,24 +788,118 @@ impl Replica {
         wrote
     }
 
+    /// A photo held here meets another device's record of it for the first time: every value set here is entered
+    /// with the earliest stamp there is, so it counts before a default and after anything a device has stamped.
+    pub fn first_meeting(&mut self, key: &str, fields: &[(&str, u64, bool)], have: Depth) {
+        let first = self.early(MEETING);
+        let e = self.photos.entry(key.to_string()).or_default();
+        e.have = have;
+        e.ghost = None;
+        e.fields =
+            fields.iter().map(|(n, d, default)| (n.to_string(), FieldState { d: *d, s: if *default { Stamp::ZERO } else { first } })).collect();
+        self.touch_photo(key, None);
+    }
+
+    fn early(&self, t: u64) -> Stamp {
+        Stamp { t, c: 0, d: device_tag(&self.device) }
+    }
+
+    /// Whether `field` here is this device's own first word, which no other device has heard yet.
+    pub fn unheard(&self, key: &str, field: &str) -> bool {
+        self.photos.get(key).and_then(|e| e.fields.get(field)).is_some_and(|f| first_word(f.s, device_tag(&self.device)))
+    }
+
+    /// Whether this device's own first word of `field` is to be kept beside `incoming`, which replaces it: no other
+    /// device has heard it, or `incoming` is another first word (two values from before either heard of the other).
+    pub fn first_word_at_stake(&self, key: &str, field: &str, incoming: Stamp) -> bool {
+        let me = device_tag(&self.device);
+        let mine = self.photos.get(key).and_then(|e| e.fields.get(field));
+        mine.is_some_and(|f| first_word(Stamp { c: 0, ..f.s }, me) && (f.s.c == 0 || incoming.t <= OWN_ENTRY))
+    }
+
     pub fn incoming_wins(&self, key: &str, field: &str, incoming: &Lww<Value>) -> bool {
         match self.photos.get(key).and_then(|e| e.fields.get(field)) {
             None => true,
-            Some(mine) => match incoming.s.cmp(&mine.s) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => crate::digest(&incoming.v) > mine.d,
-            },
+            Some(mine) => later(incoming.s, crate::digest(&incoming.v), mine.s, mine.d),
         }
     }
 
-    pub fn accept_field(&mut self, key: &str, field: &str, d: u64, s: Stamp, from: &str, now_ms: u64) {
+    /// What `from`'s value of a field means for this device, which holds the photo with `mine`
+    /// (`docs/sync.md` ▸ A photo both devices had).
+    /// `own`: the copy here is this device's own, not one sync brought.
+    pub fn merge_field(&self, key: &str, field: &str, incoming: &Lww<Value>, mine: Option<&Value>, own: bool, from: &str) -> Merge {
+        let wins = self.incoming_wins(key, field, incoming);
+        let plain = || if wins { Merge::Take(incoming.v.clone()) } else { Merge::Keep };
+        let Some(mine) = mine else { return plain() };
+        let i_first = self.unheard(key, field);
+        let they_first = first_word(incoming.s, device_tag(from));
+        match field {
+            "meta" if i_first || they_first => {
+                let (over, under) = if wins { (&incoming.v, mine) } else { (mine, &incoming.v) };
+                let joined = join_meta(over, under);
+                if same(&joined, &incoming.v) {
+                    if wins {
+                        Merge::Take(incoming.v.clone())
+                    } else if same(mine, &incoming.v) {
+                        Merge::Keep
+                    } else if i_first && !self.has_third(from) {
+                        Merge::Take(incoming.v.clone())
+                    } else {
+                        // (a third device may hold mine, which is later than what came, even where its confirmation
+                        // is still on the way: taken with the older stamp, the two would stay different)
+                        Merge::New(joined)
+                    }
+                } else {
+                    Merge::New(joined)
+                }
+            }
+            "deleted" => {
+                let (there, here) = (incoming.v.as_bool() == Some(true), mine.as_bool() == Some(true));
+                // (a deletion from before the photo was shared never takes a live copy of a device's own)
+                let old = incoming.s.t <= OWN_ENTRY;
+                if (there && !here && (i_first || (old && own))) || (!there && here && they_first) {
+                    Merge::New(Value::Bool(false))
+                } else if there == here && i_first && incoming.s.t <= OWN_ENTRY {
+                    // (the same said by another first word: mine stays, for a deletion made before it was heard)
+                    Merge::Keep
+                } else {
+                    plain()
+                }
+            }
+            _ => plain(),
+        }
+    }
+
+    /// Whether the group has a device besides this one and `other`.
+    fn has_third(&self, other: &str) -> bool {
+        self.group.as_ref().is_some_and(|g| g.devices.iter().any(|(id, d)| *id != self.device && id != other && !d.v.left))
+    }
+
+    /// `field` is now a value of this device's own, later than `after` (what came), and every device is told.
+    pub fn new_field(&mut self, key: &str, field: &str, d: u64, after: Stamp, now_ms: u64) {
+        if !ok_id(key) || !ok_id(field) || !self.clock.observe_at(after, now_ms) {
+            return;
+        }
+        let s = self.stamp(now_ms);
+        let e = self.photos.entry(key.to_string()).or_default();
+        if e.fields.len() >= MAX_FIELDS && !e.fields.contains_key(field) {
+            return;
+        }
+        e.fields.insert(field.to_string(), FieldState { d, s });
+        self.touch_photo(key, None);
+    }
+
+    pub fn accept_field(&mut self, key: &str, field: &str, d: u64, mut s: Stamp, from: &str, now_ms: u64) {
         if !ok_id(key) || !ok_id(field) || !self.clock.observe_at(s, now_ms) {
             return;
         }
         let e = self.photos.entry(key.to_string()).or_default();
         if e.fields.len() >= MAX_FIELDS && !e.fields.contains_key(field) {
             return;
+        }
+        // (a first word of mine coming back stays heard: the sender's copy may be from before it was)
+        if let Some(old) = e.fields.get(field).filter(|old| s.t <= OWN_ENTRY && (old.s.t, old.s.d) == (s.t, s.d)) {
+            s.c = s.c.max(old.s.c);
         }
         e.fields.insert(field.to_string(), FieldState { d, s });
         self.touch_photo(key, Some(from));
@@ -748,7 +959,7 @@ impl Replica {
                 Some(n) => {
                     n.have = n.have.max(o.have);
                     for (name, f) in &o.fields {
-                        if n.fields.get(name).is_some_and(|m| f.s <= m.s) {
+                        if n.fields.get(name).is_some_and(|m| !later(f.s, f.d, m.s, m.d)) {
                             continue;
                         }
                         n.fields.insert(name.clone(), *f);
@@ -886,12 +1097,38 @@ impl Replica {
         out
     }
 
-    pub fn confirmed(&mut self, peer: &str, out: &Outgoing) {
+    /// `peer` has taken the batch `out`. Says which photos' first words are thereby heard.
+    pub fn confirmed(&mut self, peer: &str, out: &Outgoing) -> Vec<String> {
         let c = self.cursors.entry(peer.to_string()).or_default();
         c.acked = c.acked.max(out.upto);
         for r in &out.resent {
             c.resend.remove(r);
         }
+        self.heard(out)
+    }
+
+    fn heard(&mut self, out: &Outgoing) -> Vec<String> {
+        let me = device_tag(&self.device);
+        let resent: BTreeSet<&Ref> = out.resent.iter().collect();
+        let mut marked = Vec::new();
+        for r in &out.refs {
+            let Ref::Photo(key) = r else { continue };
+            let Some(e) = self.photos.get_mut(key) else { continue };
+            // (changed since the batch was made, and not sent again: what is there now may not have been sent)
+            if e.seq > out.upto && !resent.contains(r) {
+                continue;
+            }
+            let mut any = false;
+            for f in e.fields.values_mut().filter(|f| first_word(f.s, me)) {
+                f.s.c = 1;
+                any = true;
+            }
+            if any {
+                self.changed.insert(r.clone());
+                marked.push(key.clone());
+            }
+        }
+        marked
     }
 
     pub fn has_outgoing(&self, peer: &str) -> bool {

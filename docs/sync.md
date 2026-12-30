@@ -23,7 +23,52 @@ Peer-to-peer LAN sync of catalogs or selected collections without a central serv
   - Grants: `none` (unshared), `preview` (previews + edits, no adds), `serve` (originals + edits, no adds), `sync` (bidirectional adds + originals).
   - Takes (clamped by grant): `none`, `thumbnails` (small previews, edits return; `preview` grant allows it, Immich albums don't offer it), `previews` (edits return), `fullQuality` (originals + edits return), `fullSync` (bidirectional adds).
 - **Undecided collections**: collections created in Catalogue mode stay *undecided* until answered via `sync.allow` or `sync.skip`.
-- **Per-photo merge**: develop settings, rating, flag, label, and metadata merge field-by-field via hybrid logical clock (HLC, latest wins).
+- **Per-photo merge**: develop settings, rating, flag, label, and metadata merge field-by-field via hybrid logical clock (HLC, latest wins). What a photo had before it was first shared counts as older than any edit: see *A photo both devices had*.
+
+## A photo both devices had
+
+What was on a photo before it was first shared counts as old, on every device. A field's **first word** is its value
+when the photo first enters a device's replica: stamped `t = 2` on its own, `t = 1` at a **first meeting** (a photo held
+here without an entry that another device brings, into whosever collection), and stamp zero when it is the default.
+Every edit beats a first word. A first word's `c` says whether another device has heard it (`Replica::confirmed`); it
+plays no part in which of two values is the later one.
+
+- Two first words: the later `t` wins, then the higher device id. So where both set something at a first meeting, the
+  device that brings the photo wins; where both had entered it on their own before hearing of each other, the device
+  ids decide, the same on both.
+- `meta` (title, caption, keywords, location, creator, copyright) is one field, joined part by part when one side of it
+  is a first word nobody has heard: empty parts are filled, lists (keywords, supplemental categories, subject codes) are
+  put together. The location is one part, taken whole, and between two devices a location removed stays removed. A value
+  that is more than what came is stamped as an edit and sent back.
+- A photo of a device's own that isn't deleted has the first word "not deleted", so a deletion made before the other
+  device heard of its copy takes nothing from it: the photo is listed again where it was deleted. Deleted again, it goes
+  from both. A deletion that is itself a first word never deletes a live copy of a device's own, heard or not, however
+  its entry is stamped. A copy sync brought (under `<library>/Synced/`) has no such word, so deletions reach it.
+- An edit that replaces a first word of this device's own is kept as a version when nobody had heard it, or when what
+  replaces it is a first word too.
+- `rating`, `flag` and `label` are never joined: the later stamp wins.
+
+After that the latest change wins, as everywhere. What this doesn't cover:
+
+- An edit of `meta` made before a device has heard the other's, where the other's is no longer a first word nobody has
+  heard, replaces that `meta` whole, as any two edits made apart do: a caption the other had before sharing can go.
+- A device that joins its own `meta` with a first word stamps the result as an edit, which replaces an edit the sender
+  made in between.
+- A confirmation lost on the way can bring a removed keyword, caption or deletion back once.
+- With three devices, a first word that one of them has heard isn't joined at another that has an edit of its own. Where
+  two of them each join their own `meta` with the sharer's before hearing of each other, the later join wins and the
+  other's parts go.
+- A first word is marked heard once the other side has taken the batch, even where it couldn't write the value.
+- A value one device passes on for another, on any release, is no longer a first word at the next: only the device that
+  made it says so.
+- With three devices, a location, caption or keyword removed by an edit comes back when a third brings the photo with its
+  own first word and meets it at a device that has no note of the removal.
+- A location removed before sharing counts as a value that was set: where the remover's word wins, the other's position
+  goes.
+- A replica lost and started again enters its photos anew: what it holds counts as first words again.
+- A deletion made before sharing on a device that already had the photo in its replica is an edit with its own time: it
+  reaches a copy that an earlier release entered, and a newer one whose "not deleted" a third device has already heard.
+- A device on an earlier release stamps what it holds as new when it enters a photo, and doesn't join.
 
 ## Photo identity
 
