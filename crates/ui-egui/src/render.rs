@@ -2086,6 +2086,13 @@ impl Renderer {
         self.pending.len()
     }
 
+    /// Is a render other than work done ahead ([`Slot::Prefetch`]) queued or running: something that
+    /// can still change what is on screen? For [`crate::headless::Headless::settle_drawn`].
+    #[cfg(test)]
+    pub(crate) fn drawing_pending(&self) -> bool {
+        self.pending.keys().any(|s| !matches!(s, Slot::Prefetch(_)))
+    }
+
     /// Why the last render for `slot` failed (until a render with another key succeeds).
     pub fn failure(&self, slot: Slot) -> Option<&str> {
         self.failed.get(&slot).map(|f| f.1.as_str())

@@ -1046,6 +1046,18 @@ fn find_template(name: &str) -> Option<Template> {
     builtin_templates().into_iter().find(|t| t.name.eq_ignore_ascii_case(name))
 }
 
+/// The Print module's built-in template of this name: the one set of print templates, for scripts as for the module.
+fn print_template(name: &str) -> Option<lcc_print::PrintSettings> {
+    lcc_print::job::builtin_templates().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s)
+}
+
+/// Every built-in template: the print ones laid out with no photo, then the other kinds'.
+fn all_templates() -> Vec<Template> {
+    let print = lcc_print::job::builtin_templates();
+    let print = print.into_iter().filter_map(|(name, s)| Some(Template { name, builtin: true, document: s.build(&[]).ok()? }));
+    print.chain(builtin_templates()).collect()
+}
+
 /// The document a call describes: `document` (layout JSON object), or `template` (a built-in's
 /// name) filled with the call's photos (`ids`, else the selection).
 fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) -> Result<Document> {
@@ -1054,22 +1066,43 @@ fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) ->
         Document::from_json(&text).map_err(|e| bad(c, e.to_string()))?
     } else {
         let name = p.get("template").and_then(Value::as_str).ok_or_else(|| bad(c, "give a `template` name or a `document`"))?;
-        let t = find_template(name).ok_or_else(|| bad(c, format!("no template named {name:?} (see layout.templates)")))?;
-        let ids: Vec<String> = s.targets(p)?.into_iter().map(|id| id.0.to_string()).collect();
         let repeat = flag_param(c, p, "repeatOne")?;
-        t.instantiate(&ids, repeat).map_err(|e| bad(c, e.to_string()))?
+        if let Some(mut settings) = print_template(name) {
+            settings.image.repeat_one |= repeat;
+            let settings = serde_json::to_value(&settings).map_err(|e| bad(c, e.to_string()))?;
+            print_document(c, &settings, &s.targets(p)?)?
+        } else {
+            let t = find_template(name).ok_or_else(|| bad(c, format!("no template named {name:?} (see layout.templates)")))?;
+            let ids: Vec<String> = s.targets(p)?.into_iter().map(|id| id.0.to_string()).collect();
+            t.instantiate(&ids, repeat).map_err(|e| bad(c, e.to_string()))?
+        }
     };
     if let Some(k) = kind
         && doc.kind != k
     {
         return Err(bad(c, format!("this is a {} layout, not a {}", kind_name(doc.kind), kind_name(k))));
     }
+    // a saved print's document is its settings: its pages are built from them and the photos asked for
+    if doc.kind == CreationKind::Print
+        && doc.pages.is_empty()
+        && let Some(settings) = &doc.settings
+    {
+        if p.get("ids").is_some_and(|v| !v.is_null()) {
+            return print_document(c, settings, &s.targets(p)?);
+        }
+        // never the selection in their place: only a Custom Package with every cell filled needs none
+        let built = print_document(c, settings, &[])?;
+        if built.pages.iter().flat_map(|page| page.photo_cells()).any(|cell| cell.photo.is_none()) {
+            return Err(bad(c, "this saved print's document names no photos: give `ids` (`creation.get` returns them as `photos`)"));
+        }
+        return Ok(built);
+    }
     Ok(doc)
 }
 
 fn templates(_: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_param("layout.templates", p)?;
-    let list: Vec<Value> = builtin_templates()
+    let list: Vec<Value> = all_templates()
         .into_iter()
         .filter(|t| kind.is_none_or(|k| t.document.kind == k))
         .map(|t| {
@@ -1263,7 +1296,10 @@ fn creation_kind(c: &str, p: &Value) -> Result<CreationKind> {
         return Ok(k);
     }
     let of_document = || p.get("document")?.get("kind")?.as_str().and_then(kind_of);
-    let of_template = || p.get("template")?.as_str().and_then(find_template).map(|t| t.document.kind);
+    let of_template = || {
+        let name = p.get("template")?.as_str()?;
+        print_template(name).map(|_| CreationKind::Print).or_else(|| find_template(name).map(|t| t.document.kind))
+    };
     of_document().or_else(of_template).ok_or_else(|| bad(c, "missing kind (print, book, slideshow or web)"))
 }
 
@@ -1285,16 +1321,67 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         let id = save_settings(s, kind, name, settings, photos)?;
         return Ok(with_missing(json!({"id": id.0, "kind": kind_name(kind), "pages": 0}), missing));
     }
-    let doc = document_from(s, c, p, Some(kind))?;
+    let (mut doc, missing) = match p.get("settings") {
+        // a saved print from the module's settings, as `creation.save` of a slideshow is from its own
+        Some(settings) if kind == CreationKind::Print && p.get("document").is_none() && p.get("template").is_none() => {
+            let (ids, missing) = in_library(s, s.targets(p)?);
+            (print_document(c, settings, &ids)?, missing)
+        }
+        _ => {
+            refuse_both_copies(c, p, kind)?;
+            (document_from(s, c, p, Some(kind))?, 0)
+        }
+    };
     if settings_kind(kind) && doc.settings.is_none() {
         return Err(bad(c, format!("the document has no settings: a {} is its settings", kind_name(kind))));
     }
     let photos = placed_photos(s, c, &doc)?;
+    let pages = doc.pages.len();
+    keep_one_copy(&mut doc);
     let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
     let id = s.catalog.alloc_album_id();
     let album = Album { photos, creation: Some(Creation { kind: kind_name(kind).into(), document }), ..Album::new(id, name) };
     s.commit(&format!("Save {}", kind.label()), Op::AddAlbum { album })?;
-    Ok(json!({"id": id.0, "kind": kind_name(kind), "pages": doc.pages.len()}))
+    Ok(with_missing(json!({"id": id.0, "kind": kind_name(kind), "pages": pages}), missing))
+}
+
+/// The pages the Print module's `settings` make of `ids`, with those settings.
+fn print_document(c: &str, settings: &Value, ids: &[PhotoId]) -> Result<Document> {
+    let parsed = lcc_print::PrintSettings::from_json(&settings.to_string()).map_err(|e| bad(c, e.to_string()))?;
+    // (read leniently from a file, but a caller's misspelling must not become a default that replaces a layout)
+    if let Some(key) = parsed.dropped_key(settings) {
+        return Err(bad(c, format!("there is no print setting {key}")));
+    }
+    let ids: Vec<String> = ids.iter().map(|id| id.0.to_string()).collect();
+    let mut doc = parsed.build(&ids).map_err(|e| bad(c, e.to_string()))?;
+    doc.settings = Some(serde_json::to_value(&parsed).map_err(|e| bad(c, e.to_string()))?);
+    Ok(doc)
+}
+
+/// A saved print made from settings is those settings: its pages are built from them, never stored beside them
+/// (two copies drift apart, and only the settings are ever opened). A print without settings is its pages.
+fn keep_one_copy(doc: &mut Document) {
+    if doc.kind == CreationKind::Print && doc.settings.is_some() {
+        doc.pages.clear();
+    }
+}
+
+/// A print's layout JSON as it is stored ([`keep_one_copy`]), for the importers that write creations themselves.
+pub(crate) fn stored_print(document: &str) -> std::result::Result<String, String> {
+    let mut doc = Document::from_json(document).map_err(|e| e.to_string())?;
+    keep_one_copy(&mut doc);
+    doc.to_json().map_err(|e| e.to_string())
+}
+
+/// Refuses a print `document` that brings both copies, so that an edit to the pages is never silently lost.
+fn refuse_both_copies(c: &str, p: &Value, kind: CreationKind) -> Result<()> {
+    let both = p
+        .get("document")
+        .is_some_and(|d| d.get("settings").is_some_and(|v| !v.is_null()) && d.get("pages").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+    if kind == CreationKind::Print && both {
+        return Err(bad(c, "a saved print with `settings` is built from them: leave `pages` out, or leave `settings` out to save a layout"));
+    }
+    Ok(())
 }
 
 /// The library's photos that `doc` places, once each in placement order: what a saved creation's collection holds.
@@ -1326,7 +1413,14 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     let id = album_id(c, p)?;
     let a = s.catalog.album(id).ok_or_else(|| bad(c, "no such collection"))?;
     let cr = a.creation.as_ref().ok_or_else(|| bad(c, "not a saved creation"))?;
-    let doc: Value = serde_json::from_str(&cr.document).map_err(|e| bad(c, format!("the stored layout is damaged: {e}")))?;
+    let mut doc: Value = serde_json::from_str(&cr.document).map_err(|e| bad(c, format!("the stored layout is damaged: {e}")))?;
+    // (a print saved by an earlier version holds its pages too: its settings are the print)
+    if cr.kind == kind_name(CreationKind::Print)
+        && doc.get("settings").is_some_and(|v| !v.is_null())
+        && let Some(o) = doc.as_object_mut()
+    {
+        o.insert("pages".into(), json!([]));
+    }
     // in the collection's Custom Order (the order photos were added until one is set)
     let photos: Vec<u64> = s.catalog.album_photo_order(id).iter().map(|p| p.0).collect();
     Ok(json!({"id": id.0, "name": a.name, "kind": cr.kind, "document": doc, "photos": photos}))
@@ -1345,6 +1439,34 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         let (photos, missing) = ids_param(s, c, p)?;
         update_settings(s, id, kind, settings, photos)?;
         return Ok(with_missing(json!({"id": id.0, "pages": 0}), missing));
+    }
+    if kind == CreationKind::Print {
+        refuse_both_copies(c, p, kind)?;
+        let settings = match p.get("document") {
+            Some(d) => {
+                let doc = Document::from_json(&d.to_string()).map_err(|e| bad(c, e.to_string()))?;
+                if doc.kind != kind {
+                    return Err(bad(c, "the document's kind differs from the creation's"));
+                }
+                doc.settings
+            }
+            None => p.get("settings").filter(|v| !v.is_null()).cloned(),
+        };
+        if let Some(settings) = settings {
+            // they replace the stored ones, so a part of them would put the rest back to the defaults
+            if settings.get("layout").is_none() || settings.get("page").is_none() {
+                return Err(bad(c, "give the whole `settings`, as `creation.get` returns them"));
+            }
+            return update_print(s, c, id, &settings, p);
+        }
+        let has_settings = s
+            .catalog
+            .album(id)
+            .and_then(|a| a.creation.as_ref())
+            .is_some_and(|cr| serde_json::from_str::<Value>(&cr.document).is_ok_and(|d| d.get("settings").is_some_and(|v| !v.is_null())));
+        if has_settings {
+            return Err(bad(c, "this saved print is built from its settings: give `settings` (its pages can't be edited)"));
+        }
     }
     let d = p.get("document").ok_or_else(|| bad(c, "missing document"))?;
     let doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
@@ -1368,6 +1490,27 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         vec![Op::SetAlbumCreation { id, creation: Some(Creation { kind: kind_name(kind).into(), document }) }, Op::SetAlbumPhotos { id, photos }];
     s.commit(&format!("Edit {}", kind.label()), Op::Batch { ops })?;
     Ok(json!({"id": id.0, "pages": doc.pages.len()}))
+}
+
+/// Replaces a saved print's settings. Its photos become those the new pages place: of `ids`, else of its own.
+fn update_print(s: &mut Session, c: &str, id: AlbumId, settings: &Value, p: &Value) -> Result<Value> {
+    let (given, missing) = ids_param(s, c, p)?;
+    let held = s.catalog.album_photo_order(id);
+    let asked = given.is_some();
+    let mut doc = print_document(c, settings, &given.unwrap_or_else(|| held.clone()))?;
+    let photos = placed_photos(s, c, &doc)?;
+    let pages = doc.pages.len();
+    keep_one_copy(&mut doc);
+    let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
+    let kind = kind_name(CreationKind::Print).into();
+    let mut ops = vec![Op::SetAlbumCreation { id, creation: Some(Creation { kind, document }) }];
+    // (the same photos keep the order they are in)
+    let same = |a: &[PhotoId], b: &[PhotoId]| a.iter().collect::<std::collections::HashSet<_>>() == b.iter().collect();
+    if asked || !same(&photos, &held) {
+        ops.push(Op::SetAlbumPhotos { id, photos });
+    }
+    s.commit(&format!("Edit {}", CreationKind::Print.label()), Op::Batch { ops })?;
+    Ok(with_missing(json!({"id": id.0, "pages": pages}), missing))
 }
 
 /// Kinds whose creations store module settings rather than a page layout.
@@ -1766,7 +1909,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
         cmd!(query "print.render", "Render Print Pages", [], None,
-            "{path (.jpg, .png or .pdf; no extension is JPEG, any other extension is refused; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
+            "{path (.jpg, .png or .pdf; no extension is JPEG, any other extension is refused; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON; a saved print's, which holds settings only, needs ids), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), spill? (print.render to PDF: keep the renders on disk, where a `resourceLimit` offered it), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
             always, |s, p| render_cmd(s, p, "print.render", CreationKind::Print)),
         cmd!(query "book.render", "Render Book Pages", [], None,
             "as print.render, for book layouts: a saved book's pages as its export places them, without photo captions, page text and page numbers (the reply's warnings say so; book.export draws them)",
@@ -1776,7 +1919,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Creation",
             [],
             None,
-            "{kind? (print|book|slideshow|web; else the template's or document's), name, template + ids? or document; slideshow/web: settings + ids? (else the selection)} → {id, kind, pages, missingPhotos?}: a collection holding the photos and the layout or settings",
+            "{kind? (print|book|slideshow|web; else the template's or document's), name, template + ids? or document; slideshow/web/print: settings + ids? (else the selection)} → {id, kind, pages, missingPhotos?}: a collection holding the photos and the layout or settings; a print with settings keeps those alone (no `pages` beside them)",
             always,
             save
         ),
@@ -1787,7 +1930,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Creation",
             [],
             None,
-            "{id, document | settings (slideshow/web), ids?} → {id, pages, missingPhotos?}: replaces the layout (the photos follow it) or the settings (the photos change only with ids)",
+            "{id, document | settings (slideshow/web/print), ids?} → {id, pages, missingPhotos?}: replaces the layout (the photos follow it) or the settings (slideshow/web: the photos change only with ids; print: they are the ones its pages place, of ids, else of its own)",
             always,
             update
         ),
@@ -1954,7 +2097,7 @@ mod tests {
     fn renders_stop_between_batches_once_stopped() {
         let mut s = Session::with_demo();
         let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
-        let doc = document_from(&s, "print.render", &json!({"template": "2×2 Cells, A4", "ids": ids}), Some(CreationKind::Print)).unwrap();
+        let doc = document_from(&s, "print.render", &json!({"template": "2×2 Cells", "ids": ids}), Some(CreationKind::Print)).unwrap();
         let prepare = |s: &mut Session| prepare_jobs(s, &doc, 30.0, JobOutput::Pdf, &roomy(), "test").unwrap();
         let prepared = prepare(&mut s);
         assert!(!prepared.is_empty());
@@ -1964,6 +2107,110 @@ mod tests {
         assert_eq!(run_jobs_until(prepared, &|| false).unwrap().images.len(), n, "not stopped: every photo");
     }
 
+    /// A saved print made from settings holds those settings alone: its pages are built from them, so there is
+    /// no second copy to drift. A print without settings is its pages, as before.
+    #[test]
+    fn a_saved_print_keeps_one_copy_of_its_layout() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible().iter().take(3).map(|p| p.0).collect();
+        let stored = |s: &Session, id: u64| -> Value {
+            serde_json::from_str(&s.catalog.album(AlbumId(id)).unwrap().creation.as_ref().unwrap().document).unwrap()
+        };
+        let held = |s: &Session, id: u64| -> Vec<u64> { s.catalog.album_photo_order(AlbumId(id)).iter().map(|p| p.0).collect() };
+        let settings = serde_json::to_value(lcc_print::PrintSettings::default()).unwrap();
+
+        let r = s.execute("creation.save", &json!({"kind": "print", "name": "One", "settings": settings, "ids": ids})).unwrap();
+        let id = r["id"].as_u64().unwrap();
+        assert!(r["pages"].as_u64().unwrap() >= 1, "{r}");
+        assert_eq!(stored(&s, id)["pages"].as_array().map(Vec::len).unwrap_or(0), 0);
+        assert_eq!(held(&s, id), ids);
+
+        // a script's round trip: what `creation.get` gives can be edited and given back
+        let mut doc = s.execute("creation.get", &json!({"id": id})).unwrap()["document"].clone();
+        doc["settings"]["job"]["dpi"] = json!(200.0);
+        s.execute("creation.update", &json!({"id": id, "document": doc, "ids": ids[..2]})).unwrap();
+        assert_eq!(stored(&s, id)["settings"]["job"]["dpi"], 200.0);
+        assert_eq!(held(&s, id), ids[..2]);
+        s.execute("creation.update", &json!({"id": id, "settings": settings})).unwrap();
+        assert_eq!(held(&s, id), ids[..2], "settings alone keep the photos");
+
+        // pages beside settings, or in place of them, are refused rather than dropped
+        let layout = lcc_layout::builtin_templates().remove(0).instantiate(&[ids[0].to_string()], false).unwrap();
+        let mut both = serde_json::to_value(&layout).unwrap();
+        both["settings"] = settings.clone();
+        let pages_only = serde_json::to_value(&layout).unwrap();
+        for (command, p) in [
+            ("creation.save", json!({"kind": "print", "name": "Both", "document": both})),
+            ("creation.update", json!({"id": id, "document": both})),
+            ("creation.update", json!({"id": id, "document": pages_only})),
+        ] {
+            let before = stored(&s, id);
+            assert!(s.execute(command, &p).is_err(), "{command} {p}");
+            assert_eq!(stored(&s, id), before);
+        }
+
+        // an earlier version's print holds both: it reads as its settings, and saving it drops the pages
+        let mut old = pages_only.clone();
+        old["settings"] = settings.clone();
+        let creation = Some(Creation { kind: "print".into(), document: old.to_string() });
+        s.commit("test", Op::SetAlbumCreation { id: AlbumId(id), creation }).unwrap();
+        assert_eq!(s.execute("creation.get", &json!({"id": id})).unwrap()["document"]["pages"], json!([]));
+        assert!(!stored(&s, id)["pages"].as_array().unwrap().is_empty(), "reading writes nothing");
+        s.execute("creation.update", &json!({"id": id, "settings": settings})).unwrap();
+        assert_eq!(stored(&s, id)["pages"].as_array().map(Vec::len).unwrap_or(0), 0);
+
+        // the document renders, its pages built from its settings and the photos given
+        let doc = s.execute("creation.get", &json!({"id": id})).unwrap()["document"].clone();
+        let dir = std::env::temp_dir().join(format!("app-one-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("saved.jpg");
+        // without `ids` it names no photos, and the selection is never used in their place
+        let e = s.execute("print.render", &json!({"document": doc, "path": out.to_string_lossy(), "dpi": 36})).unwrap_err().to_string();
+        assert!(e.contains("give `ids`") && !out.exists(), "{e}");
+        assert!(s.execute("creation.save", &json!({"kind": "print", "name": "Copy", "document": doc})).is_err());
+        s.execute("creation.save", &json!({"kind": "print", "name": "Copy", "document": doc, "ids": ids})).unwrap();
+
+        // settings that would reset the rest, or that belong to something else, change nothing
+        let slideshow = json!({"kind": "slideshow", "page": {"size": {"w": 960, "h": 540}}, "settings": settings});
+        let mut misspelt = settings.clone();
+        misspelt["jobb"] = json!({"dpi": 90});
+        let before = stored(&s, id);
+        for (p, said) in [
+            (json!({"id": id, "settings": {"job": {"dpi": 90}}}), "whole"),
+            (json!({"id": id, "settings": {}}), "whole"),
+            (json!({"id": id, "settings": misspelt}), "jobb"),
+            (json!({"id": id, "document": slideshow}), "kind"),
+        ] {
+            let e = s.execute("creation.update", &p).unwrap_err().to_string();
+            assert!(e.contains(said), "{p}: {e}");
+            assert_eq!(stored(&s, id), before, "{p}");
+        }
+
+        let r = s.execute("print.render", &json!({"document": doc, "ids": ids[..1], "path": out.to_string_lossy(), "dpi": 36})).unwrap();
+        assert_eq!(r["pages"].as_array().map(Vec::len), Some(1), "{r}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Scripts and the Print module have one set of print templates: each of the module's is listed and lays out
+    /// for a script as it does in the module, and the retired set's names are refused.
+    #[test]
+    fn scripts_use_the_print_modules_templates() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible().iter().take(3).map(|p| p.0).collect();
+        let listed = s.execute("layout.templates", &json!({"kind": "print"})).unwrap();
+        let names: Vec<&str> = listed["templates"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let module: Vec<String> = lcc_print::job::builtin_templates().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, module);
+        for (name, settings) in lcc_print::job::builtin_templates() {
+            let doc = document_from(&s, "print.render", &json!({"template": name, "ids": ids}), Some(CreationKind::Print)).unwrap();
+            let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+            assert_eq!(doc.pages, settings.build(&ids).unwrap().pages, "{name}");
+        }
+        for gone in ["1 Large, Letter", "2×2 Cells, A4"] {
+            assert!(document_from(&s, "print.render", &json!({"template": gone, "ids": ids}), Some(CreationKind::Print)).is_err(), "{gone}");
+        }
+    }
+
     #[test]
     fn print_renders_demo_photos_and_saves_a_creation() {
         let mut s = Session::with_demo();
@@ -1971,7 +2218,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("layout-render-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sheet.png");
-        let out = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": path.to_string_lossy(), "dpi": 30})).unwrap();
+        let out = s.execute("print.render", &json!({"template": "2×2 Cells", "ids": ids, "path": path.to_string_lossy(), "dpi": 30})).unwrap();
         assert_eq!(out["pages"].as_array().unwrap().len(), 1, "{out}");
         assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
         assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
@@ -1984,15 +2231,14 @@ mod tests {
             .unwrap();
         assert_eq!(out["pages"][0]["pages"], 1, "{out}");
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
-        let t = find_template("2×2 Cells, A4").unwrap();
-        let doc = t.instantiate(&ids.iter().map(u64::to_string).collect::<Vec<_>>(), false).unwrap();
+        let doc = print_template("2×2 Cells").unwrap().build(&ids.iter().map(u64::to_string).collect::<Vec<_>>()).unwrap();
         let img = &render_document(&mut s, &doc, &RenderOptions { dpi: 30.0, ..RenderOptions::default() }, &roomy()).unwrap().0[0].image;
         // a photo landed in the first cell: not the empty-slot grey, not paper white
         let px = img.get(img.width / 4, img.height / 4);
         assert_ne!(px, [255, 255, 255, 255]);
         assert_ne!(px, [200, 200, 200, 255]);
         // wrong kind, unknown template and missing photos are errors
-        assert!(s.execute("book.render", &json!({"template": "2×2 Cells, A4", "path": path.to_string_lossy()})).is_err());
+        assert!(s.execute("book.render", &json!({"template": "2×2 Cells", "path": path.to_string_lossy()})).is_err());
         assert!(s.execute("print.render", &json!({"template": "nope", "path": path.to_string_lossy()})).is_err());
 
         let saved = s.execute("creation.save", &json!({"kind": "print", "name": "Sheet", "template": "4×5 Contact Sheet", "ids": ids})).unwrap();
@@ -2001,9 +2247,7 @@ mod tests {
         assert_eq!(a.photos.len(), 4);
         assert_eq!(a.creation.as_ref().unwrap().kind, "print");
         let got = s.execute("creation.get", &json!({"id": id})).unwrap();
-        let mut doc = got["document"].clone();
-        doc["pages"][0]["cells"] = json!([]);
-        s.execute("creation.update", &json!({"id": id, "document": doc})).unwrap();
+        s.execute("creation.update", &json!({"id": id, "settings": got["document"]["settings"], "ids": []})).unwrap();
         assert!(s.catalog.album(AlbumId(id)).unwrap().photos.is_empty());
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.catalog.album(AlbumId(id)).unwrap().photos.len(), 4);
@@ -2210,7 +2454,7 @@ mod tests {
 
     /// A two-cell print layout placing `photos` (ids as text, in order) on one page.
     fn two_photo_layout(photos: [&str; 2]) -> Value {
-        let mut doc = find_template("2×2 Cells, A4").unwrap().instantiate(&["1".to_string(), "2".to_string()], false).unwrap();
+        let mut doc = print_template("2×2 Cells").unwrap().build(&["1".to_string(), "2".to_string()]).unwrap();
         let cells = doc.pages[0].cells.iter_mut().filter_map(|c| c.as_photo_mut());
         for (c, id) in cells.zip(photos) {
             c.photo = Some(id.to_string());
@@ -2794,8 +3038,8 @@ mod tests {
         let gone = vec![u64::MAX; 201];
         for (command, name, params) in [
             ("export.contactSheet", "c.pdf", json!({"ids": gone, "columns": 1, "rows": 1})),
-            ("print.render", "p.pdf", json!({"ids": gone, "template": "1 Large, Letter"})),
-            ("print.render", "p.jpg", json!({"ids": gone, "template": "1 Large, Letter"})),
+            ("print.render", "p.pdf", json!({"ids": gone, "template": "1 Large with Stroke"})),
+            ("print.render", "p.jpg", json!({"ids": gone, "template": "1 Large with Stroke"})),
         ] {
             let mut p = params.clone();
             p["path"] = json!(dir.join(name).to_string_lossy());
@@ -2804,7 +3048,7 @@ mod tests {
         }
         let id = s.catalog.photos().next().unwrap().id.0;
         for name in ["p.pdf", "p.jpg"] {
-            let p = json!({"ids": [id], "template": "1 Large, Letter", "dpi": 40, "path": dir.join(name).to_string_lossy(), "spill": "yes"});
+            let p = json!({"ids": [id], "template": "1 Large with Stroke", "dpi": 40, "path": dir.join(name).to_string_lossy(), "spill": "yes"});
             let e = s.execute("print.render", &p).unwrap_err();
             assert!(e.to_string().contains("`spill`"), "{name}: {e}");
         }
@@ -2820,7 +3064,7 @@ mod tests {
         let ids: Vec<_> = s.catalog.photos().take(24).map(|p| p.id.0).collect();
         for (command, name, params) in [
             ("export.contactSheet", "c.pdf", json!({"ids": ids, "columns": 2, "rows": 2})),
-            ("print.render", "p.pdf", json!({"ids": ids, "template": "1 Large, Letter", "dpi": 40})),
+            ("print.render", "p.pdf", json!({"ids": ids, "template": "1 Large with Stroke", "dpi": 40})),
         ] {
             let path = dir.join(name);
             let mut p = params.clone();
@@ -2863,7 +3107,7 @@ mod tests {
         let id = s.catalog.photos().next().unwrap().id.0;
         for (command, name, params) in [
             ("export.contactSheet", "c.pdf", json!({"ids": vec![id; 201], "columns": 1, "rows": 1, "captions": false})),
-            ("print.render", "p.pdf", json!({"template": "1 Large, Letter", "ids": vec![id; 201], "dpi": 40})),
+            ("print.render", "p.pdf", json!({"template": "1 Large with Stroke", "ids": vec![id; 201], "dpi": 40})),
         ] {
             let path = dir.join(name);
             let mut p = params.clone();
@@ -2908,8 +3152,8 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lc-render-budget");
         let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
         let cases = [
-            ("print.render", "a.pdf", json!({"template": "2×2 Cells, A4", "ids": ids})),
-            ("print.render", "a.jpg", json!({"template": "2×2 Cells, A4", "ids": ids})),
+            ("print.render", "a.pdf", json!({"template": "2×2 Cells", "ids": ids})),
+            ("print.render", "a.jpg", json!({"template": "2×2 Cells", "ids": ids})),
             ("export.contactSheet", "c.pdf", json!({"ids": ids})),
         ];
         for (command, name, mut params) in cases {
@@ -2921,7 +3165,7 @@ mod tests {
         }
         s.job_memory_override = None;
         let path = dir.join("ok.jpg");
-        let r = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "dpi": 30, "path": path.to_string_lossy()}));
+        let r = s.execute("print.render", &json!({"template": "2×2 Cells", "ids": ids, "dpi": 30, "path": path.to_string_lossy()}));
         assert_eq!(r.unwrap()["warnings"], json!([]));
     }
 
@@ -3173,7 +3417,7 @@ mod tests {
         let mut s = Session::with_demo();
         let dir = lcc_testkit::TempDir::new("lcc-render-dpi");
         let path = dir.join("page.png");
-        let mut call = |dpi: Value| s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path.to_string_lossy(), "dpi": dpi}));
+        let mut call = |dpi: Value| s.execute("print.render", &json!({"template": "2×2 Cells", "path": path.to_string_lossy(), "dpi": dpi}));
         for bad in [json!("high"), json!(true), json!([150]), json!({})] {
             let e = call(bad.clone()).unwrap_err().to_string();
             assert!(e.contains("dpi must be a number"), "{bad}: {e}");
@@ -3258,7 +3502,7 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let path = dir.join("sheet.png");
         let call = |s: &mut Session, p: &std::path::Path| {
-            s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": p.to_string_lossy(), "dpi": 30}))
+            s.execute("print.render", &json!({"template": "2×2 Cells", "ids": ids, "path": p.to_string_lossy(), "dpi": 30}))
         };
         let e = call(&mut s, &path).unwrap_err().to_string();
         assert!(e.contains("original"), "{e}");
@@ -3272,7 +3516,7 @@ mod tests {
         let photo =
             Photo::new(PhotoId(99_002), Source::File { path: pdf.to_string_lossy().to_string() }, "sheet-002.pdf", "PDF", 10, 10, "2026-01-01");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-        let e = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": pdf.to_string_lossy(), "dpi": 36})).unwrap_err();
+        let e = s.execute("print.render", &json!({"template": "2×2 Cells", "ids": ids, "path": pdf.to_string_lossy(), "dpi": 36})).unwrap_err();
         assert!(e.to_string().contains("original"), "{e}");
         assert!(!pdf.exists());
     }
@@ -3394,7 +3638,7 @@ mod tests {
         let e = s.execute("creation.save", &json!({"name": "x", "ids": ids})).unwrap_err().to_string();
         assert!(e.contains("missing kind"), "{e}");
         let templated = s.execute("creation.save", &json!({"name": "From template", "template": "Triptych", "ids": ids})).unwrap();
-        assert_eq!(templated["kind"], kind_name(find_template("Triptych").unwrap().document.kind));
+        assert_eq!(templated["kind"], "print");
         let doc = lcc_book::layoutdoc::to_layout(&lcc_book::Book::default());
         let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
         assert_eq!(s.execute("creation.save", &json!({"name": "A book", "document": doc})).unwrap()["kind"], "book");
@@ -3479,7 +3723,7 @@ mod tests {
         let mut s = Session::with_demo();
         let dir = lcc_testkit::TempDir::new("cf-page-ext");
         let path = dir.join("page.tif");
-        let e = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path.to_string_lossy()})).unwrap_err().to_string();
+        let e = s.execute("print.render", &json!({"template": "2×2 Cells", "path": path.to_string_lossy()})).unwrap_err().to_string();
         assert!(e.contains(".tif"), "{e}");
         assert!(!path.exists());
     }
@@ -3491,7 +3735,7 @@ mod tests {
         let path = dir.join("page.png").to_string_lossy().into_owned();
         for key in ["bleed", "guides", "cropMarks"] {
             for bad in [json!("true"), json!(1), json!([])] {
-                let mut params = json!({"template": "2×2 Cells, A4", "path": path, "dpi": 30});
+                let mut params = json!({"template": "2×2 Cells", "path": path, "dpi": 30});
                 params[key] = bad.clone();
                 let e = s.execute("print.render", &params).unwrap_err().to_string();
                 assert!(e.contains(key) && e.contains("true or false"), "{key} {bad}: {e}");
@@ -3499,7 +3743,7 @@ mod tests {
         }
         let e = s.execute("creation.save", &json!({"name": "x", "template": "Triptych", "repeatOne": "yes"})).unwrap_err().to_string();
         assert!(e.contains("repeatOne"), "{e}");
-        assert!(s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path, "dpi": 30, "bleed": null, "guides": false})).is_ok());
+        assert!(s.execute("print.render", &json!({"template": "2×2 Cells", "path": path, "dpi": 30, "bleed": null, "guides": false})).is_ok());
     }
 
     /// A photo whose file cannot be read is named, not only its error.

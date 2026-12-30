@@ -59,7 +59,7 @@ Code: `crates/immich` (`lcc-immich`, client + pure matching/mapping), `crates/en
 
 ## People, Search, Edit-In Stacks & Publish
 
-- **People & Search (`IMM-PEOPLE`, `IMM-SEARCH`):** `immich.importPeople` (`immich:<personId>` regions), `immich.confirmFaces`, `immich.pushPeople {merge?}`, `immich.smartSearch {query, mode: smart|ocr|description|place, show?, saveAs?}`.
+- **People & Search (`IMM-PEOPLE`, `IMM-SEARCH`):** `immich.importPeople` (`immich:<personId>` regions; with `background` every linked photo, written in parts of 5,000, each an undo step; else at most 5,000 and `more`), `immich.confirmFaces`, `immich.pushPeople {merge?}`, `immich.smartSearch {query, mode: smart|ocr|description|place, show?, saveAs?}`.
 - **Edit In versions & stacks (`RT.C`):**
   - `immich.uploadVersion`: uploads Edit In output, stacks as primary (`POST /stacks`, since `PUT /assets/{id}/original` was removed in v3.3.1). Re-save policy (`immich.versionSettings {resave: ask|keepBoth|replace}` in `<library>/Immich/versions.json`): `replace` copies albums then trashes prior upload.
   - Stack sync (in `immich.sync`, `lcc_immich::stacks`): 3-way sync (catalog wins on conflict; unlinked positions preserved; requires `stack.read/create/delete`; avoids deprecated `PUT /stacks/{id}`).

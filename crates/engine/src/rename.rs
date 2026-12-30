@@ -2003,6 +2003,8 @@ impl Session {
     pub(crate) fn repair_sidecars_with(&mut self, fs: &dyn MoveFs) -> Result<()> {
         // files are about to move: a background sidecar write still queued would land at the old name
         self.settle_sidecar_writes()?;
+        // (and so would metadata being written into an image file)
+        self.settle_embedded_write()?;
         for repair in self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)) {
             repair.validate_repair(fs).map_err(EngineError::Other)?;
         }
@@ -2311,6 +2313,7 @@ pub(crate) mod tests {
         // (template, page text, file name, web gallery caption)
         for (template, page, name, web) in [
             ("{title}", "Harbour", "Harbour", "Harbour"),
+            ("{Title}", "Harbour", "Harbour", "Harbour"),
             ("{camera}", "Canon EOS R5", "Canon EOS R5", ""),
             ("{name}", "IMG_0042", "IMG_0042", ""),
             ("{filename}", "IMG_0042.CR3", "IMG_0042", ""),

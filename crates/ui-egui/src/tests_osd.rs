@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
+use crate::render::Slot;
 use crate::state::{RightPanel, ViewMode};
 use crate::toast::{self, ToastKind};
 use crate::{LccApp, Services};
@@ -35,11 +36,17 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
 }
 
 fn open(h: &mut Headless, n: usize) -> Vec<u64> {
+    let ids = select_in_detail(h, n);
+    h.settle(T);
+    ids
+}
+
+/// [`open`] before its wait: the first `n` photos selected, the Detail view and Edit panel asked for.
+fn select_in_detail(h: &mut Headless, n: usize) -> Vec<u64> {
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(n).map(|p| p.0).collect();
     run(h, "library.select", json!({"ids": ids}));
     h.app.ui.view = ViewMode::Detail;
     h.app.ui.right = RightPanel::Edit;
-    h.settle(T);
     ids
 }
 
@@ -488,17 +495,25 @@ fn a_change_the_overlay_reports_is_never_also_a_toast() {
 /// selected, and one the overlay reports must leave no toast. A command that needs parameters refuses `{}` and is left
 /// to the table; a new one that does its work with `{}` is checked with no edit here. (Commands that reach the
 /// network or the disk are not run: they can't be told from a refusal, and the table has their shapes.)
-#[test]
-fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters() {
+///
+/// Each command has an app of its own, so the sweep is long: it is split into [`SWEEP_PARTS`] tests that can run side
+/// by side, `part` taking every `SWEEP_PARTS`th command.
+fn sweep(part: usize) {
     const OUTSIDE: [&str; 6] = ["update.", "immich.", "web.", "remote.", "tether.", "device."];
+    let specs: Vec<_> = lcc_engine::command_specs().iter().filter(|s| s.journal && !OUTSIDE.iter().any(|p| s.id.starts_with(p))).collect();
+    let mine = || specs.iter().skip(part).step_by(SWEEP_PARTS);
     let mut problems = Vec::new();
     let mut reported = Vec::new();
-    for spec in lcc_engine::command_specs().iter().filter(|s| s.journal && !OUTSIDE.iter().any(|p| s.id.starts_with(p))) {
+    for spec in mine() {
         // the app of `demo` without its settle: nothing is read off the grid here, every command
-        // runs on three photos opened in the Detail view, whose settle is the one that counts
+        // runs on three photos opened in the Detail view, whose wait is the one that counts
         let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
-        open(&mut h, 3);
+        select_in_detail(&mut h, 3);
+        // (the neighbours decoded ahead for a later step are not waited for: they change how soon that step is
+        // ready, not what a command does here)
+        assert!(h.settle_drawn(SWEEP_SETTLE), "{}: the Detail view never went quiet: {:?}", spec.id, h.app.renderer.pending_slots());
+        assert!(h.app.renderer.textures.contains_key(&Slot::Main), "{}: the command would run before the photo is drawn", spec.id);
         run(&mut h, "osd.settings", json!({"mode": "always"}));
         h.app.ui.toasts.clear();
         if h.app.run(spec.id, json!({})).is_err() {
@@ -514,10 +529,47 @@ fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters()
             problems.push(format!("{}: the overlay reports it, and it toasts: {:?}", spec.id, h.app.ui.toasts));
         }
     }
+    // two commands the overlay is known to report, each checked by the part that has it
     for known in ["photo.pick", "photo.reject"] {
-        assert!(reported.iter().any(|r| r == known), "the sweep no longer sees {known} as reported: {reported:?}");
+        assert!(specs.iter().any(|s| s.id == known), "the sweep no longer runs {known}");
+        if mine().any(|s| s.id == known) {
+            assert!(reported.iter().any(|r| r == known), "the sweep no longer sees {known} as reported: {reported:?}");
+        }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+const SWEEP_PARTS: usize = 8;
+/// Generous: the first app of a test run may have to generate the demo photos.
+const SWEEP_SETTLE: Duration = Duration::from_secs(120);
+
+macro_rules! sweep_tests {
+    ($($test:ident: $part:literal,)+) => {
+        $(
+            #[test]
+            fn $test() {
+                sweep($part);
+            }
+        )+
+
+        /// A part with no test, or a test of a part already taken, would leave commands unchecked.
+        #[test]
+        fn the_sweep_has_one_test_per_part() {
+            let parts: [usize; SWEEP_PARTS] = [$($part),+];
+            assert_eq!(parts, std::array::from_fn(|i| i));
+        }
+    };
+}
+
+sweep_tests! {
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_0: 0,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_1: 1,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_2: 2,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_3: 3,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_4: 4,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_5: 5,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_6: 6,
+    no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters_7: 7,
 }
 
 /// What a panel's button runs, the overlay reports, so the panel adds no toast of its own: Auto and Create Proof Copy

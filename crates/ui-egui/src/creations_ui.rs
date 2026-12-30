@@ -115,7 +115,7 @@ mod tests {
     fn every_kind_of_creation_opens_in_its_module_with_its_photos() {
         let mut h = demo();
         let ids: Vec<u64> = h.app.session.catalog.photos().take(3).map(|p| p.id.0).collect();
-        let print = ok(&mut h, "creation.save", json!({"kind": "print", "name": "Sheet", "template": "2×2 Cells, A4", "ids": ids}))["id"].clone();
+        let print = ok(&mut h, "creation.save", json!({"kind": "print", "name": "Sheet", "template": "2×2 Cells", "ids": ids}))["id"].clone();
         let slides =
             ok(&mut h, "creation.save", json!({"kind": "slideshow", "name": "Trip", "settings": {"playback": {"slideSecs": 7}}, "ids": ids}))["id"]
                 .clone();

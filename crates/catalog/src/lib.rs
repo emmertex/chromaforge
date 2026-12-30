@@ -8,6 +8,7 @@ pub mod backup_schedule;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
+pub mod embedded_state;
 pub mod facets;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault;
@@ -73,6 +74,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use dates::{DateRun, GroupBy};
+pub use embedded_state::{EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState};
 pub use facets::FacetPick;
 pub use folders::{FolderNode, FolderRecord};
 pub use imports::{
@@ -385,6 +387,17 @@ pub enum Op {
         id: PhotoId,
         stamp: Option<xmp_state::XmpStamp>,
     },
+    /// The embedded-metadata sync baseline (issue #2258); bookkeeping, not an undo step of its own. Format v34.
+    SetEmbeddedStamp {
+        id: PhotoId,
+        stamp: Option<embedded_state::EmbeddedStamp>,
+    },
+    /// The app wrote metadata into the photo's file ([`Photo::rewritten`]); bookkeeping that goes with a
+    /// [`Op::SetContent`]. Format v34.
+    SetRewritten {
+        id: PhotoId,
+        rewritten: Option<Box<Rewritten>>,
+    },
     /// Link/unlink remote asset (`record: Some` replaces account link). Format v4.
     SetRemote {
         photo: PhotoId,
@@ -448,6 +461,32 @@ pub enum Op {
     ImportDrop {
         import: ImportId,
     },
+}
+
+/// A catalog's names of the colour labels ([`Catalog::label_names`]), which mean what they do there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LabelNames(BTreeMap<ColorLabel, String>);
+
+impl LabelNames {
+    /// [`Catalog::label_name`].
+    pub fn name(&self, l: ColorLabel) -> String {
+        label_name_in(&self.0, l)
+    }
+    /// [`Catalog::label_from_name`].
+    pub fn label(&self, name: &str) -> Option<ColorLabel> {
+        label_from_name_in(&self.0, name)
+    }
+}
+
+fn label_name_in(custom: &BTreeMap<ColorLabel, String>, l: ColorLabel) -> String {
+    custom.get(&l).cloned().unwrap_or_else(|| format!("{l:?}"))
+}
+
+fn label_from_name_in(custom: &BTreeMap<ColorLabel, String>, name: &str) -> Option<ColorLabel> {
+    let name = name.trim();
+    // any case, accents included (Été / été), as rules compare names
+    let name_lower = name.to_lowercase();
+    custom.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1043,7 +1082,11 @@ impl Catalog {
 
     /// The name of a colour label: its custom name, else the colour (`Red`).
     pub fn label_name(&self, l: ColorLabel) -> String {
-        self.label_names.get(&l).cloned().unwrap_or_else(|| format!("{l:?}"))
+        label_name_in(&self.label_names, l)
+    }
+    /// The label names as they are now, for work that goes on without the catalog.
+    pub fn label_names(&self) -> LabelNames {
+        LabelNames(self.label_names.clone())
     }
     /// A listed keyword's attributes (any case), `None` when it isn't listed.
     pub fn keyword_info(&self, path: &str) -> Option<&keywords::KeywordInfo> {
@@ -1063,10 +1106,7 @@ impl Catalog {
     }
     /// The label a name stands for: a custom name first, then a colour's own name (any case).
     pub fn label_from_name(&self, name: &str) -> Option<ColorLabel> {
-        let name = name.trim();
-        // any case, accents included (Été / été), as rules compare names
-        let name_lower = name.to_lowercase();
-        self.label_names.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
+        label_from_name_in(&self.label_names, name)
     }
 
     // ---- writes
@@ -1318,11 +1358,12 @@ impl Catalog {
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
-            Op::SetMeta { .. } | Op::SetXmpStamp { .. } => self.changes.now = Aspects::META,
+            Op::SetMeta { .. } | Op::SetXmpStamp { .. } | Op::SetEmbeddedStamp { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::SetFile { .. }
             | Op::Relink { .. }
             | Op::SetSha1 { .. }
+            | Op::SetRewritten { .. }
             | Op::SetSensorNoise { .. }
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
@@ -1804,6 +1845,14 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetXmpStamp { id, stamp: std::mem::replace(&mut p.xmp, stamp) }
             }
+            Op::SetEmbeddedStamp { id, stamp } => {
+                let p = self.photo_mut(id)?;
+                Op::SetEmbeddedStamp { id, stamp: std::mem::replace(&mut p.embedded, stamp) }
+            }
+            Op::SetRewritten { id, rewritten } => {
+                let p = self.photo_mut(id)?;
+                Op::SetRewritten { id, rewritten: std::mem::replace(&mut p.rewritten, rewritten) }
+            }
             Op::SetRemote { photo, service, account_id, record } => {
                 let key = (photo, service, account_id);
                 let old = match record {
@@ -2187,6 +2236,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetVideoPoster { .. }
         | Op::SetVideoTrim { .. }
         | Op::SetXmpStamp { .. }
+        | Op::SetEmbeddedStamp { .. }
+        | Op::SetRewritten { .. }
         | Op::SetSha1 { .. }
         | Op::AddVignettingMap { .. }
         | Op::SetVignettingMapState { .. }
@@ -2367,6 +2418,8 @@ mod tests_custom_order;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_damaged_format;
+#[cfg(test)]
+mod tests_embedded_state;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]

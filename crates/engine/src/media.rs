@@ -4188,9 +4188,12 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 
-/// What identifies a photo's pixels for caching: its content hash, else its source.
+/// What identifies a photo's pixels for caching: its content hash, else its source. Metadata the app writes into the file
+/// changes the hash and not the pixels, so such a file keeps the key it had ([`Photo::first_content_hash`]), and with it
+/// its smart preview, thumbnails and analyses.
 pub fn content_key(p: &Photo) -> String {
-    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size, browsed_when(p.local, p.captured.as_deref(), p.captured_fallback.as_deref()))
+    let browsed = browsed_when(p.local, p.captured.as_deref(), p.captured_fallback.as_deref());
+    content_key_of(p.first_content_hash().as_deref(), &p.source, p.file_size, browsed)
 }
 
 /// What tells two files apart at one path and size for a browsed photo without a hash (issue #2522: a browse reads a
