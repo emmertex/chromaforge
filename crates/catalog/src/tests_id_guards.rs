@@ -103,7 +103,7 @@ fn a_replayed_add_under_an_id_in_use_is_skipped_and_counted() {
     // the library's ops, as they were applied, then the three refusals
     let mut live = |op: Op, c: &mut Catalog| {
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(c, &[op]).unwrap();
     };
     for (i, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].into_iter().enumerate() {
         live(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, name)) }, &mut c);
@@ -113,7 +113,7 @@ fn a_replayed_add_under_an_id_in_use_is_skipped_and_counted() {
     live(Op::AddAlbum { album: Album::new(AlbumId(1), "Trip") }, &mut c);
     live(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }, &mut c);
     let refused: Vec<Op> = reused_ids().into_iter().map(|(_, op)| op).collect();
-    j.append(&refused).unwrap();
+    j.append(&c, &refused).unwrap();
     j.flush().unwrap();
     drop(j);
     let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();

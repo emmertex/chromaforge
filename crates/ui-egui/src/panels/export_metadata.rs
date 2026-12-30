@@ -11,6 +11,7 @@
 //! - Original files are copied unchanged: "Custom…" is off for them, and a custom choice kept while Original is
 //!   picked says why the export is refused (the engine refuses it, [`lcc_engine::export::ORIGINAL_CUSTOM`]).
 
+use crate::dialog_window::HoldWidth as _;
 use egui::{Align, Id, Layout, RichText};
 use lcc_engine::export::{ExportFormat as F, ExportOptions, MetadataFields, MetadataGroup as G, MetadataPolicy as M};
 use serde_json::json;
@@ -297,22 +298,15 @@ pub(crate) fn window(app: &mut LccApp, ctx: &egui::Context, o: &mut ExportOption
         crate::widgets::take_escape(ctx);
         cancel = true;
     }
-    let screen = ctx.content_rect();
-    let width = (screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN).clamp(240.0, 620.0);
     let opened = std::mem::take(&mut st.opened);
     let format = o.format;
     let shown = egui::Window::new(tr(TITLE))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .min_width(width - 36.0)
-        .max_width(width - 36.0)
+        .held(crate::dialog_window::Kind::Form, id, 620.0)
         .show(ctx, |ui| {
-            ui.set_width(width - 36.0);
             crate::dialog_frame::card_header(ui, tr(TITLE), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
             layout.body(ui, |ui| {

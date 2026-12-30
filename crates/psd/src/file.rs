@@ -1,13 +1,13 @@
 //! The top-level [`PsdFile`] model, parser and writer.
 
-use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, validate_planes};
+use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, rle_is_whole, validate_planes};
 use crate::error::{PsdError, Result};
-use crate::header::{ColorMode, Header, Version};
+use crate::header::{ColorMode, Header, PSD_MAX_SIDE, Version};
 use crate::image_data::ImageData;
 use crate::io::{Reader, WriteExt};
 use crate::layer::{LayerInfo, LayerRecord};
 use crate::resources::{self, ImageResource, ResourceData, ids};
-use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length, write_blocks};
+use crate::tagged::{TaggedBlock, read_blocks_with, write_blocks};
 
 /// Where the layer info was stored in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -60,10 +60,101 @@ impl GlobalLayerMask {
     }
 }
 
+fn is_transparency_marker(key: &[u8; 4]) -> bool {
+    matches!(key, b"Mtrn" | b"Mt16" | b"Mt32")
+}
+
+/// The rule of [`PsdFile::merged_has_alpha`]. `negative_count` is the sign of the layer info's
+/// layer count, `None` when there is no layer info.
+fn transparency_rule(header: &Header, negative_count: Option<bool>, marked: bool, named_channels: bool) -> bool {
+    let Some(color) = header.color_mode.color_channels() else {
+        return false;
+    };
+    header.channels > color
+        && match negative_count {
+            Some(negative) => negative || marked,
+            None => marked || !named_channels,
+        }
+}
+
+/// Which global block holds the layers, lower first: 0 for the depth's own `Lr16` / `Lr32` (any
+/// of the three keys in an 8-bit file), 1 for `Layr` in a deep file that has no block of its own.
+/// An 8-bit file, and a deep file's `Layr`, count only when the layer section holds no layers.
+fn layer_block_rank(depth: u16, key: &[u8; 4]) -> Option<u8> {
+    match (depth, key) {
+        (16, b"Lr16") | (32, b"Lr32") => Some(0),
+        (16 | 32, b"Layr") => Some(1),
+        (16 | 32, _) => None,
+        (_, b"Layr" | b"Lr16" | b"Lr32") => Some(0),
+        _ => None,
+    }
+}
+
+/// [`PsdFile::merged_has_alpha`] for a reader that takes only the merged image: the answer from
+/// the header, the bytes of the layer and mask information section (without its length field) and
+/// whether a resource of [`ids::ALPHA_CHANNEL_NAMES`] is there. No layer record or channel is
+/// read or copied. Damage ends the walk, and what was read before it decides.
+pub fn merged_alpha_in_section(header: &Header, section: &[u8], named_channels: bool) -> bool {
+    let mut seen = SectionMarks::default();
+    // (an error is only where the walk stopped)
+    let _ = seen.read(header, section);
+    // the layer info PsdFile would take (see `layer_block_rank`)
+    let deep = matches!(header.depth, 16 | 32);
+    let empty_section = seen.section.is_none_or(|c| c == 0);
+    let block = match seen.own {
+        Some(own) if deep || empty_section => Some(own),
+        None if deep && empty_section => seen.fallback,
+        _ => None,
+    };
+    let count = block.flatten().or(seen.section);
+    transparency_rule(header, count.map(|c| c < 0), seen.marked, named_channels)
+}
+
+/// What [`merged_alpha_in_section`] reads out of the section.
+#[derive(Default)]
+struct SectionMarks {
+    /// The layer count of the section's own layer info.
+    section: Option<i16>,
+    /// The first global block of rank 0 ([`layer_block_rank`]): its layer count, `None` inside
+    /// when it is too short to have one.
+    own: Option<Option<i16>>,
+    /// The first of rank 1.
+    fallback: Option<Option<i16>>,
+    marked: bool,
+}
+
+impl SectionMarks {
+    fn read(&mut self, header: &Header, section: &[u8]) -> Result<()> {
+        let count = |body: &[u8]| body.first_chunk::<2>().map(|b| i16::from_be_bytes(*b));
+        let mut r = Reader::new(section);
+        let len = r.len_field(header.version.is_psb())?;
+        let len = len.min(r.remaining() as u64);
+        self.section = count(r.bytes_u64(len)?);
+        let mask = r.u32()?;
+        r.bytes_u64(u64::from(mask))?;
+        read_blocks_with(&mut r, header.version, 4, |_, _, key, data, _| {
+            self.marked |= is_transparency_marker(&key);
+            let slot = match layer_block_rank(header.depth, &key) {
+                Some(0) => Some(&mut self.own),
+                Some(_) => Some(&mut self.fallback),
+                None => None,
+            };
+            if let Some(slot) = slot {
+                slot.get_or_insert_with(|| count(data));
+            }
+            // every block is consumed: nothing is kept
+            true
+        })?;
+        Ok(())
+    }
+}
+
 /// A complete PSD/PSB file.
 ///
 /// `PsdFile::from_bytes(b)?.to_bytes()? == b` for unmodified well-formed
-/// files, and `from_bytes(to_bytes(f)) == f` for any model `f`.
+/// files, and `from_bytes(to_bytes(f)) == f` for a model in canonical form (what the format
+/// cannot express reads back normalized: global blocks with no global layer mask gain an empty
+/// one).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PsdFile {
@@ -78,6 +169,9 @@ pub struct PsdFile {
     pub layer_info: Option<LayerInfo>,
     /// Where [`Self::layer_info`] is stored.
     pub layer_info_placement: LayerInfoPlacement,
+    /// The layer section's own layer info when [`Self::layer_info`] comes from a global block
+    /// (a deep file may have both). Written back to the section; not otherwise used.
+    pub section_layer_info: Option<LayerInfo>,
     /// Global layer mask (`None` when the field is absent entirely).
     pub global_layer_mask: Option<GlobalLayerMask>,
     /// Global additional layer information blocks.
@@ -132,6 +226,7 @@ impl PsdFile {
         let mut global_blocks = Vec::new();
         let mut layer_mask_trailing = Vec::new();
         let mut layer_info_placement = LayerInfoPlacement::Section;
+        let mut section_layer_info = None;
         if !s.is_empty() {
             let li_len = s.len_field(psb)?;
             if li_len > 0 {
@@ -140,30 +235,30 @@ impl PsdFile {
             if s.remaining() >= 4 {
                 let n = s.u32()?;
                 global_layer_mask = Some(GlobalLayerMask { data: s.bytes_u64(u64::from(n))?.to_vec() });
-                let target_key = match header.depth {
-                    16 => Some(b"Lr16"),
-                    32 => Some(b"Lr32"),
+                let section_has_layers = layer_info.as_ref().is_some_and(|i| !i.layers.is_empty());
+                let deep = matches!(header.depth, 16 | 32);
+                // which block to lift is known only once all the keys are: look first, keep nothing
+                let mut has_own = false;
+                read_blocks_with(&mut s.clone(), header.version, 4, |_, _, key, _, _| {
+                    has_own |= layer_block_rank(header.depth, &key) == Some(0);
+                    true
+                })?;
+                let wanted = match has_own {
+                    true if deep || !section_has_layers => Some(0),
+                    false if deep && !section_has_layers => Some(1),
                     _ => None,
                 };
-                let mut candidate_seen = match target_key {
-                    Some(_) => false,
-                    None => layer_info.as_ref().is_some_and(|i| !i.layers.is_empty()),
-                };
+                let mut candidate_seen = wanted.is_none();
                 let (blocks, trailing) = read_blocks_with(&mut s, header.version, 4, |index, signature, key, data, padding| {
-                    let is_candidate = match target_key {
-                        Some(k) => &key == k,
-                        None => matches!(&key, b"Layr" | b"Lr16" | b"Lr32"),
-                    };
-                    if candidate_seen || !is_candidate {
+                    if candidate_seen || layer_block_rank(header.depth, &key) != wanted {
                         return false;
                     }
                     candidate_seen = true;
+                    // an unreadable block leaves the section's layers
                     let Ok(info) = LayerInfo::read_body(data, header.version) else {
-                        if target_key.is_some() {
-                            layer_info = None;
-                        }
                         return false;
                     };
+                    section_layer_info = layer_info.take();
                     layer_info = Some(info);
                     layer_info_placement = LayerInfoPlacement::GlobalBlock { index, signature, key, padding: padding.clone() };
                     true
@@ -181,6 +276,7 @@ impl PsdFile {
             resources,
             layer_info,
             layer_info_placement,
+            section_layer_info,
             global_layer_mask,
             global_blocks,
             layer_mask_trailing,
@@ -238,15 +334,61 @@ impl PsdFile {
         Ok(decoded)
     }
 
-    /// Serializes the file.
+    /// Refuses channel or merged image data encoded for the other version: its RLE row lengths
+    /// are of another width, so it would be written as a corrupt file. Damaged data is not
+    /// refused, only data that is whole as the other version and not as this one.
+    fn check_encoded_version(&self) -> Result<()> {
+        let v = self.header.version;
+        let other = match v {
+            Version::Psd => Version::Psb,
+            Version::Psb => Version::Psd,
+        };
+        let stale = |data: &[u8], rows: usize| !rle_is_whole(data, rows, v) && rle_is_whole(data, rows, other);
+        let in_section = match self.layer_info_placement {
+            LayerInfoPlacement::GlobalBlock { .. } => self.section_layer_info.as_ref(),
+            LayerInfoPlacement::Section => None,
+        };
+        let layers = self.layers().iter().chain(in_section.iter().flat_map(|i| &i.layers)).flat_map(|l| l.channels.iter().map(move |c| (l, c)));
+        let layer_stale = layers
+            .filter(|(_, c)| c.compression == Some(Compression::Rle))
+            .any(|(l, c)| l.channel_rect(c.id).size().is_ok_and(|(_, h)| stale(&c.data, h)));
+        let merged_rows = (self.header.height as usize).saturating_mul(usize::from(self.header.channels));
+        if layer_stale || (self.image_data.compression == Compression::Rle && stale(&self.image_data.data, merged_rows)) {
+            return Err(PsdError::invalid("pixel data is encoded for the other of PSD and PSB; re-encode it"));
+        }
+        Ok(())
+    }
+
+    /// An upper bound on the serialized size, so the output is reserved once: growing it for the
+    /// merged image would copy a large file and ask for about twice its size.
+    fn len_bound(&self) -> Result<u64> {
+        let sum = |lens: &mut dyn Iterator<Item = usize>| lens.fold(0u64, |n, l| n.saturating_add(l as u64));
+        // header, the section lengths, the global mask's and the merged image's compression
+        let mut n = 64u64;
+        n = n.saturating_add(sum(&mut self.resources.iter().map(|r| r.data.len().saturating_add(r.name.len()).saturating_add(16))));
+        n = n.saturating_add(sum(&mut self
+            .global_blocks
+            .iter()
+            .map(|b| b.data.len().saturating_add(b.padding.as_ref().map_or(3, Vec::len)).saturating_add(16))));
+        for info in self.layer_info.iter().chain(&self.section_layer_info) {
+            let padding = info.padding.as_ref().map_or(1, Vec::len) as u64;
+            n = n.saturating_add(info.unpadded_len(self.header.version)?).saturating_add(padding);
+        }
+        if let LayerInfoPlacement::GlobalBlock { padding, .. } = &self.layer_info_placement {
+            n = n.saturating_add(16 + padding.as_ref().map_or(3, Vec::len) as u64);
+        }
+        let mask = self.global_layer_mask.as_ref().map_or(0, |g| g.data.len());
+        Ok(n.saturating_add(sum(&mut [self.color_mode_data.len(), mask, self.layer_mask_trailing.len(), self.image_data.data.len()].into_iter())))
+    }
+
+    /// Serializes the file. Pixel data must have been encoded for the header's version.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.check_encoded_version()?;
         let v = self.header.version;
         let psb = v.is_psb();
-        // Reserve the pixel data up front: appending it to an empty Vec reallocates and copies
-        // repeatedly. Everything else (headers, resources, records) is small by comparison.
-        let hint = self.layer_info.as_ref().map_or(0, LayerInfo::channel_data_len).saturating_add(self.image_data.data.len());
+        let bound = usize::try_from(self.len_bound()?).map_err(|_| PsdError::LimitExceeded("file too large to serialize"))?;
         let mut out = Vec::new();
-        out.try_reserve(hint).map_err(|_| PsdError::LimitExceeded("not enough memory to serialize the file"))?;
+        out.try_reserve_exact(bound).map_err(|_| PsdError::LimitExceeded("not enough memory to serialize the file"))?;
         self.header.write(&mut out);
         out.put_len(self.color_mode_data.len() as u64, false)?;
         out.put(&self.color_mode_data);
@@ -261,7 +403,12 @@ impl PsdFile {
         let at = out.begin_len(psb);
         if !section_empty {
             let li = out.begin_len(psb);
-            if let (Some(info), false) = (&self.layer_info, in_block) {
+            let in_section = match (&self.layer_info, in_block) {
+                (Some(info), false) => Some(info),
+                (Some(_), true) => self.section_layer_info.as_ref(),
+                (None, _) => None,
+            };
+            if let Some(info) = in_section {
                 info.write_body(&mut out, v)?;
             }
             out.end_len(li, psb)?;
@@ -277,18 +424,7 @@ impl PsdFile {
                     write_blocks(&mut out, before, v, 4)?;
                     // Write into the final buffer: a temporary LayerInfo payload and a clone
                     // of all neighboring opaque blocks otherwise double the save's memory.
-                    out.put(signature);
-                    out.put(key);
-                    let long = uses_long_length(v, key);
-                    let at = out.begin_len(long);
-                    let start = out.len();
-                    info.write_body(&mut out, v)?;
-                    let len = out.len() - start;
-                    out.end_len(at, long)?;
-                    match padding {
-                        Some(bytes) => out.put(bytes),
-                        None => out.extend(std::iter::repeat_n(0u8, (4 - len % 4) % 4)),
-                    }
+                    TaggedBlock::write_framed(&mut out, *signature, *key, padding.as_deref(), v, 4, |out| info.write_body(out, v))?;
                     write_blocks(&mut out, after, v, 4)?;
                 }
                 _ => write_blocks(&mut out, &self.global_blocks, v, 4)?,
@@ -319,13 +455,20 @@ impl PsdFile {
 
     /// The global `Lr16` / `Lr32` / `Layr` block that should have held the layers but could not
     /// be parsed, with the parse error. [`Self::from_bytes`] keeps such a block verbatim in
-    /// [`Self::global_blocks`] and leaves [`Self::layer_info`] `None`, so the file reads as
-    /// flattened; this tells a reader that its layers were lost rather than absent.
+    /// [`Self::global_blocks`] and leaves [`Self::layer_info`] as the layer section had it
+    /// (usually `None`, so the file reads as flattened); this tells a reader that its layers
+    /// were lost rather than absent.
     pub fn unreadable_layer_block(&self) -> Option<(&TaggedBlock, PsdError)> {
-        if self.layer_info.is_some() {
+        if matches!(self.layer_info_placement, LayerInfoPlacement::GlobalBlock { .. }) {
             return None;
         }
-        let block = self.global_blocks.iter().find(|b| matches!(&b.key, b"Lr16" | b"Lr32" | b"Layr"))?;
+        let depth = self.header.depth;
+        let ranked = self.global_blocks.iter().filter_map(|b| layer_block_rank(depth, &b.key).map(|rank| (rank, b)));
+        let (rank, block) = ranked.min_by_key(|(rank, _)| *rank)?;
+        // a block that is only the layers when the section has none
+        if (rank > 0 || !matches!(depth, 16 | 32)) && !self.layers().is_empty() {
+            return None;
+        }
         LayerInfo::read_body(&block.data, self.header.version).err().map(|e| (block, e))
     }
 
@@ -363,25 +506,20 @@ impl PsdFile {
     /// `true` if the merged image carries a transparency channel: its first extra channel, when
     /// the layer count was stored negative or a "Saving Merged Transparency" global block (`Mtrn`,
     /// `Mt16`, `Mt32`) is present. Photoshop marks 32-bit documents with `Mt32` and a positive
-    /// layer count (psd-tools transparentbg.psd).
+    /// layer count (psd-tools transparentbg.psd). A file with no layer info has nowhere to store
+    /// that sign: its extra channel is transparency unless a resource names the extra channels
+    /// ([`ids::ALPHA_CHANNEL_NAMES`]), as a saved selection is named. A reader of the merged image
+    /// alone gets the same answer from [`merged_alpha_in_section`].
     pub fn merged_has_alpha(&self) -> bool {
-        let Some(color) = self.header.color_mode.color_channels() else {
-            return false;
-        };
-        if self.header.channels <= color {
-            return false;
-        }
-        let marked = self.global_blocks.iter().any(|b| matches!(&b.key, b"Mtrn" | b"Mt16" | b"Mt32"));
-        match &self.layer_info {
-            Some(li) => li.merged_alpha || marked,
-            None => true,
-        }
+        let marked = self.global_blocks.iter().any(|b| is_transparency_marker(&b.key));
+        let named = self.resources.iter().any(|r| ids::ALPHA_CHANNEL_NAMES.contains(&r.id) && !r.data.is_empty());
+        transparency_rule(&self.header, self.layer_info.as_ref().map(|i| i.merged_alpha), marked, named)
     }
 
     /// Checks structural invariants that the writer relies on.
     pub fn validate(&self) -> Result<()> {
         self.header.validate()?;
-        if self.header.version == Version::Psd && (self.header.width > 30_000 || self.header.height > 30_000) {
+        if self.header.version == Version::Psd && (self.header.width > PSD_MAX_SIDE || self.header.height > PSD_MAX_SIDE) {
             return Err(PsdError::LimitExceeded("PSD dimensions exceed 30000; use PSB"));
         }
         if self.header.color_mode == ColorMode::Indexed && self.color_mode_data.len() != 768 {

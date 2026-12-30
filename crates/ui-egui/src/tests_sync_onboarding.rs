@@ -221,3 +221,124 @@ fn the_address_is_typed_checked_and_saved_and_this_devices_is_copyable() {
     type_into(&mut h, "field:syncAddress-bb", "");
     assert_eq!(saved(), (Some(port as u16), None));
 }
+
+/// Types `text` into the box of Settings ▸ Sync ▸ Devices for a device that isn't listed, as pasted.
+fn type_pair_address(h: &mut Headless, text: &str) {
+    crate::settings_screen::reveal(h, "field:syncPairAddress");
+    click(h, "field:syncPairAddress");
+    h.request("ui.key", json!({"key": "A", "cmd": true}), T);
+    h.request("ui.text", json!({"text": text}), T);
+    h.settle(SETTLE);
+}
+
+/// Settings ▸ Sync ▸ Devices with no device paired and none found: the box for an address is there and fits a phone
+/// and a desktop window; a bad address shows its error, keeps the text and starts nothing.
+#[test]
+fn the_box_for_an_address_is_there_with_no_device_paired() {
+    for size in [[360.0, 780.0], [400.0, 860.0], [1300.0, 1000.0]] {
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, size, 1.0);
+        h.request("ui.widgets", json!({}), T);
+        h.app.peer_sync.set_status_for_test(json!({"running": true, "name": "Here", "found": [], "paired": [], "pairing": null, "catalogue": null}));
+        h.app.ui.dialog = Some(Dialog::Settings { tab: "sync".into() });
+        h.settle(SETTLE);
+        crate::settings_screen::reveal(&mut h, "button:syncPairAddress");
+        let (field, button) = (rect(&h, "field:syncPairAddress").unwrap(), rect(&h, "button:syncPairAddress").unwrap());
+        assert!(field.width() >= 119.0 && field.left() >= 0.0, "{size:?}: {field:?}");
+        assert!(button.right() <= size[0] + 0.5 && button.left() >= field.right(), "{size:?}: beside the field and on screen: {field:?} {button:?}");
+        assert!(has(&h, "text:syncNothingFound"));
+        // nothing typed: the button does nothing
+        h.request("ui.clickWidget", json!({"id": "button:syncPairAddress"}), T);
+        h.settle(SETTLE);
+        assert!(!has(&h, "error:sync-pairAddress") && h.app.peer_sync.status_pairing().is_null());
+        shot(&mut h, &format!("sync-pair-address-{}", size[0]));
+
+        type_pair_address(&mut h, " tablet ");
+        click(&mut h, "button:syncPairAddress");
+        assert!(has(&h, "error:sync-pairAddress"), "{size:?}: an address with no port is refused");
+        assert_eq!(h.app.peer_sync.pair_address_typed(), " tablet ", "and stays to be corrected");
+        assert!(h.app.peer_sync.status_pairing().is_null(), "no pairing started");
+        shot(&mut h, &format!("sync-pair-address-bad-{}", size[0]));
+    }
+}
+
+/// The box gives way to a pairing in progress, and a failed one says what to do.
+#[test]
+fn a_failed_pairing_says_what_to_check() {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = phone(app);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "sync".into() });
+    let with = |h: &mut Headless, pairing: serde_json::Value| {
+        h.app
+            .peer_sync
+            .set_status_for_test(json!({"running": true, "name": "Here", "found": [], "paired": [], "pairing": pairing, "catalogue": null}));
+        h.settle(SETTLE);
+    };
+    for stage in ["connecting", "confirm", "waiting"] {
+        with(&mut h, json!({"deviceId": "", "name": "desk:4711", "code": "123456", "stage": stage, "incoming": false}));
+        assert!(has(&h, "button:syncCancelPairing") && !has(&h, "field:syncPairAddress"), "{stage}");
+    }
+    let mut texts = std::collections::BTreeSet::new();
+    for problem in ["unreachable", "notLooking", "itself"] {
+        let p = json!({"deviceId": "", "name": "desk:4711", "code": "", "stage": "failed", "incoming": false, "message": "raw os error 111", "problem": problem});
+        let text = crate::panels::peer_sync::failure_text(&p).to_string();
+        assert!(!text.is_empty() && !text.contains("os error") && !text.contains("{app}"), "{text}");
+        texts.insert(text);
+        with(&mut h, p);
+        crate::settings_screen::reveal(&mut h, "text:syncPairingFailed");
+        let r = rect(&h, "text:syncPairingFailed").unwrap();
+        assert!(r.right() <= 400.5, "{problem}: {r:?}");
+        assert!(has(&h, "field:syncPairAddress"), "{problem}: the box is back to try again");
+        shot(&mut h, &format!("sync-pair-failed-{problem}"));
+    }
+    assert_eq!(texts.len(), 3);
+    assert_eq!(crate::panels::peer_sync::failure_text(&json!({"message": "the codes did not match"})), "the codes did not match");
+}
+
+/// Typed on a phone with Return, against a second device on this machine that announces itself elsewhere: the codes
+/// match, both store an address, and the field empties only then. The paired device's Address field shows it.
+#[test]
+fn a_device_that_is_not_listed_is_paired_by_its_address() {
+    let dir = lcc_testkit::TempDir::new("lcc-sync-onboarding-pair-address");
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = 36000 + (std::process::id() % 1000) as u16 * 2;
+    let mut other = lcc_engine::Session::with_demo();
+    other.device_sync.store_path = Some(dir.join("other.json"));
+    other.device_sync.port = Some(port + 1);
+    other.execute("sync.find", &json!({"on": true})).unwrap();
+    let other_port = other.execute("sync.status", &json!({})).unwrap()["port"].as_u64().unwrap();
+    let address = format!("127.0.0.1:{other_port}");
+
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.session.device_sync.store_path = Some(dir.join("mine.json"));
+    app.session.device_sync.port = Some(port);
+    let mut h = phone(app);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "sync".into() });
+    h.settle(SETTLE);
+    type_pair_address(&mut h, &format!("{address}\n"));
+    h.request("ui.key", json!({"key": "Enter"}), T);
+    assert!(h.step_until(T, |h| has(h, "syncCode")), "the code shows: {}", h.app.peer_sync.status_pairing());
+    assert_eq!(h.app.peer_sync.pair_address_typed().trim(), address, "kept until it worked");
+    let theirs = other.execute("sync.status", &json!({})).unwrap();
+    assert_eq!(theirs["pairing"]["code"], h.app.peer_sync.status_pairing()["code"]);
+    other.execute("sync.confirm", &json!({"accept": true})).unwrap();
+    crate::settings_screen::reveal(&mut h, "button:syncCodesMatch");
+    h.request("ui.clickWidget", json!({"id": "button:syncCodesMatch"}), T);
+    assert!(h.step_until(T, |h| h.app.peer_sync.status_pairing()["stage"] == "paired"), "{}", h.app.peer_sync.status_pairing());
+    h.settle(SETTLE);
+    assert_eq!(h.app.peer_sync.pair_address_typed(), "", "emptied by the pairing");
+    let saved = |file: &str| lcc_engine::device_sync::testing::saved_port_and_address(&dir.join(file)).1;
+    assert_eq!(saved("mine.json").as_deref(), Some(address.as_str()));
+    let mine = h.app.peer_sync.status_port().unwrap();
+    assert!(h.step_until(T, |_| saved("other.json").is_some()));
+    assert_eq!(saved("other.json"), Some(format!("127.0.0.1:{mine}")));
+    let id =
+        h.app.widgets.iter().find(|(w, _)| w.starts_with("field:syncAddress-")).map(|(w, _)| w.clone()).expect("the paired device's Address field");
+    // leaving that field untouched keeps the address
+    crate::settings_screen::reveal(&mut h, &id);
+    click(&mut h, &id);
+    h.request("ui.key", json!({"key": "Enter"}), T);
+    h.settle(SETTLE);
+    assert_eq!(saved("mine.json").as_deref(), Some(address.as_str()));
+    shot(&mut h, "sync-pair-address-paired");
+}

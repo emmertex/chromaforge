@@ -30,11 +30,13 @@ Peer-to-peer LAN sync of catalogs or selected collections without a central serv
 `device_sync::record::key_of` assigns keys:
 - `sha1:<hex>`: SHA-1 of original bytes (computed on import, back-filled in background, or read from Immich asset checksum for link-only photos). Unifies local files and Immich links.
 - Fallback (before SHA-1 is known or on older replicas): catalog content hash of original.
+- The key stays when the app writes metadata into a JPEG original (`Photo.sha1` is the photo's name, not its file's checksum). The file is then sent with a checksum of its own (*Exchange protocol*, 6).
 - Unkeyed (not synced): virtual copies, duplicate-byte imports, link-only photos without checksum.
 
 Rekeying (`Replica::rekey`):
 - Once SHA-1 is computed (or on opening a content-hash replica), records, collection memberships, and per-peer queues move to `sha1:<hex>` and field-merge any existing record under that key.
-- Catalogs store a content-hash lookup table for SHA-1-keyed photos. Incoming SHA-1 records include their content hash; a receiver holding only the content hash merges locally without trusting the claim, hashes its own file, and rekeys to its computed SHA-1. Link-only photos omit content hash, SHA-1, and size.
+- Catalogs store a content-hash lookup table for SHA-1-keyed photos. Incoming SHA-1 records include their content hash; a receiver holding only the content hash merges locally without trusting the claim, hashes its own file, and rekeys to its computed SHA-1. A receiver that lists the photo but doesn't hold its original has nothing to hash and takes the SHA-1 as told. Link-only photos omit content hash, SHA-1, and size.
+- The content hash changes when metadata is written into the file. The replica therefore keeps the key a photo had before it was rekeyed (`PhotoEntry.was`), sends it with the record when the content hash no longer says so (`was` in the photo's facts, ignored by older builds), and goes on understanding it from other devices. A device that takes the photo over keeps that name too, or else the content hash it was told, and passes it on (`catalog::keep_was`): a third device may hear of the photo from there first.
 - Incoming photos with a SHA-1 key are immediately checked against connected Immich servers by checksum (linked instead of re-uploaded). Link-only photos fetch originals from Immich, not peers.
 
 ## Immich collections
@@ -66,6 +68,18 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 3. Threads never access the catalog directly; `sync.tick` (called 1/s by app while sync runs) services requests on the single catalog writer.
 4. Trigger cadence: ~2 s after local change, 20 s idle, or immediate via **Sync Now**.
 5. Peer input is hostile: a message is an error, never a panic, when cut short, naming a depth other than `none`/`thumb`/`preview`/`full`, asking for more than `MAX_GETS` (64) files, or declaring a file larger than `proto::max_blob(depth)` (`MAX_THUMB` 32 MiB for a thumbnail, else `MAX_BLOB`); checked before any byte is read, and by the sender before sending.
+6. Checking what arrives: a preview by its header; an original against its key, or against `Blob.sha1` when the sender states one.
+   - The sender hashes a JPEG original before it sends it (`wire::look`). A file that is no longer the one its key names, but is the one the catalog describes (its content hash), had metadata written into it: it goes with the SHA-1 it has now. One that neither describes was changed by another program and not reloaded since, or is damaged: it is answered "not here". Other formats are sent unread, for the receiver to check.
+   - `Get.restated` says that the asker understands `Blob.sha1` and `Wait`. All are additions to protocol 3: an older build of the same release doesn't send the first, and is told "not here" for a rewritten original (it asks again after 10 minutes) instead of being sent a file it would call damaged.
+   - While a file is hashed the asker is told to wait (`Wait`, every 2 s), as it gives up on an answer after 10 or 30 s. An older build can't be told: a file that takes longer than 5 s to hash is "not here" for it.
+   - A rewritten original is only sent under a `sha1:` key. A content-hash key goes with the bytes: with others the photo would become another one on the device that asked.
+   - The receiver keeps the key and records the content hash, size and dimensions of the file that came (`catalog::original_arrived`), so it can pass the file on.
+   - A file that fails its check is thrown away, logged and named as the device's error until it comes whole (for 11 minutes at most, unless it fails again: `Hub::failed_from`); the files after it still come. It is not asked for again for 10 minutes, or at once from its start when it was carried on from a `.part` file.
+7. One file doesn't hold up the rest:
+   - The `.part` file is opened before the file is asked for. One that can't be written here, or can't take its place once it came, is named and left for 10 minutes; the rest go on. Only a full drive ends the exchange.
+   - The protocol has no message for a file that stops being readable halfway, so that ends the exchange, as a lost connection does. The next one carries on from the `.part` file. The sender reads the first MiB from there before it announces the file, and answers "not here" if it can't.
+   - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read).
+   - On Windows a photo's file in `Synced` gets a name Windows allows (`what?.jpg` becomes `what-.jpg`).
 
 ## Thumbnails and previews
 
@@ -143,9 +157,19 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   and lingered on again. Other devices don't track what this one holds (`Item::Photo::here` isn't read): one that
   asks this device for the preview is told it isn't here, as for any file it lacks.
 
+## Pairing by address
+
+`sync.pairAddress {address}` (`Service::pair_address`) pairs with a device mDNS doesn't find, on the same path as `sync.pair`:
+
+- The address goes through `parse_address`; the lookup (at most 3 s) and the connection (5 s) are on the pairing's thread. A pairing cancelled meanwhile stops before the other device is asked.
+- Nothing about who may pair changes: the other device must be looking for devices (its Sync tab is open), both people confirm the code, and nothing is stored before both did. With no advertised id to compare with, the device that answers is refused if it is this one, or if it is known here under another key.
+- The side that typed stores what was typed as the peer's `address`, in place of an older one. It also sends its listening port (`port` in the pairing request, only when dialling a typed address); the other side stores the connection's source IP with that port, if it has no address for the device yet. Nothing but the port is taken from the message, and a loopback or link-local source is not stored. Versions before the field ignore it and don't send it: then only the typing side has an address.
+- Both need one: a device starts exchanges only with devices it can reach. An exchange carries changes both ways whoever starts it, but the regular look-in every 20 s is the job of the device with the lower id, so with one address changes can wait until the device that has it sends something.
+- `pairing.problem` in `sync.status` names a failure there is something to do about: `unreachable`, `notLooking`, `itself`.
+
 ## Files on disk
 
-- `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local addresses as `addresses` (`ip:port`), shown under This Device. An optional per-peer `address`, set in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again keeps it; connections still go through the paired handshake).
+- `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local IPv4 addresses as `addresses` (`ip:port`), shown under This Device. The listener is IPv4 only on purpose (a global IPv6 address has no NAT in front of it), so IPv6 addresses aren't listed; a typed one is still dialled. An optional per-peer `address`, set by a pairing by address or in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again from the found list keeps it; connections still go through the paired handshake).
 - `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
 - `<catalogue>/sync/previews.json`: previews kept on open, by photo key: last viewed (Unix ms) and size.
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
@@ -157,6 +181,6 @@ Tracked in [gaps.md](gaps.md) (gaps 31–33):
 - Virtual copies, versions, history, and hierarchical keyword trees do not sync.
 - Requires matching `lcc_sync::proto::VERSION` (3 since thumbnails; older refused with "update the app on both devices") and `lcc_sync::proto::release_line` (first two version numbers; patch releases sync, #1294). Pairing `lcc-peer-v2` (≥26.47.0) rejects ≤26.46 ("connection closed" on older peer).
 - Max clock skew: 5 minutes (refused with error beyond that).
-- mDNS is LAN only (devices across a VPN need a manual `address`); mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
+- mDNS is LAN only (devices across a VPN are paired by address); mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
 - Re-importing identical bytes maps to the existing photo, not a new one.
 - Tested over loopback on a single machine only; untested between separate physical devices.

@@ -249,28 +249,35 @@ fn write_cached_plan(driver_sig: &str, precision: ActivePrecision, program_fp: u
     }
 }
 
+/// The lock, unless someone holds it: for the UI thread, which must not wait behind a device being made.
+fn free<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Clear broken device state and any cached failure so that a retry (or settings change) can attempt GPU initialization again.
 pub fn reset() {
+    // never waits (Settings calls it on the UI thread): a slot held by a device being made has nothing to forget
     for (i, b) in BROKEN.iter().enumerate() {
         let was_broken = b.swap(false, Ordering::Relaxed);
         if let Some(w) = BROKEN_WHY.get(i) {
             *w.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
-        if let Some(slot) = DEVS.get(i) {
-            let mut dev = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if was_broken || matches!(&*dev, Some(Err(_))) {
-                *dev = None;
-            }
+        if let Some(mut dev) = DEVS.get(i).and_then(free)
+            && (was_broken || matches!(&*dev, Some(Err(_))))
+        {
+            *dev = None;
         }
     }
+    if let Some(mut auto) = free(&AUTO_DEV)
+        && (matches!(&*auto, Some(Err(_))) || matches!(&*auto, Some(Ok(d)) if d.broken.load(Ordering::Relaxed)))
     {
-        let mut auto = AUTO_DEV.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(&*auto, Some(Err(_))) || matches!(&*auto, Some(Ok(d)) if d.broken.load(Ordering::Relaxed)) {
-            *auto = None;
-        }
+        *auto = None;
     }
-    if let Some(map) = NAMED_DEVS.get() {
-        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(mut map) = NAMED_DEVS.get().and_then(free) {
         map.retain(|_, v| matches!(v, Ok(d) if !d.broken.load(Ordering::Relaxed)));
     }
 }
@@ -324,13 +331,14 @@ pub fn broken_reason_on(card: Card) -> Option<String> {
 
 /// Why the GPU stopped being used for faces (a device error) on every card a new model could go to, if it did.
 pub fn broken_reason() -> Option<String> {
-    let second_failed = DEVS.first().is_some_and(|m| matches!(&*m.lock().unwrap_or_else(PoisonError::into_inner), Some(Err(_))));
+    let second_failed = DEVS.first().and_then(free).is_some_and(|m| matches!(&*m, Some(Err(_))));
     let second_usable = broken_reason_on(Card::Second).is_none() && !second_failed;
     if second_usable { None } else { broken_reason_on(Card::Editing) }
 }
 
 /// The graphics cards usable for face acceleration (populates the adapter list if not yet cached).
 pub fn available_devices() -> Vec<AdapterEntry> {
+    crate::steps::note_driver_ask();
     let cached = crate::adapters();
     if !cached.is_empty() {
         return cached;
@@ -520,7 +528,7 @@ pub(crate) fn auto_card_for(entries: &[AdapterEntry], idx: usize) -> Card {
 
 fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
     let instance = new_compute_instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::backend::enumerate("for faces", &instance, backends);
     let entries = crate::remember_adapters(&adapters);
     let wanted_hit = crate::backend::wanted_adapter().and_then(|wanted| {
         entries.iter().enumerate().find(|(_, e)| e.usable && crate::backend::adapter_name_matches(&wanted, &e.name)).map(|(i, e)| (i, e.key.clone()))
@@ -545,7 +553,7 @@ fn make_auto_device(backends: wgpu::Backends) -> Result<Dev, String> {
 
 fn make_named_device(backends: wgpu::Backends, key: AdapterKey) -> Result<Dev, String> {
     let instance = new_compute_instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::backend::enumerate("for faces", &instance, backends);
     let entries = crate::remember_adapters(&adapters);
     let found = crate::cards::find_card(&entries, &key, |_| true);
     let idx = found.ok_or_else(|| format!("graphics card `{}` is not available", key.name))?;
@@ -781,6 +789,7 @@ pub fn accelerator_on(card: Card) -> Result<Arc<FaceGpu>, String> {
 /// A GPU accelerator bound explicitly to `device` (`None`/`"auto"` = prefer NVIDIA/dedicated, `"cpu"` = refused,
 /// `"nvidia"` = dedicated NVIDIA, or an `AdapterKey` string) and `precision`.
 pub fn accelerator_for(device: Option<&str>, precision: Precision) -> Result<Arc<FaceGpu>, String> {
+    crate::steps::note_driver_ask();
     let effective_prec = match precision {
         Precision::Auto => lcc_brand::env("FACE_PRECISION").and_then(|s| Precision::parse(&s)).unwrap_or(Precision::Auto),
         other => other,
@@ -1841,6 +1850,12 @@ mod tests {
         }
         reset();
         assert_eq!(broken_reason_on(Card::Second), None);
+
+        // Settings calls it on the UI thread: no waiting behind a device being made (here, one test: `reset` clears
+        // the flags above for the whole process)
+        let _making = AUTO_DEV.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = crate::deadline::within(Some(std::time::Duration::from_secs(5)), reset);
+        assert_eq!(done, crate::deadline::Waited::Done(()));
     }
 
     /// Both FP32 and FP16 face kernels validate with naga without a GPU.

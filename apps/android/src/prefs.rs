@@ -137,8 +137,8 @@ mod tests {
 
     #[test]
     fn decode_sanitizes_like_other_load_paths() {
-        let raw = UiState { develop_classic: false, ..UiState::default() };
+        let raw = UiState { zoom_list: "no such level".into(), ..UiState::default() };
         let ui = decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(ui.develop_classic, "a loaded state goes through UiState::sanitized");
+        assert_eq!(ui.zoom_list, UiState::default().zoom_list, "a loaded state goes through UiState::sanitized");
     }
 }

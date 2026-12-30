@@ -24,6 +24,18 @@ pub struct Url {
 
 impl Url {
     pub fn parse(s: &str) -> Result<Url, NetError> {
+        Url::parse_as(s, false)
+    }
+
+    /// [`Url::parse`] for the address of a device on the local network that the person typed or picked, such as a
+    /// printer: the host may also be a name with non-ASCII letters, or an IPv6 address with its zone
+    /// (`[fe80::1%en0]`, or `%25en0` as RFC 6874 writes it). Both are resolved by the system; the zone is left out of
+    /// the `Host` header. Only for a printer's address, never for a redirect or another service's link.
+    pub fn parse_local(s: &str) -> Result<Url, NetError> {
+        Url::parse_as(s, true)
+    }
+
+    fn parse_as(s: &str, local: bool) -> Result<Url, NetError> {
         let bad = |why: &str| NetError::BadUrl(why.to_string());
         if s.len() > MAX_URL {
             return Err(bad("longer than 16 KiB"));
@@ -49,6 +61,7 @@ impl Url {
             return Err(bad("credentials in URLs are not supported"));
         }
         let default_port = if tls { 443 } else { 80 };
+        let mut zone = None;
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let end = v6.find(']').ok_or_else(|| bad("unterminated IPv6 address"))?;
             let host = v6.get(..end).unwrap_or_default();
@@ -58,6 +71,14 @@ impl Url {
                 None if after.is_empty() => default_port,
                 None => return Err(bad("text after the IPv6 address")),
             };
+            let (host, z) = match host.split_once('%') {
+                Some((h, z)) if local => (h, Some(z.strip_prefix("25").filter(|rest| !rest.is_empty()).unwrap_or(z))),
+                _ => (host, None),
+            };
+            if z.is_some_and(|z| z.is_empty() || !z.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))) {
+                return Err(bad("bad IPv6 zone"));
+            }
+            zone = z;
             (host.to_string(), port)
         } else {
             match authority.rsplit_once(':') {
@@ -68,17 +89,31 @@ impl Url {
         if host.is_empty() {
             return Err(bad("no host"));
         }
-        if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        // (beyond ASCII, a local name may hold anything that shows: an accent can be a mark of its own)
+        let unseen = |c: char| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        };
+        let letter = |c: char| c.is_ascii_alphanumeric() || (local && !c.is_ascii() && !unseen(c));
+        if !host.chars().all(|c| letter(c) || matches!(c, '.' | '-' | '_' | ':')) {
             return Err(bad("host has unsupported characters (use the punycode form)"));
         }
         let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
         let path = remove_dot_segments(&path);
-        Ok(Url { tls, host: host.to_ascii_lowercase(), port, path })
+        // (the zone names a network interface: its case is kept)
+        let host = host.to_ascii_lowercase();
+        let host = match zone {
+            Some(z) => format!("{host}%{z}"),
+            None => host,
+        };
+        Ok(Url { tls, host, port, path })
     }
 
-    /// The `Host` header value (port only when not the default).
+    /// The `Host` header value (port only when not the default; never an IPv6 zone).
     pub fn host_header(&self) -> String {
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        let bare = self.host.split('%').next().unwrap_or(&self.host);
+        let host = if bare.contains(':') { format!("[{bare}]") } else { bare.to_string() };
         if self.port == self.default_port() { host } else { format!("{host}:{}", self.port) }
     }
 
@@ -194,6 +229,32 @@ mod tests {
             assert_eq!((v6.host.as_str(), v6.port, v6.path.as_str()), ("::1", 2283, "/"));
             assert_eq!(v6.host_header(), "[::1]:2283");
             assert_eq!(Url::parse("http://h?q").unwrap().path, "/?q");
+        }
+        // a local device's address: a zone and non-ASCII names, only through `parse_local`
+        {
+            let z = Url::parse_local("http://[FE80::1%En0]:631/ipp").unwrap();
+            assert_eq!((z.host.as_str(), z.port), ("fe80::1%En0", 631));
+            assert_eq!(z.host_header(), "[fe80::1]:631");
+            assert_eq!(Url::parse_local("http://büro-drucker.local:631/").unwrap().host, "büro-drucker.local");
+            assert_eq!(Url::parse_local("http://プリンタ.local/").unwrap().host, "プリンタ.local");
+            assert_eq!(Url::parse_local("http://bu\u{308}ro.local/").unwrap().host, "bu\u{308}ro.local");
+            assert_eq!(Url::parse_local("http://[fe80::1%25en0]/").unwrap().host, "fe80::1%en0");
+            assert_eq!(Url::parse_local("http://[fe80::1%25]/").unwrap().host, "fe80::1%25", "a zone that is the number 25");
+            for s in ["http://[fe80::1%en0]/", "http://büro-drucker.local/"] {
+                assert!(Url::parse(s).is_err(), "{s}");
+            }
+            for s in [
+                "http://[fe80::1%]/",
+                "http://[fe80::1%a b]/",
+                "http://[fe80::1%a/b]/",
+                "http://[fe80::1%a%b]/",
+                "http://a%b/",
+                "http://é@h/",
+                "http://h\r\n/",
+                "http://a\u{202e}b/",
+            ] {
+                assert!(Url::parse_local(s).is_err(), "{s}");
+            }
         }
         // hostile urls are errors
         {

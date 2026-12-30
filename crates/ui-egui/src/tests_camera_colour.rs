@@ -189,3 +189,90 @@ fn contrast_mode_switch_never_covers_its_label() {
         }
     }
 }
+
+/// A raw of a camera that only this test has, with a camera profile for it in the library (`dcp:camera-colour-test`).
+fn with_camera_profile() -> Headless {
+    let dcp = lcc_raw::dcp::Dcp {
+        model: "TESTMAKE COLOURTICK1".into(),
+        name: "Chart".into(),
+        copyright: String::new(),
+        color: lcc_raw::ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(lcc_raw::Mat3([[0.7, -0.1, -0.05], [-0.5, 1.3, 0.2], [-0.1, 0.25, 0.65]])), None],
+            ..Default::default()
+        },
+    };
+    lcc_engine::camera_profiles::install_dcps();
+    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> = lcc_raw::dcp::library().into_iter().map(|(k, d)| (k, (*d).clone())).collect();
+    list.push((PROFILE.into(), dcp));
+    lcc_raw::dcp::install_library(list);
+    let mut session = lcc_engine::Session::new();
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/photos/DSC_0001.NEF".into() }, "DSC_0001.NEF", "NEF", 6048, 4032, "2026-10-18");
+    p.meta.camera = "TESTMAKE COLOURTICK1".into();
+    p.kind = lcc_catalog::MediaKind::Raw;
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    // (as a decode does: with a profile on, the file has colour matrices and there is nothing to switch to)
+    let loader: FileLoader = Arc::new(move |_, _, options| {
+        let mut img = lcc_raster::Rgb32f::new(48, 32);
+        img.data.fill([0.18; 3]);
+        Ok((img, SourceInfo { raw: true, colorimetric: options.camera != PROFILE, ..SourceInfo::default() }))
+    });
+    session.media.file_loader = Some(loader);
+    let app = LccApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [1]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h
+}
+
+const PROFILE: &str = "dcp:camera-colour-test";
+
+/// Either form of the row: the tick, or the greyed-out one that keeps its place.
+fn any_row(h: &Headless) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w.starts_with("check:profile.cameraColour"))
+}
+
+fn choose(h: &mut Headless, camera: &str) {
+    let mut d = (*h.app.session.develop_of(PhotoId(1)).unwrap()).clone();
+    d.profile.camera = camera.into();
+    h.app.session.set_develop(PhotoId(1), d, "test").unwrap();
+}
+
+#[test]
+fn calibrated_camera_colour_goes_with_a_camera_profile_and_returns_without_it() {
+    let mut h = with_camera_profile();
+    choose(&mut h, "lc");
+    h.settle(SETTLE);
+    assert!(shown(&h), "offered without a camera profile");
+    choose(&mut h, PROFILE);
+    // from the first frame on, before the photo has been decoded with the profile
+    for frame in 0..4 {
+        h.step();
+        assert!(!any_row(&h), "no tick and no stand-in for it, frame {frame}");
+    }
+    h.settle(SETTLE);
+    assert!(!any_row(&h), "nor once it has been decoded");
+    choose(&mut h, "lc");
+    h.settle(SETTLE);
+    assert!(shown(&h), "back without the profile");
+}
+
+#[test]
+fn a_tick_left_on_is_hidden_and_kept_under_a_camera_profile() {
+    let mut h = with_camera_profile();
+    choose(&mut h, "lc");
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "check:profile.cameraColour"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    choose(&mut h, PROFILE);
+    h.settle(SETTLE);
+    assert!(!any_row(&h));
+    assert_eq!(colour(&h), CameraColour::Colorimetric, "the choice is kept for later");
+    choose(&mut h, "lc");
+    h.settle(SETTLE);
+    assert!(shown(&h));
+}

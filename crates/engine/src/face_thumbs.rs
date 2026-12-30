@@ -164,8 +164,9 @@ fn build_lane(lane: Vec<crate::media::RenderJob>, cancel: &AtomicBool, count: &C
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let outcome = if let Some((cache, key)) = &job.cache {
-            if cache.dims(*key).is_some() {
+        let outcome = if let Some(jc) = &job.cache {
+            let cache = jc.cache();
+            if cache.dims(jc.asked()).is_some() {
                 TileOutcome::Cached
             } else if job.larger_face_keys.iter().any(|k| cache.dims(*k).is_some()) {
                 TileOutcome::Reused

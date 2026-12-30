@@ -52,7 +52,7 @@ impl Request {
             Operation::Text(text) if text.len() <= 4096 && text.split([',', ';']).any(|p| !p.trim().is_empty()) => {}
             Operation::Clicks(clicks)
                 if !clicks.is_empty()
-                    && clicks.len() <= 64
+                    && clicks.len() <= crate::MAX_CLICKS
                     && clicks.iter().all(|c| {
                         c.iter().all(|v| v.is_finite()) && (0.0..=1.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]) && (c[2] == 0.0 || c[2] == 1.0)
                     })
@@ -385,6 +385,15 @@ mod tests {
             x.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         }
         (c, s)
+    }
+
+    #[test]
+    fn a_click_request_is_valid_up_to_the_models_click_cap() {
+        let request = |n: usize| Request { width: 0, height: 0, temporary: false, operation: Operation::Clicks(vec![[0.5, 0.5, 1.0]; n]) };
+        assert!(request(crate::MAX_CLICKS - 1).validate().is_ok());
+        assert!(request(crate::MAX_CLICKS).validate().is_ok(), "exactly the cap");
+        assert!(request(crate::MAX_CLICKS + 1).validate().is_err(), "one over the cap");
+        assert!(request(0).validate().is_err(), "no clicks");
     }
 
     #[test]

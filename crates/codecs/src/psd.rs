@@ -1,8 +1,9 @@
 //! PSD/PSB merged-composite reader (8/16/32-bit gray, RGB, CMYK, indexed, duotone-as-gray;
-//! raw or PackBits RLE; ICC 1039, EXIF 1058, XMP 1060; merged transparency when layer count < 0)
+//! raw or PackBits RLE; ICC 1039, EXIF 1058, XMP 1060; merged transparency as
+//! [`lcc_psd::file::merged_alpha_in_section`] finds it)
 //! and flat-file writer ([`encode`], 8/16-bit gray/RGB).
 
-use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
+use crate::convert::{Buf, Meta, Model, Raw, VISIBLE_ALPHA, check_size, finish};
 use crate::encode::{EncodeImage, EncodeMeta, Samples};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
@@ -65,18 +66,13 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 
     let res_len = r.u32()? as usize;
     let res = r.take(res_len)?;
-    let (icc, exif, xmp) = resources(res);
+    let (icc, exif, xmp, named_channels) = resources(res);
 
-    // Negative layer count indicates merged-image transparency.
     let lm_len = if psb { r.u64()? } else { u64::from(r.u32()?) };
     let lm = r.take(usize::try_from(lm_len).map_err(|_| err("truncated"))?)?;
-    let merged_transparency = if lm.len() >= if psb { 10 } else { 6 } {
-        let off = if psb { 8 } else { 4 };
-        let count = i16::from_be_bytes([lm[off], lm[off + 1]]);
-        count < 0
-    } else {
-        false
-    };
+    let ps_version = if psb { lcc_psd::Version::Psb } else { lcc_psd::Version::Psd };
+    let ps_header = lcc_psd::Header::new(ps_version, width as u32, height as u32, channels as u16, depth, lcc_psd::ColorMode::from_u16(mode));
+    let merged_transparency = lcc_psd::file::merged_alpha_in_section(&ps_header, lm, named_channels);
 
     let compression = r.u16()?;
     let bpc = match depth {
@@ -202,8 +198,32 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
             }
         }
     };
+    // A transparent RGB merged image is stored matted against white (gray and CMYK are read as
+    // stored, as `lcc_psd`'s composite reader does): the matte comes off, or flattening the result
+    // onto white would whiten it a second time.
+    let mut buf = buf;
+    if alpha && mode == 3 {
+        unmatte(&mut buf);
+    }
     let raw = Raw { width, height, model, alpha, premultiplied: false, buf, bit_depth: depth as u8 };
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (width as u32, height as u32), opts)
+}
+
+/// Take the white matte off interleaved RGBA samples, leaving straight colour.
+fn unmatte(buf: &mut Buf) {
+    fn each<T: Copy + PartialEq>(v: &mut [T], opaque: T, f: impl Fn(T, T) -> T) {
+        for [r, g, b, a] in v.as_chunks_mut::<4>().0 {
+            if *a != opaque {
+                (*r, *g, *b) = (f(*r, *a), f(*g, *a), f(*b, *a));
+            }
+        }
+    }
+    match buf {
+        Buf::U8(v) => each(v, u8::MAX, lcc_psd::pixels::unmatte_u8),
+        Buf::U16(v) => each(v, u16::MAX, lcc_psd::pixels::unmatte_u16),
+        // (next to no alpha, a float sample is left as stored rather than divided into a huge number)
+        Buf::F32(v) => each(v, 1.0, |c, a| if a >= VISIBLE_ALPHA { lcc_psd::pixels::unmatte_f32(c, a) } else { c }),
+    }
 }
 
 /// The largest side a PSD (version 1) may have; larger documents need PSB.
@@ -363,7 +383,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let cm_len = r.u32()? as usize;
     let color_mode_data = r.take(cm_len)?;
     let res_len = r.u32()? as usize;
-    let (_, exif, _) = resources(r.take(res_len)?);
+    let (_, exif, ..) = resources(r.take(res_len)?);
     let lm_len = if psb { r.u64()? as usize } else { r.u32()? as usize };
     r.take(lm_len)?;
     let compression = r.u16()?;
@@ -417,35 +437,40 @@ fn zeroed<T: Clone + Default>(len: usize, too_large: impl Fn() -> Error) -> Resu
     Ok(v)
 }
 
-/// PackBits: decode one row into `row` (pre-zeroed, so short run data leaves zero padding).
-/// A run that would write past the end of the row is an error; trailing bytes are ignored.
+/// PackBits: decode one row into `row`. The run data must fill the row: data that ends early or runs
+/// past the row is damage and refused, as the document reader (`lcc_psd::compression::packbits`)
+/// refuses it. Bytes left once the row is full are ignored.
 fn unpackbits(mut src: &[u8], row: &mut [u8]) -> Result<()> {
+    let short = || err("RLE row ends before its width");
+    let long = || err("RLE row overruns its width");
     let mut at = 0;
     while at < row.len() {
-        let Some((&h, rest)) = src.split_first() else { break };
+        let (&h, rest) = src.split_first().ok_or_else(short)?;
         src = rest;
         let h = h as i8;
         if h >= 0 {
             let n = h as usize + 1;
-            let lit = src.get(..n).unwrap_or(src);
-            let dst = row.get_mut(at..at + lit.len()).ok_or_else(|| err("RLE row overruns its width"))?;
-            dst.copy_from_slice(lit);
-            at += lit.len();
-            src = src.get(n..).unwrap_or(&[]);
+            let (lit, rest) = src.split_at_checked(n).ok_or_else(short)?;
+            row.get_mut(at..at + n).ok_or_else(long)?.copy_from_slice(lit);
+            at += n;
+            src = rest;
         } else if h != -128 {
             let n = (1 - h as isize) as usize;
-            let Some((&b, rest)) = src.split_first() else { break };
+            let (&b, rest) = src.split_first().ok_or_else(short)?;
             src = rest;
-            row.get_mut(at..at + n).ok_or_else(|| err("RLE row overruns its width"))?.fill(b);
+            row.get_mut(at..at + n).ok_or_else(long)?.fill(b);
             at += n;
         }
     }
     Ok(())
 }
 
-fn resources(mut b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>) {
+/// ICC, EXIF and XMP (the first of each, as `lcc_psd::PsdFile::resource` answers), and whether a
+/// resource names the extra channels. Blocks of every signature the document reader takes are walked.
+fn resources(mut b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>, bool) {
     let (mut icc, mut exif, mut xmp) = (None, None, None);
-    while b.len() >= 12 && &b[0..4] == b"8BIM" {
+    let mut named = false;
+    while b.len() >= 12 && b.first_chunk::<4>().is_some_and(|s| lcc_psd::resources::SIGNATURES.contains(s)) {
         let id = u16::from_be_bytes([b[4], b[5]]);
         let name_len = b[6] as usize;
         let name_total = (1 + name_len + 1) & !1;
@@ -457,15 +482,15 @@ fn resources(mut b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)
         let start = p + 4;
         let Some(data) = start.checked_add(size).and_then(|end| b.get(start..end)) else { break };
         match id {
-            1039 => icc = Some(data.to_vec()),
-            1058 => exif = Some(if data.starts_with(b"Exif\0\0") { data[6..].to_vec() } else { data.to_vec() }),
-            1060 => xmp = Some(String::from_utf8_lossy(data).trim_end_matches('\0').to_string()),
-            _ => {}
+            1039 if icc.is_none() => icc = Some(data.to_vec()),
+            1058 if exif.is_none() => exif = Some(data.strip_prefix(b"Exif\0\0").unwrap_or(data).to_vec()),
+            1060 if xmp.is_none() => xmp = Some(String::from_utf8_lossy(data).trim_end_matches('\0').to_string()),
+            _ => named |= lcc_psd::resources::ids::ALPHA_CHANNEL_NAMES.contains(&id) && !data.is_empty(),
         }
         let next = start + ((size + 1) & !1);
         b = b.get(next..).unwrap_or(&[]);
     }
-    (icc, exif, xmp)
+    (icc, exif, xmp, named)
 }
 
 #[cfg(test)]
@@ -495,14 +520,60 @@ mod tests {
         let mut out = [0u8; 6];
         unpackbits(&[0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A], &mut out).unwrap();
         assert_eq!(out, [0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A]);
-        // Short run data is zero-padded.
+        // bytes after a full row are ignored
+        let mut out = [0u8; 2];
+        unpackbits(&[0x01, 7, 8, 0x05, 9], &mut out).unwrap();
+        assert_eq!(out, [7, 8]);
+    }
+
+    /// Run data that does not fill its row is damage: no zero padding.
+    #[test]
+    fn packbits_short_data_is_an_error() {
         let mut out = [0u8; 4];
-        unpackbits(&[0x01, 1], &mut out).unwrap();
-        assert_eq!(out, [1, 0, 0, 0]);
-        // Truncated literal run: copies what is there.
-        let mut out = [0u8; 4];
-        unpackbits(&[0x03, 7, 8], &mut out).unwrap();
-        assert_eq!(out, [7, 8, 0, 0]);
+        // nothing at all, a run one byte short of the row, a literal cut off, a repeat without its byte
+        for src in [&[][..], &[0x02, 1, 2, 3], &[0x03, 7, 8], &[0xFD], &[0x80]] {
+            let e = unpackbits(src, &mut out).unwrap_err();
+            assert!(matches!(e, Error::Malformed(_, ref m) if m.contains("ends before")), "{src:?}: {e:?}");
+        }
+        unpackbits(&[0x03, 1, 2, 3, 4], &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4]);
+    }
+
+    /// The two PackBits decoders in the tree accept the same rows, with the same bytes.
+    #[test]
+    fn packbits_agrees_with_the_document_reader() {
+        let alphabet = [0u8, 1, 2, 5, 0x7F, 0x80, 0x81, 0xFD, 0xFF];
+        let mut inputs = vec![Vec::new()];
+        let mut from = 0;
+        for _ in 0..4 {
+            let to = inputs.len();
+            for i in from..to {
+                for b in alphabet {
+                    let mut next: Vec<u8> = inputs[i].clone();
+                    next.push(b);
+                    inputs.push(next);
+                }
+            }
+            from = to;
+        }
+        for src in &inputs {
+            for width in 0..6 {
+                let mut row = vec![0u8; width];
+                let flat = unpackbits(src, &mut row).ok().map(|()| row);
+                assert_eq!(flat, lcc_psd::compression::packbits::decode(src, width).ok(), "{src:?} into {width}");
+            }
+        }
+    }
+
+    /// A damaged run-length file is refused, not imported with black runs.
+    #[test]
+    fn a_short_rle_row_refuses_the_file() {
+        // 4 × 1 gray 8-bit: the row's counted bytes are a literal of 2
+        let mut b = header(1, 4, 1, 8, 1, 1);
+        b.extend_from_slice(&3u16.to_be_bytes());
+        b.extend_from_slice(&[0x01, 9, 9]);
+        let e = decode(&b, &DecodeOptions::default()).unwrap_err();
+        assert!(matches!(e, Error::Malformed(_, ref m) if m.contains("ends before")), "{e:?}");
     }
 
     #[test]
@@ -571,6 +642,9 @@ mod tests {
         // 2 × 2 gray 16-bit with an extra (unused) channel whose data is absent: only the used
         // plane is decoded. Row: repeat run of 4 bytes 0x80 -> samples 0x8080.
         let mut b = header(2, 2, 2, 16, 1, 1);
+        // the channel is named (resource 1006), as a saved selection is: unnamed it would be transparency
+        let names = *b"8BIM\x03\xee\0\0\0\0\0\x02\x01a";
+        b.splice(30..34, (names.len() as u32).to_be_bytes().into_iter().chain(names));
         for _ in 0..4 {
             b.extend_from_slice(&2u16.to_be_bytes());
         }

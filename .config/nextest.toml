@@ -9,3 +9,15 @@ fail-fast = false
 slow-timeout = { period = "120s", terminate-after = 5 }
 failure-output = "immediate-final"
 final-status-level = "flaky"
+
+# The nightly's GPU equivalence tests on a software adapter (lavapipe, WARP). A driver that hangs once can hang
+# every render after it, so nothing is retried and the first failure ends the run. A test is killed after 6 minutes; the
+# slowest took 2 min 46 s on WARP (December 2026, all tests in one process). Here each test has its own process and
+# builds the kernels again, which costs up to about 12 s each on WARP.
+[profile.gpu-software]
+retries = 0
+fail-fast = true
+test-threads = 1
+slow-timeout = { period = "120s", terminate-after = 3 }
+failure-output = "immediate"
+status-level = "pass"

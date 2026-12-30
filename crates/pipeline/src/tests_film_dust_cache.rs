@@ -317,3 +317,99 @@ fn a_mark_grown_by_the_largest_expand_cut_by_the_windows_edge_is_filled_as_in_th
     }
     assert!(worst <= 1, "the window differs from the whole render by up to {worst}");
 }
+
+/// Two places a speck can be, and a pass that marks one of them.
+const SPECKS: [(usize, usize); 2] = [(80, 60), (200, 150)];
+
+fn near(at: (usize, usize), x: usize, y: usize) -> bool {
+    (x as i64 - at.0 as i64).pow(2) + (y as i64 - at.1 as i64).pow(2) <= 4
+}
+
+fn pass_marking(at: (usize, usize)) -> Arc<Plane> {
+    Arc::new(Plane::from_fn(W, H, |x, y| if near(at, x, y) { 0.05 } else { 1.0 }))
+}
+
+/// One photo after another, each pass freed before the next is made (so the next is likely to get the freed
+/// address), over one source: every pass gets its own map, never an earlier one's.
+#[test]
+fn a_new_pass_is_never_given_the_map_of_a_freed_one() {
+    let src = Rgb32f::from_fn(W, H, |_, _| [0.4; 3]);
+    let fd = settings(1.0, 1.0).film_dust;
+    for i in 0..32 {
+        let at = SPECKS[i % 2];
+        let other = SPECKS[(i + 1) % 2];
+        let ir = pass_marking(at);
+        let map = crate::film_dust::cached_map(&ir, &src, &fd).expect("a map");
+        assert!(map.get(at.0, at.1) > 0.0, "photo {i}: its own speck is marked");
+        assert_eq!(map.get(other.0, other.1), 0.0, "photo {i}: the earlier photo's speck is not");
+    }
+}
+
+/// The same through the stage cache of one view: a pass that replaces another (over the same source) is a new
+/// dusted copy, not the freed one's.
+#[test]
+fn a_new_pass_is_never_given_the_dusted_copy_of_a_freed_one() {
+    let src = Arc::new(Rgb32f::from_fn(W, H, |x, y| if near(SPECKS[0], x, y) || near(SPECKS[1], x, y) { [0.02; 3] } else { [0.4; 3] }));
+    let cache = StageCache::default();
+    let s = settings(1.0, 1.0);
+    for i in 0..32 {
+        let (at, other) = (SPECKS[i % 2], SPECKS[(i + 1) % 2]);
+        let info = SourceInfo { infrared: Some(pass_marking(at)), ..SourceInfo::default() };
+        let got = render_cached(&src, &info, &s, &req(), &cache).image;
+        let (filled, left) = (got.data[at.1 * W + at.0][0], got.data[other.1 * W + other.0][0]);
+        assert!(filled > left + 40, "photo {i}: its own speck is filled ({filled}) and the other left ({left})");
+    }
+}
+
+/// A pass's number is the same for its clones and another for every other pass, including one made where a
+/// freed one was.
+#[test]
+fn a_passes_number_is_its_own() {
+    let a = pass_marking(SPECKS[0]);
+    let first = crate::film_dust::pass_id(&a);
+    assert_eq!(crate::film_dust::pass_id(&a.clone()), first);
+    let mut seen = std::collections::HashSet::from([first]);
+    for i in 0..64 {
+        assert!(seen.insert(crate::film_dust::pass_id(&pass_marking(SPECKS[i % 2]))), "pass {i} has an earlier pass's number");
+    }
+    assert_eq!(crate::film_dust::pass_id(&a), first, "still its own after others came and went");
+}
+
+/// One pass over two sources of one size (as a decode and its denoised copy are): the red channel is part of what
+/// the map is made from, so each source has its own.
+#[test]
+fn another_source_under_the_same_pass_has_its_own_map() {
+    let fd = settings(1.0, 1.0).film_dust;
+    // lines that leak into the pass, taken out only when red shows them too
+    let line = |x: usize, y: usize| x % 50 < 2 && (40..200).contains(&y);
+    let bright = |x: usize, y: usize| (x / 25 + y / 25).is_multiple_of(2) && (200..230).contains(&y);
+    let noise = |x: usize, y: usize| (((x * 7919 + y * 104_729) % 97) as f32 / 97.0 - 0.5) * 0.02;
+    let ir = Arc::new(Plane::from_fn(W, H, |x, y| {
+        let k = if line(x, y) {
+            1.0 - 0.075
+        } else if bright(x, y) {
+            1.075
+        } else {
+            1.0
+        };
+        (0.6 + noise(x, y)) * k
+    }));
+    let leaking = Rgb32f::from_fn(W, H, |x, y| {
+        let k = if line(x, y) {
+            0.4
+        } else if bright(x, y) {
+            1.6
+        } else {
+            1.0
+        };
+        [(0.4 + noise(y, x)) * k; 3]
+    });
+    let flat = Rgb32f::from_fn(W, H, |_, _| [0.4; 3]);
+    let want = |src: &Rgb32f| crate::film_dust::infrared_map(&ir, crate::film_dust::red_of(src, &ir).as_ref(), 50.0, 0).expect("a map");
+    assert_ne!(want(&leaking), want(&flat), "the two sources give different maps");
+    for src in [&leaking, &flat, &leaking] {
+        let mut s = fd;
+        s.expand = 0.0;
+        assert_eq!(*crate::film_dust::cached_map(&ir, src, &s).expect("a map"), want(src));
+    }
+}

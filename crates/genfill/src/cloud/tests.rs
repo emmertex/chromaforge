@@ -49,8 +49,6 @@ fn every_provider_round_trips_through_the_mock() {
     for f in ["model", "prompt", "n", "size", "quality", "output_format", "image", "mask"] {
         assert!(openai.fields.iter().any(|x| x == f), "OpenAI field {f}: {:?}", openai.fields);
     }
-    assert!(seen.iter().any(|s| s.path == "/v2beta/stable-image/edit/erase"));
-    assert!(seen.iter().any(|s| s.path == "/v2beta/stable-image/edit/inpaint" && s.fields.iter().any(|f| f == "prompt")));
     assert!(seen.iter().any(|s| s.path == "/v1/flux-tools/erase-v1"));
     // Generative Fill: FLUX.2 [pro] (no mask; selection painted into the picture), never FLUX.1 Fill
     assert!(seen.iter().any(|s| s.path == "/v1/flux-2-pro" && s.fields.iter().any(|f| f == "input_image") && !s.fields.iter().any(|f| f == "mask")));
@@ -86,7 +84,7 @@ fn cancel_and_bad_input_end_cleanly() {
     assert!(matches!(generate(Provider::Fal, KEY, &at, &r, &ctl(&cancel)), Err(GenError::Provider(_))));
     // nothing listens here
     let dead = Endpoint::mock("http://127.0.0.1:9").unwrap();
-    assert!(matches!(generate(Provider::Stability, KEY, &dead, &request(64, 64, "", 1), &ctl(&cancel)), Err(GenError::Network(_))));
+    assert!(matches!(generate(Provider::OpenAi, KEY, &dead, &request(64, 64, "", 1), &ctl(&cancel)), Err(GenError::Network(_))));
 }
 
 #[test]
@@ -116,7 +114,7 @@ fn provider_facts_are_complete() {
     assert!(Provider::Local.is_local() && !SERVICES.iter().any(|p| p.is_local()));
     assert!(l.usd_per_image == 0.0 && l.key_url.is_empty() && l.policy.url.starts_with("https://") && !l.policy.trains_by_default);
     assert_eq!(requests_for(Provider::OpenAi, 3, true), 1);
-    assert_eq!(requests_for(Provider::Stability, 3, true), 3);
+    assert_eq!(requests_for(Provider::Bfl, 3, true), 3);
     assert_eq!(openai_size(300, 100), "1536x1024");
     assert_eq!(openai_size(100, 300), "1024x1536");
     assert_eq!(openai_size(100, 100), "1024x1024");
@@ -196,10 +194,8 @@ fn remove_with_text_is_an_instruction_edit_and_never_an_inpaint() {
     assert!(oa.prompt.as_deref().unwrap_or_default().starts_with("Edit only the masked area"));
     // services without instruction edit refuse plainly, send nothing
     let before = mock.seen().len();
-    for p in [Provider::Stability, Provider::Fal] {
-        let e = generate(p, KEY, &at, &r, &ctl(&cancel)).unwrap_err();
-        assert!(matches!(&e, GenError::Provider(t) if t.contains("clear the text to erase")), "{p:?}: {e}");
-    }
+    let e = generate(Provider::Fal, KEY, &at, &r, &ctl(&cancel)).unwrap_err();
+    assert!(matches!(&e, GenError::Provider(t) if t.contains("clear the text to erase")), "{e}");
     assert_eq!(mock.seen().len(), before);
 }
 
@@ -223,4 +219,17 @@ fn the_selection_is_painted_solid_green() {
     assert_eq!(Intent::of(false, ""), Intent::Erase);
     assert_eq!(Intent::of(false, "x"), Intent::Edit);
     assert_eq!(Intent::of(true, ""), Intent::Fill);
+}
+
+#[test]
+fn a_retired_name_says_so_and_an_unknown_one_does_not() {
+    assert_eq!(Provider::from_id("stability"), None);
+    assert!(Provider::parse("stability").is_err_and(|e| e.contains("retired")));
+    // only the exact name it had is the retired one
+    for other in ["Stability", "stability ", "nobody", ""] {
+        assert!(Provider::parse(other).is_err_and(|e| e.contains("unknown provider") && !e.contains("retired")), "{other:?}");
+    }
+    for p in ALL {
+        assert_eq!(Provider::parse(p.info().id), Ok(p));
+    }
 }

@@ -348,7 +348,7 @@ fn pixels_where(rgb: &[u8], w: usize, h: usize, is: impl Fn(u8, u8, u8) -> bool)
             (n, sx, sy) = (n + 1.0, sx + x as f64 + 0.5, sy + y as f64 + 0.5);
         }
     }
-    (n > 0.0).then(|| (mask, [x0 as f64, y0 as f64, x1 as f64, y1 as f64], (sx / n, sy / n)))
+    (n > 0.0).then_some((mask, [x0 as f64, y0 as f64, x1 as f64, y1 as f64], (sx / n, sy / n)))
 }
 
 fn is_skin(r: u8, g: u8, b: u8) -> bool {

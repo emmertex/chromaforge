@@ -2,8 +2,9 @@
 //! Every EXIF / TIFF / GPS tag of a file as readable `(group, name, value)` rows (the Info
 //! panel's "All Metadata"). Names follow the public TIFF 6.0 / EXIF 2.3 / DNG specifications;
 //! common enumerations are spelled out, everything else is shown as stored. Maker notes and
-//! binary blobs are summarised by size; of a maker note only the lens name is listed (the
-//! Panasonic one, as Panasonic writes no Exif LensModel).
+//! binary blobs are summarised by size. Of the maker notes, a Panasonic lens name is listed (Panasonic writes no
+//! Exif LensModel), a Nikon NEF's compression replaces the Compression value, and a Fujifilm file's recipe
+//! settings are listed as their own rows.
 
 use lcc_tiff::{Ifd, Tiff, Value};
 
@@ -134,11 +135,7 @@ const NAMES: &[(u16, &str)] = &[
 /// GPS tags reuse low numbers, so they are looked up separately.
 fn name(group: &str, tag: u16) -> String {
     let gps = group == "GPS";
-    NAMES
-        .iter()
-        .find(|(t, n)| *t == tag && (n.starts_with("GPS") == gps || (gps && tag > 0x1f)))
-        .map(|(_, n)| n.to_string())
-        .unwrap_or_else(|| format!("Tag 0x{tag:04X}"))
+    NAMES.iter().find(|(t, n)| *t == tag && n.starts_with("GPS") == gps).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Tag 0x{tag:04X}"))
 }
 
 fn rational(n: f64, d: f64) -> String {
@@ -171,6 +168,12 @@ fn enumerated(group: &str, tag: u16, v: i64) -> Option<&'static str> {
     if group == "GPS" {
         return None;
     }
+    // the exposure program and metering mode are named as the rest of the app names them
+    if matches!(tag, 0x8822 | 0x9207) {
+        let code = u16::try_from(v).ok();
+        let m = crate::Metadata { exposure_program: code, metering_mode: code, ..Default::default() };
+        return if tag == 0x8822 { m.exposure_program_name() } else { m.metering_name() };
+    }
     Some(match (tag, v) {
         (0x0112, 1) => "Horizontal (normal)",
         (0x0112, 3) => "Rotated 180°",
@@ -197,13 +200,6 @@ fn enumerated(group: &str, tag: u16, v: i64) -> Option<&'static str> {
         (0x011c, 2) => "Planar",
         (0x0128, 2) => "inches",
         (0x0128, 3) => "centimetres",
-        (0x8822, 1) => "Manual",
-        (0x8822, 2) => "Program",
-        (0x8822, 3) => "Aperture priority",
-        (0x8822, 4) => "Shutter priority",
-        (0x9207, 2) => "Center-weighted average",
-        (0x9207, 3) => "Spot",
-        (0x9207, 5) => "Pattern",
         (0xa001, 1) => "sRGB",
         (0xa001, 0xffff) => "Uncalibrated",
         (0xa402, 0) => "Auto",
@@ -233,10 +229,20 @@ fn enumerated(group: &str, tag: u16, v: i64) -> Option<&'static str> {
     })
 }
 
+/// A text value, cut after [`MAX_TEXT`] characters and then saying how many there are.
+fn shown_text(s: &str) -> String {
+    match s.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => format!("{} … ({} characters)", s.get(..end).unwrap_or_default(), s.chars().count()),
+        None => s.to_string(),
+    }
+}
+
+const MAX_TEXT: usize = 4096;
+
 fn value_text(group: &str, tag: u16, v: &Value) -> String {
     let single = |x: i64| enumerated(group, tag, x).map(str::to_string).unwrap_or_else(|| x.to_string());
     match v {
-        Value::Ascii(s) => s.trim().to_string(),
+        Value::Ascii(s) => shown_text(s.trim()),
         Value::Short(a) if let [x] = a.as_slice() => single(*x as i64),
         Value::Long(a) if let [x] = a.as_slice() => single(*x as i64),
         Value::Short(a) => list(a),
@@ -263,14 +269,16 @@ fn value_text(group: &str, tag: u16, v: &Value) -> String {
         Value::Rational(a)
             if tag == 0x829d
                 && group != "GPS"
-                && let &[(n, d)] = a.as_slice() =>
+                && let &[(n, d)] = a.as_slice()
+                && d != 0 =>
         {
             format!("f/{}", rational(n as f64, d as f64))
         }
         Value::Rational(a)
             if tag == 0x920a
                 && group != "GPS"
-                && let &[(n, d)] = a.as_slice() =>
+                && let &[(n, d)] = a.as_slice()
+                && d != 0 =>
         {
             format!("{} mm", rational(n as f64, d as f64))
         }
@@ -334,7 +342,7 @@ fn nef_compression(v: u32) -> Option<&'static str> {
 fn nikon_nef_compression(tiff: &Tiff, bytes: &[u8]) -> Option<&'static str> {
     let ifd0 = tiff.ifds.first()?;
     let make = ifd0.string(0x010f)?;
-    if !make.to_ascii_uppercase().starts_with("NIKON") {
+    if !crate::nikon::is_nikon(&make) {
         return None;
     }
     let e = ifd0.exif.as_ref()?.get(0x927c)?;
@@ -476,7 +484,10 @@ mod tests {
     /// A little-endian raw with a thumbnail IFD0 (`Compression` 1), a CFA sub-IFD (`Compression`
     /// 34713) and, when `nef` is set, a Nikon maker note whose NEFCompression is that value.
     fn synthetic_raw(nef: Option<u16>) -> Vec<u8> {
-        let make = b"NIKON CORPORATION ";
+        synthetic_raw_by(b"NIKON CORPORATION ", nef)
+    }
+
+    fn synthetic_raw_by(make: &[u8], nef: Option<u16>) -> Vec<u8> {
         let mut note = b"Nikon   II*    ".to_vec();
         note.extend(ifd(&[entry(0x0093, 3, 1, nef.unwrap_or(0) as u32)]));
         let ifd0_len = 2 + 4 * 12 + 4;
@@ -523,6 +534,11 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_nikon_make_is_still_nikon() {
+        assert_eq!(compression(&file_tag_rows(&synthetic_raw_by(b" NIKON CORPORATION\0", Some(3)))), ["Lossless"]);
+    }
+
+    #[test]
     fn dng_raw_sub_ifd_jpeg_is_lossless_but_a_plain_jpeg_tiff_is_not() {
         let b = synthetic_raw(None);
         let pos = b.windows(12).position(|w| w == entry(0x0103, 3, 1, 34713).as_slice()).unwrap();
@@ -550,6 +566,32 @@ mod tests {
         assert_eq!(lens(&file_tag_rows(&jpg)), ["LUMIX G 25/F1.7"]);
         // no Panasonic note, no row
         assert!(lens(&file_tag_rows(&synthetic_raw(Some(3)))).is_empty());
+    }
+
+    #[test]
+    fn a_gps_tag_takes_no_exif_name_and_a_zero_denominator_no_unit() {
+        assert_eq!(name("GPS", 0x0100), "Tag 0x0100");
+        assert_eq!(name("GPS", 0x001d), "GPS Date Stamp");
+        for tag in [0x829d, 0x920a] {
+            assert_eq!(value_text("EXIF", tag, &Value::Rational(vec![(28, 0)])), "");
+        }
+    }
+
+    #[test]
+    fn a_huge_ascii_value_is_cut_and_says_so() {
+        let shown = value_text("EXIF", 0x010e, &Value::Ascii("é".repeat(100_000)));
+        assert!(shown.chars().count() < 5000 && shown.ends_with("… (100000 characters)"), "{}", shown.len());
+        assert_eq!(value_text("EXIF", 0x010e, &Value::Ascii("é".repeat(1000))), "é".repeat(1000));
+    }
+
+    /// The tag list and the rest of the panel call a mode the same thing.
+    #[test]
+    fn exposure_program_and_metering_names_are_the_metadata_ones() {
+        for code in 0..=255u16 {
+            let m = crate::Metadata { exposure_program: Some(code), metering_mode: Some(code), ..Default::default() };
+            assert_eq!(value_text("EXIF", 0x8822, &Value::Short(vec![code])), m.exposure_program_name().unwrap());
+            assert_eq!(value_text("EXIF", 0x9207, &Value::Short(vec![code])), m.metering_name().unwrap());
+        }
     }
 
     /// All Metadata shows a third-stop time as the camera wrote it, not rounded to a whole denominator (#1619).

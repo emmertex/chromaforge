@@ -264,7 +264,7 @@ fn version(bytes: &[u8], b: &BoxRef) -> Option<u8> {
 }
 
 /// `pitm`: the primary item's id (16 bits in version 0, else 32).
-fn primary_item(pitm: &[u8]) -> Option<u32> {
+pub(crate) fn primary_item(pitm: &[u8]) -> Option<u32> {
     match pitm.first()? {
         0 => be16(pitm, 4).map(u32::from),
         _ => be32(pitm, 4),

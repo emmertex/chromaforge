@@ -1,8 +1,8 @@
 # The app in Georgian
 
-- **Activation:** **Edit → Language → ქართული** or **Settings → General → Language** (`language: "ka"` in `ui.json`, command `app.language.georgian`). `CHROMAFORGE_LANGUAGE` accepts `ka`, `ka-GE`, `ka_GE.UTF-8` (saved as `ka`). Never follows OS locale.
-- **Coverage:** all existing catalog keys + all command/slider labels (menus, shortcuts, library, editing, crop, masks, people, import/export, settings, built-in presets/profiles, history, versions, date headings, status, smart-album rule editor, unsaved-changes dialog, embedded release notes). Written from English label meanings without proprietary translation resources.
-- **Untranslated:** lower-layer technical errors, file names, command IDs, template placeholders, user-named albums/presets/metadata, SAM 3 descriptions.
+- **Activation:** **Edit → Language → ქართული** or **Settings → General → Language** (`language: "ka"` in `ui.json`, command `app.language.georgian`). `CHROMAFORGE_LANGUAGE` accepts `ka`, `ka-GE`, `ka_GE.UTF-8` (saved as `ka`). Follows the OS language only while System default is chosen.
+- **Coverage:** all existing catalog keys + all command/slider labels (menus, shortcuts, library, editing, crop, masks, people, import/export, settings, built-in presets/profiles, history, versions, date headings, status, smart-album rule editor, unsaved-changes dialog). Written from English label meanings without proprietary translation resources.
+- **Untranslated:** What's New release notes, lower-layer technical errors, file names, command IDs, template placeholders, user-named albums/presets/metadata, SAM 3 descriptions.
 
 ## Script & fonts
 

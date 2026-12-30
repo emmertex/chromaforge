@@ -113,10 +113,9 @@ fn cli_inspects_and_imports_large_sparse_lightroom_catalog() {
     let imported: Vec<Value> =
         String::from_utf8_lossy(&import.stdout).lines().map(|line| serde_json::from_str(line).expect("CLI JSON line")).collect();
     assert_eq!(imported.len(), 1, "{imported:?}");
-    assert_eq!(imported[0]["result"]["photos"], 1, "{}", imported[0]);
-    assert_eq!(imported[0]["result"]["missing"].as_array().map(Vec::len), Some(1), "{}", imported[0]);
-    assert!(imported[0]["result"]["mapping"]["1"].as_u64().is_some(), "{}", imported[0]);
-    let imported_id = imported[0]["result"]["mapping"]["1"].as_u64().expect("imported photo identity");
+    assert_eq!(imported[0]["result"]["added"], 1, "{}", imported[0]);
+    assert_eq!(imported[0]["result"]["missingCount"], 1, "{}", imported[0]);
+    let imported_id = imported[0]["result"]["firstPhoto"].as_u64().expect("imported photo identity");
 
     let reimport = Command::new(BIN)
         .env(lcc_brand::env_var("NO_PREFS"), "1")
@@ -129,11 +128,8 @@ fn cli_inspects_and_imports_large_sparse_lightroom_catalog() {
     let reimported: Vec<Value> =
         String::from_utf8_lossy(&reimport.stdout).lines().map(|line| serde_json::from_str(line).expect("reimport CLI JSON line")).collect();
     assert_eq!(reimported.len(), 1, "{reimported:?}");
-    assert_eq!(
-        reimported[0]["result"]["mapping"]["1"].as_u64(),
-        Some(imported_id),
-        "UUID identity must retain its photo ID across process restart/reimport"
-    );
+    let counts = |line: &Value| ["added", "unchanged"].map(|key| line["result"][key].as_u64());
+    assert_eq!(counts(&reimported[0]), [Some(0), Some(1)], "the photo is known again across process restart/reimport: {}", reimported[0]);
 
     let persisted = Command::new(BIN)
         .env(lcc_brand::env_var("NO_PREFS"), "1")
@@ -158,10 +154,11 @@ fn cli_inspects_and_imports_large_sparse_lightroom_catalog() {
         serde_json::to_value(&imported_photo.source).expect("serialize persisted source"),
         json!({"type":"file","path":control.photos[0].path})
     );
-    let identity_index: Value =
-        serde_json::from_slice(&std::fs::read(library.join("Interop/lightroom-index.json")).expect("read persisted Lightroom UUID index"))
-            .expect("parse persisted Lightroom UUID index");
-    assert_eq!(identity_index["photos"]["synthetic-large-catalog-uuid"].as_u64(), Some(imported_id));
+    let rows: Vec<_> = reopened.catalog.imports().values().flat_map(|r| r.chunks.values()).flat_map(|c| c.photos.iter()).collect();
+    assert!(
+        rows.iter().any(|r| r.identity == "synthetic-large-catalog-uuid" && r.photo.is_some_and(|p| p.0 == imported_id)),
+        "the image's UUID is kept with its photo: {rows:?}"
+    );
     reopened.close_library().expect("close reopened disposable library");
 
     let after = std::fs::metadata(&catalog).expect("synthetic catalog metadata after CLI");
@@ -521,7 +518,7 @@ fn print_render_writes_a_pdf_and_the_old_dialog_commands_are_gone() {
             "--import",
             input.to_str().unwrap(),
             "print.render",
-            "template=1 Large, Letter",
+            "template=1 Large with Stroke",
             "dpi=72",
             "cropMarks=true",
             &format!("path={}", out.display()),
@@ -1883,4 +1880,24 @@ fn run_reports_a_typed_errors_kind_and_figures() {
     assert_eq!(lines[0]["errorData"]["needed"], 3000, "{lines:?}");
     assert_eq!(lines[0]["error"], "too large for this computer", "{lines:?}");
     assert!(lines[1].get("errorKind").is_none() && lines[1].get("errorData").is_none(), "{lines:?}");
+}
+
+/// A render whose input the import refuses says why (a missing file, a broken raw), not only that it is
+/// "not a readable photo": a public Panasonic sample once failed that way with nothing to go on.
+#[test]
+fn render_of_a_refused_file_says_why() {
+    let missing = tmp("no-such-photo.rw2");
+    let _ = std::fs::remove_file(&missing);
+    let broken = tmp("broken.rw2");
+    let mut bytes = b"IIU    ".to_vec();
+    bytes.resize(4096, 0);
+    std::fs::write(&broken, bytes).unwrap();
+    let out = tmp("refused-out.jpg");
+    for input in [&missing, &broken] {
+        let o = Command::new(BIN).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap()]).output().unwrap();
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr);
+        let last = err.lines().last().unwrap_or_default();
+        assert!(last.contains("not imported: ") && last.len() > input.to_str().unwrap().len() + 16, "{}: {err}", input.display());
+    }
 }

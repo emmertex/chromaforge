@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints a release's notes with a "## Contributors" section listing every PR author since the
-# previous release (docs/release-process.md → Steps → Release notes).
+# previous release, after GitHub's "## New Contributors" section when someone's first PR is in it (docs/release-process.md → Steps → Release notes).
 #
 #   .github/scripts/release-contributors.sh <tag> <notes file> [<previous tag>] > notes.md
 #
@@ -11,8 +11,8 @@
 #
 # The authors come from GitHub's own release-notes generator (the same list the draft started
 # with); bot accounts are left out. Without <previous tag> GitHub picks the previous release itself.
-# An existing "## Contributors" section at the end of the notes is replaced, so a second run
-# changes nothing. Reads the repository from brand.toml (`$BRAND_FILE` if set), because the
+# The generated lines of earlier "## New Contributors" and "## Contributors" sections are
+# replaced, so a second run changes nothing; hand-written text is kept. Reads the repository from brand.toml (`$BRAND_FILE` if set), because the
 # checkout's `gh` default may be the upstream repository.
 set -euo pipefail
 tag="${1:?usage: release-contributors.sh <tag> <notes file> [<previous tag>]}"
@@ -39,14 +39,34 @@ if [ -z "$authors" ]; then
   exit 1
 fi
 
-# notes up to (not including) a trailing "## Contributors" section, without trailing blank lines
+# GitHub's "* @<login> made their first contribution in <url>" lines, bots left out
+newcomers=$(printf '%s\n' "$generated" | awk '
+  { sub(/\r$/, "") }
+  /^## / { on = /^## New Contributors[[:space:]]*$/; next }
+  on && /^\* @[A-Za-z0-9-]+ made their first contribution/')
+
+# The notes without earlier contributor sections. Only what this script or GitHub writes is removed
+# (the heading, blank lines, the @mention lines): hand-written text stays, whatever follows it.
 body=$(awk '
-  { line[NR] = $0 }
-  /^## / { last = NR }
+  function flush(   i) {
+    if (!generated) for (i = 1; i <= n; i++) out[++total] = held[i]
+    n = generated = 0; open = ""
+  }
+  { text = $0; sub(/\r$/, "", text) }
+  open != "" {
+    if (text ~ /^[[:space:]]*$/) { held[++n] = $0; next }
+    if ((open == "new" && text ~ /^\* @[A-Za-z0-9-]+(\[bot\])? made their first contribution/) ||
+        (open == "all" && text ~ /^@[A-Za-z0-9-]+(, @[A-Za-z0-9-]+)*$/)) { held[++n] = $0; generated = 1; next }
+    flush()
+  }
+  text ~ /^## (New )?Contributors[[:space:]]*$/ { open = text ~ /New/ ? "new" : "all"; held[++n] = $0; next }
+  { out[++total] = $0 }
   END {
-    stop = NR
-    if (last && line[last] ~ /^## Contributors[[:space:]]*$/) stop = last - 1
-    for (i = 1; i <= stop; i++) print line[i]
+    flush()
+    while (total && out[total] ~ /^[[:space:]]*$/) total--
+    for (i = 1; i <= total; i++) print out[i]
   }' "$notes")
 list=$(printf '%s\n' "$authors" | sed 's/^/@/' | paste -sd, - | sed 's/,/, /g')
-printf '%s\n\n## Contributors\n\n%s\n' "$body" "$list"
+printf '%s\n' "$body"
+[ -z "$newcomers" ] || printf '\n## New Contributors\n\n%s\n' "$newcomers"
+printf '\n## Contributors\n\n%s\n' "$list"

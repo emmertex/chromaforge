@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 rayon = { workspace = true }
 rustfft = { workspace = true }
 half = { workspace = true }
+web-time = { workspace = true }
 
 [dev-dependencies]
 lcc-tiff = { workspace = true }

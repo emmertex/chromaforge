@@ -40,6 +40,7 @@ pub const GROUPS: &[(&str, &str)] = &[
 
 pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("option:treatment", "light", "Auto · B&W · HDR"),
+    ("option:cameraProfile", "light", "Camera Profile"),
     ("option:wbSelector", "light", "White Balance Selector"),
     ("option:contrastMode", "light", "Contrast Mode"),
     ("option:baseCurve", "light", "Base curve"),

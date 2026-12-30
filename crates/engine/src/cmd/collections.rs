@@ -243,6 +243,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.catalog.alloc_album_id();
     }
     s.commit("Import Collection", Op::Batch { ops })?;
+    // the file's first collection or set, with all inside it
+    super::library::show_made(s, p, AlbumId(first), false)?;
     Ok(json!({"created": created, "photos": matched, "unmatched": unmatched, "id": first}))
 }
 
@@ -262,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Collection Definition",
             [],
             None,
-            "{path | definition, parent?: set id}: recreate collections from a definition; photos are matched by path, else by file name and capture time; one undo step → {created, photos, unmatched, id}",
+            "{path | definition, parent?: set id, show?: bool (show the first one, default false)}: recreate collections from a definition; photos are matched by path, else by file name and capture time; one undo step → {created, photos, unmatched, id}",
             always,
             import
         ),

@@ -68,8 +68,6 @@ pub const DEFAULT_SIZE: [f32; 2] = [900.0, 1340.0];
 const OLD_DEFAULT_SIZE: [f32; 2] = [900.0, 640.0];
 /// The smallest the user can make it (a small screen can make it smaller still).
 pub const MIN_SIZE: [f32; 2] = [620.0, 420.0];
-/// Room kept free around the window on the screen.
-const SCREEN_MARGIN: f32 = 12.0;
 /// Height of the tab row.
 const TAB_H: f32 = 30.0;
 /// Room on each side of a tab's label: the most that lets every tab fit the row (long names, as
@@ -78,46 +76,16 @@ const TAB_PADS: [f32; 3] = [12.0, 9.0, 7.0];
 /// The same in the new look, where the tabs are keys.
 const DENSE_TAB_PADS: [f32; 3] = [15.0, 12.0, 10.0];
 
-/// The sizes the Settings window opens at and may be resized between on `screen`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowSize {
-    pub default: egui::Vec2,
-    pub min: egui::Vec2,
-    pub max: egui::Vec2,
+/// The size the Settings window opens at until the user gives it one: [`DEFAULT_SIZE`], widened to `tabs_w`, the room
+/// its row of tabs takes.
+pub fn opens_at(tabs_w: f32) -> egui::Vec2 {
+    let tabs_w = if tabs_w.is_finite() { tabs_w.ceil() } else { 0.0 };
+    egui::vec2(DEFAULT_SIZE[0].max(tabs_w), DEFAULT_SIZE[1])
 }
 
-/// The Settings window's sizes on `screen`: `saved` (the size the user left it at, else
-/// [`DEFAULT_SIZE`], widened to `tabs_w`, the room its row of tabs takes) within [`MIN_SIZE`] and
-/// the screen. A saved size that is no size at all (NaN, negative: a hand-edited settings file),
-/// or the old default nobody chose, is the default.
-pub fn window_size(screen: egui::Rect, saved: Option<[f32; 2]>, tabs_w: f32) -> WindowSize {
-    let finite = |v: f32| v.is_finite() && v > 0.0;
-    let max = egui::vec2(
-        if finite(screen.width()) { (screen.width() - 2.0 * SCREEN_MARGIN).max(200.0) } else { DEFAULT_SIZE[0] },
-        if finite(screen.height()) { (screen.height() - 2.0 * SCREEN_MARGIN).max(160.0) } else { OLD_DEFAULT_SIZE[1] },
-    );
-    let min = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]).min(max);
-    let fresh = [DEFAULT_SIZE[0].max(if finite(tabs_w) { tabs_w.ceil() } else { 0.0 }), DEFAULT_SIZE[1]];
-    let want = saved.filter(|[w, h]| finite(*w) && finite(*h) && [*w, *h] != OLD_DEFAULT_SIZE).unwrap_or(fresh);
-    let default = egui::vec2(want[0], want[1]).max(min).min(max);
-    WindowSize { default, min, max }
-}
-
-/// Keeps the Settings window's `size` (as the user left it) for the next time it opens. A window
-/// still at the size it opened at (`opened`) when nothing was saved was not sized by the user:
-/// nothing is kept, so it follows the default (a new tab, another language, another screen).
-pub fn remember_size(app: &mut LccApp, size: egui::Vec2, opened: egui::Vec2) {
-    let saved = app.ui.settings.settings_size;
-    let differs = |a: egui::Vec2, [w, h]: [f32; 2]| (w - a.x).abs() > 0.5 || (h - a.y).abs() > 0.5;
-    if size.x.is_finite()
-        && size.y.is_finite()
-        && size.x > 0.0
-        && size.y > 0.0
-        && saved.is_none_or(|kept| differs(size, kept))
-        && (saved.is_some() || differs(size, [opened.x, opened.y]))
-    {
-        app.ui.settings.settings_size = Some([size.x.round(), size.y.round()]);
-    }
+/// The size the user gave it: `saved`, unless that is the old default, which nobody chose.
+pub fn chosen_size(saved: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    saved.filter(|size| *size != OLD_DEFAULT_SIZE)
 }
 
 /// The width (points) the Settings window's row of tabs takes with the most room around each
@@ -611,6 +579,17 @@ pub(crate) fn memory_choices(current: u32, auto: usize, max: usize) -> Vec<(u32,
     opts
 }
 
+/// A hint beside the keys of a row that wraps: on a line of its own when the keys leave no room for it (it would wrap
+/// into the sliver left, a letter a line).
+fn hint_beside(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), font, t.text).size().x;
+    if ui.layout().main_wrap() && wide > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+    hint(ui, t, text);
+}
+
 pub(super) fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     if let Some(look) = crate::look::dense(ui)
         && crate::dialog_frame::in_form(ui)
@@ -748,7 +727,8 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("app.keymapExport", serde_json::json!({}));
         }
     });
-    super::keymap::body(app, ui, t);
+    let room = ui.available_width();
+    super::keymap::body(app, ui, t, room);
 }
 
 // ------------------------------------------------------------------------------------- General
@@ -785,16 +765,8 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         row(ui, t, crate::i18n::tr("Language"), |ui| {
             // a list, not a row of buttons: there are too many languages for one line
-            let current = language_label(ui.ctx(), app.ui.language);
-            let combo =
-                egui::ComboBox::from_id_salt("settingsLanguage").selected_text(current).width(combo_w(ui, 220.0)).height(420.0).show_ui(ui, |ui| {
-                    // English first, then by each language's own name (as Edit ▸ Language lists them)
-                    for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-                        let r = ui.pick_value(&mut app.ui.language, language, language_label(ui.ctx(), language));
-                        register(ui.ctx(), format!("button:settingsLanguage-{i}"), r.rect);
-                    }
-                });
-            register(ui.ctx(), "combo:settingsLanguage", combo.response.rect);
+            let combo = language_combo(ui, app, "settingsLanguage", combo_w(ui, 220.0), 420.0);
+            register(ui.ctx(), "combo:settingsLanguage", combo.rect);
             crate::i18n::set_language(app.ui.language);
         });
     });
@@ -819,7 +791,7 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let _ = app.run("app.newLibrary", json!({}));
             }
             if !can {
-                hint(ui, t, crate::i18n::tr("not available here"));
+                hint_beside(ui, t, "not available here");
             }
         });
         // where libraries are folders to choose from (not in the browser, which keeps one)
@@ -838,6 +810,21 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 t,
                 crate::i18n::tr("Ask me lists your recent catalogs at launch. Holding Alt (Option on a Mac) as the window appears asks once."),
             );
+            // (the web build keeps one catalog in the browser, with no backup schedule)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::dialog_frame::note(ui, RichText::new(crate::i18n::tr("New catalogs")).color(t.text_label));
+                row(ui, t, crate::i18n::tr("Back up catalog"), |ui| {
+                    use lcc_catalog::library::BackupSchedule as B;
+                    // (the same choices and words as Catalog Settings)
+                    let options: Vec<(B, &str)> = crate::catalog_ui::SCHEDULES
+                        .iter()
+                        .filter_map(|(key, label)| serde_json::from_value(json!(key)).ok().map(|v| (v, *label)))
+                        .collect();
+                    choices(ui, "settingsNewCatalogBackup", &options, &mut app.ui.settings.new_catalog_backup);
+                });
+                hint(ui, t, crate::i18n::tr("Applies to catalogs made from now on."));
+            }
         }
         // File ▸ Import Lightroom or Capture One Catalog… (#2672): the window that asks where a catalog goes, or not
         crate::dialog_frame::note(ui, RichText::new(crate::i18n::tr("When importing a Lightroom or Capture One catalog")).color(t.text_label));
@@ -890,6 +877,33 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         check(ui, "settings.closeWindowQuits", &mut app.ui.settings.close_window_quits, "Closing the window quits the app");
     });
     cards.end(ui);
+}
+
+/// The language list of Settings and the setup wizard: System default, then English and the rest by
+/// their own names (as Edit ▸ Language lists them). Its rows are `button:<name>-system` and
+/// `button:<name>-<index>`. A choice is applied at once.
+pub(crate) fn language_combo(ui: &mut egui::Ui, app: &mut LccApp, name: &str, width: f32, height: f32) -> egui::Response {
+    let mut choice = (!app.ui.language_system).then_some(app.ui.language);
+    let before = choice;
+    let system = crate::i18n::tr("System default");
+    let current = match choice {
+        Some(language) => language_label(ui.ctx(), language),
+        None => system.to_string(),
+    };
+    let combo = egui::ComboBox::from_id_salt(name).selected_text(current).width(width).height(height).show_ui(ui, |ui| {
+        let r = ui.pick_value(&mut choice, None, system);
+        register(ui.ctx(), format!("button:{name}-system"), r.rect);
+        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
+            let label = language_label(ui.ctx(), language);
+            let r = ui.pick_value(&mut choice, Some(language), label);
+            register(ui.ctx(), format!("button:{name}-{i}"), r.rect);
+        }
+    });
+    if choice != before {
+        app.ui.choose_language(choice);
+    }
+    crate::i18n::set_language(app.ui.language);
+    combo.response
 }
 
 /// A language's name as the picker shows it: its own name (`Deutsch`), or, when no loaded font
@@ -1364,7 +1378,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             Some(c) => profile_options(&camera).iter().find(|(o, _)| o == c).map(|(_, n)| n.clone()).unwrap_or_else(|| c.clone()),
         };
         let mut pick: Option<Option<String>> = None;
-        let r = crate::widgets::combo_box(&id).width(combo_w(ui, 240.0)).selected_text(shown).show_ui(ui, |ui| {
+        // (as wide as the name, up to the room there is: a profile may be named at any length)
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let whole = ui.painter().layout_no_wrap(shown.clone(), font, t.text).size().x + 34.0;
+        let w = combo_w(ui, whole.max(240.0).min(ui.available_width().max(60.0)));
+        let r = crate::widgets::combo_box(&id).width(w).truncate().selected_text(&shown).show_ui(ui, |ui| {
             if ui.pick_label(current.is_none(), &none_label).clicked() {
                 pick = Some(None);
             }
@@ -1375,6 +1393,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         register(ui.ctx(), format!("combo:{id}"), r.response.rect);
+        crate::text_field::whole_text(ui, &r.response, &shown, 32.0);
         pick
     };
     row(ui, t, crate::i18n::tr("All cameras"), |ui| {
@@ -1418,6 +1437,9 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let mut text: String = ui.data(|m| m.get_temp(id)).unwrap_or(value.clone());
                 let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr(hint_text)).desired_width(combo_w(ui, 240.0)));
                 register(ui.ctx(), format!("field:settings.{key}"), r.rect);
+                if text.is_empty() {
+                    crate::text_field::whole_hint(ui, &r, crate::i18n::tr(hint_text));
+                }
                 if r.lost_focus() && text.trim() != value {
                     let _ = app.run("library.preferences", json!({"import": {key: text.trim()}}));
                 }
@@ -1475,6 +1497,57 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    // issue #2258: image files are read and written by the desktop app only
+    if app.session.host.has_files().is_ok() {
+        cards.card(ui, "Metadata in image files", |ui| {
+            const PREFS: &str = "library.embeddedMetadataPreferences";
+            let mut e = app.session.embedded;
+            hint(ui, t, crate::i18n::tr("Only JPEG originals take part. Other photos are reported as not supported."));
+            if app.session.host.writes_when_quitting().is_err() {
+                // (Android: the system ends the app, and no quit asks)
+                hint(
+                    ui,
+                    t,
+                    crate::i18n::tr(
+                        "Android can end {app} without asking: write pending metadata with “Write Pending Metadata Now” in the Metadata menu.",
+                    ),
+                );
+            } else if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
+                let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
+            }
+            hint(ui, t, crate::i18n::tr("Compared, read and written:"));
+            if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
+                let _ = app.run(PREFS, json!({"rating": e.rating}));
+            }
+            if check(ui, "settings.embeddedLabel", &mut e.label, "Label") {
+                let _ = app.run(PREFS, json!({"label": e.label}));
+            }
+            if check(ui, "settings.embeddedPick", &mut e.pick, "Flag") {
+                let _ = app.run(PREFS, json!({"pick": e.pick}));
+            }
+            if check(ui, "settings.embeddedTitle", &mut e.title, "Title") {
+                let _ = app.run(PREFS, json!({"title": e.title}));
+            }
+            if check(ui, "settings.embeddedCaption", &mut e.caption, "Caption") {
+                let _ = app.run(PREFS, json!({"caption": e.caption}));
+            }
+            if check(ui, "settings.embeddedKeywords", &mut e.keywords, "Keywords") {
+                let _ = app.run(PREFS, json!({"keywords": e.keywords}));
+            }
+            if check(ui, "settings.embeddedPeople", &mut e.people, "People") {
+                let _ = app.run(PREFS, json!({"people": e.people}));
+            }
+            if check(ui, "settings.embeddedCreator", &mut e.creator, "Creator") {
+                let _ = app.run(PREFS, json!({"creator": e.creator}));
+            }
+            if check(ui, "settings.embeddedCopyright", &mut e.copyright, "Copyright") {
+                let _ = app.run(PREFS, json!({"copyright": e.copyright}));
+            }
+            if check(ui, "settings.embeddedGps", &mut e.gps, "GPS") {
+                let _ = app.run(PREFS, json!({"gps": e.gps}));
+            }
+        });
+    }
     if app.session.library.is_none() {
         cards.card(ui, "", |ui| hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits.")));
     }
@@ -2212,11 +2285,17 @@ let name = match &current {
 Some(d) => d.profile.description.clone(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
-ui.label(RichText::new(name).color(t.text));
-if screen {
-hint(ui, t, crate::i18n::tr("this screen's profile"));
-}
+let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
+register(ui.ctx(), "label:settingsDisplayProfile", r.rect);
 });
+// under the name, not beside it: a long name left the hint a sliver, a letter or two a line. A row
+// of its own with no label, so it starts where the name starts
+if screen {
+row(ui, t, "", |ui| {
+let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).response;
+register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
+});
+}
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2232,7 +2311,7 @@ if r.clicked() {
 app.ui.settings.display_profile.clear();
 }
 if !can {
-hint(ui, t, crate::i18n::tr("not available here"));
+hint_beside(ui, t, "not available here");
 }
 });
 if let Some(e) = &app.display_error {
@@ -2811,7 +2890,11 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
-    if app.session.backup_running() {
+    // (closing the catalog is not refused while an import runs, and would stop it)
+    app.session.library_change_refusal().map_err(|e| e.to_string())?;
+    // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
+    // is not held back by it: the switch stops the backup and writes nothing of that catalog)
+    if app.session.backup_running() && !app.session.is_torn() {
         return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
     }
     Ok(())
@@ -2893,12 +2976,9 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     crate::window_config::flush(app);
     crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
+    let new_catalog = crate::catalog_ui::is_new_catalog(&dir);
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
-    app.lightroom_last = None;
-    app.lightroom_result = None;
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
-        app.ui.dialog = None;
-    }
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
@@ -2907,10 +2987,15 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
             Err(e) => Err(format!("{err}; reopening the previous catalog {} failed too: {e}", prev.display())),
         };
     }
+    if new_catalog {
+        crate::catalog_ui::apply_new_catalog_defaults(app, &dir);
+    }
     // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
     // or failed switch reopens the same catalog, so its pins stay).
     app.ui.reference = None;
     app.ui.compare = None;
+    crate::panels::survey_zoom::leave(app);
+    app.survey_zoom.sync(&[]);
     app.ui.brief_info = crate::state::BriefInfo::default();
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
@@ -3038,6 +3123,8 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         "Renaming the catalog",
         lcc_engine::activity::Cancel::MustFinish("closes, renames and reopens the catalog, undoing it on failure"),
     );
+    // (photos kept in the catalog's folder move along with it)
+    app.session.settle_embedded_folders().map_err(|e| format!("{C}: {e}"))?;
     // save and release the catalog (its log file and lock); on failure it stays open as it was
     app.session.close_library().map_err(|e| format!("{C}: the catalog couldn't be saved, so it was not renamed: {e}"))?;
     app.session.library = None;
@@ -3060,8 +3147,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             Err(r) => format!("{why}; reopening the old catalog failed too: {r}"),
         });
     }
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;
@@ -3196,6 +3282,7 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
+        app.screen_monitor = None;
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }

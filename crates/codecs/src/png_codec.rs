@@ -30,6 +30,16 @@ fn idat_bytes(b: &[u8]) -> u64 {
     total
 }
 
+/// Reject an IHDR claiming more pixel bytes (`bits` per pixel) than the IDAT can inflate to (upstream #3912).
+fn check_fillable(bytes: &[u8], w: u32, h: u32, bits: u64) -> Result<()> {
+    let pixel_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bits) / 8;
+    let idat = idat_bytes(bytes);
+    if pixel_bytes > idat.saturating_mul(MAX_DEFLATE_RATIO) {
+        return Err(err(format!("{w}×{h} image data cannot come from {idat} bytes of IDAT")));
+    }
+    Ok(())
+}
+
 fn err(e: impl std::fmt::Display) -> Error {
     Error::Malformed(F, e.to_string())
 }
@@ -51,12 +61,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         (i.width, i.height, samples * i.bit_depth as u64)
     };
     check_size(F, w as u64, h as u64, opts)?;
-    // Reject IHDR claiming more pixel bytes than IDAT can inflate to (upstream #3912).
-    let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(bits) / 8;
-    let idat = idat_bytes(bytes);
-    if pixel_bytes > idat.saturating_mul(MAX_DEFLATE_RATIO) {
-        return Err(err(format!("{w}×{h} image data cannot come from {idat} bytes of IDAT")));
-    }
+    check_fillable(bytes, w, h, bits)?;
     let size = reader.output_buffer_size().ok_or_else(|| err("buffer size overflow"))?;
     if size as u64 > opts.max_bytes {
         return Err(Error::TooLarge(w.into(), h.into()));
@@ -81,17 +86,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let raw = Raw { width: out.width as usize, height: out.height as usize, model, alpha, premultiplied: false, buf: samples, bit_depth: depth };
 
-    // `png::get_text()` inflates unboundedly; use bounded decompression and drop oversized XMP.
-    let xmp = info
-        .utf8_text
-        .iter()
-        .find(|t| t.keyword == "XML:com.adobe.xmp")
-        .and_then(|t| {
-            let mut t = t.clone();
-            t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
-            t.get_text().ok()
-        })
-        .or_else(|| info.uncompressed_latin1_text.iter().find(|t| t.keyword == "XML:com.adobe.xmp").map(|t| t.text.clone()));
+    let xmp = xmp_of(info);
     let exif = info.exif_metadata.as_ref().map(|e| {
         let e = e.to_vec();
         // Some writers keep the JPEG "Exif\0\0" prefix.
@@ -99,6 +94,35 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     });
     let meta = Meta { icc: info.icc_profile.as_ref().map(|c| c.to_vec()), exif, xmp, hint: container_hint(info), ..Default::default() };
     finish(F, raw, meta, (w, h), opts)
+}
+
+const XMP_KEYWORD: &str = "XML:com.adobe.xmp";
+
+/// The XMP packet of a PNG: from `iTXt`, else from the Latin-1 chunks `tEXt` and `zTXt`.
+/// `png::get_text()` inflates unboundedly; compressed text is expanded under [`MAX_TEXT_CHUNK`] and
+/// a packet past it is dropped.
+fn xmp_of(info: &png::Info) -> Option<String> {
+    let international = info.utf8_text.iter().find(|t| t.keyword == XMP_KEYWORD).and_then(|t| {
+        let mut t = t.clone();
+        t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
+        t.get_text().ok()
+    });
+    let plain = || info.uncompressed_latin1_text.iter().find(|t| t.keyword == XMP_KEYWORD).map(|t| utf8_behind_latin1(&t.text));
+    let compressed = || {
+        info.compressed_latin1_text.iter().find(|t| t.keyword == XMP_KEYWORD).and_then(|t| {
+            let mut t = t.clone();
+            t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
+            t.get_text().ok().map(|text| utf8_behind_latin1(&text))
+        })
+    };
+    international.or_else(plain).or_else(compressed)
+}
+
+/// `text` was read as Latin-1, one character per byte. Writers put UTF-8 packets in these chunks all the same:
+/// when the bytes are UTF-8, that is what they are.
+fn utf8_behind_latin1(text: &str) -> String {
+    let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect();
+    bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| text.to_string())
 }
 
 pub fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -172,6 +196,14 @@ pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
     if !after_idat {
         return Err(err("truncated image data"));
     }
+    // (the bits the IDAT holds: an indexed image holds indices, whatever the decode expands them to)
+    let samples: u64 = match color {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    };
+    check_fillable(b, w, h, samples * u64::from(depth))?;
     Ok((w, h, exif.map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1)))
 }
 
@@ -241,6 +273,43 @@ mod tests {
         out.extend(c.to_be_bytes());
     }
 
+    /// A 1 x 1 picture with `chunk` (length, type, data, CRC) before its `IEND`.
+    fn png_with_chunk(chunk: &[u8]) -> Vec<u8> {
+        let mut base = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut base, 1, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0x7F]).unwrap();
+            w.finish().unwrap();
+        }
+        let split = base.len() - 12;
+        [&base[..split], chunk, &base[split..]].concat()
+    }
+
+    /// Writers put a UTF-8 packet in `tEXt` although the chunk is nominally Latin-1, and compress it in `zTXt`.
+    #[test]
+    fn xmp_in_latin1_text_chunks_is_read() {
+        use png::text_metadata::{EncodableTextChunk, ZTXtChunk};
+        let packet = "<x:xmpmeta><dc:title>Café 山</dc:title></x:xmpmeta>";
+        let mut raw = Vec::new();
+        chunk(&mut raw, b"tEXt", &[b"XML:com.adobe.xmp\0", packet.as_bytes()].concat());
+        let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+        assert_eq!(d.xmp.as_deref(), Some(packet));
+        // a packet that really is Latin-1 stays so
+        let mut raw = Vec::new();
+        chunk(&mut raw, b"tEXt", b"XML:com.adobe.xmp\0<x>Caf\xe9</x>");
+        let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+        assert_eq!(d.xmp.as_deref(), Some("<x>Café</x>"));
+        for (text, read) in [("<x:xmpmeta/>".to_string(), true), ("x".repeat(8 << 20), false)] {
+            let mut raw = Vec::new();
+            ZTXtChunk::new("XML:com.adobe.xmp", text.clone()).encode(&mut raw).unwrap();
+            let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+            assert_eq!(d.xmp, read.then_some(text));
+        }
+    }
+
     /// A compressed text chunk is expanded by `png` through our own cap: an XMP document
     /// bigger than it is dropped, not inflated. Compressing an 8 MiB string is a few
     /// kilobytes — the reverse of what the unbounded `get_text()` path allowed.
@@ -276,6 +345,20 @@ mod tests {
         let opts = DecodeOptions { max_pixels: 1 << 30, max_bytes: 1 << 40, ..DecodeOptions::default() };
         // refused by the inflate bound itself, not later by the empty IDAT once the 3.2 GB buffer is made
         assert!(matches!(crate::decode(&png, opts), Err(crate::Error::Malformed(_, m)) if m.contains("cannot come from")));
+    }
+
+    /// The probe holds the same inflate bound as the decode.
+    #[test]
+    fn the_header_probe_refuses_an_ihdr_its_data_cannot_fill() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend(8000u32.to_be_bytes());
+        ihdr.extend(8000u32.to_be_bytes());
+        ihdr.extend([16, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01]);
+        chunk(&mut png, b"IEND", &[]);
+        assert!(matches!(crate::read_header(&png), Err(crate::Error::Malformed(_, m)) if m.contains("cannot come from")));
     }
 
     /// The pixels come from the IDAT chunks only: bytes elsewhere in the file don't lift the inflate bound (upstream #3912).

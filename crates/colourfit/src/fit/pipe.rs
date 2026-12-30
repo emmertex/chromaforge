@@ -12,16 +12,12 @@ const N: usize = 33;
 const EPS: f64 = 0.004;
 const VMAX: f64 = 16.0;
 
-/// DNG `ProfileToneCurve` -> pipeline camera tone (32 log-spaced knots over 12 stops, matching `files::dng_tone_curve`).
+/// DNG `ProfileToneCurve` -> pipeline camera tone, as the app builds it from a profile.
 pub fn camera_tone(curve: &ToneCurve) -> Option<CameraTone> {
     if curve.points.len() < 2 {
         return None;
     }
-    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
-        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
-        [x, curve.eval(x).min(0.9995)]
-    });
-    CameraTone::new(knots)
+    lcc_engine::files::dng_tone_curve(curve)
 }
 
 fn enc(v: f64) -> f64 {
@@ -55,20 +51,34 @@ pub fn render_xyz(pixels: &[[f32; 3]], tone: Option<&CameraTone>) -> Result<Vec<
     }
     let info = SourceInfo { raw: true, camera_tone: tone.cloned(), ..Default::default() };
     let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::ProPhoto, ..RenderRequest::fit(w, h) };
-    let out = lcc_pipeline::render(&img, &info, &settings(), &req);
-    let deep = out.deep.ok_or_else(|| Error("render: the pipeline gave no float output".into()))?;
-    if deep.width != w || deep.height != h {
-        return Err(Error(format!("render: asked for {w}×{h}, got {}×{}", deep.width, deep.height)));
+    let (rw, rh, mut px) = render_to_xyz(&img, &info, &settings(), &req)?;
+    if (rw, rh) != (w, h) {
+        return Err(Error(format!("render: asked for {w}×{h}, got {rw}×{rh}")));
     }
+    px.truncate(n);
+    Ok(px)
+}
+
+/// `img` rendered with `settings` as `req` asks (linear ProPhoto floats), in display XYZ D50 (white Y = 1):
+/// `(width, height, pixels)`.
+pub(crate) fn render_to_xyz(
+    img: &Rgb32f,
+    info: &SourceInfo,
+    settings: &lcc_develop::DevelopSettings,
+    req: &RenderRequest,
+) -> Result<(usize, usize, Vec<[f64; 3]>)> {
+    let out = lcc_pipeline::render(img, info, settings, req);
+    let deep = out.deep.ok_or_else(|| Error("render: the pipeline gave no float output".into()))?;
     let DeepSamples::F32(s) = deep.samples else {
         return Err(Error("render: the pipeline gave no float samples".into()));
     };
     let m = PROPHOTO.to_xyz();
-    let px: Vec<[f64; 3]> = s.as_chunks::<3>().0.iter().take(n).map(|c| m.apply([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])])).collect();
-    if px.len() != n {
+    let px: Vec<[f64; 3]> = s.as_chunks::<3>().0.iter().map(|c| m.apply([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])])).collect();
+    let (w, h) = (deep.width, deep.height);
+    if w == 0 || h == 0 || px.len() < w.saturating_mul(h) {
         return Err(Error("render: short output".into()));
     }
-    Ok(px)
+    Ok((w, h, px))
 }
 
 /// Display luminance (Y) of neutral scene values `xs` through the pipeline.
@@ -81,9 +91,11 @@ pub fn gray_response(xs: &[f64], tone: Option<&CameraTone>) -> Result<Vec<f64>> 
 #[derive(Clone, Debug)]
 pub struct Lut {
     data: Vec<[f64; 3]>,
-    /// Rendering the same colours in another order gave the same result (the zero-slider render is per-pixel).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub per_pixel: bool,
+}
+
+/// Whether `reversed`, the render of the same colours in reverse order, holds `forward`'s colours.
+fn order_independent(forward: &[[f64; 3]], reversed: &[[f64; 3]]) -> bool {
+    forward.len() == reversed.len() && forward.iter().zip(reversed.iter().rev()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 2e-3))
 }
 
 impl Lut {
@@ -101,8 +113,11 @@ impl Lut {
         // the same colours reversed: a spatial stage would make them differ
         let rev: Vec<[f32; 3]> = px.iter().rev().copied().collect();
         let back = render_xyz(&rev, tone)?;
-        let per_pixel = data.iter().zip(back.iter().rev()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 2e-3));
-        Ok(Lut { data, per_pixel })
+        if !order_independent(&data, &back) {
+            // a table of colours cannot stand for a render that depends on a pixel's neighbours
+            return Err(Error("render: the zero-slider render is not per pixel, so it cannot be tabulated".into()));
+        }
+        Ok(Lut { data })
     }
 
     fn node(&self, r: usize, g: usize, b: usize) -> [f64; 3] {
@@ -184,5 +199,24 @@ impl Lut {
         }
         let scale = target[1].abs().max(0.01);
         (norm(e) < 0.02 * scale.max(0.05)).then(|| u.map(dec))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_render_that_depends_on_position_is_not_tabulated() {
+        let forward = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]];
+        let mut reversed = [forward[1], forward[0]];
+        assert!(order_independent(&forward, &reversed));
+        reversed[0][1] += 0.0019;
+        assert!(order_independent(&forward, &reversed));
+        reversed[0][1] += 0.001;
+        assert!(!order_independent(&forward, &reversed));
+        assert!(!order_independent(&forward, &reversed[..1]));
+        // the app's zero-slider render is per pixel
+        Lut::build(None).unwrap();
     }
 }

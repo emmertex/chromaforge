@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::safe_file::sync_file;
-use crate::store::LogProgress as Progress;
+use crate::store::{LogFailure, LogProgress as Progress};
 
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -261,14 +261,18 @@ struct Log {
     file: Option<std::fs::File>,
     written: u64,
     synced: u64,
-    failed: Option<String>,
+    failed: Option<LogFailure>,
 }
 
 impl Log {
-    fn fail(&mut self, p: &Paths, why: String) {
+    fn fail(&mut self, p: &Paths, e: &io::Error) {
+        self.fail_as(p, e.kind(), e.to_string());
+    }
+
+    fn fail_as(&mut self, p: &Paths, kind: io::ErrorKind, why: String) {
         log::error!("catalog: {}: {why}", p.path.display());
         self.file = None;
-        self.failed.get_or_insert(why);
+        self.failed.get_or_insert(LogFailure::new(kind, why));
     }
 
     fn append(&mut self, p: &Paths, data: &[u8]) {
@@ -283,7 +287,7 @@ impl Log {
                     }
                     self.file = Some(f);
                 }
-                Err(e) => return self.fail(p, e.to_string()),
+                Err(e) => return self.fail(p, &e),
             }
         }
         let Some(f) = self.file.as_mut() else { return };
@@ -293,11 +297,11 @@ impl Log {
         if write_fails(&p.path) {
             // (tests) half of it reaches the file, like a disk that filled up mid-write
             let _ = f.write_all(data.get(..data.len() / 2).unwrap_or_default());
-            return self.fail(p, "no space left on the device (test)".into());
+            return self.fail_as(p, io::ErrorKind::StorageFull, "no space left on the device (test)".into());
         }
         match f.write_all(data) {
             Ok(()) => self.written = self.written.saturating_add(data.len() as u64),
-            Err(e) => self.fail(p, e.to_string()),
+            Err(e) => self.fail(p, &e),
         }
     }
 
@@ -309,7 +313,7 @@ impl Log {
         let flushed = if sync_fails(&p.path) { Err(io::Error::other("the drive could not flush (test)")) } else { sync_file(f, true) };
         match flushed {
             Ok(()) => self.synced = self.written,
-            Err(e) => self.fail(p, e.to_string()),
+            Err(e) => self.fail(p, &e),
         }
     }
 

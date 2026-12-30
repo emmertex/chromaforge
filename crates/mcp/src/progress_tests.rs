@@ -145,11 +145,26 @@ fn retained_progress_hook_does_not_keep_output_alive() {
     run_shutdown_case("retained-hook");
 }
 
+/// Stdin that gives `first` and then fails.
+struct FailingRead {
+    first: Cursor<Vec<u8>>,
+}
+
+impl Read for FailingRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.first.read(buf)? {
+            0 => Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "synthetic input failure")),
+            n => Ok(n),
+        }
+    }
+}
+
 #[test]
 fn input_errors_and_eof_keep_their_meaning() {
     let mut server = Server::new(Box::new(ExportUntilCancelled { hook: None, retain_hook: false }));
-    let error = server.serve(Cursor::new(vec![0xff]), std::io::sink()).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let failing = BufReader::new(FailingRead { first: Cursor::new(Vec::new()) });
+    let error = server.serve(failing, std::io::sink()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     assert!(server.wire.is_none());
     server.serve(Cursor::new(b""), std::io::sink()).unwrap();
 }
@@ -170,9 +185,9 @@ fn reader_panic_is_an_input_error() {
 #[test]
 fn output_error_takes_precedence_over_input_error() {
     let mut server = Server::new(Box::new(ExportUntilCancelled { hook: None, retain_hook: false }));
-    let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".to_vec();
-    input.push(0xff);
-    let error = server.serve(Cursor::new(input), FailedOutput { flush: false, initialized: true }).unwrap_err();
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".to_vec();
+    let failing = BufReader::new(FailingRead { first: Cursor::new(input) });
+    let error = server.serve(failing, FailedOutput { flush: false, initialized: true }).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Other);
     assert_eq!(error.to_string(), "synthetic output failure");
 }

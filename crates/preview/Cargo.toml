@@ -10,9 +10,14 @@ workspace = true
 
 [dependencies]
 lcc-brand = { workspace = true }
+lcc-sysmem = { workspace = true }
 lcc-raster = { workspace = true }
+lcc-readcap = { workspace = true }
 siphasher = { workspace = true }
 jpeg-encoder = { workspace = true }
 zune-jpeg = { workspace = true }
 zune-core = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }

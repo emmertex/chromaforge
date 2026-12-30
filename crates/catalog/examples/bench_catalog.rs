@@ -114,7 +114,7 @@ fn build(backend: &str, dir: &Path, n: u64) -> R<(f64, f64, u64, f64)> {
         for op in &ops {
             cat.apply(op.clone())?;
         }
-        j.append(&ops)?;
+        j.append(&cat, &ops)?;
         i = end;
     }
     let import_s = t.elapsed().as_secs_f64();
@@ -127,7 +127,7 @@ fn build(backend: &str, dir: &Path, n: u64) -> R<(f64, f64, u64, f64)> {
     for op in &ops {
         cat.apply(op.clone())?;
     }
-    j.append(&ops)?;
+    j.append(&cat, &ops)?;
     let t = Instant::now();
     j.snapshot(&cat)?;
     let again_ms = ms(t);

@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::headless::Headless;
-use crate::notes_view::{FIRST_BATCH, Section, loaded, parsed, total};
+use crate::notes_view::{FIRST_BATCH, Section, header, loaded, parsed, total};
 use crate::{LccApp, Services};
 use serde_json::json;
 use std::time::Duration;
@@ -34,14 +34,18 @@ fn is_shown(h: &Headless, text: &str) -> bool {
     shown(h).iter().any(|t| t == text)
 }
 
-fn title_of(n: usize) -> &'static str {
+/// A bullet of group `n` that no other group has, as the dialog draws it: without its code and bold markers.
+fn title_of(n: usize) -> String {
     let all = parsed();
-    all[n]
-        .lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("### "))
-        .find(|t| !all[..n].iter().any(|s| s.lines.iter().any(|l| l.strip_prefix("### ") == Some(*t))))
-        .expect("the section has a title of its own")
+    let of = |n: usize| {
+        all[n].lines.iter().filter_map(|l| l.strip_prefix("- ")).filter(|l| !l.contains(['[', '{'])).map(|l| l.replace("**", "").replace('`', ""))
+    };
+    let own = of(n).find(|t| !(0..all.len()).any(|m| m != n && of(m).any(|l| l == *t)));
+    format!("•  {}", own.expect("the group has a bullet of its own"))
+}
+
+fn heading(n: usize) -> String {
+    header(parsed()[n].heading)
 }
 
 fn header_ids(h: &Headless) -> Vec<String> {
@@ -55,25 +59,24 @@ fn click(h: &mut Headless, id: &str) {
 }
 
 #[test]
-fn each_date_is_a_header_and_only_the_newest_starts_open() {
+fn each_release_is_a_header_and_only_the_newest_starts_open() {
     let mut h = open([1300.0, 900.0]);
-    let all = parsed();
-    assert!(all.len() > 3);
-    assert!(is_shown(&h, all[0].heading), "the newest date is a header: {:?}", shown(&h));
-    assert!(header_ids(&h).len() >= 2, "every date has a header, built as far as the batch goes");
-    assert!(is_shown(&h, title_of(0)), "the newest date's entries are shown");
+    assert!(total() > 3);
+    assert!(is_shown(&h, &heading(0)), "the newest group is a header: {:?}", shown(&h));
+    assert!(header_ids(&h).len() >= 2, "every group has a header, built as far as the batch goes");
+    assert!(is_shown(&h, &title_of(0)), "the newest group's changes are shown");
 
     click(&mut h, "disclosure:whatsNew-0");
-    assert!(!is_shown(&h, title_of(0)), "the newest closed");
-    assert!(is_shown(&h, all[1].heading), "so the next date's header is in view: {:?}", shown(&h));
-    assert!(!is_shown(&h, title_of(1)), "the next date's entries are folded away");
+    assert!(!is_shown(&h, &title_of(0)), "the newest closed");
+    assert!(is_shown(&h, &heading(1)), "so the next group's header is in view: {:?}", shown(&h));
+    assert!(!is_shown(&h, &title_of(1)), "the next group's changes are folded away");
 
     click(&mut h, "disclosure:whatsNew-1");
-    assert!(is_shown(&h, title_of(1)), "the header opened");
-    assert!(!is_shown(&h, title_of(0)), "the newest stayed closed");
-    assert!(!is_shown(&h, title_of(2)), "the third stayed closed");
+    assert!(is_shown(&h, &title_of(1)), "the header opened");
+    assert!(!is_shown(&h, &title_of(0)), "the newest stayed closed");
+    assert!(!is_shown(&h, &title_of(2)), "the third stayed closed");
     click(&mut h, "disclosure:whatsNew-0");
-    assert!(is_shown(&h, title_of(0)), "the newest opened again");
+    assert!(is_shown(&h, &title_of(0)), "the newest opened again");
 }
 
 #[test]
@@ -88,7 +91,7 @@ fn each_opening_starts_over_with_the_newest_open() {
     let r = h.request("ui.menu.invoke", json!({"id": "app.whatsNew"}), T);
     assert_eq!(r["ok"], true, "{r}");
     settle(&mut h);
-    assert!(is_shown(&h, title_of(0)) && !is_shown(&h, title_of(1)), "the newest open, the rest closed, as on a first opening");
+    assert!(is_shown(&h, &title_of(0)) && !is_shown(&h, &title_of(1)), "the newest open, the rest closed, as on a first opening");
 }
 
 #[test]
@@ -97,7 +100,7 @@ fn only_what_fills_the_window_is_built_and_the_rest_comes_with_the_scroll() {
     let opens = h.app.ui.whats_new_opens;
     let first = loaded(&h.view.ctx, opens);
     assert!(first >= FIRST_BATCH, "at least the first batch: {first}");
-    assert!(first < total(), "not every date is built when the window opens: {first} of {}", total());
+    assert!(first < total(), "not every group is built when the window opens: {first} of {}", total());
     assert_eq!(header_ids(&h).len(), first, "what is built is what is laid out");
 
     let window = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| r.center()).unwrap();
@@ -107,16 +110,65 @@ fn only_what_fills_the_window_is_built_and_the_rest_comes_with_the_scroll() {
         h.request("ui.scroll", json!({"dy": -400.0}), T);
         settle_short(&mut h);
         let now = loaded(&h.view.ctx, opens);
-        assert!(now >= last, "dates are never taken back: {last} then {now}");
+        assert!(now >= last, "groups are never taken back: {last} then {now}");
         last = now;
         if now == total() {
             break;
         }
     }
-    assert_eq!(last, total(), "scrolling to the end builds every date");
+    assert_eq!(last, total(), "scrolling to the end builds every group");
     let ids = header_ids(&h);
     let want: Vec<String> = (0..total()).map(|n| format!("disclosure:whatsNew-{n}")).collect();
-    assert_eq!(ids, want, "each date once, in order");
+    assert_eq!(ids, want, "each group once, in order");
+}
+
+/// Under the oldest release the app holds, a link leads to the page that lists them all.
+#[test]
+fn older_releases_are_a_link_away_below_the_last_group() {
+    use std::sync::{Arc, Mutex};
+    let mut h = open([1300.0, 900.0]);
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let o = opened.clone();
+    h.app.services.open_url = Some(Box::new(move |u: &str| {
+        o.lock().unwrap().push(u.to_string());
+        Ok(())
+    }));
+    click(&mut h, "disclosure:whatsNew-0");
+    let window = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| r.center()).unwrap();
+    h.request("ui.move", json!({"x": window.x, "y": window.y}), T);
+    for _ in 0..60 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        settle_short(&mut h);
+    }
+    let at = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+    let link = at(&h, "link:whatsNewOlder").expect("the link is under the groups");
+    assert!(link.top() >= at(&h, &format!("disclosure:whatsNew-{}", total() - 1)).unwrap().bottom(), "below the last group");
+    assert!(is_shown(&h, "Older releases"));
+    click(&mut h, "link:whatsNewOlder");
+    assert_eq!(opened.lock().unwrap().as_slice(), [format!("{}/releases", lcc_brand::REPOSITORY)], "it opens the releases page");
+}
+
+#[test]
+fn a_group_is_named_by_its_version_and_date_in_the_apps_language() {
+    use crate::i18n::{Locale, set_language};
+    set_language(Locale::En);
+    assert_eq!(header("26.52.0 (2026-12-21)"), format!("26.52.0 · {}", crate::i18n::date_pill("2026-12-21").unwrap()));
+    assert_eq!(header(lcc_notes::UNRELEASED), "Not released yet");
+    for odd in ["26.41.0", "26.41.0 (2026-13-45)", "26.41.0 (soon)", "(", ")", " (", "é (2026-1é-01)"] {
+        assert_eq!(header(odd), odd, "a title with no date shows as written");
+    }
+    if lcc_engine::fonts::BUILD_LANGUAGE.is_none() {
+        set_language(Locale::De);
+        assert_eq!(header(lcc_notes::UNRELEASED), "Noch nicht veröffentlicht");
+        assert!(
+            header("26.52.0 (2026-12-21)").starts_with("26.52.0 · ") && header("26.52.0 (2026-12-21)").contains("21.12.2026"),
+            "{}",
+            header("26.52.0 (2026-12-21)")
+        );
+        let text = drawn(&[Section { heading: "26.52.0", lines: vec!["### Highlights", "- x"] }]).0;
+        assert!(text.iter().any(|t| t == "Das Wichtigste"), "a release's highlights, not the tone slider: {text:?}");
+        set_language(Locale::En);
+    }
 }
 
 fn settle_short(h: &mut Headless) {
@@ -129,17 +181,17 @@ fn settle_short(h: &mut Headless) {
 fn headers_can_be_reached_and_named_without_the_pointer() {
     use egui::accesskit::Action;
     let h = open([1300.0, 900.0]);
-    let all = parsed();
     let update = h.view.access.as_ref().expect("an accessibility tree");
     for n in 0..2 {
+        let name = heading(n);
         let node = update
             .nodes
             .iter()
             .map(|(_, node)| node)
-            .find(|node| node.label() == Some(all[n].heading) || node.value() == Some(all[n].heading))
-            .unwrap_or_else(|| panic!("a node named {:?}", all[n].heading));
-        assert!(node.supports_action(Action::Focus), "{:?} can take the keyboard focus: {node:?}", all[n].heading);
-        assert!(node.supports_action(Action::Click), "{:?} can be pressed: {node:?}", all[n].heading);
+            .find(|node| node.label() == Some(name.as_str()) || node.value() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("a node named {name:?}"));
+        assert!(node.supports_action(Action::Focus), "{name:?} can take the keyboard focus: {node:?}");
+        assert!(node.supports_action(Action::Click), "{name:?} can be pressed: {node:?}");
     }
 }
 

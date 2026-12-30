@@ -4,6 +4,7 @@
 //! move by many sites or whose lens changes magnification slightly.
 
 use super::tiles::Tile;
+use crate::linalg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Similarity {
@@ -24,49 +25,14 @@ impl Similarity {
     }
 }
 
-/// Solves the symmetric 4 × 4 system `a x = b` (row-major `a`) with a tiny ridge and partial pivoting.
-fn solve4(mut a: [f64; 16], mut b: [f64; 4]) -> Option<[f64; 4]> {
-    for c in 0..4 {
-        a[c * 4 + c] += 1e-9;
-    }
-    for c in 0..4 {
-        let p = (c..4).max_by(|&i, &j| a[i * 4 + c].abs().total_cmp(&a[j * 4 + c].abs()))?;
-        if !a[p * 4 + c].is_finite() || a[p * 4 + c].abs() < 1e-14 {
-            return None;
-        }
-        if p != c {
-            for k in 0..4 {
-                a.swap(c * 4 + k, p * 4 + k);
-            }
-            b.swap(c, p);
-        }
-        for r in c + 1..4 {
-            let f = a[r * 4 + c] / a[c * 4 + c];
-            if f != 0.0 {
-                for k in c..4 {
-                    a[r * 4 + k] -= f * a[c * 4 + k];
-                }
-                b[r] -= f * b[c];
-            }
-        }
-    }
-    let mut x = [0.0; 4];
-    for r in (0..4).rev() {
-        let mut v = b[r];
-        for k in r + 1..4 {
-            v -= a[r * 4 + k] * x[k];
-        }
-        x[r] = v / a[r * 4 + r];
-    }
-    x.iter().all(|v| v.is_finite()).then_some(x)
-}
-
 /// Least-squares similarity over `(tile, displacement)` pairs; `None` for fewer than 3 pairs or a degenerate layout.
 pub fn fit(rows: &[(Tile, [f64; 2])]) -> Option<Similarity> {
-    if rows.len() < 3 {
+    // tiles all at one point cannot tell a shift from a rotation or a change of scale
+    let spread_out = rows.first().is_some_and(|(a, _)| rows.iter().any(|(t, _)| (t.rx, t.ry) != (a.rx, a.ry)));
+    if rows.len() < 3 || !spread_out {
         return None;
     }
-    let (mut ata, mut atb) = ([0.0; 16], [0.0; 4]);
+    let (mut ata, mut atb) = (vec![0.0; 16], vec![0.0; 4]);
     for (t, d) in rows {
         for comp in 0..2 {
             let row = if comp == 0 { [1.0, 0.0, -t.ry, t.rx] } else { [0.0, 1.0, t.rx, t.ry] };
@@ -78,8 +44,8 @@ pub fn fit(rows: &[(Tile, [f64; 2])]) -> Option<Similarity> {
             }
         }
     }
-    let x = solve4(ata, atb)?;
-    Some(Similarity { t: [x[0], x[1]], theta: x[2], scale: x[3] })
+    let &[tx, ty, theta, scale] = linalg::solve(ata, atb, 4)?.as_slice() else { return None };
+    Some(Similarity { t: [tx, ty], theta, scale })
 }
 
 /// rms (per coordinate) of what the model leaves over the tiles
@@ -116,6 +82,14 @@ mod tests {
         assert!((m.t[0] - 3.2).abs() < 1e-6 && (m.t[1] + 7.5).abs() < 1e-6, "{m:?}");
         assert!((m.theta - 0.0009).abs() < 1e-9 && (m.scale + 0.0004).abs() < 1e-9, "{m:?}");
         assert!(scatter(&m, &rows) < 1e-6);
+    }
+
+    #[test]
+    fn a_layout_that_says_nothing_about_rotation_has_no_model() {
+        let at = |x: f64, y: f64| (tile(x, y), [1.0, 2.0]);
+        assert_eq!(fit(&[at(5.0, 7.0), at(5.0, 7.0), at(5.0, 7.0)]), None);
+        assert_eq!(fit(&[at(0.0, 0.0), at(100.0, 0.0)]), None, "two tiles");
+        assert!(fit(&[at(5.0, 7.0), at(5.0, 7.0), at(100.0, 7.0)]).is_some());
     }
 
     #[test]

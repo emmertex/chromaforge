@@ -4639,6 +4639,7 @@ dependencies = [
  "lcc-sysmem",
  "lcc-testkit",
  "lcc-ui-egui",
+ "lcc-winmonitor",
  "log",
  "midir",
  "muda",
@@ -4646,9 +4647,11 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "serde_json",
+ "sys-locale",
  "wayland-client",
  "wayland-protocols",
  "winit",
@@ -4717,6 +4720,7 @@ name = "lcc-camprof"
 version = "26.52.1"
 dependencies = [
  "lcc-color",
+ "lcc-geom",
  "lcc-raw",
 ]
 
@@ -4724,6 +4728,7 @@ dependencies = [
 name = "lcc-catalog"
 version = "26.52.1"
 dependencies = [
+ "base64",
  "chrono",
  "crc32fast",
  "getrandom 0.3.4",
@@ -4804,6 +4809,7 @@ dependencies = [
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-sysmem",
  "lcc-testkit",
@@ -4847,10 +4853,11 @@ dependencies = [
  "lcc-geom",
  "lcc-heif",
  "lcc-meta",
+ "lcc-psd",
  "lcc-raster",
  "lcc-testkit",
  "lcc-tiff",
- "moxcms 0.9.1",
+ "moxcms 0.9.3",
  "png 0.18.1",
  "proptest",
  "rav1e",
@@ -4879,14 +4886,18 @@ version = "26.52.1"
 dependencies = [
  "lcc-brand",
  "lcc-camdb",
+ "lcc-camprof",
+ "lcc-catalog",
  "lcc-codecs",
  "lcc-color",
  "lcc-develop",
  "lcc-engine",
+ "lcc-fidelity",
  "lcc-meta",
  "lcc-pipeline",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-testkit",
  "rayon",
@@ -4975,6 +4986,7 @@ dependencies = [
  "lcc-testkit",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -5039,6 +5051,7 @@ dependencies = [
  "lcc-onnxrt",
  "lcc-peer",
  "lcc-pipeline",
+ "lcc-plugin-sdk",
  "lcc-plugins",
  "lcc-preview",
  "lcc-print",
@@ -5126,6 +5139,7 @@ dependencies = [
 name = "lcc-filters"
 version = "26.52.1"
 dependencies = [
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-testkit",
  "rayon",
@@ -5359,6 +5373,7 @@ dependencies = [
  "rustfft",
  "serde",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -5504,6 +5519,24 @@ dependencies = [
  "serde",
  "serde_json",
  "wat",
+ "web-time",
+]
+
+[[package]]
+name = "lcc-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "lcc-pluginkit"
+version = "26.52.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmi",
+ "wat",
 ]
 
 [[package]]
@@ -5514,6 +5547,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-plugin-sdk",
+ "lcc-pluginkit",
  "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
@@ -5537,8 +5572,11 @@ dependencies = [
  "jpeg-encoder",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
+ "lcc-sysmem",
  "log",
  "siphasher",
+ "winapi-util",
  "zune-core",
  "zune-jpeg",
 ]
@@ -5554,15 +5592,19 @@ dependencies = [
  "lcc-net",
  "lcc-pdf",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-testkit",
  "lcc-text",
  "lcc-winspool",
+ "log",
  "lopdf",
+ "moxcms 0.9.3",
  "rustls",
  "rustls-rustcrypto",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -5667,9 +5709,11 @@ dependencies = [
  "lcc-brand",
  "lcc-fetch",
  "lcc-pipeline",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",
+ "lcc-zipread",
  "log",
  "rayon",
  "serde",
@@ -5806,6 +5850,7 @@ dependencies = [
  "lcc-updater",
  "lcc-webgallery",
  "log",
+ "miniz_oxide 0.8.9",
  "pollster 1.0.1",
  "resvg",
  "serde",
@@ -5886,6 +5931,7 @@ version = "26.52.1"
 dependencies = [
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -5925,6 +5971,13 @@ dependencies = [
 
 [[package]]
 name = "lcc-winjob"
+version = "26.52.1"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lcc-winmonitor"
 version = "26.52.1"
 dependencies = [
  "windows-sys 0.61.2",
@@ -6347,17 +6400,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
- "pxfm",
+ "pxfm 0.1.30",
 ]
 
 [[package]]
 name = "moxcms"
-version = "0.9.1"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "396077b717181ce3f9a6b66739b269b82d756be5ec0f76be0bc40a7c51775830"
+checksum = "4f3bde630df94effd8757e7c27b9d9871141a5f79f1b39727c7ace2e47c5a0bf"
 dependencies = [
  "num-traits",
- "pxfm",
+ "pxfm 0.2.4",
 ]
 
 [[package]]
@@ -7523,7 +7576,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6edb0ff645d35accaec252de081d55984a0d6c952cb1e5dc2b9afa7c78f07288"
 dependencies = [
  "num-traits",
- "pxfm",
+ "pxfm 0.1.30",
 ]
 
 [[package]]
@@ -7994,6 +8047,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "pxfm"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "quick-error"
@@ -9508,6 +9567,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -11229,6 +11297,7 @@ version = "26.52.1"
 dependencies = [
  "base64",
  "brotli",
+ "chrono",
  "ed25519-dalek 2.2.0",
  "flate2",
  "getrandom 0.3.4",

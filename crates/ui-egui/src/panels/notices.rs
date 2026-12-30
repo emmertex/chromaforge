@@ -2,7 +2,8 @@
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
-use egui::{Align2, vec2};
+use crate::dialog_window::HoldWidth as _;
+use egui::vec2;
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -13,7 +14,13 @@ pub fn logic(app: &mut LccApp) {
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
     let notices = app.session.take_notices();
-    app.notices.extend(notices.iter().map(notice_text));
+    for n in &notices {
+        let text = notice_text(n);
+        if matches!(n, lcc_engine::notice::Notice::ModelRefused { .. }) {
+            app.model_notices.push(text.clone());
+        }
+        app.notices.push(text);
+    }
     if let Some(problems) = app.font_problems.take() {
         app.notices.extend(font_notice(problems));
     }
@@ -44,6 +51,34 @@ pub fn notice_text(n: &lcc_engine::notice::Notice) -> String {
             "Changes from {device} are dated {minutes} minutes in the future, so they are held back until then. Set the clock on {device} to the right time.",
             device = device,
             minutes = minutes
+        ),
+        Notice::ModelRefused { model, why, folder } => model_refused(*model, why, folder),
+    }
+}
+
+/// An installed AI model that couldn't be loaded: what stops working and how to fix it.
+fn model_refused(model: lcc_engine::notice::RefusedModel, why: &str, folder: &str) -> String {
+    use lcc_engine::notice::RefusedModel;
+    match model {
+        RefusedModel::Subject => crate::i18n::tr_format!(
+            "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Depth => crate::i18n::tr_format!(
+            "The depth model couldn't be loaded ({why}), so Depth Range masks select nothing and Lens Blur estimates depth from the subject. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Scene => crate::i18n::tr_format!(
+            "The sky and landscape model couldn't be loaded ({why}), so those masks use the built-in photo analysis. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Search => crate::i18n::tr_format!(
+            "The search model in {folder} couldn't be loaded ({why}), so AI search and the features that use it don't work. If its files are damaged, remove the model in Settings ▸ AI Models and download it again.",
+            why = why,
+            folder = folder
         ),
     }
 }
@@ -92,10 +127,15 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) and those that can't be stopped but must finish (moving photos, Photos
-/// importing) are asked about first; then changes that couldn't be written are retried — the log, then a snapshot of
-/// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
-/// are not asked about; the log names any still running as the window closes.
+/// importing) are asked about first, then metadata that waits to be written into image files, then a backup that is due;
+/// then changes that couldn't be written are retried — the log, then a snapshot of everything in memory. Tasks that
+/// lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop)) are not asked about; the log names
+/// any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // a second quit request neither asks again nor takes the write of this quit for a task it would cut short
+    if matches!(app.quit_prompt, Some(QuitPrompt::Metadata(_))) {
+        return false;
+    }
     // a restore moves the catalog's files: the app quits when it has ended, and its card says so
     #[cfg(not(target_arch = "wasm32"))]
     if app.session.restore_running() {
@@ -118,6 +158,11 @@ pub fn may_close(app: &mut LccApp) -> bool {
         && let Some(text) = tasks_question(&app.session.activity)
     {
         app.quit_prompt = Some(QuitPrompt::Tasks(text));
+        return false;
+    }
+    // metadata that waits for its image files (issue #2258); before the backup, which then holds what was written
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::embedded_ui::ask_before_quitting(app) {
         return false;
     }
     // a catalog backup due: asked once, as Lightroom Classic asks when it closes (the web keeps no catalog folder);
@@ -367,11 +412,13 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
 }
 
 /// The user called the quit off: a later quit is a new one. It doesn't log its tasks outlasting this one's wait, plug-in
-/// background work restarts, and the backup is asked about again if one is due (an answer given to this quit, such as
-/// Skip This Time or a backup already made, doesn't stand for the next).
-fn quit_called_off(app: &mut LccApp) {
+/// background work restarts, and the backup and the metadata that waits are asked about again if there is reason to (an
+/// answer given to this quit, such as Skip This Time or a backup already made, doesn't stand for the next).
+pub(crate) fn quit_called_off(app: &mut LccApp) {
     app.quit_wait_timed_out = None;
     app.exit_backup = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    app.catalog_ui.embedded.quit_called_off();
     app.session.activity.quit_called_off();
 }
 
@@ -534,18 +581,14 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
     let frame = crate::dialog_frame::card_frame(ctx);
     let window_id = egui::Id::new(id);
     let shown = egui::Window::new(crate::i18n::tr(title))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(crate::dialog_window::Kind::Question, window_id, CARD_WIDTH + CARD_MARGINS)
+        // (the notices are a queue, told apart by their text; a question's text may count up while it is asked)
+        .page((title, (id == "settings-notice").then_some(text)))
         .show(ctx, |ui| {
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame; on a
-            // narrow screen (a phone) the card's width less its margins, so it isn't wider than the screen
-            ui.set_width(CARD_WIDTH.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN - CARD_MARGINS));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -681,6 +724,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.quit_prompt, Some(QuitPrompt::Metadata(_))) {
+        crate::embedded_ui::quit_card(app, ctx);
+        return;
+    }
     if let Some(QuitPrompt::Backup(text)) = app.quit_prompt.clone() {
         let buttons = [
             ("quitBackUp", "Back Up and Quit", Choice::Retry),
@@ -792,9 +840,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(text) = app.notices.first().cloned() {
         let buttons = [("noticeOk", "OK", Choice::Ok)];
         // an upgrade is news, not a problem: don't title it like one
-        let title = if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) { "Catalog upgraded" } else { "Settings file problem" };
+        let title = if app.model_notices.contains(&text) {
+            "AI model problem"
+        } else if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) {
+            "Catalog upgraded"
+        } else {
+            "Settings file problem"
+        };
         if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
             app.notices.remove(0);
+            app.model_notices.retain(|t| *t != text);
         }
     }
 }

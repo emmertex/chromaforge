@@ -35,6 +35,13 @@ use lcc_geom::Point;
 use lcc_pipeline::genpatch::{GenStore, PatchSource};
 use lcc_raster::{Plane, Rgb32f};
 
+/// Whether a saved choice names a service that is no longer offered.
+pub use lcc_genfill::retired;
+
+/// The store of the services' keys, for tests to point at a folder of their own.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+pub use lcc_genfill::cloud::keys::KeyStore;
+
 /// Name of the folder (in the library) the patches are kept in.
 pub const DIR: &str = lcc_catalog::library_files::GENFILL_DIR;
 /// Most variations one Generate makes.
@@ -252,7 +259,7 @@ pub struct GenfillState {
     pub pending_removal: Option<PendingRemoval>,
     #[cfg(not(target_arch = "wasm32"))]
     pub keys: lcc_genfill::cloud::keys::KeyStore,
-    consent_path: Option<PathBuf>,
+    pub(crate) consent_path: Option<PathBuf>,
     /// Consent given this session when there is no settings folder (tests, a disabled folder).
     consent_mem: BTreeMap<String, String>,
     /// Run generations in the background and apply them in [`Session::genfill_poll`] (the app);
@@ -957,7 +964,7 @@ impl crate::Session {
     pub fn genfill_preview_by_id(&mut self, id: PhotoId, index: usize, provider: &str) -> Result<(usize, usize, Vec<u8>, Vec<u8>), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pr = lcc_genfill::cloud::Provider::from_id(provider).ok_or("unknown provider")?;
+            let pr = lcc_genfill::cloud::Provider::parse(provider)?;
             self.genfill_preview(id, index, pr)
         }
         #[cfg(target_arch = "wasm32")]
@@ -1346,13 +1353,7 @@ impl crate::Session {
         // only the patch: a spot over it (the patch carries its own shape, the spot marks where it is)
         let layer = read_patch(&dir.join(format!("{which}-0.lcpatch"))).ok()?;
         let [x0, y0, x1, y1] = layer.info.rect;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &p.develop,
-            false,
-            crate::media::render_lens(p),
-        );
+        let frame = crate::media::render_frame(p);
         let (sw, sh) = (f64::from(layer.info.source_w.max(1)), f64::from(layer.info.source_h.max(1)));
         // its centre, oriented (lens corrections and perspective left out: the spot only marks the place)
         let Point { x: cx, y: cy } = frame.source_to_photo(Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0));

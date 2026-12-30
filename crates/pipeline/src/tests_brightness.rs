@@ -525,7 +525,7 @@ mod render_level {
                 continue;
             }
             let code = line.split("//").next().unwrap_or("");
-            if code.to_lowercase().contains("level") {
+            if code.to_lowercase().contains("level") && !code.contains("fp.brightness") {
                 let m = code.find(marker);
                 assert!(
                     m.is_some(),

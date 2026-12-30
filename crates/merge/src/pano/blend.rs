@@ -102,6 +102,11 @@ pub fn up(b: &Buf, w: usize, h: usize) -> Buf {
     out
 }
 
+/// `g += up(coarse, g.w, g.h)`, without the expanded level.
+pub(crate) fn add_up(g: &mut Buf, coarse: &Buf) {
+    up_apply(coarse, g, |o, v| *o += v);
+}
+
 /// `g −= up(coarse, g.w, g.h)`: the band of a Laplacian pyramid, without the expanded level.
 pub fn sub_up(g: &mut Buf, coarse: &Buf) {
     up_apply(coarse, g, |o, v| *o -= v);
@@ -133,14 +138,14 @@ fn up_apply(b: &Buf, out: &mut Buf, f: impl Fn(&mut f32, f32) + Sync) {
 }
 
 /// Fill pixels with weight 0 from their neighbourhood (push–pull: weighted pyramid down, fill
-/// from coarser levels up). `vals` has `c` channels; `wgt` one.
-pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
+/// from coarser levels up). `vals` has `c` channels; `wgt` one. An error when the working pyramid can't be reserved.
+pub fn push_pull(vals: &mut Buf, wgt: &[f32]) -> Result<(), lcc_raster::AllocError> {
     if wgt.iter().all(|&w| w > 0.0) || !wgt.iter().any(|&w| w > 0.0) {
-        return;
+        return Ok(());
     }
     let (w, h, c) = (vals.w, vals.h, vals.c);
     // premultiplied values + weight as the last channel
-    let mut pm = Buf::new(w, h, c + 1);
+    let mut pm = Buf::try_new(w, h, c + 1)?;
     for i in 0..w * h {
         let a = wgt[i].clamp(0.0, 1.0);
         for ch in 0..c {
@@ -156,7 +161,7 @@ pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
     }
     // normalise the coarsest, then fill each finer level's holes from the coarser one
     let mut filled = {
-        let mut f = Buf::new(l.w, l.h, c);
+        let mut f = Buf::try_new(l.w, l.h, c)?;
         for i in 0..l.w * l.h {
             let a = l.data[i * (c + 1) + c];
             for ch in 0..c {
@@ -166,8 +171,9 @@ pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
         f
     };
     for l in levels.iter().rev() {
-        let coarse = up(&filled, l.w, l.h);
-        let mut f = Buf::new(l.w, l.h, c);
+        let mut coarse = Buf::try_new(l.w, l.h, c)?;
+        up_apply(&filled, &mut coarse, |o, v| *o = v);
+        let mut f = Buf::try_new(l.w, l.h, c)?;
         for i in 0..l.w * l.h {
             let a = l.data[i * (c + 1) + c].min(1.0);
             for ch in 0..c {
@@ -184,6 +190,7 @@ pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
             }
         }
     }
+    Ok(())
 }
 
 /// Accumulates tiles into the canvas Laplacian pyramid.
@@ -268,12 +275,12 @@ impl Blender {
         }
     }
 
-    /// Normalise and collapse the pyramid into the canvas.
+    /// Normalise and collapse the pyramid into the canvas. In place: nothing is allocated.
     pub fn finish(self) -> Buf {
+        let Blender { mut acc, mut wsum, w, h, .. } = self;
         let mut res: Option<Buf> = None;
-        for l in (0..=self.levels).rev() {
-            let mut b = self.acc[l].clone();
-            let ws = &self.wsum[l];
+        // coarsest first; a level's weights go as soon as it is normalised
+        while let (Some(mut b), Some(ws)) = (acc.pop(), wsum.pop()) {
             for i in 0..b.w * b.h {
                 let s = ws.data[i];
                 for ch in 0..3 {
@@ -281,15 +288,12 @@ impl Blender {
                 }
             }
             if let Some(r) = res {
-                let u = up(&r, b.w, b.h);
-                for (a, v) in b.data.iter_mut().zip(&u.data) {
-                    *a += v;
-                }
+                add_up(&mut b, &r);
             }
             res = Some(b);
         }
-        // `0..=levels` always yields level 0
-        res.unwrap_or_else(|| Buf::new(self.w, self.h, 3))
+        // a blender holds level 0 at least
+        res.unwrap_or_else(|| Buf::new(w, h, 3))
     }
 }
 
@@ -412,7 +416,7 @@ mod tests {
                 wg[y * w + x] = 1.0;
             }
         }
-        push_pull(&mut v, &wg);
+        push_pull(&mut v, &wg).unwrap();
         assert!(v.data.iter().all(|x| (x - 0.7).abs() < 1e-4));
     }
 }

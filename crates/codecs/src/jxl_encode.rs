@@ -4,6 +4,10 @@ use crate::encode::{HDR_REFERENCE_WHITE_NITS, Samples, pq_encode};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// What a panic in the JPEG XL encoder is reported as ([`crate::Caught::Encoder`]).
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+const JXL_ENCODER: &str = "JPEG XL encoder";
+
 /// Slowest jixel search omitted: jxl-oxide misrenders blocks of its output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,8 +63,10 @@ pub fn encode_jxl(img: &EncodeImage, o: &JxlOptions, meta: &EncodeMeta) -> Resul
     {
         let pixels = Pixels::from(img, o.colour)?;
         // jixel asserts internally; a panic there is an export error, not a crash
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&pixels, img.width as usize, img.height as usize, o, meta, None)))
-            .unwrap_or_else(|_| Err(Error::Encode("JPEG XL encoder panicked".into())))
+        crate::guarded(
+            crate::Caught::Encoder(JXL_ENCODER),
+            std::panic::AssertUnwindSafe(|| run(&pixels, img.width as usize, img.height as usize, o, meta, None)),
+        )
     }
     #[cfg(not(all(feature = "jxl", not(target_arch = "wasm32"))))]
     {
@@ -91,8 +97,10 @@ pub fn encode_jxl_gain_map(
             return Err(Error::Encode("a gain map JPEG XL needs an 8-bit base image".into()));
         }
         // jixel asserts internally; a panic there is an export error, not a crash
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&pixels, base.width as usize, base.height as usize, o, meta, Some(gm))))
-            .unwrap_or_else(|_| Err(Error::Encode("JPEG XL encoder panicked".into())))
+        crate::guarded(
+            crate::Caught::Encoder(JXL_ENCODER),
+            std::panic::AssertUnwindSafe(|| run(&pixels, base.width as usize, base.height as usize, o, meta, Some(gm))),
+        )
     }
     #[cfg(not(all(feature = "jxl", not(target_arch = "wasm32"))))]
     {

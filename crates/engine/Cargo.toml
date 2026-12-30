@@ -68,6 +68,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# `crate::base64` (MIT OR Apache-2.0).
+base64 = { workspace = true }
 ab_glyph = { workspace = true }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
@@ -139,7 +141,7 @@ own-model = ["denoise", "lcc-denoise/own-model", "lcc-denoise-core/own-model"]
 # Tests of other crates only: `Updater::trust_test_key` (the UI's update dialog), so they can stand in
 # a throwaway update key for the brand's; `filter_plugins::install_in_memory` (the Plug-in Manager), so
 # they install a pixel filter without a file in the plug-ins folder. Never enabled by an app build.
-test-support = []
+test-support = ["lcc-catalog/test-support"]
 # LibRaw as a raw decoder a camera can be set to (`raw_decoder`): links the LibRaw C++ library when its build finds
 # one (`LIBRAW_DIR` / `LIBRAW_SYSTEM=1`, crates/libraw/build.rs), otherwise a stub. Desktop app and CLI only.
 libraw = ["dep:lcc-libraw"]
@@ -153,6 +155,8 @@ name = "subject_bench"
 required-features = ["sam"]
 
 [dev-dependencies]
+# fault points: a torn batch and a panic in an apply (tests of what the session does with a suspect catalog)
+lcc-catalog = { workspace = true, features = ["test-support"] }
 # EXR export tests read the files back
 exr = { workspace = true }
 lcc-fuzzkit = { workspace = true }
@@ -188,6 +192,8 @@ wgpu = { workspace = true }
 pollster = { workspace = true }
 filmcraft-h264enc = { workspace = true }
 filmcraft-isobmff = { workspace = true }
+# The SDK's base64 (outside the workspace), held to the same inputs as the host's and the engine's.
+lcc-plugin-sdk = { path = "../../sdk/plugin" }
 
 [target.'cfg(windows)'.dependencies]
 # free space on Windows (the Folders panel); its own unsafe FFI stays inside the crate

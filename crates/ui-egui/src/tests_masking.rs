@@ -14,9 +14,14 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
+    detail_of(panel, 1000.0)
+}
+
+/// [`detail`] in a window `height` points tall (a tall one keeps a whole panel on show).
+fn detail_of(panel: &str, height: f32) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
-    let mut h = Headless::new(app, [1200.0, 1000.0], 1.0);
+    let mut h = Headless::new(app, [1200.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -571,6 +576,9 @@ fn the_object_tool_adds_no_click_on_the_selected_masks_own_pin() {
 #[test]
 fn all_masks_overlay_outlines_every_visible_mask_but_only_the_selected_one_is_draggable() {
     let mut h = detail("panel.masking");
+    // a darkened photo: under process V17's base tone the demo's sky is near white, which hides a white outline and
+    // which the overlay's red fill takes white pixels away from
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": -2.0}));
     // Two visible radial masks; mask 2 ends up selected (mask.add selects the new one).
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.12, "ry": 0.12}));
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.7, 0.5], "rx": 0.12, "ry": 0.12}));
@@ -1016,6 +1024,8 @@ fn double_click_in_crop_box_applies_the_crop() {
 fn option_digit_toggles_keyword_from_set() {
     // Keywording (and its keyword-set buttons) is the Library module's panel
     let mut h = library_loupe();
+    // (Quick Develop folded: the keyword set is on screen)
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::QuickDevelop, false);
     exec(&mut h, "panel.keywords", json!({}));
     // ⌘K left the cursor in the Add keyword box: click the photo so ⌥1 reaches the keyword set
     let c = h.app.image_rect.expect("image on screen").center();
@@ -1356,8 +1366,8 @@ fn local_folder_tree_expands_and_browses() {
     std::fs::create_dir_all(base.join("Trip/Day 1")).unwrap();
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
     let mut h = library_loupe();
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    exec(&mut h, "panel.left", json!({"show": true}));
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // the Local Folders panel at the top of the column (it comes last by default)
     h.app.ui.panel_order = vec![crate::module::PanelId::Local];
     h.hide_home_above(&base);
@@ -1394,7 +1404,7 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     // tall enough that both rows sit above the left column's Import / Export bar (#118): a row
     // scrolled under it is still registered, and a click there lands on the bar
     assert_eq!(h.request("ui.resize", json!({"width": 1600, "height": 1400}), T)["ok"], true);
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
+    exec(&mut h, "panel.left", json!({"show": true}));
     h.hide_home_above(&base);
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();
@@ -3037,8 +3047,12 @@ fn the_next_mask_settings_are_inert_until_a_mask_exists() {
     let mut h = detail("panel.masking");
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "maskNextSettings"), "the next mask's settings show");
+    // (folded, it leaves the row clear of the footer)
+    h.app.ui.histogram = false;
+    h.step();
     let drag = |h: &mut Headless| {
-        let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "dx": 600.0, "steps": 8}), T);
+        // near its top: the lower part of the row is under the footer
+        let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "fy": 0.2, "dx": 600.0, "steps": 8}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
     };
@@ -3806,7 +3820,8 @@ fn shift_wheel_changes_brush_and_radial_feather() {
 /// mode's, the checkbox shows and sets the one in use, and both are saved with the settings.
 #[test]
 fn painting_and_erasing_each_keep_their_own_auto_mask() {
-    let mut h = detail("panel.masking");
+    // (tall: a build with the AI features has more above the brush's checkbox)
+    let mut h = detail_of("panel.masking", 2000.0);
     let r = h.request("ui.set", json!({"brushAutoMask": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     exec(&mut h, "tool.brush", json!({"new": true}));
@@ -3963,4 +3978,37 @@ fn alt_shift_wheel_changes_the_erasers_feather() {
     }
     assert!(h.app.ui.erase_brush.feather > 50.0, "the eraser softens: {}", h.app.ui.erase_brush.feather);
     assert_eq!((h.app.ui.brush_feather, h.app.ui.erase_brush.size), (30.0, 40.0), "nothing else moves");
+}
+
+/// A mask's thumbnail shows what the render's own mask selects: a tone picked with the Luminance Range picker is
+/// white at the point picked. The thumbnails prepared pixels of their own for the mask code (tone-mapped 8-bit
+/// colour read as linear light, not taken relative to middle grey) and found the tone elsewhere: black here.
+#[test]
+fn a_thumbnail_shows_the_tones_the_render_selects() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.0, "hi": 0.0, "loFeather": 0.0, "hiFeather": 0.0}));
+    exec(&mut h, "mask.sampleLuminance", json!({"x": 0.5, "y": 0.5}));
+    let m = develop(&h).masks[0].id;
+    for thumb in [format!("maskThumb:{m}"), "componentThumb:0".to_string()] {
+        let white_at_centre = |h: &Headless| {
+            let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == thumb).map(|(_, r)| *r) else { return false };
+            let shot = h.paint();
+            let (x, y) = (r.center().x as usize, r.center().y as usize);
+            shot.pixels.get(y * shot.size[0] + x).is_some_and(|p| p.r() > 200)
+        };
+        assert!(h.step_until(Duration::from_secs(60), white_at_centre), "{thumb} is white where its tone was picked");
+    }
+}
+
+/// The masking panel's note for a photo whose own mattes leave a picked part out.
+#[test]
+fn a_people_mask_says_which_parts_the_photos_mattes_leave_out() {
+    use lcc_pipeline::masks::{MatteKind, Mattes};
+    let mut mattes = Mattes::default();
+    mattes.push(MatteKind::Skin, lcc_raster::Image { width: 2, height: 2, data: vec![255; 4] });
+    let people =
+        |parts: &[&str]| lcc_develop::MaskShape::People { person: 0, parts: parts.iter().map(|p| p.to_string()).collect(), who: None, seg: None };
+    let text = |parts: &[&str]| crate::panels::masking::skipped_parts_text(&mattes, &people(parts));
+    assert!(text(&["Face Skin", "Lips"]).is_some_and(|t| t.ends_with(": Lips")), "{:?}", text(&["Face Skin", "Lips"]));
+    assert_eq!(text(&["Face Skin"]), None);
 }

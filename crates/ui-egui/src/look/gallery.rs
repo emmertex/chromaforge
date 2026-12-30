@@ -131,8 +131,12 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
     sheet.part();
 
     let h = g.control_h;
-    sheet.line("Button", h, EACH, |r, st, _| d.key(r.with_max_x(r.center().x), Mark::Text("Auto"), st));
-    sheet.line("Default button", h, LIVE, |r, st, _| d.go(r.with_max_x(r.center().x), "Export", st));
+    sheet.line("Button", h, EACH, |r, st, _| {
+        d.key(r.with_max_x(r.center().x), Mark::Text("Auto"), st);
+    });
+    sheet.line("Default button", h, LIVE, |r, st, _| {
+        d.go(r.with_max_x(r.center().x), "Export", st);
+    });
     sheet.line("Joined buttons", h, EACH, |r, st, _| {
         let chosen = Some(if st == State::Selected { 0 } else { 2 });
         d.segments(r, &[Mark::Text("Hue"), Mark::Text("Sat"), Mark::Text("Lum")], chosen, joined(st, chosen));
@@ -153,9 +157,15 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
         d.segments(r, &tools, chosen, joined(st, chosen));
     });
     let square = |r: Rect| r.with_max_x(r.left() + h);
-    sheet.line("Icon button", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::Plus, "Add"), st));
-    sheet.line("Pick on photo", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::PhotoTarget, "Pick on photo"), st));
-    sheet.line("Pick white balance", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::Picker, "Pick a neutral colour"), st));
+    sheet.line("Icon button", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::Plus, "Add"), st);
+    });
+    sheet.line("Pick on photo", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::PhotoTarget, "Pick on photo"), st);
+    });
+    sheet.line("Pick white balance", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::Picker, "Pick a neutral colour"), st);
+    });
     sheet.line("Tabs on a card", h + g.tick_row, &[0, 1, 2, 3, 4], |r, st, _| {
         let top = r.top() + g.control_h;
         d.tray_under_tabs(Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), r.bottom())));
@@ -208,7 +218,7 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
         );
     });
     sheet.line("Drop-down", h, EACH, |r, st, _| {
-        d.dropdown(r, "Craft Colour", st);
+        d.dropdown(r, "None", st);
     });
     sheet.part();
 
@@ -747,10 +757,10 @@ pub fn lists(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let at = x + w + 130.0 + g.gutter;
     title(at, y - g.control_h, g.control_w, "Drop-down, open");
     let field = Rect::from_min_size(pos2(at, y), vec2(160.0, g.control_h));
-    d.dropdown(field, "Craft Colour", State::Normal);
+    d.dropdown(field, "None", State::Normal);
     let choices = [
         pick("Craft Neutral", "", false, false, State::Normal),
-        pick("Craft Colour", "", true, false, State::Normal),
+        pick("None", "", true, false, State::Normal),
         pick("Craft Vivid", "", false, false, State::Hover),
         pick("Browse…", "", false, false, State::Normal),
     ];
@@ -924,7 +934,7 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let y = title(room, line.bottom() + g.pad, rw_in, "Menu with named groups");
     let items = [
         Item::Head("Favorites"),
-        Item::Pick { name: "Craft Colour", keys: "", ticked: true, more: false, is: State::Normal },
+        Item::Pick { name: "None", keys: "", ticked: true, more: false, is: State::Normal },
         Item::Line,
         Item::Head("Recent"),
         Item::Pick { name: "Warm Print", keys: "", ticked: false, more: false, is: State::Hover },

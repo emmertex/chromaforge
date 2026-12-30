@@ -6,6 +6,10 @@
 //! - `fit --raws DIR… --exports DIR… [-o OUTDIR] [--contributor NAME] [--lens MODEL] [--dry-run]`: pair, sample,
 //!   fit; writes the calibration JSON (the file to send) and one `.dcp` per look for the contributor's own local
 //!   testing. `--lens` makes the fit one lens's (the photos' Exif lens model, e.g. one of a phone's cameras).
+//!   `--base FILE` keeps that calibration's camera model and looks and fits only the exports' other looks on top
+//!   (`--replace-looks` also refits a look it has); `--hold-out NAME,…` holds out the photos whose raw file names
+//!   contain one of the names instead of a share picked by order; `--since-process N` adds the fitted looks as
+//!   entries for process N and newer, next to the file's own.
 //! - `add FILE [--repo DIR] [--contributor NAME] [--lens MODEL] [--replace]`: validate a contribution and
 //!   commit-ready write it into `crates/camdb/data/calibrations/` with its `assets/ATTRIBUTION.md` row. A file for
 //!   the same camera, lens and editor is kept unless `--replace` (issue #1015); another lens's fit gets its own file.
@@ -82,7 +86,7 @@ fn verify_cmd(args: &[String]) -> Result<(), String> {
     }
     let mut raws = Vec::new();
     for d in &raw_dirs {
-        raws_in(d, &mut raws, 0);
+        raws_in(d, &mut raws);
     }
     raws.sort();
     raws.dedup();
@@ -180,6 +184,15 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let (Some(probes), Some(exports)) = (probes, exports) else {
         return Err("probe-check needs --probes DIR (from `probe`) and --exports DIR (Lightroom's exports of them)".into());
     };
+    if let Some(path) = &out {
+        // the pictures and the manifest the check reads; an earlier report in either folder may be replaced
+        let read: Vec<PathBuf> = [&probes, &exports]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()))
+            .filter(|p| lcc_engine::import::is_supported(p) || p.file_name().is_some_and(|n| n == lcc_colourfit::probe::MANIFEST))
+            .collect();
+        crate::outputs::check(&[("-o", path.as_path())], &read.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
     // the app's side of the comparison is its default render, so the camera's calibration and the
     // installed profiles apply as they do in a render (they are installed by a session, and none is made here)
     lcc_engine::camera_profiles::install_dcps();
@@ -217,33 +230,18 @@ fn preset(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Files below `dir` that look like raws (by content, else by extension), skipping hidden folders.
-fn raws_in(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    const EXT: &[&str] =
-        &["arw", "cr2", "cr3", "crw", "dng", "nef", "nrw", "raf", "orf", "rw2", "rwl", "pef", "srw", "x3f", "3fr", "iiq", "erf", "mrw", "kdc", "dcr"];
-    if path.is_file() {
-        let by_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)));
+/// Files below `path` that look like raws (by extension, else by content), skipping hidden folders.
+pub(crate) fn raws_in(path: &Path, out: &mut Vec<PathBuf>) {
+    let is_raw = |p: &Path| {
         let by_content = || {
             use std::io::Read;
             let mut head = vec![0u8; 64 << 10];
-            let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+            let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
             head.get(..n).and_then(lcc_codecs::sniff).is_some_and(|f| f.is_raw())
         };
-        if by_ext || by_content() {
-            out.push(path.to_path_buf());
-        }
-        return;
-    }
-    if depth > 16 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(['.', '@']) {
-            continue;
-        }
-        raws_in(&entry.path(), out, depth + 1);
-    }
+        lcc_colourfit::dataset::has_raw_extension(p) || by_content()
+    };
+    crate::raws_under("calibrate-lightroom", path, is_raw, out);
 }
 
 fn fit_cmd(args: &[String]) -> Result<(), String> {
@@ -253,6 +251,10 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
     let mut lens = None;
     let mut editor = calibration::Editor::Lightroom;
+    let mut base: Option<PathBuf> = None;
+    let mut replace = false;
+    let mut since_process: Option<u32> = None;
+    let mut hold_out: Option<Vec<String>> = None;
     // `--raws A B --exports C D`: plain arguments go to the list the last flag opened
     let mut list: Option<bool> = None; // Some(true) = raws, Some(false) = exports
     let mut i = 0;
@@ -263,6 +265,20 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
             "-o" | "--out" => out = take(args, &mut i, "-o")?.into(),
             "--contributor" => contributor = Some(take(args, &mut i, "--contributor")?.to_string()),
             "--dry-run" => dry_run = true,
+            "--base" => base = Some(take(args, &mut i, "--base")?.into()),
+            "--replace-looks" => replace = true,
+            "--since-process" => {
+                let v = take(args, &mut i, "--since-process")?;
+                since_process = Some(v.parse().map_err(|_| format!("--since-process: `{v}` is not a process number"))?);
+            }
+            "--hold-out" => {
+                let v = take(args, &mut i, "--hold-out")?;
+                let names: Vec<String> = v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect();
+                if names.is_empty() {
+                    return Err("--hold-out needs names, e.g. --hold-out IMG_0012,IMG_0040".into());
+                }
+                hold_out = Some(names);
+            }
             "--lens" => lens = Some(take(args, &mut i, "--lens")?.to_string()),
             "--editor" => {
                 let v = take(args, &mut i, "--editor")?;
@@ -285,7 +301,7 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     }
     let mut raws = Vec::new();
     for d in &raw_dirs {
-        raws_in(d, &mut raws, 0);
+        raws_in(d, &mut raws);
     }
     raws.sort();
     raws.dedup();
@@ -294,7 +310,27 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     }
     let exports: Vec<ExportSet> = export_dirs.iter().map(|d| ExportSet { dir: d.clone() }).collect();
     eprintln!("calibrate-lightroom: {} raw file(s), {} export folder(s); pairing and sampling…", raws.len(), exports.len());
-    let (photos, report) = dataset::collect(&raws, &exports, &CollectOptions::default()).map_err(|e| e.to_string())?;
+    let base = match &base {
+        Some(path) => {
+            let text = lcc_readcap::read_text(path, calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
+                .map_err(|e| format!("--base {}: {e}", path.display()))?;
+            let cal = calibration::Calibration::parse(&text).map_err(|e| format!("--base {}: {e}", path.display()))?;
+            Some(cal)
+        }
+        None => None,
+    };
+    let (mut photos, report) = dataset::collect(&raws, &exports, &CollectOptions { editor, ..Default::default() }).map_err(|e| e.to_string())?;
+    if let Some(names) = &hold_out {
+        for p in &mut photos {
+            let file = p.raw_path.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+            p.held_out = names.iter().any(|n| file.contains(&n.to_lowercase()));
+        }
+        let held = photos.iter().filter(|p| p.held_out).count();
+        eprintln!("calibrate-lightroom: {held} of {} pair(s) held out by name", photos.len());
+        if held == 0 || held == photos.len() {
+            return Err("--hold-out: hold out some photos, not none or all (names are matched inside the raw file names)".into());
+        }
+    }
     eprintln!("calibrate-lightroom: {} pair(s) usable", report.paired);
     for (file, why) in &report.skipped {
         eprintln!("  skipped {file}: {why}");
@@ -318,9 +354,16 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     eprintln!("calibrate-lightroom: fitting (this can take a few minutes)…");
-    let mut cal = fit::fit(&photos, &FitOptions { contributor, editor, rounds: 0 }).map_err(|e| e.to_string())?;
+    if since_process.is_some() && base.is_none() {
+        return Err("--since-process needs --base: it adds look entries next to an existing calibration's".into());
+    }
+    let opts = FitOptions { contributor, editor, rounds: 0, since_process, lens: lens.map(|l: String| l.trim().to_string()) };
+    let mut cal = match &base {
+        Some(b) => fit::fit_on_base(&photos, b, replace, &opts),
+        None => fit::fit(&photos, &opts),
+    }
+    .map_err(|e| e.to_string())?;
     cal.tool_version = env!("CARGO_PKG_VERSION").to_string();
-    cal.lens = lens;
     cal.validate().map_err(|e| format!("the fit produced an invalid calibration: {e}"))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let json_path = out.join(cal.file_name());
@@ -333,14 +376,18 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
         // the id without its `cal:` prefix: `:` is not allowed in Windows file names
         let id = calibration::look_id(&look.name);
         let slug = id.strip_prefix(calibration::LOOK_PREFIX).unwrap_or(&id);
-        let path = out.join(format!("{stem}.{slug}.dcp"));
+        // an entry for newer processes beside the look's own: `.v8` after the slug
+        let since = look.since_process.map(|p| format!(".v{p}")).unwrap_or_default();
+        let path = out.join(format!("{stem}.{slug}{since}.dcp"));
         std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         dcps.push(path);
     }
     print_contents(&cal);
     println!();
     println!("Send this file: {}", json_path.display());
-    println!("  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens).");
+    println!(
+        "  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens, or from a --base file made with it)."
+    );
     if lcc_brand::CALIBRATION_DISCORD.is_empty() {
         println!("  Open an issue on {} and attach it (licence {}).", lcc_brand::REPOSITORY, calibration::LICENCE);
     } else {
@@ -381,8 +428,9 @@ fn print_contents(c: &Calibration) {
     }
     for l in &c.looks {
         println!(
-            "  look \"{}\": exposure offset {:+.2} EV, {}-point tone curve{}",
+            "  look \"{}\"{}: exposure offset {:+.2} EV, {}-point tone curve{}",
             l.name,
+            l.since_process.map(|p| format!(" (process {p} and newer)")).unwrap_or_default(),
             l.baseline_exposure_offset,
             l.tone_curve.len(),
             if l.look_table.is_some() { ", look table" } else { "" }
@@ -396,8 +444,15 @@ fn print_contents(c: &Calibration) {
     }
     for l in &e.looks {
         println!(
-            "  held-out ΔE00 \"{}\" ({} photos, {} held out): median {:.2} → {:.2}, p95 {:.2} → {:.2}",
-            l.name, l.photos, l.held_out, l.before.median, l.after.median, l.before.p95, l.after.p95
+            "  held-out ΔE00 \"{}\"{} ({} photos, {} held out): median {:.2} → {:.2}, p95 {:.2} → {:.2}",
+            l.name,
+            l.since_process.map(|p| format!(" (process {p} and newer)")).unwrap_or_default(),
+            l.photos,
+            l.held_out,
+            l.before.median,
+            l.after.median,
+            l.before.p95,
+            l.after.p95
         );
     }
 }
@@ -439,11 +494,8 @@ fn add(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let file = file.ok_or("add needs the contributed calibration FILE")?;
-    let meta = std::fs::metadata(&file).map_err(|e| format!("{file}: {e}"))?;
-    if meta.len() > calibration::MAX_FILE as u64 {
-        return Err(format!("{file}: {} bytes is too large for a calibration", meta.len()));
-    }
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let text =
+        lcc_readcap::read_text(Path::new(&file), calibration::MAX_FILE as u64, lcc_readcap::Follow::Links).map_err(|e| format!("{file}: {e}"))?;
     let mut cal = Calibration::parse(&text).map_err(|e| format!("{file}: {e}"))?;
     if contributor.is_some() || lens.is_some() {
         if let Some(c) = contributor {
@@ -472,6 +524,10 @@ fn add(args: &[String]) -> Result<(), String> {
                 cal.make,
                 cal.model
             ));
+        }
+        // a file that does not read as a calibration (a newer version's, an edited one) is still somebody's
+        if dest.symlink_metadata().is_ok() {
+            return Err(format!("{} is already there and does not read as a calibration; pass --replace to replace it", dest.display()));
         }
     }
     std::fs::write(&dest, cal.to_json().map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", dest.display()))?;

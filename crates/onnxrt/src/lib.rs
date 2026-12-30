@@ -598,12 +598,52 @@ pub const WEBGPU_TESTED_WINDOWS: (u16, u16) = (1, 31);
 /// Largest file [`pe_file_version`] reads.
 const MAX_PE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Why a DLL's file version is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeVersionUnknown {
+    /// There is no such file.
+    Missing,
+    /// The file could not be read (locked, for example by a virus scan; no permission; not a plain file).
+    Unreadable,
+    /// Read, but larger than the cap, so the version resource may lie past what was read.
+    TooLarge,
+    /// Read whole, but it has no `VS_VERSION_INFO` resource this code understands.
+    NoVersionResource,
+}
+
+impl PeVersionUnknown {
+    fn describe(self) -> &'static str {
+        match self {
+            PeVersionUnknown::Missing => "the file is not there",
+            PeVersionUnknown::Unreadable => "the file could not be read; another program may be holding it, such as a virus scan: try again",
+            PeVersionUnknown::TooLarge => "the file is too large to read its version",
+            PeVersionUnknown::NoVersionResource => "the file has no version",
+        }
+    }
+}
+
 /// The file version (`major.minor.build.revision`) in a Windows DLL's `VS_VERSION_INFO` resource, read as plain bytes
-/// (the library is not loaded); `None` when the file has none or can't be read.
+/// (the library is not loaded); `None` when the file has none or can't be read ([`pe_version_of`] says which).
 pub fn pe_file_version(path: &Path) -> Option<[u16; 4]> {
-    // (a DLL past the cap is cut there, as it was; a FIFO or a device is not opened)
-    let bytes = lcc_readcap::read_prefix(path, MAX_PE_BYTES, lcc_readcap::Follow::Links).ok()?;
-    file_version_in(&bytes)
+    pe_version_of(path).ok()
+}
+
+/// [`pe_file_version`] with the reason there is no version.
+pub fn pe_version_of(path: &Path) -> Result<[u16; 4], PeVersionUnknown> {
+    // (a FIFO or a device is not opened)
+    let bytes = match lcc_readcap::read_prefix(path, MAX_PE_BYTES, lcc_readcap::Follow::Links) {
+        Ok(bytes) => bytes,
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(PeVersionUnknown::Missing),
+        Err(_) => return Err(PeVersionUnknown::Unreadable),
+    };
+    pe_version_in(&bytes, MAX_PE_BYTES)
+}
+
+/// [`pe_version_of`] on what was read of a file, with the cap it was read under: a file that fills the cap was cut
+/// there, so a version not found in it proves nothing about the rest.
+fn pe_version_in(bytes: &[u8], cap: u64) -> Result<[u16; 4], PeVersionUnknown> {
+    let cut = u64::try_from(bytes.len()).is_ok_and(|n| n >= cap);
+    file_version_in(bytes).ok_or(if cut { PeVersionUnknown::TooLarge } else { PeVersionUnknown::NoVersionResource })
 }
 
 /// [`pe_file_version`] on bytes: the `VS_FIXEDFILEINFO` (signature `0xFEEF04BD`) that follows the `VS_VERSION_INFO`
@@ -624,23 +664,45 @@ pub fn file_version_in(bytes: &[u8]) -> Option<[u16; 4]> {
 }
 
 /// Why the Windows WebGPU plug-in at `path` must not be registered: it was built from an ONNX Runtime newer than
-/// [`WEBGPU_TESTED_WINDOWS`] and `untested` (the setting) does not allow it. `None`: go ahead (other systems, an
-/// unreadable version, a tested one).
+/// [`WEBGPU_TESTED_WINDOWS`], or its version cannot be told, and `untested` (the setting) does not allow it. `None`:
+/// go ahead (other systems, the setting, a tested version, or no such file: there is nothing to register, and ONNX
+/// Runtime says so itself).
+///
+/// This gate keeps out of ONNX Runtime a plug-in known to end the process, which nothing in-process can catch, so it
+/// fails **closed**: a file that cannot be read (a virus scan may hold it for a moment), is too large to be read whole
+/// or has no version is refused too, with the reason and what to do about it.
 pub fn webgpu_refusal(path: &Path, windows: bool, untested: bool) -> Option<String> {
     if !windows || untested {
         return None;
     }
-    let [major, minor, ..] = pe_file_version(path)?;
-    ((major, minor) > WEBGPU_TESTED_WINDOWS).then(|| {
-        format!(
-            "{}: this WebGPU plug-in (ONNX Runtime {major}.{minor}) is newer than the tested one ({}.{}), and newer ones \
-             have ended the app on Windows; set {}=1 to try it anyway",
+    webgpu_verdict(path, pe_version_of(path))
+}
+
+/// The decision of [`webgpu_refusal`] for a Windows system that has not set the override, apart from the file read:
+/// `version` is what reading the plug-in's file version gave. The same decision on every platform, so it is tested
+/// where the Windows file read itself cannot be.
+fn webgpu_verdict(path: &Path, version: Result<[u16; 4], PeVersionUnknown>) -> Option<String> {
+    let setting = lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED");
+    match version {
+        Ok([major, minor, ..]) => ((major, minor) > WEBGPU_TESTED_WINDOWS).then(|| {
+            format!(
+                "{}: this WebGPU plug-in (ONNX Runtime {major}.{minor}) is newer than the tested one ({}.{}), and newer ones \
+                 have ended the app on Windows; set {setting}=1 to try it anyway",
+                path.display(),
+                WEBGPU_TESTED_WINDOWS.0,
+                WEBGPU_TESTED_WINDOWS.1,
+            )
+        }),
+        Err(PeVersionUnknown::Missing) => None,
+        Err(why) => Some(format!(
+            "{}: this WebGPU plug-in is not used because its ONNX Runtime version cannot be checked ({}), and a plug-in newer \
+             than {}.{} has ended the app on Windows; set {setting}=1 to use it anyway",
             path.display(),
+            why.describe(),
             WEBGPU_TESTED_WINDOWS.0,
             WEBGPU_TESTED_WINDOWS.1,
-            lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")
-        )
-    })
+        )),
+    }
 }
 
 /// Whether `<PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED` allows an untested Windows WebGPU plug-in.
@@ -649,18 +711,31 @@ pub fn webgpu_untested_allowed() -> bool {
 }
 
 /// Where the library is looked for, in order: `<PREFIX>_ONNXRUNTIME` when it names a file or folder (`off`/`0`:
-/// nowhere), then beside the executable (Windows), its `lib/`, the Linux packages' `../lib/<binary>/` and `../lib/`,
-/// the macOS bundle's `../Frameworks/`, then (not on Windows, where a bare name would search the current folder) the
-/// bare names for the system's loader.
+/// nowhere), then the path saved with [`set_library_override`], then beside the executable (Windows), its `lib/`, the
+/// Linux packages' `../lib/<binary>/` and `../lib/`, the macOS bundle's `../Frameworks/`, then (not on Windows, where
+/// a bare name would search the current folder) the bare names for the system's loader.
 pub fn library_candidates() -> Vec<PathBuf> {
-    let set = lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty());
-    if set.is_none()
-        && let Some(path) = library_override()
-    {
-        return candidates(Some(path.as_os_str()), None, library_names(), false);
-    }
+    library_plan().0
+}
+
+/// [`library_candidates`] and whether they come from the saved path: the answer the "restart needed" bookkeeping
+/// needs, decided in the one place that decides the candidates (a second copy of the precedence rule could drift from
+/// it). Reads the environment and the saved path once.
+pub(crate) fn library_plan() -> (Vec<PathBuf>, bool) {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    candidates(set.as_deref(), exe_dir.as_deref(), library_names(), !cfg!(windows))
+    library_plan_of(lcc_brand::env_os("ONNXRUNTIME").as_deref(), library_override().as_deref(), exe_dir.as_deref())
+}
+
+/// The decision of [`library_plan`], apart from the process it runs in: `env` is `<PREFIX>_ONNXRUNTIME`, `saved` the
+/// saved path, `exe_dir` the executable's folder. A non-empty environment setting wins over the saved path (an empty
+/// one names nothing), and the saved path wins over looking beside the app. The flag is `true` exactly when the
+/// candidates are the saved path's.
+fn library_plan_of(env: Option<&std::ffi::OsStr>, saved: Option<&Path>, exe_dir: Option<&Path>) -> (Vec<PathBuf>, bool) {
+    let set = env.filter(|v| !v.is_empty());
+    match (set, saved) {
+        (None, Some(path)) => (candidates(Some(path.as_os_str()), None, library_names(), false), true),
+        _ => (candidates(set, exe_dir, library_names(), !cfg!(windows)), false),
+    }
 }
 
 /// Whether ONNX Runtime was switched off with `<PREFIX>_ONNXRUNTIME=off`.

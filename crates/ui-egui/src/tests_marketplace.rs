@@ -218,6 +218,87 @@ fn the_marketplace_lists_installs_and_updates() {
     open(&mut h, true, Some(TOOLS));
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
 }
+/// The shared manager swapped for one with a folder of its own; dropping puts the old one back.
+struct OnDisk {
+    before: Option<lcc_plugins::Manager>,
+    dir: std::path::PathBuf,
+}
+
+impl OnDisk {
+    fn new(fetcher: Arc<Counting>) -> OnDisk {
+        let dir = std::env::temp_dir().join(format!("lcc-ui-go-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = lcc_plugins::Manager::open(&dir).unwrap();
+        m.set_fetcher(fetcher);
+        let before = lcc_engine::cmd::plugins::manager().replace(m);
+        OnDisk { before, dir }
+    }
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        *lcc_engine::cmd::plugins::manager() = self.before.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Go Back on the automatic update's notice is the user's click: what they allowed stays allowed,
+/// though the code it goes back to differs (a command's rollback would drop it).
+#[test]
+fn go_back_on_the_update_notice_keeps_what_the_user_allowed() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    // going back needs a plug-in folder, where the version before is kept
+    let _folder = OnDisk::new(counting);
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    lcc_engine::cmd::plugins::allow_by_user(&mut h.app.session, &json!({"id": TOOLS, "group": "catalog"})).unwrap();
+    click(&mut h, "button:toastAction");
+    assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
+    let allowed = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
+    assert!(allowed.catalog, "{allowed:?}");
+}
+
+/// A script can put a button that runs `plugin.rollback` on screen (`ui.toast`), with whatever label it likes. The user's
+/// click on it is not their Go Back: it is the command, which keeps no grant for different code.
+#[test]
+fn a_scripts_rollback_button_is_not_the_users_go_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    let _folder = OnDisk::new(counting);
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    lcc_engine::cmd::plugins::allow_by_user(&mut h.app.session, &json!({"id": TOOLS, "group": "catalog"})).unwrap();
+    h.app.ui.toast_action = None;
+    let shown = h.request(
+        "ui.toast",
+        json!({"kind": "action", "text": "All done", "button": "OK", "command": "plugin.rollback", "params": {"id": TOOLS}}),
+        T,
+    );
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.settle(T);
+    click(&mut h, "button:toastAction");
+    assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
+    let allowed = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
+    assert!(!allowed.catalog, "the grant was kept by a button a script made: {allowed:?}");
+}
+
 /// The automatic pass starts only where the app may do network work by itself and keeps its settings: a
 /// headless session, `--memory` or `NO_PREFS` run (the host flag is off) installs nothing. Where it runs, an
 /// installed update says so with both versions and a button that goes back.
@@ -624,4 +705,20 @@ fn the_installed_tab_doesnt_grow_by_itself_with_large_interface_text() {
         (size.y - OPENS_HIGH).abs() < 10.0,
         "the window stays about {OPENS_HIGH} high (large text adds a few pixels), not growing frame by frame: {size:?}"
     );
+}
+
+/// A published picture of the Plug-in Manager names a made-up folder, never one of the computer it is taken on.
+#[test]
+fn the_plugin_manager_shows_a_made_up_folder_only_for_a_picture() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _counting) = served_app();
+    for example in [true, false] {
+        h.app.example_machine = example;
+        open(&mut h, true, None);
+        exec(&mut h, "plugins.manager", json!({"open": true}));
+        finish(&mut h);
+        assert_eq!(shown(&h, crate::example_machine::PLUGINS_DIR), example, "{:?}", h.painted_text());
+        open(&mut h, false, None);
+    }
 }

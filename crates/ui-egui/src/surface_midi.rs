@@ -63,6 +63,11 @@ pub struct MidiHost {
     pub feedback: ls::feedback::Feedback,
     /// The port each control last sent from (its feedback goes back there).
     pub port_of: BTreeMap<String, String>,
+    /// Controls listed from a first guess of how they send: guessed again from what they go on sending, until the
+    /// guess settles or the user sets the control.
+    guessing: BTreeSet<String>,
+    /// The ports held open at the last frame.
+    held_open: BTreeSet<String>,
     /// When feedback last went out (ms), and the ports open then (a port that opens gets
     /// everything again).
     feedback_at: f64,
@@ -101,7 +106,18 @@ pub fn tick(app: &mut LccApp) {
     for (port, bytes) in got {
         feed(app, &port, &bytes);
     }
+    lost_ports(app);
     send_feedback(app);
+}
+
+/// A port that closed (unplugged, unticked, MIDI turned off) can't send the releases of what it holds.
+fn lost_ports(app: &mut LccApp) {
+    let open: BTreeSet<String> = app.surface.midi.ports.found().into_iter().filter(|p| p.open).map(|p| p.name).collect();
+    for port in app.surface.midi.held_open.difference(&open) {
+        app.surface.midi.decoder.forget_port(port);
+        app.surface.let_go = true;
+    }
+    app.surface.midi.held_open = open;
 }
 
 /// A controller we know shows up for the first time: its built-in layout goes into the profile
@@ -208,8 +224,17 @@ pub fn feed(app: &mut LccApp, port: &str, bytes: &[u8]) -> usize {
     if !app.surface.settings().enabled || !app.surface.settings().midi.enabled {
         return 0;
     }
-    let settings = app.surface.settings().midi.clone();
-    let Some((control, input)) = app.surface.midi.decoder.decode(bytes, &settings) else { return 0 };
+    let mut settings = app.surface.settings().midi.clone();
+    // a control listed from a first guess is read as unlisted, so the decoder keeps guessing it
+    let guessing = ls::midi::parse(bytes).map(ls::midi::control_id).filter(|c| app.surface.midi.guessing.contains(c));
+    if let Some(c) = &guessing {
+        settings.controls.remove(c);
+    }
+    let decoded = app.surface.midi.decoder.decode_from(port, bytes, &settings);
+    if let Some(c) = &guessing {
+        guess_again(app, c);
+    }
+    let Some((control, input)) = decoded else { return 0 };
     let learning = app.surface.runtime.learning();
     app.surface.midi.last = Some((port.to_string(), control.clone()));
     let now_ms = app.surface.now() * 1000.0;
@@ -234,7 +259,12 @@ pub fn remember(app: &mut LccApp, control: &str) {
     if app.surface.settings().midi.controls.contains_key(control) || app.surface.settings().midi.controls.len() >= ls::midi::MAX_CONTROLS {
         return;
     }
-    let mode = app.surface.midi.decoder.guessed(control).unwrap_or_default();
+    let guess = app.surface.midi.decoder.guessed(control);
+    // (only control changes are guessed)
+    if guess.is_some() && !app.surface.midi.decoder.is_settled(control) {
+        app.surface.midi.guessing.insert(control.to_string());
+    }
+    let mode = guess.unwrap_or_default();
     app.surface
         .runtime
         .settings_mut()
@@ -242,6 +272,22 @@ pub fn remember(app: &mut LccApp, control: &str) {
         .controls
         .insert(control.to_string(), ls::midi::MidiControl { mode, name: String::new(), ..Default::default() });
     app.surface.changed();
+}
+
+/// Take up the decoder's latest guess of how a listed control sends.
+fn guess_again(app: &mut LccApp, control: &str) {
+    let guess = app.surface.midi.decoder.guessed(control);
+    let listed = app.surface.settings().midi.controls.get(control).map(|c| c.mode);
+    if let (Some(mode), Some(listed)) = (guess, listed)
+        && mode != listed
+        && let Some(c) = app.surface.runtime.settings_mut().midi.controls.get_mut(control)
+    {
+        c.mode = mode;
+        app.surface.changed();
+    }
+    if listed.is_none() || app.surface.midi.decoder.is_settled(control) {
+        app.surface.midi.guessing.remove(control);
+    }
 }
 
 /// `surface.midiInput {port?, bytes: [..]}`: one raw MIDI message, as if a controller on `port`
@@ -327,6 +373,10 @@ pub fn control_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             ls::protocol::clean(control)
         ));
     }
+    // what the user sets about how it sends is no longer guessed
+    if ["mode", "from", "to", "forget"].iter().any(|k| p.get(k).is_some()) {
+        app.surface.midi.guessing.remove(control);
+    }
     let s = app.surface.runtime.settings_mut();
     if p.get("forget").and_then(Value::as_bool) == Some(true) {
         s.midi.controls.remove(control);
@@ -353,7 +403,7 @@ pub fn control_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             }
         };
         let (from, to) = (share("from")?.unwrap_or(c.from), share("to")?.unwrap_or(c.to));
-        if (to - from).abs() < ls::midi::MIN_SPAN {
+        if !ls::midi::wide_enough(from, to) {
             return Err("surface.midiControl: `from` and `to` must be at least 0.01 apart".into());
         }
         (c.from, c.to) = (from, to);

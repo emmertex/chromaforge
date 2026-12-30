@@ -32,7 +32,8 @@ const MODULES: &[Module] = &[
             ("aux", false, "f32"),
             ("out", true, "u32"),
         ],
-        entries: &["main"],
+        // (`main`, or its three parts on WARP: `built`)
+        entries: &["main", "finish_a", "finish_a2", "finish_b"],
     },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
@@ -62,6 +63,7 @@ const MODULES: &[Module] = &[
             "guided_ab",
             "guided_apply",
             "wb_k",
+            "wb_tables_k",
             "nr_lum",
             "chroma_k",
             "clamp0_k",
@@ -163,6 +165,16 @@ fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
     internal.or(validation).map(|e| e.to_string())
 }
 
+/// Whether `entry` is built: the finish kernel is either `main` or, on WARP (`split_finish`), its three parts, never
+/// both, so a card's start-up compiles no more than before (#2550).
+fn built(entry: &str, split_finish: bool) -> bool {
+    match entry {
+        "main" => !split_finish,
+        "finish_a" | "finish_a2" | "finish_b" => split_finish,
+        _ => true,
+    }
+}
+
 /// Build every kernel. A kernel the driver's compiler refuses is a validation or an internal error,
 /// and then there is no GPU, not a half-built one.
 ///
@@ -175,7 +187,7 @@ fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
 /// Each module prepared and each kernel built is [`Progress`]: a first start compiles every kernel
 /// (30 s on an RTX 4070 SUPER under DX12), longer than the start-up limit, and goes on as long as
 /// kernels keep coming.
-fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
+fn build_kernels(device: &wgpu::Device, split_finish: bool) -> Result<HashMap<&'static str, Kernel>, String> {
     let progress = Progress::current();
     let scopes = push_scopes(device);
     let consts = constants();
@@ -199,7 +211,8 @@ fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>,
     if let Some(e) = pop_scopes(scopes) {
         return Err(e);
     }
-    let jobs: Vec<(&Prepared, &'static str)> = MODULES.iter().zip(&prepared).flat_map(|(m, p)| m.entries.iter().map(move |e| (p, *e))).collect();
+    let jobs: Vec<(&Prepared, &'static str)> =
+        MODULES.iter().zip(&prepared).flat_map(|(m, p)| m.entries.iter().filter(|e| built(e, split_finish)).map(move |e| (p, *e))).collect();
     let next = AtomicUsize::new(0);
     let built = std::sync::Mutex::new(HashMap::with_capacity(jobs.len()));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len()).saturating_sub(1);
@@ -893,6 +906,13 @@ fn constants() -> String {
     s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
+    {
+        use lcc_pipeline::mixer_measured::{HUES, NODES, SATS, VALS};
+        s += &format!(
+            "const MT_HUES: u32 = {HUES}u;\nconst MT_SATS: u32 = {SATS}u;\nconst MT_VALS: u32 = {VALS}u;\nconst MT_STEP: u32 = {}u;\n",
+            1 + NODES * 3
+        );
+    }
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
     // the fitted numbers of the red / pet eye, shared with `redeye::eye_pixel`
     {
@@ -947,6 +967,17 @@ fn constants() -> String {
         AUTO_LRC_EV.0, AUTO_LRC_EV.1, AUTO_LRC_CHROMA.0, AUTO_LRC_CHROMA.1
     );
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lcc_pipeline::colorops::SHADOW_TINT);
+    {
+        use lcc_pipeline::split_v9::{SPLIT_CENTRE, SPLIT_ZONE_DL, SPLIT_ZONE_L0, SPLIT_ZONE_SH};
+        s += &format!(
+            "const SPLIT_L0: f32 = {SPLIT_ZONE_L0:?};
+const SPLIT_DL: f32 = {SPLIT_ZONE_DL:?};
+const SPLIT_CENTRE: f32 = {SPLIT_CENTRE:?};
+const SPLIT_N: u32 = {}u;
+",
+            SPLIT_ZONE_SH.len()
+        );
+    }
     // value noise of processes V1–V6
     for (i, h) in GRAIN_HASH.iter().enumerate() {
         s += &format!("const GRAIN_VH{i}: u32 = {h}u;\n");
@@ -1054,6 +1085,13 @@ fn keep_staging<T>(pool: &std::sync::Mutex<Vec<T>>, buf: T, size: impl Fn(&T) ->
     }
 }
 
+/// Why a device with `limits` on the card `name` can't be opened (too few storage buffers per shader stage), or `None`.
+/// Both device-opening paths ([`Gpu::on_adapter`], [`Gpu::with_device`]) ask this, and it asks the one rule the cards
+/// listing uses ([`crate::cards::too_few_storage_buffers`]), so listing "usable" and opening cannot disagree.
+fn refuse_for_storage_buffers(name: &str, limits: &wgpu::Limits) -> Option<String> {
+    crate::cards::too_few_storage_buffers(limits.max_storage_buffers_per_shader_stage).map(|why| format!("{name} has {why}"))
+}
+
 impl Gpu {
     /// Create a device on the best available adapter (no software fallback), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, crate::backend::CreateFailure> {
@@ -1071,9 +1109,9 @@ impl Gpu {
             return Err(format!("software adapter ({}) skipped: the CPU pipeline is faster", info.name));
         }
         let mut limits = adapter.limits();
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            log::info!("gpu: {} has too few storage buffers per stage", info.name);
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
+        if let Some(why) = refuse_for_storage_buffers(&info.name, &limits) {
+            log::info!("gpu: {why}");
+            return Err(why);
         }
         limits = capped(limits, limits_override());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -1114,8 +1152,8 @@ impl Gpu {
         vram: Option<u64>,
         window: bool,
     ) -> Result<Gpu, String> {
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
+        if let Some(why) = refuse_for_storage_buffers(&info.name, &limits) {
+            return Err(why);
         }
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let lost = Arc::new(AtomicBool::new(false));
@@ -1148,7 +1186,9 @@ impl Gpu {
             crate::mark_broken(generation, &format!("device lost ({reason:?}): {msg}"));
         });
         let started = std::time::Instant::now();
-        let kernels = match build_kernels(&device) {
+        // WARP, DX12's software adapter, goes wrong on the finish kernel in one piece (#2550)
+        let warp = info.device_type == wgpu::DeviceType::Cpu && info.backend == wgpu::Backend::Dx12;
+        let kernels = match build_kernels(&device, warp) {
             Ok(kernels) => kernels,
             Err(e) => {
                 log::error!("gpu: kernels failed to build on {}: {e}", info.name);
@@ -1495,6 +1535,11 @@ impl Gpu {
 
     pub fn encoder(&self) -> wgpu::CommandEncoder {
         self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None })
+    }
+
+    /// Whether the finish stage runs as `finish_a`, `finish_a2`, `finish_b` instead of `main` (WARP, #2550).
+    pub(crate) fn split_finish(&self) -> bool {
+        self.kernels.contains_key("finish_a")
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
@@ -2005,6 +2050,33 @@ fn window_frame_error(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The listing and both device-opening paths share one storage-buffer rule and wording: at, just below and just
+    /// above the limit, opening is refused exactly when the listing says "not usable", with the listing's reason.
+    #[test]
+    fn opening_a_device_follows_the_cards_listing_rule() {
+        use crate::cards::{MIN_STORAGE_BUFFERS, too_few_storage_buffers};
+        for storage in [0, MIN_STORAGE_BUFFERS - 1, MIN_STORAGE_BUFFERS, MIN_STORAGE_BUFFERS + 1, u32::MAX] {
+            let limits = wgpu::Limits { max_storage_buffers_per_shader_stage: storage, ..wgpu::Limits::downlevel_defaults() };
+            let open = super::refuse_for_storage_buffers("Card", &limits);
+            let listed = too_few_storage_buffers(storage);
+            assert_eq!(open.is_some(), listed.is_some(), "{storage}");
+            if let (Some(open), Some(listed)) = (open, listed) {
+                assert_eq!(open, format!("Card has {listed}"));
+            }
+        }
+    }
+
+    /// Neither device-opening path (`Gpu::on_adapter`, `Gpu::with_device`) compares the limit itself: both call
+    /// `refuse_for_storage_buffers`. (A device can't be made here to run them, so the source is checked.)
+    #[test]
+    fn device_opening_paths_use_the_shared_storage_buffer_rule() {
+        // a Windows checkout may hold CRLF line endings
+        let source = include_str!("ctx.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap_or(&source);
+        assert_eq!(production.matches("refuse_for_storage_buffers(&info.name").count(), 2, "both paths ask the shared rule");
+        assert!(!production.contains("max_storage_buffers_per_shader_stage <"), "no private comparison of the limit");
+    }
+
     /// #1938: develop kernels reach the driver with every float op marked `NoContraction` and no built-in sum of
     /// products; a naga upgrade losing the `vendor/naga` patch fails here (needs no GPU).
     #[test]
@@ -2644,11 +2716,25 @@ mod tests {
             lcc_testkit::skip!(Gpu, "no GPU device");
             return;
         };
-        let entries: Vec<&str> = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).collect();
+        let warp = g.info.device_type == wgpu::DeviceType::Cpu && g.info.backend == wgpu::Backend::Dx12;
+        let entries: Vec<&str> = super::MODULES.iter().flat_map(|m| m.entries.iter().copied()).filter(|e| super::built(e, warp)).collect();
         assert_eq!(g.kernels.len(), entries.len());
         for e in entries {
             assert!(g.kernels.contains_key(e), "no kernel for {e}");
         }
+    }
+
+    /// Issue #2550: WARP gets the finish kernel in three parts and no `main`; every other adapter gets `main` alone.
+    #[test]
+    fn the_finish_kernel_is_split_on_warp_only() {
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let warp = g.info.device_type == wgpu::DeviceType::Cpu && g.info.backend == wgpu::Backend::Dx12;
+        let has = |e: &str| g.kernels.contains_key(e);
+        assert_eq!([has("main"), has("finish_a"), has("finish_a2"), has("finish_b")], [!warp, warp, warp, warp], "{}", g.info.name);
+        assert_eq!(g.split_finish(), warp);
     }
 
     /// Caller mistakes the render used to panic on fail the render over to the CPU instead: a

@@ -5,8 +5,8 @@ use candle_core::{Device, Module, Tensor};
 use candle_nn::{Embedding, LayerNorm, VarBuilder};
 
 use crate::Result;
-use crate::nn::{Attention, Mlp, ln};
-use crate::tokenizer::CONTEXT;
+use crate::nn::{Attention, Mlp, expect_blocks, ln};
+use crate::tokenizer::{CONTEXT, VOCAB_SIZE};
 
 const HIDDEN: usize = 1024;
 const LAYERS: usize = 24;
@@ -31,6 +31,7 @@ pub struct TextEncoder {
 impl TextEncoder {
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("embeddings");
+        expect_blocks(&vb, "encoder.layers", LAYERS, "layer_norm1.weight", "SAM 3 text encoder")?;
         let mut layers = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let l = vb.pp(format!("encoder.layers.{i}"));
@@ -42,7 +43,7 @@ impl TextEncoder {
             });
         }
         Ok(Self {
-            tokens: candle_nn::embedding(49408, HIDDEN, e.pp("token_embedding"))?,
+            tokens: candle_nn::embedding(VOCAB_SIZE, HIDDEN, e.pp("token_embedding"))?,
             positions: e.get((CONTEXT, HIDDEN), "position_embedding.weight")?.unsqueeze(0)?,
             layers,
             final_ln: ln(HIDDEN, EPS, vb.pp("final_layer_norm"))?,
@@ -71,5 +72,24 @@ impl TextEncoder {
             x = l.mlp.forward_add(&h, &x)?;
         }
         Ok(self.final_ln.forward(&x)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use candle_core::DType;
+
+    use super::*;
+
+    /// A checkpoint with a block past the 24 this build runs is refused up front, not loaded and run short.
+    #[test]
+    fn a_deeper_text_encoder_than_the_code_is_refused() {
+        let mut t = HashMap::new();
+        t.insert(format!("encoder.layers.{LAYERS}.layer_norm1.weight"), Tensor::zeros(2, DType::F32, &Device::Cpu).unwrap());
+        let vb = VarBuilder::from_tensors(t, DType::F32, &Device::Cpu);
+        let e = TextEncoder::new(vb).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("more than the 24 blocks"), "{e}");
     }
 }

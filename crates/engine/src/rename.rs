@@ -2003,6 +2003,8 @@ impl Session {
     pub(crate) fn repair_sidecars_with(&mut self, fs: &dyn MoveFs) -> Result<()> {
         // files are about to move: a background sidecar write still queued would land at the old name
         self.settle_sidecar_writes()?;
+        // (and so would metadata being written into an image file)
+        self.settle_embedded_write()?;
         for repair in self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)) {
             repair.validate_repair(fs).map_err(EngineError::Other)?;
         }
@@ -2287,6 +2289,50 @@ pub(crate) mod tests_listed {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Page text (`lcc-layout`), file names (here) and web gallery captions fill the same token names, each in its
+    /// own way. The differences are listed in `lcc_layout::tokens`; this holds each one.
+    #[test]
+    fn the_token_expanders_differ_only_where_written() {
+        let mut p = sample_photo();
+        p.meta.focal_mm = Some(24.0);
+        let info = lcc_layout::tokens::PhotoInfo {
+            filename: p.file_name.clone(),
+            date: "2026-01-14".into(),
+            camera: p.meta.camera.clone(),
+            iso: p.meta.iso,
+            aperture: p.meta.aperture.map(f64::from),
+            focal: p.meta.focal_mm.map(f64::from),
+            rating: Some(p.rating),
+            title: p.meta.title.clone(),
+            keywords: p.meta.keywords.clone(),
+            seq: 7,
+            ..Default::default()
+        };
+        let captions: std::collections::BTreeMap<String, String> = [("title".to_string(), p.meta.title.clone())].into();
+        // (template, page text, file name, web gallery caption)
+        for (template, page, name, web) in [
+            ("{title}", "Harbour", "Harbour", "Harbour"),
+            ("{Title}", "Harbour", "Harbour", "Harbour"),
+            ("{camera}", "Canon EOS R5", "Canon EOS R5", ""),
+            ("{name}", "IMG_0042", "IMG_0042", ""),
+            ("{filename}", "IMG_0042.CR3", "IMG_0042", ""),
+            ("{date}", "2026-01-14", "20260114", ""),
+            ("{date:%d.%m.%Y}", "14.01.2026", "14.01.2026", ""),
+            ("{iso}", "ISO 400", "400", ""),
+            ("{aperture}", "f/8", "8", ""),
+            ("{focal}", "24 mm", "24mm", ""),
+            ("{rating}", "★★★★", "4", ""),
+            ("{keywords}", "harbour, dawn", "harbour dawn", ""),
+            ("{seq}", "007", "7", ""),
+            ("{seq:5}", "00007", "00007", ""),
+            ("{nope}", "{nope}", "{nope}", ""),
+        ] {
+            assert_eq!(lcc_layout::tokens::expand(template, &info), page, "page text {template}");
+            assert_eq!(expand_tokens_with(template, &p, 7, 1, &|_, _, _| None), name, "name {template}");
+            assert_eq!(lcc_webgallery::tokens::expand(template, &captions), web, "caption {template}");
+        }
+    }
 
     /// A name over the file system's limit is cut at a character boundary, for a file (with room for its
     /// extension and what is added after naming) and for a folder level (FX-224): at the limit, one byte

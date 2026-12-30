@@ -24,6 +24,7 @@ fn photo(id: u64, path: &Path, camera: &str) -> Photo {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let mut p = Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into_owned() }, &name, "ARW", 8640, 5760, "2026-10-13T00:00:00");
     p.meta.camera = camera.into();
+    p.content_hash = Some(format!("hash {id}"));
     p
 }
 
@@ -64,6 +65,26 @@ fn the_header_read_reads_a_small_part_of_the_file() {
     assert_eq!(r.focus, lcc_meta::extract(&file).focus, "the same point as a whole-file read");
     assert!(r.bytes_read <= 32 * 1024 && r.bytes_read * 100 < file.len() as u64, "read {} of {}", r.bytes_read, file.len());
     assert!(read_focus(&dir.join("gone.ARW").to_string_lossy()).is_err());
+}
+
+/// An import from Lightroom names the cameras of photos whose originals were never read: opening the library doesn't open
+/// them all to look for a focus point (reading the original brings it), while a photo asked for by name is looked at.
+#[test]
+fn an_original_that_was_never_read_is_not_opened_for_its_focus_point() {
+    let dir = temp_dir("unread");
+    let af = dir.join("af.ARW");
+    std::fs::write(&af, sony_arw(3, 1000)).unwrap();
+    let mut unread = photo(1, &af, "SONY ILCE-1");
+    unread.content_hash = None;
+    let mut copy = photo(2, &af, "SONY ILCE-1");
+    (copy.content_hash, copy.copy_of) = (None, Some(PhotoId(1)));
+    let mut s = Session::new();
+    add(&mut s, vec![unread, copy, photo(3, &af, "SONY ILCE-1")]);
+    pump_until_idle(&mut s);
+    assert_eq!([1, 2, 3].map(|id| focus(&s, id).is_some()), [false, false, true]);
+    assert_eq!(s.execute("photo.readFocusPoints", &json!({"wait": true})).unwrap()["queued"], 0);
+    let r = s.execute("photo.readFocusPoints", &json!({"ids": [1], "wait": true})).unwrap();
+    assert_eq!((&r["queued"], focus(&s, 1).is_some()), (&json!(1), true), "{r}");
 }
 
 /// Fills the missing points; leaves other cameras, other formats and known points alone without opening them; records

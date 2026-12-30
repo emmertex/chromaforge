@@ -32,3 +32,52 @@ fn table() -> &'static [u16; 4096] {
 pub(crate) fn curve(code12: i32) -> u16 {
     table().get(code12.clamp(0, 4095) as usize).copied().unwrap_or(u16::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::curve;
+
+    /// Literal (code, value) pairs, computed outside this crate from the formula in docs/arw6-compression.md: the
+    /// identity part and its last knot (1408), codes where round-half-up differs from truncation (1450, 1533, 1800),
+    /// the first log knot (1531.65), and both ends with their clamps.
+    #[test]
+    fn the_curve_has_these_values() {
+        for (code, value) in [
+            (i32::MIN, 0),
+            (-1, 0),
+            (0, 0),
+            (1, 1),
+            (1407, 1407),
+            (1408, 1408),
+            (1409, 1409),
+            (1410, 1410),
+            (1411, 1411),
+            (1450, 1451),
+            (1531, 1535),
+            (1532, 1536),
+            (1533, 1538),
+            (1800, 1925),
+            (2048, 2457),
+            (3000, 7979),
+            (4000, 33910),
+            (4094, 39019),
+            (4095, 39077),
+            (4096, 39077),
+            (i32::MAX, 39077),
+        ] {
+            assert_eq!(curve(code), value, "code {code}");
+        }
+    }
+
+    /// Every code: the sum and the position-weighted sum of the 4096 values, from the same independent computation.
+    #[test]
+    fn the_whole_table_is_pinned() {
+        let (mut sum, mut weighted) = (0u64, 0u64);
+        for code in 0..4096 {
+            let v = u64::from(curve(code));
+            sum += v;
+            weighted += (code as u64 + 1) * v;
+        }
+        assert_eq!((sum, weighted), (27_776_336, 92_792_980_288));
+    }
+}
