@@ -2979,8 +2979,13 @@ impl Session {
         let mut f = self.shown_filter(&self.filter.without_quick());
         // tallying takes `&self`, so the catalog's missing list can't be refreshed here: the
         // `missing` filter is asked of the availability checks themselves instead (as the
-        // Missing Photos source is narrowed in `people_filter`)
-        if let Some(want) = f.missing {
+        // Missing Photos source is narrowed in `people_filter`). On Missing Photos the grid
+        // intersects the picker with the source, so Present files there counts nothing.
+        if self.source == LibrarySource::Missing && self.union().is_none() && f.missing == Some(false) {
+            f.missing = None;
+            f.only_none = true;
+            f.only = Vec::new();
+        } else if let Some(want) = f.missing {
             f.missing = None;
             let (cat, avail) = (&self.catalog, &self.media.availability);
             let mut ids = cat.query(&f, &lcc_catalog::Sort::default());
@@ -2998,7 +3003,17 @@ impl Session {
     pub fn people_filter(&self) -> Filter {
         let base = Filter { person: None, people: Vec::new(), ..self.filter.clone() };
         let mut f = self.shown_filter(&base);
-        let want = if self.source == LibrarySource::Missing && self.union().is_none() { Some(true) } else { f.missing };
+        let missing_source = self.source == LibrarySource::Missing && self.union().is_none();
+        // the grid intersects the source with the filter bar: Missing Photos shows missing
+        // files, so with the Files picker on Present files nothing is both — the empty
+        // intersection People must count too, or its counts disagree with the grid
+        if missing_source && f.missing == Some(false) {
+            f.missing = None;
+            f.only_none = true;
+            f.only = Vec::new();
+            return f;
+        }
+        let want = if missing_source { Some(true) } else { f.missing };
         if let Some(want) = want {
             f.missing = None;
             let (cat, avail) = (&self.catalog, &self.media.availability);

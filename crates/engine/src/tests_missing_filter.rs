@@ -2,7 +2,7 @@
 //! smart-collection Missing File rule, the tally and the held view follow the files the engine has
 //! found gone, found back, or relinked — on a real library in a temporary folder.
 
-use lcc_catalog::{PhotoId, Source};
+use lcc_catalog::{PhotoId, Sort, Source};
 use serde_json::json;
 
 use crate::Session;
@@ -108,6 +108,51 @@ fn the_missing_filter_follows_files_gone_found_and_relinked() {
     assert_eq!(s.visible_cloned().len(), 0, "nothing is gone now");
     s.execute("library.filter", &json!({"missing": null})).unwrap();
     assert_eq!(s.visible_cloned().len(), 3, "cleared: every photo again");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of 0266c51: People counts must intersect the Missing Photos source with the Files
+/// picker exactly as the grid does. `people_filter` used to force "missing" for that source
+/// even when the picker said Present files, counting the gone photo where the grid showed
+/// nothing. With both present and missing photos in the library, every combination agrees.
+#[test]
+fn people_and_tally_agree_with_the_grid_on_missing_photos_and_present_files() {
+    let dir = std::env::temp_dir().join(format!("lc-missing-people-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new().with_fs();
+    for (i, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        write_png(&dir.join(name), (i as u8).wrapping_add(1));
+    }
+    let paths: Vec<_> = ["a.png", "b.png", "c.png"].iter().map(|n| dir.join(n).to_string_lossy().to_string()).collect();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let a = by_name(&s, "a.png");
+    // both kinds in the library: a's file is gone, b's and c's are there
+    std::fs::rename(dir.join("a.png"), dir.join("away-a.png")).unwrap();
+    let people = |s: &Session| s.catalog.query(&s.people_filter(), &Sort::default());
+
+    // Missing Photos + Present files: the grid's intersection is empty, and People counts it
+    s.execute("library.source", &json!({"kind": "missing"})).unwrap();
+    s.execute("library.filter", &json!({"missing": false})).unwrap();
+    assert!(s.visible_cloned().is_empty(), "the grid shows nothing: missing and present at once");
+    assert!(people(&s).is_empty(), "People counts the same empty intersection");
+    assert_eq!(s.tally().total, 0, "and so does the filter bar");
+
+    // Missing Photos + Missing files, and with no picker choice: the gone photo
+    s.execute("library.filter", &json!({"missing": true})).unwrap();
+    assert_eq!(s.visible_cloned(), vec![a]);
+    assert_eq!(people(&s), vec![a]);
+    s.execute("library.filter", &json!({"missing": null})).unwrap();
+    assert_eq!(people(&s), vec![a], "the picker off leaves the source's own question");
+
+    // Present files away from Missing Photos: the photos that are there, grid and People alike
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.filter", &json!({"missing": false})).unwrap();
+    assert_eq!(s.visible_cloned().len(), 2);
+    assert_eq!(people(&s).len(), 2);
+    assert!(!people(&s).contains(&a));
+    assert_eq!(s.tally().total, 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
