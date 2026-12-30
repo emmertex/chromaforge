@@ -92,6 +92,7 @@
   "Already in “{}”": "Redan i ”{}”",
   "Alternatives to {name}": "Alternativ till {name}",
   "An earlier template file was left out: {problem}": "En tidigare mallfil hoppades över: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Appinställningar, kortkommandon och hämtningar. Ange {variable} för att spara dem någon annanstans.",
   "Applied culling badges: {n}": "Urvalsmärken tillämpade: {n}",
   "Applied {name}": "Tillämpade {name}",
   "Apply to {n} Selected": "Använd på {n} markerade",

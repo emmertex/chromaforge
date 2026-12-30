@@ -720,7 +720,7 @@ impl SettingsLoad {
 }
 
 /// The activity-stack row of [`Session::keep_edited_previews_last`]'s work.
-pub const EDITED_PREVIEWS_LABEL: &str = "Finding edited photos";
+pub const EDITED_PREVIEWS_LABEL: &str = lcc_brand::msgid("Finding edited photos");
 
 /// Most photos [`Session::keep_edited_previews_last`] looks through as the library opens (some
 /// 3 µs each, so under 10 ms; issue #979); a larger library is looked through in the background.

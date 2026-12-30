@@ -1133,7 +1133,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
         ui.label(label);
         if read_only {
             let text = match value {
-                _ if mixed => super::metadata::MIXED.to_string(),
+                _ if mixed => super::metadata::mixed_text().to_string(),
                 Value::Null => crate::i18n::tr("None").to_string(),
                 Value::Bool(b) => crate::i18n::tr(if *b { "On" } else { "Off" }).to_string(),
                 Value::String(s) => s.clone(),
@@ -1147,7 +1147,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
                 let mut x = value.as_f64().unwrap_or(min);
                 if mixed {
-                    ui.weak(super::metadata::MIXED);
+                    ui.weak(super::metadata::mixed_text());
                 }
                 let r = ui.add(egui::DragValue::new(&mut x).range(min..=max));
                 crate::access::label(&r, label);
@@ -1171,7 +1171,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
             Some("choice") => {
                 let cur = value.as_str().unwrap_or("").to_string();
                 let shown = if mixed {
-                    super::metadata::MIXED
+                    super::metadata::mixed_text()
                 } else if cur.is_empty() {
                     crate::i18n::tr("None")
                 } else {
@@ -1195,7 +1195,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let mut text: String = ui.data(|d| d.get_temp(temp)).unwrap_or_else(|| shown.clone());
                 let widget = format!("pluginField:{plugin}:{key}");
                 let field = crate::text_field::TextField::singleline(&widget, &mut text);
-                let field = if mixed { field.hint(super::metadata::MIXED) } else { field };
+                let field = if mixed { field.hint(super::metadata::mixed_text()) } else { field };
                 let r = field.width(ui.available_width()).show(ui);
                 crate::access::label(&r.response, label);
                 if r.editing {

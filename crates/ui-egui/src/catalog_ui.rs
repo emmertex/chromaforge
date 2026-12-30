@@ -776,7 +776,7 @@ pub(crate) const SCHEDULES: &[(&str, &str)] = &[
     ("monthly", "Once a month, when exiting"),
 ];
 const DISCARD: &[(&str, &str)] = &[("never", "Never"), ("day", "After one day"), ("week", "After one week"), ("month", "After 30 days")];
-const AT_IMPORT: &[(&str, &str)] = &[("minimal", "Minimal"), ("standard", "Standard"), ("full", "1:1")];
+const AT_IMPORT: &[(&str, &str)] = &[("minimal", lcc_brand::msgid("Minimal")), ("standard", "Standard"), ("full", "1:1")];
 const EDGES: &[u64] = &[1024, 1440, 1680, 2048, 2560, 3840, 5120];
 
 fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &[(&str, &str)]) {
@@ -929,9 +929,9 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show_following(ui, |ui| {
             for c in changed.iter().take(200) {
                 let what = match (c["settingsDiffer"] == true, c["metadataDiffer"] == true) {
-                    (true, true) => "settings, metadata",
-                    (true, false) => "settings",
-                    _ => "metadata",
+                    (true, true) => lcc_brand::msgid("settings, metadata"),
+                    (true, false) => lcc_brand::msgid("settings"),
+                    _ => lcc_brand::msgid("metadata"),
                 };
                 ui.label(egui::RichText::new(format!("{} · {}", c["fileName"].as_str().unwrap_or(""), crate::i18n::tr(what))).weak());
             }

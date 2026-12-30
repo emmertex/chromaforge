@@ -92,6 +92,7 @@
   "Already in “{}”": "Sudah ada di “{}”",
   "Alternatives to {name}": "Alternatif untuk {name}",
   "An earlier template file was left out: {problem}": "Satu berkas templat sebelumnya dilewati: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Pengaturan aplikasi, pintasan, dan unduhan. Atur {variable} untuk menyimpannya di tempat lain.",
   "Applied culling badges: {n}": "Lencana kurasi diterapkan: {n}",
   "Applied {name}": "{name} diterapkan",
   "Apply to {n} Selected": "Terapkan ke {n} yang dipilih",

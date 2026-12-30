@@ -717,9 +717,9 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
     let r = note(
         ui,
         egui::RichText::new(crate::i18n::tr(match (d.copy, d.move_files) {
-            (true, false) => "The files are copied; the originals are left as they are.",
-            (true, true) => "Each original is removed from the source only after its copy is verified.",
-            _ => "The catalog uses the files where they are; nothing is copied or moved.",
+            (true, false) => lcc_brand::msgid("The files are copied; the originals are left as they are."),
+            (true, true) => lcc_brand::msgid("Each original is removed from the source only after its copy is verified."),
+            _ => lcc_brand::msgid("The catalog uses the files where they are; nothing is copied or moved."),
         }))
         .color(if d.copy && d.move_files { t.caution } else { t.text_dim })
         .small(),

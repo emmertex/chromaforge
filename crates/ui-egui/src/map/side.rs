@@ -358,23 +358,31 @@ fn selected_section(app: &mut LccApp, ui: &mut egui::Ui) {
     let ids: Vec<u64> = photos.iter().map(|p| p.id.0).collect();
     if photos.len() > 1 {
         ui.label(
-            RichText::new(format!("{} {} · {} {}", photos.len(), tr("selected photos"), tr("differing values show"), crate::panels::metadata::MIXED))
-                .weak()
-                .size(11.0),
+            RichText::new(format!(
+                "{} {} · {} {}",
+                photos.len(),
+                tr("selected photos"),
+                tr("differing values show"),
+                crate::panels::metadata::mixed_text()
+            ))
+            .weak()
+            .size(11.0),
         );
     }
     crate::panels::metadata::gps(app, ui, &photos, &ids);
     for (key, label, lines) in [
         ("location", "Sublocation", 1usize),
         ("city", "City", 1),
-        ("state", "State / Region", 1),
+        ("state", lcc_brand::msgid("State / Region"), 1),
         ("country", "Country", 1),
         ("countryCode", "Country Code", 1),
     ] {
         crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
     }
     ui.separator();
-    for (key, label, lines) in [("title", "Title", 1usize), ("headline", "Headline", 1), ("caption", "Caption", 3), ("keywords", "Keywords", 2)] {
+    for (key, label, lines) in
+        [("title", "Title", 1usize), ("headline", lcc_brand::msgid("Headline"), 1), ("caption", "Caption", 3), ("keywords", "Keywords", 2)]
+    {
         crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
     }
 }

@@ -92,6 +92,7 @@
   "Already in “{}”": "已在“{}”中",
   "Alternatives to {name}": "{name} 的备选",
   "An earlier template file was left out: {problem}": "已跳过一个以前的模板文件：{problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "应用设置、快捷键方案和下载内容。设置 {variable} 可将它们保存到别处。",
   "Applied culling badges: {n}": "已应用筛选徽章：{n}",
   "Applied {name}": "已应用 {name}",
   "Apply to {n} Selected": "应用到所选的 {n} 张",

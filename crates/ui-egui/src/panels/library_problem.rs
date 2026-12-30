@@ -943,10 +943,10 @@ fn select(app: &mut LccApp, at: usize) {
 /// The activity label of the catalog upgrade ([`start_upgrade`]); its worker is watched for one
 /// that stops without an answer ([`reap_opening`]).
 #[cfg(not(target_arch = "wasm32"))]
-const UPGRADE_LABEL: &str = "Upgrade catalog";
+const UPGRADE_LABEL: &str = lcc_brand::msgid("Upgrade catalog");
 /// The activity label of the catalog open ([`start_open`]).
 #[cfg(not(target_arch = "wasm32"))]
-const OPEN_LABEL: &str = "Open catalog";
+const OPEN_LABEL: &str = lcc_brand::msgid("Open catalog");
 
 /// Upgrade the catalog of the library in `dir` (an older format, see
 /// [`lcc_engine::library::needs_migration`]) on a worker thread, then open it; the window shows

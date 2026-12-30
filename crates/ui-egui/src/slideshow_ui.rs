@@ -1088,8 +1088,8 @@ pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
                 let cur = app.ui.slides.use_photos;
                 let label = |u: UsePhotos| match u {
                     UsePhotos::All => "All Filmstrip Photos",
-                    UsePhotos::Selected => "Selected Photos",
-                    UsePhotos::Flagged => "Flagged Photos",
+                    UsePhotos::Selected => lcc_brand::msgid("Selected Photos"),
+                    UsePhotos::Flagged => lcc_brand::msgid("Flagged Photos"),
                 };
                 egui::ComboBox::from_id_salt("slideshow-use").selected_text(crate::i18n::tr(label(cur))).show_ui(ui, |ui| {
                     for u in [UsePhotos::All, UsePhotos::Selected, UsePhotos::Flagged] {
@@ -1525,7 +1525,9 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
                 ch |= pct(ui, "Opacity", &mut b.image_opacity, 1.0);
             }
             PanelId::SlideTitles => {
-                for (label, tt) in [("Intro Screen", &mut s.titles.intro), ("Ending Screen", &mut s.titles.ending)] {
+                for (label, tt) in
+                    [(lcc_brand::msgid("Intro Screen"), &mut s.titles.intro), (lcc_brand::msgid("Ending Screen"), &mut s.titles.ending)]
+                {
                     ui.horizontal(|ui| {
                         ch |= ui.checkbox(&mut tt.enabled, crate::i18n::tr(label)).changed();
                         ch |= rgb(ui, &mut tt.color);

@@ -1775,13 +1775,13 @@ fn asset_cell(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Val
 }
 
 const SYNC_FIELDS: &[(&str, &str)] = &[
-    ("rating", "Star rating ↔ rating"),
-    ("favorite", "Pick ↔ favourite"),
-    ("archived", "Reject ↔ archived"),
-    ("description", "Caption ↔ description"),
-    ("keywords", "Keywords ↔ tags"),
-    ("location", "GPS ↔ location"),
-    ("captured", "Capture time ↔ date"),
+    ("rating", lcc_brand::msgid("Star rating ↔ rating")),
+    ("favorite", lcc_brand::msgid("Pick ↔ favourite")),
+    ("archived", lcc_brand::msgid("Reject ↔ archived")),
+    ("description", lcc_brand::msgid("Caption ↔ description")),
+    ("keywords", lcc_brand::msgid("Keywords ↔ tags")),
+    ("location", lcc_brand::msgid("GPS ↔ location")),
+    ("captured", lcc_brand::msgid("Capture time ↔ date")),
 ];
 const DIRECTIONS: &[(&str, &str)] = &[("twoWay", "Two-way"), ("toImmich", "To Immich"), ("fromImmich", "From Immich"), ("off", "Off")];
 const POLICIES: &[(&str, &str)] = &[("newest", "Newest wins"), ("catalog", "Catalog wins"), ("immich", "Immich wins"), ("ask", "Ask")];
@@ -1993,7 +1993,7 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
                 let what = if d["side"] == "immich" { crate::i18n::tr("in Immich's trash") } else { crate::i18n::tr("deleted in the catalog") };
                 ui.label(RichText::new(format!("{}: {what}", d["fileName"].as_str().unwrap_or_default())).color(t.text));
                 let here = d["side"] == "immich";
-                let apply = if here { "Delete Here Too" } else { "Trash in Immich" };
+                let apply = if here { lcc_brand::msgid("Delete Here Too") } else { lcc_brand::msgid("Trash in Immich") };
                 if text_button(ui, &format!("immichDeletion-{i}-{n}-apply"), crate::i18n::tr(apply), false).clicked() {
                     let name = d["fileName"].as_str().unwrap_or_default();
                     app.immich.confirm = Some(Confirm {

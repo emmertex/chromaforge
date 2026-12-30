@@ -419,103 +419,103 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     let title: String = match &dlg {
         Dialog::TextPrompt { title, .. } => title.as_str(),
-        Dialog::NewAlbum { folder: true, .. } => "Create Collection Set",
-        Dialog::NewAlbum { .. } => "Create Collection",
-        Dialog::RenameAlbum { .. } => "Rename Collection",
-        Dialog::RenamePhoto { .. } => "Rename Photo",
-        Dialog::Rename { .. } => "Rename Photos",
-        Dialog::Import { .. } => "Import Photos",
-        Dialog::LightroomResult { capture_one: true, .. } => "Capture One Catalog Import",
-        Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
+        Dialog::NewAlbum { folder: true, .. } => lcc_brand::msgid("Create Collection Set"),
+        Dialog::NewAlbum { .. } => lcc_brand::msgid("Create Collection"),
+        Dialog::RenameAlbum { .. } => lcc_brand::msgid("Rename Collection"),
+        Dialog::RenamePhoto { .. } => lcc_brand::msgid("Rename Photo"),
+        Dialog::Rename { .. } => lcc_brand::msgid("Rename Photos"),
+        Dialog::Import { .. } => lcc_brand::msgid("Import Photos"),
+        Dialog::LightroomResult { capture_one: true, .. } => lcc_brand::msgid("Capture One Catalog Import"),
+        Dialog::LightroomResult { .. } => lcc_brand::msgid("Lightroom Catalog Import"),
         Dialog::LightroomQuestion { question, .. } => crate::lightroom_ask::title(question),
-        Dialog::LightroomStopped { .. } => "Lightroom Catalog Import",
-        Dialog::LabelNames { .. } => "Edit Color Label Names",
-        Dialog::CaptureTime { .. } => "Edit Capture Time",
-        Dialog::RenamePerson { .. } => "Rename Person",
-        Dialog::KeywordTag { editing: None, .. } => "Create Keyword Tag",
-        Dialog::KeywordTag { .. } => "Edit Keyword Tag",
-        Dialog::DeleteKeyword { .. } => "Delete Keyword",
-        Dialog::MoveKeyword { .. } => "Merge Keywords",
-        Dialog::KeywordSet { .. } => "Edit Keyword Set",
-        Dialog::KeywordCategories { .. } => "Review Keyword Categories",
-        Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
-        Dialog::AllMetadata { .. } => "All Metadata",
-        Dialog::SystemInfo { .. } => "System Info",
-        Dialog::DngValidation { .. } => "Validate DNG Files",
-        Dialog::DenoiseModel { .. } => "AI Denoise Model",
-        Dialog::FaceModel { info, .. } if info["download"].is_string() => "Download Face Model",
-        Dialog::FaceModel { .. } => "Add Face Model",
-        Dialog::WhatsNew => "What's New",
-        Dialog::Cull { .. } => "Assisted Culling",
-        Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
-        Dialog::FaceMaintenance { .. } => "Face Maintenance",
-        Dialog::QualityScanner { .. } => "Image Quality Scanner",
-        Dialog::SmartRules { id: None, publish: Some(_), .. } => "Create Smart Published Collection",
-        Dialog::SmartRules { id: None, .. } => "Create Smart Collection",
-        Dialog::SmartRules { .. } => "Edit Smart Collection",
-        Dialog::AutoStack { .. } => "Auto-Stack by Capture Time",
-        Dialog::AdvancedSearch { .. } => "Advanced Search",
-        Dialog::CreatePreset { .. } => "Create Preset",
-        Dialog::UpdatePreset { .. } => "Update Preset with Current Settings",
-        Dialog::CreatePresetFolder { .. } => "Create Preset Folder",
-        Dialog::CopySettings { .. } => "Choose Edit Settings to Copy",
-        Dialog::PasteSettings { .. } => "Paste Selected Settings",
-        Dialog::SyncSettings { .. } => "Synchronize Settings",
-        Dialog::SyncCopies { .. } => "Synchronize Copies",
-        Dialog::SyncSnapshots { .. } => "Synchronize Snapshots",
-        Dialog::Export { .. } => "Export",
-        Dialog::ContactSheet { .. } => "Contact Sheet PDF",
-        Dialog::JobRefusal { .. } => "Not Enough Memory",
-        Dialog::PrintReview { .. } => "Confirm a Large Job",
-        Dialog::Timelapse { .. } => "Timelapse Video",
-        Dialog::RunPresets { .. } => "Export with Several Presets",
-        Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
-        Dialog::BookPrefs { .. } => "Book Preferences",
+        Dialog::LightroomStopped { .. } => lcc_brand::msgid("Lightroom Catalog Import"),
+        Dialog::LabelNames { .. } => lcc_brand::msgid("Edit Color Label Names"),
+        Dialog::CaptureTime { .. } => lcc_brand::msgid("Edit Capture Time"),
+        Dialog::RenamePerson { .. } => lcc_brand::msgid("Rename Person"),
+        Dialog::KeywordTag { editing: None, .. } => lcc_brand::msgid("Create Keyword Tag"),
+        Dialog::KeywordTag { .. } => lcc_brand::msgid("Edit Keyword Tag"),
+        Dialog::DeleteKeyword { .. } => lcc_brand::msgid("Delete Keyword"),
+        Dialog::MoveKeyword { .. } => lcc_brand::msgid("Merge Keywords"),
+        Dialog::KeywordSet { .. } => lcc_brand::msgid("Edit Keyword Set"),
+        Dialog::KeywordCategories { .. } => lcc_brand::msgid("Review Keyword Categories"),
+        Dialog::NewSmartAlbum { .. } => lcc_brand::msgid("Create Smart Collection"),
+        Dialog::AllMetadata { .. } => lcc_brand::msgid("All Metadata"),
+        Dialog::SystemInfo { .. } => lcc_brand::msgid("System Info"),
+        Dialog::DngValidation { .. } => lcc_brand::msgid("Validate DNG Files"),
+        Dialog::DenoiseModel { .. } => lcc_brand::msgid("AI Denoise Model"),
+        Dialog::FaceModel { info, .. } if info["download"].is_string() => lcc_brand::msgid("Download Face Model"),
+        Dialog::FaceModel { .. } => lcc_brand::msgid("Add Face Model"),
+        Dialog::WhatsNew => lcc_brand::msgid("What's New"),
+        Dialog::Cull { .. } => lcc_brand::msgid("Assisted Culling"),
+        Dialog::FaceMaintenance { mode, .. } if mode == "reset" => lcc_brand::msgid("Reset Face Data"),
+        Dialog::FaceMaintenance { .. } => lcc_brand::msgid("Face Maintenance"),
+        Dialog::QualityScanner { .. } => lcc_brand::msgid("Image Quality Scanner"),
+        Dialog::SmartRules { id: None, publish: Some(_), .. } => lcc_brand::msgid("Create Smart Published Collection"),
+        Dialog::SmartRules { id: None, .. } => lcc_brand::msgid("Create Smart Collection"),
+        Dialog::SmartRules { .. } => lcc_brand::msgid("Edit Smart Collection"),
+        Dialog::AutoStack { .. } => lcc_brand::msgid("Auto-Stack by Capture Time"),
+        Dialog::AdvancedSearch { .. } => lcc_brand::msgid("Advanced Search"),
+        Dialog::CreatePreset { .. } => lcc_brand::msgid("Create Preset"),
+        Dialog::UpdatePreset { .. } => lcc_brand::msgid("Update Preset with Current Settings"),
+        Dialog::CreatePresetFolder { .. } => lcc_brand::msgid("Create Preset Folder"),
+        Dialog::CopySettings { .. } => lcc_brand::msgid("Choose Edit Settings to Copy"),
+        Dialog::PasteSettings { .. } => lcc_brand::msgid("Paste Selected Settings"),
+        Dialog::SyncSettings { .. } => lcc_brand::msgid("Synchronize Settings"),
+        Dialog::SyncCopies { .. } => lcc_brand::msgid("Synchronize Copies"),
+        Dialog::SyncSnapshots { .. } => lcc_brand::msgid("Synchronize Snapshots"),
+        Dialog::Export { .. } => lcc_brand::msgid("Export"),
+        Dialog::ContactSheet { .. } => lcc_brand::msgid("Contact Sheet PDF"),
+        Dialog::JobRefusal { .. } => lcc_brand::msgid("Not Enough Memory"),
+        Dialog::PrintReview { .. } => lcc_brand::msgid("Confirm a Large Job"),
+        Dialog::Timelapse { .. } => lcc_brand::msgid("Timelapse Video"),
+        Dialog::RunPresets { .. } => lcc_brand::msgid("Export with Several Presets"),
+        Dialog::CropOverlays { .. } => lcc_brand::msgid("Choose Overlays to Cycle"),
+        Dialog::BookPrefs { .. } => lcc_brand::msgid("Book Preferences"),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::PublishService { form, .. } => crate::panels::publish::dialog_title(form),
         #[cfg(not(target_arch = "wasm32"))]
-        Dialog::PublishRepublish { .. } => "Republish Photos?",
-        Dialog::EmailPhoto { .. } => "Email Photo",
+        Dialog::PublishRepublish { .. } => lcc_brand::msgid("Republish Photos?"),
+        Dialog::EmailPhoto { .. } => lcc_brand::msgid("Email Photo"),
         Dialog::Merge { opts } => opts.title(),
-        Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
-        Dialog::ConfirmDeleteSources { .. } => "Delete Merge Sources",
-        Dialog::Enhance { .. } => "Enhance Preview",
-        Dialog::Settings { .. } => "Settings",
-        Dialog::ConfirmDelete { .. } => "Delete Photos",
-        Dialog::ConfirmPurge { all: true, .. } => "Empty Recently Deleted",
-        Dialog::ConfirmPurge { .. } => "Delete Permanently",
-        Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
-        Dialog::MovePhotos { .. } => "Move Photos",
-        Dialog::MoveFolder { .. } => "Move Folder",
-        Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
+        Dialog::PixelShiftOffer { .. } => lcc_brand::msgid("Pixel Shift Merge"),
+        Dialog::ConfirmDeleteSources { .. } => lcc_brand::msgid("Delete Merge Sources"),
+        Dialog::Enhance { .. } => lcc_brand::msgid("Enhance Preview"),
+        Dialog::Settings { .. } => lcc_brand::msgid("Settings"),
+        Dialog::ConfirmDelete { .. } => lcc_brand::msgid("Delete Photos"),
+        Dialog::ConfirmPurge { all: true, .. } => lcc_brand::msgid("Empty Recently Deleted"),
+        Dialog::ConfirmPurge { .. } => lcc_brand::msgid("Delete Permanently"),
+        Dialog::ConfirmRemoval { .. } => lcc_brand::msgid("Remove Masked Area"),
+        Dialog::MovePhotos { .. } => lcc_brand::msgid("Move Photos"),
+        Dialog::MoveFolder { .. } => lcc_brand::msgid("Move Folder"),
+        Dialog::LightroomCatalog { .. } => lcc_brand::msgid("Lightroom Classic Catalog"),
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
-            "Import Capture One Catalog"
+            lcc_brand::msgid("Import Capture One Catalog")
         }
-        Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
-        Dialog::SaveEffect { .. } => "New Effect Preset",
-        Dialog::ManageEffects { .. } => "Manage Effect Presets",
-        Dialog::PresetsManager { .. } => "Presets Manager",
-        Dialog::ProfileManager { .. } => "Profile Manager",
-        Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
-        Dialog::DeleteEffects { .. } => "Delete Effect Presets",
-        Dialog::DeleteRejected { .. } => "Delete Rejected Photos",
-        Dialog::StopWaiting { .. } => "Stop Waiting",
-        Dialog::VignettingCreateAnyway { .. } | Dialog::VignettingReplace { .. } => "Vignetting Calibration",
-        Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Catalog",
-        Dialog::RemoveFolder { .. } => "Remove Folder from Catalog",
-        Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
+        Dialog::LightroomDestination { .. } => lcc_brand::msgid("Import Lightroom Catalog"),
+        Dialog::SaveEffect { .. } => lcc_brand::msgid("New Effect Preset"),
+        Dialog::ManageEffects { .. } => lcc_brand::msgid("Manage Effect Presets"),
+        Dialog::PresetsManager { .. } => lcc_brand::msgid("Presets Manager"),
+        Dialog::ProfileManager { .. } => lcc_brand::msgid("Profile Manager"),
+        Dialog::DeleteEffects { names } if names.len() == 1 => lcc_brand::msgid("Delete Effect Preset"),
+        Dialog::DeleteEffects { .. } => lcc_brand::msgid("Delete Effect Presets"),
+        Dialog::DeleteRejected { .. } => lcc_brand::msgid("Delete Rejected Photos"),
+        Dialog::StopWaiting { .. } => lcc_brand::msgid("Stop Waiting"),
+        Dialog::VignettingCreateAnyway { .. } | Dialog::VignettingReplace { .. } => lcc_brand::msgid("Vignetting Calibration"),
+        Dialog::RemoveFolder { disk: true, .. } => lcc_brand::msgid("Remove Disk from Catalog"),
+        Dialog::RemoveFolder { .. } => lcc_brand::msgid("Remove Folder from Catalog"),
+        Dialog::SynchronizeFolder { .. } => lcc_brand::msgid("Synchronize Folder"),
         // (nothing to download from in this build: the dialog explains the manual install)
-        Dialog::ChartProfile { .. } => "Create Camera Profile from Color Chart",
-        Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => "Install the SAM 3 Model",
-        Dialog::SamModel { .. } => "Download the SAM 3 Model?",
-        Dialog::AiModels { .. } => "AI Models",
-        Dialog::GenfillSend { .. } => "Generative Fill",
-        Dialog::About => "About {app}",
-        Dialog::Update => "Check for Updates",
-        Dialog::Shortcuts => "Keyboard Shortcuts",
-        Dialog::ViewOptions => "Library View Options",
-        Dialog::NewPhotoDefault { .. } => "Save as Default for New Photos",
-        Dialog::Watermark { .. } => "Watermark Editor",
+        Dialog::ChartProfile { .. } => lcc_brand::msgid("Create Camera Profile from Color Chart"),
+        Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => lcc_brand::msgid("Install the SAM 3 Model"),
+        Dialog::SamModel { .. } => lcc_brand::msgid("Download the SAM 3 Model?"),
+        Dialog::AiModels { .. } => lcc_brand::msgid("AI Models"),
+        Dialog::GenfillSend { .. } => lcc_brand::msgid("Generative Fill"),
+        Dialog::About => lcc_brand::msgid("About {app}"),
+        Dialog::Update => lcc_brand::msgid("Check for Updates"),
+        Dialog::Shortcuts => lcc_brand::msgid("Keyboard Shortcuts"),
+        Dialog::ViewOptions => lcc_brand::msgid("Library View Options"),
+        Dialog::NewPhotoDefault { .. } => lcc_brand::msgid("Save as Default for New Photos"),
+        Dialog::Watermark { .. } => lcc_brand::msgid("Watermark Editor"),
     }
     .to_string();
     // the windows that act on the selection say how many photos
@@ -1636,7 +1636,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             field(ui, "Shift", |ui| {
                                 drag(ui, "field:shiftDays", days, [-1e6, 1e6], 1.0, 0, " d");
                                 drag(ui, "field:shiftHours", hours, [-1e6, 1e6], 1.0, 0, " h");
-                                drag(ui, "field:shiftMinutes", minutes, [-1e6, 1e6], 1.0, 0, " min");
+                                drag(ui, "field:shiftMinutes", minutes, [-1e6, 1e6], 1.0, 0, &format!(" {}", crate::i18n::tr(lcc_brand::msgid("min"))));
                             });
                             json!({"shift": *days as i64 * 86_400 + *hours as i64 * 3600 + *minutes as i64 * 60})
                         }
@@ -1725,7 +1725,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     for (l, name) in lcc_catalog::ColorLabel::ALL.iter().zip(names.iter_mut()) {
                         let colour = format!("{l:?}");
-                        field(ui, &colour, |ui| {
+                        field(ui, crate::i18n::tr(&colour), |ui| {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 6.0, crate::panels::grid::label_color(*l));
                             let widget = format!("field:labelName-{}", colour.to_lowercase());
@@ -2016,9 +2016,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::RunPresets { picked } => {
                     let n = app.session.selected().len();
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photos", n = n)).color(t.text_dim));
-                    for (p, _) in app.session.all_export_presets() {
+                    for (p, builtin) in app.session.all_export_presets() {
                         let mut on = picked.iter().any(|x| x.eq_ignore_ascii_case(&p.name));
-                        if crate::dialog_frame::checkbox(ui, &mut on, p.name.clone()).changed() {
+                        if crate::dialog_frame::checkbox(ui, &mut on, crate::i18n::builtin_label(&p.name, builtin)).changed() {
                             picked.retain(|x| !x.eq_ignore_ascii_case(&p.name));
                             if on {
                                 picked.push(p.name.clone());
@@ -2317,9 +2317,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::widgets::register(ui.ctx(), "radio:rejectsRecycle", bin.rect);
                     }
                     let note = if *recycle {
-                        "The files and their own XMP sidecars go to the system trash, where they can be put back; the photos leave the catalog."
+                        lcc_brand::msgid("The files and their own XMP sidecars go to the system trash, where they can be put back; the photos leave the catalog.")
                     } else {
-                        "Edit ▸ Undo brings them back; Recently Deleted keeps them until it is emptied."
+                        lcc_brand::msgid("Edit ▸ Undo brings them back; Recently Deleted keeps them until it is emptied.")
                     };
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
                 }
@@ -2398,7 +2398,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::NewPhotoDefault { name } => {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Preset name")).color(t.text_dim));
                     let r = crate::text_field::TextField::singleline("field:newPhotoDefaultName", name)
-                        .hint(crate::i18n::tr(lcc_engine::import::NEW_PHOTO_DEFAULT))
+                        // (a name, saved as it is offered)
+                        .hint(lcc_engine::import::NEW_PHOTO_DEFAULT)
                         .width(f32::INFINITY)
                         .select_on_focus(true)
                         .show(ui);
@@ -2636,7 +2637,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::LightroomQuestion { question, command, .. } => crate::lightroom_ask::ok_label(question, command),
                     Dialog::LightroomStopped { goes_on: Some(_), rejected: Some(_), .. } => "Leave It Out and Continue",
                     Dialog::LightroomStopped { goes_on: Some(_), .. } => "Continue",
-                    Dialog::ContactSheet { .. } => "Choose PDF…",
+                    Dialog::ContactSheet { .. } => lcc_brand::msgid("Choose PDF…"),
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
                     Dialog::EmailPhoto { .. } => "Export",
@@ -2663,7 +2664,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::KeywordTag { editing: None, .. } => "Create",
                     Dialog::KeywordTag { .. } => "Save",
                     Dialog::RemoveFolder { .. } => "Remove",
-                    Dialog::DeleteRejected { recycle: true, .. } => "Move to Trash",
+                    Dialog::DeleteRejected { recycle: true, .. } => lcc_brand::msgid("Move to Trash"),
                     Dialog::DeleteRejected { .. } => "Remove",
                     Dialog::StopWaiting { .. } => "Stop Waiting",
                     Dialog::VignettingCreateAnyway { .. } => "Create Anyway",
@@ -4642,9 +4643,10 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
 
 /// Export dialog sections shown folded until the person opens them: the ones usually set once
 /// (where the files go, their names and format stay open).
-const EXPORT_FOLDED_AT_FIRST: &[&str] = &["Sizing", "Sharpening", "Metadata", "Watermark"];
+const EXPORT_FOLDED_AT_FIRST: &[&str] = &[lcc_brand::msgid("Sizing"), "Sharpening", "Metadata", "Watermark"];
 /// The same for the Compact layout's popup, which folds more.
-const EXPORT_FOLDED_AT_FIRST_COMPACT: &[&str] = &["FileSettings", "Sizing", "Sharpening", "Metadata", "Watermark", "Video", "PostProcessing"];
+const EXPORT_FOLDED_AT_FIRST_COMPACT: &[&str] =
+    &["FileSettings", lcc_brand::msgid("Sizing"), "Sharpening", "Metadata", "Watermark", "Video", "PostProcessing"];
 
 /// Opens or folds an Export dialog section. Each starts open or folded
 /// ([`EXPORT_FOLDED_AT_FIRST`]); once the person flips it, that is kept in the settings
@@ -4687,13 +4689,13 @@ const EXPORT_JUMP: &str = "export-screen-jump";
 /// The Export screen's rail: its groups (name, the section keys it covers).
 const EXPORT_GROUPS: [(&str, &[&str]); 8] = [
     ("Preview", &["Preview"]),
-    ("Where", &["Location", "Naming"]),
+    (lcc_brand::msgid("Where"), &["Location", "Naming"]),
     ("Video", &["Video"]),
     ("File", &["FileSettings"]),
-    ("Size & Sharpening", &["Sizing", "Sharpening"]),
+    (lcc_brand::msgid("Size & Sharpening"), &["Sizing", "Sharpening"]),
     ("Metadata", &["Metadata"]),
     ("Watermark", &["Watermark"]),
-    ("After Export", &["PostProcessing"]),
+    (lcc_brand::msgid("After Export"), &["PostProcessing"]),
 ];
 
 /// Export as a full-window screen, in every layout: the header (Back, how many photos, where they
@@ -4736,7 +4738,8 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         let title = crate::i18n::tr_format!("Export {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
         ui.painter().text(egui::pos2(b.right() + 12.0, header.center().y), egui::Align2::LEFT_CENTER, title, t.semibold(17.0), t.text);
         // where: the destination as one segmented choice, top right
-        const WHERE: [(D, &str); 3] = [(D::ChooseLater, "Ask"), (D::SpecificFolder, "Folder"), (D::SameAsOriginal, "Next to Originals")];
+        const WHERE: [(D, &str); 3] =
+            [(D::ChooseLater, "Ask"), (D::SpecificFolder, "Folder"), (D::SameAsOriginal, lcc_brand::msgid("Next to Originals"))];
         if roomy && !cfg!(target_arch = "wasm32") {
             let w = 330.0;
             let r = egui::Rect::from_min_size(egui::pos2(header.right() - 16.0 - w, header.top() + 8.0), egui::vec2(w, 40.0));
@@ -4755,7 +4758,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         ui.painter().hline(bg.x_range(), bar.top(), egui::Stroke::new(1.0, t.divider));
         let summary_of = |key: &str| tops.iter().find(|(k, _, _)| k == key).map(|(_, _, s)| s.clone()).filter(|s| !s.is_empty());
         let mut parts = vec![crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)];
-        parts.extend(["FileSettings", "Sizing"].iter().filter_map(|k| summary_of(k)));
+        parts.extend(["FileSettings", lcc_brand::msgid("Sizing")].iter().filter_map(|k| summary_of(k)));
         let summary = parts.join(" · ");
         let room = bar.width() - 300.0;
         let mut job = egui::text::LayoutJob::simple_singleline(summary, t.font(13.0), t.text_label);
@@ -5275,7 +5278,13 @@ pub(crate) fn export_settings(
             opts.format = shown;
         }
         if matches!(opts.format, F::Dng | F::RenderedDng) {
-            choices(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format);
+            choices(
+                ui,
+                "DNG of",
+                "exportDngKind",
+                &[(F::Dng, lcc_brand::msgid("Raw data")), (F::RenderedDng, lcc_brand::msgid("Rendered photo"))],
+                &mut opts.format,
+            );
         }
         if !opts.format.is_rendered() {
             let note = if opts.format == F::Dng {
@@ -5316,9 +5325,13 @@ pub(crate) fn export_settings(
             // upstream #2890 (issue #2882 there): LZW stays as picked, with a note on what it costs
             if opts.tiff_compression == Z::Lzw {
                 let note = if opts.effective_depth() == lcc_engine::export::OutputDepth::U16 {
-                    "At 16 bit, LZW is often larger than no compression, and larger and slower than ZIP. Use it only if other software needs LZW."
+                    lcc_brand::msgid(
+                        "At 16 bit, LZW is often larger than no compression, and larger and slower than ZIP. Use it only if other software needs LZW.",
+                    )
                 } else {
-                    "LZW is usually larger and slower than ZIP, and can be larger than no compression. Use it only if other software needs LZW."
+                    lcc_brand::msgid(
+                        "LZW is usually larger and slower than ZIP, and can be larger than no compression. Use it only if other software needs LZW.",
+                    )
                 };
                 crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
             }
@@ -5386,7 +5399,7 @@ pub(crate) fn export_settings(
                 &mut opts.color_space,
             );
             if opts.effective_space() != opts.color_space {
-                let note = "Lossy JPEG XL writes Adobe RGB and ProPhoto as Rec. 2020; choose Lossless to keep them.";
+                let note = lcc_brand::msgid("Lossy JPEG XL writes Adobe RGB and ProPhoto as Rec. 2020; choose Lossless to keep them.");
                 crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
             }
             if opts.hdr && opts.gain_map() {
@@ -5400,7 +5413,7 @@ pub(crate) fn export_settings(
             }
         }
         if opts.format == F::Jxl {
-            let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
+            let tip = lcc_brand::msgid("Mathematically lossless: every pixel is kept exactly (larger files)");
             crate::dialog_frame::checkbox(ui, &mut opts.jxl_lossless, crate::i18n::tr("Lossless")).on_hover_text(crate::i18n::tr(tip));
         }
         if opts.format == F::Webp {
@@ -5490,7 +5503,7 @@ pub(crate) fn export_settings(
                     crate::i18n::tr(&label_of(&AMOUNTS, opts.sharpen_amount)).to_lowercase()
                 )
             };
-            if export_section(app, ui, "Sizing", "Size and sharpening", &format!("{size}, {sharp}, {} ppi", opts.ppi)) {
+            if export_section(app, ui, lcc_brand::msgid("Sizing"), "Size and sharpening", &format!("{size}, {sharp}, {} ppi", opts.ppi)) {
                 export_size(ui, full_size, resize, &mut opts.ppi);
                 choices(ui, "Sharpen for", "exportSharpen", &SHARPEN, &mut opts.sharpen);
                 if opts.sharpen != S::None {
@@ -5498,7 +5511,7 @@ pub(crate) fn export_settings(
                 }
             }
         } else {
-            if export_section(app, ui, "Sizing", "Image Sizing", &format!("{size}, {} ppi", opts.ppi)) {
+            if export_section(app, ui, lcc_brand::msgid("Sizing"), "Image Sizing", &format!("{size}, {} ppi", opts.ppi)) {
                 export_size(ui, full_size, resize, &mut opts.ppi);
             }
 

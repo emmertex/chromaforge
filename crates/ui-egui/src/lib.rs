@@ -427,6 +427,8 @@ mod tests_hover_pointer;
 #[cfg(test)]
 mod tests_i18n_coverage;
 #[cfg(test)]
+mod tests_i18n_english;
+#[cfg(test)]
 mod tests_i18n_sweep;
 #[cfg(test)]
 mod tests_id_clash;
@@ -3753,7 +3755,7 @@ impl LccApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
-            const LABEL: &str = "Auto Import";
+            const LABEL: &str = lcc_brand::msgid("Auto Import");
             let now = ctx.input(|i| i.time);
             if ready
                 && now - self.ui.auto_import_at >= 3.0

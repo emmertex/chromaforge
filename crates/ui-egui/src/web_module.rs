@@ -552,9 +552,9 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
         .flatten();
     let steps = job.steps();
     let label = match engine_id {
-        "web.upload" => "Uploading web gallery",
-        "web.shareImmich" => "Sharing via Immich",
-        _ => "Exporting web gallery",
+        "web.upload" => lcc_brand::msgid("Uploading web gallery"),
+        "web.shareImmich" => lcc_brand::msgid("Sharing via Immich"),
+        _ => lcc_brand::msgid("Exporting web gallery"),
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();

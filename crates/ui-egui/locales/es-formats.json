@@ -92,6 +92,7 @@
   "Already in “{}”": "Ya está en “{}”",
   "Alternatives to {name}": "Alternativas a {name}",
   "An earlier template file was left out: {problem}": "Se omitió un archivo de plantilla anterior: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Ajustes de la aplicación, atajos de teclado y descargas. Define {variable} para guardarlos en otro sitio.",
   "Applied culling badges: {n}": "Insignias de selección aplicadas: {n}",
   "Applied {name}": "Se aplicó {name}",
   "Apply to {n} Selected": "Aplicar a {n} seleccionadas",

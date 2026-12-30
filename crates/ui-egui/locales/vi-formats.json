@@ -92,6 +92,7 @@
   "Already in “{}”": "Đã có trong “{}”",
   "Alternatives to {name}": "Lựa chọn thay thế cho {name}",
   "An earlier template file was left out: {problem}": "Đã bỏ qua một tệp mẫu cũ: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Cài đặt ứng dụng, phím tắt và nội dung đã tải. Đặt {variable} để lưu chúng ở nơi khác.",
   "Applied culling badges: {n}": "Đã áp dụng huy hiệu chọn lọc: {n}",
   "Applied {name}": "Đã áp dụng {name}",
   "Apply to {n} Selected": "Áp dụng cho {n} ảnh đã chọn",

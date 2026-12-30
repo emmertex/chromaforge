@@ -190,7 +190,7 @@ pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: c
     let pid = egui::Id::new(id).with("__resize");
     let r = ui.interact(handle, pid, egui::Sense::drag());
     crate::widgets::register(ui.ctx(), format!("panel:{id}"), col);
-    let name = if left { "Resize the left panel" } else { "Resize the right panel" };
+    let name = if left { lcc_brand::msgid("Resize the left panel") } else { lcc_brand::msgid("Resize the right panel") };
     crate::widgets::screen_reader_name(ui.ctx(), pid, crate::i18n::tr(name));
     if r.hovered() || r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);

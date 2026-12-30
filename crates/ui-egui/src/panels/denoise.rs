@@ -208,7 +208,7 @@ pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f
             } else if amount > 0.0 {
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
                     let why = if held {
-                        "Its denoised picture is not made yet: AI Denoise was stopped for it."
+                        lcc_brand::msgid("Its denoised picture is not made yet: AI Denoise was stopped for it.")
                     } else {
                         "Its denoised picture is not made yet, and pictures are not made on their own (Settings, AI Denoise)."
                     };

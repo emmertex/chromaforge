@@ -1479,8 +1479,8 @@ impl SpaceZoom {
     /// The menu's words.
     pub fn label(self) -> &'static str {
         match self {
-            SpaceZoom::FocusPoint => "Camera Focus Point, Else the Eyes",
-            SpaceZoom::Eye => "Main Subject's Eyes, Else the Focus Point",
+            SpaceZoom::FocusPoint => lcc_brand::msgid("Camera Focus Point, Else the Eyes"),
+            SpaceZoom::Eye => lcc_brand::msgid("Main Subject's Eyes, Else the Focus Point"),
         }
     }
 }

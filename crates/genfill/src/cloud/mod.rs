@@ -140,7 +140,7 @@ const OPENAI_MODEL: &str = "gpt-image-2.6-sunburst";
 /// FLUX.2 [klein] 4B through ONNX Runtime ([`crate::local`]).
 const LOCAL: Info = Info {
     id: "local",
-    name: "This computer (FLUX.2 klein)",
+    name: lcc_brand::msgid("This computer (FLUX.2 klein)"),
     fill_model: "FLUX.2 [klein] 4B",
     remove_model: "FLUX.2 [klein] 4B",
     edit_model: "FLUX.2 [klein] 4B",
@@ -149,13 +149,17 @@ const LOCAL: Info = Info {
     per_request: 1,
     key_url: "",
     policy: Policy {
-        summary: "Runs on this computer: nothing is sent anywhere and nothing is paid for. The model (about 6.7 GB) is downloaded once, in Settings ▸ AI Models.",
+        summary: lcc_brand::msgid(
+            "Runs on this computer: nothing is sent anywhere and nothing is paid for. The model (about 6.7 GB) is downloaded once, in Settings ▸ AI Models.",
+        ),
         url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
         trains_by_default: false,
         checked: "2026-12-11",
         provenance: "",
     },
-    caveat: "Fast with a graphics card that has about 8 GB of memory; on the processor alone a fill takes minutes. Smaller and less exact than the online services.",
+    caveat: lcc_brand::msgid(
+        "Fast with a graphics card that has about 8 GB of memory; on the processor alone a fill takes minutes. Smaller and less exact than the online services.",
+    ),
 };
 
 const OPENAI: Info = Info {
@@ -169,13 +173,19 @@ const OPENAI: Info = Info {
     per_request: 4,
     key_url: "https://platform.openai.com/api-keys",
     policy: Policy {
-        summary: "OpenAI does not use API data to train its models unless you opt in. It keeps request logs for up to 30 days to check for abuse, and may keep an image longer if its safety systems flag it (zero retention needs OpenAI's approval).",
+        summary: lcc_brand::msgid(
+            "OpenAI does not use API data to train its models unless you opt in. It keeps request logs for up to 30 days to check for abuse, and may keep an image longer if its safety systems flag it (zero retention needs OpenAI's approval).",
+        ),
         url: "https://developers.openai.com/api/docs/guides/your-data",
         trains_by_default: false,
         checked: "2026-10-14",
-        provenance: "OpenAI says images from its API carry C2PA provenance metadata and an invisible SynthID watermark in the pixels.",
+        provenance: lcc_brand::msgid(
+            "OpenAI says images from its API carry C2PA provenance metadata and an invisible SynthID watermark in the pixels.",
+        ),
     },
-    caveat: "The model redraws the whole crop; the app keeps only the area you painted. Your organisation may need to be verified to use GPT Image models.",
+    caveat: lcc_brand::msgid(
+        "The model redraws the whole crop; the app keeps only the area you painted. Your organisation may need to be verified to use GPT Image models.",
+    ),
 };
 
 /// Black Forest Labs' Generative Fill model. Docs (docs.bfl.ai, checked 2026-12-09) list no "FLUX.2 Fill"; FLUX.2 [pro]
@@ -194,18 +204,20 @@ const BFL: Info = Info {
     per_request: 1,
     key_url: "https://dashboard.bfl.ai/",
     policy: Policy {
-        summary: "Black Forest Labs' API terms allow it to use what you send and receive to train its models, with no opt-out offered, and they do not allow photos of anyone under 18 or of identifiable people without their consent. Results are a link that expires after 10 minutes.",
+        summary: lcc_brand::msgid(
+            "Black Forest Labs' API terms allow it to use what you send and receive to train its models, with no opt-out offered, and they do not allow photos of anyone under 18 or of identifiable people without their consent. Results are a link that expires after 10 minutes.",
+        ),
         url: "https://bfl.ai/legal/flux-api-service-terms",
         trains_by_default: true,
         checked: "2026-10-14",
-        provenance: "Black Forest Labs may embed C2PA Content Credentials in results, and its terms forbid removing them.",
+        provenance: lcc_brand::msgid("Black Forest Labs may embed C2PA Content Credentials in results, and its terms forbid removing them."),
     },
-    caveat: "Not for photos of children, and only with consent from the people shown.",
+    caveat: lcc_brand::msgid("Not for photos of children, and only with consent from the people shown."),
 };
 
 const FAL: Info = Info {
     id: "fal",
-    name: "fal.ai (FLUX Fill, object removal)",
+    name: lcc_brand::msgid("fal.ai (FLUX Fill, object removal)"),
     fill_model: "fal-ai/flux-pro/v1/fill",
     remove_model: "fal-ai/object-removal/mask",
     edit_model: "",
@@ -214,13 +226,15 @@ const FAL: Info = Info {
     per_request: 4,
     key_url: "https://fal.ai/dashboard/keys",
     policy: Policy {
-        summary: "The app asks fal not to store the request (X-Fal-Store-IO: 0) and to return the result inline; fal does not say whether it trains on uploads. The model maker's terms also apply: for FLUX, Black Forest Labs' (no photos of anyone under 18).",
+        summary: lcc_brand::msgid(
+            "The app asks fal not to store the request (X-Fal-Store-IO: 0) and to return the result inline; fal does not say whether it trains on uploads. The model maker's terms also apply: for FLUX, Black Forest Labs' (no photos of anyone under 18).",
+        ),
         url: "https://fal.ai/docs/model-apis/data-retention",
         trains_by_default: false,
         checked: "2026-10-14",
-        provenance: "Depends on the model; fal does not document it (FLUX: Black Forest Labs may embed C2PA Content Credentials).",
+        provenance: lcc_brand::msgid("Depends on the model; fal does not document it (FLUX: Black Forest Labs may embed C2PA Content Credentials)."),
     },
-    caveat: "FLUX models are under Black Forest Labs' terms: not for photos of children.",
+    caveat: lcc_brand::msgid("FLUX models are under Black Forest Labs' terms: not for photos of children."),
 };
 
 /// When the price formulas below were read from the services' own pricing pages.

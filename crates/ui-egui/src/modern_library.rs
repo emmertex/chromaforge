@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 use crate::modern_dock::glass;
-use crate::panels::metadata::{MIXED, common};
+use crate::panels::metadata::{common, mixed_text};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -367,7 +367,7 @@ fn field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], ids: &[u64]
     let mut text: String = ui.data(|d| d.get_temp(state)).unwrap_or_else(|| shown.clone());
     let widget = format!("modernInfo:{key}");
     let f = crate::text_field::TextField::singleline(&widget, &mut text).width(f32::INFINITY);
-    let f = if shared.is_none() { f.hint(MIXED) } else { f };
+    let f = if shared.is_none() { f.hint(mixed_text()) } else { f };
     let r = f.show(ui);
     crate::access::label(&r.response, label);
     // the photos an edit saves to are the ones selected when it began
@@ -400,7 +400,7 @@ fn read_only(ui: &mut egui::Ui, photos: &[Arc<Photo>], key: &str, label: &str) {
         let (r, _) = ui.allocate_exact_size(vec2(96.0, 18.0), egui::Sense::hover());
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.5), t.text_dim);
         let (text, color) = match v.as_deref() {
-            None => (MIXED.to_string(), t.text_dim),
+            None => (mixed_text().to_string(), t.text_dim),
             Some("") => (String::new(), t.text_dim),
             // a capture time of a year or a month alone shows as such ("1983", "April 1983")
             Some(s) if key == "captured" && lcc_catalog::dates::partial_capture(s).is_some() => (crate::i18n::display_time(s), t.text_label),

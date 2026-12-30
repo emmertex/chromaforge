@@ -92,6 +92,7 @@
   "Already in “{}”": "すでに「{}」にあります",
   "Alternatives to {name}": "{name} の代替候補",
   "An earlier template file was left out: {problem}": "以前のテンプレートファイルを除外しました: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "アプリの設定、キー割り当て、ダウンロード。別の場所に保存するには{variable}を設定してください。",
   "Applied culling badges: {n}": "セレクトバッジを適用しました: {n}",
   "Applied {name}": "{name} を適用しました",
   "Apply to {n} Selected": "選択中の {n} 枚に適用",

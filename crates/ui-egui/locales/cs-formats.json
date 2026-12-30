@@ -92,6 +92,7 @@
   "Already in “{}”": "Již v „{}“",
   "Alternatives to {name}": "Alternativy k {name}",
   "An earlier template file was left out: {problem}": "Soubor dřívější šablony byl vynechán: {problem}",
+  "App settings, keymaps and downloads. Set {variable} to keep them elsewhere.": "Nastavení aplikace, klávesové zkratky a stažené soubory. Nastavte {variable}, chcete-li je uchovávat jinde.",
   "Applied culling badges: {n}": "Použito štítků výběru: {n}",
   "Applied {name}": "Použito: {name}",
   "Apply to {n} Selected": "Použít na vybrané ({n})",
