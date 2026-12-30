@@ -634,6 +634,8 @@ mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
+mod tests_second_menu;
+#[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
 mod tests_section_keys;
