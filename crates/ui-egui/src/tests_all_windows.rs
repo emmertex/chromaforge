@@ -181,7 +181,7 @@ pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
 }
 
 /// The windows of `windows.json` that aren't opened here, and why.
-const NOT_OPENED: [(&str, &str); 1] = [("Live View", "needs a connected camera; the user sizes it")];
+pub(crate) const NOT_OPENED: [(&str, &str); 1] = [("Live View", "needs a connected camera; the user sizes it")];
 
 thread_local! {
     /// Holds up the task that Upgrading and Opening your catalog are about, until it is dropped.

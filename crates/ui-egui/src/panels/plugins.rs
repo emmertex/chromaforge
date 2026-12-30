@@ -288,7 +288,36 @@ pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
             };
             State { dialog: Some(d), ..State::default() }
         }
-        _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
+        // an install that asks for every permission
+        "approveAll" => {
+            let permissions = json!({"catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "libraryImport": true,
+                "pixels": true, "crop": true, "virtualCopy": true, "secrets": true, "print": true, "network": ["example.org", "example.net"],
+                "sftp": ["files.example.org"], "fs": [{"path": "~/Pictures", "write": true}, {"path": "~/Documents"}],
+                "programs": [{"id": "a", "name": "Converter", "hooks": true}, {"id": "b", "name": "Uploader"}]});
+            let manifest = json!({"id": "p", "name": "P", "version": "2.0.0", "permissions": permissions});
+            State { pending: Some(Pending { path: "p.wasm".into(), info: json!({"manifest": manifest, "signature": "none"}) }), ..State::default() }
+        }
+        // a plug-in's own window with two fields of every kind
+        "dialogFields" => {
+            let fields = ["number", "bool", "choice", "text"]
+                .iter()
+                .flat_map(|kind| [1, 2].map(|n| json!({"key": format!("{kind}{n}"), "label": kind, "type": kind, "options": ["a", "b"]})))
+                .collect();
+            let d = Dialog {
+                plugin: "p".into(),
+                command: "c".into(),
+                label: "C".into(),
+                keeps: crate::window_memory::Keeps::UntilQuit,
+                fields,
+                values: json!({}),
+                error: None,
+            };
+            State { dialog: Some(d), ..State::default() }
+        }
+        _ => {
+            let requests = if which == "updateAll" { vec!["Connect to example.org".into(), "Connect to example.net".into()] } else { Vec::new() };
+            State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests }), ..State::default() }
+        }
     };
     set_state(ctx, s);
 }

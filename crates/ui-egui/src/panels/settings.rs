@@ -496,7 +496,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
             ui.add_space(indent.min(ui.available_width() * 0.5));
             let r = ui.label(name);
             if let Some(topic) = topic {
-                crate::help_link::beside(ui, r.rect, topic);
+                crate::help_link::beside(ui, r.rect, text, topic);
             }
         });
         if first {
@@ -511,7 +511,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
     ui.add_space(4.0);
     let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
     if let Some(topic) = topic {
-        crate::help_link::beside(ui, r.rect, topic);
+        crate::help_link::beside(ui, r.rect, text, topic);
     }
 }
 
