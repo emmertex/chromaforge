@@ -338,7 +338,7 @@ fn a_full_disk_mid_write_leaves_the_old_profile_intact() {
 #[test]
 fn a_spydercheckr_rw2_is_found_and_profiled() {
     let Some(path) = lcc_brand::env_os("TEST_SPYDER_RW2").filter(|p| !p.is_empty()).map(PathBuf::from) else {
-        lcc_testkit::skip!(Corpus, "set <PREFIX>_TEST_SPYDER_RW2 to an RW2 of a SpyderCHECKR 24");
+        lcc_testkit::skip!(Input, "set <PREFIX>_TEST_SPYDER_RW2 to an RW2 of a SpyderCHECKR 24");
         return;
     };
     let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();

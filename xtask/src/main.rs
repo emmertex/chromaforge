@@ -8,6 +8,7 @@ mod brand;
 mod ci_lock;
 mod ci_quick;
 mod ci_report;
+mod corpus;
 mod dist;
 mod docs;
 mod fuzz;
@@ -56,7 +57,7 @@ commands:
                   software-in-the-loop: drive the real app headless through user workflows and a seeded
                   monkey, checking invariants (docs/testing-sil.md)
   fidelity [--regen] [--baseline] [--refs DIR]
-                  render-fidelity suite: tools × processes × scenes/corpus against local references
+                  render-fidelity suite: tools × processes × scenes against local references
                   (default fidelity-refs/); --regen writes them from the current renderer; --baseline
                   rewrites the committed process-retune gate (tests/fidelity/process-baseline.json)
                   (docs/testing-sil.md)
@@ -157,8 +158,15 @@ commands:
                   clippy -D warnings on the packages changed since the merge base with origin/staging (or REF)
                   and their dependents (all when a workspace-wide file changed; none for a docs-only
                   change); the macOS / Windows PR jobs (docs/ci.md)
-  corpus [--download]
-                  show where test corpora live; --download fetches PngSuite, CC0 raw samples (raw.pixls.us) and public-domain / CC-BY video clips into corpus/ and checks their sha256
+  corpus [--download | --check]
+                  show where the test corpus lives; --download fetches the CC0 raw samples (raw.pixls.us), the
+                  public-domain / CC-BY video clips and the public-domain portraits into corpus/ (or
+                  <PREFIX>_CORPUS) and checks their sha256; --check compares the folders with the pinned
+                  list: missing, extra, another hash, unreadable (docs/ci.md)
+  corpus test [--scope full|fast]
+                  run the tests that read the corpus, and no others, on the files that are there; fast: only
+                  the files ci/corpus-tests.toml lists
+  corpus lint     no test reads the corpus in a way `corpus test` can't see; ci/corpus-tests.toml is valid
   upstream-review [--ref REF] | --done [REF]
                   (retired 2026-11-30: upstream is reference-only; kept for provenance) list the upstream
                   commits since the last review, grouped by area
@@ -221,7 +229,7 @@ fn main() -> ExitCode {
         Some("affected-tests") => cmd_affected_tests(&rest),
         Some("affected-clippy") => cmd_affected_clippy(&rest),
         Some("skips") => skip_gate::run(&root(), &rest),
-        Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("corpus") => corpus::run(&root(), &rest),
         Some("upstream-merge") => upstream::merge(&root(), &rest),
         Some("upstream-pr") => upstream::pr(&root(), &rest),
         Some("upstream-review") => upstream::review(&root(), &rest),
@@ -946,6 +954,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),
         ("process-versions", Box::new(|| process_versions::check(&root))),
+        ("corpus", Box::new(|| corpus::lint(&root))),
         (
             "clippy",
             Box::new(|| {
@@ -3960,14 +3969,21 @@ const PEOPLE_SAMPLES: &[PeopleSample] = &[
     },
 ];
 
-fn cmd_corpus(download: bool) -> Result<(), String> {
-    let corpus = root().join("corpus");
+/// Every pinned file of the corpus: its folder, name and sha256.
+pub(crate) fn pinned_corpus() -> Vec<(&'static str, &'static str, &'static str)> {
+    let raw = RAW_SAMPLES.iter().map(|(name, _, sha256)| ("raw", *name, *sha256));
+    let video = VIDEO_SAMPLES.iter().map(|(name, _, sha256, _)| ("video", *name, *sha256));
+    let people = PEOPLE_SAMPLES.iter().map(|p| ("people", p.name, p.sha256));
+    raw.chain(video).chain(people).collect()
+}
+
+/// Says what the corpus holds and where its files come from.
+pub(crate) fn describe_corpus(corpus: &Path) {
     println!(
-        "Test corpora live under {} (git-ignored, never committed).
-Tests that use a corpus skip cleanly when it is absent.
+        "The test corpus lives under {} (git-ignored, never committed).
+Tests that use it skip cleanly when it is absent (docs/ci.md, Corpus tests).
 
   corpus/raw/        raw.pixls.us samples (CC0) — lcc-raw decodes every file.
-  corpus/images/     CC0 / public-domain JPEG/PNG/TIFF/HEIC samples (optional)
   corpus/video/      public-domain / CC-BY test clips (see VIDEO_SAMPLES in xtask for provenance)
   corpus/people/     public-domain / CC0 portraits from Wikimedia Commons (PEOPLE_SAMPLES) for People masks
 ",
@@ -3976,9 +3992,10 @@ Tests that use a corpus skip cleanly when it is absent.
     for p in PEOPLE_SAMPLES {
         println!("  people/{}: {}, {} ({}; {}) — {}", p.name, p.title, p.author, p.licence, p.page, p.covers);
     }
-    if !download {
-        return Ok(());
-    }
+}
+
+/// Downloads the pinned files that are missing and checks every hash.
+pub(crate) fn download_corpus(corpus: &Path) -> Result<(), String> {
     let mut bad = Vec::new();
     let raw: Vec<_> = RAW_SAMPLES.iter().map(|(n, u, h)| (*n, *u, *h)).collect();
     fetch_pinned(&corpus.join("raw"), &raw, &mut bad)?;

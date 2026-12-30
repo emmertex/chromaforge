@@ -29,6 +29,7 @@
   - `toasts`: `crates/ui-egui/toasts.json` errors ≠ plain toast
   - `threads`: `crates/engine/threads.json`. Every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked
   - `process-versions`: the numbers in `crates/develop/src/settings.rs` are V1 to Vn in order, and each has its row in `docs/process-versions.md`
+  - `corpus`: `cargo xtask corpus lint` ([below](#corpus-tests))
   - `clippy`: `-D warnings`; denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*` (JSON via `json_ext::JsonExt::field`)
   - `heif`: clippy of `lcc-codecs` with the `heif` feature
   - `stamp`: fmt + clippy of `sdk/stamp`; `--quick` runs its clippy only on changes
@@ -85,7 +86,26 @@ To upgrade, change all of these in one PR and fix the new lints in it:
 - **Package size red**: a download grew more than 10 % over its budget entry (the log lists each file against its entry). Find what grew, or, if the growth is wanted, re-seed with `cargo xtask package-size --update <files>` and say why in the PR. Linux only; Android and the other OSes are checked at release time.
 - **Release gate**: `release.yml` checks newest completed `nightly.yml` ancestor of release commit (`git merge-base --is-ancestor`); non-success blocks tag release.
 - **Skip gate** (`cargo xtask skips check` / `write --report <path>`): checks `target/ci/report.json` against `ci/skip-allowlist.toml`. Excludes `probe` skips (`CHROMAFORGE_PROBES=1`, `cargo xtask bench --strict` >20% regression gate).
+  - Every command of the `test` step records its skips (`CHROMAFORGE_SKIP_LOG` → `target/ci/skips-test.jsonl`): nextest or plain `cargo test`, doc tests, each quarantined test.
+  - The caps are provisional until a green nightly has recorded the real numbers: then `skips write` from its report.
+  - **No CI run covers the People masks on real photos** (`crates/engine/src/tests_people_corpus.rs`): the nightly has the photos but not the models (`CHROMAFORGE_MEDIAPIPE_ROOT`). Their `model` skips are in the report. Run them by hand after a change to People masks or face recognition.
 - **LAN tests**: default `Reach::Loopback` avoids OS firewall prompts; multicast tests require `CHROMAFORGE_LAN_TESTS` (`lcc_testkit::lan_tests`); `CHROMAFORGE_SKIP_LAN_TESTS` skips all device-sync tests; macOS CI skips LAN discovery (`two_devices_find_each_other_over_the_network`) due to runner timeout.
+
+## Corpus tests
+
+The corpus is 545 pinned files, about 15 GB: `raw/` (533 CC0 raws, nearly all of it), `video/` (6 clips, 36 MB), `people/` (6 portraits, 11 MB). It is git-ignored and never committed; a test without its files skips.
+
+- **Who needs it:** whoever changes raw decoding, lens corrections, camera colour, or the codec, video or DNG code. Nobody else has to download it. PR CI and the batch PR's CI don't have it, so a decoder change is tested on real files on your machine or in the nightly.
+- **CI runs with it:** the nightly's *Corpus + fonts* job (every test) and the nightly fuzz (as extra seeds). No other run.
+- **Get it:** `cargo xtask corpus --download` fetches the missing files and checks each sha256. A file with another hash is deleted and fails the command (the next run fetches it again). Run it again after merging `staging` when files were added to the list.
+- **One copy for several checkouts:** set `CHROMAFORGE_CORPUS` to the folder (`CHROMAFORGE_CORPUS=/path/to/corpus cargo xtask corpus test`). The tests and every `cargo xtask corpus` command use it.
+- **Compare it with the pins:** `cargo xtask corpus --check` lists per folder what is missing, extra, has another hash or can't be read, and exits non-zero on any. It changes nothing. Folders outside the list (`nikon-he/`, your own) are named, not checked.
+- **Run its tests:** `cargo xtask corpus test`, every test that reads the corpus and no other (`#[ignore]`d ones, run by hand, aside), on the files that are there. The end lists the tests that went without a file and the pinned files that are missing; those don't fail it (the nightly's download does). Cargo features a corpus test is compiled behind (`sam` for the People tests) are turned on.
+  - `--scope fast` runs on the files `ci/corpus-tests.toml` lists, each with what it stands for. Use it while working, and `full` (the default) before the pull request.
+- **Write one:** read the files through `lcc_testkit::corpus`, and put `corpus` in the test's name.
+  - Loop with `each_case`, `each_path` or `each_file`: every file is checked, and the test then fails once with each failing file and its reason. A test that can't is listed with the reason under `[[stops_at_first]]` in `ci/corpus-tests.toml`.
+  - A test without `corpus` in its name (module included) fails when it opens the corpus from its own thread. `cargo xtask corpus lint` (a step of `ci`) refuses a corpus path or variable spelled out in a source, except those listed with a reason under `[[literal]]`.
+- **Add a file:** `RAW_SAMPLES`, `VIDEO_SAMPLES` or `PEOPLE_SAMPLES` in `xtask/src/main.rs`, with its URL, sha256 and licence.
 
 ## Model reference job (`.github/workflows/models.yml`, Sun 04:41 UTC)
 
