@@ -19,6 +19,7 @@ mod notes;
 mod onnxruntime;
 mod package_size;
 mod parity;
+mod process_versions;
 mod quarantine;
 mod rename;
 mod run_alone;
@@ -69,13 +70,12 @@ commands:
   bench-keywords [--listed N] [--photos N]
                   Keywording panel latency with a big nested keyword list: suggestions per selection
                   change, offers per keystroke, the first ask after an edit (default 2000 listed, 20000 photos)
-  notes --check | --upstream | --release <version> [--dry-run]
-                  release notes, one file per change: --check (in ci) checks docs/whats-new/ and
-                  docs/changelog/unreleased/ entries and that docs/whats-new.md is frozen; --upstream is
-                  historical (provenance only); --release gathers the changelog entries into
-                  docs/changelog/<version>.md and deletes them
+  notes --check | --release <version> [--date <YYYY-MM-DD>] [--dry-run]
+                  release notes, one file per change: --check (in ci) checks the entries in
+                  docs/changelog/unreleased/; --release gathers them into docs/changelog/<version>.md, dated today
+                  or --date, and deletes them
   i18n --check | --sort
-                  the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
+                  the message catalogs (crates/ui-egui/locales/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
                   once; --sort rewrites them in order (docs/localization.md)
   onnxruntime fetch --dest DIR [--platform P]
@@ -117,6 +117,9 @@ commands:
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
+  process-versions [--check]
+                  the process versions in crates/develop/src/settings.rs are V1 to Vn in order, `Process::ALL` and
+                  `LATEST` agree, and each has its row, in order, in docs/process-versions.md (in ci)
   quarantine check|filter|test [--platform linux|macos|windows]
                   known-flaky tests (ci/quarantine.toml): validate, print the nextest filter, run the CI tests
   skips check|write [--report FILE] [--allow FILE]
@@ -133,7 +136,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), sdk-test (cargo test in each workspace under sdk/), test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, process-versions, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), sdk-test (cargo test in each workspace under sdk/), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -187,6 +190,7 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("process-versions") => process_versions::run(&root(), &rest),
         Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
@@ -277,11 +281,14 @@ pub fn cargo() -> Command {
         });
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
         // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
+        // nextest is capped at 4: at one thread per core, full CI runs timed out tests and the Linux
+        // runners dropped offline.
+        let nextest = jobs.parse::<usize>().map_or(4, |n| n.min(4)).to_string();
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
             ("CARGO_BUILD_JOBS", jobs.as_str()),
             ("RUST_TEST_THREADS", jobs.as_str()),
-            ("NEXTEST_TEST_THREADS", jobs.as_str()),
+            ("NEXTEST_TEST_THREADS", nextest.as_str()),
         ] {
             if std::env::var_os(key).is_none() {
                 c.env(key, value);
@@ -871,6 +878,12 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         if plan.workspace_wide {
             eprintln!("  a workspace-wide file changed: testing every package");
         }
+        if ci_quick::entry_missing(&files) {
+            eprintln!(
+                "warning: a manual page changed and docs/changelog/unreleased/ has no new entry; a change people see \
+                 needs one (docs/changelog/unreleased/README.md)"
+            );
+        }
         Some(plan)
     } else {
         None
@@ -932,6 +945,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),
+        ("process-versions", Box::new(|| process_versions::check(&root))),
         (
             "clippy",
             Box::new(|| {

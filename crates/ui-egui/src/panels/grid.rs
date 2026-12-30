@@ -2487,11 +2487,14 @@ pub struct MenuTargets {
     pub clicked: PhotoId,
     /// The menu names the clicked photo, not the selection (it isn't selected).
     pub explicit: bool,
+    /// A mark on the selection takes all of it, though the main window's Compare or Survey would narrow it to the
+    /// active photo (the Secondary Display's grid).
+    pub whole_selection: bool,
 }
 
 impl MenuTargets {
     pub fn of(s: &lcc_engine::Session, clicked: PhotoId) -> Self {
-        Self { clicked, explicit: !s.selected().contains(&clicked) }
+        Self { clicked, explicit: !s.selected().contains(&clicked), whole_selection: false }
     }
 
     /// Photos the menu acts on.
@@ -2553,6 +2556,12 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     if t.explicit {
         let p = t.marks(&app.session, params);
         let _ = app.run(cmd, p);
+    } else if t.whole_selection {
+        // as `run_item` does, without its narrowing
+        let was = app.session.active();
+        if app.run(cmd, params).is_ok() && app.auto_advance_on() {
+            super::compare::advance(app, was);
+        }
     } else {
         let _ = crate::menubar::run_item(app, cmd, params);
     }
@@ -2609,8 +2618,19 @@ fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, ad
 /// Command items pass the clicked photo as `ids`/`id` when unselected; dialog items reading the selection select it
 /// first ([`MenuTargets::select_for_dialog`]); Open in Detail opens it.
 pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    crate::menubar::menu_look(ui);
     let t = MenuTargets::of(&app.session, id);
+    menu_for(app, ui, t);
+}
+
+/// [`context_menu`] for a grid that is on screen beside the main window's view ([`MenuTargets::whole_selection`]).
+pub(crate) fn beside_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = MenuTargets { whole_selection: true, ..MenuTargets::of(&app.session, id) };
+    menu_for(app, ui, t);
+}
+
+fn menu_for(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
+    let id = t.clicked;
+    crate::menubar::menu_look(ui);
     // Open in Detail: as a double-click, the photo becomes active (a selection holding it stays)
     if item_key(app, ui, "openInDetail", "Open in Detail", "view.detail", true).clicked() {
         if t.explicit {

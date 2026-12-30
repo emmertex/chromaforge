@@ -59,6 +59,8 @@ image = { workspace = true }
 miniz_oxide = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# the mock generative fill server (the send tests)
+lcc-genfill = { workspace = true, features = ["cloud"] }
 # the pixel-shift tests write frame headers
 lcc-tiff = { workspace = true }
 # the GPU-drawn view test makes a wgpu device

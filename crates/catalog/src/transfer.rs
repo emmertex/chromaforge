@@ -70,6 +70,8 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
             if p.copy_of.is_some_and(|m| !keep.contains(&m)) {
                 p.copy_of = None;
             }
+            // the embedded-metadata baseline is about this library's files: the exported catalog starts without one
+            p.embedded = None;
             out.photos.insert(*id, Arc::new(p));
         }
     }
@@ -739,32 +741,19 @@ fn remap_rules(rs: &mut RuleSet, to: &Lookup<'_>, dropped: &mut ImportDropped) {
 }
 
 /// A saved layout with this library's photos in its cells. The document is the layout crate's JSON, opaque to the
-/// catalog but for `pages[].cells[]` with `"type":"photo"` and the photo's id as text in `photo`; a document that is
-/// not that JSON can't be mapped and is left out. A document with nothing to map is kept as it is, byte for byte.
+/// catalog but for `cells[]` with `"type":"photo"` and the photo's id as text in `photo`, in `pages[]` and, for a
+/// Custom Package's saved print, in `settings.layout.pages[]`; a document that is not that JSON can't be mapped and
+/// is left out. A document with nothing to map is kept as it is, byte for byte.
 fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Option<Creation> {
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&c.document) else {
         dropped.layouts += 1;
         return None;
     };
-    let mut changed = false;
-    if let Some(pages) = doc.get_mut("pages").and_then(serde_json::Value::as_array_mut) {
-        for cell in pages.iter_mut().filter_map(|p| p.get_mut("cells")).filter_map(serde_json::Value::as_array_mut).flatten() {
-            let Some(cell) = cell.as_object_mut().filter(|c| c.get("type").and_then(serde_json::Value::as_str) == Some("photo")) else { continue };
-            let Some(id) = cell.get("photo").and_then(serde_json::Value::as_str).and_then(|s| s.parse::<u64>().ok()) else { continue };
-            match (to.photo)(PhotoId(id)) {
-                Some(n) if n.0 == id => {}
-                Some(n) => {
-                    cell.insert("photo".into(), serde_json::Value::String(n.0.to_string()));
-                    changed = true;
-                }
-                None => {
-                    cell.remove("photo");
-                    dropped.layout_photos += 1;
-                    changed = true;
-                }
-            }
-        }
-    }
+    let (mut changed, in_pages) = remap_cells(doc.get_mut("pages"), to);
+    let (in_settings, lost_in_settings) = remap_cells(doc.pointer_mut("/settings/layout/pages"), to);
+    changed |= in_settings;
+    // (an earlier version's saved print holds the same cells twice: a photo is counted once)
+    dropped.layout_photos += in_pages.max(lost_in_settings);
     if !changed {
         return Some(c);
     }
@@ -775,6 +764,29 @@ fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> 
             None
         }
     }
+}
+
+/// Maps the photo cells of `pages`: whether any changed, and how many lost their photo.
+fn remap_cells(pages: Option<&mut serde_json::Value>, to: &Lookup<'_>) -> (bool, usize) {
+    let (mut changed, mut lost) = (false, 0);
+    let Some(pages) = pages.and_then(serde_json::Value::as_array_mut) else { return (false, 0) };
+    for cell in pages.iter_mut().filter_map(|p| p.get_mut("cells")).filter_map(serde_json::Value::as_array_mut).flatten() {
+        let Some(cell) = cell.as_object_mut().filter(|c| c.get("type").and_then(serde_json::Value::as_str) == Some("photo")) else { continue };
+        let Some(id) = cell.get("photo").and_then(serde_json::Value::as_str).and_then(|s| s.parse::<u64>().ok()) else { continue };
+        match (to.photo)(PhotoId(id)) {
+            Some(n) if n.0 == id => {}
+            Some(n) => {
+                cell.insert("photo".into(), serde_json::Value::String(n.0.to_string()));
+                changed = true;
+            }
+            None => {
+                cell.remove("photo");
+                lost += 1;
+                changed = true;
+            }
+        }
+    }
+    (changed, lost)
 }
 
 impl ImportPlan {
@@ -835,6 +847,8 @@ impl ImportPlan {
                     f.photo = f.photo.and_then(|ph| map.get(&ph).copied());
                 }
             }
+            // the other catalog's embedded-metadata baseline is not this library's
+            q.embedded = None;
             ops.push(Op::AddPhoto { photo: Box::new(q) });
             for r in other.remote_of(p.id) {
                 if cat.photo_of_remote(&r.service, &r.account_id, &r.remote_id).is_none() {
