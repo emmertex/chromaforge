@@ -75,7 +75,7 @@ Ranked by user impact then effort. Agents pick the first unassigned gap; update 
 - **2026-11-22:** Pure-Rust fuzz targets + `cargo xtask fuzz` + nightly 30-min runs ([testing-sil.md](testing-sil.md#fuzz-targets-below-sil)).
 - **2026-10-29 / 10-20:** Import dialog folder/subfolder selection & hierarchical album picker (`LR-IMP-ADD-DIALOG`, #2362).
 - **2026-10-22:** Foreign XMP namespace preservation (`lc:`/`xmp:` prefix collisions); PSD/PSB EXIF 1058 / XMP 1060 (#2519).
-- **2026-10-05 – 10-13:** Compressed NEF (#86), RW2 (#215), pure-Rust faces (#174), CR3 CRX/C-RAW (#279, `a45c2b66`), compressed RAF (#282), AI RAW denoise (#384), `.lrcat` import (#218), SRW (#459), HEIC (#609), Nikon edge bars (#976/#914), lossy-after-split NEF (#633), ORF 12.8 bpp (#651), gain map/PQ AVIF/float TIFF (#646), activity stack (#345), JXL export (#247), contact-sheet PDF (#563), PatchMatch Remove, soft proofing, Map/Book/Slideshow/Web/Publish, plug-in SDK, IPP/CUPS, Immich album sync, Windows renderer fallback, ILCA-99M2/ILCE-7CR profiles, de/es/ru/uk UI. Older history: [ROADMAP.md](../ROADMAP.md#progress-log).
+- **2026-10-05 – 10-13:** Compressed NEF (#86), RW2 (#215), pure-Rust faces (#174), CR3 CRX/C-RAW (#279, `a45c2b66`), compressed RAF (#282), AI RAW denoise (#384), `.lrcat` import (#218), SRW (#459), HEIC (#609), Nikon edge bars (#976/#914), lossy-after-split NEF (#633), ORF 12.8 bpp (#651), gain map/PQ AVIF/float TIFF (#646), activity stack (#345), JXL export (#247), contact-sheet PDF (#563), PatchMatch Remove, soft proofing, Map/Book/Slideshow/Web/Publish, plug-in SDK, IPP/CUPS, Immich album sync, Windows renderer fallback, ILCA-99M2/ILCE-7CR profiles, de/es/ru/uk UI. Older history is in git.
 
 ## Changelog
 

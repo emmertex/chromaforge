@@ -25,6 +25,7 @@ mod process_versions;
 mod quarantine;
 mod ram_disk;
 mod rename;
+mod rules;
 mod run_alone;
 mod sdk;
 mod skip_gate;
@@ -123,6 +124,9 @@ commands:
   process-versions [--check]
                   the process versions in crates/develop/src/settings.rs are V1 to Vn in order, `Process::ALL` and
                   `LATEST` agree, and each has its row, in order, in docs/process-versions.md (in ci)
+  rules           the contributor rules that the committed files alone decide: forbid(unsafe_code), licence
+                  fields, actions pinned by commit, Markdown links, fonts, media and large files, the Rust
+                  version, corpus pins; exceptions and their reasons in ci/rules.toml (docs/ci.md)
   quarantine check|filter|test [--platform linux|macos|windows]
                   known-flaky tests (ci/quarantine.toml): validate, print the nextest filter, run the CI tests
   skips check|write [--report FILE] [--allow FILE]
@@ -201,6 +205,7 @@ fn main() -> ExitCode {
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("process-versions") => process_versions::run(&root(), &rest),
+        Some("rules") => rules::run(&root(), &rest),
         Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
