@@ -33,7 +33,7 @@
 mod sraw;
 
 use super::cr3;
-use super::{active_rows, black_from_columns, canon_aspect_crop, white_from_data};
+use super::{active_rows, black_from_columns, byte_words, canon_aspect_crop, maker_note, white_from_data};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result, ljpeg};
 use lcc_geom::Orientation;
 use lcc_tiff::image::chunk_bytes;
@@ -78,7 +78,7 @@ fn cfa_from_tag(v: Option<u64>) -> Option<Cfa> {
 /// one. Other types are returned value by value.
 fn words(v: &Value, order: ByteOrder) -> Vec<u64> {
     match v {
-        Value::Byte(b) | Value::Undefined(b) => b.as_chunks::<2>().0.iter().map(|c| u64::from(order.u16(*c))).collect(),
+        Value::Byte(b) | Value::Undefined(b) => byte_words(b, order).map(u64::from).collect(),
         _ => v.to_u64_vec(),
     }
 }
@@ -267,12 +267,6 @@ fn cr2_slices(raw: &Ifd) -> Result<Option<[u64; 3]>> {
         Some(&[n, w, last]) if w > 0 && last > 0 => Ok(Some([n, w, last])),
         _ => Err(RawError::Corrupt("bad CR2 slice layout (tag 0xc640)".into())),
     }
-}
-
-fn maker_note(bytes: &[u8], tiff: &Tiff) -> Option<MakerNote> {
-    let make = tiff.ifds.first()?.string(t::MAKE).unwrap_or_default();
-    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
-    makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)
 }
 
 /// The maker note's `ColorData` array as words.

@@ -1949,6 +1949,51 @@ pub(crate) fn for_rows<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut
     par_rows(data, w, f)
 }
 
+/// The box average of the reduced proxies: into `out` (`ow` blocks a row) the mean of each `f × f` block of the
+/// `w × h` plane that `sample` reads by index. The last row and column average what they have; a block without a
+/// sample is left as it is.
+pub(crate) fn box_means<const N: usize>(
+    out: &mut [[f32; N]],
+    ow: usize,
+    (w, h): (usize, usize),
+    f: usize,
+    sample: impl Fn(usize) -> Option<[f32; N]> + Sync + Send,
+) {
+    for_rows(out, ow, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut acc = [0f32; N];
+            let mut n = 0f32;
+            for sy in y * f..((y + 1) * f).min(h) {
+                for sx in x * f..((x + 1) * f).min(w) {
+                    if let Some(v) = sample(sy * w + sx) {
+                        for (a, v) in acc.iter_mut().zip(v) {
+                            *a += v;
+                        }
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                *o = acc.map(|a| a / n);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn box_means_average_what_a_cut_block_has() {
+    // 3 × 3, blocks of 2: the right column and bottom row are cut to one sample across
+    let src: Vec<[f32; 1]> = (0..9).map(|i| [i as f32]).collect();
+    let mut out = [[-1.0f32; 1]; 4];
+    box_means(&mut out, 2, (3, 3), 2, |i| src.get(i).copied());
+    assert_eq!(out, [[2.0], [3.5], [6.5], [8.0]]);
+    // samples that are missing are not counted, and a block with none keeps its value
+    let mut out = [[-1.0f32; 1]; 4];
+    box_means(&mut out, 2, (3, 3), 2, |i| src.get(i).copied().filter(|_| i != 0 && i != 8));
+    assert_eq!(out, [[(1.0 + 3.0 + 4.0) / 3.0], [3.5], [6.5], [-1.0]]);
+}
+
 /// `plan` must keep the output box the caller (export) already decided instead of
 /// re-fitting it: `Frame::fit` passes a box through unchanged only when it matches
 /// the *decoded* frame's aspect within rounding slack, so a reduced source whose aspect

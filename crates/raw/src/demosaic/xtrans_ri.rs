@@ -12,7 +12,8 @@
 //! 3. **Green** at red and blue sites: a 7 × 7 linear filter over the mosaic, one per pattern position and class
 //!    ([`super::xtrans_taps`]). The filters are least-squares (LMMSE) fits on ground truth made from real X-Trans
 //!    raws (raw.pixls.us, CC0) by binning each 3 × 3 block of the pattern into one full-colour pixel; they are
-//!    constrained to reproduce flat colour exactly. `xtrans_bench` (`XB_WRITE`) regenerates them.
+//!    constrained to reproduce flat colour exactly. `xtrans_bench` (`XB_WRITE`) regenerates them, using this module's
+//!    classes, filter positions and tensor window (`super::xtrans_fit`).
 //! 4. **Red and blue** by residual interpolation (Kiku, Monno, Tanaka & Okutomi, 2013): a local linear model
 //!    `C ≈ a G + b` fitted to the colour's samples in the 7 × 7 window (a guided filter, its slope pulled toward 1
 //!    by `λ` and kept non-negative), averaged over the window; the residual `C − (a G + b)` at the samples is
@@ -23,7 +24,7 @@
 
 use super::Mosaic;
 use super::xtrans_taps::{COHERENCE, STRENGTH, TAPS};
-use crate::{Cfa, Rgb32f};
+use crate::{Cfa, Normalized, Rgb32f};
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -38,13 +39,14 @@ const EPS: f32 = 1e-3;
 const RESIDUAL: usize = 3;
 /// Ridge of the residual-interpolation slope (toward 1).
 const LAMBDA: f32 = 1e-5;
-pub(super) const CLASSES: usize = 72;
+pub const CLASSES: usize = 72;
 /// Taps of a green filter (7 × 7).
 pub(super) const TAPS_PER_FILTER: usize = 49;
 /// Red/blue positions of the pattern up to its (3, 3) shift, which maps the pattern onto itself.
-pub(super) const POSITIONS: usize = 8;
+pub const POSITIONS: usize = 8;
 /// The four interpolation directions.
 const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
+const _: () = assert!(TAPS.len() == POSITIONS * CLASSES * TAPS_PER_FILTER);
 
 /// The canonical X-Trans phase of every 6 × 6 position (colour, and the filter slot of red/blue positions).
 pub(super) struct Pattern {
@@ -77,6 +79,19 @@ impl Pattern {
     pub(super) fn position(&self, ph: usize) -> Option<usize> {
         self.slot.get(ph).filter(|&&s| s != u8::MAX).map(|&s| s as usize)
     }
+}
+
+/// Per canonical phase `(y % 6) * 6 + x % 6`: the red/blue filter position, `None` for green.
+pub fn positions() -> [Option<u8>; 36] {
+    Pattern::canonical().slot.map(|s| (s != u8::MAX).then_some(s))
+}
+
+/// The structure tensor's window along one axis (5 taps, σ = 1.2, not normalised).
+pub fn gaussian_window() -> [f32; 5] {
+    std::array::from_fn(|k| {
+        let d = k as f32 - 2.0;
+        (-d * d / (2.0 * 1.44)).exp()
+    })
 }
 
 /// The offset `(ox, oy)` with `cfa(x, y) == canonical(x + ox, y + oy)`, if `cfa` is the X-Trans pattern.
@@ -168,7 +183,7 @@ impl Tables {
 /// `None` when the pattern isn't X-Trans (in any phase) or the image is smaller than 24 × 24: callers fall back.
 pub(crate) fn demosaic(m: &Mosaic, gains: Option<[f32; 3]>) -> Option<Rgb32f> {
     let (w, h) = (m.w, m.h);
-    if w < 24 || h < 24 || m.data.len() < w.checked_mul(h)? || TAPS.len() != POSITIONS * CLASSES * TAPS_PER_FILTER {
+    if w < 24 || h < 24 || m.data.len() < w.checked_mul(h)? {
         return None;
     }
     let (ox, oy) = alignment(m.cfa)?;
@@ -195,6 +210,34 @@ pub(crate) fn demosaic(m: &Mosaic, gains: Option<[f32; 3]>) -> Option<Rgb32f> {
             }
         }
     });
+    Some(out)
+}
+
+/// The first-pass green of a mosaic as [`demosaic`] computes it (unit gains; green samples as they are), so the trainer's
+/// own first pass can be checked against it. `None` where [`demosaic`] would be.
+pub fn first_pass_green(n: &Normalized) -> Option<Vec<f32>> {
+    let (w, h) = (n.width, n.height);
+    let cfa = n.cfa.as_ref()?;
+    if w < 24 || h < 24 || n.data.len() < w.checked_mul(h)? {
+        return None;
+    }
+    let offset = alignment(cfa)?;
+    let m = Mosaic { w, h, data: &n.data, cfa };
+    let (t, mut s) = (Tables::new(&Pattern::canonical()), Scratch::new());
+    let mut out = vec![0f32; w * h];
+    for y0 in (0..h).step_by(TILE) {
+        for x0 in (0..w).step_by(TILE) {
+            tile(&m, &t, [1.0; 3], offset, x0, y0, &mut s);
+            let cols = TILE.min(w - x0);
+            for ty in 0..TILE.min(h - y0) {
+                let from = (ty + HALO) * SIDE + HALO;
+                let to = (y0 + ty) * w + x0;
+                if let (Some(dst), Some(src)) = (out.get_mut(to..to + cols), s.gd.get(from..from + cols)) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
     Some(out)
 }
 
@@ -330,10 +373,7 @@ fn tile(m: &Mosaic, t: &Tables, gains: [f32; 3], (ox, oy): (usize, usize), x0: u
 
     // 3. structure tensor of the first-pass green (gradients on [4, SIDE − 4), Gaussian-smoothed on [6, SIDE − 6))
     // → class of every red/blue pixel
-    let gauss: [f32; 5] = std::array::from_fn(|k| {
-        let d = k as f32 - 2.0;
-        (-d * d / (2.0 * 1.44)).exp()
-    });
+    let gauss = gaussian_window();
     let norm = 1.0 / (gauss.iter().sum::<f32>() * gauss.iter().sum::<f32>());
     let (gxx, gyy, gxy) = (&mut *w0, &mut *w1, &mut *w2);
     for by in 4..SIDE - 4 {
@@ -461,10 +501,29 @@ fn tile(m: &Mosaic, t: &Tables, gains: [f32; 3], (ox, oy): (usize, usize), x0: u
     }
 }
 
-/// The class (`0..CLASSES`) of a pixel from its smoothed structure tensor `[[a, c], [c, b]]` and local mean green:
-/// gradient angle (8 bins of π / 8: the octant of the doubled angle) × strength × coherence.
+/// Relative strength `√λ₁ / (mean + 0.02)` and coherence `(√λ₁ − √λ₂) / (√λ₁ + √λ₂)` of the structure tensor
+/// `[[a, c], [c, b]]`.
 #[inline]
-pub(super) fn classify(a: f32, b: f32, c: f32, mean: f32) -> usize {
+pub fn strength_coherence(a: f32, b: f32, c: f32, mean: f32) -> (f32, f32) {
+    let half = 0.5 * (a - b);
+    let root = (half * half + c * c).sqrt();
+    let l1 = 0.5 * (a + b) + root;
+    let l2 = (0.5 * (a + b) - root).max(0.0);
+    let (s1, s2) = (l1.max(0.0).sqrt(), l2.sqrt());
+    (s1 / (mean.max(0.0) + 0.02), (s1 - s2) / (s1 + s2 + 1e-9))
+}
+
+/// The class of a pixel with the shipped thresholds.
+#[inline]
+fn classify(a: f32, b: f32, c: f32, mean: f32) -> usize {
+    classify_with(a, b, c, mean, STRENGTH, COHERENCE)
+}
+
+/// The class (`0..CLASSES`) of a pixel from its smoothed structure tensor `[[a, c], [c, b]]` and local mean green:
+/// gradient angle (8 bins of π / 8: the octant of the doubled angle) × strength (split at `s`) × coherence (split at
+/// `k`).
+#[inline]
+pub fn classify_with(a: f32, b: f32, c: f32, mean: f32, s: [f32; 2], k: [f32; 2]) -> usize {
     let (u, v) = (a - b, 2.0 * c);
     let octant = if v >= 0.0 {
         if u >= 0.0 {
@@ -481,15 +540,9 @@ pub(super) fn classify(a: f32, b: f32, c: f32, mean: f32) -> usize {
     } else {
         7
     };
-    let half = 0.5 * u;
-    let root = (half * half + c * c).sqrt();
-    let l1 = 0.5 * (a + b) + root;
-    let l2 = (0.5 * (a + b) - root).max(0.0);
-    let (s1, s2) = (l1.max(0.0).sqrt(), l2.sqrt());
-    let strength = s1 / (mean.max(0.0) + 0.02);
-    let coherence = (s1 - s2) / (s1 + s2 + 1e-9);
-    let sb = usize::from(strength >= STRENGTH[0]) + usize::from(strength >= STRENGTH[1]);
-    let kb = usize::from(coherence >= COHERENCE[0]) + usize::from(coherence >= COHERENCE[1]);
+    let (strength, coherence) = strength_coherence(a, b, c, mean);
+    let sb = usize::from(strength >= s[0]) + usize::from(strength >= s[1]);
+    let kb = usize::from(coherence >= k[0]) + usize::from(coherence >= k[1]);
     (octant * 3 + sb) * 3 + kb
 }
 
