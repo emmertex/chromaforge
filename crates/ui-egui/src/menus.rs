@@ -3298,7 +3298,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if app.tasks.is_running(LABEL) {
                 return Some(Err("Find Missing Photos is already searching".into()));
             }
-            let mut candidates = lcc_engine::cmd::missing::find_candidates(&app.session.catalog);
+            let mut candidates = lcc_engine::cmd::missing::sought(&app.session);
             if let Some(within) = within {
                 candidates.retain(|candidate| lcc_catalog::query::folder_within(&candidate.path, &within));
             }

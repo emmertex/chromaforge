@@ -161,17 +161,99 @@ pub(crate) fn deliver(b: &mut Session, w: &super::Want, bytes: &[u8]) {
 /// has a hub (no service runs: nothing is sent), so asking for a preview works as in the app. Returns the
 /// catalogue's session (its library in `dir`) and its photos (key, id), sorted by key.
 pub fn thumbnail_only(dir: &std::path::Path, n: usize, size: [usize; 2]) -> (Session, Vec<(String, lcc_catalog::PhotoId)>) {
+    let (mut b, photos) = awaiting_thumbnails(dir, n, size);
+    deliver_thumbnails(&mut b, &proxy_bytes(64, 40, true));
+    (b, photos)
+}
+
+/// [`thumbnail_only`] before the first thumbnail has come: the photos are listed, and no file of theirs is here.
+pub fn awaiting_thumbnails(dir: &std::path::Path, n: usize, size: [usize; 2]) -> (Session, Vec<(String, lcc_catalog::PhotoId)>) {
     let (a, _ap, mut b, _bp, _ia, _key, _ib) = shared_n_sized(dir, "thumbnails", n, size);
     let a_id = a.device_sync.lib.as_ref().expect("a's replica").replica.device.clone();
-    for w in wants_of(&mut b, &a_id) {
-        deliver(&mut b, &w, &proxy_bytes(64, 40, true));
-    }
     b.device_sync.hub = Some(std::sync::Arc::new(hub(None)));
-    let lib = b.device_sync.lib.as_mut().expect("b's replica");
-    lib.online.push(a_id);
+    b.device_sync.lib.as_mut().expect("b's replica").online.push(a_id);
+    let photos = photos_of(&b);
+    (b, photos)
+}
+
+/// The thumbnails [`awaiting_thumbnails`] waits for arrive, each as the file `bytes`.
+pub fn deliver_thumbnails(b: &mut Session, bytes: &[u8]) {
+    let a_id = b.device_sync.lib.as_ref().and_then(|l| l.online.first().cloned()).expect("the device with the originals");
+    for w in wants_of(b, &a_id) {
+        deliver(b, &w, bytes);
+    }
+}
+
+/// A smart thumbnail as the device with the originals sends it.
+pub fn thumbnail_file() -> Vec<u8> {
+    proxy_bytes(64, 40, true)
+}
+
+/// The original of photo `key` arrives at [`thumbnail_only`]'s catalogue.
+pub fn deliver_original(b: &mut Session, key: &str, id: lcc_catalog::PhotoId) {
+    let dest = original_path(b, id);
+    deliver(b, &super::Want { key: key.to_string(), depth: lcc_sync::pill::Depth::Full, dest }, b"the original");
+}
+
+/// Photo `id` is an Immich link-only photo whose original is then fetched into `file`, as `immich.fetchOriginal` does.
+pub fn fetch_immich_original(s: &mut Session, id: lcc_catalog::PhotoId, file: &std::path::Path) {
+    let p = s.catalog.photo(id).expect("the photo").clone();
+    s.apply_system(lcc_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: Some(crate::remote::LINK_ONLY.to_string()),
+        preview_checked: String::new(),
+    })
+    .expect("link-only");
+    std::fs::write(file, b"the original").expect("the fetched file");
+    crate::cmd::immich::adopt_original(s, id, "account", file).expect("adopted");
+}
+
+/// The device stops taking the collections of photo `key`.
+pub fn take_nothing(s: &mut Session, key: &str) {
+    let lib = s.device_sync.lib.as_ref().expect("a replica");
+    let ids: Vec<String> = lib.replica.collections_of(key).map(|c| c.id.clone()).collect();
+    for id in ids {
+        s.execute("sync.take", &serde_json::json!({"collection": id, "take": "none"})).expect("sync.take");
+    }
+}
+
+/// The device with the originals answers that it lacks photo `key`.
+pub fn answer_not_here(s: &mut Session, key: &str) {
+    let peer = s.device_sync.lib.as_ref().and_then(|l| l.online.first().cloned()).expect("the device with the originals");
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(s, &h, super::Job::Missing { peer, key: key.to_string() });
+}
+
+/// Photo `id`'s original file is deleted behind the app's back.
+pub fn lose_original(s: &mut Session, id: lcc_catalog::PhotoId) {
+    let path = original_path(s, id);
+    std::fs::remove_file(&path).expect("the original was there");
+    s.media.availability.removed(&path.to_string_lossy());
+}
+
+fn original_path(s: &Session, id: lcc_catalog::PhotoId) -> std::path::PathBuf {
+    match s.catalog.photo(id).map(|p| &p.source) {
+        Some(lcc_catalog::Source::File { path }) => path.into(),
+        other => panic!("photo {} has no file: {other:?}", id.0),
+    }
+}
+
+/// The device of [`thumbnail_only`] that imported the photos and holds their originals, in the same group.
+pub fn holding_originals(dir: &std::path::Path, n: usize, size: [usize; 2]) -> (Session, Vec<(String, lcc_catalog::PhotoId)>) {
+    let (a, ..) = shared_n_sized(dir, "thumbnails", n, size);
+    let photos = photos_of(&a);
+    (a, photos)
+}
+
+fn photos_of(s: &Session) -> Vec<(String, lcc_catalog::PhotoId)> {
+    let lib = s.device_sync.lib.as_ref().expect("a replica");
     let mut photos: Vec<(String, lcc_catalog::PhotoId)> = lib.keys.iter().map(|(k, id)| (k.clone(), *id)).collect();
     photos.sort();
-    (b, photos)
+    photos
 }
 
 /// The photos waiting for their preview because they were opened, latest first (`Lib::opened`).

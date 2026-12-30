@@ -568,6 +568,59 @@ impl Session {
         lib.replica.photos.get(key).map(|e| e.have)
     }
 
+    /// Whether photo `id` is one device sync listed here whose original this device was never sent: a photo of the
+    /// group this device is in, held at less than [`Depth::Full`], whose file is still where sync lists photos
+    /// (`<library>/Synced/`). Its file not being there is no file gone missing: it is not marked, counted or searched
+    /// for. A photo whose file was put somewhere else (located, restored, an Immich original fetched) has one to lose.
+    /// Cheap (map lookups): every grid cell asks.
+    pub fn original_elsewhere(&self, id: PhotoId) -> bool {
+        self.listed_without_original(id).is_some()
+    }
+
+    /// Whether nothing of photo `id` ([`Session::original_elsewhere`]) has come yet and something still will: this
+    /// device takes at least its thumbnail, and another device of the group that shares it hasn't said it lacks it.
+    /// Its cell with no picture is then still loading, not unreadable.
+    pub fn sync_picture_coming(&self, id: PhotoId) -> bool {
+        let Some((lib, key, Depth::None)) = self.listed_without_original(id) else { return false };
+        let replica = &lib.replica;
+        let Some(group) = &replica.group else { return false };
+        lib.depth_wanted(key) >= Depth::Thumb
+            && replica.collections_of(key).filter(|c| !c.is_immich() && !c.gone()).any(|c| {
+                group.members().any(|(peer, _)| {
+                    *peer != replica.device && c.take_of(peer) != Take::None && !lib.missing.contains_key(&(peer.clone(), key.clone()))
+                })
+            })
+    }
+
+    /// Whether photo `id`'s original should be here and was found not to be: what "File not found" marks say.
+    /// (The availability's cached answer, checked off the UI thread.)
+    pub fn original_offline(&self, id: PhotoId) -> bool {
+        !self.original_elsewhere(id)
+            && matches!(self.catalog.photo(id).map(|p| &p.source), Some(lcc_catalog::Source::File { path }) if self.media.availability.is_offline(path))
+    }
+
+    /// The replica, key and depth held of a photo that is [`Session::original_elsewhere`].
+    fn listed_without_original(&self, id: PhotoId) -> Option<(&Lib, &String, Depth)> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let replica = &lib.replica;
+        replica.group.as_ref().filter(|g| g.has(&replica.device))?;
+        let photo = self.catalog.photo(id)?;
+        let lcc_catalog::Source::File { path } = &photo.source else { return None };
+        // (where `catalog::synced_path` lists a photo)
+        if !std::path::Path::new(path).strip_prefix(&lib.dir).is_ok_and(|p| p.starts_with("Synced")) {
+            return None;
+        }
+        // (a virtual copy has its original's key)
+        let key = lib.ids.get(&photo.copy_of.unwrap_or(id))?;
+        let have = replica.photos.get(key)?.have;
+        (have < Depth::Full).then_some((lib, key, have))
+    }
+
+    /// Whether this catalogue syncs with a group: only then can a photo's original be elsewhere.
+    pub fn sync_in_group(&self) -> bool {
+        self.device_sync.lib.as_ref().is_some_and(|l| l.replica.group.as_ref().is_some_and(|g| g.has(&l.replica.device)))
+    }
+
     /// Whether photo `id` holds only a thumbnail from another device ([`Session::sync_holds`]).
     pub fn sync_thumbnail_only(&self, id: PhotoId) -> bool {
         self.sync_holds(id) == Some(Depth::Thumb)

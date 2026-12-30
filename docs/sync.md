@@ -105,6 +105,12 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   asked for before it is built goes to the front of the queue and is answered "later"; one whose original
   can't be read is answered "not here" and tried again after 10 minutes.
 
+A photo of the group held at less than `full` whose file is still under `Synced/` has its original on another
+device (`Session::original_elsewhere`): its missing file is not marked, counted or searched for. While its
+thumbnail can still come (`sync_picture_coming`) its cell is loading, not unreadable.
+The rule needs the sync state loaded (the app loads it; a plain command-line `library.missing` still lists such
+photos), and after leaving the group they count as missing again.
+
 ## Opening a thumbnail-only photo
 
 - The loupe and Develop call `Session::sync_view(id, zoomed, after, now)` for the photo on screen every frame (map

@@ -1905,7 +1905,7 @@ fn cell_classic(
         p.rect_filled(ph, 0.0, t.skeleton);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, &t, ph, state);
-        if app.renderer.thumb_failure(id).is_some() {
+        if app.thumb_failed(id) {
             // unreadable / missing file
             p.text(ph.center(), Align2::CENTER_CENTER, "!", t.semibold(18.0), t.text);
         } else {
@@ -2643,7 +2643,7 @@ fn menu_for(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
     }
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
-    let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
+    let missing = app.session.original_offline(id);
     if missing
         && row(app, ui, "Auto Locate This Photo", "photo.autoLocate", true).clicked()
         && let Err(e) = app.run("photo.autoLocate", json!({"id": id.0}))

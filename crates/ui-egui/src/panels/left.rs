@@ -584,7 +584,7 @@ fn missing_count(app: &mut LccApp, ui: &mut egui::Ui) -> usize {
     let fresh = now - job.at < 5.0 && job.rev == rev;
     if !fresh && !job.running.load(Relaxed) {
         // the same scope as the Missing Photos view: library photos only, never Local browse records
-        let paths = lcc_engine::cmd::missing::candidates(&app.session.catalog);
+        let paths = lcc_engine::cmd::missing::counted_files(&app.session);
         let pending = (job.rev != rev).then(|| fs_running_counter(ui.ctx()));
         if let Some(p) = &pending {
             p.fetch_add(1, AcqRel);
