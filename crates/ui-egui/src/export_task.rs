@@ -267,7 +267,12 @@ fn detail_to_show(current: &str) -> Option<&str> {
 }
 
 pub fn apple_photos_note(outcome: &Value) -> String {
-    if let Some(e) = outcome.get("error").and_then(Value::as_str) {
+    let error = outcome.get("error").and_then(Value::as_str);
+    // an error with `imported`: a later batch failed after Photos had added earlier ones, so it
+    // leads with what was added, the error in brackets as a warning is
+    if let Some(e) = error
+        && outcome.get("imported").is_none()
+    {
         return crate::i18n::tr_format!("not added to Apple Photos: {e}", e = e);
     }
     if let Some(why) = outcome.get("skipped").and_then(Value::as_str) {
@@ -281,7 +286,7 @@ pub fn apple_photos_note(outcome: &Value) -> String {
         Some(album) => crate::i18n::tr_format!("{n} added to Apple Photos album “{album}”", n = n, album = album),
         None => crate::i18n::tr_format!("{n} added to Apple Photos", n = n),
     };
-    if let Some(w) = outcome.get("warning").and_then(Value::as_str) {
+    if let Some(w) = error.or_else(|| outcome.get("warning").and_then(Value::as_str)) {
         m += &format!(" ({w})");
     }
     m
@@ -683,6 +688,9 @@ mod tests {
             &json!({"error": "The app isn't allowed to control Photos. Allow it in System Settings › Privacy & Security › Automation"}),
         );
         assert!(denied.starts_with("not added to Apple Photos: ") && denied.contains("Automation"), "{denied}");
+        // a later batch failed: what was added is not headed "not added"
+        let partly = apple_photos_note(&json!({"error": "Photos stopped", "imported": 200, "ids": [], "filesSent": 200, "album": "Trip"}));
+        assert_eq!(partly, "200 added to Apple Photos album “Trip” (Photos stopped)");
         assert_eq!(apple_photos_note(&json!({"skipped": "the export was cancelled", "cancelled": true})), "not added to Apple Photos (cancelled)");
         assert_eq!(apple_photos_note(&json!({"skipped": "the export wrote no files"})), "not added to Apple Photos: the export wrote no files");
 

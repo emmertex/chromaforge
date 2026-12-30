@@ -1722,6 +1722,22 @@ fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
     app.toast(ctx, v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string));
 }
 
+/// What the install dialog makes of who signed the file (`plugin.inspectFile`'s `matchesPin`,
+/// `pinned` and `signature`): whether it warns of another signer, and what a click on Install says
+/// yes to (`acceptSigner`, `acceptUnsigned`, or nothing: signed as the installed version is).
+fn signer_yes(matches_pin: &Value, pinned: &Value, signature: &str) -> (bool, Option<&'static str>) {
+    if matches_pin != false {
+        return (false, None);
+    }
+    if signature != "valid" {
+        return (true, Some("acceptUnsigned"));
+    }
+    // a signed file over an unsigned plug-in: the click is the yes to the signer the dialog names,
+    // with no warning (a command has to say it; the user's own pick was never asked)
+    let was_unsigned = pinned.field("signer").is_null() && pinned.field("readable") != false;
+    (!was_unsigned, Some("acceptSigner"))
+}
+
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
 fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     let Some(pending) = s.pending.take() else { return };
@@ -1744,7 +1760,7 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
     let blocked = !missing.is_empty() || version_error.is_some() || conflict.is_some() || invalid.is_some();
     let downgrade = pending.info.field("downgrade").as_bool() == Some(true);
     // another signer than the pinned one, or none: installing is the user's yes to it
-    let signer_changed = pending.info.field("matchesPin") == false;
+    let (signer_changed, yes) = signer_yes(pending.info.field("matchesPin"), &pinned, &signature);
     let window_id = key().with("approve");
     let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(tr("Install Plug-in"))
@@ -1843,7 +1859,12 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
                     match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginInstallCancel", true), (label, "button:pluginInstall", !blocked)]) {
                         Some(0) => keep = false,
                         Some(_) => {
-                            actions.push(("plugins.userInstall", json!({"path": pending.path, "allowDowngrade": downgrade})));
+                            let mut install = json!({"path": pending.path, "allowDowngrade": downgrade});
+                            // (a changed signer is not said yes to by this footer's plain Install)
+                            if !signer_changed && yes == Some("acceptSigner") {
+                                *install.field_mut("acceptSigner") = json!(signer_key);
+                            }
+                            actions.push(("plugins.userInstall", install));
                             keep = false;
                         }
                         None => {}
@@ -1862,10 +1883,10 @@ fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &
                     if !blocked && Button::new(label).kind(Kind::Primary).widget("button:pluginInstall").show(ui).clicked() {
                         let mut install = json!({"path": pending.path, "allowDowngrade": downgrade});
                         // the click is the user's yes to the signer the dialog named
-                        if signer_changed && signature == "valid" {
-                            *install.field_mut("acceptSigner") = json!(signer_key);
-                        } else if signer_changed {
-                            *install.field_mut("acceptUnsigned") = json!(true);
+                        match yes {
+                            Some("acceptSigner") => *install.field_mut("acceptSigner") = json!(signer_key),
+                            Some(_) => *install.field_mut("acceptUnsigned") = json!(true),
+                            None => {}
                         }
                         actions.push(("plugins.userInstall", install));
                         keep = false;
@@ -3383,6 +3404,24 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed file over an unsigned plug-in is not a match for a command: the dialog's Install
+    /// says yes to its signer (without the changed-signer warning), so a click through the control
+    /// channel installs it too.
+    #[test]
+    fn the_install_click_says_yes_to_the_signer_it_names() {
+        let (no, yes) = (json!(false), json!(true));
+        let unsigned = json!({"signer": null, "readable": true});
+        let keyed = json!({"signer": "ab12", "readable": true});
+        let unreadable = json!({"signer": null, "readable": false});
+        assert_eq!(signer_yes(&no, &unsigned, "valid"), (false, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &keyed, "valid"), (true, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &unreadable, "valid"), (true, Some("acceptSigner")));
+        assert_eq!(signer_yes(&no, &keyed, "none"), (true, Some("acceptUnsigned")));
+        assert_eq!(signer_yes(&no, &unreadable, "none"), (true, Some("acceptUnsigned")));
+        assert_eq!(signer_yes(&yes, &keyed, "valid"), (false, None));
+        assert_eq!(signer_yes(&Value::Null, &Value::Null, "valid"), (false, None), "not installed");
+    }
 
     /// A plug-in that wasn't given everything is said, after an export and after a command, with whatever else
     /// there was to say.
