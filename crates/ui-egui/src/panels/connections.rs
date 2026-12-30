@@ -1,5 +1,7 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -175,11 +177,10 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
     let (mut go, mut open) =
         (false, !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("immich-resave")));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
-        .id(egui::Id::new("immich-resave"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("immich-resave"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Edited Version Saved Again"), Some("immich-resave:close")) {
                 open = false;
@@ -1356,7 +1357,7 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
     let cov = v.field("coverage").as_array().cloned().unwrap_or_default();
     let covered = cov.iter().filter(|c| c["library"].is_string()).count();
     ui.label(RichText::new(trf!("{} of {} catalog folders are inside an external library", covered, cov.len())).color(t.text_label));
-    egui::ScrollArea::vertical().id_salt(("immich-coverage", id)).max_height(120.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(("immich-coverage", id)).max_height(120.0).show_following(ui, |ui| {
         for c in &cov {
             let (mark, color) = if c["library"].is_string() { ("✓", t.text) } else { ("–", t.text_dim) };
             let lib = c["libraryName"].as_str().map(|n| format!("  → {n}")).unwrap_or_default();
@@ -1650,9 +1651,12 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let grid_h = (ui.available_height() - 110.0).max(240.0);
     let in_groups = matches!(app.immich.source.as_str(), "albums" | "people") && app.immich.target.is_none();
-    egui::ScrollArea::vertical().id_salt("immich-import-grid").max_height(grid_h).min_scrolled_height(grid_h).auto_shrink([false, false]).show(
-        ui,
-        |ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("immich-import-grid")
+        .max_height(grid_h)
+        .min_scrolled_height(grid_h)
+        .auto_shrink([false, false])
+        .show_following(ui, |ui| {
             if in_groups {
                 let kind = if app.immich.source == "albums" { "album" } else { "person" };
                 for (i, g) in app.immich.groups.clone().iter().enumerate() {
@@ -1685,8 +1689,7 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
                 app.immich.page = app.immich.next_page.unwrap_or(app.immich.page + 1);
                 list(app);
             }
-        },
-    );
+        });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(crate::i18n::tr("Transfer")).color(t.text_label));
@@ -1809,7 +1812,7 @@ fn preview_list(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, pv: &Valu
     let fields = |v: &Value| -> String {
         v.as_object().into_iter().flatten().map(|(f, _)| crate::i18n::tr(label_of(SYNC_FIELDS, f))).collect::<Vec<_>>().join(", ")
     };
-    egui::ScrollArea::vertical().id_salt(("immich-preview", i)).max_height(140.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(("immich-preview", i)).max_height(140.0).show_following(ui, |ui| {
         for c in &changes {
             let name =
                 c["photo"].as_u64().and_then(|p| app.session.catalog.photo(lcc_catalog::PhotoId(p))).map(|p| p.file_name.clone()).unwrap_or_default();
@@ -1954,7 +1957,7 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
     let conflicts = cf.field("conflicts").as_array().cloned().unwrap_or_default();
     if !conflicts.is_empty() {
         ui.label(RichText::new(trf!("Sync conflicts ({})", conflicts.len())).font(t.semibold(12.0)).color(t.caution));
-        egui::ScrollArea::vertical().id_salt(("immich-conflicts", i)).max_height(160.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("immich-conflicts", i)).max_height(160.0).show_following(ui, |ui| {
             for (n, c) in conflicts.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;

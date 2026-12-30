@@ -76,7 +76,7 @@ pub(crate) fn sound_library(s: &Scratch) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.flush().unwrap();
 }
 
@@ -153,7 +153,7 @@ fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
         assert_eq!(tables(s.path()), before, "opening wrote none of it");
         let op = Op::SetRating { id: ids[3], rating: 5 };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
         j.snapshot(&c).unwrap();
     }
     let after = tables(s.path());
@@ -175,7 +175,7 @@ fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
     let (mut j, mut c, _) = open(s.path());
     let new = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album::new(new, "New") }).unwrap();
-    j.append(&[Op::AddAlbum { album: Album::new(new, "New") }]).unwrap();
+    j.append(&c, &[Op::AddAlbum { album: Album::new(new, "New") }]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     assert!(lifted(&tables(s.path())) > new.0, "now past the id in use");

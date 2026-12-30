@@ -190,7 +190,8 @@ impl<'a> Draw<'a> {
 
     /// A raised key: a button, a tool, or one part of a joined row. `quiet` text waits in the second ink.
     /// `parts` is the key's whole outline and the room its content has (they differ in a joined row).
-    pub fn key_in(&self, faces: &Faces, [rect, content]: [Rect; 2], radius: CornerRadius, what: Mark<'_>, state: State, quiet: bool) {
+    /// Returns whether its text was cut short.
+    pub fn key_in(&self, faces: &Faces, [rect, content]: [Rect; 2], radius: CornerRadius, what: Mark<'_>, state: State, quiet: bool) -> bool {
         let g = &self.s.grid;
         self.face(rect, radius, faces.at(state));
         // the default key stands on the accent: its words are the accent's ink in every theme
@@ -207,7 +208,7 @@ impl<'a> Draw<'a> {
                 // a square key holds one letter
                 let pad = if content.width() <= g.control_h { g.step } else { g.pad };
                 let room = content.shrink2(vec2(pad, 0.0));
-                self.text(room, Align::Center, content.center().y, Text { color, ..self.body() }, text);
+                return self.text(room, Align::Center, content.center().y, Text { color, ..self.body() }, text).elided;
             }
             Mark::Icon(icon, _) => {
                 let size = if content.height() > g.control_h { g.tool_icon } else { g.icon };
@@ -219,7 +220,7 @@ impl<'a> Draw<'a> {
                 self.icon(at, g.icon, icon, if state == State::Normal { self.s.icon } else { color });
                 let room =
                     Rect::from_min_max(pos2(content.left() + g.pad + g.icon + g.step + 2.0 * g.line, content.top()), content.max - vec2(g.step, 0.0));
-                self.text(room, Align::Min, content.center().y, Text { color, ..self.body() }, text);
+                return self.text(room, Align::Min, content.center().y, Text { color, ..self.body() }, text).elided;
             }
             Mark::Chip(color, _) => {
                 let side = g.tick - 2.0 * g.line;
@@ -228,16 +229,18 @@ impl<'a> Draw<'a> {
                 self.p.add(paint::plate(self.p, chip, CornerRadius::same(2), color, color));
             }
         }
+        false
     }
 
-    /// A raised key.
-    pub fn key(&self, rect: Rect, what: Mark<'_>, state: State) {
-        self.key_in(&self.s.key, [rect, rect], self.round(), what, state, false);
+    /// A raised key. Returns whether its text was cut short.
+    pub fn key(&self, rect: Rect, what: Mark<'_>, state: State) -> bool {
+        self.key_in(&self.s.key, [rect, rect], self.round(), what, state, false)
     }
 
-    /// The default key of a window or a card: the one Enter presses (blue).
-    pub fn go(&self, rect: Rect, text: &str, state: State) {
-        self.key_in(&self.s.go, [rect, rect], self.round(), Mark::Text(text), state, false);
+    /// The default key of a window or a card: the one Enter presses (blue). Returns whether its
+    /// text was cut short.
+    pub fn go(&self, rect: Rect, text: &str, state: State) -> bool {
+        self.key_in(&self.s.go, [rect, rect], self.round(), Mark::Text(text), state, false)
     }
 
     /// The cells of joined keys: `rows` holds the number of keys in each row; each row fills the whole width
@@ -265,9 +268,9 @@ impl<'a> Draw<'a> {
         cells
     }
 
-    /// One key of a joined row.
-    pub fn joint(&self, j: &Joint, what: Mark<'_>, state: State) {
-        self.key_in(&self.s.key, [j.outer, j.content], j.radius, what, state, true);
+    /// One key of a joined row. Returns whether its text was cut short.
+    pub fn joint(&self, j: &Joint, what: Mark<'_>, state: State) -> bool {
+        self.key_in(&self.s.key, [j.outer, j.content], j.radius, what, state, true)
     }
 
     /// Joined keys of one width: the chosen one drawn last, as its outline lies over its neighbours'.
@@ -292,7 +295,7 @@ impl<'a> Draw<'a> {
 
     /// One tab of [`Self::tab_cells`]: the chosen one opens into the card (one surface, no line between
     /// them). `index` is its place, `top` the card's top edge.
-    pub fn tab(&self, cell: Rect, index: usize, top: f32, name: &str, chosen: bool, state: State) {
+    pub fn tab(&self, cell: Rect, index: usize, top: f32, name: &str, chosen: bool, state: State) -> Placed {
         let g = &self.s.grid;
         let state = if chosen { State::Selected } else { state };
         let round = CornerRadius { sw: 0, se: 0, ..self.round() };
@@ -308,7 +311,7 @@ impl<'a> Draw<'a> {
         } else {
             Text { color: if state == State::Normal { self.s.ink_dim } else { self.s.ink }, ..self.body() }
         };
-        self.text(cell.shrink2(vec2(g.pad, 0.0)), Align::Center, cell.center().y, ink, name);
+        self.text(cell.shrink2(vec2(g.pad, 0.0)), Align::Center, cell.center().y, ink, name)
     }
 
     /// The tray under tabs, its top corners square where they meet the tabs.
@@ -671,7 +674,11 @@ fn touch(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, sense: Sense) -> 
 
 /// The paint that follows a part's text: the full text under the pointer when it was cut short.
 fn full_text(resp: Response, placed: Placed, text: &str) -> Response {
-    if placed.elided { resp.on_hover_text(text) } else { resp }
+    full_name(resp, placed.elided, text)
+}
+
+fn full_name(resp: Response, elided: bool, text: &str) -> Response {
+    if elided { resp.on_hover_text(text) } else { resp }
 }
 
 /// A raised key (button, tool, joined part).
@@ -680,10 +687,10 @@ pub fn key(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, what: Mark<'_>,
     let resp = touch(ui, rect, id, sense(is));
     let name = what.name().to_owned();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, is.enabled, is.selected, name.as_str()));
-    d.key(rect, what, state_of(&resp, is));
+    let elided = d.key(rect, what, state_of(&resp, is));
     match what {
         Mark::Icon(..) | Mark::Chip(..) if !name.is_empty() => resp.on_hover_text(name),
-        _ => resp,
+        _ => full_name(resp, elided, &name),
     }
 }
 
@@ -691,8 +698,8 @@ pub fn key(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, what: Mark<'_>,
 pub fn go(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, text: &str, is: Is) -> Response {
     let resp = touch(ui, rect, id, sense(is));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, is.enabled, text));
-    Draw::of(ui).go(rect, text, state_of(&resp, is));
-    resp
+    let elided = Draw::of(ui).go(rect, text, state_of(&resp, is));
+    full_name(resp, elided, text)
 }
 
 /// Joined keys, one of them chosen. Returns the key that was clicked.
@@ -728,8 +735,9 @@ pub fn array(
         let resp = touch(ui, cell.content, (id, i), sense(is));
         let name = mark.name().to_owned();
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, is.enabled, is.selected, name.as_str()));
-        d.joint(cell, *mark, state_of(&resp, is));
-        let resp = if matches!(mark, Mark::Icon(..) | Mark::Chip(..)) && !name.is_empty() { resp.on_hover_text(name) } else { resp };
+        let elided = d.joint(cell, *mark, state_of(&resp, is));
+        let no_words = matches!(mark, Mark::Icon(..) | Mark::Chip(..)) && !name.is_empty();
+        let resp = full_name(resp, elided || no_words, &name);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -748,7 +756,8 @@ pub fn tabs(ui: &Ui, [from, to]: [f32; 2], top: f32, id: impl Hash + std::fmt::D
         let resp = touch(ui, *cell, (id, i), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == chosen, *name));
         let state = if i == chosen { State::Selected } else { state_of(&resp, PLAIN) };
-        d.tab(*cell, i, top, name, i == chosen, state);
+        let placed = d.tab(*cell, i, top, name, i == chosen, state);
+        let resp = full_text(resp, placed, name);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -766,10 +775,16 @@ pub fn header(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, title: &str,
 
 /// A sunken drop-down showing `text`. The list that opens from it is yours: use [`super::rows::menu`].
 pub fn dropdown(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, text: &str, is: Is) -> Response {
+    let (resp, placed) = dropdown_bare(ui, rect, id, text, is);
+    full_text(resp, placed, text)
+}
+
+/// [`dropdown`] without the hover text of a cut name, for a caller whose hover text already holds the name.
+pub fn dropdown_bare(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, text: &str, is: Is) -> (Response, Placed) {
     let resp = touch(ui, rect, id, sense(is));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, is.enabled, text));
     let placed = Draw::of(ui).dropdown(rect, text, state_of(&resp, is));
-    full_text(resp, placed, text)
+    (resp, placed)
 }
 
 /// A tick box and its name; a click flips `on`. Returns the response of the whole target.

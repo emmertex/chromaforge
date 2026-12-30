@@ -6,7 +6,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 
 | Contribution | Manifest | Hook request / behaviour |
 |---|---|---|
-| Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
+| Menu commands | `commands: [{id, label, menu?, dialog?, dialogKeeps?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
 | Quick settings bar (gone) | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | The bar this button sat in was removed when the footer toolbar took over the view switches; the field is still accepted and listed by `plugin.commands`, and shows nowhere until the footer takes plug-in buttons |
 | Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
 | Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write; at most 10,000 (the app says how many more there were) |
@@ -23,11 +23,19 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 - **Pictures (feature `pictures`):** Optional `"icon"` (square SVG) and `"header"` (`"<svg…>"` or `{"dark":…,"light":…}`) ≤ 24 KiB each within 64 KiB manifest; untrusted SVG (own shapes only, no linked/embedded images). Invalid SVGs dropped and logged (`plugin.inspectFile` `dropped`; `plugin.list` `icon`/`header` booleans; `plugin.picture {id, picture?, theme?}`).
 - **About (feature `about`):** Optional `"homepage"`, `"repository"`, `"changelog"` (`https://` plain host + optional port, no `@` userinfo, ≤ 2 KiB), `"license"` (SPDX text, ≤ 256 B); no control/invisible chars. GitHub `repository` adds `issues` (`/issues` link, *Report a Problem*). Invalid fields dropped (not install error) and listed in `dropped` / log; returned as `about: {homepage?, repository?, changelog?, license?, issues?}`.
 - **Commands:** Run via `plugin.run {plugin, command, args?, ids?, source?, wait?}`; listed via `plugin.commands`. Dialog field types: `text` (`default`), `number` (`min`, `max`, `default`), `bool` (`default`), `choice` (`options`, `default`). Host validates and clamps numbers.
+- **Names and labels:** the plug-in's `name` and the names and labels of commands, menus, dialog and setting fields, the publish service, export destinations, metadata fields and programs carry no control or invisible characters (zero-width joiners are allowed, for scripts and emoji that need them); a manifest that does is refused.
 
 ## Settings, Remembered Values & Prepare Steps (`settings`)
 
 - **Settings:** App-global (`settings/<id>.json`). Max 32 fields (dialog types + `folder`, `host`, `secret`). `settings.get` returns all keys (defaults for unset/mismatched); `settings.set {key, value}` validates all-or-nothing (`null` resets to default). Engine: `plugin.settings {id}`, `plugin.setSettings {id, values}`. The Settings tab calls `plugin.setSettings` with the one key changed, as it is changed (choice/bool at once, text on focus loss, number when the drag ends); a refused value stays in its field with the reason.
 - **Remembered dialogs:** Command & destination dialog values persist per field on any run with args (`values` in `plugin.commands` / `plugin.exportDestinations`); `"remember": false` resets to default each open.
+- **Dialog window (`dialogKeeps`):** Beside a command's `dialog`, how its window behaves, one of the app's own three ([`dialog-windows.md`](dialog-windows.md#the-three-behaviours)). Name one for every dialog; the plug-in gives no size or place.
+  - `"fixed"`: the app decides both, the window can't be resized, and it opens in the middle. For a short question.
+  - `"untilQuit"`: it keeps the size and place the user gives it until the app quits. For a form.
+  - `"acrossRestarts"`: also after a restart. For a dialog that is used all day.
+  - With none, or a value the app doesn't know, `"untilQuit"` is used, and the plug-in's log says so each time the plug-in is installed or loaded. An older app ignores the field, so don't list the feature in `requires`.
+  - What is kept across restarts belongs to the plug-in and the command, and goes when the plug-in is removed; at most 64 plug-in windows are kept (one more, and another one's is forgotten).
+  - It isn't `"remember"`, which is about the values in the fields. An export destination's fields are part of the Export dialog and have no window of their own. The app's own questions about a plug-in (install, permissions, updates) are always fixed.
 - **Prepare (`prepare: true`):**
   - `command.prepare` → exactly one of `{"dialog": {<key>: {options?, default?}}}`, `{"run": {<key>: value}}`, or `{"message": "…"}` (≤ 4096 chars).
   - `settings.prepare` → `{"fields": {<key>: {options?, default?}}}`.
@@ -62,7 +70,9 @@ Nothing is granted at install. First call needing an ungranted permission:
 - **Non-interactive (CLI, headless MCP, agent `plugin.run`, jobs, all hooks, settings prepare):** Fails with `"needs X, not granted to this plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)"`; no prompt/record.
 - Only user grants (`plugin.install {grant}` and `plugin.grant` reject grants adding permissions; `ui.pointer`/`ui.clickWidget`/`ui.key` cannot click *Allow*). `plugin.revoke {id, group, value?}`, disable, and uninstall work from anywhere.
 - Updates / `plugin.rollback` intersect prior grants with new manifest permissions and preserve denials.
-- `fs` roots containing settings/plugins folders or inside plugins folder are permanently refused.
+- **Different code from a command keeps no grant.** A grant is the user's yes for the code they saw. `plugin.install` with a file whose module differs from the installed one (or over a module that stopped loading), and a `plugin.rollback` or control-channel *Update All*, which are not the user's own click, start the new code with nothing allowed, and clear the folders and hosts chosen in its `folder`/`host` settings; the plug-in's log says what was not kept and the user allows it again in the Plug-in Manager. The same module again (a repair), and every install, update, rollback and *Update All* the user starts in the Plug-in Manager (and the automatic update pass over a signed plug-in, whose file is signed by the pinned key and asks for nothing new), keep the grant as before. An unsigned plug-in has no key to tell its author by: an automatic update of one starts with nothing allowed, and a signed version of it is not installed automatically (it waits for the user). A signed file installed from a command over an unsigned plug-in is refused like a changed signer unless `acceptSigner` says yes to its signer.
+- `fs` roots containing settings/plugins folders or inside plugins folder are permanently refused. A root in a manifest is at most 4,096 bytes; a path a call names is at most 32,768 bytes (longer: refused before anything looks at it); a root granted read-only stays so after an update asks for write (the Plug-in Manager shows the write as not allowed until the user allows it, says reading is still allowed, and offers **Revoke**).
+- **When a change takes effect:** a revoke, deny, disable or cleared folder holds for the next call; a call already running (one slice of a job, up to its budget) keeps the permissions it started with, and an upload or copy in flight finishes. Revoking a `network` or `sftp` host, or clearing or changing a host chosen in a setting, also forgets the certificates and host keys trusted for it: allowing the host again asks again.
 - **Own namespace (`ns.get {photo}`, `ns.set {photo, key, value}`, `ns.photos`):** Always allowed, stored per library (`libraryId` in `catalog-settings.json`; in-memory libraries share unnamed slot) in `data/<id>.json`.
 
 | Permission | Allows |
@@ -85,7 +95,7 @@ Nothing is granted at install. First call needing an ungranted permission:
 ## External Programs (`programs`, `programRun`)
 
 - Manifest: max 8 entries in `permissions.programs` (`id`: 1–64 `[A-Za-z0-9._-]`, `name`, ≥ 1 of `macBundleIds` (≤ 8), `windowsExe` (`App Paths` registry + `PATH`), `linuxExe` (`PATH`), optional `hooks: true` requiring `programRun`). Executable names must be plain valid filenames (no paths/separators/device names/trailing dot or space). macOS uses Spotlight (3 s timeout; prioritizes `/Applications`, `~/Applications`, startup disk, external; ignores Trash) + `Info.plist` version.
-- Update keeps program grant only if new entry narrows/renames without adding bundle IDs, changing executables, or adding `hooks: true`; module change via `plugin.install` drops program grants.
+- Update keeps program grant only if new entry narrows/renames without adding bundle IDs, changing executables, or adding `hooks: true`; module change via a command drops program grants (and every other grant, see Permissions Model).
 - **`program.list`** → `[{program, name, granted, installed: [{bundleId?, path?, version?}]}]` (`path` omitted until granted).
 - **`program.start {program, args?, files?, bundleId?}`** → `{run, tmpDir}`:
   - `files` (`{name: text}`, ≤ 64 plain names, ≤ 8 MiB total), `args` (≤ 256 strings × 4 KiB; `{tmpDir}` substituted). Sets `TMPDIR` (+ `TEMP`/`TMP` off macOS); macOS launches via `open -n -W -a` (300 ms immediate-exit check). Max 1 concurrent run per program per plug-in. Allowed only from user commands (unless `hooks: true`).
@@ -193,8 +203,8 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 
 ## Sandbox Limits & Compatibility
 
-- **Per-call limits:** Fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
-- **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
+- **Per-call limits:** paths ≤ 32 KiB, fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
+- **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `dialogKeeps`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
 - **`version`:** Required semver `MAJOR.MINOR.PATCH[-pre][+build]`. Downgrade requires `allowDowngrade: true`.
 - **Rollback:** Updates w/ changed code save `previous/<id>.wasm` & `previous/<id>.json` (`plugin.rollback {id}`).
 - **Collisions & caps:** Plug-ins and pixel filters cannot share `id`. Loads up to 256 modules (plug-ins+filters) for plug-ins and 1,000 for filters (`skipped` count in `plugin.list`). Unknown manifest fields logged in `unknownFields`.
@@ -245,5 +255,5 @@ Module with no imports exporting `memory`, `pc_abi_version`, `pc_manifest`, `pc_
 - Background `watch`/`timer` inactive in headless CLI/MCP and misses offline events; `job.spawn` queued items dropped unrun at quit.
 - `fs.writeBegin` cannot span `{continue}` slices; `sftp.*` connections close between slices; `sftp.upload` overwrite is non-atomic; `host` settings exclude `sftp`/ports/wildcards.
 - `print.send` cannot cancel sent jobs or use Windows spooler names.
-- Only `secret`-setting keys are cleaned on uninstall (custom secret names remain under `plugin:<id>`).
+- Secrets are cleaned on uninstall (without `keepData`) by name: every secret the plug-in set is listed in the store and deleted with it, not only its `secret` settings; a store that is locked then is cleaned the next time it is used for that id.
 - Author feeds require manual open/install; Marketplace index unsigned & GitHub-only; Display pixel filters with `overlap > 0` remain resolution-dependent.

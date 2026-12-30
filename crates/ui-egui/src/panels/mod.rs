@@ -28,8 +28,10 @@ pub mod filterbar;
 pub mod folders;
 pub(crate) mod footer_table;
 pub mod genfill;
+pub(crate) mod genfill_send;
 pub mod grid;
 pub mod grid_look;
+pub mod grid_zoom;
 pub mod histogram;
 pub mod index_controls;
 pub mod keymap;
@@ -44,6 +46,8 @@ pub mod library_problem;
 pub mod manager_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod marketplace;
+pub(crate) mod survey_ahead;
+pub mod survey_zoom;
 
 pub mod look_rows;
 pub mod mask_effects;
@@ -193,6 +197,11 @@ pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: c
         let t = Tokens::get(ui.ctx());
         ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, pid)).vline(edge_x, col.y_range(), egui::Stroke::new(2.0, t.accent));
     }
+    let grow = if left { egui::Key::ArrowRight } else { egui::Key::ArrowLeft };
+    if let Some((step, shift)) = crate::widgets::resize_keys(ui, &r, grow) {
+        let width = (col.width() + step).clamp(limits.min, max.max(limits.min));
+        return Some(SideDrag { width, shift, both });
+    }
     if !r.dragged() {
         return None;
     }
@@ -298,9 +307,15 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     crate::widgets::register(ctx, "toast:action", shown.response.rect);
     if clicked {
         app.ui.toast_action = None;
-        match app.run(&a.command, a.params.clone()) {
-            Ok(_) => {}
-            Err(e) => app.toast_error(ctx, e),
+        // Go Back on the app's own update notice is the user's click, as the same button on the plug-in's page is. Any
+        // other button, a script's `plugin.rollback` one included, runs its command (the web build has no plug-in page).
+        let done = match a.command.as_str() {
+            #[cfg(not(target_arch = "wasm32"))]
+            "plugin.rollback" if a.users_go_back => plugins::go_back(app, &a.params),
+            command => app.run(command, a.params.clone()).map(drop),
+        };
+        if let Err(e) = done {
+            app.toast_error(ctx, e);
         }
         app.ui.toast_action_h = 0.0;
         return;

@@ -23,8 +23,22 @@ pub const OPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "book.settings",
         "Book Settings",
-        "{name?, kind?, size?: smallSquare|standardLandscape|standardPortrait|largeLandscape|letter|a4|custom, width?, height? (in, custom), cover?, paper?, jpegQuality?, colorProfile?, resolution?, sharpening?: off|low|standard|high, bleed? (pt)}",
-        &["name", "kind", "size", "width", "height", "cover", "paper", "jpegQuality", "colorProfile", "resolution", "sharpening", "bleed"],
+        "{name?, kind?, size?: smallSquare|standardLandscape|standardPortrait|largeLandscape|letter|a4|custom, width?, height? (in, custom), cover?, paper?, jpegQuality?, colorProfile?, resolution?, sharpening?: off|low|standard|high, bleed? (pt), textCodes?: 1 (the rules of books saved before) | 2}",
+        &[
+            "name",
+            "kind",
+            "size",
+            "width",
+            "height",
+            "cover",
+            "paper",
+            "jpegQuality",
+            "colorProfile",
+            "resolution",
+            "sharpening",
+            "bleed",
+            "textCodes",
+        ],
     ),
     (
         "book.autoLayout",
@@ -272,6 +286,13 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             }
             if let Some(v) = f32_of(p, "bleed")? {
                 s.bleed = v;
+            }
+            if let Some(v) = given(p, "textCodes") {
+                book.text_codes = match v.as_u64() {
+                    Some(1) => lcc_layout::tokens::TextCodes::EARLIER,
+                    Some(2) => lcc_layout::tokens::TextCodes::CURRENT,
+                    _ => return Err(bad("textCodes must be 1 or 2")),
+                };
             }
             serde_json::to_value(&book.settings).map_err(|e| BookError::Json(e.to_string()))
         }
@@ -651,6 +672,36 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A book saved without the text-code rules number keeps the earlier rules, through its layout and back; a new
+    /// one has the current rules, and `book.settings` switches between them.
+    #[test]
+    fn a_saved_book_keeps_its_text_code_rules() {
+        use crate::layoutdoc::{carried_text_codes, restore, to_layout};
+        use lcc_layout::tokens::TextCodes;
+        let mut book = b();
+        assert_eq!(book.text_codes, TextCodes::CURRENT);
+        let mut json = serde_json::to_value(&book).unwrap();
+        json.as_object_mut().unwrap().remove("textCodes").unwrap();
+        let old: Book = serde_json::from_value(json).unwrap();
+        assert_eq!(old.text_codes, TextCodes::EARLIER);
+        for b in [&book, &old] {
+            let doc = to_layout(b);
+            assert_eq!((doc.text_codes, carried_text_codes(&doc)), (b.text_codes, Some(b.text_codes)));
+            assert_eq!(restore(&doc, "x").unwrap().book.text_codes, b.text_codes);
+        }
+        // cells with no book in them say what they said
+        let mut bare = to_layout(&book);
+        bare.settings = None;
+        assert_eq!(restore(&bare, "x").unwrap().book.text_codes, TextCodes::EARLIER);
+        apply(&mut book, "book.settings", &json!({"textCodes": 1})).unwrap();
+        assert_eq!(book.text_codes, TextCodes::EARLIER);
+        apply(&mut book, "book.settings", &json!({"textCodes": 2})).unwrap();
+        assert_eq!(book.text_codes, TextCodes::CURRENT);
+        for bad in [json!(0), json!(3), json!("2"), json!(-1), json!(2.5)] {
+            assert!(apply(&mut book, "book.settings", &json!({"textCodes": bad})).is_err(), "{bad}");
+        }
+    }
 
     fn b() -> Book {
         let mut b = Book::default();

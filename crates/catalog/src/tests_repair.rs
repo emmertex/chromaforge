@@ -349,7 +349,7 @@ pub(crate) mod v4 {
         let (mut j, mut c, first) = open(s.path());
         let op = Op::SetRating { id: ids[3], rating: 5 };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
         j.snapshot(&c).unwrap();
         drop(j);
         assert_eq!(dump(s.path(), STACKS), stacks_before);

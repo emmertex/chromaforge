@@ -86,20 +86,11 @@ fn the_edit_panel_is_lightroom_classics_develop_panels_and_every_header_folds() 
         }
 
         let key = |id: &str| crate::menus::ui_commands().find(|c| c.0 == id).and_then(|c| c.2);
-        let order = [
-            "section.light",
-            "section.curve",
-            "section.mixer",
-            "section.grading",
-            "section.detail",
-            "section.optics",
-            "section.geometry",
-            "section.effects",
-            "section.calibration",
-        ];
-        for (i, id) in order.iter().enumerate() {
-            assert_eq!(key(id), Some(format!("Cmd+{}", i + 1).as_str()), "{id}");
+        for n in 1..=9 {
+            let id = format!("view.section{n}");
+            assert_eq!(key(&id), Some(format!("Cmd+{n}").as_str()), "{id}");
         }
+        assert_eq!(key("section.light"), None, "the keys go by position, not by name");
         let r = h.request("engine.execute", json!({"command": "section.mixer"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);

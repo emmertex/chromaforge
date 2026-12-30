@@ -82,6 +82,9 @@
 //! | 30 | the colour noise reduction of process V14 filters the sensor's noise, measured once per raw file by its decode and kept with the photo and its virtual copies | `Op::SetSensorNoise`, `Photo.sensor_noise` |
 //! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
 //! | 32 | a lens correction the camera applies itself (Nikon Z) starts on for photos imported with it, which the record keeps | `EmbeddedLens.on_by_default` |
+//! | 33 | the journal of a streamed import (a catalog import that can stop and go on) | `Op::ImportChunk`, `Op::ImportUnchunk`, `Op::ImportStatus`, `Op::ImportDrop`, `Catalog.imports` (store tables `import_header`, `import_chunk`, `import_before`, `import_exceptions`; not in the JSON form) |
+//! | 34 | embedded-metadata sync baseline per photo, and what a file was before metadata was written into it (issue #2258) | `Op::SetEmbeddedStamp`, `Op::SetRewritten`, `Photo.embedded`, `Photo.rewritten` |
+//! | 35 | what a sidecar stamp records: the rule its fingerprint was made by, which properties the sidecar stated and in which file, and its time to the nanosecond | `XmpStamp.rule`, `XmpStamp.stated`, `XmpStamp.stated_in`, `SidecarStat.nanos` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -117,7 +120,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 35;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -313,8 +316,14 @@ struct Pending {
     worker: std::thread::JoinHandle<(DbSlot, std::io::Result<SnapshotTiming>)>,
 }
 
+#[cfg(test)]
+pub(crate) fn io_for_test(e: std::io::Error) -> CatalogError {
+    io(e)
+}
+
+/// An I/O error as the catalog's own. A full drive is told by the error's kind, never by its text.
 fn io(e: std::io::Error) -> CatalogError {
-    CatalogError::Io(e.to_string())
+    if crate::is_drive_full(e.kind()) { CatalogError::StorageFull(e.to_string()) } else { CatalogError::Io(e.to_string()) }
 }
 
 /// One log line (without the newline) for op number `seq`. For an op that can be written as JSON: one that can't gives
@@ -556,7 +565,11 @@ fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io
 fn checkpoint(db: &mut crate::db::CatalogDb, seq: u64, catalog: &Catalog) -> std::io::Result<SnapshotTiming> {
     db.checkpoint(catalog, seq)
         .map(|s| SnapshotTiming { serialize_ms: s.encode_ms, write_sync_ms: s.commit_ms, bytes: s.bytes, ..Default::default() })
-        .map_err(|e| std::io::Error::other(e.to_string()))
+        .map_err(|e| match e {
+            // (the kind is what the caller asks, so it must survive the trip through `io::Error`)
+            CatalogError::StorageFull(why) => std::io::Error::new(std::io::ErrorKind::StorageFull, why),
+            e => std::io::Error::other(e.to_string()),
+        })
 }
 
 /// How many damaged logs for one change number can stand side by side before a further one is
@@ -746,6 +759,8 @@ impl Journal {
         let mut pos = 0usize;
         let mut good_end = 0usize;
         let mut damaged_at: Option<usize> = None;
+        // records that are whole and follow on, but whose change the catalog refused
+        let mut refused = 0usize;
         let mut needs_newline = false;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
@@ -780,8 +795,10 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if Some(seq) == j.seq.checked_add(1) => {
-                    if catalog.apply(op).is_err() {
+                    if let Err(e) = catalog.apply(op) {
+                        log::error!("catalog log: record {seq} could not be applied: {e}");
                         report.failed += 1;
+                        refused += 1;
                     } else {
                         report.replayed += 1;
                     }
@@ -815,11 +832,18 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
-        if let Some(at) = damaged_at {
+        // (a refused change is in no snapshot: without a copy of the log, the next snapshot would lose it)
+        if damaged_at.is_some() || refused > 0 {
             // a free name: a second damage at the same op must not replace the first copy (issue #2140)
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
-            log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
+            match damaged_at {
+                Some(at) => log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq),
+                None => log::warn!("catalog log: {refused} changes could not be applied; kept as {name}"),
+            }
             report.damaged = Some(name);
+            // (what replay tolerated is what the library now is: a refused change that could not be taken back whole
+            // does not keep it from being saved)
+            catalog.clear_suspect();
             j.snapshot(&catalog)?;
         } else {
             if good_end < log.len() {
@@ -834,11 +858,13 @@ impl Journal {
                 // next open would drop both.
                 j.store.append(LOG, b"\n").map_err(io)?;
                 j.store.flush(LOG).map_err(io)?;
-                if let Some(why) = j.store.log_progress(LOG).and_then(|p| p.failed) {
-                    return Err(CatalogError::Io(format!(
-                        "{LOG}: its last record can't be ended with a newline ({why}); nothing was changed. Check that \
-                         the drive has free space and can be written to, then open the library again"
-                    )));
+                if let Some(failed) = j.store.log_progress(LOG).and_then(|p| p.failed) {
+                    let said = format!(
+                        "{LOG}: its last record can't be ended with a newline ({}); nothing was changed. Check that \
+                         the drive has free space and can be written to, then open the library again",
+                        failed.why
+                    );
+                    return Err(if crate::is_drive_full(failed.kind) { CatalogError::StorageFull(said) } else { CatalogError::Io(said) });
                 }
                 j.log_bytes = good_end as u64 + 1;
             } else {
@@ -869,13 +895,24 @@ impl Journal {
             }
         }
         catalog.revision = 0;
+        // (a record that failed on replay is tolerated, as ever: the catalog is what the library now is)
+        catalog.clear_suspect();
         // what was read back is durable (the open's own fixes are acknowledged by the next flush)
         j.mark_all_durable();
         Ok((j, catalog, report))
     }
 
-    /// Append ops (already applied to the live catalog) durably, in order.
-    pub fn append(&mut self, ops: &[Op]) -> Result<()> {
+    /// Append ops (already applied to `catalog`, the live one) durably, in order. Refused with [`CatalogError::Suspect`]
+    /// while `catalog` may be half changed ([`Catalog::is_suspect`]): the ops are records of what it was, and the log would
+    /// replay them over what is saved. Together with the three writers of a whole catalog ([`Journal::snapshot_with_unlogged`],
+    /// [`Journal::snapshot_in_background`], [`Journal::close_with_unlogged`]) this is the one place that keeps a torn catalog
+    /// from the store, whoever calls.
+    pub fn append(&mut self, catalog: &Catalog, ops: &[Op]) -> Result<()> {
+        if catalog.is_suspect() {
+            return Err(CatalogError::Suspect);
+        }
+        // (the import journal's chunks and endings are written by their own checkpoint, or not at all)
+        ops.iter().try_for_each(Op::check_recordable)?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -984,10 +1021,15 @@ impl Journal {
     /// appended afterwards. Once the snapshot is durable [`Journal::seq`] includes them, even if
     /// resetting the log then fails (the error is still returned).
     pub fn snapshot_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        if catalog.is_suspect() {
+            return Err(CatalogError::Suspect);
+        }
         // never two snapshot writers; the one in flight is older, so it must land first
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.begin").map_err(io)?;
         // a failed log write is folded in first: the ops it lost are counted with `unlogged`
         let _ = self.check_log();
         let t0 = web_time::Instant::now();
@@ -1024,8 +1066,12 @@ impl Journal {
         // A crash here leaves old records in the log; they are skipped by seq on load.
         // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
         // modification time, which a backup copies again.)
+        #[cfg(any(test, feature = "test-support"))]
+        let reset_fault = crate::fault::io("checkpoint.log-reset");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let reset_fault = Ok(());
         if !self.log_is_empty()
-            && let Err(e) = self.store.write_atomic(LOG, b"")
+            && let Err(e) = reset_fault.and_then(|()| self.store.write_atomic(LOG, b""))
         {
             // emptied, but the folder entry may not survive a power cut: the old log (records all `<= seq`) returns and
             // is skipped on load, so the reset still counts; say so
@@ -1068,6 +1114,9 @@ impl Journal {
     /// followed, and for a library that isn't a v4 store. A checkpoint of a catalog the store already holds writes nothing
     /// (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
     pub fn close_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        if catalog.is_suspect() {
+            return Err(CatalogError::Suspect);
+        }
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
@@ -1097,6 +1146,9 @@ impl Journal {
     /// `catalog` must reflect every appended op. Appends go on meanwhile; [`Journal::poll`]
     /// finishes the compaction. No-op while a snapshot is already in flight.
     pub fn snapshot_in_background(&mut self, catalog: &Catalog) -> Result<()> {
+        if catalog.is_suspect() {
+            return Err(CatalogError::Suspect);
+        }
         if self.pending.is_some() {
             return Ok(());
         }
@@ -1286,7 +1338,8 @@ impl Journal {
             self.durable_at = (len, records);
             self.unacked.pop_front();
         }
-        let Some(why) = p.failed else { return Ok(()) };
+        let Some(failed) = p.failed else { return Ok(()) };
+        let why = failed.why;
         if self.pending.is_some() && self.wait().is_ok() {
             log::warn!("catalog: a log write failed ({why}); the snapshot just written holds every change");
             return Ok(());
@@ -1308,7 +1361,8 @@ impl Journal {
             return Ok(());
         }
         log::error!("catalog: {lost} change(s) were not written to the log: {why}");
-        Err(CatalogError::Io(format!("{} change(s) could not be written to the catalog log: {why}", self.lost)))
+        let said = format!("{} change(s) could not be written to the catalog log: {why}", self.lost);
+        Err(if crate::is_drive_full(failed.kind) { CatalogError::StorageFull(said) } else { CatalogError::Io(said) })
     }
 
     /// Everything appended is durable (written synchronously, read back, or rewritten).
@@ -1340,6 +1394,14 @@ impl Journal {
     /// Ops a failed log write lost (saved by the next snapshot, which counts them).
     pub fn lost(&self) -> u64 {
         self.lost
+    }
+
+    /// `n` ops are applied to the catalog that neither the log nor a checkpoint has (an import's chunk whose checkpoint did not
+    /// land): they count as lost, so the next snapshot, which writes the whole catalog, counts and saves them
+    /// ([`Journal::wants_snapshot`] is true until then, but for while a snapshot is already being written), and an append
+    /// is refused until it has ([`Journal::append`]).
+    pub fn note_unsaved(&mut self, n: u64) {
+        self.lost = self.lost.saturating_add(n);
     }
 
     /// The log is long enough to be worth compacting.
@@ -1513,7 +1575,7 @@ mod tests_log {
         let p = Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(c, &[op]).unwrap();
         id
     }
 
@@ -1539,7 +1601,7 @@ mod tests_log {
         let id = add(&mut c, &mut j);
         let before = f.appends.load(Ordering::SeqCst);
         let ops = ratings(&mut c, id, 9);
-        j.append(&ops).unwrap();
+        j.append(&c, &ops).unwrap();
         assert!(f.appends.load(Ordering::SeqCst) - before >= 3, "the batch was meant to go in several chunks");
         assert_eq!(j.log_bytes(), f.log().len() as u64, "the journal's count of the log is the log");
         assert_eq!((j.log_records(), j.seq()), (10, 10));
@@ -1562,12 +1624,12 @@ mod tests_log {
         let ops = ratings(&mut c, id, 9);
         // the next batch's first chunk goes through, its second fails
         f.fail_from.store(f.appends.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
-        assert!(matches!(j.append(&ops), Err(CatalogError::Io(_))));
+        assert!(matches!(j.append(&c, &ops), Err(CatalogError::Io(_))));
         assert_eq!(f.log().len(), len, "part of the failed batch was left in the log");
         assert_eq!((j.log_bytes(), j.seq(), j.log_records()), (len as u64, seq, records));
         // the same ops again (same numbers) once the disk has room
         f.fail_from.store(usize::MAX, Ordering::SeqCst);
-        j.append(&ops).unwrap();
+        j.append(&c, &ops).unwrap();
         drop(j);
         let (_, back, r) = open(&f);
         assert_eq!((r.replayed, r.torn_bytes, r.torn_fragments, r.damaged), (10, 0, 0, None));
@@ -1586,7 +1648,7 @@ mod tests_log {
             assert_eq!(j.log_records(), k);
             assert_eq!(j.wants_snapshot(), k >= 10, "{k} records, limit 10");
             let ops = ratings(&mut c, id, 1);
-            j.append(&ops).unwrap();
+            j.append(&c, &ops).unwrap();
         }
         // bytes
         let f = Flaky::new();
@@ -1610,7 +1672,7 @@ mod tests_log {
         let id = add(&mut c, &mut j);
         for _ in 0..11 {
             let ops = ratings(&mut c, id, 1);
-            j.append(&ops).unwrap();
+            j.append(&c, &ops).unwrap();
         }
         assert_eq!(j.log_records(), 12);
         assert!(j.wants_snapshot());
@@ -1620,7 +1682,7 @@ mod tests_log {
         while j.log_records() < 22 {
             assert!(!j.wants_snapshot(), "{} records: too early to retry", j.log_records());
             let ops = ratings(&mut c, id, 1);
-            j.append(&ops).unwrap();
+            j.append(&c, &ops).unwrap();
         }
         assert!(j.wants_snapshot(), "22 records: due again");
     }
@@ -1705,7 +1767,7 @@ mod tests_not_durable {
         let id = catalog.alloc_photo_id();
         let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01")) };
         catalog.apply(op.clone()).unwrap();
-        journal.append(&[op]).unwrap();
+        journal.append(&catalog, &[op]).unwrap();
         journal.flush().unwrap();
         assert!(!journal.log_is_empty());
         {
@@ -1735,7 +1797,7 @@ mod tests_not_durable {
             let p = Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
             let op = Op::AddPhoto { photo: Box::new(p) };
             c.apply(op.clone()).unwrap();
-            j.append(&[op]).unwrap();
+            j.append(c, &[op]).unwrap();
         };
         for i in 0..5 {
             add(&mut c, &mut j, i);

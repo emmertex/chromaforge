@@ -35,6 +35,7 @@ mod desktop_entry;
 mod dialog_filter;
 mod displays;
 mod editors;
+mod first_frame;
 mod hdr_display;
 mod hdr_probe;
 mod logging;
@@ -61,6 +62,7 @@ mod window_gpu;
 use dialog_filter::FileDialogExt as _;
 use lcc_engine::Session;
 use lcc_engine::control_auth;
+use lcc_engine::gpu::steps;
 use lcc_ui_egui::panels::library_problem::{Launch, LibraryProblem};
 use lcc_ui_egui::{LccApp, Services, UiState};
 
@@ -147,6 +149,12 @@ fn offer_window_device(rs: &eframe::egui_wgpu::RenderState) -> WindowTextures {
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+/// Where the start is with its first frame ([`first_frame::FirstFrame`]).
+fn first_frame() -> std::sync::MutexGuard<'static, first_frame::FirstFrame> {
+    static FIRST: std::sync::LazyLock<std::sync::Mutex<first_frame::FirstFrame>> = std::sync::LazyLock::new(Default::default);
+    FIRST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl eframe::App for App {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable window selects compositor presentation; the UI itself
@@ -216,7 +224,12 @@ impl eframe::App for App {
         {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        first_frame().starts(frame_nr, window_gpu::frame_acquired());
         self.0.ui(ui);
+        if let Some(wait) = first_frame().drawn(frame_nr) {
+            ui.ctx().request_repaint_after(wait);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // the control port's token file doesn't outlive a clean quit
@@ -265,8 +278,8 @@ impl eframe::App for App {
     }
 }
 
-/// How long quitting waits for renders that are running (issue #620). A GPU render takes well under
-/// a second; anything slower gives way to quitting.
+/// How long quitting waits for renders that are running (issue #620), and for the temporary file of a write that was
+/// given up to be taken away. A GPU render takes well under a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The window's renderer (egui-wgpu): eframe's defaults, with the app's backend choice — one backend
@@ -439,6 +452,16 @@ fn prefs_path() -> Option<std::path::PathBuf> {
         return None;
     }
     config_dir().map(|d| d.join("ui.json"))
+}
+
+/// Tell the UI the first of the system's preferred languages that it ships. A system that names
+/// none, or can't be asked, leaves English.
+fn use_system_language() {
+    let tags: Vec<String> = sys_locale::get_locales().collect();
+    if let Some(language) = lcc_ui_egui::i18n::locale_from_tags(&tags) {
+        lcc_ui_egui::i18n::set_default_language(language);
+        log::info!("app: default language {language:?} from the system's languages {tags:?}");
+    }
 }
 
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
@@ -853,6 +876,16 @@ fn file_dialog() -> rfd::FileDialog {
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
+/// The window's Win32 handle.
+#[cfg(windows)]
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
     let ctx = cc.egui_ctx.clone();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1036,12 +1069,17 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
             Box::new(move || reader.icc())
         }),
         #[cfg(windows)]
-        screen_profile: Some({
-            let mut reader = screen_profile_windows::ScreenProfile::default();
-            Box::new(move || reader.icc())
+        screen_profile: window_handle(cc).map(|window| {
+            let mut reader = screen_profile_windows::ScreenProfile::new(window);
+            Box::new(move || reader.icc()) as lcc_ui_egui::ScreenProfileFn
         }),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
+        // Windows: which monitor the window is on, so a move to another one is followed once the window rests
+        #[cfg(windows)]
+        screen_monitor: window_handle(cc).map(|window| Box::new(move || lcc_winmonitor::monitor_of_window(window)) as lcc_ui_egui::ScreenMonitorFn),
+        #[cfg(not(windows))]
+        screen_monitor: None,
         // Settings ▸ Interface ▸ Click through: macOS asks the window's view on
         // each such click; elsewhere the click is always passed on
         #[cfg(target_os = "macos")]
@@ -1785,11 +1823,12 @@ fn run() -> eframe::Result {
     // a library double-clicked (its catalog.snap or folder) is the one that opens, not the last one used
     let opened_by_argument = launch_library.is_some() && library_dir.is_none();
     let library_dir = library_dir.or(launch_library);
+    // before the settings are read: System default resolves to it
+    use_system_language();
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
-    // the saved language from the start, so a failed start is reported in it too
-    if let Some(ui) = &prefs {
-        lcc_ui_egui::i18n::set_language(ui.language);
-    }
+    // the saved language from the start (the system's for a first start), so a failed start is
+    // reported in it too
+    lcc_ui_egui::i18n::set_language(prefs.as_ref().map_or_else(lcc_ui_egui::i18n::default_language, |ui| ui.language));
     // --library (or <PREFIX>_LIBRARY), else the list of recent libraries if Settings say Ask me,
     // else the library last opened from Settings, else the default location if a library of this
     // app is there; otherwise (a first start) the welcome dialog asks. Another app's library (e.g.
@@ -1854,7 +1893,10 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
+        steps::run("choosing the window renderer", || {
+            window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)))
+        });
+    let opening = steps::Step::begin("opening the window");
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
@@ -1911,6 +1953,8 @@ fn run() -> eframe::Result {
             lcc_brand::DISPLAY_NAME,
             options,
             Box::new(move |cc| {
+                opening.done();
+                let setting_up = steps::Step::begin("setting up the app");
                 // opened files that arrive from now on wake the window, which takes them as drops
                 let opened_ctx = cc.egui_ctx.clone();
                 lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
@@ -2119,6 +2163,8 @@ fn run() -> eframe::Result {
                 let window_device = offers_window_device(lcc_brand::env("GPU_WINDOW").as_deref(), display.is_hdr(), HDR_WINDOW_GUARD);
                 let window_textures = cc.wgpu_render_state.as_ref().filter(|_| gpu_on && window_device).map(offer_window_device);
                 window_gpu::set_context(&cc.egui_ctx);
+                setting_up.done();
+                first_frame().prepare();
                 Ok(Box::new(App(
                     app,
                     writer,

@@ -50,7 +50,7 @@ fn app_with_picker(services: Services) -> (Headless, Answers) {
         a.lock().unwrap().push(tx);
         Ok(rx)
     }));
-    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["folders"]}), T);
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..6 {
         h.step();

@@ -10,6 +10,7 @@
 //! - What a preset keeps is the settings; the couple's names, the start number and (unless
 //!   "Remember this folder in the preset" is ticked) the folder stay as typed.
 
+use crate::widgets::FollowFocus as _;
 use std::hash::Hash;
 
 use crate::json_ext::JsonExt as _;
@@ -294,149 +295,157 @@ pub(crate) fn sidebar(app: &mut LccApp, ui: &mut egui::Ui, f: &mut ExportForm<'_
     egui::Frame::NONE.fill(t.inset).stroke(egui::Stroke::new(1.0, t.divider)).corner_radius(4.0).show(ui, |ui| {
         ui.set_width(SIDEBAR_W);
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().id_salt("export-sidebar").max_height((max_h - 56.0).max(80.0)).auto_shrink([false, true]).show(ui, |ui| {
-            ui.set_width(SIDEBAR_W - 4.0);
-            side_row(ui, "heading", &Row { name: crate::i18n::tr("Presets"), strong: true, ..Row::default() }, false, false);
-            // Last export
-            let have_last = app.session.last_export.is_some();
-            let last_on = app.ui.settings.export_popup.last;
-            let (_, r) = side_row(ui, "last", &Row { name: crate::i18n::tr("Last export"), quiet: !have_last, ..Row::default() }, last_on, false);
-            crate::widgets::register(ui.ctx(), "button:exportLast", r.rect);
-            if r.clicked() && have_last {
-                action = Some(Action::LoadLast);
-            }
-            let user_groups: Vec<&Group> = list.iter().filter(|g| !g.builtin).collect();
-            for (gi, g) in list.iter().enumerate() {
-                let key = format!("exportgroup:{}", g.name);
-                let has_current = g.presets.iter().any(|p| p.name == app.ui.settings.export_popup.loaded);
-                let open = app.ui.group_is_open(&key, has_current);
-                let label = if g.name.is_empty() { crate::i18n::tr("My presets").to_string() } else { crate::i18n::tr(&g.label).to_string() };
-                // a group being renamed
-                if let Some((Edit::RenameGroup(old), text)) = edit.as_mut()
-                    && *old == g.name
-                {
-                    match edit_row(ui, "field:exportGroupRename", text, crate::i18n::tr("Group name")) {
-                        Some(true) => action = Some(Action::RenameGroup(old.clone(), text.trim().to_string())),
-                        Some(false) => action = Some(Action::CancelEdit),
-                        None => {}
-                    }
-                    continue;
+        egui::ScrollArea::vertical().id_salt("export-sidebar").max_height((max_h - 56.0).max(80.0)).auto_shrink([false, true]).show_following(
+            ui,
+            |ui| {
+                ui.set_width(SIDEBAR_W - 4.0);
+                side_row(ui, "heading", &Row { name: crate::i18n::tr("Presets"), strong: true, ..Row::default() }, false, false);
+                // Last export
+                let have_last = app.session.last_export.is_some();
+                let last_on = app.ui.settings.export_popup.last;
+                let (_, r) = side_row(ui, "last", &Row { name: crate::i18n::tr("Last export"), quiet: !have_last, ..Row::default() }, last_on, false);
+                crate::widgets::register(ui.ctx(), "button:exportLast", r.rect);
+                if r.clicked() && have_last {
+                    action = Some(Action::LoadLast);
                 }
-                let (rect, r) = side_row(
-                    ui,
-                    ("group", &g.name),
-                    &Row { name: &label, fold: Some(open), ..Row::default() },
-                    false,
-                    !g.builtin && !g.name.is_empty(),
-                );
-                crate::widgets::register(ui.ctx(), format!("button:exportGroup-{gi}"), r.rect);
-                if r.clicked() {
-                    app.ui.group_open.insert(key.clone(), !open);
-                }
-                if !g.builtin && !g.name.is_empty() && r.drag_started() {
-                    egui::DragAndDrop::set_payload(ui.ctx(), Drag::Group(g.name.clone()));
-                }
-                drop_target(ui, &r, rect, dragging.as_deref(), DropOn::Group { name: &g.name, builtin: g.builtin }, &user_groups, &mut action);
-                group_menu(&r, g, &mut action);
-                // a group to be deleted asks once
-                if delete.as_ref().is_some_and(|(is_g, n)| *is_g && *n == g.name) {
-                    ask_delete(ui, &t, &mut delete, &mut action, true, &g.name);
-                }
-                if !open {
-                    continue;
-                }
-                for (pi, p) in g.presets.iter().enumerate() {
-                    if let Some((Edit::RenamePreset(old), text)) = edit.as_mut()
-                        && *old == p.name
+                let user_groups: Vec<&Group> = list.iter().filter(|g| !g.builtin).collect();
+                for (gi, g) in list.iter().enumerate() {
+                    let key = format!("exportgroup:{}", g.name);
+                    let has_current = g.presets.iter().any(|p| p.name == app.ui.settings.export_popup.loaded);
+                    let open = app.ui.group_is_open(&key, has_current);
+                    let label = if g.name.is_empty() { crate::i18n::tr("My presets").to_string() } else { crate::i18n::tr(&g.label).to_string() };
+                    // a group being renamed
+                    if let Some((Edit::RenameGroup(old), text)) = edit.as_mut()
+                        && *old == g.name
                     {
-                        match edit_row(ui, "field:exportPresetRename", text, crate::i18n::tr("Preset name")) {
-                            Some(true) => action = Some(Action::RenamePreset(old.clone(), text.trim().to_string())),
+                        match edit_row(ui, "field:exportGroupRename", text, crate::i18n::tr("Group name")) {
+                            Some(true) => action = Some(Action::RenameGroup(old.clone(), text.trim().to_string())),
                             Some(false) => action = Some(Action::CancelEdit),
                             None => {}
                         }
                         continue;
                     }
-                    let loaded = !app.ui.settings.export_popup.last && app.ui.settings.export_popup.loaded == p.name;
-                    let ticked = app.ui.settings.export_popup.ticked.contains(&p.name);
-                    let name = crate::i18n::builtin_label(&p.name, p.builtin).to_string();
-                    let dot = if loaded && is_changed { "●" } else { "" };
-                    let row = Row { depth: 1, tick: Some(ticked.then_some(crate::icons::Icon::Check)), name: &name, end: dot, ..Row::default() };
-                    let (rect, r) = side_row(ui, ("preset", &p.name), &row, loaded, !p.builtin);
-                    crate::widgets::register(
-                        ui.ctx(),
-                        format!("button:exportPreset-{}-{gi}-{pi}", if p.builtin { "builtin" } else { "user" }),
-                        r.rect,
-                    );
-                    if r.clicked() {
-                        let on_tick = r.interact_pointer_pos().is_some_and(|pos| tick_rect(ui, rect, 1).contains(pos));
-                        action = Some(if on_tick { Action::Tick(p.name.clone()) } else { Action::Load(p.name.clone()) });
-                    }
-                    if !p.builtin && r.drag_started() {
-                        egui::DragAndDrop::set_payload(ui.ctx(), Drag::Preset(p.name.clone()));
-                    }
-                    drop_target(
+                    let (rect, r) = side_row(
                         ui,
-                        &r,
-                        rect,
-                        dragging.as_deref(),
-                        DropOn::Preset { name: &p.name, builtin: p.builtin, group: &g.name, next: g.presets.get(pi + 1).map(|n| n.name.as_str()) },
-                        &user_groups,
-                        &mut action,
+                        ("group", &g.name),
+                        &Row { name: &label, fold: Some(open), ..Row::default() },
+                        false,
+                        !g.builtin && !g.name.is_empty(),
                     );
-                    preset_menu(app, &r, p, &g.name, &list, &mut action);
-                    if delete.as_ref().is_some_and(|(is_g, n)| !*is_g && *n == p.name) {
-                        ask_delete(ui, &t, &mut delete, &mut action, false, &p.name);
+                    crate::widgets::register(ui.ctx(), format!("button:exportGroup-{gi}"), r.rect);
+                    if r.clicked() {
+                        app.ui.group_open.insert(key.clone(), !open);
+                    }
+                    if !g.builtin && !g.name.is_empty() && r.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), Drag::Group(g.name.clone()));
+                    }
+                    drop_target(ui, &r, rect, dragging.as_deref(), DropOn::Group { name: &g.name, builtin: g.builtin }, &user_groups, &mut action);
+                    group_menu(&r, g, &mut action);
+                    // a group to be deleted asks once
+                    if delete.as_ref().is_some_and(|(is_g, n)| *is_g && *n == g.name) {
+                        ask_delete(ui, &t, &mut delete, &mut action, true, &g.name);
+                    }
+                    if !open {
+                        continue;
+                    }
+                    for (pi, p) in g.presets.iter().enumerate() {
+                        if let Some((Edit::RenamePreset(old), text)) = edit.as_mut()
+                            && *old == p.name
+                        {
+                            match edit_row(ui, "field:exportPresetRename", text, crate::i18n::tr("Preset name")) {
+                                Some(true) => action = Some(Action::RenamePreset(old.clone(), text.trim().to_string())),
+                                Some(false) => action = Some(Action::CancelEdit),
+                                None => {}
+                            }
+                            continue;
+                        }
+                        let loaded = !app.ui.settings.export_popup.last && app.ui.settings.export_popup.loaded == p.name;
+                        let ticked = app.ui.settings.export_popup.ticked.contains(&p.name);
+                        let name = crate::i18n::builtin_label(&p.name, p.builtin).to_string();
+                        let dot = if loaded && is_changed { "●" } else { "" };
+                        let row = Row { depth: 1, tick: Some(ticked.then_some(crate::icons::Icon::Check)), name: &name, end: dot, ..Row::default() };
+                        let (rect, r) = side_row(ui, ("preset", &p.name), &row, loaded, !p.builtin);
+                        crate::widgets::register(
+                            ui.ctx(),
+                            format!("button:exportPreset-{}-{gi}-{pi}", if p.builtin { "builtin" } else { "user" }),
+                            r.rect,
+                        );
+                        if r.clicked() {
+                            let on_tick = r.interact_pointer_pos().is_some_and(|pos| tick_rect(ui, rect, 1).contains(pos));
+                            action = Some(if on_tick { Action::Tick(p.name.clone()) } else { Action::Load(p.name.clone()) });
+                        }
+                        if !p.builtin && r.drag_started() {
+                            egui::DragAndDrop::set_payload(ui.ctx(), Drag::Preset(p.name.clone()));
+                        }
+                        drop_target(
+                            ui,
+                            &r,
+                            rect,
+                            dragging.as_deref(),
+                            DropOn::Preset {
+                                name: &p.name,
+                                builtin: p.builtin,
+                                group: &g.name,
+                                next: g.presets.get(pi + 1).map(|n| n.name.as_str()),
+                            },
+                            &user_groups,
+                            &mut action,
+                        );
+                        preset_menu(app, &r, p, &g.name, &list, &mut action);
+                        if delete.as_ref().is_some_and(|(is_g, n)| !*is_g && *n == p.name) {
+                            ask_delete(ui, &t, &mut delete, &mut action, false, &p.name);
+                        }
+                    }
+                    // a preset of that name is there: replace it or not
+                    if let Some((Edit::ReplacePreset(into), name)) = edit.as_ref()
+                        && *into == g.name
+                        && !g.builtin
+                    {
+                        ask_replace(ui, &t, &mut action, into, name);
+                    }
+                    // a new preset typed under this group
+                    if let Some((Edit::NewPreset(into), text)) = edit.as_mut()
+                        && *into == g.name
+                        && !g.builtin
+                    {
+                        match edit_row(ui, "field:exportPresetNew", text, crate::i18n::tr("Preset name")) {
+                            Some(true) => action = Some(Action::NewPreset(into.clone(), text.trim().to_string())),
+                            Some(false) => action = Some(Action::CancelEdit),
+                            None => {}
+                        }
                     }
                 }
-                // a preset of that name is there: replace it or not
-                if let Some((Edit::ReplacePreset(into), name)) = edit.as_ref()
-                    && *into == g.name
-                    && !g.builtin
-                {
-                    ask_replace(ui, &t, &mut action, into, name);
-                }
-                // a new preset typed under this group
-                if let Some((Edit::NewPreset(into), text)) = edit.as_mut()
-                    && *into == g.name
-                    && !g.builtin
-                {
-                    match edit_row(ui, "field:exportPresetNew", text, crate::i18n::tr("Preset name")) {
-                        Some(true) => action = Some(Action::NewPreset(into.clone(), text.trim().to_string())),
+                if let Some((Edit::NewGroup, text)) = edit.as_mut() {
+                    match edit_row(ui, "field:exportGroupNew", text, crate::i18n::tr("Group name")) {
+                        Some(true) => action = Some(Action::NewGroup(text.trim().to_string())),
                         Some(false) => action = Some(Action::CancelEdit),
                         None => {}
                     }
                 }
-            }
-            if let Some((Edit::NewGroup, text)) = edit.as_mut() {
-                match edit_row(ui, "field:exportGroupNew", text, crate::i18n::tr("Group name")) {
-                    Some(true) => action = Some(Action::NewGroup(text.trim().to_string())),
-                    Some(false) => action = Some(Action::CancelEdit),
-                    None => {}
-                }
-            }
-            // empty space: save, new group, files
-            let rest = ui.available_height().max(24.0);
-            let r = ui.allocate_response(vec2(ui.available_width(), rest), Sense::click());
-            r.context_menu(|ui| {
-                if ui.button(crate::i18n::tr("Save as new preset")).clicked() {
-                    action = Some(Action::StartEdit(Edit::NewPreset(String::new())));
-                    ui.close();
-                }
-                if ui.button(crate::i18n::tr("New group")).clicked() {
-                    action = Some(Action::StartEdit(Edit::NewGroup));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button(crate::i18n::tr("Import presets")).clicked() {
-                    action = Some(Action::Import);
-                    ui.close();
-                }
-                if ui.button(crate::i18n::tr("Save my presets to a file")).clicked() {
-                    action = Some(Action::SaveFile);
-                    ui.close();
-                }
-            });
-        });
+                // empty space: save, new group, files
+                let rest = ui.available_height().max(24.0);
+                let r = ui.allocate_response(vec2(ui.available_width(), rest), Sense::click());
+                r.context_menu(|ui| {
+                    if ui.button(crate::i18n::tr("Save as new preset")).clicked() {
+                        action = Some(Action::StartEdit(Edit::NewPreset(String::new())));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::tr("New group")).clicked() {
+                        action = Some(Action::StartEdit(Edit::NewGroup));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(crate::i18n::tr("Import presets")).clicked() {
+                        action = Some(Action::Import);
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::tr("Save my presets to a file")).clicked() {
+                        action = Some(Action::SaveFile);
+                        ui.close();
+                    }
+                });
+            },
+        );
         // New Preset, New Group
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -918,7 +927,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: e
     let two_columns = ui.available_width() >= 640.0;
     let ExportForm { opts, full_size, resize, preset_name, limit_kb, dir } = f;
     let left_w = if two_columns { SIDEBAR_W + 4.0 } else { 0.0 };
-    let cols = crate::dialog_frame::TwoColumns::begin(ui, id.with("export"), left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
+    let cols = crate::dialog_frame::TwoColumns::begin(ui, id, left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
     if two_columns {
         ui.scope_builder(egui::UiBuilder::new().max_rect(cols.left).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             let mut f = ExportForm {

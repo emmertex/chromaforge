@@ -18,6 +18,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -169,11 +170,7 @@ pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
                 app.ui.library_source = Some(app.session.source);
                 app.ui.library_union = app.session.union().map(<[_]>::to_vec).unwrap_or_default();
             }
-            // culling happens in Library's grid and loupe
-            app.ui.module = crate::module::ModuleId::Library;
-            if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid | crate::state::ViewMode::Detail) {
-                app.ui.view = app.ui.grid_style;
-            }
+            crate::module::to_library_for_import(app);
             if let Some(b) = app.session.browse.clone()
                 && std::path::Path::new(&b.path).is_dir()
                 && app.session.source != LibrarySource::Folder
@@ -221,7 +218,7 @@ pub fn keep_in_step(app: &mut LccApp) {
     }
     if browsing && app.ui.tab != Tab::Import && !developing {
         app.ui.tab = Tab::Import;
-        app.ui.module = crate::module::ModuleId::Library;
+        crate::module::to_library_for_import(app);
         enter(app);
     } else if !browsing && app.ui.import_was_browsing && app.ui.tab == Tab::Import {
         app.ui.tab = Tab::Library;
@@ -541,16 +538,22 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // each column's inner edge drags it (the handles are drawn after the contents, below); the widths are kept in the UI
     // state
     let limits = crate::state::LEFT_WIDTH;
-    let (sources_r, rest) = if wide {
+    // a narrow window shows the panes one at a time, chosen in the bar, whether or not the columns are hidden
+    // (Modern has no side panels to hide, and nothing on screen here to bring one back)
+    let always = crate::modern::on(app);
+    let left = wide && (always || crate::module::edge_visible(app, crate::module::Edge::Left));
+    let right = wide && (always || crate::module::edge_visible(app, crate::module::Edge::Right));
+    let pair = (left && right).then(|| area.width());
+    let (sources_r, rest) = if left {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, pair);
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
-    let (middle, settings_r) = if wide {
+    let (middle, settings_r) = if right {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, pair);
         (middle, Some((r, max)))
     } else {
         (rest, None)
@@ -577,7 +580,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // the handles after the contents, so a row reaching a column's edge doesn't take the drag
     if let Some((r, max)) = sources_r
-        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, true)
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, pair.is_some())
     {
         app.ui.import_sources_width = d.width;
         if d.shift {
@@ -585,7 +588,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     if let Some((r, max)) = settings_r
-        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, true)
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, pair.is_some())
     {
         app.ui.import_settings_width = d.width;
         if d.shift {
@@ -822,7 +825,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     scroll.spacing_mut().item_spacing.y = 0.0;
     crate::panels::left::in_own_column(&mut scroll, body, |scroll| {
-        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(scroll, |ui| {
+        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show_following(scroll, |ui| {
             if dense.is_some() {
                 ui.add_space(crate::look::style_of(ui).grid.step);
             }
@@ -1282,7 +1285,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
     // (one ordered stack: a single preset from older settings goes first, the import preset's name stays)
     app.ui.settings.import_tab.opts.fold_preset();
     let mut s = app.ui.settings.import_tab.clone();
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.add_space(12.0);
         ui.label(egui::RichText::new(crate::i18n::tr("Import Settings")).color(t.text).size(14.0).strong());
         ui.add_space(6.0);
@@ -1328,7 +1331,7 @@ fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut s = app.ui.settings.import_tab.clone();
     let Some(style) = crate::look::dense(ui) else { return };
     let was = crate::dialog_frame::set_lib_form(ui.ctx(), true);
-    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let g = style.grid;
         let (head, _) = ui.allocate_exact_size(vec2(ui.max_rect().width(), g.header_h), Sense::hover());

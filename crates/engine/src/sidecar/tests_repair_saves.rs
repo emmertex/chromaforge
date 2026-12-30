@@ -110,21 +110,10 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     let healthy = root.join("healthy.png");
                     png(&healthy);
                     let healthy_id = PhotoId(999);
-                    s.commit(
-                        "Healthy Photo",
-                        Op::AddPhoto {
-                            photo: Box::new(Photo::new(
-                                healthy_id,
-                                Source::File { path: healthy.to_string_lossy().into_owned() },
-                                "healthy.png",
-                                "PNG",
-                                4,
-                                3,
-                                "",
-                            )),
-                        },
-                    )
-                    .unwrap();
+                    let mut photo =
+                        Photo::new(healthy_id, Source::File { path: healthy.to_string_lossy().into_owned() }, "healthy.png", "PNG", 4, 3, "");
+                    photo.content_hash = Some("read".into());
+                    s.commit("Healthy Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
                     s.execute("photo.setMeta", &json!({"ids": [healthy_id.0], "title": "Healthy save"})).unwrap();
                     let packet = std::fs::read_to_string(sidecar_path(&healthy.to_string_lossy(), save_naming)).unwrap();
                     assert_eq!(parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().title.as_deref(), Some("Healthy save"));
@@ -136,6 +125,10 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     let collision = String::from_utf8(FOREIGN.to_vec()).unwrap().replace("Rating=\"2\"", "Rating=\"5\"").into_bytes();
                     let collision_path = if upper { preferred.clone() } else { destination.clone() };
                     std::fs::write(&collision_path, &collision).unwrap();
+                    // the collision has the original's size: give it the original's time too, or whether the write after it
+                    // calls it another app's change (and leaves a conflict) depends on a second having passed
+                    let written = std::fs::metadata(&old).unwrap().modified().unwrap();
+                    std::fs::File::options().write(true).open(&collision_path).unwrap().set_modified(written).unwrap();
                     s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Fresh title", "addKeywords": ["café"]})).unwrap();
                     assert_eq!(std::fs::read(&old).unwrap(), FOREIGN);
                     assert_eq!(std::fs::read(&collision_path).unwrap(), collision);
@@ -149,6 +142,12 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
                     s.execute("photo.setMeta", &json!({"title": "Final title"})).unwrap();
                     assert!(queued(&s).is_empty());
                     assert!(!old.exists());
+                    if switch {
+                        // this library never read the packet: it is moved into place and left for the person to settle
+                        assert_eq!(std::fs::read(&destination).unwrap(), FOREIGN);
+                        assert!(s.catalog.photo(id).unwrap().xmp.is_some_and(|x| x.disagrees));
+                        assert!(s.execute("photo.saveMetadataToFile", &json!({})).unwrap()["failed"].as_array().unwrap().is_empty());
+                    }
                     let packet = std::fs::read_to_string(&destination).unwrap();
                     assert!(packet.contains("fixture:Marker=\"keep-me\""));
                     let parsed = parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
@@ -174,6 +173,42 @@ fn autowrite_repairs_partial_rename_before_merging_foreign_xmp_across_library_sw
     }
 }
 
+/// A repair that copies (a stem sidecar a sibling shares) gives the packet a new time. The library's own packet, repaired
+/// so, is still written automatically: no other app changed it.
+#[test]
+fn a_copying_repair_is_not_taken_for_another_apps_change() {
+    let root = crate::tests_xmp::temp_dir("repair-save-copied");
+    let a = root.join("a.CR3");
+    let b = root.join("Trip.CR3");
+    std::fs::write(&a, b"physical raw").unwrap();
+    std::fs::write(root.join("a.jpg"), b"physical stem sibling").unwrap();
+    let old = sidecar_path(&a.to_string_lossy(), SidecarNaming::Stem);
+    let new = sidecar_path(&b.to_string_lossy(), SidecarNaming::Stem);
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: a.to_string_lossy().into_owned() }, "a.CR3", "CR3", 4, 3, "");
+    photo.content_hash = Some("read".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = crate::Selection::single(id);
+    s.xmp.naming = SidecarNaming::Stem;
+    assert!(s.execute("photo.saveMetadataToFile", &json!({})).unwrap()["failed"].as_array().unwrap().is_empty());
+    let fs = PartialRename { sidecar: old.clone(), photo: b.clone() };
+    let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
+    assert!(s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).is_err());
+    assert_eq!(queued(&s).len(), 1);
+    assert!(!new.exists());
+
+    s.xmp.auto_write = true;
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert!(queued(&s).is_empty());
+    assert!(old.exists(), "the sibling keeps its copy: the repair was a copy");
+    let packet = std::fs::read_to_string(&new).unwrap();
+    assert_eq!(parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().rating, Some(4));
+    assert!(!s.catalog.photo(id).unwrap().xmp.is_some_and(|x| x.disagrees));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn unowned_shared_stem_repair_does_not_block_healthy_jpeg_full_sidecar_save() {
     let root = crate::tests_xmp::temp_dir("repair-save-shared-stem");
@@ -190,11 +225,10 @@ fn unowned_shared_stem_repair_does_not_block_healthy_jpeg_full_sidecar_save() {
     let mut photo = Photo::new(raw_id, Source::File { path: raw.to_string_lossy().into_owned() }, "old.CR3", "CR3", 4, 3, "");
     photo.kind = MediaKind::Raw;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    s.catalog
-        .apply(Op::AddPhoto {
-            photo: Box::new(Photo::new(jpeg_id, Source::File { path: jpeg.to_string_lossy().into_owned() }, "Trip.jpg", "JPEG", 4, 3, "")),
-        })
-        .unwrap();
+    // (an original that was read: automatic writing leaves one that wasn't alone)
+    let mut healthy = Photo::new(jpeg_id, Source::File { path: jpeg.to_string_lossy().into_owned() }, "Trip.jpg", "JPEG", 4, 3, "");
+    healthy.content_hash = Some("read".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(healthy) }).unwrap();
     let fs = PartialRename { sidecar: old.clone(), photo: moved };
     let plans = s.plan_rename_with(&fs, &[raw_id], "Trip", 1);
     assert!(s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).is_err());

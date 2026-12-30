@@ -1,4 +1,5 @@
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use serde_json::json;
 
@@ -77,7 +78,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
 
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
 
-        let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
+        let traffic = crate::panels::topbar::window_buttons_width(app);
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("import-back"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
@@ -124,7 +125,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             go |= options_column(app, &mut c, &mut d, true);
         } else {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest.shrink(12.0)));
-            egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show(&mut c, |ui| {
+            egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show_following(&mut c, |ui| {
                 photos(app, ui, &mut d, Some((rest.height() * 0.45).max(CELL + 40.0)));
                 if !empty {
                     ui.add_space(8.0);
@@ -389,18 +390,21 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
     let rows = shown.len().div_ceil(cols);
     let row_h = CELL + 26.0;
     let height = max_h.unwrap_or(ui.available_height()).max(row_h);
-    egui::ScrollArea::vertical().id_salt("import-screen-grid").max_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-        let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * row_h), Sense::hover());
-        register(ui.ctx(), "import:grid", area.intersect(ui.clip_rect()));
-        for (k, i) in shown.iter().enumerate() {
-            let (c, r) = (k % cols, k / cols);
-            let local = Rect::from_min_size(pos2(c as f32 * (CELL + 6.0), r as f32 * row_h), vec2(CELL, CELL + 20.0));
-            if !local.intersects(viewport.expand(CELL)) {
-                continue;
+    egui::ScrollArea::vertical().id_salt("import-screen-grid").max_height(height).auto_shrink([false, false]).show_viewport_following(
+        ui,
+        |ui, viewport| {
+            let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * row_h), Sense::hover());
+            register(ui.ctx(), "import:grid", area.intersect(ui.clip_rect()));
+            for (k, i) in shown.iter().enumerate() {
+                let (c, r) = (k % cols, k / cols);
+                let local = Rect::from_min_size(pos2(c as f32 * (CELL + 6.0), r as f32 * row_h), vec2(CELL, CELL + 20.0));
+                if !local.intersects(viewport.expand(CELL)) {
+                    continue;
+                }
+                crate::import::candidate_cell(app, ui, d, *i, local.translate(area.min.to_vec2()));
             }
-            crate::import::candidate_cell(app, ui, d, *i, local.translate(area.min.to_vec2()));
-        }
-    });
+        },
+    );
 }
 
 fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, beside: bool) -> bool {
@@ -421,9 +425,12 @@ fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, bes
     };
     if beside {
         let room = ui.available_height() - button_h - 12.0;
-        egui::ScrollArea::vertical().id_salt("import-screen-options").max_height(room.max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
-            body(app, ui, d);
-        });
+        egui::ScrollArea::vertical().id_salt("import-screen-options").max_height(room.max(80.0)).auto_shrink([false, false]).show_following(
+            ui,
+            |ui| {
+                body(app, ui, d);
+            },
+        );
     } else if !d.immich {
         body(app, ui, d);
     }
@@ -751,6 +758,26 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                     }
                 });
             });
+        }
+        // Lightroom Classic's Into Subfolder: one folder inside Into, the Folders below inside it
+        let r = crate::dialog_frame::checkbox(ui, &mut d.into_subfolder, crate::i18n::tr("Into Subfolder"));
+        register(ui.ctx(), "check:importSubfolder", r.rect);
+        if d.into_subfolder {
+            form_row(ui, "Subfolder", |ui| {
+                if crate::dialog_frame::lib_form(ui) {
+                    let rect = ui.max_rect();
+                    let tf =
+                        crate::text_field::TextField::singleline("field:importSubfolder", &mut d.subfolder).hint(crate::i18n::tr("Subfolder name"));
+                    crate::panels::lib_form::text_in(ui, rect, tf, "field:importSubfolder", 1);
+                    return;
+                }
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut d.subfolder).hint_text(crate::i18n::tr("Subfolder name")).desired_width(f32::INFINITY));
+                register(ui.ctx(), "field:importSubfolder", r.rect);
+            });
+            if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
+                note(ui, egui::RichText::new(e).color(t.caution));
+            }
         }
         form_row(ui, "Folders", |ui| {
             let opts = [("date", "By day"), ("month", "By month"), ("flat", "One folder"), ("custom", "Custom…")];

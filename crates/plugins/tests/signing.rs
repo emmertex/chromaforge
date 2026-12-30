@@ -65,6 +65,12 @@ fn install(m: &mut Manager, bytes: &[u8], answer: &SignerAnswer) -> lcc_plugins:
     m.install_loaded_as(plugin, bytes, None, false, false, answer).map(|i| i.plugin.manifest().version.clone())
 }
 
+/// [`install`] as the user's own pick in the Plug-in Manager.
+fn install_by_user(m: &mut Manager, bytes: &[u8], answer: &SignerAnswer) -> lcc_plugins::Result<String> {
+    let plugin = m.load(bytes)?;
+    m.install_loaded_as(plugin, bytes, None, false, true, answer).map(|i| i.plugin.manifest().version.clone())
+}
+
 fn pinned(m: &Manager) -> Option<String> {
     m.pin(ID).and_then(|p| p.signer()).map(|s| s.fingerprint())
 }
@@ -213,9 +219,20 @@ fn another_signer_or_an_unsigned_file_installs_only_on_the_users_yes() {
     assert!(matches!(install(&mut m, &stamped("3.0.0"), &SignerAnswer::Signer(fp(2))), Err(Error::Signer(_))));
     install(&mut m, &stamped("3.0.0"), &SignerAnswer::Unsigned).unwrap();
     assert_eq!(m.pin(ID), Some(Pin::None), "no pin for an unsigned plug-in");
-    // installed unsigned: its first signed version pins without asking
-    install(&mut m, &signed("4.0.0", 3), &SignerAnswer::None).unwrap();
+    // installed unsigned: the user's own pick of a signed version pins without asking, one from a
+    // command (an agent, a script) needs the yes to that signer
+    let e = install(&mut m, &signed("4.0.0", 3), &SignerAnswer::None).unwrap_err().to_string();
+    assert!(e.contains("was installed unsigned") && e.contains(&fp(3)) && e.contains("acceptSigner"), "{e}");
+    assert_eq!(m.pin(ID), Some(Pin::None), "nothing changed");
+    assert!(matches!(install(&mut m, &signed("4.0.0", 3), &SignerAnswer::Signer(fp(2))), Err(Error::Signer(_))), "a yes to another signer");
+    assert!(matches!(install(&mut m, &signed("4.0.0", 3), &SignerAnswer::Unsigned), Err(Error::Signer(_))), "and to unsigned");
+    assert_eq!(install(&mut m, &stamped("3.1.0"), &SignerAnswer::None).unwrap(), "3.1.0", "unsigned over unsigned: as before");
+    install(&mut m, &signed("4.0.0", 3), &SignerAnswer::Signer(fp(3))).unwrap();
     assert_eq!(pinned(&m), Some(fp(3)));
+    let mut m = Manager::in_memory();
+    install(&mut m, &stamped("1.0.0"), &SignerAnswer::None).unwrap();
+    install_by_user(&mut m, &signed("2.0.0", 3), &SignerAnswer::None).unwrap();
+    assert_eq!(pinned(&m), Some(fp(3)), "the user's own pick pins without asking");
 }
 
 #[test]
@@ -256,7 +273,7 @@ fn a_file_that_no_longer_matches_its_pin_doesnt_load_and_keeps_its_grant() {
     std::fs::write(&file, signed("1.0.0", 2)).unwrap();
     let mut m = Manager::open(&dir).unwrap();
     assert!(matches!(install(&mut m, &signed("1.0.0", 2), &SignerAnswer::None), Err(Error::Signer(_))), "still needs the yes");
-    install(&mut m, &signed("1.0.0", 2), &SignerAnswer::Signer(fp(2))).unwrap();
+    install_by_user(&mut m, &signed("1.0.0", 2), &SignerAnswer::Signer(fp(2))).unwrap();
     assert_eq!(m.get(ID).unwrap().grant, grant, "the grant was kept for it");
     assert_eq!(pinned(&m), Some(fp(2)));
 }
@@ -356,7 +373,7 @@ fn going_back_checks_the_kept_file_against_the_signer_recorded_with_it() {
     let d = folder("rollback-was-unsigned");
     let mut m = Manager::open(&d).unwrap();
     install(&mut m, &stamped("1.0.0"), &SignerAnswer::None).unwrap();
-    install(&mut m, &signed("2.0.0", 1), &SignerAnswer::None).unwrap();
+    install_by_user(&mut m, &signed("2.0.0", 1), &SignerAnswer::None).unwrap();
     std::fs::write(d.join("previous").join(format!("{ID}.wasm")), signed("1.0.0", 2)).unwrap();
     assert!(matches!(m.rollback(ID), Err(Error::Signer(_))));
 

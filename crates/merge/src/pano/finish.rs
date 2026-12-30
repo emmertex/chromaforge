@@ -5,11 +5,12 @@
 //!   `amount` blends between the identity and that stretch. (A simple, documented alternative to
 //!   content-preserving mesh warps.)
 //! - **Auto crop**: the largest axis-aligned rectangle of fully valid pixels (maximal rectangle in a
-//!   binary matrix via a per-row histogram and a monotone stack, O(w·h)).
+//!   binary matrix via a per-row histogram and a monotone stack, O(w·h)), on a grid of at most 1500
+//!   cells a side: above that size it can fall short of the largest by a cell on each side.
 //! - **Fill edges**: transparent areas are filled by push–pull diffusion of the surrounding pixels
 //!   in log space (no patch synthesis).
 
-use lcc_raster::{Plane, Rgb32f};
+use lcc_raster::{AllocError, Plane, Rgb32f};
 use rayon::prelude::*;
 
 use super::blend::{Buf, push_pull};
@@ -63,12 +64,33 @@ fn edges(alpha: &Plane, vertical: bool) -> Option<(Vec<f64>, Vec<f64>)> {
     Some((smooth(&lo), smooth(&hi)))
 }
 
-fn stretch(img: &Rgb32f, alpha: &Plane, amount: f64, vertical: bool) -> (Rgb32f, Plane) {
-    let Some((lo, hi)) = edges(alpha, vertical) else { return (img.clone(), alpha.clone()) };
+/// `img` at `(x, y)` from the covered pixels only: Lanczos-3 where all the 6 × 6 it reads are covered, else the
+/// coverage-weighted mean of the four nearest (black when none is covered). Beyond the coverage the canvas is black,
+/// which Lanczos would ring into the pixels along the edge.
+fn sample_covered(img: &Rgb32f, alpha: &Plane, x: f32, y: f32) -> [f32; 3] {
+    let (fx, fy) = ((x - 0.5).floor(), (y - 0.5).floor());
+    let (x0, y0) = (fx as isize, fy as isize);
+    if (-2..=3).all(|j| (-2..=3).all(|i| alpha.get_clamped(x0 + i, y0 + j) >= 0.999)) {
+        return img.sample_lanczos3(x, y);
+    }
+    let (tx, ty) = (x - 0.5 - fx, y - 0.5 - fy);
+    let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+    for (i, j, w) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+        let w = w * alpha.get_clamped(x0 + i, y0 + j).clamp(0.0, 1.0);
+        let p = img.get_clamped(x0 + i, y0 + j);
+        sum = std::array::from_fn(|c| sum[c] + w * p[c]);
+        weight += w;
+    }
+    if weight > 1e-6 { sum.map(|v| v / weight) } else { [0.0; 3] }
+}
+
+/// One direction of the warp; `None` when the coverage gives no edges to stretch.
+fn stretch(img: &Rgb32f, alpha: &Plane, amount: f64, vertical: bool) -> Result<Option<(Rgb32f, Plane)>, AllocError> {
+    let Some((lo, hi)) = edges(alpha, vertical) else { return Ok(None) };
     let (w, h) = (img.width, img.height);
     let len = if vertical { h } else { w } as f64;
-    let mut out = Rgb32f::new(w, h);
-    let mut oa = Plane::new(w, h);
+    let mut out = Rgb32f::try_new(w, h)?;
+    let mut oa = Plane::try_new(w, h)?;
     out.data.par_chunks_mut(w).zip(oa.data.par_chunks_mut(w)).enumerate().for_each(|(y, (row, arow))| {
         for x in 0..w {
             let (i, k) = if vertical { (x, y) } else { (y, x) };
@@ -76,21 +98,24 @@ fn stretch(img: &Rgb32f, alpha: &Plane, amount: f64, vertical: bool) -> (Rgb32f,
             let src = lo[i] + t * (hi[i] - lo[i]);
             let s = (1.0 - amount) * (k as f64 + 0.5) + amount * src;
             let (sx, sy) = if vertical { (x as f32 + 0.5, s as f32) } else { (s as f32, y as f32 + 0.5) };
-            row[x] = img.sample_lanczos3(sx, sy);
+            row[x] = sample_covered(img, alpha, sx, sy);
             arow[x] = crate::features::bilinear(alpha, sx, sy);
         }
     });
-    (out, oa)
+    Ok(Some((out, oa)))
 }
 
 /// Boundary warp by `amount` (0..1).
-pub fn boundary_warp(img: &Rgb32f, alpha: &Plane, amount: f64) -> (Rgb32f, Plane) {
-    if amount <= 0.0 {
-        return (img.clone(), alpha.clone());
+pub fn boundary_warp(mut img: Rgb32f, mut alpha: Plane, amount: f64) -> Result<(Rgb32f, Plane), AllocError> {
+    if amount > 0.0 {
+        let amount = amount.min(1.0);
+        for vertical in [true, false] {
+            if let Some((i, a)) = stretch(&img, &alpha, amount, vertical)? {
+                (img, alpha) = (i, a);
+            }
+        }
     }
-    let amount = amount.min(1.0);
-    let (i1, a1) = stretch(img, alpha, amount, true);
-    stretch(&i1, &a1, amount, false)
+    Ok((img, alpha))
 }
 
 /// Largest axis-aligned rectangle where `alpha ≥ 0.999`: (x, y, w, h) in pixels.
@@ -145,28 +170,29 @@ pub fn auto_crop(alpha: &Plane) -> Option<(usize, usize, usize, usize)> {
     Some((x, y, (best.3 * f).min(w - x), (best.4 * f).min(h - y)))
 }
 
-/// Fill transparent pixels (alpha < 1) from their surroundings; returns the image with alpha 1.
-pub fn fill_edges(img: &Rgb32f, alpha: &Plane) -> Rgb32f {
+/// Fill transparent pixels (alpha < 1) from their surroundings; returns the image with alpha 1. A partly covered
+/// pixel holds the colour of its covered part (as [`boundary_warp`] leaves it) and is mixed with the fill by its alpha.
+pub fn fill_edges(mut img: Rgb32f, alpha: &Plane) -> Result<Rgb32f, AllocError> {
     let (w, h) = (img.width, img.height);
-    let mut b = Buf::new(w, h, 3);
+    let mut b = Buf::try_new(w, h, 3)?;
     for (i, p) in img.data.iter().enumerate() {
         for c in 0..3 {
             b.data[i * 3 + c] = (p[c].max(1e-6)).ln();
         }
     }
-    let wgt: Vec<f32> = alpha.data.iter().map(|a| if *a >= 0.999 { 1.0 } else { 0.0 }).collect();
-    push_pull(&mut b, &wgt);
-    let mut out = img.clone();
-    for (i, p) in out.data.iter_mut().enumerate() {
+    let mut wgt = lcc_raster::try_vec(alpha.data.len(), 0f32, w, h)?;
+    for (v, a) in wgt.iter_mut().zip(&alpha.data) {
+        *v = if *a >= 0.999 { 1.0 } else { 0.0 };
+    }
+    push_pull(&mut b, &wgt)?;
+    for (i, p) in img.data.iter_mut().enumerate() {
         let a = alpha.data[i].clamp(0.0, 1.0);
         if a < 0.999 {
             let f = [0, 1, 2].map(|c| b.data[i * 3 + c].exp());
-            // the warped/blended edge pixels are premultiplied-like: un-premultiply then mix
-            let v = if a > 1e-3 { p.map(|v| v / a) } else { [0.0; 3] };
-            *p = [0, 1, 2].map(|c| v[c] * a + f[c] * (1.0 - a));
+            *p = [0, 1, 2].map(|c| p[c] * a + f[c] * (1.0 - a));
         }
     }
-    out
+    Ok(img)
 }
 
 #[cfg(test)]
@@ -199,12 +225,34 @@ mod tests {
             }
         }
         let before = a.data.iter().filter(|v| **v >= 0.5).count();
-        let (_, a2) = boundary_warp(&img, &a, 1.0);
+        let (_, a2) = boundary_warp(img.clone(), a.clone(), 1.0).unwrap();
         let after = a2.data.iter().filter(|v| **v >= 0.5).count();
         assert!(after as f64 > 0.97 * (w * h) as f64 && after > before, "{before} → {after}");
-        let (_, a0) = boundary_warp(&img, &a, 0.0);
+        let (_, a0) = boundary_warp(img.clone(), a.clone(), 0.0).unwrap();
         assert_eq!(a0, a);
-        let filled = fill_edges(&img, &a);
+        let filled = fill_edges(img, &a).unwrap();
         assert!(filled.data.iter().all(|p| p[0] > 0.0));
+    }
+
+    /// The warp samples only covered pixels: beyond the panorama the canvas is black, and Lanczos reaching into it darkened
+    /// pixels along the edge that the crop then kept.
+    #[test]
+    fn warping_a_flat_field_leaves_no_dark_fringe() {
+        let (w, h) = (200, 100);
+        let mut a = Plane::new(w, h);
+        for x in 0..w {
+            let dip = (10.0 * (1.0 - ((x as f32 - 100.0) / 100.0).powi(2))) as usize;
+            for y in dip..h - dip {
+                a.set(x, y, 1.0);
+            }
+        }
+        let img = Rgb32f::from_fn(w, h, |x, y| if a.get(x, y) > 0.5 { [0.5; 3] } else { [0.0; 3] });
+        let (warped, alpha) = boundary_warp(img, a, 1.0).unwrap();
+        let worst = warped.data.iter().zip(&alpha.data).filter(|(_, a)| **a >= 0.999).map(|(p, _)| (p[0] - 0.5).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "{worst}");
+        // and filling the rest makes the whole canvas that colour, the partly covered pixels included
+        let filled = fill_edges(warped, &alpha).unwrap();
+        let worst = filled.data.iter().map(|p| (p[0] - 0.5).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "filled: {worst}");
     }
 }

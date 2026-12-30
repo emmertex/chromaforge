@@ -145,7 +145,7 @@ pub struct Peer {
     /// Unix seconds.
     pub paired_at: u64,
     /// Where to reach it when mDNS can't (a VPN such as Tailscale): "host:port", the host a name or
-    /// an IP. Optional; set by editing `peers.json`.
+    /// an IP. Optional; set by hand, or by a pairing with a typed address (on both sides).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 }

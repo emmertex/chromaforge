@@ -130,11 +130,15 @@ pub const HDR_LOUPE: u8 = 0;
 pub const HDR_BEFORE: u8 = 1;
 pub const HDR_SECOND: u8 = 2;
 pub const HDR_COMPARE: u8 = 8;
-pub const HDR_ZOOMED: u8 = 32;
+pub const HDR_ZOOMED: u8 = 64;
 /// The first [`crate::HdrOutput::upload`] slot of the zoomed panes' recent windows
 /// ([`HDR_WINDOW_RING`] each, after the views' own slots): a window kept for going back to it
 /// has a texture of its own, so a new window never overwrites one still drawn.
-const HDR_RING_SLOTS: u8 = 64;
+const HDR_RING_SLOTS: u8 = 128;
+// Each range ends before the next begins, with a full Survey: the views of the Compare / Survey
+// photos, the zoomed panes' views, then the upload slots of the zoomed panes' recent windows.
+const _: () = assert!(HDR_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_ZOOMED as usize);
+const _: () = assert!(HDR_ZOOMED as usize + PANE_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_RING_SLOTS as usize);
 /// The view whose frame upload slot `slot` ([`Renderer::hdr_upload_slot`]) holds.
 pub fn hdr_slot_view(slot: u8) -> u8 {
     match slot.checked_sub(HDR_RING_SLOTS) {
@@ -284,6 +288,8 @@ pub struct Tex {
     /// Where the picture lies in its photo and the look it has ([`lcc_engine::placement`]): the
     /// loupe draws it cut to the photo's current crop.
     pub placement: Option<lcc_engine::placement::Placement>,
+    /// Made for a monitor profile no longer in use: shown until its replacement arrives, never counted as current.
+    pub stale: bool,
 }
 
 impl Tex {
@@ -355,6 +361,8 @@ struct Requested {
 struct Queued {
     slot: Slot,
     priority: u32,
+    /// As in the pool ([`JobPool::reorder`]).
+    rank: u32,
     seq: u64,
     job: RenderJob,
 }
@@ -532,7 +540,8 @@ pub struct Renderer {
     hdr_kept: HashMap<u8, Vec<HdrView>>,
     /// How many recent windows a zoomed view keeps ([`Self::set_hdr_cache`]).
     hdr_windows_kept: usize,
-    /// The zoomed panes' upload slots that hold a texture ([`Self::hdr_unused_slots`]).
+    /// The zoomed panes' upload slots that hold a texture, ring slots and their own
+    /// ([`Self::hdr_unused_slots`]).
     hdr_ring_textures: std::collections::BTreeSet<u8>,
     hdr_geometry: HashMap<u8, HdrGeometry>,
     /// How long each view's latest HDR render took (ms): what a high quality drag times when the
@@ -552,6 +561,9 @@ pub struct Renderer {
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
     quick_tried: HashMap<Slot, u64>,
+    /// The photos whose waiting thumbnail render Auto Sync asked for ([`crate::LccApp::sync_catchup`]): never dropped,
+    /// and back at Auto Sync's place when the filmstrip cell that moved one up is out of view ([`crate::film_queue`]).
+    pub(crate) sync_asked: std::collections::HashSet<PhotoId>,
     /// Jobs that failed (unreadable or missing file…), by slot and job key, with the error and
     /// the photo: not requested again until the key changes (an edit, another size) — the grid
     /// asks every frame.
@@ -580,6 +592,8 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
+    /// The filter registry's generation at the last [`Self::poll`].
+    filters_generation: Option<u64>,
     /// Renders that failed because the original file is missing, by slot and job key, with the availability's gone
     /// generation then. Unlike other failures they are not asked for again when the catalog changes (a missing
     /// file is not helped by a rating): only once a file is found gone or back, or a relink gives the photo
@@ -632,9 +646,6 @@ pub struct Renderer {
     /// Bytes still pooled after the last idle trim ([`Self::trim_when_idle`]).
     #[cfg(not(target_arch = "wasm32"))]
     pooled_after_trim: u64,
-    /// Surface is extended linear sRGB (macOS EDR / Windows scRGB): skip monitor profile
-    /// conversion, let the compositor do it (P2-3).
-    surface_is_extended_linear: bool,
     /// Draws GPU-resident renders; with it, interactive drafts of views stay on the GPU.
     screen: Option<Box<dyn ScreenTextures>>,
     /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
@@ -653,6 +664,8 @@ pub const BIG_UPLOAD_BYTES: usize = 32 << 20;
 
 /// The [`Slot::Prefetch`] of the open photo's full-resolution source, decoded ahead of a zoom to 1:1.
 pub const FULL_SOURCE_PREFETCH: u8 = 2;
+/// The [`Slot::Prefetch`] of a surveyed photo's original, decoded ahead of a zoom.
+pub const SURVEY_ORIGINAL_PREFETCH: u8 = u8::MAX;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed. On a phone,
 /// whose GPU buffers are RAM the system wants back, a second and a half: 820 MB sat idle in its pool,
@@ -680,10 +693,15 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads =
-            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { default_worker_threads() };
         Self::with_worker_threads(threads)
     }
+}
+
+/// The render workers this machine and memory budget get: the fewer of the cores' and the budget's, at most
+/// [`MAX_WORKERS`]. [`Renderer::default`] starts this many, and `bench-cull` times thumbnails with as many.
+pub fn default_worker_threads() -> usize {
+    JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers).clamp(1, MAX_WORKERS)
 }
 
 /// The most render workers whatever the memory. Each holds a photo's worth of float planes while it
@@ -785,6 +803,7 @@ impl Renderer {
             window_req: HashMap::new(),
             window_shown: HashMap::new(),
             quick_tried: HashMap::new(),
+            sync_asked: std::collections::HashSet::new(),
             failed: HashMap::new(),
             thumb_failures: HashMap::new(),
             quick_unavailable: std::collections::HashSet::new(),
@@ -792,6 +811,7 @@ impl Renderer {
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
             catalog_rev: 0,
+            filters_generation: None,
             offline_failed: HashMap::new(),
             gone_generation: 0,
             prefetched: HashMap::new(),
@@ -813,20 +833,9 @@ impl Renderer {
             idle: None,
             #[cfg(not(target_arch = "wasm32"))]
             pooled_after_trim: 0,
-            surface_is_extended_linear: false,
             screen: None,
             natives: HashMap::new(),
             native_frames: HashMap::new(),
-        }
-    }
-
-    /// Set whether the surface is extended linear sRGB (macOS EDR / Windows scRGB). When true,
-    /// skip monitor profile conversion and let the compositor do it (P2-3).
-    pub fn set_surface_extended_linear(&mut self, extended: bool) {
-        if self.surface_is_extended_linear != extended {
-            self.surface_is_extended_linear = extended;
-            // Forget all textures so they are re-rendered without the display profile.
-            self.forget_all();
         }
     }
 }
@@ -852,7 +861,7 @@ impl Renderer {
             return false;
         }
         let slot = Slot::Thumb(photo.id);
-        if quick && !self.textures.contains_key(&slot) {
+        if quick && !self.has_current(slot) {
             // Stand-in path (`grid::request_thumb`): the embedded preview is still on its way, or
             // the real thumbnail is requested at the background priority whatever the caller's.
             let quick_slot = Slot::ThumbQuick(photo.id);
@@ -931,6 +940,14 @@ impl Renderer {
         self.missing_originals.insert(id);
     }
 
+    /// Forget which thumbnail each photo that runs a plug-in filter has, so its cell asks again (the filter's
+    /// installed build is part of the thumbnail's key).
+    fn forget_filtered_thumbs(&mut self) {
+        let plain = |photo: &std::sync::Weak<lcc_catalog::Photo>| photo.upgrade().is_some_and(|p| p.develop.plugin_filters.is_empty());
+        self.thumb_inputs.retain(|_, (photo, ..)| plain(photo));
+        self.embedded_thumbs.retain(|_, (photo, ..)| plain(photo));
+    }
+
     /// Forget photo `id`'s remembered thumbnail failures, so its cell asks again.
     fn lift_thumb_failures(&mut self, id: PhotoId) {
         for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
@@ -996,20 +1013,33 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::NavHover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
+        matches!(
+            slot,
+            Slot::Main
+                | Slot::Window(_)
+                | Slot::Tile { .. }
+                | Slot::Before
+                | Slot::Hover
+                | Slot::NavHover
+                | Slot::Compare(_)
+                | Slot::Second
+                | Slot::Show(_)
+        )
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
     /// the display profile in use.
     pub fn job_for(&self, slot: Slot, job: RenderJob) -> RenderJob {
-        // When the surface is extended linear sRGB (macOS EDR / Windows scRGB), skip monitor
-        // profile conversion: the compositor owns it (P2-3).
         if !Self::renders_for_display(slot) {
             return job;
         }
-        let job = if self.surface_is_extended_linear { job } else { job.with_display(self.display.clone()) };
+        // (in a window that shows HDR too: the picture is converted for the profile afterwards anyway, so rendering it
+        // in sRGB only lost the colours beyond it)
+        let job = job.with_display(self.display.clone());
         // a drag's drafts are only drawn: they may stay on the GPU when the window can show them
-        if self.screen.is_some() && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
+        // (a zoomed view's window and tiles come back as pixels: tiles are cut from them)
+        let zoomed = matches!(slot, Slot::Window(_) | Slot::Tile { .. });
+        if self.screen.is_some() && !zoomed && job.request.quality == lcc_engine::pipeline::Quality::Draft { job.on_screen() } else { job }
     }
 
     /// Show GPU-resident renders through `screen` from now on (the desktop app, once its GPU
@@ -1104,6 +1134,7 @@ impl Renderer {
                 t.ms = ms;
                 t.quick = None;
                 t.placement = r.placement;
+                t.stale = false;
             }
             None => {
                 // (`tex` is never drawn while `native` is set)
@@ -1121,6 +1152,7 @@ impl Renderer {
                     warnings: Vec::new(),
                     native: Some(id),
                     placement: r.placement,
+                    stale: false,
                 };
                 self.textures.insert(slot, t);
             }
@@ -1142,9 +1174,82 @@ impl Renderer {
     /// texture is made again for the new one.
     pub fn set_display(&mut self, display: Option<Arc<lcc_engine::display::Display>>) {
         if display.as_ref().map(|d| d.id()) != self.display_id() {
-            self.forget_all();
+            self.outdate_pictures();
         }
         self.display = display;
+    }
+
+    /// The pool job that runs `run` for `slot` ([`Self::run_for`]). A panic anywhere in it (the render, or making
+    /// its image ready) is answered with `failed`: the slot waits for an answer to every request.
+    fn pool_job(
+        slot: Slot,
+        failed: RenderResult,
+        run: impl FnOnce() -> RenderResult + Send + 'static,
+        display: Option<Arc<lcc_engine::display::Display>>,
+        headroom: Option<f32>,
+    ) -> lcc_preview::pool::Job<Finished> {
+        Box::new(move || {
+            lcc_engine::guard::catch("preparing the picture", move || Self::run_for(slot, run, &display, headroom)).unwrap_or_else(|e| Finished {
+                result: RenderResult { rendered: Err(e), ..failed },
+                color: None,
+                texels: None,
+            })
+        })
+    }
+
+    /// The monitor profile changes: every picture held was made for the one before. They stay, so the views aren't
+    /// blank, but count as missing until a new one arrives ([`Tex::stale`]). Whatever is being made is dropped,
+    /// and so is everything that isn't on screen as it is (kept and prepared pictures, stage caches, failures).
+    fn outdate_pictures(&mut self) {
+        self.requests.clear();
+        self.shown_ids.clear();
+        self.epoch = lcc_preview::next_tick();
+        self.pool.reprioritize(|_, _| None);
+        self.pending.clear();
+        self.queue.clear();
+        self.thumb_inputs.clear();
+        self.embedded_thumbs.clear();
+        self.kept_views.clear();
+        self.full_views.clear();
+        self.main_drafts.clear();
+        self.stages.clear();
+        self.quick_tried.clear();
+        self.failed.clear();
+        self.thumb_failures.clear();
+        self.quick_unavailable.clear();
+        self.offline_failed.clear();
+        self.prefetched.clear();
+        self.ready_views.clear();
+        self.adopted.clear();
+        self.held.clear();
+        self.tile_meta.clear();
+        self.window_req.clear();
+        self.tiny.clear();
+        // (made ahead and never drawn from where they are)
+        self.textures.retain(|slot, _| !matches!(slot, Slot::QuickAhead(_)));
+        for t in self.textures.values_mut() {
+            t.stale = true;
+        }
+        self.tiles.outdate();
+    }
+
+    /// Whether `slot` holds a picture made for the monitor profile in use: what a caller that asks only for a
+    /// missing picture goes by.
+    pub fn has_current(&self, slot: Slot) -> bool {
+        self.textures.get(&slot).is_some_and(|t| !t.stale)
+    }
+
+    /// A render for `slot` failed: an outdated picture there would stay in the old colours for good, so it goes
+    /// (and so do the outdated tiles the render was to replace).
+    fn drop_outdated(&mut self, slot: Slot) {
+        if self.textures.get(&slot).is_some_and(|t| t.stale) {
+            self.release(slot);
+        }
+        if let Some(batch) = self.tile_meta.get(&slot) {
+            let keys: std::collections::HashSet<_> = batch.tiles.iter().map(|t| t.0).collect();
+            let gone: std::collections::HashSet<_> = keys.into_iter().filter(|k| self.tiles.is_outdated(k)).collect();
+            self.tiles.retain(|k| !gone.contains(k));
+        }
     }
 
     /// Run `job` for `slot` and make its image ready for `display` (on the worker thread). An
@@ -1211,7 +1316,9 @@ impl Renderer {
             // different priorities (the Slideshow and Print modules and their filmstrip) took it in turns every frame
             return k != key || (p < priority && self.is_queued(slot));
         }
-        if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
+        if self.textures.get(&slot).is_some_and(|t| t.key == key && !t.stale)
+            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev)
+        {
             return false;
         }
         // the original is missing: not asked for again until a file is found gone or back
@@ -1292,7 +1399,7 @@ impl Renderer {
     /// Is the slot's current texture (or pending request) already for `key`?
     /// Key of what `slot` shows or is rendering next (the pending request wins).
     pub fn wanted(&self, slot: Slot) -> Option<u64> {
-        self.pending.get(&slot).map(|p| p.0).or_else(|| self.textures.get(&slot).map(|t| t.key))
+        self.pending.get(&slot).map(|p| p.0).or_else(|| self.textures.get(&slot).filter(|t| !t.stale).map(|t| t.key))
     }
 
     pub fn is_current(&self, slot: Slot, key: u64) -> bool {
@@ -1357,16 +1464,26 @@ impl Renderer {
     /// older one is worth nothing kept), else one of its ring that no frame shown or kept uses
     /// (the oldest kept one's when all are).
     pub fn hdr_upload_slot(&mut self, view: u8, window: Option<lcc_pipeline::PixelWindow>) -> u8 {
-        let Some(base) = view.checked_sub(HDR_ZOOMED).and_then(|pane| pane.checked_mul(HDR_WINDOW_RING)).and_then(|o| HDR_RING_SLOTS.checked_add(o))
-        else {
-            return view;
+        let ring = view.checked_sub(HDR_ZOOMED).and_then(|pane| pane.checked_mul(HDR_WINDOW_RING)).and_then(|o| HDR_RING_SLOTS.checked_add(o));
+        let slot = match ring.and_then(|base| Some((base, base.checked_add(HDR_WINDOW_RING - 1)?))) {
+            Some((base, last)) => self.ring_slot(view, window, base, last),
+            None => view,
         };
-        let Some(last) = base.checked_add(HDR_WINDOW_RING - 1) else { return view };
-        let slot = self.ring_slot(view, window, base, last);
-        if slot >= HDR_RING_SLOTS {
+        // (a zoomed pane's texture is freed once nothing shows it, one of its ring or not)
+        if view >= HDR_ZOOMED {
             self.hdr_ring_textures.insert(slot);
         }
         slot
+    }
+
+    /// Forget the HDR frame view `view` shows: it no longer shows the photo as it is.
+    pub(crate) fn forget_hdr_frame(&mut self, view: u8) {
+        self.hdr_view.remove(&view);
+    }
+
+    /// Forget the earlier HDR windows zoomed pane `pane` keeps.
+    pub(crate) fn drop_hdr_history(&mut self, pane: u8) {
+        self.hdr_kept.remove(&HDR_ZOOMED.saturating_add(pane));
     }
 
     fn ring_slot(&mut self, view: u8, window: Option<lcc_pipeline::PixelWindow>, base: u8, last: u8) -> u8 {
@@ -1471,7 +1588,7 @@ impl Renderer {
         if self.offload.is_some() {
             self.seq += 1;
             self.queue.retain(|q| q.slot != slot);
-            self.queue.push(Queued { slot, priority, seq: self.seq, job });
+            self.queue.push(Queued { slot, priority, rank: 0, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
         }
@@ -1482,7 +1599,8 @@ impl Renderer {
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
-        let run: lcc_preview::pool::Job<Finished> = Box::new(move || {
+        let failed = job.failure(String::new());
+        let run = move || {
             // the neighbours prepared ahead take turns at the GPU behind the view's own renders
             // and keep one short submission queued at a time, so the window's frames slot in
             // between (`lcc_gpu::as_batch`); a thumbnail on screen does not wait for an
@@ -1496,8 +1614,9 @@ impl Renderer {
                 _ if slot == Slot::Main => lcc_engine::memory::in_foreground(|| job.run()),
                 _ => job.run(),
             };
-            Self::run_for(slot, run, &display, headroom)
-        });
+            run()
+        };
+        let run = Self::pool_job(slot, failed, run, display, headroom);
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
         } else if cached {
@@ -1554,15 +1673,9 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            Box::new(move || {
-                let run = || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
-                Self::run_for(slot, run, &display, None)
-            }),
-        );
+        let failed = job.failure(String::new());
+        let run = move || if background { lcc_engine::memory::in_background(|| job.run()) } else { job.run() };
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
     }
 
     /// Whether a [`Slot::QuickAhead`] stand-in of `photo` for `key` is made (or being made).
@@ -1650,13 +1763,41 @@ impl Renderer {
         self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
         let key = job.key;
         let display = self.display.clone();
-        self.pool.submit(
-            slot,
-            key,
-            priority,
-            // (behind the view's own renders at the GPU, one short submission queued at a time)
-            Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run())), &display, None)),
-        );
+        let failed = job.failure(String::new());
+        // (behind the view's own renders at the GPU, one short submission queued at a time)
+        let run = move || lcc_engine::memory::in_background(|| lcc_engine::gpu::as_batch(|| job.run()));
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, display, None));
+    }
+
+    /// Decode an original ahead of a zoom in Survey ([`RenderJob::load_only`]), behind everything else. `false`: not
+    /// here (an offload's workers keep their own sources).
+    pub fn load_original(&mut self, job: RenderJob, priority: u32) -> bool {
+        if self.offload.is_some() {
+            return false;
+        }
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        let mut job = job.load_only();
+        job.request_id = lcc_preview::next_tick();
+        self.pending.insert(slot, (job.key, priority));
+        self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
+        let key = job.key;
+        let failed = job.failure(String::new());
+        let run = move || lcc_engine::memory::in_background(|| job.run());
+        self.pool.submit(slot, key, priority, Self::pool_job(slot, failed, run, None, None));
+        true
+    }
+
+    /// An original is being decoded ahead.
+    pub fn loading_original(&self) -> bool {
+        self.pending.contains_key(&Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH))
+    }
+
+    /// The decode ahead isn't wanted any more: not started if it still waits, its result dropped if it runs.
+    pub fn cancel_original(&mut self) {
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
     }
 
     /// Prepared-ahead jobs of the photos around the one on screen ([`Slot::Prefetch`]) queued or
@@ -1664,7 +1805,7 @@ impl Renderer {
     /// decode for a zoom that may never come, which must neither take a neighbour's turn nor hold
     /// the background preparation back (it held it for 20 s while a wedding folder was read).
     pub fn prefetches_pending(&self) -> usize {
-        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).count()
+        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH)).count()
     }
 
     /// Slots of photos prepared around the one on screen asked for since the renderer last forgot
@@ -1676,7 +1817,8 @@ impl Renderer {
     /// The jobs asked for in the slots of photos prepared around the one on screen (queued,
     /// running or made).
     pub fn prefetch_keys(&self) -> Vec<u64> {
-        self.prefetched.iter().filter(|(s, _)| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).map(|(_, k)| *k).collect()
+        let neighbour = |s: &Slot| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH);
+        self.prefetched.iter().filter(|(s, _)| neighbour(s)).map(|(_, k)| *k).collect()
     }
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
@@ -1768,6 +1910,8 @@ impl Renderer {
     ) -> Option<Slot> {
         let (key, _) = tiles.first()?;
         let slot = Slot::Tile { pane: key.pane, col: key.tile.col, row: key.tile.row };
+        // (the key the render will come back with: the profile is part of it)
+        let job = self.job_for(slot, job);
         self.tile_meta.insert(slot, TileBatch { job: job.key, window, tiles });
         self.request(slot, job, priority);
         Some(slot)
@@ -1802,7 +1946,13 @@ impl Renderer {
         if self.tiles.contains(&key) {
             return;
         }
-        let tex = self.tile_tex(ctx, key, img, 0.0);
+        // (the 1:1 preview is sRGB: converted as every other sRGB picture shown is)
+        let converted = self.display.as_ref().and_then(|d| {
+            let mut img = img.clone();
+            d.profile.from_srgb(&mut img).map_err(|e| log::warn!("display profile: {e}")).ok()?;
+            Some(img)
+        });
+        let tex = self.tile_tex(ctx, key, converted.as_ref().unwrap_or(img), 0.0);
         self.tiles.insert(key, tex, img.width.saturating_mul(img.height).saturating_mul(4), true);
     }
 
@@ -1822,6 +1972,7 @@ impl Renderer {
             warnings: Vec::new(),
             native: None,
             placement: None,
+            stale: false,
         }
     }
 
@@ -1843,6 +1994,42 @@ impl Renderer {
             self.requests.remove(&s);
             self.tile_meta.remove(&s);
         }
+    }
+
+    /// Whether a tile or window render of `pane` is queued or running.
+    pub fn pane_pending(&self, pane: u8) -> bool {
+        let hdr = Slot::HdrView(HDR_ZOOMED.saturating_add(pane));
+        self.pending.keys().any(|s| *s == hdr || matches!(s, Slot::Tile { pane: p, .. } | Slot::Window(p) if *p == pane))
+    }
+
+    /// Free what zoomed pane `pane` holds: its tiles, its window and their stage cache, and drop
+    /// its queued renders.
+    pub fn release_pane(&mut self, pane: u8) {
+        self.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: p, .. } if p == pane));
+        self.tiles.retain(|k| k.pane != pane);
+        let window = Slot::Window(pane);
+        self.pool.reprioritize(|s, p| (*s != window).then_some(p));
+        self.queue.retain(|q| q.slot != window);
+        self.pending.remove(&window);
+        self.requests.remove(&window);
+        self.release(window);
+        self.release_hdr_pane(pane);
+    }
+
+    /// Forget the HDR frames of zoomed pane `pane` and its queued HDR render: nothing shows them
+    /// any more (their textures are handed back by [`Self::hdr_unused_slots`]).
+    fn release_hdr_pane(&mut self, pane: u8) {
+        let view = HDR_ZOOMED.saturating_add(pane);
+        let slot = Slot::HdrView(view);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.queue.retain(|q| q.slot != slot);
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+        self.hdr_view.remove(&view);
+        self.hdr_kept.remove(&view);
+        self.hdr_view_result.remove(&view);
+        self.hdr_geometry.remove(&view);
+        self.stages.remove(&slot);
     }
 
     /// Tile renders queued or running.
@@ -1885,7 +2072,7 @@ impl Renderer {
     /// Hand queued jobs to the offload (best first) while it has room.
     fn dispatch(&mut self) {
         let Some(off) = self.offload.as_mut() else { return };
-        while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
+        while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.rank, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });
@@ -1897,6 +2084,13 @@ impl Renderer {
     /// Requests queued or running.
     pub fn in_flight(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Is a render other than work done ahead ([`Slot::Prefetch`]) queued or running: something that
+    /// can still change what is on screen? For [`crate::headless::Headless::settle_drawn`].
+    #[cfg(test)]
+    pub(crate) fn drawing_pending(&self) -> bool {
+        self.pending.keys().any(|s| !matches!(s, Slot::Prefetch(_)))
     }
 
     /// Why the last render for `slot` failed (until a render with another key succeeds).
@@ -1983,7 +2177,7 @@ impl Renderer {
         let key = job.key;
         let slot = Slot::Variant(key);
         self.variant_used.insert(key, self.frame);
-        if !self.textures.contains_key(&slot) {
+        if !self.has_current(slot) {
             self.request(slot, job, VARIANT_PRIORITY);
         }
         self.textures.get(&slot)
@@ -2071,6 +2265,11 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.catalog_rev = session.catalog.revision;
+        // a plug-in filter installed, updated or removed: the thumbnails of the photos that run one are asked for again
+        let filters = lcc_engine::filter_plugins::registry().generation();
+        if self.filters_generation.replace(filters).is_some_and(|old| old != filters) {
+            self.forget_filtered_thumbs();
+        }
         self.gone_generation = session.media.availability.gone_generation();
         self.frame += 1;
         self.trim_stages();
@@ -2278,6 +2477,13 @@ impl Renderer {
                         changed = true;
                         continue;
                     }
+                    // (a stand-in that failed is followed by the real render, which decides for its thumbnail)
+                    if let Slot::Thumb(id) = slot {
+                        self.drop_outdated(Slot::ThumbQuick(id));
+                    }
+                    if !matches!(slot, Slot::ThumbQuick(_)) {
+                        self.drop_outdated(slot);
+                    }
                     if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
@@ -2366,7 +2572,7 @@ impl Renderer {
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
-                if self.textures.contains_key(&Slot::Thumb(id)) {
+                if self.has_current(Slot::Thumb(id)) {
                     continue; // the real thumbnail won the race
                 }
                 if r.quick == Some(QuickSource::Cached) {
@@ -2417,6 +2623,7 @@ impl Renderer {
                     t.ms = ms;
                     t.quick = r.quick;
                     t.placement = r.placement;
+                    t.stale = false;
                 }
                 None => {
                     let tex = ctx.load_texture(name, color, PHOTO_TEXTURE);
@@ -2434,6 +2641,7 @@ impl Renderer {
                             warnings: rendered.warnings,
                             native: None,
                             placement: r.placement,
+                            stale: false,
                         },
                     );
                 }
@@ -2659,6 +2867,79 @@ impl Renderer {
         }
     }
 
+    /// Auto Sync asked for photo `id`'s thumbnail: its render is remembered as Auto Sync's while it is out.
+    pub(crate) fn note_sync_asked(&mut self, id: PhotoId) {
+        if self.is_pending(Slot::Thumb(id)) {
+            self.sync_asked.insert(id);
+        }
+    }
+
+    /// Forget the Auto Sync renders that are done.
+    pub(crate) fn sync_asked_settle(&mut self) {
+        let pending = &self.pending;
+        self.sync_asked.retain(|id| pending.contains_key(&Slot::Thumb(*id)));
+    }
+
+    /// Give each waiting thumbnail render (not the stand-ins: they have workers of their own) a new priority and rank:
+    /// `f(photo, priority, rank)`, `None` to drop it, so that its cell asks for it afresh. Renders that have started are
+    /// not touched. Whether any was dropped.
+    pub(crate) fn reorder_thumbs(&mut self, mut f: impl FnMut(PhotoId, u32, u32) -> Option<(u32, u32)>) -> bool {
+        let mut moved = Vec::new();
+        let mut place = |id: PhotoId, p: u32, rank: u32| {
+            let new = f(id, p, rank);
+            if new.is_none_or(|n| n.0 != p) {
+                moved.push((id, new.map(|n| n.0)));
+            }
+            new
+        };
+        self.pool.reorder(|s, p, rank| match s {
+            Slot::Thumb(id) => place(*id, p, rank),
+            _ => Some((p, rank)),
+        });
+        self.queue.retain_mut(|q| {
+            let Slot::Thumb(id) = q.slot else { return true };
+            let Some((p, rank)) = place(id, q.priority, q.rank) else { return false };
+            (q.priority, q.rank) = (p, rank);
+            true
+        });
+        let mut dropped = false;
+        for (id, p) in moved {
+            let slot = Slot::Thumb(id);
+            match p {
+                Some(p) => {
+                    if let Some(at) = self.pending.get_mut(&slot) {
+                        at.1 = p;
+                    }
+                }
+                None => {
+                    dropped = true;
+                    self.pending.remove(&slot);
+                    self.requests.remove(&slot);
+                    self.fill_jobs.remove(&slot);
+                    self.thumb_inputs.remove(&id);
+                }
+            }
+        }
+        if dropped {
+            let pending = &self.pending;
+            self.tiny.keep_asked(|id| pending.contains_key(&Slot::Thumb(id)) || pending.contains_key(&Slot::ThumbQuick(id)));
+        }
+        dropped
+    }
+
+    /// The waiting thumbnail renders with their priority and rank.
+    #[cfg(test)]
+    pub(crate) fn waiting_thumbs(&self) -> Vec<(PhotoId, u32, u32)> {
+        let mut waiting = Vec::new();
+        self.pool.reorder(|s, p, rank| {
+            if let Slot::Thumb(id) = s {
+                waiting.push((*id, p, rank));
+            }
+            Some((p, rank))
+        });
+        waiting
+    }
+
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
     /// thumbnail jobs for photos that scrolled out of `keep`.
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
@@ -2741,6 +3022,21 @@ mod thumbnail_tests {
     use super::*;
     use lcc_catalog::{Catalog, Op, Photo, Source};
 
+    /// A panic while a job's picture is made ready still answers the request: the slot waits for an answer.
+    #[test]
+    fn a_panic_in_a_render_jobs_work_still_answers_the_request() {
+        let (p, mut quick) = queued_quick_thumbnail(PhotoId(1));
+        quick.request_id = 41;
+        let slot = Slot::ThumbQuick(p.id);
+        let failed = quick.failure(String::new());
+        let mut pool: JobPool<Slot, Finished> = JobPool::new(0);
+        pool.submit(slot, quick.key, 1, Renderer::pool_job(slot, failed, || panic!("a render panics (expected in this test)"), None, None));
+        pool.run_inline(1);
+        let done = pool.try_recv().expect("the request is answered");
+        assert_eq!((done.slot, done.result.result.request_id), (slot, 41));
+        assert!(done.result.result.rendered.is_err() && done.result.color.is_none());
+    }
+
     #[test]
     fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
         let source = Source::File { path: "/photos/trip/IMG_0042.nef".into() };
@@ -2807,6 +3103,39 @@ mod thumbnail_tests {
         r.forget_all();
         assert!(r.thumb_inputs.is_empty());
     }
+    /// A filter installed, updated or removed: the cell of a photo that runs one asks for its thumbnail again (the
+    /// installed build is part of the thumbnail's key); other cells keep theirs.
+    #[test]
+    fn a_filter_change_asks_again_for_the_thumbnails_of_filtered_photos_only() {
+        let plain = photo();
+        let mut filtered = (*photo()).clone();
+        filtered.id = PhotoId(plain.id.0 + 1);
+        let mut develop = (*filtered.develop).clone();
+        develop.plugin_filters.push(Default::default());
+        filtered.develop = Arc::new(develop);
+        let filtered = Arc::new(filtered);
+        let mut session = Session::new();
+        let ctx = egui::Context::default();
+        let mut r = Renderer::default();
+        r.poll(&ctx, &mut session);
+        r.remember_thumb(&plain, 384, 1, false);
+        r.remember_thumb(&filtered, 384, 2, false);
+        let manifest = r#"{"id":"test.render.installed","name":"Installed","kind":"filter"}"#;
+        let module = format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        );
+        lcc_engine::filter_plugins::install_in_memory(&wat::parse_str(&module).unwrap()).unwrap();
+        r.poll(&ctx, &mut session);
+        assert!(!r.thumb_inputs.contains_key(&filtered.id), "asked again");
+        assert!(r.thumb_inputs.contains_key(&plain.id), "kept");
+        lcc_engine::filter_plugins::uninstall("test.render.installed").unwrap();
+    }
     #[test]
     fn queue_promotions_running_work_and_cancellation() {
         let p = photo();
@@ -2857,6 +3186,7 @@ mod thumbnail_tests {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         };
         (p, quick)
     }
@@ -3180,7 +3510,7 @@ mod thumbnail_tests {
     /// render, shown at once and final (the app has no other kind of first picture for a raw).
     fn cache_thumb(session: &mut Session, id: PhotoId, edge: usize, rgba: [u8; 4]) {
         let job = session.thumb_job(id, edge).unwrap();
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
     }
 
@@ -3406,6 +3736,10 @@ mod thumbnail_tests {
         assert!(app.renderer.job_for(Slot::Main, draft).on_screen);
         assert!(!app.renderer.job_for(Slot::Main, full).on_screen);
         assert!(!app.renderer.job_for(Slot::Thumb(PhotoId(1)), thumb).on_screen);
+        // a zoomed view's window and tiles are cut into tiles from their pixels
+        let draft = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
+        assert!(!app.renderer.job_for(Slot::Window(0), draft.clone()).on_screen);
+        assert!(!app.renderer.job_for(Slot::Tile { pane: 0, col: 0, row: 0 }, draft).on_screen);
     }
 
     fn relink_destination() -> lcc_testkit::TempFile {
@@ -3874,6 +4208,9 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            boost: 0,
+            may_render: None,
+            hdr_waits: false,
             spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),
@@ -3951,6 +4288,30 @@ mod thumbnail_tests {
             let fit = hdr_cache_fit(bad, Some(GB));
             assert!(fit.need > 0 && fit.need <= hdr_cache_fit(uhd, None).need, "{bad:?}: {fit:?}");
         }
+    }
+
+    // A full Survey's photos and their zoomed panes each upload into slots no other view uses:
+    // the 25th photo's view was the first zoomed pane's, and took its ring of windows
+    #[test]
+    fn a_full_surveys_hdr_upload_slots_never_collide() {
+        let mut r = Renderer::default();
+        let photos = 0..crate::panels::compare::SURVEY_MAX as u8;
+        let whole: Vec<u8> =
+            [HDR_LOUPE, HDR_BEFORE, HDR_SECOND, crate::export_preview::HDR_SLOT].into_iter().chain(photos.clone().map(|i| HDR_COMPARE + i)).collect();
+        for &view in &whole {
+            assert_eq!(r.hdr_upload_slot(view, None), view, "view {view}: a whole-frame view has its own slot");
+        }
+        let at = Some(lcc_pipeline::PixelWindow { x: 0, y: 0, w: 64, h: 64 });
+        let mut taken: std::collections::BTreeSet<u8> = whole.iter().copied().collect();
+        for pane in [PANE_AFTER, PANE_BEFORE].into_iter().chain(photos.map(|i| PANE_COMPARE + i)) {
+            let view = HDR_ZOOMED + pane;
+            let slot = r.hdr_upload_slot(view, at);
+            assert!(taken.insert(slot), "pane {pane}: slot {slot} is another view's");
+            assert_eq!(hdr_slot_view(slot), view, "pane {pane}: slot {slot}");
+        }
+        // nothing shows them: every zoomed pane's is handed back, those past the rings too
+        let zoomed: std::collections::BTreeSet<u8> = taken.into_iter().filter(|s| !whole.contains(s)).collect();
+        assert_eq!(r.hdr_unused_slots().into_iter().collect::<std::collections::BTreeSet<u8>>(), zoomed);
     }
 
     #[test]
@@ -4233,7 +4594,7 @@ mod thumbnail_tests {
         let (mut app, work, ctx) = fixture();
         let job = app.session.thumb_job(PhotoId(1), 256).unwrap();
         let expected = job.clone().run().rendered.unwrap().image;
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         let mut bad = expected.clone();
         bad.data.fill([255, 0, 255, 255]);
         cache.put(key, Arc::new(bad.clone()));
@@ -4382,6 +4743,7 @@ mod thumbnail_tests {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         };
 
         r.request_quick(Slot::ThumbQuick(id), job(), 5);
@@ -4766,6 +5128,31 @@ mod stage_budget_tests {
 mod zoom_sampling_tests {
     use super::*;
 
+    /// A part of the 1:1 preview shown until a tile arrives is in the monitor's values like the tile.
+    #[test]
+    fn a_placeholder_is_converted_for_the_monitor_profile() {
+        let ctx = egui::Context::default();
+        let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::ProPhoto);
+        let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+        let srgb = lcc_raster::Rgba8 { width: 2, height: 2, data: vec![[30, 200, 60, 255]; 4] };
+        let mut want = srgb.clone();
+        display.profile.from_srgb(&mut want).unwrap();
+        assert_ne!(want.data, srgb.data);
+        let mut r = Renderer { keep_pixels: true, ..Default::default() };
+        r.set_display(Some(display));
+        let key = crate::region::TileKey {
+            photo: lcc_catalog::PhotoId(1),
+            pane: 0,
+            full: (64, 64),
+            tile: crate::region::TileId { col: 0, row: 0 },
+            look: 1,
+        };
+        r.tile_placeholder(&ctx, key, &srgb);
+        let tex = r.tiles.iter().map(|(_, t)| t).next().expect("the tile");
+        let shown = tex.pixels.as_ref().expect("kept pixels");
+        assert_eq!(shown.pixels[0].to_array(), want.data[0]);
+    }
+
     /// A zoomed-in tile shows each photo pixel as a square past 100 % (#1479): magnified texels are not blended.
     #[test]
     fn a_zoomed_tile_is_magnified_without_blending() {
@@ -4817,67 +5204,63 @@ mod color_image_tests {
 }
 
 #[cfg(test)]
-mod extended_linear_tests {
+mod hdr_window_tests {
     use super::*;
+    use crate::headless::Headless;
+    use crate::{HdrOutput, LccApp, Services};
+    use serde_json::json;
 
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A window that shows HDR.
+    struct Hdr;
+
+    impl HdrOutput for Hdr {
+        fn headroom(&mut self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn upload(&mut self, view: u8, _: usize, _: usize, _: &[f32]) -> Result<egui::TextureId, String> {
+            Ok(egui::TextureId::User(7 + u64::from(view)))
+        }
+    }
+
+    /// The thumbnails held now, by photo, with the texture each is drawn from.
+    fn thumbs(r: &Renderer) -> Vec<(PhotoId, egui::TextureId)> {
+        r.textures.iter().filter_map(|(slot, t)| if let Slot::Thumb(id) = slot { Some((*id, t.tex.id())) } else { None }).collect()
+    }
+
+    /// Showing an HDR photo left every later SDR view without the monitor profile: rendered in sRGB, so a wide
+    /// monitor showed no colour beyond it. It also dropped every picture held.
     #[test]
-    fn job_for_skips_display_profile_for_extended_linear_surface() {
-        let mut r = Renderer::default();
-        r.set_surface_extended_linear(true);
+    fn sdr_views_keep_the_monitor_profile_after_an_hdr_photo() {
+        let services = Services { png: None, hdr_output: Some(Box::new(Hdr)), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+        assert!(h.settle(WAIT));
+        let icc = lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3);
+        let display = Arc::new(lcc_engine::display::Display::from_bytes("made up", &icc).unwrap());
+        let space = display.space.id;
+        h.app.renderer.set_display(Some(display));
+        h.request("ui.set", json!({"view": "detail"}), WAIT);
+        assert!(h.settle(WAIT));
+        let photo = h.app.session.active().expect("a photo");
+        let before: Vec<_> = thumbs(&h.app.renderer).into_iter().filter(|(id, _)| *id != photo).collect();
+        assert!(!before.is_empty(), "the filmstrip has thumbnails");
 
-        let job = RenderJob {
-            drawn_view_cache: false,
-            on_screen: false,
-            cache_generation: 0,
-            request_id: 1,
-            source_key: None,
-            photo: lcc_catalog::PhotoId(1),
-            level: lcc_engine::media::SourceLevel::Full,
-            source: lcc_engine::media::SourceRef::File {
-                path: "/tmp/test.jpg".to_string(),
-                max_edge: 100,
-                loader: None,
-                fallback: None,
-                fallback_fit: false,
-                denoise: None,
-                options: Default::default(),
-                reduced: None,
-            },
-            origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
-            info: Default::default(),
-            display_fit: None,
-            hdr_texels: None,
-            superseded: None,
-            discard_source: false,
-            latest: None,
-            kept: None,
-            placement: None,
-            larger_face_keys: Vec::new(),
-            settings: Default::default(),
-            request: lcc_pipeline::RenderRequest {
-                max_w: 100,
-                max_h: 100,
-                exact_size: false,
-                quality: Default::default(),
-                apply_crop: false,
-                overlay: Default::default(),
-                space: Default::default(),
-                depth: Default::default(),
-                proof: None,
-                window: None,
-                display: None,
-                downscale: Default::default(),
-                alpha: false,
-            },
-            key: 0,
-            cache: None,
-            view_cache: None,
-            stages: None,
-            display: None,
-            preview_cut: None,
-        };
+        h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), WAIT);
+        assert!(h.step_until(WAIT, |h| h.app.loupe_shown.is_some_and(|(_, s)| s == "hdr")));
+        let after = thumbs(&h.app.renderer);
+        for kept in &before {
+            assert!(after.contains(kept), "a picture was dropped: {kept:?}");
+        }
 
-        let result = r.job_for(Slot::Main, job.clone());
-        assert!(result.display.is_none(), "display profile should be None for extended linear surface");
+        h.request("engine.execute", json!({"command": "library.next"}), WAIT);
+        assert!(h.settle(WAIT));
+        let next = h.app.session.active().expect("a photo");
+        assert_ne!(next, photo);
+        let job = h.app.session.loupe_job(next, 512, 512, true).expect("a job");
+        let asked = h.app.renderer.job_for(Slot::Main, job).request.display;
+        assert_eq!(asked.map(|d| d.id), Some(space), "rendered for the monitor profile");
     }
 }

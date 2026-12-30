@@ -18,6 +18,12 @@ pub const MAX_MEDIA_BYTES: u64 = 8 << 30;
 /// Why [`read_bounded`] refused a file (the one error of [`lcc_readcap`]).
 pub use lcc_readcap::ReadError;
 
+/// [`read_bounded`] for a photo or other media file the library names: a FIFO or a device is refused instead of waited on,
+/// and at most [`MAX_MEDIA_BYTES`] are read.
+pub(crate) fn read_media(path: impl AsRef<Path>) -> Result<Vec<u8>, ReadError> {
+    read_bounded(path.as_ref(), MAX_MEDIA_BYTES)
+}
+
 /// The bytes of the regular file at `path`, at most `max` of them.
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
     read_bounded_as(path, max, ByteKind::Read)
@@ -151,6 +157,14 @@ impl<R: Read> CountingReader<R> {
             total = total.saturating_add(n as u64);
         }
         Ok(usize::try_from(total).unwrap_or(usize::MAX))
+    }
+}
+
+/// A seek moves without reading: nothing to count (the sparse read, [`crate::sparse_read`], seeks between the parts
+/// it reads).
+impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 

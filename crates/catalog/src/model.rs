@@ -153,7 +153,7 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     match s.split_once('/') {
         Some((n, d)) => {
             let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-            (n > 0.0 && d > 0.0).then(|| n / d)
+            (n > 0.0 && d > 0.0).then_some(n / d)
         }
         None => s.parse().ok(),
     }
@@ -161,6 +161,17 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 }
 
 impl Meta {
+    /// The [`Meta::gps_removed`] a record has once its position goes from `was` to `now`, given the mark it had (the one
+    /// rule for it: [`crate::Op::SetMeta`] and the merge of an updated photo both read it here). Setting any position
+    /// forgets the mark; clearing a position remembers it; changing nothing keeps what was.
+    pub fn gps_removed_after(was: Option<(f64, f64)>, now: Option<(f64, f64)>, mark: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        match (was, now) {
+            (_, Some(_)) => None,
+            (Some(was), None) => Some(was),
+            (None, None) => mark,
+        }
+    }
+
     /// Exact `exposure_time` if `shutter` still matches it, else parsed `shutter`.
     pub fn shutter_seconds(&self) -> Option<f64> {
         self.exposure_time
@@ -273,7 +284,8 @@ pub struct Meta {
     pub contact: lcc_meta::CreatorContact,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
-    /// Removing or resizing one edits the catalog only; the app never writes regions to XMP.
+    /// Removing or resizing one edits the catalog; a sidecar written afterwards carries them as `mwg-rs:Regions`
+    /// (all but the unnamed faces Detect Faces found).
     /// Left out of the catalog JSON when empty (most photos), so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<lcc_meta::Region>,
@@ -301,7 +313,8 @@ pub struct Meta {
     /// have none. Catalog format 31.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_notes: Option<Box<lcc_meta::CameraNotes>>,
-    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
+    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs), or the one a Lightroom
+    /// catalog gives, which doesn't say where it is from. Shown and searched
     /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
     /// [`Meta::camera_serial`] and the file name. Catalog format 31.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -527,6 +540,14 @@ pub struct Photo {
     /// Catalog format 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<crate::xmp_state::XmpStamp>,
+    /// The embedded-metadata sync baseline (see [`crate::embedded_state`]). Catalog format 34.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<crate::embedded_state::EmbeddedStamp>,
+    /// The file is the photo's original with metadata the app wrote into it (issue #2258): what it was before, and what
+    /// it became. It says something only while [`Photo::content_hash`] is what it became
+    /// ([`Photo::first_content_hash`]), so nothing has to clear it. Catalog format 34.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten: Option<Box<Rewritten>>,
     /// Plug-in custom metadata fields, `"<plug-in id>/<field key>"` → value: an in-memory index of
     /// what the plug-ins' own data (the source) holds for the photo, so rules can search them and
     /// sidecars carry them. Never saved with the catalog (the format doesn't change); the engine
@@ -537,6 +558,26 @@ pub struct Photo {
     /// before the video module). Catalog format 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoMeta>,
+}
+
+/// Two files that hold the same picture: `to` is `from` with other metadata, written by the app ([`Photo::rewritten`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rewritten {
+    /// The content hash of the file before the app first wrote into it.
+    pub from: String,
+    /// The content hash of the file as the app last wrote it.
+    pub to: String,
+}
+
+/// The content hash that names a photo's picture (its `:dup<id>` mark included): that of the file as it was before the
+/// app wrote metadata into it, when `content_hash` is of a file it wrote (`rewritten`), else `content_hash` itself.
+pub fn first_content_hash<'a>(content_hash: Option<&'a str>, rewritten: Option<&Rewritten>) -> Option<std::borrow::Cow<'a, str>> {
+    let hash = content_hash?;
+    let (base, mark) = hash.split_at(hash.find(':').unwrap_or(hash.len()));
+    Some(match rewritten.filter(|r| r.to == base && !r.from.is_empty()) {
+        Some(r) => format!("{}{mark}", r.from).into(),
+        None => hash.into(),
+    })
 }
 
 /// A video clip: what its file holds (from a probe) plus the user's trim and poster frame.
@@ -1278,6 +1319,11 @@ pub fn lens_built_in_format(format: &str) -> bool {
     ["DNG", "RW2", "RWL", "RAF"].iter().any(|f| format.eq_ignore_ascii_case(f))
 }
 
+/// [`Photo::lens_correction_built_in`] of a file of `format` whose data carry `lens`.
+pub fn lens_correction_built_in(format: &str, lens: Option<&lcc_develop::EmbeddedLens>) -> bool {
+    lens.is_some_and(|lens| lens.on_by_default || lens_built_in_format(format))
+}
+
 /// Whether a raw of `format` shot on `camera` (Exif make and model, as [`Meta::camera`] keeps them) is developed
 /// with a white balance relative to its as-shot look (6500 K / 0 means as shot, as for rendered photographs):
 /// a file without colour matrices ([`relative_wb_format`]) whose camera has none measured either, nor
@@ -1389,8 +1435,22 @@ impl Photo {
             local_baseline: None,
             sha1: None,
             xmp: None,
+            embedded: None,
+            rewritten: None,
             plugin_fields: Default::default(),
             video: None,
+        }
+    }
+    /// What names the photo's picture, whatever metadata the app wrote into its file: see [`first_content_hash`].
+    pub fn first_content_hash(&self) -> Option<std::borrow::Cow<'_, str>> {
+        first_content_hash(self.content_hash.as_deref(), self.rewritten.as_deref())
+    }
+    /// The content hash the photo's file had before the app wrote metadata into it (with the `:dup<id>` mark of
+    /// [`Photo::content_hash`]); `None` for every other file. A copy of that file is a copy of this photo.
+    pub fn earlier_content_hash(&self) -> Option<String> {
+        match self.first_content_hash() {
+            Some(std::borrow::Cow::Owned(hash)) => Some(hash),
+            _ => None,
         }
     }
     /// [`Photo::captured`], unless it is still the file-date guess import made
@@ -1503,7 +1563,7 @@ impl Photo {
     /// Profile Corrections" off, as in Lightroom Classic, so browsing and culling never pay for a warp nobody asked
     /// for; the photo's own edit, a preset or the switch in Develop turns it on.
     pub fn lens_correction_built_in(&self) -> bool {
-        self.embedded_lens.as_deref().is_some_and(|lens| lens.on_by_default || lens_built_in_format(&self.format))
+        lens_correction_built_in(&self.format, self.embedded_lens.as_deref())
     }
     /// The file name's extension without the dot, as written (`CR2` for `IMG_0042.CR2`); empty
     /// when the name has none (`README`, a dot file such as `.hidden`).
@@ -2133,6 +2193,7 @@ mod merged_colour_tests {
             looks: vec![("cal:lenscal-look".into(), look)],
             default: Some("cal:lenscal-look".into()),
             own_matrix_only: false,
+            gated: vec![],
         });
         lcc_raw::dcp::install_calibrated(list);
         let photo = |lens: &str| {

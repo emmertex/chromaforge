@@ -4,9 +4,12 @@ pub fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     if a.len() != n || a.iter().any(|r| r.len() != n) {
         return None;
     }
+    // each column's own size: what is left of it after elimination is rounding, not information, once it is this much
+    // smaller (per column, so a damped parameter with a tiny gradient still solves)
+    let size: Vec<f64> = (0..n).map(|c| a.iter().fold(0.0, |m: f64, r| m.max(r.get(c).map_or(0.0, |v| v.abs())))).collect();
     for col in 0..n {
         let pivot = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
-        if a[pivot][col].abs() <= 1e-300 || a[pivot][col].is_nan() {
+        if a[pivot][col].abs() <= 1e-12 * size.get(col).copied()? || a[pivot][col].is_nan() {
             return None;
         }
         a.swap(col, pivot);
@@ -97,6 +100,12 @@ mod tests {
         let x = solve(vec![vec![2.0, 1.0], vec![1.0, 3.0]], vec![3.0, 5.0]).unwrap();
         assert!((x[0] - 0.8).abs() < 1e-12 && (x[1] - 1.4).abs() < 1e-12);
         assert!(solve(vec![vec![1.0, 2.0], vec![2.0, 4.0]], vec![1.0, 1.0]).is_none());
+        // singular, but rounding leaves a pivot that is not exactly zero
+        let dependent = vec![vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6], vec![0.7, 0.8, 0.9]];
+        assert!(solve(dependent, vec![1.0, 1.0, 1.0]).is_none());
+        // a column that is merely small is not singular
+        let x = solve(vec![vec![1e-12, 0.0], vec![0.0, 1e6]], vec![1e-12, 1e6]).unwrap();
+        assert!((x[0] - 1.0).abs() < 1e-9 && (x[1] - 1.0).abs() < 1e-9);
         // Rosenbrock-like
         let best = levenberg_marquardt(vec![-1.0, 1.0], 100, 1e-7, |p| vec![10.0 * (p[1] - p[0] * p[0]), 1.0 - p[0]], |_| {});
         assert!((best[0] - 1.0).abs() < 1e-3 && (best[1] - 1.0).abs() < 1e-3, "{best:?}");

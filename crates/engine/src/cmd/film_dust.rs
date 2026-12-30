@@ -7,6 +7,7 @@
 use lcc_develop::{AutoSpot, AutoSpotKind, Spot, SpotMode};
 use lcc_geom::{Affine, Point};
 use lcc_pipeline::RenderRequest;
+use lcc_pipeline::film_dust::{FilmDefect, Found};
 use serde_json::{Value, json};
 
 use super::masks::{SPOT_SIZE, pick_source};
@@ -134,32 +135,36 @@ fn find_film_dust(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let Read { img, infrared, red, settings } = read(s, c, id, source)?;
     let mut dd = settings;
-    let found_all = match &infrared {
-        Some(ir) => lcc_pipeline::film_dust::detect_infrared(ir, red.as_ref(), &luma_of(&img), sensitivity),
-        None => lcc_pipeline::film_dust::detect(&img, sensitivity),
-    };
     // only what's inside the crop: a scan's rebate (edge print, sprocket holes) is usually
     // cropped away, and its lettering isn't dust
     let (w, h) = (img.width as f64, img.height as f64);
     let geometry = dd.crop.geometry;
     let (crop, to_crop) = (geometry.rect_px(w, h), Affine::rotate_about(geometry.angle.to_radians(), Point::new(w / 2.0, h / 2.0)));
     let inside = |q: &(f64, f64)| crop.contains(to_crop.apply(Point::new(q.0 * w, q.1 * h)));
-    let found: Vec<_> = found_all.into_iter().filter(|d| d.points.iter().filter(|q| inside(q)).count() * 2 > d.points.len()).collect();
-    let out: Vec<Value> =
-        found.iter().map(|d| json!({"points": d.points.iter().map(|q| [q.0, q.1]).collect::<Vec<_>>(), "size": d.radius})).collect();
-    let used_infrared = infrared.is_some();
-    let reply = |added: usize, replaced: usize| json!({"spots": out, "added": added, "replaced": replaced, "infrared": used_infrared, "sensitivity": sensitivity, "expand": expand});
-    if !p.get("add").and_then(Value::as_bool).unwrap_or(true) {
-        return Ok(reply(0, 0));
-    }
+    let wanted = |d: &FilmDefect| d.points.iter().filter(|q| inside(q)).count() * 2 > d.points.len();
+    let Found { defects: mut found, mut skipped } = match &infrared {
+        Some(ir) => lcc_pipeline::film_dust::detect_infrared(ir, red.as_ref(), &luma_of(&img), sensitivity, wanted),
+        None => lcc_pipeline::film_dust::detect(&img, sensitivity, wanted),
+    };
+    let add = p.get("add").and_then(Value::as_bool).unwrap_or(true);
     // the spots an earlier run added go (the user's own stay), so a run at another sensitivity
     // replaces them instead of piling up
     let before = dd.spots.len();
-    if replace {
+    if add && replace {
         dd.spots.retain(|sp| !sp.auto.is_some_and(|a| a.kind == AutoSpotKind::FilmDust));
     }
     let replaced = before - dd.spots.len();
-    if found.is_empty() && replaced == 0 {
+    if add {
+        // a photo holds so many spots: the ones past that would be cut off when it is saved
+        let room = lcc_develop::MAX_SPOTS.saturating_sub(dd.spots.len());
+        skipped = skipped.saturating_add(found.len().saturating_sub(room));
+        found.truncate(room);
+    }
+    let out: Vec<Value> =
+        found.iter().map(|d| json!({"points": d.points.iter().map(|q| [q.0, q.1]).collect::<Vec<_>>(), "size": d.radius})).collect();
+    let used_infrared = infrared.is_some();
+    let reply = |added: usize, replaced: usize| json!({"spots": out, "added": added, "replaced": replaced, "skipped": skipped, "infrared": used_infrared, "sensitivity": sensitivity, "expand": expand});
+    if !add || (found.is_empty() && replaced == 0) {
         return Ok(reply(0, 0));
     }
     // each mark's spot is grown (or shrunk) by the expand: a fraction of the long edge, as spot sizes are
@@ -234,9 +239,53 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Film Dust and Hair",
             ["Photo", "Develop Settings"],
             None,
-            "{sensitivity?: 0..100 (50), expand?: px at the 2400 px search size, -8..40 (2): how far each mark's spot is grown (shrunk when negative), mode?: fill|heal (fill: each spot is rebuilt from its surroundings; heal: copied from one source), add?: bool (true), replace?: bool (true: the spots an earlier run added go first, so a run at another sensitivity replaces them), infrared?: auto|only|never (auto)}: on a scanned negative or slide, find dust specks, hairs and scratches on the film inside the crop and add a heal spot on each speck or patch and a heal stroke along each line (one undo step). A film scanner's infrared pass (a VueScan or SilverFast RGBI TIFF) says where they are, whatever the picture shows; without one the converted picture is searched for the sharp bright marks they leave on smooth areas. `only`: an error without the pass; `never`: the picture alone. The spots are tagged auto film dust (`confirmed` when they came from the pass) → {spots: [{points: [[x, y], …], size}], added, replaced, infrared: bool, sensitivity, expand}",
+            "{sensitivity?: 0..100 (50), expand?: px at the 2400 px search size, -8..40 (2): how far each mark's spot is grown (shrunk when negative), mode?: fill|heal (fill: each spot is rebuilt from its surroundings; heal: copied from one source), add?: bool (true), replace?: bool (true: the spots an earlier run added go first, so a run at another sensitivity replaces them), infrared?: auto|only|never (auto)}: on a scanned negative or slide, find dust specks, hairs and scratches on the film inside the crop and add a heal spot on each speck or patch and a heal stroke along each line (one undo step). A film scanner's infrared pass (a VueScan or SilverFast RGBI TIFF) says where they are, whatever the picture shows; without one the converted picture is searched for the sharp bright marks they leave on smooth areas. `only`: an error without the pass; `never`: the picture alone. The spots are tagged auto film dust (`confirmed` when they came from the pass). At most 400 marks of the pass (the largest) or 150 of the picture (the strongest) are taken, and no more than the photo has room for spots; `skipped` counts the ones left out → {spots: [{points: [[x, y], …], size}], added, replaced, skipped, infrared: bool, sensitivity, expand}",
             has_active,
             find_film_dust
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use lcc_develop::{DevelopSettings, MAX_SPOTS, Spot, SpotMode};
+    use lcc_geom::Point;
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// A photo nearly full of spots takes only as many dust spots as it has room for, and says how many it left out
+    /// (before: all were pushed, and the ones past the limit were cut off unsaid when the settings were read back).
+    #[test]
+    fn dust_spots_past_the_photos_room_are_counted_not_added() {
+        // three specks on a flat scan, dark in the picture and in the infrared pass
+        let px = |x: u32, y: u32| {
+            let speck = [(60i64, 60i64), (160, 120), (260, 180)].iter().any(|c| (i64::from(x) - c.0).pow(2) + (i64::from(y) - c.1).pow(2) <= 4);
+            if speck { vec![4000u16, 3000, 2000, 3000] } else { vec![30000, 25000, 20000, 42000] }
+        };
+        let dir = std::env::temp_dir().join(format!("lcc-film-dust-room-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan.tif");
+        std::fs::write(&path, lcc_testkit::tiff16(320, 240, 4, "VueScan 9 x64 (9.8.52)", None, px)).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        let count = |r: &serde_json::Value, k: &str| r[k].as_u64().unwrap() as usize;
+        // how many marks the scan has
+        let look = s.execute("spot.findFilmDust", &json!({"add": false})).unwrap();
+        let n = look["spots"].as_array().unwrap().len();
+        assert!(n >= 3 && count(&look, "skipped") == 0, "{look}");
+        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.001, ..Spot::default() };
+        for (held, added, skipped) in [(0, n, 0), (MAX_SPOTS - n, n, 0), (MAX_SPOTS - n + 1, n - 1, 1), (MAX_SPOTS, 0, n)] {
+            s.set_develop(id, DevelopSettings { spots: vec![spot.clone(); held], ..DevelopSettings::default() }, "edit").unwrap();
+            let r = s.execute("spot.findFilmDust", &json!({})).unwrap();
+            assert_eq!((count(&r, "added"), count(&r, "skipped")), (added, skipped), "{held} spots held");
+            assert_eq!(r["spots"].as_array().unwrap().len(), added);
+            assert_eq!(s.develop_of(id).unwrap().spots.len(), held + added);
+        }
+        // only looking: nothing is added, so the room does not matter (the photo is still full)
+        let r = s.execute("spot.findFilmDust", &json!({"add": false})).unwrap();
+        assert_eq!((r["spots"].as_array().unwrap().len(), count(&r, "skipped")), (n, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

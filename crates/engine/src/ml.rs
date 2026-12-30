@@ -467,6 +467,8 @@ pub(crate) struct State {
     /// Loaded encoder (`(tag, encoder)`).
     #[cfg(not(target_arch = "wasm32"))]
     encoder: Option<(String, Arc<dyn Encoder>)>,
+    /// Why the installed search model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
     pub store: Option<Store>,
     /// Path to `ml-embeddings-<id>.bin` when the library is on disk.
     pub store_path: Option<PathBuf>,
@@ -535,6 +537,7 @@ impl Default for State {
             downloads: Downloads::default(),
             #[cfg(not(target_arch = "wasm32"))]
             encoder: None,
+            refusal: Default::default(),
             store: None,
             store_path: None,
             in_flight: HashSet::new(),
@@ -1279,8 +1282,17 @@ impl Session {
         let load_error = probe.then(|| lcc_onnxrt::runtime().err()).flatten();
         let status = lcc_onnxrt::status();
         let runtime = lcc_onnxrt::peek().and_then(|runtime| runtime.ok());
+        // only a probe asks the drivers: the app sets the library while drawing its first frame, and a driver that never
+        // answers there leaves it with no window (issue #2503). Otherwise the cards as last listed, maybe none yet.
         #[cfg(not(target_arch = "wasm32"))]
-        let nvidia_gpu_detected = lcc_gpu::faces::available_devices().iter().any(|device| device.key.vendor == 0x10de);
+        let nvidia_gpu_detected = {
+            let cards = match probe {
+                true if self.draws_a_window => lcc_gpu::adapters_or_list_later().unwrap_or_default(),
+                true => lcc_gpu::faces::available_devices(),
+                false => lcc_gpu::adapters(),
+            };
+            cards.iter().any(|device| device.key.vendor == 0x10de)
+        };
         #[cfg(target_arch = "wasm32")]
         let nvidia_gpu_detected = false;
         let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
@@ -1528,6 +1540,14 @@ impl Session {
         let src_dir = PathBuf::from(src_str);
 
         let manifest = ModelManifest::verify_dir(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        // The checks the encoder makes when it first opens the model (a context length past the cap, a vocabulary that
+        // does not fit the weights, a manifest without the files the app reads) run now, on the source, so a model that
+        // could never be used is refused here and does not become the selected embedder. (Nothing is loaded: sizes, the
+        // weights' header and the tokenizer files only.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if manifest.role == Role::Embedder {
+            lcc_ml::Clip::load_lazy(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        }
         let dst_dir = models_dir.join(&manifest.id);
         let same_dir = std::fs::canonicalize(&src_dir).ok().zip(std::fs::canonicalize(&dst_dir).ok()).is_some_and(|(a, b)| a == b);
 
@@ -1829,6 +1849,9 @@ impl Session {
         }
         let models_dir = self.ml_models_dir.clone().ok_or_else(|| "no ML models folder is configured".to_string())?;
         let (installed, id_opt) = self.ml.cached_models(&models_dir);
+        if id_opt.is_none() {
+            self.ml.refusal.clear();
+        }
         let id = id_opt.ok_or_else(|| {
             "no AI embedding model is installed (install or download one with `ml.models.install` or `ml.models.download`)".to_string()
         })?;
@@ -1850,9 +1873,16 @@ impl Session {
             return Ok(enc);
         }
 
-        let clip = lcc_ml::Clip::load_lazy(&model_dir)
-            .map_err(|e| e.to_string())?
-            .with_accelerator(clip_accelerator_for(Arc::clone(&self.ml.device_choice)));
+        let clip = match lcc_ml::Clip::load_lazy(&model_dir) {
+            Ok(clip) => clip.with_accelerator(clip_accelerator_for(Arc::clone(&self.ml.device_choice))),
+            Err(e) => {
+                let why = e.to_string();
+                // (indexing asks in the background and drops the error: this is how the user hears of it)
+                self.ml.refusal.set(crate::notice::RefusedModel::Search, &why, &model_dir);
+                return Err(why);
+            }
+        };
+        self.ml.refusal.clear();
         let enc: Arc<dyn Encoder> = Arc::new(clip);
         self.ml.save_store_now();
         self.ml.encoder = Some((tag.clone(), Arc::clone(&enc)));
@@ -2812,5 +2842,56 @@ mod tests_hostile_reads {
         }
         let d = dir.to_path_buf();
         assert_eq!(lcc_testkit::within(10, move || read_settings(&d).enabled).expect("a FIFO must not be opened"), None);
+    }
+}
+
+/// I03: `ml.models.install` runs the checks the encoder makes when it opens a model, so a model that could never be
+/// used is refused at install time, leaves nothing in the models folder and is not selected.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // (helpers outside `#[test]` functions)
+mod tests_install_checks {
+    use super::*;
+
+    /// Rewrites `name` in a synthetic model directory and brings its manifest entry (size, digest) in step, so the
+    /// manifest is still genuine and only the content differs.
+    fn replace_file(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let mut manifest = ModelManifest::read_dir(dir).unwrap();
+        let (size, sha) = lcc_ml::sha256_file(&dir.join(name), 1 << 20).unwrap();
+        let entry = manifest.files.iter_mut().find(|f| f.name == name).unwrap();
+        entry.size_bytes = size;
+        entry.sha256 = sha;
+        std::fs::write(dir.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    }
+
+    fn refused(tag: &str, tamper: impl FnOnce(&Path)) -> String {
+        let d = lcc_testkit::TempDir::new(tag);
+        let (src, models) = (d.join("src"), d.join("ml-models"));
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        tamper(&src);
+        // the tampered model still passes the manifest's own check, as a model from an untrusted source would
+        ModelManifest::verify_dir(&src).expect("the manifest is in step with the files");
+        let mut s = Session::new();
+        s.ml_models_dir = Some(models.clone());
+        let err = s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
+        assert!(!models.join("test-clip").exists(), "nothing is installed");
+        assert_eq!(s.execute("ml.models.list", &json!({})).unwrap()["selectedEmbedder"], Value::Null, "nothing is selected");
+        err
+    }
+
+    #[test]
+    fn a_model_whose_manifest_leaves_out_a_file_the_app_reads_is_refused_at_install() {
+        let err = refused("lc-install-nomerges", |src| {
+            let mut manifest = ModelManifest::read_dir(src).unwrap();
+            manifest.files.retain(|f| f.name != "merges.txt");
+            std::fs::write(src.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        });
+        assert!(err.contains("merges.txt"), "{err}");
+    }
+
+    #[test]
+    fn a_model_with_a_vocabulary_beyond_its_embedding_table_is_refused_at_install() {
+        let err = refused("lc-install-foreignvocab", |src| replace_file(src, "vocab.json", br#"{"a</w>": 1, "b</w>": 4000000}"#));
+        assert!(err.contains("vocab"), "{err}");
     }
 }

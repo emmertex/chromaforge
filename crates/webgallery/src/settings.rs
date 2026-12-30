@@ -206,6 +206,9 @@ pub struct GallerySettings {
     pub appearance: Appearance,
     pub image_info: ImageInfo,
     pub output: Output,
+    /// The rules the Image Info codes follow; a gallery saved without it keeps the earlier ones ([`crate::tokens`]).
+    #[serde(default = "lcc_meta::TextCodes::earlier")]
+    pub text_codes: lcc_meta::TextCodes,
 }
 
 impl GallerySettings {
@@ -226,6 +229,13 @@ impl GallerySettings {
     /// Unknown fields are ignored; missing ones take defaults.
     pub fn from_json(v: &serde_json::Value) -> Result<GallerySettings, String> {
         serde_json::from_value::<GallerySettings>(v.clone()).map(|s| s.sanitized()).map_err(|e| format!("invalid web gallery settings: {e}"))
+    }
+
+    /// A saved gallery's settings: what `v` lacks takes the defaults, except the text-code rules, which stay the
+    /// earlier ones. A damaged one reads as those defaults.
+    pub fn saved(v: &serde_json::Value) -> GallerySettings {
+        let base = GallerySettings { text_codes: lcc_meta::TextCodes::EARLIER, ..GallerySettings::default() };
+        base.merged(v).unwrap_or(base)
     }
 
     /// Merges a partial JSON object in (nested objects merge key by key).
@@ -272,6 +282,21 @@ fn merge(base: &mut serde_json::Value, patch: &serde_json::Value, depth: usize) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Settings that don't say which text-code rules they follow were saved before there were two.
+    #[test]
+    fn settings_without_a_rules_number_keep_the_earlier_rules() {
+        use lcc_meta::TextCodes;
+        let empty = serde_json::json!({});
+        assert_eq!(GallerySettings::default().text_codes, TextCodes::CURRENT);
+        assert_eq!(GallerySettings::from_json(&empty).unwrap().text_codes, TextCodes::EARLIER);
+        assert_eq!(GallerySettings::saved(&empty).text_codes, TextCodes::EARLIER);
+        // damaged: the defaults, still by the earlier rules
+        assert_eq!(GallerySettings::saved(&serde_json::json!({"template": 7})).text_codes, TextCodes::EARLIER);
+        assert_eq!(GallerySettings::saved(&serde_json::json!({"textCodes": 2})).text_codes, TextCodes::CURRENT);
+        // a script's partial settings over new ones stay new
+        assert_eq!(GallerySettings::default().merged(&empty).unwrap().text_codes, TextCodes::CURRENT);
+    }
 
     #[test]
     fn settings_normalise_clamp_and_merge() {

@@ -222,7 +222,7 @@ pub fn merge_xmp(existing: &str, fresh: &str, rules: MergeRules) -> Result<Strin
     parse_xmp(old)?;
     let ex = scan(old)?;
     if ex.rdf_close.is_none() && ex.rdf_empty.is_none() {
-        return Err(XmpError::Xml("no rdf:RDF element".into()));
+        return Err(XmpError::NoRdf);
     }
     let new = scan(fresh)?;
     let fresh_desc = new.descs.first().ok_or_else(|| XmpError::Xml("the new packet has no rdf:Description".into()))?;

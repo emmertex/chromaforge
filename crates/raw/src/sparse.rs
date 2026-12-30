@@ -13,7 +13,7 @@
 //! tracks (keeping the raw track's coding headers and quantization maps, and the timed-metadata
 //! track where Canon puts the as-shot white balance), a RAF's CFA strip (keeping its compression
 //! header) and a Panasonic RW2's raw data. Formats whose header probe reads samples (NEF: masked
-//! columns; ORF: bit depth and CFA phase; PEF: dark borders; ARW6, for its header plan only: the
+//! columns, for its header plan only; ORF: bit depth and CFA phase; PEF: dark borders; ARW6, for its header plan only: the
 //! start of every tile) and anything else get [`HeaderPlan::Whole`] (which formats read samples is one table, `header_probe_of`), as
 //! does a structure that is incomplete, inconsistent (a directory the reader cannot read, a child pointer it drops) or keeps
 //! metadata inside its sample data: the plan never guesses. The directories it walks are the ones `lcc_tiff`'s reader reads, by
@@ -299,7 +299,7 @@ fn plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     } else if bytes.starts_with(b"FUJIFILMCCD-RAW") {
         // (its preview, the embedded JPEG, is read anyway: its metadata are there)
         raf_plan(bytes, loaded)
-    } else if let Some(why) = header_probe_reads_samples(crate::probe(bytes), None) {
+    } else if let Some(why) = plan_reads_whole(crate::probe(bytes), preview) {
         HeaderPlan::Whole(why)
     } else if Tiff::sniff(bytes).is_some() {
         tiff_plan(bytes, loaded, preview)
@@ -333,6 +333,16 @@ fn header_probe_of(format: RawFormat) -> HeaderProbe {
     }
 }
 
+/// Why a plan of a file of `format` asks for the whole file before looking at its images, if it does. A header plan does
+/// for every format whose header probe reads sample data. So does a preview plan, except for a NEF: what its probe reads
+/// (the masked columns) is nothing an embedded preview shows.
+fn plan_reads_whole(format: Option<RawFormat>, preview: bool) -> Option<&'static str> {
+    if preview && format == Some(RawFormat::Nef) {
+        return None;
+    }
+    header_probe_reads_samples(format, None)
+}
+
 /// Why a header probe of a file of `format` whose raw image is coded `compression` (when known) reads sample data, if it
 /// does: then the plan is the whole file. Every site that decides it asks here: the format alone (before any image is
 /// known) and per image (Sony's Compressed RAW 2, whose probe decodes the start of every tile, in any container; Samsung's
@@ -341,8 +351,24 @@ fn header_probe_of(format: RawFormat) -> HeaderProbe {
 fn header_probe_reads_samples(format: Option<RawFormat>, compression: Option<u16>) -> Option<&'static str> {
     match (format, compression) {
         (Some(f), _) if header_probe_of(f) == HeaderProbe::Samples => Some("its header probe reads samples"),
+        _ => header_probe_decodes_image(format, compression),
+    }
+}
+
+/// Why a header probe of a file of `format` whose raw image is coded `compression` (when known) decodes far into its
+/// image, if it does: a PEF (one without crop tags in its maker note decodes the whole image for its dark borders),
+/// ERF and MEF (the white balance, and for ERF the white level, are measured over the whole strip), Sony's Compressed
+/// RAW 2 (the start of every tile) and Samsung's compressed strips (the whole strip). A reader that keeps only the
+/// start of each image (the engine's browse read) gives such a probe zeros, so it reads these whole; the other formats
+/// whose probe reads samples (NEF, NRW, ORF) read only the start of the image, and are not named here. Pentax's own compression (65535) under a format of SRW is a Pentax-built Samsung body's PEF that a probe
+/// of the file's head alone took for an SRW (its maker note past the head).
+pub fn header_probe_decodes_image(format: Option<RawFormat>, compression: Option<u16>) -> Option<&'static str> {
+    match (format, compression) {
+        (Some(RawFormat::Pef), _) => Some("a PEF header probe may decode the image for its dark borders"),
+        (Some(RawFormat::Erf | RawFormat::Mef), _) => Some("an ERF or MEF header probe measures the whole strip"),
         (_, Some(32766)) => Some("an ARW6 header probe reads its tiles"),
         (Some(RawFormat::Srw), Some(32770 | 32772 | 32773)) => Some("a compressed SRW header probe decodes its strip"),
+        (Some(RawFormat::Srw), Some(65535)) => Some("a Samsung-made PEF header probe may decode the image for its dark borders"),
         _ => None,
     }
 }
@@ -410,10 +436,15 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     }
     // (the Make is usually in the first kilobytes: a NEF, PEF or ORF is known before the rest is read)
     let format = crate::probe(bytes);
-    if let Some(why) = header_probe_reads_samples(format, None) {
+    if let Some(why) = plan_reads_whole(format, preview) {
         return HeaderPlan::Whole(why);
     }
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
+    // An SRF counts as ARW, whose row in the table is `Headers`, but its probe measures black and white balance from
+    // the samples; the model, not the format, tells them apart.
+    if format == Some(RawFormat::Arw) && tiff.ifds.first().is_some_and(|i| crate::vendor::srf::applies(&i.string(t::MODEL).unwrap_or_default())) {
+        return HeaderPlan::Whole("an SRF header probe reads its samples");
+    }
     let mut holes = Ranges::new();
     let mut spans = Vec::new();
     for ifd in tiff.all_ifds() {
@@ -470,6 +501,7 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     // (the format was probed above, from these bytes: a probe that reads samples has returned already)
     let plan = finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
         Some(HeaderProbe::Headers) => HeaderPlan::Ready,
+        Some(HeaderProbe::Samples) if preview && format == Some(RawFormat::Nef) => HeaderPlan::Ready,
         Some(HeaderProbe::Samples) => HeaderPlan::Whole("its header probe reads samples"),
         Some(HeaderProbe::NotPlannedHere) | None => HeaderPlan::Whole("not a supported raw"),
     });

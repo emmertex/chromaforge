@@ -4,11 +4,11 @@
 
 use std::fmt;
 
+use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced, guarded};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasmi::{
-    Caller, Config, EnforcedLimits, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
-    TypedResumableCall, Val, WasmParams, WasmResults,
+    Caller, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits, TypedFunc, TypedResumableCallHostTrap, Val, WasmParams, WasmResults,
 };
 
 use crate::context::CallContext;
@@ -21,7 +21,6 @@ pub const ABI_VERSION: i32 = 1;
 /// Neutral custom section name for stamped manifests (matches `lcc_manifest()`).
 pub const MANIFEST_SECTION: &str = "photo-plugin.manifest";
 
-const FUEL_SLICE: u64 = 20_000_000;
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_LINE: usize = 2048;
 const IMPORTS: &[&str] = &["call", "response", "log"];
@@ -240,17 +239,27 @@ impl Live {
         self.instance.get_typed_func::<P, R>(&self.store, name).map_err(|e| Error::Abi(format!("export `{name}`: {e}")))
     }
     fn read(&self, ptr: i32, len: usize, what: &str) -> Result<Vec<u8>> {
-        let ptr = ptr as u32 as usize;
-        self.memory
-            .data(&self.store)
-            .get(ptr..ptr.saturating_add(len))
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::Abi(format!("{what} points outside memory")))
+        read(self.memory, &self.store, ptr, len, what)
     }
 }
 
+/// `len` bytes of the module's memory at `ptr`.
+fn read(memory: Memory, store: &Store<Data>, ptr: i32, len: usize, what: &str) -> Result<Vec<u8>> {
+    let ptr = ptr as u32 as usize;
+    memory.data(store).get(ptr..ptr.saturating_add(len)).map(<[u8]>::to_vec).ok_or_else(|| Error::Abi(format!("{what} points outside memory")))
+}
+
 fn wasm_err(e: wasmi::Error) -> Error {
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit("instruction budget".into()) } else { Error::Trap(e.to_string()) }
+    match sandbox::fault(&e) {
+        Fault::Fuel => Error::Limit("instruction budget".into()),
+        Fault::Memory => Error::Limit("memory cap".into()),
+        Fault::Trap(why) => Error::Trap(why),
+    }
+}
+
+/// Runs `f`, which hands a module to the runtime: a panic there is an error like any other misbehaviour.
+fn guarded_run<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    guarded(f).unwrap_or_else(|_| Err(Error::Trap("the runtime panicked".into())))
 }
 
 fn memory_of(caller: &Caller<'_, Data>) -> std::result::Result<Memory, wasmi::Error> {
@@ -268,12 +277,14 @@ impl Plugin {
     /// `lcc_manifest` returns, so an installed plug-in's section is always true. One with an author
     /// signature that doesn't hold up ([`Signature::Invalid`]) is refused, before anything runs.
     pub fn load(bytes: &[u8], limits: Limits) -> Result<Plugin> {
-        let (engine, module) = compile(bytes, &limits)?;
-        let signature = crate::signature::read(&module, bytes);
-        if let Signature::Invalid(why) = signature {
-            return Err(Error::Signature(why));
-        }
-        Plugin::load_compiled(bytes, limits, engine, module, signature)
+        guarded_run(|| {
+            let (engine, module) = compile(bytes, &limits)?;
+            let signature = crate::signature::read(&module, bytes);
+            if let Signature::Invalid(why) = signature {
+                return Err(Error::Signature(why));
+            }
+            Plugin::load_compiled(bytes, limits, engine, module, signature)
+        })
     }
 
     /// [`Plugin::load`] for a module [`compile`] has already validated, signed as `signature`
@@ -285,6 +296,8 @@ impl Plugin {
         let mut p = Plugin { manifest: placeholder_manifest(), engine, module, limits, size: bytes.len(), digest, signature, stamped };
         let deadline = Deadline::new(&p.limits);
         let mut live = p.instantiate()?;
+        #[cfg(test)]
+        tests_load_panic::maybe_panic();
         let version: TypedFunc<(), i32> = live.func("lcc_abi_version")?;
         let v = p.call(&mut live, &version, (), &deadline, None)?;
         if v != ABI_VERSION {
@@ -314,6 +327,10 @@ impl Plugin {
     /// `lcc_manifest`'s answer ([`ManifestSource::Export`]). Its author signature is read either
     /// way, an invalid one included (installing refuses it; inspecting says why).
     pub fn inspect(bytes: &[u8], limits: Limits, verify: bool) -> Result<Inspection> {
+        guarded_run(|| Plugin::inspect_unguarded(bytes, limits, verify))
+    }
+
+    fn inspect_unguarded(bytes: &[u8], limits: Limits, verify: bool) -> Result<Inspection> {
         let (engine, module) = compile(bytes, &limits)?;
         if !verify && let Some(section) = stamped_section(&module)? {
             check_exports(&module)?;
@@ -358,8 +375,7 @@ impl Plugin {
     }
 
     fn instantiate(&self) -> Result<Live> {
-        let limits =
-            StoreLimitsBuilder::new().memory_size(self.limits.max_memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build();
+        let limits = sandbox::store_limits(self.limits.max_memory_bytes);
         let mut store = Store::new(&self.engine, Data { limits, pending: Vec::new(), logs: Vec::new() });
         store.limiter(|d| &mut d.limits);
         store.set_fuel(self.limits.fuel).map_err(wasm_err)?;
@@ -406,69 +422,56 @@ impl Plugin {
         deadline: &Deadline,
         mut ctx: Option<&mut CallContext<'_>>,
     ) -> Result<R> {
-        let mut left = live.store.get_fuel().map_err(wasm_err)?;
-        let give = left.min(FUEL_SLICE);
-        left -= give;
-        live.store.set_fuel(give).map_err(wasm_err)?;
+        let fuel = live.store.get_fuel().map_err(wasm_err)?;
+        let memory = live.memory;
         let mut calls = 0u32;
-        let mut call = f.call_resumable(&mut live.store, params).map_err(wasm_err)?;
-        loop {
-            match call {
-                TypedResumableCall::Finished(r) => {
-                    let rest = live.store.get_fuel().unwrap_or(0);
-                    live.store.set_fuel(left.saturating_add(rest)).map_err(wasm_err)?;
-                    return Ok(r);
-                }
-                TypedResumableCall::HostTrap(inv) => {
-                    let Some(&HostCall { ptr, len }) = inv.host_error().downcast_ref::<HostCall>() else {
-                        return Err(Error::Trap(inv.host_error().to_string()));
-                    };
-                    let Some(ctx) = ctx.as_deref_mut() else {
-                        return Err(Error::Abi("host.call is not available while loading".into()));
-                    };
-                    calls += 1;
-                    if calls > self.limits.max_host_calls {
-                        return Err(Error::Limit("host call budget".into()));
-                    }
-                    let len = len as u32 as usize;
-                    if len > self.limits.max_message_bytes {
-                        return Err(Error::Limit("message size".into()));
-                    }
-                    let request = live.read(ptr, len, "host.call")?;
-                    ctx.deadline = deadline.at();
-                    let reply = match serde_json::from_slice::<Value>(&request) {
-                        Ok(req) => match req.get("method").and_then(Value::as_str) {
-                            Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {
-                                Ok(v) => json!({"ok": v}),
-                                // (paths in it as the plug-in was lent them: plain, never verbatim ones)
-                                Err(e) => json!({"error": crate::paths::plain_in_text(&e)}),
-                            },
-                            None => json!({"error": "request needs a `method`"}),
-                        },
-                        Err(e) => json!({"error": format!("request is not JSON: {e}")}),
-                    };
-                    deadline.extend(std::mem::take(&mut ctx.paused));
-                    let mut bytes = serde_json::to_vec(&reply).map_err(|e| Error::Failed(e.to_string()))?;
-                    if bytes.len() > self.limits.max_message_bytes {
-                        bytes = serde_json::to_vec(&json!({"error": "reply too large"})).map_err(|e| Error::Failed(e.to_string()))?;
-                    }
-                    deadline.check()?;
-                    let n = i32::try_from(bytes.len()).map_err(|_| Error::Limit("message size".into()))?;
-                    live.store.data_mut().pending = bytes;
-                    call = inv.resume(&mut live.store, &[Val::I32(n)]).map_err(wasm_err)?;
-                }
-                TypedResumableCall::OutOfFuel(inv) => {
-                    let need = inv.required_fuel();
-                    if left == 0 || need > left {
-                        return Err(Error::Limit("instruction budget".into()));
-                    }
-                    deadline.check()?;
-                    let give = left.min(FUEL_SLICE.max(need));
-                    left -= give;
-                    live.store.set_fuel(give).map_err(wasm_err)?;
-                    call = inv.resume(&mut live.store).map_err(wasm_err)?;
-                }
+        let host = |store: &mut Store<Data>, inv: TypedResumableCallHostTrap<R>| {
+            let Some(&HostCall { ptr, len }) = inv.host_error().downcast_ref::<HostCall>() else {
+                return Err(Error::Trap(inv.host_error().to_string()));
+            };
+            let Some(ctx) = ctx.as_deref_mut() else {
+                return Err(Error::Abi("host.call is not available while loading".into()));
+            };
+            calls += 1;
+            if calls > self.limits.max_host_calls {
+                return Err(Error::Limit("host call budget".into()));
             }
+            let len = len as u32 as usize;
+            if len > self.limits.max_message_bytes {
+                return Err(Error::Limit("message size".into()));
+            }
+            let request = read(memory, store, ptr, len, "host.call")?;
+            ctx.deadline = deadline.at();
+            let reply = match serde_json::from_slice::<Value>(&request) {
+                Ok(req) => match req.get("method").and_then(Value::as_str) {
+                    Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {
+                        Ok(v) => json!({"ok": v}),
+                        // (paths in it as the plug-in was lent them: plain, never verbatim ones)
+                        Err(e) => json!({"error": crate::paths::plain_in_text(&e)}),
+                    },
+                    None => json!({"error": "request needs a `method`"}),
+                },
+                Err(e) => json!({"error": format!("request is not JSON: {e}")}),
+            };
+            deadline.extend(std::mem::take(&mut ctx.paused));
+            let mut bytes = serde_json::to_vec(&reply).map_err(|e| Error::Failed(e.to_string()))?;
+            if bytes.len() > self.limits.max_message_bytes {
+                bytes = serde_json::to_vec(&json!({"error": "reply too large"})).map_err(|e| Error::Failed(e.to_string()))?;
+            }
+            deadline.check()?;
+            let n = i32::try_from(bytes.len()).map_err(|_| Error::Limit("message size".into()))?;
+            store.data_mut().pending = bytes;
+            inv.resume(store, &[Val::I32(n)]).map_err(wasm_err)
+        };
+        match call_sliced(&mut live.store, f, params, fuel, FUEL_SLICE, || deadline.check(), host) {
+            Ok((r, unused)) => {
+                // the rest of the budget serves the invocation's next call
+                live.store.set_fuel(unused).map_err(wasm_err)?;
+                Ok(r)
+            }
+            Err(Stop::Fuel) => Err(Error::Limit("instruction budget".into())),
+            Err(Stop::Wasm(e)) => Err(wasm_err(e)),
+            Err(Stop::Host(e)) => Err(e),
         }
     }
 
@@ -525,10 +528,7 @@ fn compile(bytes: &[u8], limits: &Limits) -> Result<(Engine, Module)> {
     if !bytes.starts_with(b"\0asm") {
         return Err(Error::Module("not a WebAssembly binary (missing \\0asm header)".into()));
     }
-    let mut config = Config::default();
-    config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(limits.max_recursion_depth.max(16));
-    config.compilation_mode(wasmi::CompilationMode::Eager);
-    let engine = Engine::new(&config);
+    let engine = sandbox::engine(limits.max_recursion_depth);
     let module = Module::new(&engine, bytes).map_err(|e| Error::Module(e.to_string()))?;
     if let Some(imp) = module.imports().find(|i| i.module() != "host" || !IMPORTS.contains(&i.name())) {
         return Err(Error::Abi(format!(
@@ -615,5 +615,43 @@ fn placeholder_manifest() -> Manifest {
         about: Default::default(),
         update_url: None,
         dropped: Vec::new(),
+        advice: Vec::new(),
+    }
+}
+
+/// A stand-in for a bug in the runtime while a module loads.
+#[cfg(test)]
+mod tests_load_panic {
+    use super::*;
+
+    thread_local!(static PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    pub(super) fn maybe_panic() {
+        if PANIC.get() {
+            std::panic::panic_any("runtime bug");
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_runtime_while_loading_is_an_error() {
+        let manifest = r#"{"id":"a.b","name":"A"}"#;
+        let module = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (i64.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        ))
+        .unwrap();
+        Plugin::load(&module, Limits::default()).expect("loads");
+        PANIC.set(true);
+        let loaded = Plugin::load(&module, Limits::default()).map(|_| ());
+        let inspected = Plugin::inspect(&module, Limits::default(), true).map(|_| ());
+        PANIC.set(false);
+        for out in [loaded, inspected] {
+            assert!(matches!(&out, Err(Error::Trap(m)) if m.contains("panicked")), "{out:?}");
+        }
     }
 }

@@ -202,18 +202,31 @@ fn keep_before_upgrade(dir: &Path, stored: u32, point: Point) -> Result<PathBuf>
     crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?, point)
 }
 
-/// What a backup of the library in `dir` takes with the user's `options`: the names ([`names_to_keep`] and the entries
-/// only a backup keeps) and which of them are folders taken whole.
-fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> std::io::Result<(Vec<String>, Vec<String>)> {
+/// What a backup of the library in `dir` takes with the user's `options`: the names of [`names_to_keep`] and the
+/// entries only a backup keeps.
+fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> std::io::Result<Vec<String>> {
     let mut names = names_to_keep(dir)?;
-    let mut trees = Vec::new();
-    for f in crate::library_files::backup_files(options).filter(|f| f.backups_only) {
-        if f.tree {
-            trees.push(f.name.to_string());
-        }
-    }
     names.extend(expand_names(dir, crate::library_files::backup_files(options).filter(|f| f.backups_only).map(|f| f.name))?);
-    Ok((names, trees))
+    Ok(names)
+}
+
+/// The files and folders of the library in `dir` that a backup copies through a link to somewhere else. A restore moves
+/// nothing through a link, so it is refused until each is the real file or folder again: said when the backup is made,
+/// not only then.
+pub fn linked_into_backup(dir: &Path) -> Vec<String> {
+    let options = CatalogSettings::load(dir).backup_options();
+    // (a folder that can't be listed fails the backup itself, which says so)
+    let Ok(names) = backup_names(dir, &options) else { return Vec::new() };
+    crate::upgrade_backup::with_entry_and_settings(dir, &names)
+        .into_iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            // (a folder taken whole that is a link is not copied, and is named as left out)
+            !crate::library_files::entry_for(name).is_some_and(|f| f.tree)
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                && path.try_exists().unwrap_or(false)
+        })
+        .collect()
 }
 
 /// The bytes the files in the tree `folder` take, or `None` when there are too many to count at a glance (or it is
@@ -258,17 +271,32 @@ fn expand_names(dir: &Path, wanted: impl IntoIterator<Item = &'static str>) -> s
 
 /// Mark the store with this build's format; a write that fails says the catalog was left unchanged.
 fn mark_upgraded(db: &mut CatalogDb, db_path: &Path, stored: u32) -> Result<()> {
-    db.mark_version().map_err(|e| match e {
-        CatalogError::Io(e) => CatalogError::Io(format!(
+    db.mark_version().map_err(|e| upgrade_failed(e, db_path, stored))?;
+    log::info!("catalog: upgraded {} from format v{stored} to v{}", db_path.display(), crate::journal::VERSION);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn upgrade_failed_for_test(e: CatalogError, db_path: &Path, stored: u32) -> CatalogError {
+    upgrade_failed(e, db_path, stored)
+}
+
+/// What a failed mark of the store's format says: the catalog was left as it was, and what to do about it.
+fn upgrade_failed(e: CatalogError, db_path: &Path, stored: u32) -> CatalogError {
+    let said = |e: String| {
+        format!(
             "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
             db_path.display(),
             crate::journal::VERSION
-        )),
+        )
+    };
+    match e {
+        CatalogError::Io(e) => CatalogError::Io(said(e)),
+        // (a full drive keeps its kind, and the advice to free space is what it needs most)
+        CatalogError::StorageFull(e) => CatalogError::StorageFull(said(e)),
         // a damaged store keeps its kind (and gets the backup hint)
         e => e,
-    })?;
-    log::info!("catalog: upgraded {} from format v{stored} to v{}", db_path.display(), crate::journal::VERSION);
-    Ok(())
+    }
 }
 
 fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
@@ -407,17 +435,34 @@ fn latest_backup_scanning(dir: &Path, scan_cap: usize) -> Option<PathBuf> {
     let root = settings.backup_root(dir);
     let id = settings.library_id.as_deref().filter(|id| !id.is_empty());
     let own_root = root == dir.join(BACKUPS_DIR);
-    list_capped(&root, scan_cap)?
+    let mut found: Vec<PathBuf> = list_capped(&root, scan_cap)
+        .unwrap_or_default()
         .into_iter()
         .filter(|p| match backup_folder(p, id, own_root) {
             Some(BackupFolder::Scheduled) => true,
             Some(BackupFolder::BeforeUpgrade) => own_root,
             None => false,
         })
+        .collect();
+    if !own_root {
+        found.extend(upgrade_copies(dir, id, scan_cap));
+    }
+    found
+        .into_iter()
         // the newest by the time in its name: a pre-upgrade copy (`before-v…`) sorts by its own time, not after every
         // scheduled backup, so months later the hint names last night's backup, not the copy from the upgrade
         // (issue #1588, entry 5)
         .max_by_key(|p| backup_time(p))
+}
+
+/// The copies kept before an upgrade of the library in `dir`: they are always in its own backup folder, wherever its
+/// backups go.
+fn upgrade_copies(dir: &Path, id: Option<&str>, scan_cap: usize) -> Vec<PathBuf> {
+    let own = dir.join(BACKUPS_DIR);
+    if !own.is_dir() {
+        return Vec::new();
+    }
+    list_capped(&own, scan_cap).unwrap_or_default().into_iter().filter(|p| backup_folder(p, id, true) == Some(BackupFolder::BeforeUpgrade)).collect()
 }
 
 /// What kind of copy a backup folder is.
@@ -452,18 +497,23 @@ pub struct BackupInfo {
 }
 
 /// The backups of the library in `dir` that a restore may take, newest first: the scheduled and manual backups of its backup
-/// folder and the copies kept before an upgrade (in the default backup folder). Nothing is read but each folder's manifest.
+/// folder and the copies kept before an upgrade (in the library's own backup folder, wherever the backups go). Nothing is
+/// read but each folder's manifest.
 pub fn list_backups(dir: &Path) -> Vec<BackupInfo> {
     let settings = CatalogSettings::load(dir);
     let root = settings.backup_root(dir);
     let id = settings.library_id.as_deref().filter(|id| !id.is_empty());
     let own_root = root == dir.join(BACKUPS_DIR);
-    let Some(listed) = list_capped(&root, MAX_BACKUP_SCAN) else { return Vec::new() };
+    let mut listed = list_capped(&root, MAX_BACKUP_SCAN).unwrap_or_default();
+    if !own_root {
+        listed.extend(upgrade_copies(dir, id, MAX_BACKUP_SCAN));
+    }
     let mut found: Vec<BackupInfo> = Vec::new();
     for path in listed {
         let kind = match backup_folder(&path, id, own_root) {
             Some(BackupFolder::Scheduled) => BackupKind::Scheduled,
-            Some(BackupFolder::BeforeUpgrade) if own_root => BackupKind::BeforeUpgrade,
+            // (only the library's own folder's: such a copy names no library, and a backup folder may be shared)
+            Some(BackupFolder::BeforeUpgrade) if path.parent() == Some(dir.join(BACKUPS_DIR).as_path()) => BackupKind::BeforeUpgrade,
             _ => continue,
         };
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
@@ -673,22 +723,67 @@ pub(crate) fn stamp(secs: i64) -> String {
     crate::dates::civil(secs).replace('T', " ").replace(':', "")
 }
 
-/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none). Only the header
-/// is wanted, and the catalog in the file is skipped, not built: the file is read as a stream, so a snapshot of gigabytes
-/// is never held in memory by this step (the upgrade then reads the library whole). A plain file, never a link: `open_regular`.
+/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none).
+#[cfg(test)]
 fn snapshot_version(snapshot: &Path) -> u32 {
+    snapshot_header(snapshot).and_then(std::result::Result::ok).unwrap_or(0)
+}
+
+/// The version in the header of the v3 JSON snapshot, or why the header doesn't parse; `None` when there is no file that
+/// could be read. Only the header is wanted, and the catalog in the file is skipped, not built: the file is read as a
+/// stream, so a snapshot of gigabytes is never held in memory by this step (the upgrade then reads the library whole). A
+/// plain file, never a link: `open_regular`.
+fn snapshot_header(snapshot: &Path) -> Option<std::result::Result<u32, serde_json::Error>> {
     #[derive(Deserialize)]
     struct Header {
         #[serde(default)]
         version: u32,
     }
-    match crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)) {
-        Ok(Some(file)) => {
-            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-            // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
-            Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)).ok().map_or(0, |h| h.version)
+    let file = crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)).ok().flatten()?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
+    match Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)) {
+        Ok(h) => Some(Ok(h.version)),
+        // (a read that failed says nothing about what the file holds: the open reports it)
+        Err(e) if e.is_io() => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Refuse a folder whose log starts past its first change and has no snapshot before it. A v3 log starts at 1 until its
+/// first snapshot is written, so this is the log of a library whose [`DB_FILE`] and [`SNAPSHOT`] are gone: replayed
+/// alone it would be migrated into a nearly empty library. The first record that reads says where the log starts: a
+/// line before it that is empty or damaged says nothing.
+pub(crate) fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+    if dir.join(SNAPSHOT).exists() {
+        return Ok(());
+    }
+    let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? else {
+        return Ok(());
+    };
+    let mut log = std::io::BufReader::new(log);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if log.by_ref().take(crate::journal::MAX_CHECKED_LINE as u64).read_until(b'\n', &mut line).map_err(ioe)? == 0 {
+            return Ok(());
         }
-        _ => 0,
+        // (a line longer than is checked says nothing here: the replay reads it)
+        if line.len() >= crate::journal::MAX_CHECKED_LINE && line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        // (a torn start of a failed append and its retry on one line read as the retry, as the replay reads them)
+        let Some((seq, _)) = crate::journal::decode_line_or_resync(line.strip_suffix(b"\n").unwrap_or(&line), 0) else {
+            continue;
+        };
+        if seq <= 1 {
+            return Ok(());
+        }
+        return Err(CatalogError::Corrupt(format!(
+            "{LOG} starts at change {seq}, but neither {DB_FILE} nor {SNAPSHOT} is here to hold the ones before it; \
+             put {DB_FILE} back, or restore the library from a backup"
+        )));
     }
 }
 
@@ -698,7 +793,15 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
         return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {f:?}")));
     }
     let _running = crate::progress::Running::start(MigrationKind::V3ToV4, dir.display().to_string());
-    let from = snapshot_version(&dir.join(SNAPSHOT));
+    // a snapshot whose header doesn't parse is refused here, as the open would refuse it (it may be a newer build's), so
+    // that an open that can't succeed copies nothing into the library
+    let from = match snapshot_header(&dir.join(SNAPSHOT)) {
+        Some(Ok(version)) => version,
+        Some(Err(e)) => {
+            return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")));
+        }
+        None => 0,
+    };
     // a library a newer build wrote is refused before anything is copied, as the open refuses it (journal.rs: "a newer
     // format is refused, untouched")
     if from > VERSION {
@@ -707,6 +810,7 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     if let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? {
         crate::journal::refuse_newer_records_in(std::io::BufReader::new(log))?;
     }
+    refuse_log_without_its_start(dir)?;
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
     let v3_files = names_to_keep(dir).map_err(ioe)?;
@@ -798,29 +902,7 @@ impl RecentCatalogs {
 
 // ---- backup, integrity, optimise
 
-/// When to back up (checked on exit, as Lightroom does).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BackupSchedule {
-    Never,
-    EveryExit,
-    Daily,
-    #[default]
-    Weekly,
-    Monthly,
-}
-
-impl BackupSchedule {
-    fn interval_secs(self) -> Option<i64> {
-        match self {
-            BackupSchedule::Never => None,
-            BackupSchedule::EveryExit => Some(0),
-            BackupSchedule::Daily => Some(86_400),
-            BackupSchedule::Weekly => Some(7 * 86_400),
-            BackupSchedule::Monthly => Some(30 * 86_400),
-        }
-    }
-}
+pub use crate::backup_schedule::BackupSchedule;
 
 /// `catalog-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -986,7 +1068,7 @@ pub struct IntegrityReport {
     pub stored_photos: u64,
     pub photos: u64,
     pub dangling_refs: usize,
-    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
+    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews, import journal), as counted
     /// when the library opened. They are left out of what the library shows and kept as they are in the store.
     pub unreadable_records: usize,
 }
@@ -1125,7 +1207,7 @@ impl Journal {
         // (everything of the library: its catalog, settings, entry file and what the app keeps beside them, so a
         // restore brings back the presets, people and profiles too)
         let options = CatalogSettings::load(&dir).backup_options();
-        let (names, trees) = match backup_names(&dir, &options) {
+        let names = match backup_names(&dir, &options) {
             Ok(listed) => listed,
             Err(e) => {
                 let _ = std::fs::remove_dir(&staging);
@@ -1140,7 +1222,6 @@ impl Journal {
             staging,
             dest,
             files,
-            trees,
             reason,
             id,
             lineage,
@@ -1149,6 +1230,7 @@ impl Journal {
             mark,
             keep,
             left_out: Default::default(),
+            unflushed: Default::default(),
         })
     }
 
@@ -1167,7 +1249,8 @@ impl BackupJob {
         // otherwise leave neither). A folder that can't be flushed keeps them until the next backup. Pruning does not
         // wait for the settings below: a settings file that can't be saved must not make every attempt add a copy that
         // is never pruned.
-        match crate::safe_file::try_sync_dir(&job.root) {
+        let inside = job.unflushed.get().cloned().map_or(Ok(()), |why| Err(std::io::Error::other(why)));
+        match inside.and_then(|()| crate::safe_file::try_sync_dir(&job.root)) {
             Ok(()) if job.keep > 0 => prune_backups(&job.root, job.keep, &job.id, job.own_root),
             Ok(()) => {}
             Err(e) => log::warn!("catalog: the backup folder {} couldn't be flushed ({e}); older backups are kept for now", job.root.display()),
@@ -1262,7 +1345,6 @@ pub struct BackupJob {
     staging: PathBuf,
     dest: PathBuf,
     files: Vec<String>,
-    trees: Vec<String>,
     reason: Reason,
     id: String,
     lineage: Option<crate::lineage::Lineage>,
@@ -1272,6 +1354,8 @@ pub struct BackupJob {
     keep: usize,
     /// What [`BackupJob::run`] left out of the caches.
     left_out: std::sync::OnceLock<CachesLeftOut>,
+    /// Why [`BackupJob::run`] could not flush a folder of the copy.
+    unflushed: std::sync::OnceLock<String>,
 }
 
 impl BackupJob {
@@ -1305,11 +1389,12 @@ impl BackupJob {
     /// takes for a backup, and takes its own only by the rename at the end: a crash, a power loss or a cancel part-way
     /// leaves nothing that looks like the newest backup. A backup that fails or is cancelled is removed.
     pub fn run(&self, ctl: &CopyControl) -> std::result::Result<(), BackupStop> {
-        let made = crate::upgrade_backup::copy_synced_trees(&self.dir, &self.staging, &self.files, &self.trees, ctl)
+        let made = crate::upgrade_backup::copy_synced_trees(&self.dir, &self.staging, &self.files, ctl)
             .map_err(|e| {
                 if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(CatalogError::Io(e.to_string())) }
             })
-            .and_then(|left_out| {
+            .and_then(|not_copied| {
+                let left_out = not_copied.caches;
                 #[cfg(test)]
                 after_copy(&self.staging);
                 let mut copy = CatalogDb::open(&self.staging.join(DB_FILE)).map_err(BackupStop::Failed)?;
@@ -1333,6 +1418,10 @@ impl BackupJob {
                 )
                 .map_err(|e| if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(ioe(e)) })?;
                 manifest.caches_left_out = (left_out != Default::default()).then_some(left_out);
+                manifest.linked_left_out = not_copied.linked;
+                if let Some(why) = not_copied.unflushed {
+                    let _ = self.unflushed.set(why);
+                }
                 if let Some(left) = manifest.caches_left_out {
                     let _ = self.left_out.set(left);
                 }
@@ -1451,6 +1540,7 @@ fn prune_backups_scanning(root: &Path, keep: usize, id: &str, own_root: bool, sc
     let excess = dirs.len().saturating_sub(keep);
     let mut doomed: Vec<PathBuf> = dirs.drain(..excess).collect();
     spare_the_last_with_caches(&mut doomed, &mut dirs);
+    spare_the_last_with_linked(&mut doomed, &dirs);
     for d in doomed {
         if let Err(e) = std::fs::remove_dir_all(&d) {
             log::warn!("catalog: can't remove old backup {}: {e}", d.display());
@@ -1477,9 +1567,45 @@ fn spare_the_last_with_caches(doomed: &mut [PathBuf], kept: &mut [PathBuf]) {
     }
 }
 
+/// Where the newest backup lacks files of the user's because they are behind a link, and none of the others kept
+/// holds them, the newest of those to be deleted that does is not deleted: it may be the only copy there is.
+fn spare_the_last_with_linked(doomed: &mut Vec<PathBuf>, kept: &[PathBuf]) {
+    let manifest = |d: &Path| crate::manifest::read(d).ok().flatten();
+    // (the manifest lists a folder of the copy once: a name inside one is asked about on disk)
+    let holds = |d: &Path, name: &str| {
+        manifest(d).is_some_and(|m| {
+            m.files.iter().any(|f| {
+                f.name == name
+                    || f.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))
+                    || name.strip_prefix(&f.name).is_some_and(|rest| rest.starts_with('/')) && has_content(&d.join(name))
+            })
+        })
+    };
+    let Some(lacked) = kept.last().and_then(|newest| manifest(newest)).map(|m| m.linked_left_out) else { return };
+    for name in lacked {
+        if kept.iter().any(|d| holds(d, &name)) {
+            continue;
+        }
+        if let Some(at) = doomed.iter().rposition(|d| holds(d, &name)) {
+            doomed.remove(at);
+        }
+    }
+}
+
+/// A file, or a folder with something in it, at `path` itself (a link is neither).
+fn has_content(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()),
+        Ok(m) => m.is_file(),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::library_files::GENFILL_DIR;
     use crate::library_files::{INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
     use crate::tests_v4::{Scratch, fill, older_store};
 
@@ -1749,7 +1875,115 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, dir2.join(INTEROP_DIR)).unwrap();
             let made2 = j2.backup(&c2, &dir2.join(BACKUPS_DIR), 0).unwrap();
             assert!(!made2.join(INTEROP_DIR).exists(), "the link was not followed");
+            assert_eq!(crate::manifest::read(&made2).unwrap().unwrap().linked_left_out, [LIGHTROOM_INDEX], "and the backup says so");
         }
+    }
+
+    /// The fills moved elsewhere and linked back are not in a backup: it says so, and the last backup that holds them
+    /// is not pruned away.
+    #[cfg(unix)]
+    #[test]
+    fn linked_fills_are_said_to_be_left_out_and_their_last_backup_stays() {
+        for keep in [1usize, 2, 3] {
+            let (s, dir, mut j, c) = library(&format!("rsd-linked-fills-{keep}"));
+            write_fills(&dir);
+            let root = s.path().join("backups");
+            let whole = j.backup(&c, &root, 0).unwrap();
+            assert!(crate::manifest::read(&whole).unwrap().unwrap().linked_left_out.is_empty());
+            let elsewhere = s.path().join("elsewhere");
+            std::fs::rename(dir.join(GENFILL_DIR), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join(GENFILL_DIR)).unwrap();
+            let later: Vec<PathBuf> = (0..3).map(|_| j.backup(&c, &root, keep).unwrap()).collect();
+            let manifest = crate::manifest::read(later.last().unwrap()).unwrap().unwrap();
+            assert_eq!(manifest.linked_left_out, [GENFILL_DIR], "keep {keep}");
+            assert_eq!(manifest.caches_left_out, None, "the fills are no cache");
+            assert!(whole.join("genfill/7/ab12-0.lcpatch").is_file(), "keep {keep}: the only copy of the fills stays");
+            let kept = later.iter().filter(|b| b.exists()).count();
+            assert_eq!(kept, keep.min(3), "keep {keep}: the others are pruned as usual");
+        }
+    }
+
+    /// The same for a file inside a folder of the copy (the import index, which the manifest lists as its folder): the
+    /// last backup with the file stays, and a later one whose folder holds other things does not stand for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_import_index_is_not_pruned_out_of_its_last_backup() {
+        for keep in [1usize, 2, 3] {
+            let (s, dir, mut j, c) = library(&format!("rsd-linked-index-{keep}"));
+            std::fs::create_dir_all(dir.join(INTEROP_DIR)).unwrap();
+            std::fs::write(dir.join(LIGHTROOM_INDEX), b"{}").unwrap();
+            let root = s.path().join("backups");
+            let whole = j.backup(&c, &root, 0).unwrap();
+            let elsewhere = s.path().join("elsewhere");
+            std::fs::rename(dir.join(INTEROP_DIR), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join(INTEROP_DIR)).unwrap();
+            let later: Vec<PathBuf> = (0..3).map(|_| j.backup(&c, &root, keep).unwrap()).collect();
+            assert_eq!(crate::manifest::read(later.last().unwrap()).unwrap().unwrap().linked_left_out, [LIGHTROOM_INDEX], "keep {keep}");
+            assert!(whole.join(LIGHTROOM_INDEX).is_file(), "keep {keep}: the only copy of the index stays");
+            assert_eq!(later.iter().filter(|b| b.exists()).count(), keep.min(3), "keep {keep}: the others are pruned as usual");
+        }
+    }
+
+    /// What stands for a name inside a folder of a copy is a file, or a folder with something in it.
+    #[test]
+    fn a_name_inside_a_copy_is_held_only_when_something_is_there() {
+        let s = lcc_testkit::TempDir::new("lcc-catalog-has-content");
+        std::fs::create_dir_all(s.path().join("empty")).unwrap();
+        std::fs::create_dir_all(s.path().join("full")).unwrap();
+        std::fs::write(s.path().join("full").join("a"), b"").unwrap();
+        assert!(has_content(&s.path().join("full")) && has_content(&s.path().join("full").join("a")));
+        assert!(!has_content(&s.path().join("empty")) && !has_content(&s.path().join("missing")));
+    }
+
+    /// A library file that is a link is copied through it, and named, since a restore will not replace a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_file_that_is_a_link_is_named_at_backup_time() {
+        let (s, dir, _j, _c) = library("rsd-linked-file");
+        assert!(linked_into_backup(&dir).is_empty());
+        std::fs::write(s.path().join("shared-presets.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(s.path().join("shared-presets.json"), dir.join("presets.json")).unwrap();
+        // (one that leads nowhere is left out of the copy, and said to be by the backup itself)
+        std::os::unix::fs::symlink(s.path().join("nothing"), dir.join("people.json")).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json"]);
+        // the settings file is copied too, though it is not one of the listed library files
+        std::fs::write(s.path().join("shared-settings.json"), b"{}").unwrap();
+        let _ = std::fs::remove_file(dir.join(SETTINGS_FILE));
+        std::os::unix::fs::symlink(s.path().join("shared-settings.json"), dir.join(SETTINGS_FILE)).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json", SETTINGS_FILE]);
+    }
+
+    /// A linked folder with nothing of the backup's behind it leaves nothing out.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_without_the_file_is_not_said_to_be_left_out() {
+        let (s, dir, mut j, c) = library("rsd-linked-empty");
+        let elsewhere = s.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(INTEROP_DIR)).unwrap();
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert!(crate::manifest::read(&made).unwrap().unwrap().linked_left_out.is_empty());
+    }
+
+    /// The copies kept before an upgrade are in the library's own folder wherever its backups go: both the chooser and
+    /// the hint still find them.
+    #[test]
+    fn an_upgrade_copy_is_found_when_the_backups_go_elsewhere() {
+        let (s, dir, _j, _c) = library("rsd-custom-root");
+        let names = names_to_keep(&dir).unwrap();
+        let kept = crate::upgrade_backup::keep_copy(&dir, 4, 5, &names, Point::default()).unwrap();
+        let mut settings = CatalogSettings::load(&dir);
+        settings.backup_dir = Some(s.path().join("elsewhere"));
+        settings.save(&dir).unwrap();
+        let listed = list_backups(&dir);
+        assert_eq!(listed.iter().map(|b| (b.path.clone(), b.kind)).collect::<Vec<_>>(), [(kept.clone(), BackupKind::BeforeUpgrade)]);
+        assert_eq!(latest_backup(&dir), Some(kept.clone()));
+        // one in a shared backup folder names no library, so it is not taken for this one's
+        let shared = s.path().join("elsewhere").join(kept.file_name().unwrap());
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join(DB_FILE), b"another library's").unwrap();
+        assert_eq!(list_backups(&dir).len(), 1);
+        assert_eq!(latest_backup(&dir), Some(kept));
     }
 
     fn write_fills(dir: &Path) {

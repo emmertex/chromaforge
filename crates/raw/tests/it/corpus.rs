@@ -1,5 +1,5 @@
 //! Corpus test over `corpus/raw/**` (git-ignored CC0 samples from raw.pixls.us, fetched with
-//! `cargo xtask corpus --download`; `{ENV_PREFIX}_CORPUS` overrides the corpus root). Skips cleanly when absent.
+//! `cargo xtask corpus --download`), read through `lcc_testkit::corpus`. Skips cleanly when absent.
 //!
 //! Every file must be recognised, carry an embedded JPEG preview (optional for DNG, generic CFA TIFF,
 //! older Panasonic RAW and HEVC-preview CR3), and either decode to a valid image or report
@@ -8,12 +8,9 @@
 //! `--skip` leaves out the other `*_corpus` modules).
 
 use lcc_raw::{RawError, RawFormat, decode, embedded_preview, probe, probe_info};
+use lcc_testkit::corpus;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-fn corpus_root() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
@@ -25,20 +22,10 @@ const KNOWN_UNSUPPORTED: &[&str] = &[
 
 #[test]
 fn corpus_raw_decodes() {
-    let dir = corpus_root().join("raw");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-        return;
-    };
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    paths.sort();
     let (mut ok, mut unsupported) = (0, 0);
-    for p in paths {
-        let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
-        if name.ends_with(".part") || name.ends_with(".txt") || name.ends_with(".md") {
-            continue;
-        }
-        let bytes = std::fs::read(&p).unwrap();
+    corpus::each_file("raw", |name, p| {
+        let name = name.to_lowercase();
+        let bytes = std::fs::read(p).unwrap();
         let fmt = probe(&bytes).unwrap_or_else(|| panic!("{name}: not recognised"));
         let t0 = Instant::now();
         let preview = embedded_preview(&bytes);
@@ -98,8 +85,8 @@ fn corpus_raw_decodes() {
             }
             Err(e) => panic!("{name}: {e}"),
         }
-    }
-    eprintln!("corpus/raw: {ok} decoded, {unsupported} known-unsupported (embedded JPEG when available)");
+    });
+    eprintln!("raw corpus: {ok} decoded, {unsupported} known-unsupported (embedded JPEG when available)");
 }
 
 /// Green-channel means of 32×32 blocks.
@@ -153,7 +140,6 @@ fn green_on_main_diagonal(img: &lcc_raw::RawImage) -> bool {
 /// green-diagonal statistic of the mosaic itself.
 #[test]
 fn corpus_cr2_cfa_patterns() {
-    let dir = corpus_root().join("raw");
     let cases = [
         ("cr2-canon-40d.cr2", "RGGB"),
         ("cr2-canon-550d.cr2", "GBRG"),
@@ -164,18 +150,12 @@ fn corpus_cr2_cfa_patterns() {
         ("cr2-canon-7d.cr2", "GBRG"),
         ("cr2-canon-80d.cr2", "RGGB"),
     ];
-    let mut seen = 0;
-    for (name, want) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, want)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let got = img.cfa.as_ref().map(|c| c.name()).unwrap_or_default();
         assert_eq!(got, want, "{name}: CFA layout");
         assert_eq!(green_on_main_diagonal(&img), want.starts_with('G'), "{name}: mosaic statistics disagree with {want}");
-        seen += 1;
-    }
+    });
     eprintln!("CR2 CFA layouts checked on {seen} files");
 }
 
@@ -184,9 +164,7 @@ fn corpus_cr2_cfa_patterns() {
 /// Daylight-ish CR2s have R/G above 1 and B/G between 1 and 2.5 (observed 1.4-2.7 on these nine bodies).
 #[test]
 fn corpus_cr2_as_shot_white_balance() {
-    let dir = corpus_root().join("raw");
-    let mut seen = 0;
-    for name in [
+    let cases = [
         "cr2-canon-40d.cr2",
         "cr2-canon-550d.cr2",
         "cr2-canon-5d2.cr2",
@@ -195,54 +173,43 @@ fn corpus_cr2_as_shot_white_balance() {
         "cr2-canon-6d.cr2",
         "cr2-canon-7d.cr2",
         "cr2-canon-80d.cr2",
-    ] {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    ];
+    let seen = corpus::each_case("raw", &cases, |name, bytes, _| {
         let wb = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}")).wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot WB"));
         assert!(wb[1] == 1.0 && wb[0] > 1.0 && wb[2] > 0.5 && wb[0] < 4.0 && wb[2] < 4.0, "{name}: WB {wb:?}");
-        seen += 1;
-    }
+    });
     eprintln!("CR2 as-shot WB checked on {seen} files");
+}
+
+/// The lossy 12-bit D7000 file decodes into the curve's range and isn't flat.
+#[test]
+fn corpus_nef_lossy_decodes_into_the_curves_range() {
+    let Some(bytes) = corpus::bytes("raw", "nef-nikon-d7000-lossy12.nef") else { return };
+    let m = block_means(&decode(&bytes).unwrap());
+    let (lo, hi) = m.iter().fold((f64::MAX, 0f64), |(l, h), &v| (l.min(v), h.max(v)));
+    assert!(hi <= 4095.0 && hi - lo > 500.0, "block means {lo}..{hi}");
 }
 
 /// raw.pixls.us has the same D5100 scene as 14-bit lossless compressed and uncompressed NEF: the Huffman decode must
 /// match the uncompressed image (up to the small differences between two exposures).
 #[test]
 fn corpus_nef_compressed_matches_uncompressed() {
-    let dir = corpus_root().join("raw");
-    let (Ok(a), Ok(b)) = (std::fs::read(dir.join("nef-nikon-d5100-lossless.nef")), std::fs::read(dir.join("nef-nikon-d5100-uncompressed.nef")))
-    else {
-        lcc_testkit::skip!(Corpus, "D5100 NEF pair absent");
-        return;
-    };
+    let (a, b) = (corpus::bytes("raw", "nef-nikon-d5100-lossless.nef"), corpus::bytes("raw", "nef-nikon-d5100-uncompressed.nef"));
+    let (Some(a), Some(b)) = (a, b) else { return };
     let (a, b) = (decode(&a).unwrap(), decode(&b).unwrap());
     assert_eq!((a.width, a.height, a.bits), (b.width, b.height, b.bits));
     let r = correlation(&block_means(&a), &block_means(&b));
     eprintln!("D5100 lossless vs uncompressed: block correlation {r:.4}");
     assert!(r > 0.98, "correlation {r}");
-    // the lossy 12-bit D7000 file decodes into the curve's range and isn't flat
-    if let Ok(c) = std::fs::read(dir.join("nef-nikon-d7000-lossy12.nef")) {
-        let c = decode(&c).unwrap();
-        let m = block_means(&c);
-        let (lo, hi) = m.iter().fold((f64::MAX, 0f64), |(l, h), &v| (l.min(v), h.max(v)));
-        assert!(hi <= 4095.0 && hi - lo > 500.0, "D7000 block means {lo}..{hi}");
-    }
 }
 
-/// raw.pixls.us has the same D7500 scene as 12- and 14-bit lossless compressed NEF. Both store black level 400 in
-/// maker note 0x003d (14-bit units): after subtracting the black level and scaling to white, the two must agree.
 /// Issue #193: the Z f's High Efficiency NEF (no `0x0096` table, a JPEG XS-derived codestream) decodes when its
 /// profile is one `nefhe` verifies, else is named as such; either way it keeps a full-size embedded JPEG, while the
 /// same body's Lossless compressed NEF decodes.
 #[test]
 fn corpus_nef_high_efficiency_is_named() {
-    let dir = corpus_root().join("raw");
-    let (Ok(he), Ok(lossless)) = (std::fs::read(dir.join("nef-nikon-zf-he.nef")), std::fs::read(dir.join("nef-nikon-zf-lossless.nef"))) else {
-        lcc_testkit::skip!(Corpus, "Z f samples absent");
-        return;
-    };
+    let (he, lossless) = (corpus::bytes("raw", "nef-nikon-zf-he.nef"), corpus::bytes("raw", "nef-nikon-zf-lossless.nef"));
+    let (Some(he), Some(lossless)) = (he, lossless) else { return };
     for result in [decode(&he).map(|_| ()), probe_info(&he).map(|_| ())] {
         match result {
             Ok(()) => {}
@@ -255,14 +222,12 @@ fn corpus_nef_high_efficiency_is_named() {
     assert_eq!((img.width, img.height, img.bits), (6064, 4040, 14));
 }
 
+/// raw.pixls.us has the same D7500 scene as 12- and 14-bit lossless compressed NEF. Both store black level 400 in
+/// maker note 0x003d (14-bit units): after subtracting the black level and scaling to white, the two must agree.
 #[test]
 fn corpus_nef_12_bit_black_level_matches_14_bit() {
-    let dir = corpus_root().join("raw");
-    let (Ok(a), Ok(b)) = (std::fs::read(dir.join("nef-nikon-d7500-lossless12.nef")), std::fs::read(dir.join("nef-nikon-d7500-lossless14.nef")))
-    else {
-        lcc_testkit::skip!(Corpus, "D7500 NEF pair absent");
-        return;
-    };
+    let (a, b) = (corpus::bytes("raw", "nef-nikon-d7500-lossless12.nef"), corpus::bytes("raw", "nef-nikon-d7500-lossless14.nef"));
+    let (Some(a), Some(b)) = (a, b) else { return };
     let (a, b) = (decode(&a).unwrap(), decode(&b).unwrap());
     assert_eq!((a.bits, b.bits), (12, 14));
     assert!((a.black.values[0] - 100.0).abs() < 1.0 && (b.black.values[0] - 400.0).abs() < 1.0, "{:?} {:?}", a.black, b.black);
@@ -288,18 +253,13 @@ fn corpus_nef_12_bit_black_level_matches_14_bit() {
 /// Other camera-written DNGs here carry none.
 #[test]
 fn corpus_dngs_carry_profile_looks() {
-    let dir = corpus_root().join("raw");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-        return;
-    };
     let mut seen = 0;
-    for p in rd.flatten().map(|e| e.path()) {
-        let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
+    corpus::each_file("raw", |name, p| {
+        let name = name.to_lowercase();
         if !name.starts_with("dng-") || !name.ends_with(".dng") {
-            continue;
+            return;
         }
-        let info = probe_info(&std::fs::read(&p).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let info = probe_info(&std::fs::read(p).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
         let look = &info.color.profile;
         if name.starts_with("dng-adobe-") {
             seen += 1;
@@ -327,7 +287,7 @@ fn corpus_dngs_carry_profile_looks() {
             look.tone_curve.is_some(),
             look.gain_table_map.is_some()
         );
-    }
+    });
     eprintln!("{seen} DNGs with profile looks checked");
 }
 
@@ -337,11 +297,7 @@ fn corpus_dngs_carry_profile_looks() {
 /// rotated 90° clockwise), so the sky is on its left and the lake and shore on its right.
 #[test]
 fn corpus_proraw_sky_matte() {
-    let path = corpus_root().join("raw/dng-apple-iphone12pro-proraw.dng");
-    let Ok(bytes) = std::fs::read(&path) else {
-        lcc_testkit::skip!(Corpus, "{} absent", path.display());
-        return;
-    };
+    let Some(bytes) = corpus::bytes("raw", "dng-apple-iphone12pro-proraw.dng") else { return };
     let t0 = Instant::now();
     let masks = lcc_raw::semantic_masks(&bytes);
     eprintln!("semantic masks read in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
@@ -367,27 +323,20 @@ fn corpus_proraw_sky_matte() {
 /// applied on other files (see `corpus_sony_sr2_white_balance`).
 #[test]
 fn corpus_sony_pre2017_colour_metadata() {
-    let dir = corpus_root().join("raw");
     // (file, black, approximate R and B gains, crop width × height)
     let cases = [
         ("arw-sony-rx100m3.arw", 800.0, [2.55, 1.72], (5472, 3648)),
         ("arw-sony-rx100.arw", 800.0, [2.21, 1.99], (5472, 3648)),
         ("arw-sony-a7rm2-12bit-uncompressed.arw", 512.0, [2.58, 1.45], (7952, 5304)),
     ];
-    let mut seen = 0;
-    for (name, black, [r, b], (cw, ch)) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, black, [r, b], (cw, ch))| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.black.mean(), black, "{name}: black level");
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot white balance"));
         assert!((wb[0] - r).abs() < 0.01 && wb[1] == 1.0 && (wb[2] - b).abs() < 0.01, "{name}: white balance {wb:?}");
         assert_eq!((img.crop.width, img.crop.height), (cw, ch), "{name}: crop");
         assert!(img.white_at(0) > 16000.0, "{name}: white {} (14-bit scale)", img.white_at(0));
-        seen += 1;
-    }
+    });
     eprintln!("pre-2017 Sony ARW colour metadata checked on {seen} files");
 }
 
@@ -397,7 +346,6 @@ fn corpus_sony_pre2017_colour_metadata() {
 /// colour-temperature setting.
 #[test]
 fn corpus_sony_a7cr_codings() {
-    let dir = corpus_root().join("raw");
     // (file, colour-filter layout, as-shot R and B gains, default crop x, y, width, height)
     let cases = [
         ("arw-sony-a7cr-lossless-l.arw", Some("RGGB"), [2.625, 1.598], (32, 20, 9504, 6336)),
@@ -405,15 +353,7 @@ fn corpus_sony_a7cr_codings() {
         ("arw-sony-a7cr-lossless-m.arw", None, [1.0, 1.0], (20, 12, 6240, 4160)),
     ];
     let mut decoded = Vec::new();
-    for (name, cfa, [r, b], crop) in cases {
-        let bytes = match std::fs::read(dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
+    corpus::each_case("raw", &cases, |name, bytes, &(_, cfa, [r, b], crop)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.metadata.model.as_deref(), Some("ILCE-7CR"), "{name}: model");
         assert_eq!(img.cfa.as_ref().map(|c| c.name()).as_deref(), cfa, "{name}: colour-filter layout");
@@ -425,8 +365,8 @@ fn corpus_sony_a7cr_codings() {
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot white balance"));
         assert!((wb[0] - r).abs() < 0.01 && wb[1] == 1.0 && (wb[2] - b).abs() < 0.01, "{name}: white balance {wb:?}");
         assert_eq!((img.crop.x, img.crop.y, img.crop.width, img.crop.height), crop, "{name}: default crop");
-        decoded.push((name, img));
-    }
+        decoded.push((name.to_owned(), img));
+    });
     // The lossless and compressed codings are two exposures of the same scene with the same framing: inside the
     // default crop their mosaics must agree (up to the small differences between two exposures).
     let crop_means = |img: &lcc_raw::RawImage| {
@@ -465,22 +405,12 @@ fn corpus_sony_a7cr_codings() {
 /// white levels, default crop and the as-shot gains of the camera's colour-temperature setting.
 #[test]
 fn corpus_sony_a7cm2_codings() {
-    let dir = corpus_root().join("raw");
     // (file, sensor width and height, as-shot R and B gains, default crop x, y, width, height)
     let cases = [
         ("arw-sony-a7cm2-lossless-l.arw", (7168, 5120), [2.313, 1.654], (12, 8, 7008, 4672)),
         ("arw-sony-a7cm2-compressed-m.arw", (4736, 3132), [2.309, 1.657], (44, 30, 4608, 3072)),
     ];
-    let mut checked = 0;
-    for (name, (width, height), [r, b], crop) in cases {
-        let bytes = match std::fs::read(dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
+    let checked = corpus::each_case("raw", &cases, |name, bytes, &(_, (width, height), [r, b], crop)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(probe_info(&bytes).unwrap(), img.info(), "{name}: header and full decode agree");
         assert_eq!(img.metadata.model.as_deref(), Some("ILCE-7CM2"), "{name}: model");
@@ -490,8 +420,7 @@ fn corpus_sony_a7cm2_codings() {
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot white balance"));
         assert!((wb[0] - r).abs() < 0.01 && wb[1] == 1.0 && (wb[2] - b).abs() < 0.01, "{name}: white balance {wb:?}");
         assert_eq!((img.crop.x, img.crop.y, img.crop.width, img.crop.height), crop, "{name}: default crop");
-        checked += 1;
-    }
+    });
     eprintln!("ILCE-7CM2 codings checked on {checked} files");
 }
 
@@ -503,7 +432,6 @@ fn corpus_sony_a7cm2_codings() {
 #[test]
 fn corpus_sony_black_levels_sit_at_the_data_floor() {
     use lcc_raw::RawData;
-    let dir = corpus_root().join("raw");
     // (file, black, white): SR2SubIFD black at three layouts, a plain 0x7310, and the lossless L / M / S codings
     let cases = [
         ("arw-sony-a500.arw", 512.0, None),
@@ -516,16 +444,7 @@ fn corpus_sony_black_levels_sit_at_the_data_floor() {
         ("arw-sony-a7cm2-lossless-l.arw", 512.0, Some(16383.0)),
         ("arw-sony-a7cm2-compressed-m.arw", 512.0, Some(16383.0)),
     ];
-    let mut seen = 0;
-    for (name, black, white) in cases {
-        let bytes = match std::fs::read(dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, black, white)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.black.mean(), black, "{name}: black level");
         if let Some(white) = white {
@@ -554,8 +473,7 @@ fn corpus_sony_black_levels_sit_at_the_data_floor() {
             let floor = f32::from(v[v.len() / 1000]);
             assert!((black - 64.0..=black + 128.0).contains(&floor), "{name}: channel {i}: darkest 0.1 % at {floor}, black level {black}");
         }
-        seen += 1;
-    }
+    });
     eprintln!("Sony black levels checked against the data floor on {seen} files");
 }
 
@@ -566,7 +484,6 @@ fn corpus_sony_black_levels_sit_at_the_data_floor() {
 /// camera JPEG's neutral pixels neutral.
 #[test]
 fn corpus_sony_sr2_white_balance() {
-    let dir = corpus_root().join("raw");
     // (file, R and B levels)
     let cases = [
         ("arw-sony-a500.arw", [2212, 1416]),          // 27152-byte SR2SubIFD layout (2.04 / 1.35)
@@ -576,18 +493,12 @@ fn corpus_sony_sr2_white_balance() {
         ("arw-sony-a7s-shade.arw", [2932, 1372]),     // Shade (2.90 / 1.32; Tag2010 2.63 / 1.52)
         ("arw-sony-a900-packed12.arw", [2688, 1516]), // packed 12-bit (the maker note's plain 0x0020 block agrees)
     ];
-    let mut seen = 0;
-    for (name, [r, b]) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, [r, b])| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot white balance"));
         let (er, eb) = (r as f32 / 1024.0, b as f32 / 1024.0);
         assert!((wb[0] - er).abs() < 1e-4 && wb[1] == 1.0 && (wb[2] - eb).abs() < 1e-4, "{name}: white balance {wb:?}, expected [{er}, 1, {eb}]");
-        seen += 1;
-    }
+    });
     eprintln!("Sony SR2SubIFD white balance checked on {seen} files");
 }
 
@@ -596,10 +507,7 @@ fn corpus_sony_sr2_white_balance() {
 #[test]
 fn corpus_sony_a900_packed12() {
     let name = "arw-sony-a900-packed12.arw";
-    let Ok(bytes) = std::fs::read(corpus_root().join("raw").join(name)) else {
-        lcc_testkit::skip!(Corpus, "{name} absent");
-        return;
-    };
+    let Some(bytes) = corpus::bytes("raw", name) else { return };
     let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!((img.width, img.height, img.bits), (6080, 4048, 12));
     assert_eq!(img.black.values, vec![128.0]);
@@ -638,11 +546,7 @@ fn corpus_arw1_and_packed_nef() {
         ("arw-sony-a390-arw1.arw", (4600, 3064, 12), 0.0),
         ("nef-nikon-z6ii-packed14.nef", (6064, 4040, 14), 1008.0),
     ];
-    for &(name, dims, black) in cases {
-        let Ok(bytes) = std::fs::read(corpus_root().join("raw").join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    corpus::each_case("raw", cases, |name, bytes, &(_, dims, black)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((img.width, img.height, img.bits), dims, "{name}");
         assert_eq!(img.black.values.first().copied(), Some(black), "{name}");
@@ -650,7 +554,7 @@ fn corpus_arw1_and_packed_nef() {
         assert!(r < 0.3, "{name}: same-colour roughness {r:.3}");
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot WB"));
         assert!(wb[0] > 1.0 && wb[2] > 1.0, "{name}: WB {wb:?}");
-    }
+    });
 }
 
 /// Nikon Z 8 and Z 9 14-bit lossless NEFs (raw.pixls.us, CC0): full sensor, black 1008, as-shot WB.
@@ -658,11 +562,7 @@ fn corpus_arw1_and_packed_nef() {
 fn corpus_nikon_z8_z9_lossless() {
     let cases: &[(&str, (usize, usize, u32), f32)] =
         &[("nef-nikon-z8-lossless14.nef", (8280, 5520, 14), 1008.0), ("nef-nikon-z9-lossless14.nef", (8280, 5520, 14), 1008.0)];
-    for &(name, dims, black) in cases {
-        let Ok(bytes) = std::fs::read(corpus_root().join("raw").join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    corpus::each_case("raw", cases, |name, bytes, &(_, dims, black)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((img.width, img.height, img.bits), dims, "{name}");
         assert_eq!(img.black.values.first().copied(), Some(black), "{name}");
@@ -670,7 +570,7 @@ fn corpus_nikon_z8_z9_lossless() {
         assert!(r < 0.3, "{name}: same-colour roughness {r:.3}");
         let wb = img.wb_multipliers.unwrap_or_else(|| panic!("{name}: no as-shot WB"));
         assert!(wb[0] > 1.0 && wb[2] > 1.0, "{name}: WB {wb:?}");
-    }
+    });
 }
 
 /// Issue #535: pre-2017 Sony bodies without crop tags shot in the camera's 16:9 mode. The ILCE-7SM2 records the
@@ -679,17 +579,8 @@ fn corpus_nikon_z8_z9_lossless() {
 /// and gets a camera look.
 #[test]
 fn corpus_sony_16x9_crops() {
-    let dir = corpus_root().join("raw");
-    let mut seen = 0;
-    for (name, (x, y, w, h)) in [("arw-sony-a7sm2-16x9.arw", (0, 232, 4240, 2384)), ("arw-sony-a580-16x9.arw", (0, 260, 4912, 2760))] {
-        let bytes = match std::fs::read(dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
+    let cases = [("arw-sony-a7sm2-16x9.arw", (0, 232, 4240, 2384)), ("arw-sony-a580-16x9.arw", (0, 260, 4912, 2760))];
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, (x, y, w, h))| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let c = img.crop;
         assert_eq!((c.x, c.y, c.width, c.height), (x, y, w, h), "{name}: crop");
@@ -699,8 +590,7 @@ fn corpus_sony_16x9_crops() {
         let info = d.info().unwrap();
         let (aspect, preview) = (c.width as f64 / c.height as f64, info.width as f64 / info.height as f64);
         assert!((aspect / preview - 1.0).abs() < 0.02, "{name}: crop aspect {aspect} vs camera JPEG {preview}");
-        seen += 1;
-    }
+    });
     eprintln!("Sony 16:9 crops checked on {seen} files");
 }
 
@@ -711,7 +601,6 @@ fn corpus_sony_16x9_crops() {
 /// default crop. All four files carry distortion correction off in camera; the table is applied anyway.
 #[test]
 fn corpus_sony_lens_tables_become_opcodes() {
-    let dir = corpus_root().join("raw");
     // (file, active area, default crop x, y, width, height, opcode centre, G-plane k0..k3)
     let cases = [
         // not pinned in `cargo xtask corpus` (at most two pins per PR; the ARW 6.0 decoder pins the two Compressed files
@@ -749,16 +638,7 @@ fn corpus_sony_lens_tables_become_opcodes() {
             [1.01627551, -0.0618606692, 0.02768349621, -0.005595798468],
         ),
     ];
-    let mut seen = 0;
-    for (name, (aw, ah), crop, center, k) in cases {
-        let bytes = match std::fs::read(dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            }
-            Err(e) => panic!("{name}: {e}"),
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, (aw, ah), crop, center, k)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (a, c) = (img.active_area, img.crop);
         eprintln!("{name}: active area {a:?}, crop {c:?}");
@@ -780,8 +660,7 @@ fn corpus_sony_lens_tables_become_opcodes() {
         for (i, want) in k.iter().enumerate() {
             assert!((planes[0][i] - want).abs() < 1e-6, "{name}: k{i} {}, want {want}", planes[0][i]);
         }
-        seen += 1;
-    }
+    });
     eprintln!("Sony lens tables checked on {seen} files");
 }
 
@@ -868,7 +747,6 @@ fn chroma_agreement(sites: &[[f64; 4]], jpeg: &[[f64; 3]], layout: &[u8]) -> f64
 /// JPEG, with the black levels, crops and colour-filter layouts the module docs derive and no defect markers left.
 #[test]
 fn corpus_panasonic_encodings() {
-    let dir = corpus_root().join("raw");
     // (file, bits, mean black level, crop width × height, CFA layout)
     let cases = [
         ("raw-panasonic-fz50.raw", 12, 15.0, (3648, 2736), "BGGR"),
@@ -888,12 +766,7 @@ fn corpus_panasonic_encodings() {
         ("rw2-panasonic-s9.rw2", 12, 128.0, (6000, 4000), "RGGB"),
         ("rwl-leica-dlux7.rwl", 12, 143.0, (4736, 3552), "BGGR"),
     ];
-    let mut seen = 0;
-    for (name, bits, black, (cw, ch), cfa) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, bits, black, (cw, ch), cfa)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.bits, bits, "{name}: bits");
         assert_eq!(img.black.mean(), black, "{name}: black level");
@@ -908,8 +781,7 @@ fn corpus_panasonic_encodings() {
         let Some(jpeg) = embedded_preview(&bytes) else {
             // the 2005–2007 `.RAW` files have no preview; their flat scenes make the green diagonal unambiguous
             assert_eq!(green_on_main_diagonal(&img), cfa.starts_with('G'), "{name}: mosaic statistics disagree with {cfa}");
-            seen += 1;
-            continue;
+            return;
         };
         // the camera's JPEG shows the whole active area (whatever the crop): the raw's green must rank like it, and
         // its colours must follow the JPEG's best with the decoded colour-filter layout
@@ -927,8 +799,7 @@ fn corpus_panasonic_encodings() {
         );
         assert!(rho > 0.9, "{name}: rank correlation with the camera JPEG {rho}");
         assert!(own > 0.5 && own > best_other, "{name}: colours follow the JPEG better with another layout ({own} vs {best_other})");
-        seen += 1;
-    }
+    });
     eprintln!("Panasonic encodings checked on {seen} files");
 }
 
@@ -936,14 +807,8 @@ fn corpus_panasonic_encodings() {
 /// With it, the decoded mosaic's colours follow the camera's own JPEG better than with any other layout.
 #[test]
 fn corpus_orf_cfa_patterns() {
-    let dir = corpus_root().join("raw");
     let cases = [("orf-olympus-e1.orf", "GRBG"), ("orf-olympus-e400.orf", "GRBG"), ("orf-olympus-xz2.orf", "RGGB")];
-    let mut seen = 0;
-    for (name, cfa) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, cfa)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.cfa.as_ref().map(|c| c.name()).as_deref(), Some(cfa), "{name}: CFA layout");
         assert_eq!(green_on_main_diagonal(&img), cfa.starts_with('G'), "{name}: mosaic statistics disagree with {cfa}");
@@ -956,8 +821,7 @@ fn corpus_orf_cfa_patterns() {
         let a = img.active_area;
         eprintln!("{name:32} {cfa}, active area at ({}, {}): colour agreement {own:.3} (others ≤ {best_other:.3})", a.x, a.y);
         assert!(own > 0.5 && own > best_other, "{name}: colours follow the JPEG better with another layout ({own} vs {best_other})");
-        seen += 1;
-    }
+    });
     eprintln!("ORF CFA layouts checked on {seen} files");
 }
 
@@ -966,7 +830,6 @@ fn corpus_orf_cfa_patterns() {
 /// JPEG, with the layout, framing, levels and white balance the file's maker note states.
 #[test]
 fn corpus_samsung_srw() {
-    let dir = corpus_root().join("raw");
     // (file, bits, active area width x height, crop width x height, CFA layout, JPEG shows the whole active area)
     let cases = [
         ("srw-samsung-nx10.srw", 12, (4592, 3056), (4592, 3056), "BGGR", true),
@@ -982,12 +845,7 @@ fn corpus_samsung_srw() {
         ("srw-samsung-nx1.srw", 14, (6480, 4320), (6480, 4320), "GRBG", true),
         ("srw-samsung-nx500.srw", 14, (6480, 4320), (6480, 4320), "GRBG", true),
     ];
-    let mut seen = 0;
-    for (name, bits, active, crop, cfa, whole) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, bits, active, crop, cfa, whole)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.format, RawFormat::Srw, "{name}");
         assert_eq!(img.bits, bits, "{name}: bits");
@@ -1024,8 +882,7 @@ fn corpus_samsung_srw() {
             assert!(rho > 0.9, "{name}: rank correlation with the camera JPEG {rho}");
             assert!(own > 0.5 && own > best_other, "{name}: colours follow the JPEG better with another layout ({own} vs {best_other})");
         }
-        seen += 1;
-    }
+    });
     eprintln!("Samsung SRW checked on {seen} files");
 }
 
@@ -1034,7 +891,6 @@ fn corpus_samsung_srw() {
 /// file's blocks state.
 #[test]
 fn corpus_minolta_mrw() {
-    let dir = corpus_root().join("raw");
     // (file, sensor width x height, image width x height, CFA layout)
     let cases = [
         ("mrw-minolta-7hi.mrw", (2568, 1928), (2560, 1920), "RGGB"),
@@ -1045,12 +901,7 @@ fn corpus_minolta_mrw() {
         ("mrw-minolta-a1.mrw", (2568, 1928), (2560, 1920), "RGGB"),
         ("mrw-minolta-a200.mrw", (3280, 2454), (3264, 2448), "GBRG"),
     ];
-    let mut seen = 0;
-    for (name, sensor, image, cfa) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, sensor, image, cfa)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.format, RawFormat::Mrw, "{name}");
         assert_eq!(probe_info(&bytes).unwrap(), img.info(), "{name}: header and full decode agree");
@@ -1079,8 +930,7 @@ fn corpus_minolta_mrw() {
         let min_rho = if name.contains("a200") { 0.8 } else { 0.9 };
         assert!(rho > min_rho, "{name}: rank correlation with the camera JPEG {rho}");
         assert!(own > 0.5 && own > best_other, "{name}: colours follow the JPEG better with another layout ({own} vs {best_other})");
-        seen += 1;
-    }
+    });
     eprintln!("Minolta MRW checked on {seen} files");
 }
 
@@ -1110,13 +960,10 @@ fn corpus_fujifilm_compressed_samples() {
         ("raf-fuji-xt5-6123.raf", 7872, 5196, 109489917369, 1673725237502600190),
         ("raf-fuji-xt50-7807.raf", 7872, 5196, 76453904143, 1262190863834170778),
     ];
-    let dir = corpus_root().join("raw");
-    let mut seen = 0;
-    for &(name, width, height, sum, weighted) in cases {
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, width, height, sum, weighted)| {
         let path = format!("corpus/raw/{name}");
         let checksum = checksums.lines().filter_map(|s| s.split_once("  ")).find(|(_, p)| *p == path).unwrap().0;
         assert_eq!(checksum.len(), 64, "{name}: missing published SHA-256");
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
         let actual_sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(actual_sha, checksum, "{name}: corpus file differs from its pinned identity");
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1127,18 +974,14 @@ fn corpus_fujifilm_compressed_samples() {
             .enumerate()
             .fold((0u64, 0u64), |(s, w), (i, &v)| (s.wrapping_add(u64::from(v)), w.wrapping_add((i as u64 + 1).wrapping_mul(u64::from(v)))));
         assert_eq!(actual, (sum, weighted), "{name}: sensor samples differ from reference");
-        seen += 1;
-    }
+    });
     eprintln!("verified {seen} Fujifilm compressed sensor arrays");
 }
 
 /// Checks each available `(name, width, height, sum, weighted)` case against the decoder's sensor array (the file's
 /// identity is checked by `cargo xtask corpus --download`); absent corpus files are skipped. Returns how many were verified.
 fn verify_sensor_arrays(cases: &[(&str, usize, usize, u64, u64)]) -> usize {
-    let dir = corpus_root().join("raw");
-    let mut seen = 0;
-    for &(name, width, height, sum, weighted) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+    corpus::each_case("raw", cases, |name, bytes, &(_, width, height, sum, weighted)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((img.width, img.height), (width, height), "{name}");
         let lcc_raw::RawData::U16(data) = img.data else { panic!("{name}: float data") };
@@ -1147,9 +990,7 @@ fn verify_sensor_arrays(cases: &[(&str, usize, usize, u64, u64)]) -> usize {
             .enumerate()
             .fold((0u64, 0u64), |(s, w), (i, &v)| (s.wrapping_add(u64::from(v)), w.wrapping_add((i as u64 + 1).wrapping_mul(u64::from(v)))));
         assert_eq!(actual, (sum, weighted), "{name}: sensor samples differ from reference");
-        seen += 1;
-    }
-    seen
+    })
 }
 
 /// Regression values from this crate's decoder with the derived companding curve; the 12-bit codes before the curve
@@ -1169,14 +1010,9 @@ fn corpus_sony_arw6_samples() {
 /// raws: every corpus file keeps the format its maker implies, and none is described as a private block.
 #[test]
 fn corpus_raws_keep_their_container_and_are_not_thumbnail_shells() {
-    let dir = corpus_root().join("raw");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        lcc_testkit::skip!(Corpus, "{} absent", dir.display());
-        return;
-    };
     let mut checked = 0;
-    for p in rd.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
-        let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
+    corpus::each_file("raw", |name, p| {
+        let name = name.to_lowercase();
         let expected = match name.split(['-', '.']).next().unwrap_or_default() {
             "arw" => RawFormat::Arw,
             "cr2" => RawFormat::Cr2,
@@ -1189,15 +1025,15 @@ fn corpus_raws_keep_their_container_and_are_not_thumbnail_shells() {
             "raf" => RawFormat::Raf,
             "srw" => RawFormat::Srw,
             "rw2" | "rwl" | "raw" => RawFormat::Rw2,
-            _ => continue,
+            _ => return,
         };
-        let bytes = std::fs::read(&p).unwrap();
+        let bytes = std::fs::read(p).unwrap();
         assert_eq!(probe(&bytes), Some(expected), "{name}");
         if let Err(RawError::Unsupported(why)) = probe_info(&bytes) {
             assert!(!why.contains("private block"), "{name}: {why}");
         }
         checked += 1;
-    }
+    });
     eprintln!("{checked} corpus raws keep their container");
 }
 
@@ -1205,9 +1041,7 @@ fn corpus_raws_keep_their_container_and_are_not_thumbnail_shells() {
 /// actual corpus headers and decoded files as well as the synthetic model-boundary unit tests.
 #[test]
 fn sony_embedded_distortion_is_limited_to_validated_models() {
-    let root = corpus_root().join("raw");
-    let mut checked = 0;
-    for (name, model, expected) in [
+    let cases = [
         ("arw-sony-a7rm4a-compressed.arw", "ILCE-7RM4A", 1),
         ("arw-sony-a9m2-compressed.arw", "ILCE-9M2", 0),
         ("arw-sony-a7m3-compressed.arw", "ILCE-7M3", 1),
@@ -1231,20 +1065,14 @@ fn sony_embedded_distortion_is_limited_to_validated_models() {
         ("arw-sony-a7sm2-16x9.arw", "ILCE-7SM2", 0),
         ("arw-sony-a580-16x9.arw", "DSLR-A580", 0),
         ("arw-sony-a900-packed12.arw", "DSLR-A900", 0),
-    ] {
-        let path = root.join(name);
-        if !path.exists() {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
+    ];
+    let checked = corpus::each_case("raw", &cases, |name, bytes, &(_, model, expected)| {
         let full = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(probe_info(&bytes).unwrap(), full.info(), "{name}");
         assert_eq!(full.metadata.model.as_deref(), Some(model), "{name}");
         assert_eq!(full.opcodes.list3.len(), expected, "{name}: only the validated Sony model gets a distortion warp");
         eprintln!("{name}: {expected} warp(s); header and full decode agree");
-        checked += 1;
-    }
+    });
     eprintln!("Sony distortion model boundary: {checked} corpus files checked");
 }
 
@@ -1253,9 +1081,7 @@ fn sony_embedded_distortion_is_limited_to_validated_models() {
 /// describes every file as its full decode does.
 #[test]
 fn nikon_in_file_distortion_is_limited_to_validated_bodies() {
-    let root = corpus_root().join("raw");
-    let mut checked = 0;
-    for (name, model, expected) in [
+    let cases = [
         ("nef-nikon-zf-lossless.nef", "NIKON Z f", 1),
         ("nef-nikon-d5100-lossless.nef", "NIKON D5100", 0),
         ("nef-nikon-d5100-uncompressed.nef", "NIKON D5100", 0),
@@ -1263,13 +1089,8 @@ fn nikon_in_file_distortion_is_limited_to_validated_bodies() {
         ("nef-nikon-d7500-lossless12.nef", "NIKON D7500", 0),
         ("nef-nikon-d7500-lossless14.nef", "NIKON D7500", 0),
         ("nrw-nikon-b700-uncompressed.nrw", "COOLPIX B700", 0),
-    ] {
-        let path = root.join(name);
-        if !path.exists() {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
+    ];
+    let checked = corpus::each_case("raw", &cases, |name, bytes, &(_, model, expected)| {
         let full = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(probe_info(&bytes).unwrap(), full.info(), "{name}");
         assert_eq!(full.metadata.model.as_deref(), Some(model), "{name}");
@@ -1278,8 +1099,7 @@ fn nikon_in_file_distortion_is_limited_to_validated_bodies() {
             // the stored zoom (0.0557) frames the corrected picture as the camera does
             assert!((planes[0][0] - 1.0 / 1.055719).abs() < 1e-4, "{name}: {planes:?}");
         }
-        checked += 1;
-    }
+    });
     eprintln!("Nikon distortion boundary: {checked} corpus files checked");
 }
 
@@ -1312,24 +1132,12 @@ const SONY_SAMPLES: &[(&str, &str)] = &[
     ("arw-sony-a900-packed12.arw", "ac7c1532df77c321e8010aa1be60c1b9f245b1ac0db6f38fe617a73aae81af50"),
 ];
 
-/// A Sony corpus file's bytes, checked against its pinned SHA-256 before anything decodes them; `None` (with a
-/// note) when the file is absent, unless `<PREFIX>_CORPUS_REQUIRED=1` asks for every pinned file. A file that
-/// differs from its pin fails the test.
-fn pinned_sony(root: &Path, name: &str) -> Option<Vec<u8>> {
+/// Fails when a Sony corpus file isn't the pinned one, before anything decodes it.
+fn check_sony_pin(name: &str, bytes: &[u8]) {
     use sha2::{Digest, Sha256};
     let expected = SONY_SAMPLES.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}: no pinned SHA-256")).1;
-    let bytes = match std::fs::read(root.join(name)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert!(lcc_brand::env_os("CORPUS_REQUIRED").is_none_or(|v| v != "1"), "{name}: absent, and {}=1", lcc_brand::env_var("CORPUS_REQUIRED"));
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            return None;
-        }
-        Err(e) => panic!("{name}: {e}"),
-    };
-    let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let actual: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(actual, expected, "{name}: corpus file differs from its pinned SHA-256");
-    Some(bytes)
 }
 
 /// Sony's lens-correction records (`lcc_raw::lens_metadata`, `crates/raw/src/vendor/arw_lens.rs`) on the public
@@ -1341,7 +1149,6 @@ fn pinned_sony(root: &Path, name: &str) -> Option<Vec<u8>> {
 fn sony_lens_records_of_the_public_samples() {
     use lcc_raw::Rect;
     use lcc_raw::lens_metadata::{SonyCopy, SonyLensStatus, SonySettingMeaning as M, SonySource};
-    let root = corpus_root().join("raw");
     // ILCE-7CR (Sigma 24-70mm F2.8 DG DN Art at 49.5 mm): one scene in three codings, identical tables
     let a7cr_shading = [0, 64, 128, 224, 320, 480, 672, 896, 1184, 1472, 1824, 2240, 2816, 3552, 4512, 7328];
     let a7cr_ca = [
@@ -1404,9 +1211,9 @@ fn sony_lens_records_of_the_public_samples() {
             Rect::new(32, 20, 9504, 6336),
         ),
     ];
-    let mut checked = 0;
-    for (name, settings, (shading, ca, distortion), status, (w, h), compression, linear, sony_crop, default_crop) in cases {
-        let Some(bytes) = pinned_sony(&root, name) else { continue };
+    let tables = |name: &str, bytes: Vec<u8>, case: usize| {
+        let (_, settings, (shading, ca, distortion), status, (w, h), compression, linear, sony_crop, default_crop) = cases[case];
+        check_sony_pin(name, &bytes);
         let full = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(probe_info(&bytes).unwrap(), full.info(), "{name}");
         let s = full.lens_metadata.sony.as_ref().unwrap_or_else(|| panic!("{name}: no Sony lens record"));
@@ -1456,21 +1263,25 @@ fn sony_lens_records_of_the_public_samples() {
         );
         assert!(g.native_3_2, "{name}");
         eprintln!("{name}: shading, CA and distortion decoded; distortion {status:?}");
-        checked += 1;
-    }
+    };
     // every Sony corpus file: only the ILCE-7RM4A's and ILCE-7M3's distortion is ever applied (`DISTORTION_MODELS`), and
     // an applied status is an opcode
-    for (name, _) in SONY_SAMPLES {
-        let Some(bytes) = pinned_sony(&root, name) else { continue };
+    let applied_only_where_validated = |name: &str, bytes: Vec<u8>| {
+        check_sony_pin(name, &bytes);
         let info = probe_info(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let Some(s) = &info.lens_metadata.sony else { continue };
+        let Some(s) = &info.lens_metadata.sony else { return };
         let applied = s.distortion.status == SonyLensStatus::Applied;
         assert_eq!(applied, matches!(info.metadata.model.as_deref(), Some("ILCE-7RM4A" | "ILCE-7M3")), "{name}");
         assert_eq!(info.opcodes.list3.len(), usize::from(applied), "{name}");
         assert!(![s.shading.status, s.chromatic_aberration.status].contains(&SonyLensStatus::Applied), "{name}");
-        checked += 1;
-    }
-    eprintln!("Sony lens records: {checked} checks on corpus files");
+    };
+    let checked = corpus::each_case("raw", SONY_SAMPLES, |name, bytes, _| {
+        if let Some(case) = cases.iter().position(|c| c.0 == name) {
+            tables(name, bytes.clone(), case);
+        }
+        applied_only_where_validated(name, bytes);
+    });
+    eprintln!("Sony lens records: {checked} corpus files checked");
 }
 
 /// These pinned JPEGs have correction Off. Changing only the raw-IFD setting tests decoder wiring,
@@ -1478,10 +1289,9 @@ fn sony_lens_records_of_the_public_samples() {
 #[test]
 fn a7cr_enabled_distortion_agrees_in_header_full_and_dng() {
     use lcc_raw::lens_metadata::SonyLensStatus;
-    let root = corpus_root().join("raw");
-    let mut checked = 0;
-    for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw", "arw-sony-a7cr-lossless-m.arw"] {
-        let Some(mut bytes) = pinned_sony(&root, name) else { continue };
+    let cases = ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw", "arw-sony-a7cr-lossless-m.arw"];
+    corpus::each_case("raw", &cases, |name, mut bytes, _| {
+        check_sony_pin(name, &bytes);
         let original = probe_info(&bytes).unwrap();
         assert!(original.opcodes.list3.is_empty(), "Off files must remain uncorrected");
         let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
@@ -1500,22 +1310,16 @@ fn a7cr_enabled_distortion_agrees_in_header_full_and_dng() {
         let dng = lcc_raw::write_dng(&full, &Default::default()).unwrap();
         let back = probe_info(&dng).unwrap();
         assert_eq!(back.opcodes.list3, full.opcodes.list3, "{name}");
-        checked += 1;
-    }
-    assert!(checked == 0 || checked == 3, "run with all three pinned A7CR codings");
+    });
 }
 
 /// Kodak DCS520C (`crates/raw/src/vendor/kodak.rs`): the two-component lossless JPEG strip decodes through the
 /// file's response curve to a 1736 x 1160 GRBG mosaic with 12-bit white, per-position black levels and the
-/// white balance of the vendor IFD. Looks for the corpus copy, then the raw.pixls.us folder; skips without either.
+/// white balance of the vendor IFD. Reads the raw.pixls.us folder of a machine that has one, else the corpus copy.
 #[test]
 fn corpus_kodak_dcs520c() {
-    let name = "2573_Kodak - DCS520C - 12bit (3_2).TIF";
-    let candidates = [corpus_root().join("raw").join("kodak-dcs520c.tif"), Path::new("P:/raw-pixls/Kodak/DCS520C").join(name)];
-    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
-        lcc_testkit::skip!(Corpus, "DCS520C sample absent");
-        return;
-    };
+    let elsewhere = std::fs::read(Path::new("P:/raw-pixls/Kodak/DCS520C").join("2573_Kodak - DCS520C - 12bit (3_2).TIF"));
+    let Some(bytes) = elsewhere.ok().or_else(|| corpus::bytes("raw", "kodak-dcs520c.tif")) else { return };
     assert_eq!(probe(&bytes), Some(RawFormat::KodakDcs));
     let img = decode(&bytes).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((img.width, img.height, img.bits), (1736, 1160, 12));
@@ -1569,21 +1373,25 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
     match lcc_brand::env_os("FUJI") {
         Some(dir) => collect(Path::new(&dir), 0, &mut files),
         None => {
-            collect(&corpus_root().join("raw"), 1, &mut files);
+            files = corpus::files("raw");
             files.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("raf-fuji")));
         }
     }
     files.sort();
+    if files.is_empty() {
+        lcc_testkit::skip!(Corpus, "no Fuji RAF samples");
+    }
     // Bodies whose tables did not match the camera JPEG (or have no usable geometry sample): never corrected.
     let unvalidated = ["FinePix F550EXR", "FinePix S1", "FinePix SL1000", "X10", "XF1", "XQ1"];
     let (mut warped, mut vignetted, mut checked) = (0, 0, 0);
-    for path in &files {
-        let Ok(bytes) = std::fs::read(path) else { continue };
+    let name_of = |path: &PathBuf| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    corpus::each(files, name_of, |path| {
+        let bytes = std::fs::read(&path).unwrap();
         if lcc_raw::probe(&bytes) != Some(RawFormat::Raf) {
-            continue;
+            return;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(full) = decode(&bytes) else { continue };
+        let name = name_of(&path);
+        let Ok(full) = decode(&bytes) else { return };
         assert_eq!(probe_info(&bytes).unwrap(), full.info(), "{name}: header and full decode agree");
         let model = full.metadata.model.clone().unwrap_or_default();
         let ops = &full.opcodes.list3;
@@ -1617,7 +1425,7 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
             if ops.iter().any(|o| matches!(o, lcc_raw::Opcode::WarpRectilinear { .. })) { "warp" } else { "no warp" }
         );
         checked += 1;
-    }
+    });
     eprintln!("Fuji lens tables: {checked} RAFs, {warped} warps, {vignetted} vignette gains");
 }
 
@@ -1644,12 +1452,7 @@ fn corpus_fujifilm_superccd() {
         ("raf-fuji-finepix-s100fs.raf", (3869, 2911)),
     ];
     const G: usize = 24;
-    let mut seen = 0;
-    for &(name, dims) in cases {
-        let Ok(bytes) = std::fs::read(corpus_root().join("raw").join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, dims)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let lcc_raw::RawData::U16(d) = &img.data else { panic!("{name}: float data") };
         assert_eq!((img.cpp, img.cfa.is_none()), (3, true), "{name}");
@@ -1684,8 +1487,7 @@ fn corpus_fujifilm_superccd() {
         assert_eq!((img.width, img.height), dims, "{name}");
         // the F700 sample's embedded JPEG is another frame (different framing), so its colours can't be compared
         assert!(name.contains("f700") || (cr > 0.5 && cb > 0.5), "{name}: chroma vs camera JPEG r {cr:.3} b {cb:.3}");
-        seen += 1;
-    }
+    });
     eprintln!("SuperCCD RAFs checked: {seen}");
 }
 
@@ -1694,13 +1496,8 @@ fn corpus_fujifilm_superccd() {
 /// preview's neutral pixels. Skips files that are absent.
 #[test]
 fn corpus_epson_erf() {
-    let root = corpus_root().join("raw");
-    let mut checked = 0;
-    for name in ["erf-epson-rd1.erf", "erf-epson-rd1s.erf", "erf-epson-rd1x.erf"] {
-        let Ok(bytes) = std::fs::read(root.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let cases = ["erf-epson-rd1.erf", "erf-epson-rd1s.erf", "erf-epson-rd1x.erf"];
+    let checked = corpus::each_case("raw", &cases, |name, bytes, _| {
         assert_eq!(probe(&bytes), Some(RawFormat::Erf), "{name}");
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((img.width, img.height, img.bits), (3040, 2024, 12), "{name}");
@@ -1717,8 +1514,7 @@ fn corpus_epson_erf() {
         let step: f64 = d.chunks(3040).take(400).flat_map(|r| r.windows(3).map(|w| f64::from(w[0].abs_diff(w[2])))).sum::<f64>() / (400.0 * 3038.0);
         assert!(step < 40.0, "{name}: rough {step}");
         assert!(embedded_preview(&bytes).is_some(), "{name}: no preview");
-        checked += 1;
-    }
+    });
     eprintln!("ERF: {checked} corpus files checked");
 }
 
@@ -1726,10 +1522,7 @@ fn corpus_epson_erf() {
 /// mosaic, the crop is the preview's window and the white balance comes from the RGB preview. Skips when absent.
 #[test]
 fn corpus_mamiya_mef() {
-    let Ok(bytes) = std::fs::read(corpus_root().join("raw").join("mef-mamiya-zd.mef")) else {
-        lcc_testkit::skip!(Corpus, "mef-mamiya-zd.mef absent");
-        return;
-    };
+    let Some(bytes) = corpus::bytes("raw", "mef-mamiya-zd.mef") else { return };
     assert_eq!(probe(&bytes), Some(RawFormat::Mef));
     let img = decode(&bytes).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((img.width, img.height, img.bits), (4016, 5344, 12));
@@ -1746,10 +1539,9 @@ fn corpus_mamiya_mef() {
 
 /// Canon CRW (`crates/raw/src/vendor/crw.rs`): the Huffman-coded mosaic of 10-bit bodies and the 12-bit ones that
 /// store low bits decode to the image of the camera's own JPEG, framed by `SensorInfo`, RGGB, with black from the
-/// masked columns and an as-shot white balance. The CMYG G1 is refused with a reason.
+/// masked columns and an as-shot white balance.
 #[test]
 fn corpus_canon_crw() {
-    let dir = corpus_root().join("raw");
     let g2 = ((2376, 1728), (2272, 1704));
     let g5 = ((2672, 1968), (2592, 1944));
     let g6 = ((3160, 2344), (3072, 2304));
@@ -1772,12 +1564,7 @@ fn corpus_canon_crw() {
         ("crw-canon-pro1.crw", ((3344, 2484), (3264, 2448)), 12),
         ("crw-canon-s30.crw", ((2144, 1560), (2048, 1536)), 10),
     ];
-    let mut seen = 0;
-    for (name, (sensor, image), bits) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            lcc_testkit::skip!(Corpus, "{name} absent");
-            continue;
-        };
+    let seen = corpus::each_case("raw", &cases, |name, bytes, &(_, (sensor, image), bits)| {
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(img.format, RawFormat::Crw, "{name}");
         assert_eq!(probe_info(&bytes).unwrap(), img.info(), "{name}: header and full decode agree");
@@ -1804,13 +1591,15 @@ fn corpus_canon_crw() {
         eprintln!("{name}: green rank correlation {rho:.3}, colour agreement {own:.3} (others <= {best_other:.3}), wb {wb:?}");
         assert!(rho > 0.95, "{name}: rank correlation with the camera JPEG {rho}");
         assert!(own > 0.7 && own > best_other, "{name}: colours follow the JPEG better with another layout ({own} vs {best_other})");
-        seen += 1;
-    }
-    for (name, why) in [("crw-canon-g1.crw", "CMYG")] {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
-        assert_eq!(probe(&bytes), Some(RawFormat::Crw), "{name}");
-        assert!(matches!(decode(&bytes), Err(RawError::Unsupported(w)) if w.contains(why)), "{name}");
-        assert!(embedded_preview(&bytes).is_some(), "{name}: the preview stays available");
-    }
+    });
     eprintln!("Canon CRW checked on {seen} files");
+}
+
+/// The CMYG PowerShot G1 is refused with a reason, and keeps its preview.
+#[test]
+fn corpus_canon_crw_g1_is_refused() {
+    let Some(bytes) = corpus::bytes("raw", "crw-canon-g1.crw") else { return };
+    assert_eq!(probe(&bytes), Some(RawFormat::Crw));
+    assert!(matches!(decode(&bytes), Err(RawError::Unsupported(w)) if w.contains("CMYG")));
+    assert!(embedded_preview(&bytes).is_some(), "the preview stays available");
 }

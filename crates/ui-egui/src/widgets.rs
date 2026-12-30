@@ -1,5 +1,7 @@
+use egui::scroll_area::{ScrollArea, ScrollAreaOutput};
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lcc_develop::{ControlSpec, Shade, Track};
+use std::ops::Range;
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
@@ -56,20 +58,42 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
 }
 
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
-    let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
+    let popup = egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick));
+    scrolling_menu(popup, &response.ctx, response.id, add_contents)
+}
+
+/// [`context_menu`] for the empty space of `rect`: it opens on a right-click there that no control took. Nothing is laid
+/// over the space, so what is drawn in it takes its clicks as before.
+pub fn empty_space_menu(ui: &Ui, rect: Rect, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx();
+    let at = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None });
+    let opened = at.is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()))
+        && ctx.interaction_snapshot(|s| s.clicked.is_none());
+    // (the click that opens it is not one outside it)
+    let close = if opened { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClick };
+    let popup = egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::PointerFixed, ui.layer_id())
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(close);
+    scrolling_menu(popup, ctx, id, add_contents);
+}
+
+fn scrolling_menu(popup: egui::Popup<'_>, ctx: &egui::Context, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
+    let limit = (ctx.content_rect().height() - 24.0).max(120.0);
     // (judged from the pass before: the first pass of a tall menu is drawn whole)
-    let tall_id = response.id.with("context-menu-tall");
-    let tall = response.ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
-    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(|ui| {
+    let tall_id = id.with("context-menu-tall");
+    let tall = ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
+    popup.show(|ui| {
         // (the items get new ids when the menu turns tall, which happens on its second pass, before any
         // key can have put the highlight on one; a scroll area around every menu changes how they size)
         let height = if tall {
             egui::ScrollArea::vertical()
                 .max_height(limit)
                 .auto_shrink([true, true])
-                .show(ui, |ui| {
+                .show_following(ui, |ui| {
                     add_contents(ui);
-                    follow_focus(ui);
                 })
                 .content_size
                 .y
@@ -93,19 +117,188 @@ pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0.push((id, rect)));
 }
 
-pub fn follow_focus(ui: &Ui) {
+/// The switch for text codes (`lcc_layout::tokens`): a print, book, web gallery or slideshow saved before the codes
+/// were made to agree keeps its old results until this is on. Returns whether it changed.
+pub fn text_codes_checkbox(ui: &mut Ui, id: &str, codes: &mut lcc_layout::tokens::TextCodes) -> bool {
+    let mut on = codes.is_current();
+    let r = ui.checkbox(&mut on, crate::i18n::tr("Consistent text codes")).on_hover_text(crate::i18n::tr(
+        "Fill text codes the same way in every module. While this is off, saved text reads as before; turning it on can change what it says.",
+    ));
+    register(ui.ctx(), id, r.rect);
+    if r.changed() {
+        *codes = lcc_layout::tokens::TextCodes::of(on);
+    }
+    r.changed()
+}
+
+/// The frames a scroll takes to show: until then the control is still drawn where it was.
+const SCROLL_PASSES: u64 = 2;
+
+/// The frames after the focus moves in which lists still follow it, enough for three lists inside one another.
+const FOLLOW_PASSES: u64 = 4 * SCROLL_PASSES;
+
+/// A list's word to the list around it: the focused control is in it, and whether a scroll of it has yet to show.
+#[derive(Clone, Copy)]
+struct Followed {
+    layer: egui::LayerId,
+    scrolling: bool,
+}
+
+/// Whether what cut `whole` down to `shown` is an edge outside `clip`. What a list holds is clipped by the list or by
+/// something within it, so such a control is not in the list, even one that is wholly out of view.
+fn cut_outside(whole: egui::Rect, shown: egui::Rect, clip: egui::Rect) -> bool {
+    let outside = |edge: f32, a: f32, b: f32| edge < a.min(b) - 0.5 || edge > a.max(b) + 0.5;
+    let (x, y) = (clip.x_range(), clip.y_range());
+    (shown.min.x > whole.min.x + 0.5 && outside(shown.min.x, x.min, x.max))
+        || (shown.max.x < whole.max.x - 0.5 && outside(shown.max.x, x.min, x.max))
+        || (shown.min.y > whole.min.y + 0.5 && outside(shown.min.y, y.min, y.max))
+        || (shown.max.y < whole.max.y - 0.5 && outside(shown.max.y, y.min, y.max))
+}
+
+/// Scroll the list `ui` is the contents of to the control the focus has just moved to, when that is in it. `inner` is
+/// what a list inside this one said.
+///
+/// An inner list scrolls first, and the lists around it wait until the control is drawn at its new place. Each list
+/// deals with each move of the focus once: what is scrolled afterwards stays where it is put.
+fn follow_focus(ui: &Ui, inner: Option<Followed>) -> Option<Followed> {
     if ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
-        return;
+        return None;
     }
-    let Some(r) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)) else {
-        return;
+    let id = ui.memory(|m| m.focused())?;
+    let r = ui.ctx().read_response(id)?;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let gain_key = egui::Id::new("lc-focus-gained");
+    if r.gained_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(gain_key, (id, pass)));
+    }
+    let (gained, at) = ui.ctx().data(|d| d.get_temp::<(egui::Id, u64)>(gain_key))?;
+    if gained != id || pass.saturating_sub(at) >= FOLLOW_PASSES {
+        return None;
+    }
+    let layer = ui.layer_id();
+    // (a list in a popup opened from here is not part of this one)
+    let inner = inner.filter(|i| i.layer == layer);
+    // A list's contents run on under the bars above and below it, so being within their bounds doesn't make a control
+    // one of them. What is drawn in the list is clipped to it: a control that shows outside it belongs elsewhere.
+    let shows_outside = r.interact_rect.is_positive() && !ui.clip_rect().expand(0.5).contains_rect(r.interact_rect);
+    let elsewhere = shows_outside || cut_outside(r.rect, r.interact_rect, ui.clip_rect());
+    if inner.is_none() && (elsewhere || r.layer_id != layer || !ui.min_rect().contains_rect(r.rect)) {
+        return None;
+    }
+    // What this list did about this move of the focus: the pass it scrolled in, or `None` when the control was in view.
+    let done_key = ui.unique_id().with("lc-focus-followed-here");
+    let done = ui.ctx().data(|d| d.get_temp::<(u64, Option<u64>)>(done_key)).filter(|(gain, _)| *gain == at).map(|(_, scrolled)| scrolled);
+    let waiting = inner.is_some_and(|i| i.scrolling);
+    let scrolled = match done {
+        Some(scrolled) => scrolled,
+        None if waiting => None,
+        None => {
+            let out_of_view = !ui.clip_rect().contains_rect(r.rect);
+            if out_of_view {
+                r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            }
+            let scrolled = out_of_view.then_some(pass);
+            ui.ctx().data_mut(|d| d.insert_temp(done_key, (at, scrolled)));
+            scrolled
+        }
     };
-    if !r.gained_focus() {
-        return;
+    let scrolling = waiting || scrolled.is_some_and(|scrolled| pass.saturating_sub(scrolled) < SCROLL_PASSES);
+    if scrolling {
+        ui.ctx().request_repaint();
     }
-    if r.layer_id == ui.layer_id() && ui.min_rect().contains_rect(r.rect) && !ui.clip_rect().contains_rect(r.rect) {
-        r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    Some(Followed { layer, scrolling })
+}
+
+/// What the lists inside the one being drawn said. Each list takes what was there before its contents, so that only the
+/// lists within it are heard, and never one beside it.
+fn followed_key() -> egui::Id {
+    egui::Id::new("lc-focus-followed")
+}
+
+fn take_followed(ctx: &egui::Context) -> Option<Followed> {
+    ctx.data_mut(|d| {
+        let said = d.get_temp::<Followed>(followed_key());
+        d.remove::<Followed>(followed_key());
+        said
+    })
+}
+
+fn put_followed(ctx: &egui::Context, said: Option<Followed>) {
+    if let Some(said) = said {
+        ctx.data_mut(|d| d.insert_temp(followed_key(), said));
     }
+}
+
+/// `add`, and then the focus followed in the list that holds it.
+fn following<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> (R, Option<Followed>) {
+    let before = take_followed(ui.ctx());
+    let out = add(ui);
+    let inner = take_followed(ui.ctx());
+    let said = follow_focus(ui, inner);
+    put_followed(ui.ctx(), before);
+    (out, said)
+}
+
+/// Pass what this list said to the one around it.
+fn followed<R>(ui: &Ui, out: ScrollAreaOutput<(R, Option<Followed>)>) -> ScrollAreaOutput<R> {
+    let ScrollAreaOutput { inner: (inner, said), id, state, content_size, inner_rect } = out;
+    put_followed(ui.ctx(), said);
+    ScrollAreaOutput { inner, id, state, content_size, inner_rect }
+}
+
+/// A scroll area that brings the control the keyboard moved to into view. `clippy.toml` refuses the
+/// plain `show` methods, so no list is left out.
+pub trait FollowFocus {
+    fn show_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R>;
+    fn show_viewport_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui, Rect) -> R) -> ScrollAreaOutput<R>;
+    fn show_rows_following<R>(self, ui: &mut Ui, row_height: f32, rows: usize, add: impl FnOnce(&mut Ui, Range<usize>) -> R) -> ScrollAreaOutput<R>;
+}
+
+#[allow(clippy::disallowed_methods)]
+impl FollowFocus for ScrollArea {
+    fn show_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show(ui, |ui| following(ui, add));
+        followed(ui, out)
+    }
+
+    fn show_viewport_following<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui, Rect) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show_viewport(ui, |ui, viewport| following(ui, |ui| add(ui, viewport)));
+        followed(ui, out)
+    }
+
+    fn show_rows_following<R>(self, ui: &mut Ui, row_height: f32, rows: usize, add: impl FnOnce(&mut Ui, Range<usize>) -> R) -> ScrollAreaOutput<R> {
+        let out = self.show_rows(ui, row_height, rows, |ui, range| following(ui, |ui| add(ui, range)));
+        followed(ui, out)
+    }
+}
+
+/// How far an arrow key moves a focused resize bar.
+const RESIZE_STEP: f32 = 10.0;
+
+/// The arrow keys on a focused resize bar: the step along `grow`'s direction (negative against it) and whether Shift
+/// was held. The bar keeps the arrows, so they don't also move the focus.
+pub fn resize_keys(ui: &Ui, bar: &Response, grow: egui::Key) -> Option<(f32, bool)> {
+    use egui::{Key, Modifiers};
+    if !bar.has_focus() {
+        return None;
+    }
+    let (shrink, lock) = match grow {
+        Key::ArrowUp | Key::ArrowDown => {
+            (if grow == Key::ArrowUp { Key::ArrowDown } else { Key::ArrowUp }, egui::EventFilter { vertical_arrows: true, ..Default::default() })
+        }
+        _ => (
+            if grow == Key::ArrowRight { Key::ArrowLeft } else { Key::ArrowRight },
+            egui::EventFilter { horizontal_arrows: true, ..Default::default() },
+        ),
+    };
+    ui.memory_mut(|m| m.set_focus_lock_filter(bar.id, lock));
+    ui.input_mut(|i| {
+        let shift = i.modifiers.shift;
+        let held = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        let grown = i.consume_key(held, grow);
+        let shrunk = i.consume_key(held, shrink);
+        (grown != shrunk).then_some((if grown { RESIZE_STEP } else { -RESIZE_STEP }, shift))
+    })
 }
 
 pub fn take_escape(ctx: &egui::Context) {
@@ -1236,12 +1429,8 @@ pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     spec.snap(value + unit * steps)
 }
 
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click())
-}
-
-/// [`section_header`] that can also be dragged: an Edit section's header, which moves its panel
-/// (`panels::classic::drag_to_reorder`).
+/// The header of a Develop panel: it can be dragged, which moves the panel (`panels::classic::drag_to_reorder`), and in
+/// the Classic layout it is the side panels' one header (`panels::classic::paint_header`) at the right-hand side.
 pub fn section_header_draggable(
     ui: &mut Ui,
     id: &str,
@@ -1250,25 +1439,45 @@ pub fn section_header_draggable(
     enabled: Option<bool>,
     badge: Option<&str>,
 ) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click_and_drag())
+    use crate::panels::classic::{head, paint_header};
+    if crate::theme::compact(ui.ctx()) {
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click_and_drag());
+    }
+    let title = crate::i18n::tr(title);
+    let t = Tokens::get(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), head::HEIGHT), Sense::click_and_drag());
+    begin_slider_group(ui, id);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    register(ui.ctx(), format!("section:{id}"), r);
+    // from the inner edge: the eye, the badge, then the title beside the triangle
+    let eye_room = if enabled.is_some() { 2.0 * head::BUTTON } else { head::MARGIN };
+    let badge_room = badge.map_or(0.0, |b| BADGE_GAP + badge_galley(ui.painter(), b, &t).size().x + 2.0 * BADGE_PAD);
+    let hovered = ui.rect_contains_pointer(r);
+    let placed = paint_header(ui, r, crate::module::Edge::Right, title, open, hovered, eye_room + badge_room);
+    if let Some(b) = badge {
+        section_badge(ui, id, pos2(placed.title_end - badge_room, r.center().y), b, &t);
+    }
+    let mut toggled = None;
+    if let Some(on) = enabled
+        && (hovered || !on)
+    {
+        let left = ui.clip_rect().left().max(r.left());
+        let eye = Rect::from_center_size(pos2(left + head::BUTTON, r.center().y), vec2(18.0, 18.0));
+        toggled = section_eye(ui, id, eye, on);
+    }
+    let resp = if placed.elided { resp.on_hover_text(title) } else { resp };
+    (resp, toggled)
 }
 
-fn header_sensing(
-    ui: &mut Ui,
-    id: &str,
-    title: &str,
-    open: bool,
-    enabled: Option<bool>,
-    badge: Option<&str>,
-    sense: Sense,
-) -> (Response, Option<bool>) {
+/// The header of a fold inside a panel (a mask's Lens Blur).
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
     if crate::theme::compact(ui.ctx()) {
-        return dense_section_header(ui, id, title, open, enabled, badge, sense);
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click());
     }
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), sense);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
 
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
@@ -1295,10 +1504,18 @@ fn header_sensing(
     (resp, toggled)
 }
 
+/// Between a header's title and its badge, and inside the badge on each side of its text.
+const BADGE_GAP: f32 = 8.0;
+const BADGE_PAD: f32 = 7.0;
+
+fn badge_galley(p: &egui::Painter, text: &str, t: &Tokens) -> std::sync::Arc<egui::Galley> {
+    p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent)
+}
+
 fn section_badge(ui: &Ui, id: &str, at: Pos2, text: &str, t: &Tokens) {
     let p = ui.painter();
-    let galley = p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent);
-    let (h, pad) = (15.0, 7.0);
+    let galley = badge_galley(p, text, t);
+    let (h, pad) = (15.0, BADGE_PAD);
     let r = Rect::from_min_size(pos2(at.x, at.y - h / 2.0), vec2(galley.size().x + 2.0 * pad, h));
     p.rect(r, h / 2.0, t.accent.gamma_multiply(0.13), Stroke::new(1.0, t.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
     p.galley(pos2(r.left() + pad, r.center().y - galley.size().y / 2.0), galley, t.accent);
@@ -1566,12 +1783,15 @@ pub fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width:
     text_button_sized(ui, id, label, active, Some(width))
 }
 
-fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Option<f32>) -> Response {
-    let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
+/// The width [`text_button`] takes for `label`, already translated: what a row leaves for a button that follows.
+pub fn text_button_width(ui: &Ui, label: &str) -> f32 {
+    text_button_metrics(ui, label, None).1.x
+}
+
+/// A text button's label, laid out, and its size.
+fn text_button_metrics(ui: &Ui, label: &str, width: Option<f32>) -> (std::sync::Arc<egui::Galley>, egui::Vec2) {
     let t = Tokens::get(ui.ctx());
-
     let finger = crate::dialog_frame::finger_sized(ui);
-
     let dense = t.dense && !finger;
     let font = t.semibold(if finger {
         14.0
@@ -1598,14 +1818,24 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
             24.0
         },
     );
+    (galley, size)
+}
+
+fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Option<f32>) -> Response {
+    let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
+    let t = Tokens::get(ui.ctx());
+    let finger = crate::dialog_frame::finger_sized(ui);
+    let dense = t.dense && !finger;
+    let (galley, size) = text_button_metrics(ui, label, width);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     register(ui.ctx(), format!("button:{id}"), r);
     if dense && let Some(s) = crate::look::dense(ui) {
         let is = crate::look::Is { selected: active, enabled: ui.is_enabled() };
-        crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
-        return resp;
+        let elided = crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+        return if elided { resp.on_hover_text(label) } else { resp };
     }
+    let resp = if galley.size().x > r.width() { resp.on_hover_text(label) } else { resp };
     let fill = if active {
         t.pressed
     } else if resp.hovered() {
@@ -1788,12 +2018,16 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
             crate::widgets::announce_selected(&resp, label.to_string(), active == Some(i));
             register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
             let is = crate::look::Is { selected: active == Some(i), enabled: ui.is_enabled() };
-            d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+            let elided = d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+            let resp = if elided { resp.on_hover_text(label) } else { resp };
             if resp.clicked() {
                 clicked = Some(i);
             }
         }
-        ui.add_space(2.0);
+        // (in a row this space would go beside the keys, past the width they were given)
+        if ui.layout().main_dir().is_vertical() {
+            ui.add_space(2.0);
+        }
     }
     clicked
 }

@@ -1,4 +1,5 @@
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -145,13 +146,15 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 );
             }
             let notes = a["notes"].as_str().unwrap_or("").trim().to_string();
+            // the short form What's New shows, of at most as much text as a release has
+            let notes = lcc_notes::app_view(&notes.lines().take(1000).collect::<Vec<_>>().join("\n"));
             if !notes.is_empty() {
                 ui.add_space(4.0);
                 let clicked = egui::ScrollArea::vertical()
                     .id_salt("update-notes")
                     .max_height(crate::panels::dialogs::list_height(ui, 220.0))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| crate::notes_view::flat(ui, &t, crate::notes_view::UPDATE_LOOK, notes.lines().take(400)))
+                    .show_following(ui, |ui| crate::notes_view::flat(ui, &t, crate::notes_view::UPDATE_LOOK, notes.lines().take(400)))
                     .inner;
                 if let Some(url) = clicked {
                     crate::notes_view::open_link(app, ui.ctx(), &url);

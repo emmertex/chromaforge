@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 /// Reply payloads include base64-encoded previews and screenshots, unlike the small requests.
 const MAX_REPLY: usize = 64 * 1024 * 1024;
 
+/// [`BackendError::kind`] of a request [`Remote`] did not send, being longer than the app accepts
+/// ([`control_auth::MAX_REQUEST_LINE`]). `data` holds `bytes` and `limit`.
+pub const REQUEST_TOO_LARGE: &str = "requestTooLarge";
+
 /// Something that answers control-channel methods (`engine.execute`, `engine.commands`,
 /// `ui.render`, `ui.screenshot`, `ui.key`, …). See `docs/control-protocol.md`.
 pub trait Backend {
@@ -19,6 +23,11 @@ pub trait Backend {
     /// neither: a backend that can name them overrides this and has `call` delegate to it.
     fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
         self.call(method, params).map_err(BackendError::from)
+    }
+    /// Things that happened on the way that the user must be told (an AI model that was refused), for a shell to print.
+    /// A backend with a window shows its own.
+    fn take_warnings(&mut self) -> Vec<String> {
+        Vec::new()
     }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     /// (A backend with none is the in-process headless one, which applies the `export` tool's default size itself: the tool
@@ -34,8 +43,8 @@ pub trait Backend {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackendError {
     pub message: String,
-    /// The reply's `errorKind`, one of the engine's typed kinds ([`lcc_engine::ErrorKind::sent_name`]); `None`
-    /// for an error that is only its message.
+    /// The reply's `errorKind`, one of the engine's typed kinds ([`lcc_engine::ErrorKind::sent_name`]), or
+    /// [`REQUEST_TOO_LARGE`], which [`Remote`] raises itself; `None` for an error that is only its message.
     pub kind: Option<String>,
     /// The reply's `errorData`.
     pub data: Option<Value>,
@@ -244,6 +253,15 @@ impl Backend for Remote {
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
+        let (bytes, limit) = (line.len(), control_auth::MAX_REQUEST_LINE);
+        if bytes > limit {
+            let message = format!(
+                "`{method}` was not sent: the request is {bytes} bytes and {} accepts at most {limit} (4 MiB); send less at once \
+                 (for an import, name folders rather than each file)",
+                lcc_brand::DISPLAY_NAME
+            );
+            return Err(BackendError { message, kind: Some(REQUEST_TOO_LARGE.into()), data: Some(json!({"bytes": bytes, "limit": limit})) });
+        }
         // Send again once, on a fresh connection, but only when the request never reached the app: it
         // could not be written (the app restarted), or the app's idle-close notice crossed it (the app
         // stopped reading before it arrived). After a full write anything else may mean the command

@@ -2,13 +2,21 @@
 //!
 //! - [`skip!`]: prints to stderr and appends a JSON line to `skip_log_env` (set by `cargo xtask ci`)
 //!   when a test cannot run (missing GPU, corpus, craft-fonts, or model).
+//! - [`corpus`]: the gitignored test corpus, the one way a test reads it.
 //! - [`TempDir`]: auto-cleaned per-test directory in `std::env::temp_dir()`.
+//! - [`crash`]: the disk a process killed at a chosen point would have left.
+//! - [`limit`]: a cap too large to reach, lowered for a test.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod corpus;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+
+pub mod crash;
+pub mod limit;
 
 /// A named pipe (FIFO) at `path`; `false` where there is no `mkfifo` (Windows), so the test skips:
 /// `if !lcc_testkit::make_fifo(&p) { lcc_testkit::skip!(System, "mkfifo is not available"); return; }`.
@@ -178,6 +186,8 @@ pub enum Need {
     Input,
     /// Something the operating system provides (system ICC profiles, …).
     System,
+    /// More memory than the computer has: the test asks for work that is refused on a smaller one.
+    Memory,
     /// Support this build doesn't have yet (a decoder that refuses a file variant, an optional
     /// cargo feature that is off).
     Feature,
@@ -195,6 +205,7 @@ impl Need {
             Need::Model => "model",
             Need::Input => "input",
             Need::System => "system",
+            Need::Memory => "memory",
             Need::Feature => "feature",
             Need::Probe => "probe",
         }

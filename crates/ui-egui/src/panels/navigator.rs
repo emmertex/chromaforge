@@ -40,15 +40,6 @@ pub(crate) fn pan_to(app: &mut LccApp, u: f32, v: f32) {
     app.ui.pan = app.crop_hold.as_ref().map_or((u, v), |hold| hold.pan_of(u, v));
 }
 
-fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {
-    let pts = if open {
-        vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
-    } else {
-        vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
-    };
-    p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-}
-
 /// The new look's header: the kit's bar with the chevron and the title at the left, and Fit | Fill | 1:1 | the
 /// custom level (3:1 until another is picked from its menu) as one joined strip at the right.
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +119,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let dense = crate::look::dense(ui);
     let w = ui.available_width();
     // header: title and the four presets at the right
-    let (hr, _) = ui.allocate_exact_size(vec2(w, dense.map_or(26.0, |s| s.grid.header_h)), Sense::hover());
+    let (hr, _) = ui.allocate_exact_size(vec2(w, dense.map_or(super::classic::head::HEIGHT, |s| s.grid.header_h)), Sense::hover());
     // the title folds the panel (remembered like the sidebar's sections)
     let title = Rect::from_min_max(hr.min, pos2(hr.left() + 110.0, hr.bottom()));
     register(ui.ctx(), "sidebarSection:navigator", title);
@@ -138,18 +129,26 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if title_resp.clicked() {
         super::classic::toggle(app, crate::module::PanelId::Navigator);
     }
+    super::classic::header_menu(app, &title_resp, crate::module::Edge::Left);
     let open = super::classic::is_open(app, crate::module::PanelId::Navigator);
     let custom = custom_level(ui.ctx());
     let cur = if app.ui.view == ViewMode::Detail { current(app.ui.zoom) } else { None };
     if let Some(s) = dense {
         zoom_keys(app, ui, s, hr, title_resp.hovered(), open, custom, cur);
     } else {
-        triangle(ui.painter(), pos2(hr.left() + 22.0, hr.center().y), open, t.text_dim);
-        ui.painter().text(pos2(hr.left() + 30.0, hr.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Navigator"), t.semibold(12.0), t.text);
+        // (the title keeps to its own clickable part, clear of the zoom control)
+        let name = crate::i18n::tr("Navigator");
+        let hovered = title_resp.hovered();
+        if super::classic::paint_header(ui, hr, crate::module::Edge::Left, name, open, hovered, hr.right() - title.right()).elided {
+            title_resp.on_hover_text(name);
+        }
         // the zoom control sits at the header's right, after the title
         let size = 11.0;
         let cw = super::zoom_control::width(app, ui, size);
-        let area = Rect::from_min_max(pos2((hr.right() - 10.0 - cw).max(title.right()), hr.top() + 3.0), pos2(hr.right() - 10.0, hr.bottom() - 3.0));
+        let area = Rect::from_min_max(
+            pos2((hr.right() - 10.0 - cw).max(title.right()), hr.center().y - 10.0),
+            pos2(hr.right() - 10.0, hr.center().y + 10.0),
+        );
         super::zoom_control::show(app, ui, "navigator", area, size);
     }
     if !open {

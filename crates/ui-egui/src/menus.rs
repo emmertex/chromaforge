@@ -17,9 +17,13 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 mod fork;
 pub(crate) use fork::updates_disabled_by_env;
 
+/// Edit → Language → System default: follow the system's language rather than a chosen one.
+pub const SYSTEM_LANGUAGE_COMMAND: &str = "app.language.system";
+
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.
 pub const LANGUAGE_COMMANDS: &[UiCommand] = &[
+    ("app.language.system", "System default", None, "Edit>Language"),
     ("app.language.english", crate::i18n::Locale::En.name(), None, "Edit>Language"),
     // The picker order (`Locale::for_picker`): alphabetical by the language's own name after
     // English; Cyrillic, Georgian, then CJK names follow the Latin ones. A test keeps them equal.
@@ -90,6 +94,7 @@ pub const DELETE_SOURCES_LABEL: &str = "Delete Merge Sources";
 pub const UI_COMMANDS: &[UiCommand] = &[
     ("ui.dock", "Arrange Panel", None, ""),
     ("ui.dock.reset", "Reset Panel Layout", None, "Window>Panels"),
+    ("view.resetWindows", "Reset Window Sizes and Positions", None, "Window>Panels"),
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
     // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
@@ -133,7 +138,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
     // the older id of `panel.bottom`, which holds the key (F6)
     ("view.filmstrip", "Filmstrip", None, ""),
-    ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", None, "Window>Panels"),
     ("view.beforeAfter", "Compare Before and After", Some("Y"), "View>Before/After"),
     ("view.beforeAfterSplit", "Before/After Split", Some("Shift+Y"), "View>Before/After"),
@@ -141,6 +145,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.beforeAfterSplitTopBottom", "Before/After Split Top/Bottom", Some("Alt+Shift+Y"), "View>Before/After"),
     ("view.showOriginal", "Show Before", Some("\\"), "View>Before/After"),
     ("view.zoomFit", "Zoom to Fit", Some("Cmd+0"), "View>Zoom"),
+    // every surveyed photo whole again (the Fit All button)
+    ("view.zoomFitAll", "Fit All", None, ""),
     ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View>Zoom"),
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
@@ -173,7 +179,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    // {mode?}: Window ▸ Histogram lists the modes (`menu_choices`)
     ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
     // {on?}: the histogram in a window of its own over the photo (issue #2097)
     ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
@@ -256,15 +262,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorMixer", "Color Mixer Layout", None, ""),
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
-    // Lightroom Classic's ⌘1–⌘9, top to bottom (the fork's Tone Curve, Color Mixer, Color Grading and Transform are
-    // in `menus_fork`; Color, split into those, stays a command for older scripts). Window ▸ Edit Panels lists them in
-    // Develop, in the panels' order (`menubar::expanded`)
-    ("section.light", "Basic", Some("Cmd+1"), ""),
+    // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Right Panels lists them in Develop, in the
+    // panels' order (`menubar::expanded`)
+    ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
-    ("section.effects", "Effects", Some("Cmd+8"), ""),
-    ("section.detail", "Detail", Some("Cmd+5"), ""),
-    ("section.optics", "Lens Corrections", Some("Cmd+6"), ""),
-    ("section.calibration", "Calibration", Some("Cmd+9"), ""),
+    ("section.effects", "Effects", None, ""),
+    ("section.detail", "Detail", None, ""),
+    ("section.optics", "Lens Corrections", None, ""),
+    ("section.calibration", "Calibration", None, ""),
     ("section.retouch", "Retouch", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
     ("view.soloSections", "Solo Mode", None, "Window>Edit Panels"),
@@ -329,9 +335,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.newFolder", "New Collection Set…", Some("Cmd+Shift+N"), "Library"),
     ("dialog.smartAlbum", "New Smart Collection…", None, "Library"),
     ("view.photoCounts", "Show Photo Counts", None, "Window>Panels"),
-    ("view.sidebarSection", "Show Sidebar Section", None, ""),
-    ("view.sidebarMoveSection", "Move Sidebar Section", None, ""),
-    ("view.sidebarReset", "Reset Sidebar Sections", None, ""),
     ("view.slideshow", "Slideshow", Some("Cmd+Alt+Enter"), "Window>Slideshow"),
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
@@ -479,7 +482,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.chooser", "Choose Catalog…", None, ""),
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
-    ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
+    ("dialog.catalogSettings", "Catalog Settings…", Some("Cmd+Alt+,"), "Edit"),
+    // the backup schedule new catalogs start with (Settings ▸ General ▸ Catalog ▸ New catalogs)
+    ("catalog.defaults", "New Catalog Defaults", None, ""),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
     ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),
@@ -567,8 +572,23 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("notifications.testFire", "Test a Notification", None, ""),
 ];
 
-fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
+/// Whether a tool's command was asked to bring the right column back (`show: true`, as the menus send).
+fn asks_for_panel(p: &Value) -> bool {
+    p.get("show").and_then(Value::as_bool) == Some(true)
+}
+
+/// `show`: bring the right column back if it is off screen. A tool's command leaves it where the user put it unless a
+/// menu (or another click that asks for the tool's panel) says so; every other panel's command shows it.
+fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str, show: bool) {
     app.ui.note_right();
+    // asked for the panel of the tool in use while its column is off screen: show it, don't end the tool
+    let reveal = show && !app.ui.modern.enabled && (!app.ui.right_edge || app.ui.right_collapsed) && !app.ui.peek.get(crate::module::Edge::Right);
+    if reveal && app.ui.right == p && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+        app.ui.right_collapsed = false;
+        app.ui.right_edge = true;
+        app.ui.note_right();
+        return;
+    }
     if app.ui.right == p && crate::docking::exposed(app, crate::docking::Panel::Tools) {
         // toggled off: back to exactly what the right column showed before this toggle opened it
         // (closed when it was closed); otherwise a tool closes back to the panel shown before it
@@ -602,15 +622,21 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
             app.ui.view = ViewMode::Detail;
         }
         app.ui.note_right();
-        // opening a panel unfolds the side
-        app.ui.right_collapsed = false;
-        // opening a panel brings its edge back (F8 / Tab hid it)
-        app.ui.right_edge = true;
-        app.ui.hidden_panels.retain(|h| h.right_panel() != Some(p));
-        app.toast(ctx, crate::i18n::tr_format!("{name} On", name = crate::i18n::tr(name)));
         if p.is_edit_tool() && !matches!(app.ui.view, ViewMode::Detail) {
             app.ui.view = ViewMode::Detail;
         }
+        if show {
+            // into the tool's module first: it is that module's column that opens, not the one left behind
+            crate::module::sync(app);
+        }
+        if show || !p.is_tool() {
+            // opening a panel unfolds the side
+            app.ui.right_collapsed = false;
+            // opening a panel brings its edge back (F8 / Tab hid it)
+            app.ui.right_edge = true;
+        }
+        app.ui.hidden_panels.retain(|h| h.right_panel() != Some(p));
+        app.toast(ctx, crate::i18n::tr_format!("{name} On", name = crate::i18n::tr(name)));
     }
     if p != RightPanel::Masking && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
         app.ui.tool.clear();
@@ -716,78 +742,6 @@ pub fn parse_rgb(v: &Value) -> Option<[u8; 3]> {
     let a = v.as_array()?;
     let c = |i: usize| a.get(i)?.as_f64().map(|x| x.clamp(0.0, 255.0).round() as u8);
     Some([c(0)?, c(1)?, c(2)?])
-}
-
-/// The left-sidebar section a `view.sidebar*` command names (`section`), which this build must have.
-fn sidebar_section_param(command: &str, p: &Value) -> Result<crate::sidebar::SidebarSection, String> {
-    use crate::sidebar::SidebarSection;
-    let Some(name) = p.get("section").and_then(Value::as_str) else {
-        return Err(format!("{command}: `section` is needed ({})", SidebarSection::ids()));
-    };
-    let section = SidebarSection::from_id(name).ok_or_else(|| format!("{command}: unknown section `{name}` ({})", SidebarSection::ids()))?;
-    if !section.available() {
-        return Err(format!("{command}: there is no `{name}` section here"));
-    }
-    Ok(section)
-}
-
-/// The left panel that shows a sidebar section in Library's and Develop's column.
-fn sidebar_section_panel_id(section: crate::sidebar::SidebarSection) -> Option<crate::module::PanelId> {
-    use crate::module::PanelId;
-    use crate::sidebar::SidebarSection;
-    match section {
-        SidebarSection::Albums => Some(PanelId::Collections),
-        SidebarSection::Local => Some(PanelId::Local),
-        SidebarSection::ByDate => Some(PanelId::Dates),
-        SidebarSection::Folders => Some(PanelId::Folders),
-        SidebarSection::Keywords => None,
-    }
-}
-
-/// `view.sidebarSection` in a module whose left column is panels (Library, Develop): `None` leaves the command to
-/// the older layout; `Some` is its whole answer. The older layout is read only by Develop's My Photos panel, so while
-/// that is shown the command arranges its sections, as it always did. Otherwise a section with a panel in the column
-/// shows, hides or folds that panel (as `panel.show` and its header do), and one without is an error: nothing would
-/// read what it set.
-fn sidebar_section_panel(
-    app: &mut LccApp,
-    command: &str,
-    section: crate::sidebar::SidebarSection,
-    show: Option<bool>,
-    collapsed: Option<bool>,
-) -> Option<Result<Value, String>> {
-    use crate::module::{ModuleId, PanelId};
-    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) {
-        return None;
-    }
-    let left = crate::module::get(app.ui.module).left_panels();
-    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
-        return None;
-    }
-    let Some(panel) = sidebar_section_panel_id(section).filter(|p| left.contains(p)) else {
-        let here: Vec<String> = left.iter().map(|p| p.key()).collect();
-        return Some(Err(format!(
-            "{command}: there is no `{}` section in this module's left column; use panel.show for one of its panels ({})",
-            section.id(),
-            here.join("|")
-        )));
-    };
-    let shown = !app.ui.hidden_panels.contains(&panel);
-    let show = show.or(if collapsed.is_none() { Some(!shown) } else { None });
-    if let Some(show) = show
-        && let Err(e) = app.run("panel.show", json!({"panel": panel.key(), "visible": show}))
-    {
-        return Some(Err(e));
-    }
-    if let Some(collapsed) = collapsed {
-        crate::panels::classic::set_open(app, panel, !collapsed);
-    }
-    Some(Ok(json!({
-        "section": section.id(),
-        "panel": panel.key(),
-        "show": !app.ui.hidden_panels.contains(&panel),
-        "collapsed": !crate::panels::classic::is_open(app, panel),
-    })))
 }
 
 /// An optional true / false parameter: absent or null is `None`, anything else is refused.
@@ -1000,18 +954,30 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // on the Export tab the zoom commands are its preview's, never the loupe's or Survey's (before any view's own)
+    if app.ui.module == crate::module::ModuleId::Export && crate::export_zoom::is_zoom_command(id) {
+        app.export_zoom.command(id);
+        return Some(Ok(Value::Null));
+    }
+    // in Survey the zoom commands are the active photo's own, not the loupe's
+    if app.ui.view == ViewMode::Survey
+        && let Some(r) = crate::panels::survey_zoom::command(app, id)
+    {
+        return Some(r);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
+    }
+    if id == "view.resetWindows" {
+        // {}: every dialog and floating window goes back to its usual size and place, the saved ones too
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        crate::window_memory::reset(&ctx, &mut app.ui);
+        return Some(Ok(json!({})));
     }
     if (id.starts_with("import.") || id.starts_with("view.") && id.ends_with("Tab"))
         && let Some(r) = crate::import_tab::run(app, id, p)
     {
         return Some(r);
-    }
-    if matches!(id, "library.inspectLightroom" | "library.importLightroom") {
-        // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
-        let ctx = app.tasks.repaint.clone().unwrap_or_default();
-        return Some(crate::lightroom_import::command(app, id, p, &ctx));
     }
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
@@ -1065,9 +1031,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "notifications.testFire" {
         return Some(crate::notifications::test_fire(app, p));
     }
-    if let Some(language) = language_from_command(id) {
+    let chosen = language_from_command(id);
+    if chosen.is_some() || id == SYSTEM_LANGUAGE_COMMAND {
         // a language this build left out is English, as `set_language` shows it
-        app.ui.language = language.or_english();
+        app.ui.choose_language(chosen);
         // Immediately, not on the next frame: the reply and anything else run this frame
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);
@@ -1135,65 +1102,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
-        }
-        "view.sidebarSection" => {
-            // {section, show?, collapsed?}: show or hide a section of the left sidebar, fold or
-            // unfold it; with neither, a shown section is hidden and a hidden one shown
-            let args = sidebar_section_param(id, p).and_then(|s| Ok((s, bool_param(id, p, "show")?, bool_param(id, p, "collapsed")?)));
-            let (section, show, collapsed) = match args {
-                Ok(args) => args,
-                Err(e) => return Some(Err(e)),
-            };
-            // Library's and Develop's left column is made of panels: a section with one is that panel (the same
-            // `panel.show` and fold as its header), and one without is refused rather than set where nothing reads it
-            if let Some(refused) = sidebar_section_panel(app, id, section, show, collapsed) {
-                return Some(refused);
-            }
-            let layout = &mut app.ui.sidebar;
-            match (show, collapsed) {
-                (None, None) => layout.set_hidden(section, !layout.is_hidden(section)),
-                _ => {
-                    if let Some(show) = show {
-                        layout.set_hidden(section, !show);
-                    }
-                    if let Some(collapsed) = collapsed {
-                        layout.set_collapsed(section, collapsed);
-                    }
-                }
-            }
-            Ok(json!({"section": section.id(), "show": !layout.is_hidden(section), "collapsed": layout.is_collapsed(section)}))
-        }
-        "view.sidebarMoveSection" => {
-            // {section, direction: up | down} one place among the shown sections, or
-            // {section, before: <section> | null} just above another section (null: last)
-            let section = match sidebar_section_param(id, p) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            let layout = &mut app.ui.sidebar;
-            let moved = match (p.get("direction"), p.get("before")) {
-                (Some(d), None) => match d.as_str() {
-                    Some("up") => layout.move_by(section, true),
-                    Some("down") => layout.move_by(section, false),
-                    _ => return Some(Err(format!("{id}: `direction` must be \"up\" or \"down\", not {d}"))),
-                },
-                (None, Some(Value::Null)) => layout.move_before(section, None),
-                (None, Some(b)) => {
-                    let before = b.as_str().and_then(crate::sidebar::SidebarSection::from_id);
-                    let Some(before) = before else {
-                        return Some(Err(format!("{id}: `before` must be a section ({}) or null, not {b}", crate::sidebar::SidebarSection::ids())));
-                    };
-                    layout.move_before(section, Some(before))
-                }
-                _ => return Some(Err(format!("{id}: give either `direction` (up|down) or `before` (a section, or null for last)"))),
-            };
-            let order: Vec<&str> = layout.sections().iter().map(|s| s.id.id()).collect();
-            Ok(json!({"section": section.id(), "moved": moved, "order": order}))
-        }
-        "view.sidebarReset" => {
-            // every section shown and open, in the usual order
-            app.ui.sidebar = Default::default();
-            Ok(json!({"sidebar": app.ui.sidebar}))
         }
         "view.appearance" => appearance_command(app, p),
         "view.loupeBackground" => background_command(app, p, false),
@@ -1460,7 +1368,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
                 // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back
-                panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
+                panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry", false);
             } else if app.ui.view == ViewMode::People && app.ui.person_page.is_some() {
                 app.ui.person_page = None;
             } else if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
@@ -1709,10 +1617,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.frame_rate = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.frame_rate);
             Ok(json!({"show": app.ui.frame_rate}))
         }
-        "view.leftPanel" => {
-            app.ui.left_panel = !app.ui.left_panel;
-            Ok(Value::Null)
-        }
         "view.rightPanel" => {
             // Classic's F8, as the top bar's right-panel button: fold the right side away and back
             // (`right_collapsed`; the panel that was open comes back). Develop with no panel open
@@ -1727,13 +1631,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else {
                 crate::module::toggle_right(app);
-                if app.ui.right_collapsed && app.ui.right.is_edit_tool() && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
+                if !crate::module::edge_shown(app, crate::module::Edge::Right)
+                    && app.ui.right.is_edit_tool()
+                    && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe")
+                {
                     // hiding a tool ends it, as closing its panel does
                     app.ui.tool.clear();
                     let _ = app.session.end_interaction();
                 }
             }
-            Ok(json!({"open": !app.ui.right_collapsed}))
+            Ok(json!({"open": crate::module::edge_shown(app, crate::module::Edge::Right)}))
         }
         "view.beforeAfter" => {
             app.ui.before_after = if app.ui.before_after == BeforeAfter::SideBySide { BeforeAfter::Off } else { BeforeAfter::SideBySide };
@@ -1771,6 +1678,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.crop_hold = None;
             Ok(Value::Null)
         }
+        // (Survey's alone, handled above: nothing to fit elsewhere)
+        "view.zoomFitAll" => Ok(Value::Null),
         "view.zoom100" => {
             // the zoom control's 100 % button; the level its list remembers is left alone
             app.ui.zoom = app.ui.choose_zoom_level(crate::state::HUNDRED_LEVEL).unwrap_or(Zoom::Percent(100.0));
@@ -1903,6 +1812,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 // a grid step: one column in Square Grid, the next rearrangement in Photo Grid (`next_thumb_size`)
                 if let Some(size) = crate::panels::grid::next_thumb_size(app, up) {
                     app.ui.thumb_size = size;
+                    app.grid_zoom.follow(crate::panels::grid_zoom::By::Keys);
                 }
                 return Some(Ok(json!({"size": app.ui.thumb_size})));
             }
@@ -2013,7 +1923,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if crate::modern::on(app) {
                 crate::modern::toggle_histogram(app);
             } else {
-                app.ui.histogram = !app.ui.histogram;
+                app.ui.set_histogram_open(app.ui.module, !app.ui.histogram);
             }
             Ok(Value::Null)
         }
@@ -2033,7 +1943,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_mode = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"mode": next.name()}))
         }
         "view.histogram.second" => {
@@ -2054,7 +1964,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_second = next.map(|m| m.name().to_string()).unwrap_or_default();
             if next.is_some() {
-                app.ui.histogram = true;
+                app.ui.set_histogram_open(app.ui.module, true);
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
         }
@@ -2067,6 +1977,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_floating = on;
             if on {
+                // (one window for every module: it stays when the module changes)
+                for module in [crate::module::ModuleId::Library, crate::module::ModuleId::Develop] {
+                    app.ui.set_histogram_open(module, true);
+                }
+                // (in Map or Print, the state they carry too)
                 app.ui.histogram = true;
             }
             Ok(json!({"on": on}))
@@ -2086,7 +2001,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_scale = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"scale": next.name()}))
         }
         "view.maskOverlay" => {
@@ -2351,8 +2266,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Some(other) => Err(format!("mask.solo: unknown section {other} (one of {})", crate::state::MASK_SECTIONS.join(", "))),
         },
         "view.soloSections" => bool_param(id, p, "on").map(|on| {
-            app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
-            json!({"soloSections": app.ui.single_panel})
+            let column = crate::module::DEVELOP_RIGHT_COLUMN;
+            app.ui.set_solo(column, on.unwrap_or(!app.ui.solo(column)));
+            json!({"soloSections": app.ui.solo(column)})
         }),
         "view.filterBar" => {
             // Develop's loupe has its own bar above the photo (#1317): the photo stays
@@ -2371,7 +2287,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
         "panel.edit" => {
-            panel(app, &ctx, RightPanel::Edit, "Edit");
+            panel(app, &ctx, RightPanel::Edit, "Edit", false);
             Ok(Value::Null)
         }
         "panel.profiles" => {
@@ -2388,11 +2304,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"open": app.ui.right == RightPanel::Profiles}))
         }
         "panel.crop" => {
-            panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
+            panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.remove" => {
-            panel(app, &ctx, RightPanel::Remove, "Remove");
+            panel(app, &ctx, RightPanel::Remove, "Remove", asks_for_panel(p));
             // back on the tool used last (Heal stays Heal)
             if app.ui.right == RightPanel::Remove && app.ui.tool.is_empty() {
                 let last =
@@ -2402,11 +2318,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.masking" => {
-            panel(app, &ctx, RightPanel::Masking, "Masking");
+            panel(app, &ctx, RightPanel::Masking, "Masking", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.redeye" => {
-            panel(app, &ctx, RightPanel::RedEye, "Red Eye");
+            panel(app, &ctx, RightPanel::RedEye, "Red Eye", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.info" => {
@@ -2417,7 +2333,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     let _ = app.run("module.library", serde_json::json!({}));
                 }
             } else {
-                panel(app, &ctx, RightPanel::Info, "Info");
+                panel(app, &ctx, RightPanel::Info, "Info", false);
             }
             Ok(Value::Null)
         }
@@ -2431,14 +2347,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.versions" => {
-            panel(app, &ctx, RightPanel::Versions, "Versions");
+            panel(app, &ctx, RightPanel::Versions, "Versions", false);
             Ok(Value::Null)
         }
         "panel.editKeywords" => {
             // the Keywords panel with its Keyword List open; the keyword picked there opens in
             // Edit Keyword Tag (with none picked, no dialog opens)
             if app.ui.right != RightPanel::Keywords {
-                panel(app, &ctx, RightPanel::Keywords, "Keywords");
+                panel(app, &ctx, RightPanel::Keywords, "Keywords", false);
             }
             app.ui.folded_sections.retain(|s| s != "keywordList");
             if let Some(k) = app.ui.keyword_list_selected.clone().filter(|k| app.session.catalog.has_keyword(k)) {
@@ -2447,7 +2363,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.activity" => {
-            panel(app, &ctx, RightPanel::Activity, "History");
+            panel(app, &ctx, RightPanel::Activity, "History", false);
             Ok(Value::Null)
         }
         "panel.presets" => {
@@ -4180,7 +4096,7 @@ pub(crate) fn loupe_to_grid(app: &mut LccApp) {
 }
 
 /// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
-fn grid_to_return_to(app: &LccApp) -> ViewMode {
+pub(crate) fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
 

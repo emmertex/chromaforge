@@ -1,6 +1,6 @@
 //! Local: browse a folder on disk without adding it to the library (Lightroom's Local tab).
 //! The folder's photos are probed in place as `local` photos — only folder views list them —
-//! and edits go to the files' XMP sidecars like any photo added in place. "Add to My Photos"
+//! and edits go to the files' XMP sidecars like any photo added in place. Importing them
 //! makes them ordinary library photos.
 //!
 //! Each browse records when the folders it listed were browsed. Untouched records of folders
@@ -262,32 +262,11 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-/// The browsed photos among `ids` (default: the selection) become library photos.
-fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
-    if ids.is_empty() {
-        return Ok(json!({"added": 0}));
-    }
-    let n = ids.len();
-    let mut ops: Vec<Op> = Vec::new();
-    for id in ids {
-        ops.push(Op::SetLocal { id, local: false });
-        let Some(ph) = s.catalog.photo(id) else { continue };
-        // the Import panel's camera profile (else its body's) and the serial its file states, as an
-        // import gives them
-        if let Some(serial) = s.missing_serial(ph, true) {
-            let mut meta = ph.meta.clone();
-            meta.camera_serial = serial;
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
-        }
-        if let Some(camera) = s.import_profile_for(ph, &s.import_profile_choice, true) {
-            let mut d = (*ph.develop).clone();
-            d.profile.camera = camera;
-            ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Camera Profile".into(), edited: ph.edited.clone() });
-        }
-    }
-    s.commit("Add to My Photos", Op::Batch { ops })?;
-    Ok(json!({"added": n}))
+/// How many of `ids`, now library photos, have an original still to be read
+/// ([`crate::cmd::read_originals::is_unread`]): what a reply reports as `originalsToRead`, so the app
+/// wakes its background reader.
+pub(crate) fn originals_to_read(s: &Session, ids: &[PhotoId]) -> usize {
+    ids.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local && crate::cmd::read_originals::is_unread(p))).count()
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -363,15 +342,6 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dryRun?: bool, days?: n (default: the library preference, 0 = never)}: remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
             always,
             forget_local
-        ),
-        cmd!(
-            "photo.addToLibrary",
-            "Add to My Photos",
-            ["Photo", "File"],
-            None,
-            "{ids?}: browsed (Local) photos join the library",
-            always,
-            add_to_library
         ),
     ]
 }
@@ -739,6 +709,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Repairs retain their exact old paths, including those on surviving history entries.
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
+    s.settle_embedded_folders().map_err(|e| e.to_string())?;
     rename_folder_on_disk(from, to)?;
     let mut ops: Vec<Op> = s
         .catalog

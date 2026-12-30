@@ -394,7 +394,7 @@ fn account_file_name(account: &str) -> String {
 /// kept per machine: a second catalog then never saw the assets the first one's pass had listed.)
 /// `None`: no folder to keep it in; every pass then lists everything.
 fn link_cursor_path(s: &Session, account: &str) -> Option<PathBuf> {
-    s.immich_dir().map(|d| d.join("link").join(format!("{}.json", account_file_name(account))))
+    s.immich_dir().map(|d| d.join(lcc_catalog::library_files::IMMICH_LINK_SUBDIR).join(format!("{}.json", account_file_name(account))))
 }
 
 /// The newest `updatedAt` a complete link pass of this catalog has seen.
@@ -886,12 +886,20 @@ fn fetch_original(s: &mut Session, p: &Value) -> Result<Value> {
 fn drop_stale(s: &mut Session, m: Msg) {
     match m {
         Msg::Sidecars(_) => s.remote.sidecars.active = false,
+        // (its worker is told to stop; the key is released with its last part)
+        Msg::People(d) if d.part => {
+            if let Some(stop) = &d.stop {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         Msg::People(d) => {
+            let written = s.remote.people.remove(&d.account).is_some_and(|x| x.photos > 0);
+            let what = if written { "the import stopped" } else { "nothing was imported" };
             let key = ask_key("immich.importPeople", &d.account);
             s.remote.asking.remove(&key);
             s.remote.answers.insert(
                 key,
-                json!({"ok": false, "error": {"kind": "libraryChanged", "message": "another library was opened while the people were being read; nothing was imported", "retryable": true}}),
+                json!({"ok": false, "error": {"kind": "libraryChanged", "message": format!("another library was opened while the people were being read; {what}"), "retryable": true}}),
             );
         }
         _ => {}
@@ -1000,9 +1008,10 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Msg::People(d) => {
                 let key = ask_key("immich.importPeople", &d.account);
-                let v = sync::finish_people(s, *d);
-                s.remote.asking.remove(&key);
-                s.remote.answers.insert(key, v);
+                if let Some(v) = sync::take_people(s, *d) {
+                    s.remote.asking.remove(&key);
+                    s.remote.answers.insert(key, v);
+                }
             }
             Msg::LinkDone { account, result, home } => {
                 // the cursor is this catalog's: a pass started in another library does not move it

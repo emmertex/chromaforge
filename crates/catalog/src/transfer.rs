@@ -70,6 +70,8 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
             if p.copy_of.is_some_and(|m| !keep.contains(&m)) {
                 p.copy_of = None;
             }
+            // the embedded-metadata baseline is about this library's files: the exported catalog starts without one
+            p.embedded = None;
             out.photos.insert(*id, Arc::new(p));
         }
     }
@@ -88,6 +90,7 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
         if !photos.is_empty() {
             let mut a = a.clone();
             a.cover = a.cover.filter(|c| keep.contains(c));
+            a.photo_order.retain(|p| keep.contains(p));
             a.photos = photos;
             albums.insert(a.id, a);
         }
@@ -131,6 +134,11 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
         .collect();
     out.folder_records =
         cat.folder_records.iter().filter(|(k, _)| files.iter().any(|f| folder_within(f, k))).map(|(k, r)| (k.clone(), r.clone())).collect();
+    // a folder's custom order lists only what was exported, as a collection's does: the import counts every other id as
+    // left out
+    for r in out.folder_records.values_mut() {
+        r.photo_order.retain(|p| keep.contains(p));
+    }
     out.saved_locations = cat.saved_locations.clone();
     // the flat-field maps the exported photos use (History and Versions included); a reference photo left behind
     // is no link in the new catalog (its ids are only this catalog's)
@@ -165,6 +173,21 @@ fn unique_in_below(dir: &Path, name: &str, below: u32) -> Option<PathBuf> {
     crate::safe_file::first_free_numbered_below(stem, ext, 2, below, |n| !dir.join(n).exists()).map(|n| dir.join(n))
 }
 
+/// Give the staged copy `tmp` what the original has besides its bytes: its modification time, its extended attributes
+/// (Finder tags) and its permissions. The time goes first: a read-only mode would refuse it. A copy that can't have one
+/// of them is still a whole copy, so each failure is logged and the export goes on.
+fn keep_attributes(tmp: &Path, src: &Path) {
+    let timed = std::fs::metadata(src)
+        .and_then(|m| m.modified())
+        .and_then(|at| std::fs::File::options().write(true).open(tmp).and_then(|f| f.set_modified(at)));
+    if let Err(e) = timed {
+        log::warn!("export: the copy of {} keeps today's date ({e})", src.display());
+    }
+    if let Err(e) = crate::safe_file::keep_mode(tmp, src) {
+        log::warn!("export: {e}");
+    }
+}
+
 /// One file as it is in `dir` under a name no other file has: copied to a hidden temporary name, flushed, read back
 /// against the source ([`crate::upgrade_backup::copy_verified`], the one copy-and-verify of the catalog crate), and only
 /// then given its name (never over a file that is there, never half-written under it).
@@ -176,6 +199,7 @@ fn copy_durable(src: &Path, dir: &Path, name: &str, exact: bool) -> std::io::Res
     let _ = std::fs::remove_file(&tmp);
     let copied = (|| {
         crate::upgrade_backup::copy_verified(src, &tmp, None, &crate::upgrade_backup::CopyControl::NONE)?;
+        keep_attributes(&tmp, src);
         // (a name another file took meanwhile is tried again: the next free one)
         for _ in 0..16 {
             let dest = if exact {
@@ -382,6 +406,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     let dir = library::resolve(path)?;
     // (a library whose restore did not finish holds files of two catalogs: nothing is read from it)
     crate::restore_apply::guard(&dir)?;
+    // not one a program has open: its files change under the reader. Held until the read is done
+    let _held = crate::lock::hold_for_reading(&dir).map_err(|e| CatalogError::Io(e.to_string()))?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
         let (cat, report) = crate::legacy::load(&dir)?;
@@ -417,6 +443,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         // doesn't follow (what comes after it is left out, and counted; a torn end is not)
         // (no log is an empty one; a log that can't be read is not: its records are edits the plan would silently lack)
         let log = read_other(&dir.join(LOG))?.unwrap_or_default();
+        // (a change a newer build wrote refuses the whole import, as opening that library does)
+        crate::journal::refuse_newer_records(&log)?;
         let mut next = seq.saturating_add(1);
         let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
         for line in lines.by_ref() {
@@ -449,6 +477,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         cat.revision = 0;
         return Ok((cat, report));
     }
+    // (newest changes with nothing before them would read as an empty library with nothing left out)
+    library::refuse_log_without_its_start(&dir)?;
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
         if let Some(b) = read_other(&dir.join(f))? {
@@ -739,32 +769,19 @@ fn remap_rules(rs: &mut RuleSet, to: &Lookup<'_>, dropped: &mut ImportDropped) {
 }
 
 /// A saved layout with this library's photos in its cells. The document is the layout crate's JSON, opaque to the
-/// catalog but for `pages[].cells[]` with `"type":"photo"` and the photo's id as text in `photo`; a document that is
-/// not that JSON can't be mapped and is left out. A document with nothing to map is kept as it is, byte for byte.
+/// catalog but for `cells[]` with `"type":"photo"` and the photo's id as text in `photo`, in `pages[]` and, for a
+/// Custom Package's saved print, in `settings.layout.pages[]`; a document that is not that JSON can't be mapped and
+/// is left out. A document with nothing to map is kept as it is, byte for byte.
 fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> Option<Creation> {
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&c.document) else {
         dropped.layouts += 1;
         return None;
     };
-    let mut changed = false;
-    if let Some(pages) = doc.get_mut("pages").and_then(serde_json::Value::as_array_mut) {
-        for cell in pages.iter_mut().filter_map(|p| p.get_mut("cells")).filter_map(serde_json::Value::as_array_mut).flatten() {
-            let Some(cell) = cell.as_object_mut().filter(|c| c.get("type").and_then(serde_json::Value::as_str) == Some("photo")) else { continue };
-            let Some(id) = cell.get("photo").and_then(serde_json::Value::as_str).and_then(|s| s.parse::<u64>().ok()) else { continue };
-            match (to.photo)(PhotoId(id)) {
-                Some(n) if n.0 == id => {}
-                Some(n) => {
-                    cell.insert("photo".into(), serde_json::Value::String(n.0.to_string()));
-                    changed = true;
-                }
-                None => {
-                    cell.remove("photo");
-                    dropped.layout_photos += 1;
-                    changed = true;
-                }
-            }
-        }
-    }
+    let (mut changed, in_pages) = remap_cells(doc.get_mut("pages"), to);
+    let (in_settings, lost_in_settings) = remap_cells(doc.pointer_mut("/settings/layout/pages"), to);
+    changed |= in_settings;
+    // (an earlier version's saved print holds the same cells twice: a photo is counted once)
+    dropped.layout_photos += in_pages.max(lost_in_settings);
     if !changed {
         return Some(c);
     }
@@ -775,6 +792,29 @@ fn remap_creation(c: Creation, to: &Lookup<'_>, dropped: &mut ImportDropped) -> 
             None
         }
     }
+}
+
+/// Maps the photo cells of `pages`: whether any changed, and how many lost their photo.
+fn remap_cells(pages: Option<&mut serde_json::Value>, to: &Lookup<'_>) -> (bool, usize) {
+    let (mut changed, mut lost) = (false, 0);
+    let Some(pages) = pages.and_then(serde_json::Value::as_array_mut) else { return (false, 0) };
+    for cell in pages.iter_mut().filter_map(|p| p.get_mut("cells")).filter_map(serde_json::Value::as_array_mut).flatten() {
+        let Some(cell) = cell.as_object_mut().filter(|c| c.get("type").and_then(serde_json::Value::as_str) == Some("photo")) else { continue };
+        let Some(id) = cell.get("photo").and_then(serde_json::Value::as_str).and_then(|s| s.parse::<u64>().ok()) else { continue };
+        match (to.photo)(PhotoId(id)) {
+            Some(n) if n.0 == id => {}
+            Some(n) => {
+                cell.insert("photo".into(), serde_json::Value::String(n.0.to_string()));
+                changed = true;
+            }
+            None => {
+                cell.remove("photo");
+                lost += 1;
+                changed = true;
+            }
+        }
+    }
+    (changed, lost)
 }
 
 impl ImportPlan {
@@ -835,6 +875,8 @@ impl ImportPlan {
                     f.photo = f.photo.and_then(|ph| map.get(&ph).copied());
                 }
             }
+            // the other catalog's embedded-metadata baseline is not this library's
+            q.embedded = None;
             ops.push(Op::AddPhoto { photo: Box::new(q) });
             for r in other.remote_of(p.id) {
                 if cat.photo_of_remote(&r.service, &r.account_id, &r.remote_id).is_none() {
@@ -1037,6 +1079,51 @@ mod k3_tests {
         id
     }
 
+    /// A custom order lists only what was exported: an id left behind is counted as left out by the import.
+    #[test]
+    fn an_exported_part_of_a_custom_order_holds_only_the_exported_photos() {
+        let mut here = Catalog::new();
+        let ids: Vec<PhotoId> = ["a", "b", "c"].iter().map(|n| photo(&mut here, &format!("/shoot/{n}.jpg"))).collect();
+        let trip = album(&mut here, "Trip", &ids);
+        let order = vec![ids[2], ids[1], ids[0]];
+        here.apply(Op::SetAlbumPhotoOrder { id: trip, order: order.clone() }).unwrap();
+        let op = here.folder_photo_order_op("/shoot", order);
+        here.apply(op).unwrap();
+        let sub = subset(&here, &ExportOptions { photos: vec![ids[0], ids[2]], ..Default::default() });
+        assert_eq!(sub.album(trip).unwrap().photo_order, [ids[2], ids[0]]);
+        assert_eq!(sub.folder_record("/shoot").unwrap().photo_order, [ids[2], ids[0]]);
+        let mut empty = Catalog::new();
+        let (_, dropped) = plan_import(&empty, &sub).ops_counted(&mut empty, &sub, ConflictRule::Keep);
+        assert!(!dropped.any(), "nothing is left out: {dropped:?}");
+    }
+
+    /// An exported original is the file it was: its time and permissions, not only its bytes.
+    #[test]
+    fn an_exported_original_keeps_its_time_and_permissions() {
+        let s = Scratch::new("export-attributes");
+        let src = s.path().join("a.jpg");
+        std::fs::write(&src, b"jpeg bytes").unwrap();
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(at).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o440)).unwrap();
+        }
+        let mut here = Catalog::new();
+        let id = photo(&mut here, &src.to_string_lossy());
+        let rep =
+            export_catalog(&here, &ExportOptions { photos: vec![id], include_originals: true, include_previews: false }, s.path(), "Trip").unwrap();
+        assert_eq!(rep.originals_copied, 1, "{:?}", rep.originals_failed);
+        let copy = std::fs::metadata(s.path().join("Trip").join("Originals").join("a.jpg")).unwrap();
+        assert_eq!(copy.modified().unwrap(), at);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(copy.permissions().mode() & 0o777, 0o440);
+        }
+    }
+
     // ---- #150: collections of one path
 
     #[test]
@@ -1233,7 +1320,7 @@ mod k3_tests {
         let id = photo(&mut c, &raw.to_string_lossy());
         let mut p = (**c.photo(id).unwrap()).clone();
         p.companion_jpeg = Some(jpg.to_string_lossy().into_owned());
-        p.xmp = Some(p.xmp_stamp_now(Some(crate::xmp_state::SidecarStat { mtime: 5, size: 6 })));
+        p.xmp = Some(p.xmp_stamp_now(Some(crate::xmp_state::SidecarStat { mtime: 5, size: 6, nanos: 0 })));
         c.photos.insert(id, Arc::new(p));
         (c, id, raw, jpg)
     }

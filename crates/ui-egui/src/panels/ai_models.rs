@@ -52,7 +52,11 @@ pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<se
 
 fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "SAM 3 model folder", "sam3");
-    let current = app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    let current = if app.example_machine {
+        crate::example_machine::SAM3_DIR.to_string()
+    } else {
+        app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
+    };
     let custom = !app.ui.settings.sam3_dir.is_empty();
     super::settings::hint(ui, t, "SAM 3 is large. Choose another folder (another drive, say), or point to one that already holds it.");
     super::settings::row(ui, t, crate::i18n::tr("Folder"), |ui| {
@@ -131,7 +135,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
             let _ = crate::links::open(app, &m.license_url);
         }
         let d = &m.download;
-        if m.installed {
+        if let (true, Some(why)) = (m.installed, &m.problem) {
+            let text = crate::i18n::tr_format!(
+                "Installed, but it couldn't be loaded ({why}). If its files are damaged, delete {folder} and download it again.",
+                why = why,
+                folder = m.dir.as_deref().unwrap_or_default()
+            );
+            ui.label(egui::RichText::new(text).color(t.caution));
+        } else if m.installed {
             ui.label(egui::RichText::new(crate::i18n::tr("Installed")).color(t.text_dim));
         } else if d.running {
             running = true;

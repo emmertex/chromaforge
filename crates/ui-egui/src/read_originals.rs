@@ -6,6 +6,7 @@ use lcc_catalog::PhotoId;
 use lcc_engine::cmd::read_originals;
 
 use crate::LccApp;
+use crate::i18n::tr_format;
 
 pub const LABEL: &str = "Reading originals";
 
@@ -19,6 +20,9 @@ pub struct OriginalsState {
 
     /// `tried` holds the photos whose originals were away when last tried (issue #2236).
     seeded: bool,
+
+    /// Sidecars this library's reading has found to disagree with the catalog so far: the grid alone doesn't say when.
+    disagree: usize,
 
     idle: bool,
     running: bool,
@@ -82,6 +86,11 @@ pub fn tick(app: &mut LccApp) {
     if state.running || state.idle {
         return;
     }
+    // While an import of this library is not over its photos wait: a photo is read once, with what the whole import says of
+    // it, and taking the import back would find each one read as changed since. (`library.readOriginals` refuses then.)
+    if app.session.photos_wait_for_import() {
+        return;
+    }
 
     let Some(probe) = read_originals::file_probe(&app.session) else {
         app.ui.originals.idle = true;
@@ -122,17 +131,21 @@ pub fn tick(app: &mut LccApp) {
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .clone();
+    // (which sidecars to look at, worked out here with the library: they are read with the files, off this thread)
+    let plan = read_originals::sidecar_plan(&app.session, &batch);
+    let ids: Vec<PhotoId> = batch.iter().map(|u| u.id).collect();
     let worker_cancel = cancel.clone();
     let stopped = cancel.clone();
     let work = move |task: lcc_engine::activity::TaskHandle| {
         task.progress(done_before, total);
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-        let results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        let mut results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        let sidecars = read_originals::read_sidecars(&mut results, &plan, &worker_cancel);
         // (which of the files that couldn't be read aren't there: looked at here, off the UI thread)
         let away = read_originals::away(&results);
-        (results, away)
+        (results, away, sidecars)
     };
-    let done = move |app: &mut LccApp, _ctx: &egui::Context, (results, away): (Vec<_>, Vec<_>)| {
+    let done = move |app: &mut LccApp, ctx: &egui::Context, (results, away, sidecars): (Vec<_>, Vec<_>, Vec<_>)| {
         if app.session.library_generation() != library {
             return;
         }
@@ -143,11 +156,29 @@ pub fn tick(app: &mut LccApp) {
             app.ui.originals.total = 0;
             app.ui.originals.run = None;
         }
+        // an import began while this batch was being read: nothing of it is applied (each photo would count as changed
+        // since the import), and it is read again once the import is over
+        if app.session.photos_wait_for_import() {
+            for id in &ids {
+                app.ui.originals.tried.remove(id);
+            }
+            app.ui.originals.total = 0;
+            app.ui.originals.run = None;
+            return;
+        }
         read_originals::remember_away(&mut app.session, &away);
-        match read_originals::apply(&mut app.session, results) {
+        match read_originals::apply(&mut app.session, results, sidecars) {
             Ok(r) => {
                 for (id, same) in r.duplicates {
                     log::info!("reading originals: photo {} has the same file content as photo {}", id.0, same.0);
+                }
+                if r.sidecars_disagree > 0 {
+                    app.ui.originals.disagree = app.ui.originals.disagree.saturating_add(r.sidecars_disagree);
+                    let message = tr_format!(
+                        "XMP sidecars that say something other than the catalog: {count}. Those photos are marked as metadata conflicts.",
+                        count = app.ui.originals.disagree
+                    );
+                    app.toast(ctx, message);
                 }
             }
             Err(e) => log::warn!("reading originals: {e}"),
@@ -155,8 +186,11 @@ pub fn tick(app: &mut LccApp) {
     };
     // (a worker that died never reaches `done`, the step that lets the next batch start: it stops the
     // reading for this library, with the reason, instead of leaving it "running" for good)
-    let died = |app: &mut LccApp, _ctx: &egui::Context, why: String| {
+    let died = move |app: &mut LccApp, _ctx: &egui::Context, why: String| {
         log::warn!("reading originals: {why}");
+        if app.session.library_generation() != library {
+            return;
+        }
         app.ui.originals.running = false;
         app.ui.originals.idle = true;
         app.ui.originals.total = 0;

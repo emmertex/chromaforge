@@ -22,17 +22,40 @@ pub fn dir(root: &Path) -> PathBuf {
     root.join("target").join("ci")
 }
 
-/// Create `target/ci` and remove the previous run's skip logs, report and summary.
+/// Create `target/ci` and remove the previous run's skip logs, list of tests that passed only alone, report and summary.
 pub fn prepare(root: &Path) -> Result<PathBuf, String> {
     let dir = dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if (name.starts_with("skips-") && name.ends_with(".jsonl")) || name == "report.json" || name == "summary.md" {
+        if (name.starts_with("skips-") && name.ends_with(".jsonl")) || name == FLAKY || name == "report.json" || name == "summary.md" {
             let _ = std::fs::remove_file(entry.path());
         }
     }
     Ok(dir)
+}
+
+/// The tests that passed only when run alone, one per line (`crate::run_alone`).
+const FLAKY: &str = "passed-only-alone.txt";
+
+/// Add `test` to the list beside `skip_log`.
+pub fn note_flaky(skip_log: &Path, test: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let file = skip_log.with_file_name(FLAKY);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| writeln!(f, "{test}"))
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+pub fn read_flaky(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(FLAKY)).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+fn flaky_from(report: &Value) -> Vec<&str> {
+    report["passed_only_alone"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
 /// The skip log of one step.
@@ -97,7 +120,7 @@ pub fn toolchain() -> Option<String> {
 
 /// Test data present: how many of the pinned raw samples, other corpus files, craft-fonts.
 pub fn data(root: &Path, pinned_raw: &[&str]) -> Value {
-    let corpus = std::env::var_os(crate::env_name("CORPUS")).map(PathBuf::from).unwrap_or_else(|| root.join("corpus"));
+    let corpus = crate::corpus::dir(root);
     let count = |sub: &str| -> usize { std::fs::read_dir(corpus.join(sub)).map(|d| d.flatten().filter(|e| e.path().is_file()).count()).unwrap_or(0) };
     let pinned = pinned_raw.iter().filter(|name| corpus.join("raw").join(name).is_file()).count();
     let fonts = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
@@ -107,8 +130,8 @@ pub fn data(root: &Path, pinned_raw: &[&str]) -> Value {
             "raw_pinned": pinned,
             "raw_pinned_total": pinned_raw.len(),
             "raw_files": count("raw"),
-            "images": count("images"),
-            "pngsuite": count("pngsuite"),
+            "video": count("video"),
+            "people": count("people"),
         },
         "craft_fonts": {
             "set": fonts.is_some(),
@@ -278,6 +301,7 @@ fn hint(need: &str) -> &'static str {
         "model" => "the model files the reasons name",
         "input" => "the input files the reasons name",
         "system" => "what the operating system provides",
+        "memory" => "a computer with more memory",
         "feature" => "support this build doesn't have yet",
         _ => "what the reasons name",
     }
@@ -377,7 +401,7 @@ fn data_line(report: &Value) -> String {
         (Some(true), _) => "CRAFT_FONTS_DIR set but not found",
         _ => "no CRAFT_FONTS_DIR",
     };
-    format!("corpus: {} of {} pinned raws, {} images, {} PngSuite files; {fonts}", n("raw_pinned"), n("raw_pinned_total"), n("images"), n("pngsuite"))
+    format!("corpus: {} of {} pinned raws, {} videos, {} portraits; {fonts}", n("raw_pinned"), n("raw_pinned_total"), n("video"), n("people"))
 }
 
 fn commit_line(report: &Value) -> String {
@@ -408,6 +432,9 @@ pub fn summary_text(report: &Value) -> String {
             h["adapter"].as_str().unwrap_or("?"),
             h["status"].as_str().unwrap_or("?")
         );
+    }
+    for test in flaky_from(report) {
+        let _ = writeln!(s, "FAILED with the other tests, passed alone: {test}");
     }
     let skips = skips_from(report);
     if skips.is_empty() {
@@ -455,6 +482,13 @@ pub fn summary_md(report: &Value) -> String {
         let _ = writeln!(s, "| Adapters | {} |", cell(&adapters.join("; ")));
     }
     let _ = writeln!(s, "| Data | {} |", cell(&data_line(report)));
+    let flaky = flaky_from(report);
+    if !flaky.is_empty() {
+        let _ = writeln!(s, "\n**Failed with the other tests, passed alone** ({}):", flaky.len());
+        for test in &flaky {
+            let _ = writeln!(s, "- `{test}`");
+        }
+    }
     let _ = writeln!(s, "\n| Step | Result | Time |\n|---|---|---|");
     for step in report["steps"].as_array().into_iter().flatten() {
         let time = step["seconds"].as_f64().map(seconds).unwrap_or_default();

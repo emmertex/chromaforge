@@ -21,6 +21,7 @@
   },
   {
     "name": "settings-performance",
+    "base": "settings-connections",
     "steps": [
       {
         "method": "ui.clickWidget",
@@ -32,6 +33,7 @@
   },
   {
     "name": "settings-general",
+    "base": "settings-connections",
     "steps": [
       {
         "method": "ui.clickWidget",
@@ -48,15 +50,6 @@
         "method": "engine.execute",
         "params": {
           "command": "module.library"
-        }
-      },
-      {
-        "method": "engine.execute",
-        "params": {
-          "command": "sync.rename",
-          "params": {
-            "name": "Studio PC"
-          }
         }
       },
       {

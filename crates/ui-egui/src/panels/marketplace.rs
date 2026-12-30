@@ -7,6 +7,8 @@
 //! each window opening (newest releases). Network waits run on a worker with an activity-stack row; installing runs
 //! here, where the session is.
 
+use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +39,7 @@ struct State {
 }
 
 /// Signer question's window id (under the Plug-in Manager's, like its other questions).
-fn signer_key() -> egui::Id {
+pub(super) fn signer_key() -> egui::Id {
     egui::Id::new("plugin-manager").with("signer")
 }
 
@@ -373,6 +375,10 @@ fn auto_notice(app: &mut LccApp, ctx: &egui::Context, r: &Value, updated: usize)
                 None => tr_format!("Updated {name} to version {version}", name = name, version = version),
             };
             app.toast_with_action(ctx, text, tr("Go Back"), "plugin.rollback", json!({"id": id}));
+            // the one button whose click is the user's own Go Back
+            if let Some(a) = app.ui.toast_action.as_mut() {
+                a.users_go_back = true;
+            }
         }
         (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
     }
@@ -487,7 +493,7 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     let body = ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_size(egui::vec2(LIST_W, body_h));
-            egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(body_h).show_following(ui, |ui| {
                 list_ui(ui, list, &entries, s.selected.as_deref(), busy, actions);
             });
         });
@@ -498,7 +504,7 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
             ui.set_min_height(body_h);
             ui.set_max_width(w);
             if let Some(e) = selected {
-                egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(body_h).show_following(ui, |ui| {
                     page_ui(ui, e, at(list, "platform").as_str().unwrap_or(""), busy, actions);
                 });
             }
@@ -837,14 +843,11 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
     let Some(ask) = s.ask.clone() else { return };
     let mut keep = true;
     let shown = egui::Window::new(tr("A different signer"))
-        .id(signer_key())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .held(crate::dialog_window::Kind::Question, signer_key(), 420.0)
         .show(ctx, |ui| {
-            ui.set_max_width(440.0);
             crate::dialog_frame::card_header(ui, tr("A different signer"), None);
             ui.label(&ask.reason);
             ui.add_space(8.0);

@@ -40,7 +40,7 @@ pub(crate) enum Msg {
         key: String,
         value: serde_json::Value,
     },
-    /// `immich.importPeople {background}`: the faces were read; the catalog is written on the
+    /// `immich.importPeople {background}`: some or all of the faces were read; the catalog is written on the
     /// session thread.
     People(Box<crate::cmd::immich::sync::PeopleDone>),
     Downloaded(Box<Downloaded>),
@@ -296,6 +296,8 @@ pub struct State {
     /// finished ones' results until `immich.answer` takes them.
     pub(crate) asking: HashSet<String>,
     pub(crate) answers: HashMap<String, serde_json::Value>,
+    /// IMM-PEOPLE per account: what a background import has written so far.
+    pub(crate) people: HashMap<String, crate::cmd::immich::sync::PeopleSoFar>,
     pub(crate) import: ImportProgress,
     pub(crate) fetching: HashSet<PhotoId>,
     pub(crate) fetch_errors: HashMap<PhotoId, String>,
@@ -348,6 +350,7 @@ impl Default for State {
             link_checking: false,
             asking: HashSet::new(),
             answers: HashMap::new(),
+            people: HashMap::new(),
             import: ImportProgress::default(),
             fetching: HashSet::new(),
             fetch_errors: HashMap::new(),
@@ -554,7 +557,7 @@ impl crate::Session {
     /// Where Immich downloads go: `<library>/Immich` for a library on disk, else the cache folder.
     pub(crate) fn immich_dir(&self) -> Option<PathBuf> {
         match &self.library {
-            Some(l) if l.on_disk => Some(l.dir.join("Immich")),
+            Some(l) if l.on_disk => Some(l.dir.join(lcc_catalog::library_files::IMMICH_DIR)),
             _ => self.remote.cache_dir.clone(),
         }
     }

@@ -3,6 +3,7 @@
 //! and details; Rename, Group, Hide and Delete show on hover, without key frames. Rename edits in the
 //! row and Delete asks in the row. Same commands and ids as the list of the Classic layout.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -66,7 +67,9 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(super::WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
     let keys_h = s.grid.footer_key + 2.0 * spacing;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing - 12.0).max(120.0);
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(super::WINDOW), room, crate::panels::presets_manager::LIST_MIN_H);
+    let height = room.max(crate::panels::presets_manager::LIST_MIN_H);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let gap = 8.0;
     let key_w = {
@@ -460,7 +463,7 @@ fn item_row(
             let r = r.on_hover_text(tr("Group"));
             egui::Popup::menu(&r).show(|ui| {
                 ui.set_min_width(200.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
                     for other in look_groups {
                         if ui.selectable_label(*other == g.name, other.as_str()).clicked() {
                             actions.push(("profile.setGroup", json!({"id": id, "group": other})));

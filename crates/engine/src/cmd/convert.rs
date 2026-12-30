@@ -326,7 +326,23 @@ pub(crate) fn content_op(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info
     })
 }
 
-/// Ops that fill a photo's empty camera fields (camera, serial, lens, exposure, GPS, capture time) from a fresh probe.
+/// Whether `m`'s lens is named only by its range, and the file (`src`) has the maker note's name for it.
+fn lens_range_only(m: &lcc_catalog::Meta, src: &lcc_catalog::Meta) -> bool {
+    src.maker_lens.as_ref().is_some_and(|l| !l.profile_name.is_empty() && l.profile_name == m.lens)
+}
+
+/// The first time a photo's original is read: the exposure time and ISO it states replace what the photo has, which came
+/// from a catalog and can be rounded (1/13 for the file's 1/14, ISO 80 for its 79).
+fn take_exact_exposure(m: &mut lcc_catalog::Meta, src: &lcc_catalog::Meta) {
+    if src.exposure_time.is_some() && !src.shutter.is_empty() {
+        m.shutter = src.shutter.clone();
+        m.exposure_time = src.exposure_time;
+    }
+    m.iso = src.iso.or(m.iso);
+}
+
+/// Ops that fill a photo's empty camera fields (camera, serial, lens, exposure, GPS, capture time) from a fresh probe. What
+/// is set stays, but for what [`take_exact_exposure`] says of a photo whose original was never read ([`super::read_originals::never_read`]).
 pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
@@ -344,17 +360,17 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     if (before.camera_make.is_empty() || before.camera_model.is_empty()) && (!m.camera_make.is_empty() || !m.camera_model.is_empty()) {
         m.camera = lcc_catalog::camera_label(&m.camera_make, &m.camera_model);
     }
-    // a lens named only by its range, from before the maker note's name for it was read, takes that name
-    let range_only = src.maker_lens.as_ref().is_some_and(|l| !l.profile_name.is_empty() && l.profile_name == m.lens);
-    if m.lens.is_empty() || range_only {
+    // a lens named only by its range (from before the maker note's name for it was read, or by a Lightroom catalog) takes
+    // that name
+    if m.lens.is_empty() || lens_range_only(&m, src) {
         m.lens = src.lens.clone();
         m.maker_lens = src.maker_lens.clone();
     }
     if m.lens_make.is_empty() {
         m.lens_make = src.lens_make.clone();
     }
-    // the body's serial keys its sensor maps and the camera body; a Lightroom catalog import has
-    // none of these (its catalog gives make, model and lens only)
+    // the body's serial keys its sensor maps and the camera body; a photo imported from a Lightroom catalog has only
+    // the serial the catalog gives, as its maker serial, which stays
     if m.camera_serial.is_empty() {
         m.camera_serial = src.camera_serial.clone();
     }
@@ -362,6 +378,9 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
         m.maker_serial = src.maker_serial.clone();
     }
     m.lens_range = m.lens_range.or(src.lens_range);
+    if super::read_originals::never_read(ph) {
+        take_exact_exposure(&mut m, src);
+    }
     if m.shutter.is_empty() {
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
@@ -600,15 +619,24 @@ pub(crate) fn reload_ops(
     for c in cat.photos().filter(|c| c.id != id && shares_reload_source(c, ph)) {
         give_sha1(c, ops);
         // Copies may have independently edited metadata: repair only a recognisable legacy shutter value, not every
-        // missing field on the copy (upstream #1692).
+        // missing field on the copy (upstream #1692). One imported with a photo whose original was never read has what the
+        // catalog said, and gets what the photo itself gets in its place.
         let mut meta = c.meta.clone();
-        let shutter_op = repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
-        let theirs: Vec<Op> = content_op(c.id, c, info.clone())
-            .into_iter()
-            .chain(shutter_op)
-            .chain(lens_ops(c.id, c, info))
-            .chain(as_shot_wb_op(c.id, c, info))
-            .collect();
+        repair_legacy_shutter(&mut meta, &info.meta);
+        if super::read_originals::never_read(c) {
+            // (the same file, so the same body; a copy without it would be another body than its master)
+            if meta.camera_serial.is_empty() {
+                meta.camera_serial = info.meta.camera_serial.clone();
+            }
+            take_exact_exposure(&mut meta, &info.meta);
+            if lens_range_only(&meta, &info.meta) {
+                meta.lens = info.meta.lens.clone();
+                meta.maker_lens = info.meta.maker_lens.clone();
+            }
+        }
+        let meta_op = (meta != c.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
+        let theirs: Vec<Op> =
+            content_op(c.id, c, info.clone()).into_iter().chain(meta_op).chain(lens_ops(c.id, c, info)).chain(as_shot_wb_op(c.id, c, info)).collect();
         if !theirs.is_empty() {
             ops.extend(theirs);
             changed.push(c.id);
@@ -736,7 +764,7 @@ fn decode_photo(s: &Session, id: lcc_catalog::PhotoId) -> std::result::Result<(S
     }
     let bytes = match s.media.file_bytes.as_ref() {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))?,
     };
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok((path.clone(), raw, bytes))
@@ -918,6 +946,7 @@ mod tests {
         // everything already set.
         {
             let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.cr3".into() }, "x.cr3", "CR3", 1620, 1080, "2026-10-06T00:00:00");
+            ph.content_hash = Some("read".into());
             ph.meta.title = "Mine".into();
             ph.meta.iso = Some(800);
             let mut info = crate::media::ProbeInfo { captured: Some("2026-10-04T08:16:11".into()), ..Default::default() };
@@ -1176,13 +1205,7 @@ mod tests {
     /// gets it on Reload, the render changes to the corrected one, and Undo takes it all back.
     #[test]
     fn corpus_reload_corrects_an_rw2_catalogued_without_lens_data() {
-        let root =
-            lcc_brand::env_os("CORPUS").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
-        let f = root.join("raw/rw2-panasonic-gx80.rw2");
-        if !f.exists() {
-            lcc_testkit::skip!(Corpus, "{} absent", f.display());
-            return;
-        }
+        let Some(f) = lcc_testkit::corpus::file("raw", "rw2-panasonic-gx80.rw2") else { return };
         let mut s = Session::new().with_fs();
         s.execute("library.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
         let id = s.active().unwrap();
@@ -1389,6 +1412,7 @@ mod tests {
     #[test]
     fn reload_repairs_a_shutter_speed_an_older_import_rounded() {
         let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "2026-10-06T00:00:00");
+        ph.content_hash = Some("read".into());
         ph.captured = Some("2026-10-04T08:16:11".into());
         let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
         for (t, legacy, shown) in [
@@ -1422,10 +1446,62 @@ mod tests {
         assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a photo with an exact time is left alone");
     }
 
+    /// The first read of an original: its exact exposure time and ISO replace what a catalog gave the photo and its copy, and
+    /// the maker note's name the range the lens was named by. What the file doesn't state stays, and so does what is set by
+    /// the time of a later read.
+    #[test]
+    fn the_first_read_of_an_original_puts_a_catalogs_rounded_exposure_right() {
+        let range = "400.0 mm f/2.8";
+        let mut cat = lcc_catalog::Catalog::new();
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "");
+        photo.meta.shutter = "1/13".into();
+        photo.meta.exposure_time = Some(1.0 / 13.0);
+        photo.meta.iso = Some(80);
+        photo.meta.aperture = Some(2.8);
+        photo.meta.lens = range.into();
+        cat.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        (photo.id, photo.copy_of) = (PhotoId(2), Some(PhotoId(1)));
+        photo.meta.title = "My copy".into();
+        cat.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        let mut info = crate::media::ProbeInfo { width: 6000, height: 4000, ..Default::default() };
+        info.content_hash = Some("read".into());
+        info.meta.shutter = "1/14".into();
+        info.meta.exposure_time = Some(1.0 / 14.0);
+        info.meta.iso = Some(79);
+        info.meta.lens = "AF-S Nikkor 400mm f/2.8D IF-ED II".into();
+        info.meta.maker_lens = Some(lcc_catalog::MakerLens { name: info.meta.lens.clone(), profile_name: range.into() });
+        let read = |cat: &mut lcc_catalog::Catalog, info: &crate::media::ProbeInfo| {
+            let (mut ops, mut changed) = (Vec::new(), Vec::new());
+            reload_ops(cat, PhotoId(1), info, Reach::Family, &mut ops, &mut changed, &mut Vec::new());
+            for op in ops {
+                cat.apply(op).unwrap();
+            }
+            changed.len()
+        };
+        let is = |cat: &lcc_catalog::Catalog, id: u64| {
+            let m = cat.photo(PhotoId(id)).unwrap().meta.clone();
+            (m.shutter, m.exposure_time, m.iso, m.aperture, m.lens, m.title)
+        };
+        let want = |title: &str| ("1/14".to_string(), Some(1.0 / 14.0), Some(79), Some(2.8), info.meta.lens.clone(), title.to_string());
+        let mut nothing_stated = cat.clone();
+        assert_eq!(read(&mut cat, &info), 2);
+        assert_eq!((is(&cat, 1), is(&cat, 2)), (want(""), want("My copy")));
+        // the file has other values by the next read (it was replaced, say): that fills gaps only
+        let (first, exact) = (info.meta.clone(), (is(&cat, 1), is(&cat, 2)));
+        (info.meta.shutter, info.meta.exposure_time, info.meta.iso) = ("1/2".into(), Some(0.5), Some(6400));
+        assert_eq!(read(&mut cat, &info), 0);
+        assert_eq!((is(&cat, 1), is(&cat, 2)), exact);
+        // a file that states neither: what the catalog gave stays
+        info.meta = lcc_catalog::Meta { shutter: String::new(), exposure_time: None, iso: None, maker_lens: None, ..first };
+        read(&mut nothing_stated, &info);
+        assert_eq!(is(&nothing_stated, 1), ("1/13".into(), Some(1.0 / 13.0), Some(80), Some(2.8), range.into(), String::new()));
+    }
+
     #[test]
     fn reload_repairs_legacy_shutter_on_copies_without_replacing_edits() {
         let mut cat = lcc_catalog::Catalog::new();
         let mut source = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 6000, 4000, "");
+        source.content_hash = Some("read".into());
         source.meta.shutter = "1/2".into();
         cat.apply(Op::AddPhoto { photo: Box::new(source.clone()) }).unwrap();
         for (id, text, exact) in [(2, "1/2", None), (3, "0.4", None), (4, "1/8", None), (5, "1/2", Some(0.4))] {

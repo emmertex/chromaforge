@@ -41,6 +41,12 @@ pub fn grip(app: &mut LccApp, ui: &mut Ui, key: &str, h: f32, min: f32, max: f32
     let c = r.center();
     let color = if hot { t.accent } else { t.divider };
     ui.painter().line_segment([pos2(c.x - 16.0, c.y), pos2(c.x + 16.0, c.y)], egui::Stroke::new(if hot { 3.0 } else { 2.0 }, color));
+    if let Some((step, _)) = crate::widgets::resize_keys(ui, &resp, egui::Key::ArrowDown) {
+        let n = dragged(h, step, min, max);
+        if (n - h).abs() > 0.01 {
+            app.ui.settings.pane_heights.insert(key.to_string(), n.round());
+        }
+    }
     if resp.double_clicked() {
         app.ui.settings.pane_heights.remove(key);
     } else if resp.dragged() {

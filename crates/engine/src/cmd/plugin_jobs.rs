@@ -483,7 +483,7 @@ impl JobHost {
     }
 }
 
-const NO_WRITES: &str = "writes to the catalog other than metadata.setStandard and library.add aren't available in a job yet";
+use super::plugin_held::NO_WRITES;
 
 impl HostApi for JobHost {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -769,6 +769,21 @@ mod tests {
     use super::*;
     use crate::cmd::plugins::manager;
     use crate::cmd::plugins::tests::turn;
+
+    /// The queued-work host refuses every catalog write and program start the held host over the session refuses
+    /// (`plugin_held::REFUSED_IN_A_JOB`), with the same words: one list, one text, a test over both hosts.
+    #[test]
+    fn the_job_host_refuses_what_the_held_host_refuses() {
+        let mut s = Session::with_demo();
+        let root = lcc_testkit::TempDir::new("lcc-engine-job-host-refuse");
+        let start = crate::cmd::plugin_held::start_request(&mut s, &root, "test.job.probe");
+        let mut host = JobHost(RelayHost::new(relay_sender(), &s));
+        let answers = crate::cmd::plugin_held::refused_calls(&mut host, start);
+        assert_eq!(answers.iter().map(|(m, _)| *m).collect::<Vec<_>>(), crate::cmd::plugin_held::REFUSED_IN_A_JOB);
+        for (m, r) in &answers {
+            assert!(r.as_ref().err().is_some_and(|e| e.contains(m)), "{m}: {r:?}");
+        }
+    }
 
     /// A job `go` ("Go Far") of plug-in `id` that sends each of `requests`, then replies `reply`.
     fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {
@@ -1373,36 +1388,56 @@ mod tests {
         lines.into_iter().filter(|l| l.starts_with("quit:")).collect()
     }
 
+    /// Installs job `go` of plug-in `id`, which asks why it was stopped and replies what it was told. One call of it
+    /// reports progress (the test's cue), reads the catalog, then asks `job.stopReason`. The read waits for the
+    /// session's thread, so a test that stops the job before answering it ([`finish`]) stops it before it asks. A
+    /// stop after the ask ends the job as cancelled, and it is never told why.
+    fn install_why(id: &str) {
+        install_writing(&scripted_job(
+            id,
+            &[r#"{"method":"job.progress","params":{"done":1,"total":3}}"#, r#"{"method":"catalog.query","params":{}}"#],
+            0,
+            Some(r#"{"method":"job.stopReason","params":{}}"#),
+            &[
+                ("switch", r#"{"ok":{"message":"told of the switch"}}"#),
+                ("shutdown", r#"{"ok":{"message":"told of the quit"}}"#),
+                ("user", r#"{"ok":{"message":"stopped by the user"}}"#),
+                ("", r#"{"ok":{"message":"asked before the stop"}}"#),
+            ],
+        ));
+    }
+
+    /// Starts [`install_why`]'s job in the background and waits for its call to be under way: its row's id.
+    fn start_why(s: &mut Session, id: &str) -> Value {
+        // a job's read is refused at once, not held, until the session has answered requests
+        super::super::plugin_programs::answer_requests(s);
+        let job = s.execute("plugin.run", &json!({"plugin": id, "command": "go"})).unwrap()["job"].clone();
+        within("the job's call", || s.activity.list().iter().find(|t| t.id == job && t.done == 1).map(|_| ()));
+        job
+    }
+
     #[test]
     fn a_job_tells_a_quit_from_the_users_stop() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = turn();
-        // asks why it was stopped and says so in its last reply; goes on while it runs
-        install(&scripted_job(
-            "test.why",
-            &[],
-            0,
-            Some(r#"{"method":"job.stopReason","params":{}}"#),
-            &[
-                ("shutdown", r#"{"ok":{"message":"told of the quit"}}"#),
-                ("user", r#"{"ok":{"message":"stopped by the user"}}"#),
-                ("", r#"{"ok":{"continue":1}}"#),
-            ],
-        ));
+        install_why("test.why");
         let mut s = Session::with_demo();
-        let started = s.execute("plugin.run", &json!({"plugin": "test.why", "command": "go"})).unwrap();
-        s.execute("activity.cancel", &json!({"id": started["job"]})).unwrap();
-        let ended = within("the stopped job", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        // a window a slow machine can't outlast
+        s.activity.set_plugin_window(Duration::from_secs(60));
+        let job = start_why(&mut s, "test.why");
+        s.execute("activity.cancel", &json!({"id": job})).unwrap();
+        let ended = finish(&mut s, &job);
         assert_eq!(ended["ok"]["message"], "stopped by the user", "✕ is the user's stop: {ended}");
         assert!(quit_lines("test.why").is_empty(), "nothing about quitting in its log: {:?}", quit_lines("test.why"));
 
-        let started = s.execute("plugin.run", &json!({"plugin": "test.why", "command": "go"})).unwrap();
+        let job = start_why(&mut s, "test.why");
         assert_eq!(s.activity.cancel_all_for(StopReason::Shutdown), 1, "Quit Anyway asks the job to stop");
-        let ended = within("the job told of the quit", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        let ended = finish(&mut s, &job);
         assert_eq!(ended["ok"]["message"], "told of the quit", "Quit Anyway is a shutdown: {ended}");
         let lines = quit_lines("test.why");
         assert!(lines.iter().any(|l| l.contains("replied within its window")), "its log says how it ended: {lines:?}");
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.why").unwrap();
+        super::super::plugin_programs::forget_answered();
     }
 
     /// Switch Anyway (another catalog opening) is neither the user's stop nor a quit: the job reads `"switch"`, and its
@@ -1411,22 +1446,12 @@ mod tests {
     fn a_job_tells_a_catalog_switch_from_a_quit() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = turn();
-        install(&scripted_job(
-            "test.whyswitch",
-            &[],
-            0,
-            Some(r#"{"method":"job.stopReason","params":{}}"#),
-            &[
-                ("switch", r#"{"ok":{"message":"told of the switch"}}"#),
-                ("shutdown", r#"{"ok":{"message":"told of the quit"}}"#),
-                ("user", r#"{"ok":{"message":"stopped by the user"}}"#),
-                ("", r#"{"ok":{"continue":1}}"#),
-            ],
-        ));
+        install_why("test.whyswitch");
         let mut s = Session::with_demo();
-        let started = s.execute("plugin.run", &json!({"plugin": "test.whyswitch", "command": "go"})).unwrap();
+        s.activity.set_plugin_window(Duration::from_secs(60));
+        let job = start_why(&mut s, "test.whyswitch");
         assert_eq!(s.activity.cancel_all_for(StopReason::Switch), 1, "Switch Anyway asks the job to stop");
-        let ended = within("the job told of the switch", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        let ended = finish(&mut s, &job);
         assert_eq!(ended["ok"]["message"], "told of the switch", "Switch Anyway is a switch: {ended}");
         let g = manager();
         let lines: Vec<String> =
@@ -1436,6 +1461,7 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("quit:")), "nothing about quitting: {lines:?}");
         s.activity.switch_over();
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.whyswitch").unwrap();
+        super::super::plugin_programs::forget_answered();
     }
 
     #[test]

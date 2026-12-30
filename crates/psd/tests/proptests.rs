@@ -472,9 +472,9 @@ proptest! {
 
     /// Each well-known typed key over arbitrary data: every typed branch is reached and none panics.
     #[test]
-    fn tagged_known_keys_never_panic(ki in 0usize..13, data in proptest::collection::vec(any::<u8>(), 0..64)) {
-        const KEYS: [&[u8; 4]; 13] =
-            [b"luni", b"lsct", b"lsdk", b"lyid", b"lnsr", b"clbl", b"infx", b"knko", b"tsly", b"lmgm", b"vmgm", b"lspf", b"lclr"];
+    fn tagged_known_keys_never_panic(ki in 0usize..15, data in proptest::collection::vec(any::<u8>(), 0..64)) {
+        const KEYS: [&[u8; 4]; 15] =
+            [b"luni", b"lsct", b"lsdk", b"lyid", b"lnsr", b"clbl", b"infx", b"knko", b"tsly", b"lmgm", b"vmgm", b"lspf", b"lclr", b"iOpa", b"shmd"];
         let b = TaggedBlock::new(*KEYS[ki], data);
         let _ = b.parsed();
     }

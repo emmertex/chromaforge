@@ -9,7 +9,7 @@ import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-- **Window ▸ Show Secondary Display** (`Cmd/Ctrl+F11`) opens the Secondary Display, a window with its own render. Drag it to the other display. Where there are no native windows (web), it is a floating panel.
+- **Window ▸ Secondary Display ▸ Show Secondary Display** (`Cmd/Ctrl+F11`) opens the Secondary Display, a window with its own render. Drag it to the other display. Where there are no native windows (web), it is a floating panel.
 - **Window ▸ Secondary Display** (the submenu) picks what it shows; the bar at the top of the window switches too.
 
 | Mode | Shows | Classic keymap |
@@ -28,10 +28,11 @@ import { Aside } from '@astrojs/starlight/components';
 - **Compare and Locked** never show a deleted photo, and showing Compare here doesn't change the main window's own Compare pair.
 - **Filmstrip:** under the loupe, Compare and Survey, keeping the active photo in view; the **Filmstrip** button at the top right hides it.
 - **Click** a grid tile or a filmstrip thumbnail to select that photo.
+- **Right-click** a grid tile, a filmstrip thumbnail or a photo in Loupe, Compare or Survey for the photo menu, as in the main window. In the grid, the right-click leaves the selection as it is: the menu is for that photo alone when it isn't selected, and for the selection when it is. A choice that asks first opens its dialog in the main window. Slideshow has no menu.
 - **Reopens** where it was, at the size it was and showing what it showed, when the app or the library opens again: each library keeps its own, for each set of displays it has been used with, so it comes back after a monitor is unplugged and plugged in again ([Libraries](../../library/libraries/)). Reopened that way, it leaves the keyboard with the main window.
 
 <NeedsImage what="The Secondary Display on another display next to the main window" />
 
 <Aside type="note" title="Modern layout">
-  **☰ ▸ Window ▸ Show Secondary Display**.
+  **☰ ▸ Window ▸ Secondary Display ▸ Show Secondary Display**.
 </Aside>

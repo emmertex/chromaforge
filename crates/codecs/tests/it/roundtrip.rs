@@ -807,8 +807,10 @@ fn psd_composite() {
             assert_eq!(d.space.named, Some(NamedSpace::ProPhoto));
             let p = d.image.get(0, 0);
             assert!((p[0] - 1.0).abs() < 1e-5 && p[1].abs() < 1e-6 && p[2].abs() < 1e-6);
+            // stored 20; with alpha 64 the white matte comes off it (to black, as the document reader has it)
             let q = d.image.get(1, 1);
-            assert!((q[0] - Trc::Gamma(1.8).to_linear(20.0 / 255.0)).abs() < 1e-4);
+            let stored = if alpha { 0.0 } else { 20.0 };
+            assert!((q[0] - Trc::Gamma(1.8).to_linear(stored / 255.0)).abs() < 1e-4);
             if alpha {
                 assert!((d.alpha.as_ref().unwrap().get(2, 1) - 1.0).abs() < 1e-6);
             }
@@ -987,6 +989,27 @@ fn thumbnail_from_mpf_preview() {
     assert_eq!(t.source, ThumbnailSource::MpfPreview);
     assert_eq!((t.image.width, t.image.height), (256, 192));
     assert!(t.image.get(5, 5)[1] > 150);
+}
+
+/// A camera or editor writes the preview in the main image's colour space, usually without saying so again.
+#[test]
+fn an_untagged_preview_takes_the_main_images_colour_space() {
+    let green = |i: &Rgba8, icc: Option<&[u8]>| {
+        encode_jpeg(&EncodeImage::rgba8(i), 95, ChromaSubsampling::S444, &EncodeMeta { icc, ..Default::default() }).unwrap()
+    };
+    let adobe = lcc_codecs::icc::write_named(NamedSpace::AdobeRgb);
+    let main = green(&Rgba8::filled(1600, 1200, [120, 200, 90, 255]), Some(&adobe));
+    let preview = green(&Rgba8::filled(640, 480, [120, 200, 90, 255]), None);
+    let expected = decode(&main, DecodeOptions::fit(256, 256)).unwrap().to_srgb8().get(5, 5);
+    assert!(expected[0] < 100, "Adobe RGB reads differently from sRGB: {expected:?}");
+    let t = decode_thumbnail(&with_mpf_preview(&main, &preview), 256).unwrap();
+    assert_eq!(t.source, ThumbnailSource::MpfPreview);
+    let got = t.image.get(5, 5);
+    assert!((0..3).all(|k| got[k].abs_diff(expected[k]) <= 3), "{got:?} vs {expected:?}");
+    // a preview that carries its own profile keeps it
+    let tagged = green(&Rgba8::filled(640, 480, [120, 200, 90, 255]), Some(&lcc_codecs::icc::write_named(NamedSpace::Srgb)));
+    let got = decode_thumbnail(&with_mpf_preview(&main, &tagged), 256).unwrap().image.get(5, 5);
+    assert!(got[0].abs_diff(120) <= 3, "{got:?}");
 }
 
 #[test]

@@ -12,7 +12,7 @@ const EVIL: &str = "<script>alert(1)</script>";
 
 fn photos(fields: &[(&str, &str)], n: usize, aspect: f32) -> Vec<GalleryPhoto> {
     let f: BTreeMap<String, String> = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    (0..n).map(|_| GalleryPhoto { fields: f.clone(), aspect }).collect()
+    (0..n).map(|_| GalleryPhoto { fields: f.clone(), aspect, filled: None }).collect()
 }
 
 #[test]

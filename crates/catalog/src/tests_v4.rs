@@ -76,8 +76,18 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
     ops.push(Op::SetSha1 { id: ids[0], sha1: Some("A9993E364706816ABA3E25717850C26C9CD0D89D".into()) });
     ops.push(Op::SetXmpStamp {
         id: ids[0],
-        stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9 }), disagrees: false }),
+        stamp: Some(XmpStamp {
+            fingerprint: 7,
+            file: Some(SidecarStat { mtime: 5, size: 9, nanos: 0 }),
+            disagrees: false,
+            rule: 0,
+            stated: 0,
+            stated_in: 0,
+        }),
     });
+    // format version 34 (the embedded-metadata sync baseline, what a file was before a write): kept with the photo
+    ops.push(Op::SetEmbeddedStamp { id: ids[0], stamp: Some(EmbeddedStamp { catalog: vec![1, 2], file: vec![1, 2], ..Default::default() }) });
+    ops.push(Op::SetRewritten { id: ids[0], rewritten: Some(Box::new(crate::Rewritten { from: "before".into(), to: "after".into() })) });
     ops.push(Catalog::link_remote_op(link(ids[1], "asset-1")));
     ops.push(Op::SetPreview {
         id: ids[1],
@@ -92,7 +102,7 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(c, &ops).unwrap();
 }
 
 fn link(id: PhotoId, remote: &str) -> RemoteIdentity {
@@ -153,12 +163,12 @@ fn checkpoints_write_only_what_changed() {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.snapshot(&c).unwrap();
     assert_eq!(j.db().unwrap().last_checkpoint().photos_written, 2);
     let del = c.delete_photos_permanently_ops(&[ids[1], ids[2]]);
     c.apply(del.clone()).unwrap();
-    j.append(&[del]).unwrap();
+    j.append(&c, &[del]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     let (_, c2, _) = open(s.path());
@@ -178,7 +188,7 @@ fn lazy_reads_and_indexes_follow_the_catalog() {
     meta.keywords = vec!["Owls".into()];
     let op = Op::SetMeta { id: ids[0], meta: Box::new(meta) };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     let db = j.db().unwrap();
     assert_eq!(db.photo_count().unwrap(), 30);
@@ -554,11 +564,11 @@ fn a_store_changed_by_another_writer_is_rewritten_whole() {
     // a removes a photo and checkpoints; b, still on the old baseline, rates another
     let del = ca.delete_photos_permanently_ops(&[ids[2]]);
     ca.apply(del.clone()).unwrap();
-    a.append(&[del]).unwrap();
+    a.append(&ca, &[del]).unwrap();
     a.snapshot(&ca).unwrap();
     let op = Op::SetRating { id: ids[5], rating: 1 };
     cb.apply(op.clone()).unwrap();
-    b.append(&[op]).unwrap();
+    b.append(&cb, &[op]).unwrap();
     b.snapshot(&cb).unwrap();
     drop((a, b));
     // the store is b's catalog, whole (not b's change patched over a's)
@@ -737,7 +747,7 @@ fn backup_integrity_optimise() {
     let ids: Vec<PhotoId> = c.photos().filter(|p| p.edited.is_some()).map(|p| p.id).collect();
     let del = c.delete_photos_permanently_ops(&ids);
     c.apply(del.clone()).unwrap();
-    j.append(&[del]).unwrap();
+    j.append(&c, &[del]).unwrap();
     let o = j.optimize(&c).unwrap();
     assert!(o.bytes_after > 0);
     assert!(j.check_integrity(&c).unwrap().ok());
@@ -869,7 +879,7 @@ fn export_and_import_catalogs() {
             format: None,
         };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
     }
     let pick = vec![ids[0], ids[1], ids[3], ids[4], ids[5]];
     let rep =
@@ -899,7 +909,7 @@ fn export_and_import_catalogs() {
         for op in &ops {
             tc.apply(op.clone()).unwrap();
         }
-        tj.append(&ops).unwrap();
+        tj.append(&tc, &ops).unwrap();
     }
     // the source isn't modified by reading it
     let before = std::fs::read(Path::new(&rep.entry).parent().unwrap().join(LOG)).unwrap();
@@ -1015,7 +1025,7 @@ fn an_older_store_is_marked_with_this_format_before_the_log_grows() {
     assert_eq!(r.upgraded_from, Some(11), "the open reports the upgrade");
     let op = newer_field_op(&c);
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     drop(j); // quit before the next checkpoint
     let log = String::from_utf8(std::fs::read(s.path().join(LOG)).unwrap()).unwrap();
     assert!(log.contains("preview_checked"), "the log holds a format-12 field");
@@ -1054,7 +1064,7 @@ fn a_deletion_after_an_upgrade_on_open_is_saved() {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     let report = j.check_integrity(&c).unwrap(); // checkpoints into the store, then resets the log
     assert!(report.ok(), "{report:?}");
     let n = c.len();
@@ -1077,7 +1087,7 @@ fn a_deletion_replayed_by_an_upgrade_on_open_is_saved() {
         let photo = c.photos().last().unwrap().id;
         let del = c.delete_photos_permanently_ops(&[photo]);
         c.apply(del.clone()).unwrap();
-        j.append(&[del]).unwrap(); // in the log only: quit before the next checkpoint
+        j.append(&c, &[del]).unwrap(); // in the log only: quit before the next checkpoint
         photo
     };
     mark_older(s.path(), Some("11"));
@@ -1143,7 +1153,7 @@ fn an_older_store_that_cant_be_marked_is_refused_untouched() {
         let (mut j, mut c, _) = open(s.path());
         let op = Op::SetRating { id: c.photos().next().unwrap().id, rating: 4 };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
     }
     let set = |v: &str| {
         let db = redb::Database::open(s.path().join(DB_FILE)).unwrap();
@@ -1213,7 +1223,7 @@ fn exit_backup_skips_a_catalog_unchanged_since_the_last() {
     album.photos = Vec::new();
     let op = Op::AddAlbum { album };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     assert!(j.backup_if_due(&c).unwrap().is_some(), "an op since");
     assert!(j.backup_if_due(&c).unwrap().is_none());
     // the library's presets and habits since

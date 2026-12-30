@@ -127,7 +127,7 @@ proptest! {
         for (kind, a, b, ctl) in actions {
             let op = op_for(&mut live, kind, a, b);
             if live.apply(op.clone()).is_ok() {
-                j.append(&[op]).unwrap();
+                j.append(&live, &[op]).unwrap();
             }
             match ctl {
                 0 => j.snapshot(&live).unwrap(),
@@ -153,13 +153,13 @@ fn sample_catalog_with_log() -> (MemStore, Catalog, Catalog) {
     for k in 0..6u8 {
         let op = op_for(&mut c, k, k, k * 3);
         if c.apply(op.clone()).is_ok() {
-            j.append(&[op]).unwrap();
+            j.append(&c, &[op]).unwrap();
         }
     }
     let before_last = c.clone();
     let op = Op::SetRating { id: c.photos().next().unwrap().id, rating: 5 };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     (m, before_last, c)
 }
 
@@ -185,7 +185,7 @@ fn torn_last_record_is_tolerated() {
         let id = c.photos().next().unwrap().id;
         let op = Op::SetFlag { id, flag: Flag::Reject };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
         let (_, c2, r2) = open(&t);
         assert_eq!(c2.to_snapshot(), c.to_snapshot(), "cut at {cut}");
         assert_eq!(r2.torn_bytes, 0);
@@ -604,7 +604,7 @@ fn fs_store_roundtrip() {
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "t")) };
     c.apply(add.clone()).unwrap();
     c.apply(Op::SetRating { id, rating: 4 }).unwrap();
-    j.append(&[add, Op::SetRating { id, rating: 4 }]).unwrap();
+    j.append(&c, &[add, Op::SetRating { id, rating: 4 }]).unwrap();
     drop(j);
     let (mut j, c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((r.replayed, r.created), (2, false));
@@ -635,7 +635,7 @@ fn a_volume_without_a_full_flush_still_gets_its_files() {
         let id = c.alloc_photo_id();
         let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "t")) };
         c.apply(add.clone()).unwrap();
-        j.append(&[add]).unwrap();
+        j.append(&c, &[add]).unwrap();
         j.snapshot(&c).unwrap();
         let mut s = FsStore::open(&dir).unwrap();
         s.write_atomic("prefs.json", b"{}").unwrap();
@@ -669,7 +669,7 @@ fn the_log_thread_flushes_with_the_fsync_fallback_without_a_full_flush() {
         let id = c.alloc_photo_id();
         let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "t")) };
         c.apply(add.clone()).unwrap();
-        j.append(&[add]).unwrap();
+        j.append(&c, &[add]).unwrap();
         // (the log thread writes and flushes what it was handed before it stops)
         drop(j);
     }
@@ -775,7 +775,7 @@ fn an_op_that_wont_read_back_is_never_logged() {
     nan.light.exposure = f64::NAN;
     let id = c.photos().next().unwrap().id;
     let op = Op::SetDevelop { id, settings: Arc::new(nan), label: "Exposure".into(), edited: None };
-    let e = j.append(&[op]).unwrap_err();
+    let e = j.append(&c, &[op]).unwrap_err();
     assert!(e.to_string().contains("can't be saved"), "{e}");
     assert_eq!(m.get(LOG).unwrap(), log, "nothing was appended");
     let (_, c2, r) = open(&m);

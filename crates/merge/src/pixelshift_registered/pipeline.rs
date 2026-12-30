@@ -16,10 +16,15 @@ use crate::pixelshift::{Merged, Pattern};
 use crate::{MergeError, Result};
 use lcc_raw::RawImage;
 use rayon::prelude::*;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Frames decoded at the same time (each is about 91 MB of samples once decoded, plus its file).
 const DECODE_AT_ONCE: usize = 4;
+
+/// The fraction of the progress range at which the frames are read, and at which their positions are measured (the
+/// reconstruction, or the plain merge, takes the rest): what a caller's stage text goes by.
+pub const READ_END: f32 = 0.15;
+pub const MEASURE_END: f32 = 0.40;
 
 /// Noise of the Z 8 samples: the variance of a sample is `a` times its level above black plus `b`.
 pub const NOISE: (f64, f64) = (0.315_782_850_128_106_53, 0.0);
@@ -78,7 +83,7 @@ pub fn merge_series_registered(
     let mut mosaics: Option<Mosaics> = None;
     let indices: Vec<usize> = frames.clone().collect();
     for (c, chunk) in indices.chunks(DECODE_AT_ONCE).enumerate() {
-        if !progress(0.15 * (c * DECODE_AT_ONCE) as f32 / n as f32) {
+        if !progress(READ_END * (c * DECODE_AT_ONCE) as f32 / n as f32) {
             return Err(MergeError::Cancelled);
         }
         // a few frames at a time: decoding is single-threaded per frame; each decoded frame is moved into the mosaics
@@ -94,7 +99,7 @@ pub fn merge_series_registered(
     }
     let mosaics = mosaics.ok_or(MergeError::TooFew(0, 1))?;
     st.decode = t.elapsed().as_secs_f64();
-    if !progress(0.15) {
+    if !progress(READ_END) {
         return Err(MergeError::Cancelled);
     }
     let t = Instant::now();
@@ -105,20 +110,20 @@ pub fn merge_series_registered(
     let analysis = |f: f32| {
         let f = f.clamp(0.0, 1.0);
         let prev = f32::from_bits(top.fetch_max(f.to_bits(), std::sync::atomic::Ordering::Relaxed));
-        progress(0.15 + 0.25 * f.max(prev))
+        progress(READ_END + (MEASURE_END - READ_END) * f.max(prev))
     };
     let reg = register_progress(&mut series, &mosaics, &opts.register, Some(&analysis));
     drop(series);
     st.analysis = reg.timings;
-    if !progress(0.4) {
+    if !progress(MEASURE_END) {
         return Err(MergeError::Cancelled);
     }
     match reg.outcome {
         Outcome::Cancelled => Err(MergeError::Cancelled),
         Outcome::Registered(r) => {
             let t = Instant::now();
-            let prm = Params::v4(mosaics.black(), opts.noise.0);
-            let p = |f: f32| progress(0.4 + 0.55 * f);
+            let prm = Params { noise_b: opts.noise.1, ..Params::v4(mosaics.black(), opts.noise.0) };
+            let p = |f: f32| progress(MEASURE_END + 0.55 * f);
             let merged = reconstruct(&mosaics, Some(&r.gains), &r.fit.models, mosaics.crop(), &prm, &p)?;
             st.reconstruction = t.elapsed().as_secs_f64();
             let report = Report {
@@ -136,7 +141,7 @@ pub fn merge_series_registered(
         Outcome::Fallback { reason, plain_gains } => {
             drop(mosaics);
             let t = Instant::now();
-            let p = |f: f32| progress(0.4 + 0.6 * f);
+            let p = |f: f32| progress(MEASURE_END + (1.0 - MEASURE_END) * f);
             let mut plain_load = |i: usize| load(i);
             let merged = super::fallback::merge_plain(pattern, frames, &mut plain_load, &p, plain_gains.as_ref())?;
             st.plain = t.elapsed().as_secs_f64();

@@ -21,8 +21,13 @@ pub const STORE_VERSION: u32 = 1;
 /// Maximum model tag length in bytes.
 pub const MAX_TAG_BYTES: usize = 256;
 
-/// Maximum embedding dimension accepted from disk.
-pub const MAX_EMBED_DIM: u32 = 4096;
+/// Maximum embedding dimension accepted from disk: the manifest's limit (the one definition, so a model the manifest
+/// allows is never refused by the store), in the store's header width.
+pub const MAX_EMBED_DIM: u32 = {
+    // Evaluated at compile time: raising the manifest limit past the header width fails the build, not a load.
+    assert!(crate::manifest::MAX_EMBED_DIM <= u32::MAX as usize);
+    crate::manifest::MAX_EMBED_DIM as u32
+};
 
 /// What a loaded record costs beyond its numbers: the id and fingerprint, the vector's header, its share of the tree
 /// and the allocator's rounding. An estimate on the high side.
@@ -465,7 +470,7 @@ impl Store {
             let mut out = BufWriter::new(std::fs::File::create(&tmp_path).map_err(tmp_error)?);
             self.write_to(&mut out).map_err(tmp_error)?;
             let f = out.into_inner().map_err(|e| tmp_error(e.into_error()))?;
-            f.sync_all().map_err(tmp_error)?;
+            lcc_sysmem::sync_file(&f, false).map_err(tmp_error)?;
         }
         std::fs::rename(&tmp_path, path).map_err(|e| StoreError::Io { path: path.display().to_string(), message: e.to_string() })?;
         self.dirty = false;
@@ -506,6 +511,21 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_dimension_limit_is_the_manifests() {
+        let limit = u32::try_from(crate::manifest::MAX_EMBED_DIM).unwrap();
+        assert_eq!(MAX_EMBED_DIM, limit);
+        // The largest embedding the manifest allows is accepted, one more is refused, in memory and from disk.
+        let at = Store::new("t", limit).unwrap();
+        assert_eq!(Store::decode(&at.encode(), Some("t"), Some(limit)).unwrap().dim(), limit);
+        assert_eq!(Store::new("t", limit + 1).err(), Some(StoreError::InvalidDim(limit + 1)));
+        let mut bytes = at.encode();
+        // An empty store ends with the dimension and the record count (4 bytes each).
+        let dim_at = bytes.len() - 8;
+        bytes[dim_at..dim_at + 4].copy_from_slice(&(limit + 1).to_le_bytes());
+        assert_eq!(Store::decode(&bytes, Some("t"), None).err(), Some(StoreError::InvalidDim(limit + 1)));
+    }
 
     #[test]
     fn roundtrips_searches_and_survives_torn_tail() {
@@ -580,6 +600,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ml-embeddings-m.bin");
         (dir, path)
+    }
+
+    /// A library on an SMB share (issue #1407) refuses the full flush: the index is still saved.
+    #[test]
+    fn the_store_is_saved_where_the_full_flush_is_refused() {
+        let (_dir, path) = temp_store("ml-store-smb");
+        let mut store = Store::new("clip@1234", 3).unwrap();
+        store.insert(1, 1, vec![1.0, 0.0, 0.0]).unwrap();
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        store.save_atomic(&path).unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert_eq!(Store::load(&path, "clip@1234", 3, None).unwrap().len(), 1);
     }
 
     #[test]

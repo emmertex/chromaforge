@@ -46,6 +46,22 @@ fn session() -> Session {
     s
 }
 
+/// An embedder that fails with [`JobError::Device`] while it runs on the graphics card and is `inner` on the CPU: the
+/// queue's GPU-then-CPU re-run (`crate::ml`'s jobs must be able to run twice).
+pub(crate) struct FailsOnGpu(pub Arc<dyn lcc_ml::Encoder>);
+
+impl lcc_ml::Encoder for FailsOnGpu {
+    fn manifest(&self) -> &lcc_ml::ModelManifest {
+        self.0.manifest()
+    }
+    fn encode_images(&self, batch: &[lcc_ml::RgbImage], ctx: &Ctx) -> Result<Vec<Vec<f32>>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_images(batch, ctx) }
+    }
+    fn encode_text(&self, text: &str, ctx: &Ctx) -> Result<Vec<f32>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_text(text, ctx) }
+    }
+}
+
 /// A job that runs until `open` is set or it is cancelled.
 fn held(key: &str, open: Arc<AtomicBool>, started: Arc<AtomicBool>) -> Job<Output> {
     Job::new(key, move |ctx: &Ctx| -> Result<Output, JobError> {
@@ -1124,8 +1140,10 @@ fn the_chosen_onnx_runtime_library_is_saved_and_the_restart_is_reported() {
     // the restart flag is a flag in the status too, so the UI can read it as one
     assert!(status["onnxRuntime"]["restartRequired"].is_boolean(), "{status}");
 
-    // automatic discovery again
+    // automatic discovery again, without asking a graphics driver (the app does this while drawing its first frame)
+    let asks = lcc_gpu::steps::driver_asks_on_this_thread();
     let r = s.execute("ml.onnxRuntime.configure", &json!({"path": ""})).unwrap();
+    assert_eq!(lcc_gpu::steps::driver_asks_on_this_thread(), asks, "only `probe` asks the drivers");
     assert_eq!(r["libraryOrFolder"], Value::Null, "{r}");
     let status = s.execute("ml.status", &json!({})).unwrap();
     assert!(status["onnxRuntime"]["configuredLibrary"].is_null(), "{status}");

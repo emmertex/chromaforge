@@ -50,8 +50,19 @@ pub struct PhotoFacts {
     pub file_size: u64,
     #[serde(default)]
     pub content_hash: Option<String>,
+    /// What the file was before the app wrote metadata into it ([`Photo::rewritten`]).
+    #[serde(default)]
+    pub rewritten: Option<crate::Rewritten>,
     #[serde(default)]
     pub meta: FactsMeta,
+    /// Browsed, not in the library; and its capture time, else its file's date: what tells a browsed photo without a
+    /// hash from another file at its path (the engine's cache key).
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub captured: Option<String>,
+    #[serde(default)]
+    pub captured_fallback: Option<String>,
 }
 
 /// The regions of a photo's metadata.
@@ -86,6 +97,10 @@ const T_STACKS: &str = "stacks";
 const T_PREVIEWS: &str = "previews";
 const T_VIGNETTING: &str = "vignetting_maps";
 const T_REMOTE: &str = "remote_identity";
+const T_IMPORT_HEADER: &str = "import_header";
+const T_IMPORT_CHUNK: &str = "import_chunk";
+const T_IMPORT_BEFORE: &str = "import_before";
+const T_IMPORT_EXCEPTIONS: &str = "import_exceptions";
 const PHOTOS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_PHOTOS);
 const SETTINGS: TableDefinition<u128, &[u8]> = TableDefinition::new(T_SETTINGS);
 const COLLECTIONS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_COLLECTIONS);
@@ -94,6 +109,13 @@ const PREVIEWS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_PREVIEWS);
 /// Flat-field maps by id (format 18; absent from older stores until their first checkpoint).
 const VIGNETTING_CALIBRATION: TableDefinition<&str, &[u8]> = TableDefinition::new(T_VIGNETTING);
 const REMOTE: TableDefinition<(u64, &str, &str), &[u8]> = TableDefinition::new(T_REMOTE);
+/// The streamed imports' journal (format 33; absent from older stores until their first checkpoint): the header by
+/// import, the rest by import and chunk number. Always written sealed.
+const IMPORT_HEADER: TableDefinition<u128, &[u8]> = TableDefinition::new(T_IMPORT_HEADER);
+type ByChunk = TableDefinition<'static, (u128, u64), &'static [u8]>;
+const IMPORT_CHUNK: ByChunk = TableDefinition::new(T_IMPORT_CHUNK);
+const IMPORT_BEFORE: ByChunk = TableDefinition::new(T_IMPORT_BEFORE);
+const IMPORT_EXCEPTIONS: ByChunk = TableDefinition::new(T_IMPORT_EXCEPTIONS);
 const T_REMOTE_BY_REMOTE: &str = "remote_identity_by_remote";
 const REMOTE_BY_REMOTE: TableDefinition<(&str, &str, &str), u64> = TableDefinition::new(T_REMOTE_BY_REMOTE);
 const T_FOLDERS: &str = "folders";
@@ -110,9 +132,15 @@ const STR_INDEXES: [MultimapTableDefinition<&str, u64>; 4] = [FOLDERS, KEYWORDS,
 /// `every_table_of_the_store_is_sealed_and_rewritten` holds the three lists to the tables a store really has.
 #[cfg(test)]
 const RECORD_TABLES: [&str; 7] = [T_PHOTOS, T_SETTINGS, T_COLLECTIONS, T_STACKS, T_PREVIEWS, T_VIGNETTING, T_REMOTE];
+/// The import journal's tables: records too, but written sealed from the start (format 33 > 28), so no upgrade seals them.
+#[cfg(test)]
+const IMPORT_TABLES: [&str; 4] = [T_IMPORT_HEADER, T_IMPORT_CHUNK, T_IMPORT_BEFORE, T_IMPORT_EXCEPTIONS];
 /// The tables of keys to photo ids: [`REMOTE_BY_REMOTE`] and [`STR_INDEXES`] (rebuilt from the records, never sealed).
 #[cfg(test)]
 const INDEX_TABLES: [&str; 5] = [T_REMOTE_BY_REMOTE, T_FOLDERS, T_KEYWORDS, T_IDX_CAMERA, T_IDX_DAY];
+
+mod imports_store;
+use imports_store::ImportKey;
 
 /// A failed call into redb as the catalog's error. Damage is told by redb's own typed error, never by its message:
 /// [`redb::Error::Corrupted`] (a page that fails its checks, through every wrapping error type), and the
@@ -123,6 +151,8 @@ pub(crate) fn dberr<E: Into<redb::Error> + std::fmt::Display>(e: E) -> CatalogEr
     let msg = format!("{DB_FILE}: {e}");
     let damaged = match e.into() {
         redb::Error::Corrupted(_) => true,
+        // (told by the kind, never by the text)
+        redb::Error::Io(io) if crate::is_drive_full(io.kind()) => return CatalogError::StorageFull(msg),
         redb::Error::Io(io) => io.kind() == std::io::ErrorKind::InvalidData,
         _ => false,
     };
@@ -200,6 +230,7 @@ struct Stored<'a> {
     previews: &'a BTreeMap<PhotoId, PreviewEntry>,
     remote: &'a RemoteTable,
     vignetting_maps: &'a BTreeMap<lcc_develop::VignettingMapId, Arc<crate::VignettingMapRecord>>,
+    imports: &'a BTreeMap<crate::ImportId, Arc<crate::ImportRecord>>,
     head: Head,
 }
 
@@ -212,6 +243,7 @@ impl<'a> Stored<'a> {
             previews,
             remote,
             vignetting_maps,
+            imports,
             // (in the head: see `Head::of`)
             next_photo: _,
             next_album: _,
@@ -230,8 +262,11 @@ impl<'a> Stored<'a> {
             smart_previews: _,
             publish_services: _,
             missing_files: _,
+            suspect: _,
+            damaged_imports: _,
+
         } = c;
-        Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: Head::of(c) }
+        Stored { photos, albums, stacks, previews, remote, vignetting_maps, imports, head: Head::of(c) }
     }
 }
 
@@ -239,7 +274,7 @@ impl<'a> Stored<'a> {
 /// same record, and the collections, stacks, previews, remote links, flat-field maps and the head record are equal.
 /// The one comparison behind both [`CatalogDb::matches_baseline`] and the close proof ([`CatalogDb::log_carries_every_change`]).
 fn same_stored(a: &Stored<'_>, b: &Stored<'_>) -> bool {
-    let Stored { photos, albums, stacks, previews, remote, vignetting_maps, head } = a;
+    let Stored { photos, albums, stacks, previews, remote, vignetting_maps, imports, head } = a;
     photos.len() == b.photos.len()
         && photos.iter().all(|(id, p)| b.photos.get(id).is_some_and(|q| photo_same(p, q)))
         && *albums == b.albums
@@ -248,6 +283,8 @@ fn same_stored(a: &Stored<'_>, b: &Stored<'_>) -> bool {
         && *remote == b.remote
         && vignetting_maps.len() == b.vignetting_maps.len()
         && vignetting_maps.iter().all(|(id, r)| b.vignetting_maps.get(id).is_some_and(|q| Arc::ptr_eq(q, r) || **q == **r))
+        && imports.len() == b.imports.len()
+        && imports.iter().all(|(id, r)| b.imports.get(id).is_some_and(|q| Arc::ptr_eq(q, r) || **q == **r))
         && *head == b.head
 }
 
@@ -322,13 +359,14 @@ struct Baseline {
     /// The vignetting maps written (the table only grows; a record changes when it is withdrawn or put in use again,
     /// which [`Arc::ptr_eq`] tells: an op replaces the record it changes).
     vignetting_maps: BTreeMap<lcc_develop::VignettingMapId, Arc<crate::VignettingMapRecord>>,
+    imports: BTreeMap<crate::ImportId, Arc<crate::ImportRecord>>,
     head: Head,
 }
 
 impl Baseline {
     /// What `cat` holds as far as the store keeps it.
     fn of(cat: &Catalog) -> Baseline {
-        let Stored { photos, albums, stacks, previews, remote, vignetting_maps, head } = Stored::of(cat);
+        let Stored { photos, albums, stacks, previews, remote, vignetting_maps, imports, head } = Stored::of(cat);
         Baseline {
             photos: photos.clone(),
             albums: albums.clone(),
@@ -336,18 +374,19 @@ impl Baseline {
             previews: previews.clone(),
             remote: remote.clone(),
             vignetting_maps: vignetting_maps.clone(),
+            imports: imports.clone(),
             head,
         }
     }
 
     fn view(&self) -> Stored<'_> {
-        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, head } = self;
-        Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: head.clone() }
+        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, imports, head } = self;
+        Stored { photos, albums, stacks, previews, remote, vignetting_maps, imports, head: head.clone() }
     }
 
     /// A catalog holding what this baseline holds (nothing else): the start of the close proof's replay.
     fn to_catalog(&self) -> Catalog {
-        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, head } = self;
+        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, imports, head } = self;
         let mut c = Catalog::new();
         c.photos = photos.clone();
         c.albums = albums.clone();
@@ -355,6 +394,7 @@ impl Baseline {
         c.previews = previews.clone();
         c.remote = remote.clone();
         c.vignetting_maps = vignetting_maps.clone();
+        c.imports = imports.clone();
         head.clone().apply_to(&mut c);
         c
     }
@@ -382,6 +422,10 @@ pub struct CatalogDb {
     misfiled: usize,
     /// Of those, the records that failed their checksum ([`crate::sealed`]).
     damaged: usize,
+    /// The import journal's values the last load could not read, by table, import and chunk number, each with whether it
+    /// failed its checksum (so is counted in `damaged` too). The checkpoint of an import's end lowers `unreadable` (and
+    /// `damaged`) by the ones it deletes.
+    import_bad: BTreeMap<ImportKey, bool>,
     /// Whether the last load moved an id counter past the keys in the store.
     counters_lifted: bool,
     /// Whether the head record on disk is still behind the counters in memory (the load lifted them and no checkpoint has
@@ -400,6 +444,8 @@ pub struct CheckpointStats {
     pub photos_written: usize,
     pub photos_removed: usize,
     pub settings_written: usize,
+    /// Values of the import journal's tables written (a header, a chunk's rows, its before-images or exceptions).
+    pub import_values_written: usize,
     pub encode_ms: f64,
     pub commit_ms: f64,
     /// Size of the store file afterwards.
@@ -1031,6 +1077,7 @@ impl CatalogDb {
             unreadable: 0,
             misfiled: 0,
             damaged: 0,
+            import_bad: BTreeMap::new(),
             counters_lifted: false,
             head_behind: false,
             stored_seq: 0,
@@ -1499,6 +1546,9 @@ impl CatalogDb {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             Err(e) => return Err(dberr(e)),
         }
+        let mut unread = imports_store::Unread::default();
+        imports_store::load(&r, &mut cat, strict, &mut bad, &mut damaged, &mut unread)?;
+        self.import_bad = unread.values;
         let rt = r.open_table(REMOTE).map_err(dberr)?;
         let mut links = Vec::new();
         for e in rt.iter().map_err(dberr)? {
@@ -1676,6 +1726,8 @@ impl CatalogDb {
         let (records, new_settings) = self.encode(&changed)?;
         stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = web_time::Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.encoded").map_err(dberr)?;
 
         let db = self.handle()?;
         let txn = db.begin_write().map_err(dberr)?;
@@ -1686,6 +1738,10 @@ impl CatalogDb {
             }
             txn.delete_table(SETTINGS).map_err(dberr)?;
             txn.delete_table(VIGNETTING_CALIBRATION).map_err(dberr)?;
+            txn.delete_table(IMPORT_HEADER).map_err(dberr)?;
+            for t in [IMPORT_CHUNK, IMPORT_BEFORE, IMPORT_EXCEPTIONS] {
+                txn.delete_table(t).map_err(dberr)?;
+            }
             txn.delete_table(REMOTE).map_err(dberr)?;
             txn.delete_table(REMOTE_BY_REMOTE).map_err(dberr)?;
             for t in STR_INDEXES {
@@ -1698,6 +1754,7 @@ impl CatalogDb {
             seal_unsealed(&txn)?;
         }
         let generation = current.wrapping_add(1);
+        let cleared: Vec<ImportKey>;
         {
             let mut meta = txn.open_table(META).map_err(dberr)?;
             meta.insert("format", FORMAT.as_bytes()).map_err(dberr)?;
@@ -1761,6 +1818,9 @@ impl CatalogDb {
             }
             stats.photos_written = records.len();
             stats.photos_removed = removed.len();
+            // (the transaction holds the photos and not yet the import's rows: dropped, it holds neither)
+            #[cfg(any(test, feature = "test-support"))]
+            crate::fault::io("checkpoint.half").map_err(dberr)?;
 
             sync_map(&mut txn.open_table(COLLECTIONS).map_err(dberr)?, T_COLLECTIONS, &self.base.albums, &cat.albums, |k| k.0, full)?;
             sync_map(&mut txn.open_table(STACKS).map_err(dberr)?, T_STACKS, &self.base.stacks, &cat.stacks, |k| k.0, full)?;
@@ -1774,6 +1834,9 @@ impl CatalogDb {
                 }
             }
             drop(ff);
+            let written = imports_store::write(&txn, &self.base.imports, cat, full)?;
+            stats.import_values_written = written.values;
+            cleared = written.cleared;
 
             let mut rt = txn.open_table(REMOTE).map_err(dberr)?;
             let mut rr = txn.open_table(REMOTE_BY_REMOTE).map_err(dberr)?;
@@ -1795,8 +1858,19 @@ impl CatalogDb {
                 }
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.before-commit").map_err(dberr)?;
         txn.commit().map_err(dberr)?;
         drop(db);
+        // the values of an import's end that were deleted were unreadable ones too: the store no longer holds them
+        for key in cleared {
+            if let Some(checksum_failed) = self.import_bad.remove(&key) {
+                self.unreadable = self.unreadable.saturating_sub(1);
+                if checksum_failed {
+                    self.damaged = self.damaged.saturating_sub(1);
+                }
+            }
+        }
         self.generation = generation;
         self.version = crate::journal::VERSION;
         self.stored_seq = seq;
@@ -1819,8 +1893,12 @@ impl CatalogDb {
         self.base.previews.clone_from(&cat.previews);
         self.base.remote.clone_from(&cat.remote);
         self.base.vignetting_maps.clone_from(&cat.vignetting_maps);
+        self.base.imports.clone_from(&cat.imports);
         self.base.head = Head::of(cat);
         self.last = stats;
+        // (the store holds it, and this struct knows it: whatever the call returns now, it landed)
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.landed").map_err(dberr)?;
         Ok(stats)
     }
 
@@ -2002,6 +2080,34 @@ fn meta_number<T: std::str::FromStr + Default>(t: &impl ReadableTable<&'static s
         .ok_or_else(|| corrupt(format!("`{key}` of its meta table doesn't read as a number (restore it from a backup)")))
 }
 
+/// How the private copies of [`damage_behind`] are named: `<prefix><unix seconds>-<process>-<number>.redb`.
+pub(crate) const CHECK_COPY_PREFIX: &str = "catalog-check-";
+/// What a check copy leaves free on the temporary folder's drive.
+pub(crate) const CHECK_COPY_LEAVES_FREE: u64 = 1 << 30;
+/// How old a check copy is before it is taken for one a killed process left behind.
+const CHECK_COPY_STALE_SECS: i64 = 24 * 60 * 60;
+
+/// Remove the check copies in `tmp` that a process which was killed during a check left behind. The age is read from the
+/// name: a copy can carry the times of the store it is of.
+fn sweep_check_copies(tmp: &Path, now: i64) {
+    let Ok(entries) = std::fs::read_dir(tmp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let made = name.to_str().and_then(|n| n.strip_prefix(CHECK_COPY_PREFIX)?.strip_suffix(".redb")).and_then(|n| {
+            let mut parts = n.split('-');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(made), Some(_), Some(_), None) => made.parse::<i64>().ok(),
+                _ => None,
+            }
+        });
+        if made.is_some_and(|made| now.saturating_sub(made) > CHECK_COPY_STALE_SECS)
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            log::warn!("catalog: can't remove the old check copy {}: {e}", entry.path().display());
+        }
+    }
+}
+
 /// What a store that claims to be another app's, or a newer format, really is. redb checks page checksums only on a
 /// writable handle, which rewrites the file (even a healthy one), and opening must leave the store as it is: so the check
 /// runs on a private copy in `tmp`, removed again. A copy that fails its checksums makes the store damaged (restore it
@@ -2026,10 +2132,19 @@ fn copy_fails_checksums(path: &Path, tmp: &Path, max_bytes: u64) -> Option<bool>
         }
     }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if std::fs::metadata(path).ok()?.len() > max_bytes {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > max_bytes {
         return None;
     }
-    let copy = Copy(tmp.join(format!("catalog-check-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+    let now = chrono::Utc::now().timestamp();
+    sweep_check_copies(tmp, now);
+    // the copy must not fill the drive the temporary folder is on (a drive that can't say is tried)
+    if crate::upgrade_backup::free_space(tmp).is_some_and(|free| free < len.saturating_add(CHECK_COPY_LEAVES_FREE)) {
+        log::warn!("catalog: not enough room in {} to check {} for damage", tmp.display(), path.display());
+        return None;
+    }
+    let copy =
+        Copy(tmp.join(format!("{CHECK_COPY_PREFIX}{now}-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
     std::fs::copy(path, &copy.0).ok()?;
     let checked = guarded("integrity check of a copy", || {
         let mut db = open_database(&copy.0, false)?;
@@ -2274,9 +2389,35 @@ mod tests_store {
         fill(&mut j, &mut c, 12);
         let op = vignetting_op();
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
-        j.snapshot(&c).unwrap();
+        j.append(&c, &[op]).unwrap();
+        // (a chunk with a row in each of the import journal's tables)
+        c.apply(import_op(7)).unwrap();
+        j.snapshot_with_unlogged(&c, 1).unwrap();
         (s, c)
+    }
+
+    fn import_op(id: u128) -> Op {
+        Op::ImportChunk { chunk: Box::new(import_chunk(id)) }
+    }
+
+    fn import_chunk(id: u128) -> crate::imports::ImportChunk {
+        use crate::imports::*;
+        let row = PhotoRow { identity: "/p/1".into(), source_id: 1, photo: Some(PhotoId(1)), added: true, skipped: false, fp: Some(u64::MAX) };
+        let line = ExceptionLine { kind: ExceptionKind::ApplyRejected, source_id: 2, name: "b".into(), reason: "no".into() };
+        ImportChunk {
+            import: ImportId(id),
+            begin: Some(ImportBegin {
+                source: "s".into(),
+                source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
+                update_existing: true,
+                started: "t".into(),
+            }),
+            kind: ImportKind::Import,
+            cursor: Cursor::Masters { after: Some(1) },
+            rows: ChunkRows { photos: vec![row], ..Default::default() },
+            before: BeforeChunk { groups: vec![BeforeGroup { photos: vec![PhotoId(1)], packed: Packed(vec![0, 127, 255]) }], albums: vec![] },
+            exceptions: ExceptionChunk { lines: vec![line], ..Default::default() },
+        }
     }
 
     fn rewrite_in(path: &Path, f: impl FnOnce(&redb::WriteTransaction)) {
@@ -2327,6 +2468,10 @@ mod tests_store {
             T_PREVIEWS => rows(&r, PREVIEWS),
             T_VIGNETTING => rows(&r, VIGNETTING_CALIBRATION),
             T_REMOTE => rows(&r, REMOTE),
+            T_IMPORT_HEADER => rows(&r, IMPORT_HEADER),
+            T_IMPORT_CHUNK => rows(&r, IMPORT_CHUNK),
+            T_IMPORT_BEFORE => rows(&r, IMPORT_BEFORE),
+            T_IMPORT_EXCEPTIONS => rows(&r, IMPORT_EXCEPTIONS),
             other => panic!("table {other}: tell this test how to read it"),
         }
     }
@@ -2344,10 +2489,17 @@ mod tests_store {
             all.extend(r.list_multimap_tables().unwrap().map(|h| h.name().to_string()));
             all
         };
-        let want: BTreeSet<String> = RECORD_TABLES.iter().chain(INDEX_TABLES.iter()).chain([&T_META]).map(|n| n.to_string()).collect();
+        let want: BTreeSet<String> =
+            RECORD_TABLES.iter().chain(IMPORT_TABLES.iter()).chain(INDEX_TABLES.iter()).chain([&T_META]).map(|n| n.to_string()).collect();
         {
             let db = redb::Database::open(&path).unwrap();
             assert_eq!(names(&db.begin_read().unwrap()), want, "the store has a table that RECORD_TABLES / INDEX_TABLES don't list, or the reverse");
+        }
+        // the journal's tables hold records, written sealed
+        for name in IMPORT_TABLES {
+            let (n, sealed_n) = sealed_rows(&path, name);
+            assert!(n > 0, "{name}: the test library should hold a record in every table");
+            assert_eq!(n, sealed_n, "{name}: a build writes sealed records");
         }
         // sealing: every record table holds records, and the upgrade of a store from before format 28 seals all of them
         for name in RECORD_TABLES {
@@ -2514,6 +2666,33 @@ mod tests_store {
                 "a vignetting map",
                 Box::new(|c: &mut Catalog| {
                     c.vignetting_maps.pop_first();
+                }),
+            ),
+            (
+                "an import",
+                Box::new(|c: &mut Catalog| {
+                    c.imports.pop_first();
+                }),
+            ),
+            (
+                "an import's chunk",
+                Box::new(|c: &mut Catalog| {
+                    let id = *c.imports.keys().next().unwrap();
+                    let more = crate::imports::ImportChunk { begin: None, ..import_chunk(id.0) };
+                    c.apply(Op::ImportChunk { chunk: Box::new(more) }).unwrap();
+                }),
+            ),
+            (
+                "an import removed",
+                Box::new(|c: &mut Catalog| {
+                    c.imports.clear();
+                }),
+            ),
+            (
+                "an import added",
+                Box::new(|c: &mut Catalog| {
+                    let first = c.imports.values().next().unwrap().clone();
+                    c.imports.insert(crate::imports::ImportId(0xADDED), first);
                 }),
             ),
             ("next_photo", Box::new(|c: &mut Catalog| c.next_photo += 1)),

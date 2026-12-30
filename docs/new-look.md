@@ -25,7 +25,7 @@ Columns for a panel of width `w`: `style.cols(w)` gives margin 12, label 70, gut
 | Joined keys in rows | `parts::array` | `ui, rect, id, &[&[Mark]], chosen, enabled` | A grid of choices | `parts::array(ui, r, "grid", &[&a, &b], None, true)` |
 | Tabs on a card | `parts::tabs` | `ui, [from, to], card_top, id, &[&str], chosen` -> `Option<usize>` | Mixer / Point Color style tabs | `parts::tabs(ui, [x0, x1], top, "tabs", &["Mixer", "Points"], 0)` |
 | Section header | `parts::header` | `ui, rect (grid.header_h), id, title, open, Is` | Collapsing section bar | `parts::header(ui, r, "basic", "Basic", open, PLAIN).clicked()` |
-| Drop-down (the face) | `parts::dropdown` | `ui, rect, id, text, Is` | Choice from a list; open the list with `rows::menu` | `parts::dropdown(ui, r, "profile", "Craft Colour", PLAIN)` |
+| Drop-down (the face) | `parts::dropdown` | `ui, rect, id, text, Is` | Choice from a list; open the list with `rows::menu` | `parts::dropdown(ui, r, "profile", "None", PLAIN)` |
 | Tick box | `parts::tick` / `tick_as` / `check` | `ui, left, y, id, text, strong, &mut bool, Is`; `check(ui, &mut bool, text)` for a row of its own | Yes/no; `tick_as` takes a mark (tick, `Minus` for mixed, none) | `parts::check(ui, &mut on, "Original Photo")` |
 | Radio | `parts::radio` | `ui, left, y, id, text, on, Is` | One of several, exactly one holds | `parts::radio(ui, x, y, "sel", "Selected photos", on, PLAIN)` |
 | Switch | `parts::switch` | `ui, rect, id, name, &mut bool, Is` | An on/off that acts at once | `parts::switch(ui, r, "snap", "Snap", &mut on, PLAIN)` |

@@ -306,30 +306,13 @@ fn read_tables(reader: &lrcat::Reader, cancel: &AtomicBool, done: &AtomicUsize) 
     Ok(out)
 }
 
-/// Catalog image id → library photo, as the catalog import finds an image on a re-import: by the import index (the
-/// photo must still have that original), else, for a master, by its original's path. Deleted photos are left out.
-fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<HashMap<i64, PhotoId>> {
-    let index_path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop").join("lightroom-index.json"));
+/// Catalog image id → library photo, as the catalog import finds an image on a re-import
+/// ([`crate::lightroom_stream::matched_photos`]). Deleted photos are left out.
+pub(crate) fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<HashMap<i64, PhotoId>> {
+    let index_path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(lcc_catalog::library_files::LIGHTROOM_INDEX));
     let index = lrcat::load_index(index_path.as_deref())?;
-    let live = |id: PhotoId| s.catalog.photo(id).is_some_and(|p| !p.deleted);
-    let by_path: HashMap<String, PhotoId> = s
-        .catalog
-        .photos()
-        .filter(|p| p.copy_of.is_none() && !p.deleted)
-        .filter_map(|p| lrcat::source_path(p).map(|path| (lrcat::key(path), p.id)))
-        .collect();
-    let mut out = HashMap::new();
-    for src in &data.photos {
-        let indexed =
-            index.photos.get(&lrcat::identity(data, src)).copied().map(PhotoId).filter(|id| {
-                s.catalog.photo(*id).is_some_and(|p| lrcat::source_path(p).is_some_and(|path| lrcat::key(path) == lrcat::key(&src.path)))
-            });
-        let master = src.image.get("masterImage").and_then(Value::as_f64).is_some_and(|m| m != 0.0);
-        let found = indexed.or_else(|| if master { None } else { by_path.get(&lrcat::key(&src.path)).copied() });
-        if let Some(id) = found.filter(|id| live(*id)) {
-            out.insert(src.source_id, id);
-        }
-    }
+    let mut out = crate::lightroom_stream::matched_photos(&s.catalog, &index, data);
+    out.retain(|_, id| s.catalog.photo(*id).is_some_and(|p| !p.deleted));
     Ok(out)
 }
 
@@ -682,7 +665,7 @@ fn fill_service(
             && let Some(dir) = s.immich_dir()
         {
             let coll = lcc_publish::CollectionConfig { album, folder: String::new(), sidecars: Default::default() };
-            let file = dir.join("publish").join(crate::cmd::immich::publish::state_name(svc_id, &coll));
+            let file = dir.join(lcc_catalog::library_files::IMMICH_PUBLISH_SUBDIR).join(crate::cmd::immich::publish::state_name(svc_id, &coll));
             match file.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&file, remote)) {
                 Ok(()) => state_files.push(file),
                 // not fatal: the album is found by name on the first run

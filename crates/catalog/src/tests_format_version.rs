@@ -44,7 +44,7 @@ fn older_libraries_load_and_are_upgraded() {
         assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{version}");
         assert!(m.get(LOG).unwrap().is_empty(), "v{version}");
         assert_eq!(j.seq(), 3);
-        j.append(&[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
+        j.append(&c, &[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
         drop(j);
         let (_, _, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!((r.replayed, r.upgraded_from), (1, None), "v{version}");
@@ -83,11 +83,11 @@ fn saved_creation_round_trips_and_undoes() {
     let id = AlbumId(77);
     let add = Op::AddAlbum { album: crate::Album::new(id, "Holiday Book") };
     c.apply(add.clone()).unwrap();
-    j.append(std::slice::from_ref(&add)).unwrap();
+    j.append(&c, std::slice::from_ref(&add)).unwrap();
     let creation = crate::Creation { kind: "book".into(), document: "{\"kind\":\"book\"}".into() };
     let set = Op::SetAlbumCreation { id, creation: Some(creation.clone()) };
     let undo = c.apply(set.clone()).unwrap();
-    j.append(std::slice::from_ref(&set)).unwrap();
+    j.append(&c, std::slice::from_ref(&set)).unwrap();
     drop(j);
     let (_, loaded, _) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(loaded.albums.get(&id).and_then(|a| a.creation.clone()), Some(creation));
@@ -253,6 +253,8 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
+            Op::SetEmbeddedStamp { .. } | Op::SetRewritten { .. } => 34,
+            Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => 33,
         }
     }
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
@@ -267,6 +269,18 @@ fn op_variants_are_versioned() {
     let rows = documented_versions();
     let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
     assert!(row.is_some_and(|t| t.contains("Op::SetSensorNoise")), "the format table's row for v{newest} should list Op::SetSensorNoise");
+    // the journal of a streamed import came with v33, and its row names every op of it
+    let id = crate::ImportId(1);
+    let journal = [
+        since(&Op::ImportDrop { import: id }),
+        since(&Op::ImportStatus { import: id, status: crate::ImportStatus::Running }),
+        since(&Op::ImportUnchunk { import: id, header: None, chunk: None }),
+    ];
+    assert_eq!(journal, [33; 3]);
+    let row = rows.iter().find(|(v, _)| *v == 33).map(|(_, text)| text.as_str()).unwrap_or_default();
+    for name in ["Op::ImportChunk", "Op::ImportUnchunk", "Op::ImportStatus", "Op::ImportDrop", "Catalog.imports"] {
+        assert!(row.contains(name), "the format table's row for v33 should list {name}");
+    }
 }
 
 /// The format table in `journal`'s docs lists every version from 1 to the current one, once each, and the current
@@ -381,7 +395,7 @@ fn v13_library_upgrades_and_ignored_faces_round_trip() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
     assert_eq!(catalog.photo(id).unwrap().meta, meta);
     meta.regions[0].kind = lcc_meta::RegionKind::IgnoredFace;
-    j.append(&[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
+    j.append(&base, &[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
     drop(j);
     let (_, reopened, report) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(report.upgraded_from, None);

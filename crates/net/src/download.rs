@@ -202,7 +202,7 @@ impl Client {
                 }
             }
             if !too_large && !timed_out {
-                file.sync_all().map_err(|e| part_failed(&part, e))?;
+                lcc_sysmem::sync_file(file, false).map_err(|e| part_failed(&part, e))?;
             }
         }
         drop(file);

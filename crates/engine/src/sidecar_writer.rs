@@ -32,9 +32,9 @@ pub(crate) struct Job {
 /// What a background write did.
 #[derive(Debug)]
 pub(crate) enum Written {
-    /// The sidecar at `path` now holds `bytes`; `stat` is the file as written, `fingerprint` the photo's state the
-    /// packet was made from (what the library is now in step with).
-    Wrote { path: PathBuf, bytes: Vec<u8>, stat: Option<lcc_catalog::SidecarStat>, fingerprint: u64 },
+    /// The sidecar at `path` now holds `bytes`; `stamp` is what the library is now in step with: the file as written
+    /// and the photo's state the packet was made from.
+    Wrote { path: PathBuf, bytes: Vec<u8>, stamp: lcc_catalog::XmpStamp },
     /// Skipped: the original wasn't there.
     Gone,
     /// Skipped: the sidecar at this path was changed by another app since the library was last in step with it.
@@ -53,6 +53,8 @@ struct State {
     stop: bool,
     /// The folder of the write being made.
     current: Option<PathBuf>,
+    /// The photo file of the write being made.
+    writing: Option<PathBuf>,
     /// The batch running (jobs queued since the writer was last idle): how many are done of how many, and its row in
     /// the activity stack while it runs.
     batch_done: u64,
@@ -129,6 +131,25 @@ impl Writer {
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
     }
 
+    /// The photo file whose sidecar is being written now.
+    pub fn writing(&self) -> Option<PathBuf> {
+        lock(&self.shared).writing.clone()
+    }
+
+    /// Forget every write that has not started: its packet is of the library as held in memory. Each one's photo and
+    /// original are given back, so the write can be made again from a library opened anew. A write being made goes on,
+    /// and its result comes with the finished ones ([`Writer::take_done`]).
+    pub fn take_queued(&self) -> Vec<(PhotoId, PathBuf)> {
+        let mut s = lock(&self.shared);
+        let State { queue, jobs, .. } = &mut *s;
+        let taken = queue.drain(..).filter_map(|id| jobs.remove(&id).map(|j| (id, j.original))).collect();
+        jobs.clear();
+        // (the batch's count is of what was queued: nothing queued is left to count)
+        s.batch_total = s.batch_done;
+        self.shared.1.notify_all();
+        taken
+    }
+
     /// Wait until every queued write is made, at most `timeout`. Whether it is idle.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
@@ -198,6 +219,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                     if let Some(job) = s.jobs.remove(&id) {
                         s.busy += 1;
                         s.current = job.preferred.parent().map(PathBuf::from);
+                        s.writing = Some(job.original.clone());
                         let guard = row.get_or_insert_with(|| {
                             activity.start(
                                 "sidecars",
@@ -228,6 +250,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         let mut s = lock(shared);
         s.busy = s.busy.saturating_sub(1);
         s.current = None;
+        s.writing = None;
         s.batch_done += 1;
         if s.queue.is_empty() && s.busy == 0 {
             // the batch is over: its row goes
@@ -236,7 +259,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         } else if let Some(r) = &row {
             r.progress(s.batch_done, s.batch_total);
         }
-        if let Ok(Written::Wrote { stat: Some(stat), .. }) = &result {
+        if let Ok(Written::Wrote { stamp: lcc_catalog::XmpStamp { file: Some(stat), .. }, .. }) = &result {
             s.wrote.insert(job.id, *stat);
         }
         s.done.push((job.id, job.original, result));

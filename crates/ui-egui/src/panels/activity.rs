@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_engine::activity::{BatchSummary, Controls, TaskInfo, Unit, fill};
 use serde_json::json;
@@ -294,7 +295,7 @@ fn rows(ui: &mut egui::Ui, t: &Tokens, tasks: &[(&TaskInfo, u8, usize)], open: &
     };
     ui.set_width(inner);
     ui.spacing_mut().item_spacing.y = 3.0;
-    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show_following(ui, |ui| {
         for (i, (task, depth, kids)) in tasks.iter().enumerate() {
             if i > 0 {
                 ui.add_space(6.0);
@@ -629,7 +630,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
 }
 
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
-    let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
+    let fraction = (task.total > 0).then_some((task.done as f64 / task.total as f64) as f32);
     if let (Some(share), Some(s)) = (fraction, crate::look::dense(ui)) {
         let (rect, response) = ui.allocate_exact_size(vec2(width, s.grid.control_h / 2.0), Sense::hover());
         crate::look::Draw::of(ui).progress(rect, share);

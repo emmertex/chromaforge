@@ -251,7 +251,7 @@ fn forgetting_is_journaled_and_replays() {
     ops.push(Op::SetBrowsed { folder: "/pics/new".into(), at: Some(NOW.into()) });
     browsed(&mut c, "old", OLD);
     browsed(&mut c, "new", NOW);
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     // reload from the snapshot: baselines still match
@@ -262,7 +262,7 @@ fn forgetting_is_journaled_and_replays() {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     let expect = c.to_snapshot();
     drop(j); // crash: replay the log
     let (_, c2, r) = Journal::open(Box::new(m)).unwrap();
@@ -362,6 +362,7 @@ fn every_kind_of_user_edit_keeps_a_record_that_has_no_baseline() {
         ("alt text", |p| p.meta.alt_text = "A".into()),
         ("long description", |p| p.meta.extended_description = "D".into()),
         ("usage terms", |p| p.meta.usage_terms = "U".into()),
+        ("country code", |p| p.meta.country_code = "NO".into()),
         ("before view", |p| p.before = Some(Arc::new(DevelopSettings::default()))),
         ("export status", |p| p.exported = Some(NOW.into())),
         ("merge sources", |p| p.merge_sources = Some(Default::default())),
@@ -384,7 +385,6 @@ fn every_kind_of_user_edit_keeps_a_record_that_has_no_baseline() {
     p.meta.camera = "Cam".into();
     p.meta.lens = "Lens".into();
     p.meta.iso = Some(100);
-    p.meta.country_code = "NO".into();
     p.companion_jpeg = Some("/pics/a/L.JPG".into());
     assert!(p.untouched_local(), "import-read fields don't count");
 }

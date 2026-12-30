@@ -20,8 +20,11 @@
 //!   between horizontally / vertically adjacent "green" samples over all 72 orientations/phases, and by colour
 //!   renders. Bayer bodies (X-A series) use RGGB at (0, 0), verified by colour renders.
 //! - Striped predictive compression is decoded by `rafc`; see `docs/raf-compression.md`.
+//! - Refused rather than guessed: a layout record that is not 36 bytes of 0, 1, 2, a missing one in a damaged header
+//!   directory, a damaged raw IFD, and a black table that is absent or gives differing values for some other number of
+//!   filter sites than the pattern has.
 
-use super::white_from_data;
+use super::{active_rows, white_from_data};
 use crate::unpack::{unpack_lsb, unpack_words32_msb};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
@@ -39,6 +42,8 @@ const PACKED_WORDS: u16 = 0xf006;
 pub(crate) struct Header<'a> {
     pub jpeg: Option<&'a [u8]>,
     pub records: Vec<(u16, &'a [u8])>,
+    /// The record directory is missing or cut short, so records may have been lost.
+    pub records_damaged: bool,
     pub raw: Option<&'a [u8]>,
 }
 
@@ -76,32 +81,44 @@ pub(crate) fn header(b: &[u8]) -> Result<Header<'_>> {
     let jpeg = slice(b, be32(b, 84), be32(b, 88));
     let raw = slice(b, be32(b, 100), be32(b, 104));
     let mut records = Vec::new();
-    if let Some(dir) = slice(b, be32(b, 92), be32(b, 96)) {
-        let n = be32(dir, 0).unwrap_or(0).min(4096);
+    let mut records_damaged = true;
+    if let Some(dir) = slice(b, be32(b, 92), be32(b, 96))
+        && let Some(declared) = be32(dir, 0)
+    {
         let mut p = 4;
-        for _ in 0..n {
+        for _ in 0..declared.min(4096) {
             let Some(h) = dir.get(p..p + 4) else { break };
             let (tag, size) = (u16::from_be_bytes([h[0], h[1]]), u16::from_be_bytes([h[2], h[3]]) as usize);
             let Some(d) = dir.get(p + 4..p + 4 + size) else { break };
             records.push((tag, d));
             p += 4 + size;
         }
+        records_damaged = records.len() < declared;
     }
-    Ok(Header { jpeg, records, raw })
+    Ok(Header { jpeg, records, records_damaged, raw })
 }
 
-fn record<'a>(h: &Header<'a>, tag: u16) -> Option<&'a [u8]> {
+pub(super) fn record<'a>(h: &Header<'a>, tag: u16) -> Option<&'a [u8]> {
     h.records.iter().find(|r| r.0 == tag).map(|r| r.1)
 }
 
 /// A record holding two big-endian `u16`s.
-fn pair(h: &Header, tag: u16) -> Option<(usize, usize)> {
+pub(super) fn pair(h: &Header, tag: u16) -> Option<(usize, usize)> {
     let d = record(h, tag).filter(|d| d.len() >= 4)?;
     Some((u16::from_be_bytes([d[0], d[1]]) as usize, u16::from_be_bytes([d[2], d[3]]) as usize))
 }
 
+/// Whether the raw block is a TIFF (current bodies) rather than the bare sample array of the pre-X ones. A bare array
+/// of 12- or 14-bit samples cannot start this way: `II` and `MM` are both above 16383 as a word.
+fn is_tiff(raw: &[u8]) -> bool {
+    matches!(raw.get(..4), Some([b'I', b'I', 42 | 43, 0] | [b'M', b'M', 0, 42 | 43]))
+}
+
 pub(crate) fn raw_ifd(raw: &[u8]) -> Result<Ifd> {
-    let tiff = Tiff::parse(raw).map_err(|_| RawError::Unsupported("RAF without a raw IFD (older FinePix layout)".into()))?;
+    if !is_tiff(raw) {
+        return Err(RawError::Unsupported("RAF without a raw IFD (older FinePix layout)".into()));
+    }
+    let tiff = Tiff::parse(raw)?;
     let off = tiff.ifds.first().and_then(|i| i.u64(0xf000)).ok_or_else(|| RawError::Unsupported("RAF without a raw IFD".into()))?;
     let (ifd, _) = lcc_tiff::parse_ifd_at(raw, off, ByteOrder::Little, 0, false, &Default::default())?;
     Ok(ifd)
@@ -114,12 +131,31 @@ fn camera_name(b: &[u8]) -> String {
     String::from_utf8_lossy(name.get(..end).unwrap_or_default()).trim().to_string()
 }
 
-/// The CFA: X-Trans from the (reversed) layout record, else RGGB.
-fn cfa(h: &Header) -> Cfa {
+/// The CFA: X-Trans from the (reversed) layout record, RGGB for a body without one. A record that is not such a
+/// table, or none in a directory that lost records, is an error: an X-Trans mosaic read as RGGB has wrong colours.
+fn cfa(h: &Header) -> Result<Cfa> {
     match record(h, XTRANS_LAYOUT) {
-        Some(l) if l.len() == 36 && l.iter().all(|&c| c <= 2) => Cfa { width: 6, height: 6, pattern: l.iter().rev().copied().collect() },
-        _ => Cfa::bayer_static("RGGB"),
+        Some(l) if l.len() == 36 && l.iter().all(|&c| c <= 2) => Ok(Cfa { width: 6, height: 6, pattern: l.iter().rev().copied().collect() }),
+        Some(l) => Err(RawError::Corrupt(format!("RAF X-Trans layout record (0x0131) of {} bytes is not 36 values of 0, 1 or 2", l.len()))),
+        None if h.records_damaged => Err(RawError::Corrupt("RAF header directory is damaged: the colour filter layout cannot be told".into())),
+        None => Ok(Cfa::bayer_static("RGGB")),
     }
+}
+
+/// The black level from table `0xf00a` (one value, or one per CFA position, anchored at raw pixel (0, 0)), re-anchored
+/// at the active area. A table that says neither is an error rather than a guess or a silent zero.
+fn black_level(table: Option<Vec<f64>>, cfa: &Cfa, active: Rect) -> Result<BlackLevel> {
+    let v = table.filter(|v| !v.is_empty()).ok_or_else(|| RawError::Unsupported("Fujifilm RAF without a black level table (0xf00a)".into()))?;
+    let first = v.first().copied().unwrap_or_default();
+    if v.iter().all(|&b| b == first) {
+        return Ok(BlackLevel::uniform(first as f32));
+    }
+    let (cw, chh) = (cfa.width, cfa.height);
+    if v.len() != cfa.pattern.len() {
+        return Err(RawError::Unsupported(format!("Fujifilm RAF with {} differing black levels for a {cw}x{chh} filter pattern", v.len())));
+    }
+    let values = (0..chh * cw).map(|i| v[((i / cw + active.y) % chh) * cw + (i % cw + active.x) % cw] as f32).collect();
+    Ok(BlackLevel { repeat_rows: chh, repeat_cols: cw, values, ..Default::default() })
 }
 
 /// Unpack one row of `bits`-bit samples in Fujifilm's packing. `words32`: the raw IFD's `0xf006` flag is set, the
@@ -151,7 +187,8 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let raw = h.raw.ok_or_else(|| RawError::Corrupt("RAF without raw data".into()))?;
     let ifd = match raw_ifd(raw) {
         Ok(ifd) => ifd,
-        Err(_) if super::raf_superccd::applies(&h) => return super::raf_superccd::decode(&h, raw, &camera_name(bytes), mode),
+        // (a TIFF that doesn't parse is a damaged current file, not an old layout: its error stands)
+        Err(_) if !is_tiff(raw) && super::raf_superccd::applies(&h) => return super::raf_superccd::decode(&h, raw, &camera_name(bytes), mode),
         Err(e) => return Err(e),
     };
     let get = |t: u16| ifd.u64(t).map(|v| usize::try_from(v).map_err(|_| RawError::Limit("RAF IFD value too large"))).transpose();
@@ -165,7 +202,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let src = raw
         .get(off..off.checked_add(len).ok_or_else(|| RawError::Corrupt("RAF strip size overflow".into()))?)
         .ok_or_else(|| RawError::Corrupt("RAF strip outside file".into()))?;
-    let cfa = cfa(&h);
+    let cfa = cfa(&h)?;
     let compression = be32(bytes, 108).unwrap_or(0);
     let compressed = match compression {
         0 => false,
@@ -210,19 +247,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         _ => Rect::new(0, 0, w, hgt),
     };
     let active = if active.width == 0 || active.height == 0 { Rect::new(0, 0, w, hgt) } else { active };
-    // black levels: one per CFA position, anchored at (0, 0) of the raw data; re-anchor at the active area
-    let black = match ifd.f64s(0xf00a) {
-        Some(v) if v.len() == cfa.pattern.len() && v.iter().any(|b| *b != v[0]) => {
-            let (cw, chh) = (cfa.width, cfa.height);
-            let values = (0..chh * cw).map(|i| v[((i / cw + active.y) % chh) * cw + (i % cw + active.x) % cw] as f32).collect();
-            BlackLevel { repeat_rows: chh, repeat_cols: cw, values, ..Default::default() }
-        }
-        Some(v) if !v.is_empty() => BlackLevel::uniform(v[0] as f32),
-        _ => BlackLevel::uniform(0.0),
-    };
+    let black = black_level(ifd.f64s(0xf00a), &cfa, active)?;
     let wb =
         ifd.f64s(0xf00e).filter(|v| v.len() >= 3 && v.iter().take(3).all(|x| *x > 0.0)).map(|v| [(v[1] / v[0]) as f32, 1.0, (v[2] / v[0]) as f32]);
-    let white = white_from_data(&data, bits);
+    // the borders outside the active area can hold their own saturated runs
+    let white = white_from_data(&active_rows(&data, w, active), bits);
     let kelvin_presets = fuji_kelvin_presets(&ifd);
 
     let mut metadata = h.jpeg.map(lcc_meta::extract).unwrap_or_default();
@@ -281,13 +310,31 @@ pub(super) mod tests {
         model: &str,
         extra: &[(u16, Vec<(i32, i32)>)],
     ) -> Vec<u8> {
+        raf_build(w, h, bits, strip, layout, jpeg, words32, model, extra, &[])
+    }
+
+    /// [`raf_full`] with raw-IFD LONG entries too; one with the tag of a standard entry replaces it.
+    #[allow(clippy::too_many_arguments)]
+    fn raf_build(
+        w: u32,
+        h: u32,
+        bits: u32,
+        strip: Vec<u8>,
+        layout: Option<[u8; 36]>,
+        jpeg: &[u8],
+        words32: u32,
+        model: &str,
+        extra: &[(u16, Vec<(i32, i32)>)],
+        longs: &[(u16, Vec<u32>)],
+    ) -> Vec<u8> {
         let mut block = b"II*\0\x08\0\0\0".to_vec();
         let sub_off: u32 = 8 + 2 + 12 + 4;
         block.extend_from_slice(&1u16.to_le_bytes());
         block.extend_from_slice(&[0x00, 0xf0, 13, 0, 1, 0, 0, 0]);
         block.extend_from_slice(&sub_off.to_le_bytes());
         block.extend_from_slice(&0u32.to_le_bytes());
-        let n = 8u32 + extra.len() as u32;
+        let standard = [0xf001, 0xf002, 0xf003, 0xf006, 0xf007, 0xf008, 0xf00a, 0xf00e];
+        let n = 8u32 + extra.len() as u32 + longs.iter().filter(|(t, _)| !standard.contains(t)).count() as u32;
         let wb_off = sub_off + 2 + 12 * n + 4;
         // out-of-line data after the white balance: each extra table in turn, then the strip
         let mut next = wb_off + 12;
@@ -295,6 +342,11 @@ pub(super) mod tests {
         for (_, v) in extra {
             table_at.push(next);
             next += 8 * v.len() as u32;
+        }
+        let mut long_at = Vec::new();
+        for (_, v) in longs {
+            long_at.push(next);
+            next += if v.len() > 1 { 4 * v.len() as u32 } else { 0 };
         }
         let strip_off = next;
         // (tag, type, count, value or offset), in tag order
@@ -310,6 +362,10 @@ pub(super) mod tests {
         ];
         for ((tag, v), at) in extra.iter().zip(&table_at) {
             entries.push((*tag, 10, v.len() as u32, *at));
+        }
+        for ((tag, v), at) in longs.iter().zip(&long_at) {
+            entries.retain(|e| e.0 != *tag);
+            entries.push((*tag, 4, v.len() as u32, if v.len() > 1 { *at } else { v.first().copied().unwrap_or(0) }));
         }
         entries.sort_by_key(|e| e.0);
         block.extend_from_slice(&(n as u16).to_le_bytes());
@@ -328,6 +384,9 @@ pub(super) mod tests {
                 block.extend_from_slice(&num.to_le_bytes());
                 block.extend_from_slice(&den.to_le_bytes());
             }
+        }
+        for (_, v) in longs.iter().filter(|(_, v)| v.len() > 1) {
+            v.iter().for_each(|x| block.extend_from_slice(&x.to_le_bytes()));
         }
         block.extend_from_slice(&strip);
         let mut recs: Vec<u8> = Vec::new();
@@ -363,6 +422,25 @@ pub(super) mod tests {
         out.extend_from_slice(jpeg);
         out.extend_from_slice(&dir);
         out.extend_from_slice(&block);
+        out
+    }
+
+    /// A RAF of just the given header records and raw block, as the pre-X bodies write it.
+    pub(crate) fn bare_raf(records: &[(u16, &[u8])], raw: &[u8]) -> Vec<u8> {
+        let mut dir = (records.len() as u32).to_be_bytes().to_vec();
+        for (tag, d) in records {
+            dir.extend_from_slice(&tag.to_be_bytes());
+            dir.extend_from_slice(&(d.len() as u16).to_be_bytes());
+            dir.extend_from_slice(d);
+        }
+        let mut out = b"FUJIFILMCCD-RAW".to_vec();
+        out.resize(160, 0);
+        let raw_off = 160 + dir.len();
+        for (i, v) in [160, dir.len(), raw_off, raw.len()].into_iter().enumerate() {
+            out[92 + i * 4..96 + i * 4].copy_from_slice(&(v as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(raw);
         out
     }
 
@@ -505,5 +583,164 @@ pub(super) mod tests {
         bytes[off + 116..off + 120].copy_from_slice(&1u32.to_le_bytes());
         bytes[off + 128..off + 136].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(matches!(crate::decode(&bytes), Err(RawError::Limit(_))));
+    }
+
+    fn ramp(n: u32) -> Vec<u16> {
+        (0..n).map(|i| ((i * 977) % 16000) as u16).collect()
+    }
+
+    fn xtrans_record() -> [u8; 36] {
+        std::array::from_fn(|i| Cfa::xtrans().pattern[35 - i])
+    }
+
+    /// Rows of 16 x 6 16-bit samples `stride` bytes apart (the padding is junk; none follows the last row).
+    fn padded(px: &[u16], stride: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in px.chunks(16) {
+            out.resize(out.len().next_multiple_of(stride), 0xee);
+            out.extend(pack(row, 16));
+        }
+        out
+    }
+
+    fn with_longs(w: u32, h: u32, bits: u32, strip: Vec<u8>, layout: Option<[u8; 36]>, longs: &[(u16, Vec<u32>)]) -> Vec<u8> {
+        raf_build(w, h, bits, strip, layout, b"", 0, "TEST", &[], longs)
+    }
+
+    /// Tag `0xf005` is the row stride in 32-bit words; one shorter than a row is ignored.
+    #[test]
+    fn row_stride_is_in_words_and_never_below_a_row() {
+        let px = ramp(96);
+        for (words, stride) in [(8u32, 32usize), (10, 40), (12, 48)] {
+            let bytes = with_longs(16, 6, 16, padded(&px, stride), None, &[(0xf005, vec![words])]);
+            assert_eq!(crate::decode(&bytes).unwrap().data, RawData::U16(px.clone()), "{words} words");
+        }
+        let short = with_longs(16, 6, 16, pack(&px, 16), None, &[(0xf005, vec![7])]);
+        assert_eq!(crate::decode(&short).unwrap().data, RawData::U16(px));
+    }
+
+    /// The strip must hold every row whole: exactly that many bytes decode, one fewer is an error.
+    #[test]
+    fn a_strip_one_byte_short_is_an_error() {
+        let px = ramp(96);
+        for (bits, strip, longs) in [(16, pack(&px, 16), vec![]), (14, pack(&px, 14), vec![]), (16, padded(&px, 40), vec![(0xf005, vec![10])])] {
+            let full = with_longs(16, 6, bits, strip.clone(), None, &longs);
+            assert!(crate::decode(&full).is_ok(), "{bits}-bit, {} bytes", strip.len());
+            let short = with_longs(16, 6, bits, strip[..strip.len() - 1].to_vec(), None, &longs);
+            assert!(matches!(crate::decode(&short), Err(RawError::Unsupported(_))), "{bits}-bit, {} bytes", strip.len() - 1);
+            assert!(crate::probe_info(&short).is_err());
+        }
+    }
+
+    /// Differing black levels are one per CFA position from raw pixel (0, 0); the decoded ones start at the active
+    /// area, here (4, 2), which is not a multiple of the 6 x 6 X-Trans pattern.
+    #[test]
+    fn per_position_black_starts_at_the_active_area() {
+        let table: Vec<u32> = (100..136).collect();
+        let bytes = with_longs(16, 8, 16, pack(&ramp(128), 16), Some(xtrans_record()), &[(0xf00a, table)]);
+        let r = crate::decode(&bytes).unwrap();
+        assert_eq!((r.active_area.x, r.active_area.y), (4, 2));
+        for y in 0..6 {
+            for x in 0..6 {
+                let want = 100 + ((y + 2) % 6) * 6 + (x + 4) % 6;
+                assert_eq!(r.black.at(x, y, 0, 1), want as f32, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_black_table_that_says_neither_one_nor_per_position_is_an_error() {
+        let area = Rect::new(0, 0, 8, 8);
+        let (bayer, xtrans) = (Cfa::bayer_static("RGGB"), Cfa::xtrans());
+        let level = |v: &[f64], cfa: &Cfa| black_level(Some(v.to_vec()), cfa, area);
+        for (v, cfa) in [(vec![7.0], &bayer), (vec![7.0; 4], &xtrans), (vec![7.0; 36], &bayer), (vec![7.0; 3], &bayer)] {
+            assert_eq!(level(&v, cfa).unwrap(), BlackLevel::uniform(7.0), "{} values", v.len());
+        }
+        assert_eq!(level(&[1.0, 2.0, 3.0, 4.0], &bayer).unwrap().values, [1.0, 2.0, 3.0, 4.0]);
+        let differing = |n: usize| (0..n).map(|i| i as f64).collect::<Vec<_>>();
+        for (n, cfa) in [(3, &bayer), (5, &bayer), (36, &bayer), (4, &xtrans), (35, &xtrans), (37, &xtrans)] {
+            assert!(matches!(level(&differing(n), cfa), Err(RawError::Unsupported(_))), "{n} values");
+        }
+        assert!(matches!(level(&[], &bayer), Err(RawError::Unsupported(_))));
+        assert!(matches!(black_level(None, &bayer, area), Err(RawError::Unsupported(_))));
+        // and through the file, header-only too
+        for table in [vec![], vec![1, 2, 3]] {
+            let bytes = with_longs(16, 6, 16, pack(&ramp(96), 16), None, &[(0xf00a, table)]);
+            assert!(matches!(crate::decode(&bytes), Err(RawError::Unsupported(_))));
+            assert!(matches!(crate::probe_info(&bytes), Err(RawError::Unsupported(_))));
+        }
+    }
+
+    /// Saturated junk outside the cropped area doesn't set the white level.
+    #[test]
+    fn white_level_is_taken_from_the_active_area() {
+        let px: Vec<u16> = (0..64 * 64)
+            .map(|i| match (i % 64, i / 64) {
+                (x, y) if x < 4 || y < 2 => 16000,
+                (_, 10..14) => 12000,
+                _ => 3000,
+            })
+            .collect();
+        let r = crate::decode(&raf(64, 64, 14, pack(&px, 16), None, b"")).unwrap();
+        assert!((11900.0..=12000.0).contains(&r.white[0]), "{}", r.white[0]);
+    }
+
+    /// Only a 36-byte table of 0, 1, 2 is a layout; anything else in its place is an error, not a Bayer mosaic.
+    #[test]
+    fn a_layout_record_that_is_no_table_is_an_error() {
+        let good = raf(16, 6, 16, pack(&ramp(96), 16), None, b"");
+        let raw = header(&good).unwrap().raw.unwrap();
+        let decode_with = |layout: &[u8]| {
+            let bytes = bare_raf(&[(0x0100, &[0, 6, 0, 16]), (XTRANS_LAYOUT, layout)], raw);
+            crate::decode(&bytes)
+        };
+        for layout in [xtrans_record().to_vec(), vec![2; 36]] {
+            assert_eq!(decode_with(&layout).unwrap().cfa.unwrap().width, 6);
+        }
+        let mut three = xtrans_record();
+        three[35] = 3;
+        for layout in [vec![0; 35], vec![0; 37], vec![], three.to_vec()] {
+            assert!(matches!(decode_with(&layout), Err(RawError::Corrupt(_))), "{} bytes", layout.len());
+        }
+    }
+
+    /// A directory that is missing or lost records may have lost the layout record: no RGGB guess then.
+    #[test]
+    fn a_damaged_directory_without_a_layout_is_an_error() {
+        let declare = |bytes: &[u8], more: u32| {
+            let mut bytes = bytes.to_vec();
+            let at = be32(&bytes, 92).unwrap();
+            let n = be32(&bytes, at).unwrap() as u32 + more;
+            bytes[at..at + 4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        let bayer = raf(16, 6, 16, pack(&ramp(96), 16), None, b"");
+        assert_eq!(crate::decode(&declare(&bayer, 0)).unwrap().cfa.unwrap().name(), "RGGB");
+        assert!(matches!(crate::decode(&declare(&bayer, 1)), Err(RawError::Corrupt(_))));
+        assert!(matches!(crate::probe_info(&declare(&bayer, 1)), Err(RawError::Corrupt(_))));
+        for at in [92, 96] {
+            let mut lost = bayer.clone();
+            lost[at..at + 4].fill(0);
+            assert!(matches!(crate::decode(&lost), Err(RawError::Corrupt(_))), "directory field {at}");
+        }
+        // a layout read before the damage still stands
+        let xtrans = raf(16, 6, 16, pack(&ramp(96), 16), Some(xtrans_record()), b"");
+        assert_eq!(crate::decode(&declare(&xtrans, 1)).unwrap().cfa, Some(Cfa::xtrans()));
+    }
+
+    /// A TIFF raw block that doesn't parse is a damaged current file: its own error, never the SuperCCD decoder's
+    /// reading of its bytes, even with the records that decoder looks for.
+    #[test]
+    fn a_damaged_raw_ifd_is_not_read_as_a_superccd_strip() {
+        let records: [(u16, &[u8]); 3] = [(0x0100, &[0, 64, 0, 72]), (0x0121, &[0, 64, 0, 64]), (0x0130, &[1, 2])];
+        let strip: Vec<u8> = pack(&[1000; 64 * 72], 16);
+        assert_eq!(crate::decode(&bare_raf(&records, &strip)).unwrap().cpp, 3);
+        let mut damaged = strip;
+        damaged[..8].copy_from_slice(b"II*\0\0\xff\xff\xff");
+        for records in [&records[..], &records[..1]] {
+            let err = crate::decode(&bare_raf(records, &damaged)).unwrap_err();
+            assert!(matches!(err, RawError::Tiff(_)), "{err}");
+            assert!(crate::probe_info(&bare_raf(records, &damaged)).is_err());
+        }
     }
 }

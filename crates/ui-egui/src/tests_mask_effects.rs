@@ -222,3 +222,100 @@ fn style_brush_menu_starts_a_brush_mask() {
     assert!((h.app.ui.brush_flow - 55.0).abs() < 1e-3);
     assert_eq!(h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().masks.len(), before + 1);
 }
+
+#[test]
+fn every_box_in_new_effect_preset_has_its_own_name() {
+    for language in crate::i18n::Locale::ALL {
+        let mut seen = std::collections::BTreeMap::new();
+        for k in crate::panels::mask_effects::checklist() {
+            let name = language.tr(crate::panels::mask_effects::field_label(k));
+            assert!(!name.trim().is_empty(), "{}: the box for {k} has a name", language.code());
+            let other = seen.insert(name.to_string(), k);
+            assert_eq!(other, None, "{}: the boxes for {k} and {other:?} are both called {name}", language.code());
+        }
+    }
+}
+
+const RECOLOR: [&str; 8] = ["recolor", "recolor_r", "recolor_g", "recolor_b", "recolor_range", "recolor_from_r", "recolor_from_g", "recolor_from_b"];
+
+fn open_save_window(h: &mut Headless, name: &str) {
+    exec(h, "mask.adjust", json!({"values": {"lens_blur": 40, "recolor": 50, "recolor_r": 0.75, "recolor_from_b": 0.5}}));
+    h.step();
+    crate::panels::mask_effects::open_save(&mut h.app);
+    h.step();
+    click(h, "field:effectName");
+    req(h, "ui.text", json!({"text": name}));
+    h.step();
+}
+
+fn saved_fields(h: &mut Headless, name: &str) -> Vec<String> {
+    req(h, "ui.dialog.confirm", json!({}));
+    h.app.session.mask_effects.iter().find(|e| e.name == name).expect("saved").fields.clone()
+}
+
+#[test]
+fn save_dialog_includes_lens_blur_and_recolor_as_one_box_each() {
+    let mut h = setup();
+    open_save_window(&mut h, "Changed");
+    let widgets = h.request("ui.widgets", json!({}), T);
+    let ids: Vec<&str> = widgets["result"].as_array().into_iter().flatten().filter_map(|w| w["id"].as_str()).collect();
+    for id in ["effectInclude:lens_blur", "effectInclude:recolor"] {
+        assert!(ids.contains(&id), "{id} in {ids:?}");
+    }
+    assert!(!ids.iter().any(|i| i.starts_with("effectInclude:recolor_")), "one box for all of Recolor: {ids:?}");
+
+    click(&mut h, "effectInclude:changed");
+    h.step();
+    let fields = saved_fields(&mut h, "Changed");
+    let want: Vec<&str> = std::iter::once("lens_blur").chain(RECOLOR).collect();
+    assert_eq!(fields, want, "Changed Only takes Lens Blur and the whole of Recolor");
+
+    open_save_window(&mut h, "Changed, then not Recolor");
+    click(&mut h, "effectInclude:changed");
+    h.step();
+    click(&mut h, "effectInclude:recolor");
+    h.step();
+    assert_eq!(saved_fields(&mut h, "Changed, then not Recolor"), ["lens_blur"], "Changed Only ticks no part of Recolor on its own");
+
+    open_save_window(&mut h, "Without");
+    click(&mut h, "effectInclude:recolor");
+    h.step();
+    let fields = saved_fields(&mut h, "Without");
+    assert!(fields.iter().any(|f| f == "lens_blur"), "{fields:?}");
+    assert!(!fields.iter().any(|f| f.starts_with("recolor")), "an unticked Recolor leaves all of it out: {fields:?}");
+
+    open_save_window(&mut h, "Only");
+    click(&mut h, "effectInclude:none");
+    h.step();
+    click(&mut h, "effectInclude:recolor");
+    h.step();
+    assert_eq!(saved_fields(&mut h, "Only"), RECOLOR, "one tick takes all of Recolor");
+
+    open_save_window(&mut h, "Everything");
+    click(&mut h, "effectInclude:none");
+    h.step();
+    click(&mut h, "effectInclude:all");
+    h.step();
+    assert!(saved_fields(&mut h, "Everything").is_empty(), "every box ticked is the whole preset");
+}
+
+#[test]
+fn preset_summary_names_lens_blur_and_recolor_once() {
+    let mut h = setup();
+    let values = json!({"lens_blur": 40, "recolor": 50, "recolor_r": 0.75, "recolor_from_b": 0.5});
+    exec(&mut h, "mask.adjust", json!({"values": values}));
+    exec(&mut h, "mask.saveEffect", json!({"name": "Both"}));
+    // saved before Recolor was one box: only one of its colour channels
+    exec(&mut h, "mask.saveEffect", json!({"name": "Part", "fields": ["recolor_r"]}));
+    let summary = |h: &Headless, name: &str| {
+        let e = h.app.session.mask_effects.iter().find(|e| e.name == name).expect("saved");
+        crate::panels::mask_effects::summary(e)
+    };
+    assert_eq!(summary(&h, "Both"), "Lens Blur +40 · Recolor +50");
+    assert_eq!(summary(&h, "Part"), "Recolor");
+
+    exec(&mut h, "mask.adjust", json!({"values": {"lens_blur": 0, "recolor": 20, "recolor_r": 0, "recolor_from_b": 0}}));
+    exec(&mut h, "mask.applyEffect", json!({"name": "Part"}));
+    let a = mask(&h).adjust;
+    assert_eq!((a.recolor, a.recolor_r, a.recolor_from_b), (20.0, 0.75, 0.0), "only the part the preset holds");
+}

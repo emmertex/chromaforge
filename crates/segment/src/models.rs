@@ -258,7 +258,7 @@ pub const MIGAN: ModelInfo = ModelInfo {
     license_name: "MIT",
     license_url: "https://github.com/Picsart-AI-Research/MI-GAN/blob/main/LICENSE-WEIGHTS",
     page_url: "https://github.com/Picsart-AI-Research/MI-GAN",
-    default_mirrors: &["https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64"],
+    default_mirrors: &["https://huggingface.co/andraniksargsyan/migan/resolve/1538c135034b8cfe7a8472f34d09c8a5a45b17a7"],
     mirrors_env: "MIGAN_MIRRORS",
     offered: true,
     companions: &[],

@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 
 use crate::i18n::tr;
@@ -282,11 +283,20 @@ pub fn paint_item(ui: &Ui, t: &Tokens, rect: Rect, n: usize, hovered: bool) {
 
 pub fn text_in(ui: &Ui, r: Rect, text: &str, font: egui::FontId, color: egui::Color32) {
     let g = crate::widgets::one_line(ui.painter(), text, font, color, (r.width() - 2.0).max(8.0));
+    whole_in(ui, r, &g, text);
     ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, color);
+}
+
+/// The whole of a text shortened to `r`, under the pointer (it only hovers: the row still answers a press).
+fn whole_in(ui: &Ui, r: Rect, shown: &egui::Galley, text: &str) {
+    if shown.elided {
+        ui.interact(r, ui.id().with(("whole", r.min.x as i32, r.min.y as i32)), Sense::hover()).on_hover_text(text);
+    }
 }
 
 pub fn info_in(ui: &Ui, t: &Tokens, r: Rect, text: &str) {
     let g = crate::widgets::one_line(ui.painter(), text, t.font(11.0), t.text_dim, (r.width() - 2.0).max(8.0));
+    whole_in(ui, r, &g, text);
     ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).galley(pos2(r.right() - g.size().x, r.center().y - g.size().y / 2.0), g, t.text_dim);
 }
 
@@ -515,7 +525,7 @@ pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut dra
         }
         ui.ctx().request_repaint();
     }
-    let out = area.show_viewport(ui, |ui, view| {
+    let out = area.show_viewport_following(ui, |ui, view| {
         ui.set_height(total);
         let (first, end) = rows_in_view(&tops, view.top(), view.bottom());
         drawn = first..end;

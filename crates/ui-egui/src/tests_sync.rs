@@ -130,6 +130,41 @@ fn counts(h: &Headless) -> crate::state::SyncCounts {
     }
 }
 
+/// A conflict the explicit read leaves is said, not passed over as "up to date".
+#[test]
+fn synchronize_says_which_conflicts_it_left() {
+    let dir = Scratch::new("left-conflict");
+    write_png(&dir.path("trip/a.png"), 1);
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [dir.path("trip")]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    session.execute("photo.rate", &json!({"ids": [id], "rating": 4})).unwrap();
+    session.execute("photo.saveMetadataToFile", &json!({"ids": [id]})).unwrap();
+    session.execute("photo.rate", &json!({"ids": [id], "rating": 5})).unwrap();
+    // the sidecar changes too, and is dated before the photo came in (a restored copy keeps its old time)
+    let side = dir.path("trip/a.xmp");
+    let text = std::fs::read_to_string(&side).unwrap().replace("Rating=\"4\"", "Rating=\"2\"").replace(">4</xmp:Rating>", ">2</xmp:Rating>");
+    std::fs::write(&side, text).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&side).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800)).unwrap();
+    drop(file);
+    let app = LccApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1200.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    open_and_scan(&mut h, &dir.path("trip"));
+    let mut dlg = h.app.ui.dialog.take().expect("the dialog is open");
+    if let Dialog::SynchronizeFolder { read_metadata, .. } = &mut dlg {
+        *read_metadata = true;
+    }
+    h.app.ui.dialog = Some(dlg);
+    synchronize(&mut h);
+    let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(toast.contains("marked as metadata conflicts") && !toast.contains("up to date"), "{toast:?}");
+    assert_eq!(h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.rating), Some(5));
+}
+
 #[test]
 fn the_dialog_says_what_changed_in_the_folder() {
     let dir = Scratch::new("counts");

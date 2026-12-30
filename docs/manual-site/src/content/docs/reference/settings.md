@@ -27,13 +27,14 @@ sidebar:
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
   on the left.
 - **Grading Mode**: Witchcraft or Eboda; see [Two grading modes](../../develop/colour/#two-grading-modes).
-- **Language**: the app's language; English first, then by each language's own name.
+- **Language**: the app's language. **System default** follows your system's preferred languages (see [Languages](../../platforms/languages/)); below it, English first, then by each language's own name.
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
 - **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
   highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
   holding Alt/Option as the window appears asks once).
+- **New catalogs ▸ Back up catalog**: the backup schedule a catalog starts with (never, every time the app exits, once a day, once a week, once a month; once a week unless you change it). It applies to catalogs made from now on, including the new one a Lightroom or Capture One import can make; a catalog that already exists keeps its own schedule. Change one catalog's schedule in **Edit ▸ Catalog Settings…**.
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
@@ -99,6 +100,15 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   it scores.
 - **Sidecar names**: how sidecars are named beside the raw.
 
+### Metadata in image files
+- **Write pending metadata into image files when quitting** (off by default; also **Metadata ▸ Image File Metadata ▸ Write
+  Pending Metadata When Quitting**): the app keeps track of metadata changes to JPEG originals that were never checked, too.
+  When some wait to be written as you quit, it asks: **Write and Quit**, **Quit Without Writing** or **Cancel**.
+  Not on Android, which can end an app without asking: there such changes are always kept track of, for **Write Pending
+  Metadata Now**.
+- **Compared, read and written**: rating, label, flag, title, caption, keywords, people, creator, copyright and GPS, each on
+  or off (flag and GPS are off by default). See [Metadata and sidecars](../../library/metadata/).
+
 ### Folder polling and drag and drop
 - **Check folders for new photos** every so often, and as soon as the system reports a change in one of the library's
   folders (a few seconds later; network shares that send no notices are still checked every few minutes); new photos are offered ("N new") or added at once. New folders
@@ -134,7 +144,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   use, and **Test my machine**.
 
 ### Thumbnail cache and local folders
-- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**.
+- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**. A preview kept under two names is stored and counted once, where the drive can share files (hard links).
 - **Forget unchanged photos**: photos seen in Local but never added or changed leave the catalog after a while.
   Files stay on disk.
 
@@ -152,6 +162,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 ## Display
 - **Monitor profile**: the screen's own profile, an ICC file you choose, or sRGB. Photos are shown through it, so
   colours are right on wide-gamut and calibrated displays; histogram, caches and exports are not affected.
+  The screen's own profile is that of the monitor showing most of the window: move the window to another monitor
+  and the photos follow once the window rests there (Wayland doesn't say where a window is, so there it is the first
+  display's). The Secondary
+  Display uses the main window's profile. A profile you choose stays whatever monitor the window is on.
   HDR screens: [Display and HDR](../../platforms/desktop/#display-and-hdr).
 
 ## Interface
@@ -256,10 +270,10 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   lists them); `view.toolProfileEdit {op, …}` changes your own. The Modern layout's cards show their sections whole.
 
 ### Tool Row and Masking
-- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles and
+  Reset). Edit can't be hidden. Right-click any button of the row to do the same (`panel.show`). Hiding the tool in use goes back to the Edit panels, and starting a hidden tool (from its key or menu) shows its button again. Drag a button
   along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
-  The order is saved with the catalog.
+  The order and the hidden buttons are saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can
   move and resize. Feather, Refine Edges and the mask's sliders stay in the panel. Right-click the window, or a mask,
   to dock it again (`view.masksDetached {on}`).

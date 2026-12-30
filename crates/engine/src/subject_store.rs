@@ -233,7 +233,7 @@ impl lcc_pipeline::auto_mask::SubjectStore for DiskStore {
         // recency for the cap without a write for every read: remembered for this session, and a file not used for a
         // long while has its date brought forward (for the sessions after)
         self.touch(key);
-        let now = std::time::SystemTime::now();
+        let now = lcc_watch::system_now();
         let unused = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
         if unused.is_some_and(|d| d > STALE)
             && let Ok(f) = std::fs::File::options().write(true).open(&path)

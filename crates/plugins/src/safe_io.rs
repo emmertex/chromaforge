@@ -28,12 +28,10 @@ fn pid() -> u32 {
     }
 }
 
-/// Sync a folder so a rename in it is durable (POSIX; opening a folder fails on Windows, where
-/// NTFS journals the rename, so errors are ignored).
+/// Sync a folder so a rename in it is durable ([`lcc_sysmem::sync_folder`]; nothing to do on
+/// Windows, where NTFS journals the rename). The write has already happened, so errors are ignored.
 pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    let _ = lcc_sysmem::sync_folder(dir);
 }
 
 /// A new temp file next to `path`.
@@ -59,7 +57,7 @@ fn replace(path: &Path, bytes: &[u8], verify: &dyn Fn(&Path) -> std::io::Result<
     let r = (|| {
         verify(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        lcc_sysmem::sync_file(&f, false)?;
         std::fs::rename(&tmp, path)
     })();
     drop(f);
@@ -184,7 +182,7 @@ impl ChunkedWrite {
     /// On an error the temp file goes and the target is as it was.
     pub(crate) fn finish(mut self) -> std::io::Result<u64> {
         let f = self.file.take().ok_or_else(|| std::io::Error::other("the write has ended"))?;
-        f.sync_all()?;
+        lcc_sysmem::sync_file(&f, false)?;
         drop(f);
         exists_check(&self.target, self.overwrite)?;
         std::fs::rename(&self.tmp, &self.target)?;
@@ -337,6 +335,23 @@ mod tests {
         assert_eq!(read_capped(&p, 11).unwrap().len(), 10, "below");
         assert_eq!(read_capped(&p, 9).unwrap_err().kind(), std::io::ErrorKind::InvalidData, "above");
         assert_eq!(read_capped(&d.join("none"), 9).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A writable root on an SMB share (issue #1407) refuses the full flush: both kinds of write go through.
+    #[test]
+    fn writes_go_through_where_the_full_flush_is_refused() {
+        let d = tmp("smb");
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let file_and_folder = if cfg!(windows) { 1 } else { 2 };
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        write_atomic(&d.join("a.json"), b"one").unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, file_and_folder, "write_atomic");
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        let mut w = ChunkedWrite::begin(&d.join("b.bin"), false).unwrap();
+        w.write(b"two").unwrap();
+        assert_eq!(w.finish().unwrap(), 3);
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, file_and_folder, "chunked write");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
