@@ -261,6 +261,12 @@
       "sort": "row"
     },
     {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "lc-face-gpu-status",
+      "sort": "infra",
+      "reason": "asks once where face recognition would run and keeps the answer; writes nothing, safe to drop"
+    },
+    {
       "file": "crates/engine/src/cmd/geocode.rs",
       "thread": "place-names-download",
       "sort": "row"
@@ -458,6 +464,12 @@
       "reason": "worker/pool/debounced writer owned by the session"
     },
     {
+      "file": "crates/engine/src/embedded_sync.rs",
+      "thread": "lc-image-metadata",
+      "sort": "caller",
+      "reason": "works on the files of one EmbeddedJob, which holds the row; it can outlive a job that was stopped by the file in hand"
+    },
+    {
       "file": "crates/engine/src/enhance.rs",
       "thread": "enhance",
       "sort": "row"
@@ -536,8 +548,13 @@
       "sort": "row"
     },
     {
-      "file": "crates/engine/src/genfill.rs",
+      "file": "crates/engine/src/genfill_send/native.rs",
       "thread": "genfill",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/genfill_send/native.rs",
+      "thread": "genfill plan",
       "sort": "row"
     },
     {
@@ -783,6 +800,18 @@
     {
       "file": "crates/gpu/src/init.rs",
       "thread": "lc-gpu-device",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/deadline.rs",
+      "thread": "lc-gpu-bounded",
+      "sort": "infra",
+      "reason": "one driver call waited for with a limit; left behind in the driver when it passes, writes nothing"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-list",
       "sort": "infra",
       "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
     },

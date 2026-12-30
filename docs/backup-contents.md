@@ -68,6 +68,7 @@ None of this belongs to one library, so no backup of a library holds it, and a r
 | `connections.json` | not decided | the connected services (machine-local); what a restore does with it is not decided |
 | `genfill-consent.json` | not decided | the generative-fill terms accepted (machine-local); what a restore does with it is not decided |
 | `genfill-keys.json` | a secret | the API keys of the generative-fill services |
+| `genfill-keys.lock` | a working file | the lock a change to the generative-fill keys is made under |
 | `credentials.enc` | a secret | the credentials of the connected services |
 | `credentials.json` | a secret | which credentials are stored |
 | `instance.json` | a secret | a token and the process id of the running copy |
@@ -75,6 +76,7 @@ None of this belongs to one library, so no backup of a library holds it, and a r
 | `immich/` | large, built again on demand | the Immich accounts' cache |
 | `logs/` | a working file | the log files |
 | `window-init.marker` | a working file | a marker that a window opened, to notice a graphics failure |
+| `window-hung` | a working file | which graphics backends hung or died while a window was starting |
 | `window-lost` | a working file | which graphics backend a window lost its device with |
 | `window-renderer-2` | a working file | the graphics backend chosen for the window |
 | `gpu-init.marker` | a working file | a marker that the graphics card was being set up, to notice a failure |

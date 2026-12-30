@@ -60,6 +60,7 @@ pub mod doc_path;
 pub mod duplicates;
 pub mod dust_map;
 pub mod email;
+pub mod embedded_sync;
 pub mod enhance;
 mod errors;
 pub mod expand;
@@ -96,6 +97,7 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+pub mod genfill_send;
 pub mod guard;
 pub mod hdr_texture;
 pub mod history_groups;
@@ -185,6 +187,7 @@ pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
 mod sidecar_owner;
+pub use sidecar_owner::path_key;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
 mod skip_record;
@@ -608,6 +611,12 @@ pub struct Session {
     pub(crate) appearance: identity::Appearance,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
+    /// Which metadata categories go into image files, and whether pending changes are written when quitting ([`embedded_sync`]).
+    pub embedded: embedded_sync::EmbeddedPrefs,
+    /// The image-file metadata job waiting for its pump; dropped when another library opens.
+    pub embedded_run: embedded_sync::Run,
+    /// Where the app runs: what can be done with image files there ([`embedded_sync::Host`]).
+    pub host: embedded_sync::Host,
     /// A catalog read off the interface's thread ([`library::load_catalog`]) waiting for the
     /// next [`Session::open_library`] of its folder, which takes it instead of reading it again.
     pub(crate) staged_catalog: Option<library::LoadedCatalog>,
@@ -633,6 +642,9 @@ pub struct Session {
     pub(crate) filter_analyses: cmd::plugin_filters::Analyses,
     /// Where the host keeps face models (one folder each); `None` where there is no file system (the web).
     pub face_models_dir: Option<std::path::PathBuf>,
+    /// Commands run on a thread that draws a window: a status of the graphics cards answers with what is known and has
+    /// them listed in the background, instead of waiting for a driver that may never answer.
+    pub draws_a_window: bool,
     /// Where the host keeps shared AI / ML models (CLIP embeddings, scoring/culling/orientation heads); `None` on the web.
     pub ml_models_dir: Option<std::path::PathBuf>,
     /// Face model downloads started this session (the staged files wait in `<face_models_dir>/.downloads`).
@@ -1167,6 +1179,9 @@ impl Session {
             appearance: Default::default(),
             stems: Default::default(),
             folder_metadata: None,
+            embedded: Default::default(),
+            embedded_run: Default::default(),
+            host: Default::default(),
             staged_catalog: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -1180,6 +1195,7 @@ impl Session {
             ml: Default::default(),
             filter_analyses: Default::default(),
             face_models_dir: None,
+            draws_a_window: false,
             ml_models_dir: None,
             face_downloads: Default::default(),
             lens_db: Default::default(),
@@ -1381,6 +1397,7 @@ impl Session {
         "folder.metadataPump",
         "immich.setSync",
         "immich.sync",
+        "photo.embeddedMetadataPump",
         "remote.pump",
         "sync.answer",
         "sync.now",
@@ -1761,7 +1778,12 @@ impl Session {
             match op {
                 Op::SetContent { id, .. } => {
                     seen.invalidated.push(*id);
-                    seen.replaced.push(*id);
+                    let before = self.catalog.photo(*id);
+                    seen.replaced.push(ReplacedFile {
+                        id: *id,
+                        hash: before.and_then(|p| p.content_hash.clone()),
+                        pixels: before.map(|p| media::content_key(p)),
+                    });
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } => {
                     seen.invalidated.push(*id);
@@ -1779,6 +1801,9 @@ impl Session {
                 _ => {}
             }
         }
+        // metadata is not written any more into a file that the photo leaves or that was replaced (whoever moves files on
+        // disk has waited for that before: `settle_embedded_write`)
+        self.call_off_embedded_write(|id| seen.invalidated.contains(&id));
         Ok(seen)
     }
 
@@ -1796,15 +1821,15 @@ impl Session {
             // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
             crate::subject_store::library_grew(self.catalog.len());
         }
-        for id in &replaced {
-            self.ml.content_replaced(*id);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        for id in replaced {
+        for ReplacedFile { id, hash, pixels } in replaced {
+            // (the app wrote metadata into the file: other bytes, the same picture)
+            if self.catalog.photo(id).is_some_and(|p| p.content_hash != hash && pixels.is_some_and(|key| media::content_key(p) == key)) {
+                continue;
+            }
+            self.ml.content_replaced(id);
+            #[cfg(not(target_arch = "wasm32"))]
             self.faces.content_replaced(id);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = replaced;
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -2179,6 +2204,9 @@ impl Session {
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
         if entry.folder.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves_of(entry).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        }
+        if entry.folder.is_some() {
+            self.settle_embedded_folders().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
         }
         rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
@@ -3633,11 +3661,20 @@ pub fn json_delta(old: &Value, new: &Value) -> Option<Value> {
 struct Applying {
     /// Photos the op replaces or removes: their decoded sources go.
     invalidated: Vec<PhotoId>,
-    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524).
-    replaced: Vec<PhotoId>,
+    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524), unless
+    /// the pixels are the same.
+    replaced: Vec<ReplacedFile>,
     /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
     moved: Vec<PhotoId>,
     added_photo: bool,
+}
+
+/// A photo whose file an op replaces, as it was before: its content hash, and what named its pixels (`None`: the photo is
+/// not there yet).
+struct ReplacedFile {
+    id: PhotoId,
+    hash: Option<String>,
+    pixels: Option<String>,
 }
 
 /// Whether `op` changes where a photo's file is, or removes or replaces it.
@@ -3745,6 +3782,9 @@ mod tests_dng_validate;
 mod tests_edit_in;
 #[cfg(test)]
 mod tests_edit_roundtrip;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_embedded_sync;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_enhance;

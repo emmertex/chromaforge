@@ -73,6 +73,8 @@ mod drop_overlay;
 pub mod duplicates_ui;
 mod edit_in;
 pub mod email_photo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod embedded_ui;
 mod enhance_pump;
 pub mod enhance_ui;
 mod export_detail;
@@ -95,7 +97,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;
@@ -341,6 +342,8 @@ mod tests_edit_panels;
 #[cfg(test)]
 mod tests_edit_sections;
 #[cfg(test)]
+mod tests_embedded_ui;
+#[cfg(test)]
 mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
@@ -390,6 +393,8 @@ mod tests_footer_switches;
 mod tests_footer_tooltips;
 #[cfg(test)]
 mod tests_genfill_retired;
+#[cfg(test)]
+mod tests_genfill_send;
 #[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
@@ -607,6 +612,8 @@ mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
 #[cfg(test)]
+mod tests_quit_metadata;
+#[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_rating;
@@ -634,6 +641,8 @@ mod tests_rules_editor;
 mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
+#[cfg(test)]
+mod tests_second_menu;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
@@ -678,6 +687,8 @@ mod tests_space_hold;
 mod tests_speed_edit;
 #[cfg(test)]
 mod tests_stand_in_crop;
+#[cfg(test)]
+mod tests_startup_graphics;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
@@ -1241,6 +1252,9 @@ pub enum QuitPrompt {
     Switch { text: String, then: PendingSwitch },
     /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
     BackupIncomplete(String),
+    /// Metadata changes wait to be written into their image files (issue #2258): Write and Quit, Quit Without Writing, or
+    /// Cancel. It stays up while they are written, and when some could not be.
+    Metadata(String),
 }
 
 impl QuitPrompt {
@@ -1252,7 +1266,7 @@ impl QuitPrompt {
             | QuitPrompt::Backup(text)
             | QuitPrompt::BackupFailed(text)
             | QuitPrompt::Switch { text, .. } => text,
-            QuitPrompt::BackupIncomplete(text) => text,
+            QuitPrompt::BackupIncomplete(text) | QuitPrompt::Metadata(text) => text,
         }
     }
 }
@@ -1364,6 +1378,8 @@ pub struct LccApp {
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
     /// what only the user may do (allow a plug-in's permission) ignores a click in it.
     pub(crate) synthetic_frame: bool,
+    /// Where a send to a paid service stands: the person's press, and when something else last acted.
+    pub(crate) send_ui: panels::genfill_send::SendUi,
     /// Input the test harness gives as the user's ([`headless::Headless::click_as_user`]): one
     /// event per frame, never marked synthetic. Nothing outside the harness fills it.
     pub(crate) user_events: Vec<egui::Event>,
@@ -1983,6 +1999,7 @@ impl LccApp {
             plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
+            send_ui: Default::default(),
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
@@ -2219,6 +2236,13 @@ impl LccApp {
     /// shows the collection it made. ([`LccApp::run_typed`], an agent's way in, adds nothing.)
     fn as_a_person(id: &str, mut params: Value) -> Value {
         if id == "album.saveQuick" {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
+        // the metadata inside image files: the window that says what would be done, or was (a call that names
+        // `background` pumps the job itself)
+        if !cfg!(target_arch = "wasm32") && menubar::is_image_file_job(id) && params.get("background").is_none() {
             let mut object = params.as_object().cloned().unwrap_or_default();
             object.entry("show").or_insert(Value::Bool(true));
             params = Value::Object(object);
@@ -3409,17 +3433,25 @@ impl LccApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise, the device warm-up). Metadata still being written into an image file
+    /// is given up at once, and gets the same time to take the new file away it was writing beside the
+    /// original. `false`: the deadline passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
+        self.session.embedded_stop();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = web_time::Instant::now();
+        let (t0, limit) = (web_time::Instant::now(), timeout);
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lcc_engine::gpu::wait_idle(timeout);
-        stopped && idle
+        #[cfg(not(target_arch = "wasm32"))]
+        let timeout = limit.saturating_sub(t0.elapsed());
+        let files = self.session.embedded_files_done(timeout);
+        if !files {
+            log::warn!("quit: an image file was still being written, and a temporary file may be left beside it");
+        }
+        stopped && idle && files
     }
 
     /// Whether the GPU of the HDR output has room for zoomed views' recent HDR windows on this
@@ -3652,6 +3684,11 @@ impl LccApp {
         read_originals::tick(self);
         self.lap(&mut lap, "logic.readOriginals");
         tasks::poll(self, ctx);
+        // a paid fill asks before each request: answered here, so a hidden window doesn't hold it up
+        self.session.genfill_answer_waiting();
+        if self.session.genfill.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.lap(&mut lap, "logic.tasks");
         #[cfg(not(target_arch = "wasm32"))]
         panels::update::poll(self, ctx);
@@ -3798,6 +3835,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
             self.ui.sidecars_waiting = waiting;
+            if ready {
+                embedded_ui::poll(self, ctx);
+            }
         }
         self.lap(&mut lap, "logic.sidecars");
         // Settings → Import: open the import review when a camera or card is connected
@@ -3964,6 +4004,8 @@ impl LccApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        // (each time: opening another library can bring another session)
+        self.session.draws_a_window = true;
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4298,6 +4340,9 @@ impl LccApp {
             raw.hovered_files = self.drop_hover.iter().map(|p| egui::HoveredFile { path: file(p), ..Default::default() }).collect();
         }
         self.synthetic_frame = !self.synthetic.is_empty();
+        if self.synthetic_frame {
+            panels::genfill_send::outside(self);
+        }
         if self.synthetic.is_empty() {
             if !self.user_events.is_empty() {
                 let e = self.user_events.remove(0);
@@ -4578,6 +4623,7 @@ impl LccApp {
         self.lap(&mut lap, "prep.tick");
         if !held {
             crate::panels::genfill::frame(self, &ctx);
+            crate::panels::genfill_send::frame(self, &ctx);
         }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {

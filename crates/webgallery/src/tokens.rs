@@ -1,7 +1,7 @@
 //! Caption templates: `{field}` tokens replaced from a photo's metadata. Fields are whatever the
 //! caller's map holds (the engine fills `title`, `caption`, `filename`, `date`, `camera`, `lens`,
 //! `copyright`, `creator`, `keywords`, `rating`, `iso`, `aperture`, `shutter`, `focal`). An unknown
-//! token expands to nothing, `{{`/`}}` are literal braces, and whitespace-only output is empty.
+//! token expands to nothing, names are case-insensitive, `{{`/`}}` are literal braces, and whitespace-only output is empty.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +33,8 @@ pub fn expand(template: &str, fields: &BTreeMap<String, String>) -> String {
                     name.push(n);
                 }
                 if closed {
-                    if let Some(v) = fields.get(name.trim()) {
+                    // (a token's name in any case, as page text has it: `{Title}` is `{title}`)
+                    if let Some(v) = fields.get(name.trim().to_ascii_lowercase().as_str()) {
                         out.push_str(v);
                     }
                 } else {
@@ -57,6 +58,7 @@ mod tests {
         f.insert("title".to_string(), "Dunes".to_string());
         f.insert("camera".to_string(), "X100".to_string());
         assert_eq!(expand("{title} — {camera}", &f), "Dunes — X100");
+        assert_eq!(expand("{Title} / {CAMERA} / { Title }", &f), "Dunes / X100 / Dunes");
         assert_eq!(expand("{nope}", &f), "");
         assert_eq!(expand("{{literal}} {title", &f), "{literal} {title");
         assert_eq!(expand("  {missing}  ", &f), "");

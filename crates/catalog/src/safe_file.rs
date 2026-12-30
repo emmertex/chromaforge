@@ -51,6 +51,7 @@ thread_local! {
     static SYNCS: Cell<u64> = const { Cell::new(0) };
     static SPOIL: Cell<bool> = const { Cell::new(false) };
     static FAIL_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
+    static FOREIGN_OWNER: Cell<bool> = const { Cell::new(false) };
 }
 
 #[doc(hidden)]
@@ -129,6 +130,24 @@ impl Drop for DirSyncFaultGuard {
     }
 }
 
+/// Test fault injection (any crate): while the guard lives, a file replaced by [`replace_verified_same_owner_if`]
+/// **on the calling thread** counts as another user's, whose owner a new file can't be given.
+#[doc(hidden)]
+pub fn foreign_owner() -> ForeignOwnerGuard {
+    FOREIGN_OWNER.with(|c| c.set(true));
+    ForeignOwnerGuard(())
+}
+
+/// Ends a [`foreign_owner`] when dropped.
+#[doc(hidden)]
+pub struct ForeignOwnerGuard(());
+
+impl Drop for ForeignOwnerGuard {
+    fn drop(&mut self) {
+        FOREIGN_OWNER.with(|c| c.set(false));
+    }
+}
+
 /// Under [`spoil_written_files`]: change the first byte of the file at `path`.
 fn spoil(path: &Path) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
@@ -198,6 +217,11 @@ pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    create_temp_mode(path, None)
+}
+
+/// A new temp file beside `path`, with `mode` from the moment it exists (Unix).
+fn create_temp_mode(path: &Path, mode: Option<u32>) -> io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     if path.file_name().is_none() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a file path", path.display())));
@@ -205,7 +229,15 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     let dir = parent_of(path);
     for _ in 0..1000 {
         let tmp = dir.join(format!(".{}-{}-{}.tmp", lcc_brand::BINARY, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match open.open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -215,7 +247,15 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64)> {
-    let (tmp, file) = create_temp(path)?;
+    write_temp_into(create_temp(path)?, sync, fill)
+}
+
+/// [`write_temp`] into a temp file already made.
+fn write_temp_into(
+    (tmp, file): (PathBuf, File),
+    sync: Option<&dyn WriteProgress>,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<(PathBuf, u64)> {
     let r = (|| {
         let limit = FAIL_AFTER.with(Cell::get);
         let mut w = Limited { inner: io::BufWriter::with_capacity(1 << 20, file), n: 0, limit };
@@ -266,6 +306,21 @@ pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io
     replace_with(path, true, fill)
 }
 
+/// [`write_atomic`] for a file that holds secrets: the temp file is private (0600) from the moment it exists, and so
+/// is the file after, whatever the mode of the one it replaces. A link is written through. Windows relies on the
+/// folder's ACLs.
+pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let real = replace_target(path)?;
+    let path = real.as_path();
+    let made = create_temp_mode(path, Some(0o600))?;
+    let (tmp, _) = write_temp_into(made, Some(&NoProgress), &mut |w| w.write_all(data))?;
+    if let Err(e) = rename_into_place(&tmp, path) {
+        return Err(discard_temp(&tmp, e));
+    }
+    sync_dir(parent_of(path));
+    Ok(())
+}
+
 /// Atomic replace/create without fsync (recreatable outputs only).
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_nosync_with(path, &mut |w| w.write_all(data))
@@ -301,19 +356,53 @@ pub fn replace_verified(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// `replace_verified` gated on `unchanged(target)` right before rename.
 pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<()> {
+    replace_checked(path, data, |_, _| Ok(true), &NoProgress, unchanged).map(|_| ())
+}
+
+/// [`replace_verified_if`] for a file that must stay whose it is: the new file gets the owner and group of the old one,
+/// and where the system does not allow that (another user's file in a shared folder) nothing is replaced and the answer
+/// is `false`. Unix only: elsewhere the owner is not looked at. Once `progress` says that it is
+/// [stopped](WriteProgress::stopped), the new file is taken away and the old one stays.
+pub fn replace_verified_same_owner_if(
+    path: &Path,
+    data: &[u8],
+    progress: &dyn WriteProgress,
+    unchanged: &mut dyn FnMut(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    replace_checked(path, data, keep_owner, progress, unchanged)
+}
+
+/// Why a file was not replaced: `unchanged` said no.
+pub const CHANGED_MEANWHILE: &str = "it changed while the new file was being made, so it was left as it is now; try again";
+/// Why a file was not replaced: the new one can't be trusted.
+pub const READ_BACK_DIFFERENT: &str = "the new file read back different from what was written (a failing drive or connection?), so it did not replace the original, which was left as it was";
+
+/// Replaces `path` as [`replace_verified_if`] does, if `owned(temp file, target)` says yes; whether it did.
+fn replace_checked(
+    path: &Path,
+    data: &[u8],
+    owned: fn(&Path, &Path) -> io::Result<bool>,
+    progress: &dyn WriteProgress,
+    unchanged: &mut dyn FnMut(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
     let real = replace_target(path)?;
     let path = real.as_path();
-    let (tmp, _) = write_temp(path, Some(&NoProgress), &mut |w| w.write_all(data))?;
-    let checked = match keep_mode(&tmp, path).and_then(|()| same_content(&tmp, data, &NoProgress)) {
+    let (tmp, _) = write_temp(path, Some(progress), &mut |w| write_chunks(w, data, REPLACE_CHUNK, progress))?;
+    // (before the mode is set: a file given to someone else can lose bits of it)
+    match owned(&tmp, path) {
+        Ok(true) => {}
+        other => {
+            let _ = fs::remove_file(&tmp);
+            return other;
+        }
+    }
+    let checked = match keep_mode(&tmp, path).and_then(|()| same_content(&tmp, data, progress)) {
         Ok(true) => match unchanged(path) {
             Ok(true) => rename_into_place(&tmp, path),
-            Ok(false) => Err(io::Error::other("it changed while the new file was being made, so it was left as it is now; try again")),
+            Ok(false) => Err(io::Error::other(CHANGED_MEANWHILE)),
             Err(e) => Err(e),
         },
-        Ok(false) => Err(io::Error::other(
-            "the new file read back different from what was written (a failing drive or connection?), so it did not replace the \
-             original, which was left as it was",
-        )),
+        Ok(false) => Err(io::Error::other(READ_BACK_DIFFERENT)),
         Err(e) => Err(e),
     };
     if let Err(e) = checked {
@@ -321,7 +410,33 @@ pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&
         return Err(e);
     }
     sync_dir(parent_of(path));
-    Ok(())
+    Ok(true)
+}
+
+/// Gives `tmp` the owner and group of `path` where they differ; whether it has them now. The new file is asked, not the
+/// user's own ids: which ones it gets is up to the folder and the volume (a set-group-ID folder, a network share).
+#[cfg(unix)]
+fn keep_owner(tmp: &Path, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if FOREIGN_OWNER.with(Cell::get) {
+        return Ok(false);
+    }
+    let owner = |p: &Path| fs::metadata(p).map(|m| (m.uid(), m.gid()));
+    let (old, new) = (owner(path)?, owner(tmp)?);
+    if old == new {
+        return Ok(true);
+    }
+    // (a user may give their own file to another of their groups; only the system's administrator gives files away)
+    if let Err(e) = std::os::unix::fs::chown(tmp, (old.0 != new.0).then_some(old.0), (old.1 != new.1).then_some(old.1)) {
+        log::info!("a new file for {} can't be given its owner and group ({e})", path.display());
+        return Ok(false);
+    }
+    Ok(owner(tmp)? == old)
+}
+
+#[cfg(not(unix))]
+fn keep_owner(_: &Path, _: &Path) -> io::Result<bool> {
+    Ok(!FOREIGN_OWNER.with(Cell::get))
 }
 
 /// Give `tmp` what `path` has that survives a replace: its extended attributes, then (Unix) its `0o777` permission bits
@@ -456,11 +571,32 @@ pub fn first_free_numbered_below(stem: &str, ext: Option<&str>, from: u32, below
     (from..below).map(|n| numbered_name(stem, ext, n)).find(|name| free(name))
 }
 const PROGRESS_CHUNK: usize = 4 << 20;
+/// The same for a file that replaces another: what is written or read, at most, after its write was stopped.
+const REPLACE_CHUNK: usize = 1 << 20;
 
 pub trait WriteProgress {
     fn wrote(&self, n: usize);
     fn read_back(&self, n: usize);
     fn flushing(&self, flush: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+    /// Whether nobody wants the file any more, asked after each chunk that is written and before each that is read: the
+    /// write then ends with an error, and its temp file is removed.
+    fn stopped(&self) -> bool {
+        false
+    }
+}
+
+/// Writes `data` to `w`, `size` bytes at a time, until `progress` says to stop.
+fn write_chunks(w: &mut dyn Write, data: &[u8], size: usize, progress: &dyn WriteProgress) -> io::Result<()> {
+    for chunk in data.chunks(size.max(1)) {
+        w.write_all(chunk)?;
+        progress.wrote(chunk.len());
+        go_on(progress)?;
+    }
+    Ok(())
+}
+
+fn go_on(progress: &dyn WriteProgress) -> io::Result<()> {
+    if progress.stopped() { Err(io::Error::other("the work was stopped")) } else { Ok(()) }
 }
 
 pub struct NoProgress;
@@ -478,13 +614,7 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (tmp, _) = write_temp(&first, Some(progress), &mut |w| {
-        for chunk in data.chunks(PROGRESS_CHUNK) {
-            w.write_all(chunk)?;
-            progress.wrote(chunk.len());
-        }
-        Ok(())
-    })?;
+    let (tmp, _) = write_temp(&first, Some(progress), &mut |w| write_chunks(w, data, PROGRESS_CHUNK, progress))?;
     let r = (|| {
         // Read-back verification (issue #134 point 4) for DNG conversions and merges.
         if !same_content(&tmp, data, progress)? {
@@ -531,15 +661,57 @@ pub fn same_content_as(path: &Path, data: &[u8]) -> io::Result<bool> {
     same_content(path, data, &NoProgress)
 }
 
-fn same_content(path: &Path, data: &[u8], progress: &dyn WriteProgress) -> io::Result<bool> {
-    use std::io::Read;
+/// The file at `path`, open, when it holds exactly `data`. Reading it can take long, and goes on after the file was moved
+/// or deleted: [`is_at`] says whether the name still leads to it. An error once `progress` is stopped.
+pub fn open_same_content(path: &Path, data: &[u8], progress: &dyn WriteProgress) -> io::Result<Option<File>> {
     let mut f = File::open(path)?;
+    Ok(holds(&mut f, data, progress)?.then_some(f))
+}
+
+/// Whether `path` itself (not a link there) is the name of the open `file`: not when that was moved or deleted, also if
+/// another file has taken the name since.
+pub fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    let there = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let ours = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        {
+            use winapi_util::{Handle, file::information};
+            let (a, b) = (information(file)?, information(&Handle::from_path_any(path)?)?);
+            // (some volumes number no files: the length and the time have to do there)
+            if a.file_index() != 0 && b.file_index() != 0 {
+                return Ok(same_file_id((a.volume_serial_number(), a.file_index()), (b.volume_serial_number(), b.file_index())));
+            }
+        }
+        Ok(ours.len() == there.len() && ours.modified().ok() == there.modified().ok())
+    }
+}
+
+fn same_content(path: &Path, data: &[u8], progress: &dyn WriteProgress) -> io::Result<bool> {
+    holds(&mut File::open(path)?, data, progress)
+}
+
+/// Whether the whole of `f`, just opened, is `data`.
+fn holds(f: &mut File, data: &[u8], progress: &dyn WriteProgress) -> io::Result<bool> {
+    use std::io::Read;
     if f.metadata()?.len() != data.len() as u64 {
         return Ok(false);
     }
     let mut buf = vec![0u8; 1 << 20];
     let mut at = 0usize;
     loop {
+        go_on(progress)?;
         let k = match f.read(&mut buf) {
             Ok(0) => return Ok(at == data.len()),
             Ok(k) => k,
@@ -620,6 +792,26 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             (Ok(x), Ok(y)) => x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
             _ => false,
         }
+    }
+}
+
+/// How many names (hard links) the file at `path` has on disk: replacing it under one parts it from the others. A
+/// symbolic link is not for this (Unix counts the link's own names, Windows those of the file it leads to). 1 where
+/// there are no hard links to ask about.
+pub fn link_count(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).map(|m| m.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use winapi_util::{Handle, file::information};
+        information(&Handle::from_path_any(path)?).map(|i| i.number_of_links())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::symlink_metadata(path).map(|_| 1)
     }
 }
 
@@ -1042,6 +1234,56 @@ mod tests {
     }
 
     #[test]
+    fn a_files_names_are_counted() {
+        let d = lcc_testkit::TempDir::new("safe-file-link-count");
+        let (p, linked) = (d.path().join("IMG_1.jpg"), d.path().join("linked.jpg"));
+        assert!(link_count(&p).is_err(), "nothing there to count");
+        fs::write(&p, b"original").unwrap();
+        assert_eq!(link_count(&p).unwrap(), 1);
+        if let Err(e) = fs::hard_link(&p, &linked) {
+            lcc_testkit::skip!(System, "no hard links on this volume: {e}");
+            return;
+        }
+        assert_eq!((link_count(&p).unwrap(), link_count(&linked).unwrap()), (2, 2));
+        fs::remove_file(&linked).unwrap();
+        assert_eq!(link_count(&p).unwrap(), 1);
+    }
+
+    /// A file that was compared is told from what is at its name later: nothing, or another file, even one that says the
+    /// same.
+    #[test]
+    fn a_compared_file_is_told_from_what_takes_its_name() {
+        let d = lcc_testkit::TempDir::new("safe-file-is-at");
+        let (p, moved) = (d.path().join("IMG_1.jpg"), d.path().join("moved.jpg"));
+        assert!(open_same_content(&p, b"original", &NoProgress).is_err(), "nothing there to compare");
+        fs::write(&p, b"original").unwrap();
+        assert!(open_same_content(&p, b"0riginal", &NoProgress).unwrap().is_none());
+        assert!(open_same_content(&p, b"original, and more", &NoProgress).unwrap().is_none());
+        let file = open_same_content(&p, b"original", &NoProgress).unwrap().unwrap();
+        assert!(is_at(&file, &p).unwrap());
+        fs::rename(&p, &moved).unwrap();
+        assert!(!is_at(&file, &p).unwrap() && is_at(&file, &moved).unwrap());
+        fs::write(&p, b"original").unwrap();
+        assert!(!is_at(&file, &p).unwrap(), "a copy that took the name");
+        assert!(!is_at(&file, d.path()).unwrap(), "a folder");
+    }
+
+    /// Another user's file is not replaced by one of our own, and nothing is left beside it.
+    #[test]
+    fn a_file_whose_owner_can_not_be_kept_is_not_replaced() {
+        let d = lcc_testkit::TempDir::new("safe-file-foreign");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        {
+            let _foreign = foreign_owner();
+            assert!(!replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
+        }
+        assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
+        assert!(replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
+        assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"new".to_vec(), vec!["IMG_1.jpg".to_string()]));
+    }
+
+    #[test]
     fn same_file_sees_through_other_spellings() {
         let d = temp("same");
         let p = d.join("x.jpg");
@@ -1256,6 +1498,61 @@ mod read_back_tests {
         assert_eq!(names(d.path()), ["IMG_1.dng"], "the temp file is removed");
     }
 
+    /// Stops the write after `left` chunks, written or read.
+    struct Stops {
+        left: std::cell::Cell<usize>,
+        heard: std::cell::Cell<usize>,
+    }
+
+    impl Stops {
+        fn chunk(&self) {
+            self.left.set(self.left.get().saturating_sub(1));
+            self.heard.set(self.heard.get() + 1);
+        }
+    }
+
+    impl WriteProgress for Stops {
+        fn wrote(&self, _: usize) {
+            self.chunk();
+        }
+        fn read_back(&self, _: usize) {
+            self.chunk();
+        }
+        fn flushing(&self, flush: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+            flush()
+        }
+        fn stopped(&self) -> bool {
+            self.left.get() == 0
+        }
+    }
+
+    /// A write nobody wants any more ends at the next chunk, while the new file is written, read back, or the old one
+    /// compared: the original stays, and no temp file does.
+    #[test]
+    fn a_stopped_write_ends_soon_and_leaves_no_temp_file() {
+        let d = scratch("stopped");
+        let p = d.path().join("IMG_1.jpg");
+        let data = vec![7u8; 3 * REPLACE_CHUNK];
+        let old = vec![5u8; 3 * REPLACE_CHUNK];
+        fs::write(&p, &old).unwrap();
+        // (three chunks are written, then at least three are read back)
+        for (after, asked) in [(1, false), (3, false), (4, false), (usize::MAX, true)] {
+            let stops = Stops { left: std::cell::Cell::new(after), heard: Default::default() };
+            let mut compared = false;
+            let e = replace_verified_same_owner_if(&p, &data, &stops, &mut |at| {
+                compared = true;
+                stops.left.set(1);
+                stops.heard.set(0);
+                open_same_content(at, &old, &stops).map(|file| file.is_some())
+            })
+            .unwrap_err();
+            assert!(e.to_string().contains("stopped"), "{after}: {e}");
+            assert_eq!((stops.heard.get(), compared), (if asked { 1 } else { after }, asked), "{after}");
+            assert_eq!(names(d.path()), ["IMG_1.jpg"], "{after}");
+            assert!(fs::read(&p).unwrap() == old, "{after}: the original stays");
+        }
+    }
+
     /// Issue #134 point 4: a new file that replaces a raw (Convert / Copy as DNG) is read back too.
     #[test]
     fn a_new_file_that_reads_back_different_is_not_published() {
@@ -1323,6 +1620,27 @@ mod mode_tests {
         }
     }
 
+    /// A file of another group its user is in: a new file gets the folder's or the user's own group, and is given the
+    /// old one's.
+    #[test]
+    fn a_replace_that_keeps_the_owner_keeps_the_group() {
+        let d = lcc_testkit::TempDir::new("safe-file-group");
+        let p = file(&d, 0o640);
+        let gid = |p: &Path| fs::metadata(p).unwrap().gid();
+        let usual = gid(&p);
+        let mine = std::process::Command::new("id").arg("-G").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let gives = |g: &u32| *g != usual && std::os::unix::fs::chown(&p, None, Some(*g)).is_ok() && gid(&p) == *g;
+        let Some(group) = mine.split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(gives) else {
+            lcc_testkit::skip!(System, "the user is in one group only, or this volume keeps none");
+            return;
+        };
+        assert!(replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
+        assert_eq!((fs::read(&p).unwrap(), gid(&p), mode(&p)), (b"new".to_vec(), group, 0o640));
+        // (what the plain replace makes of it)
+        replace_verified(&p, b"newer").unwrap();
+        assert_eq!(gid(&p), usual);
+    }
+
     /// Only the permission bits: set-user-ID, set-group-ID and sticky are not carried to the new file (it may
     /// belong to whoever replaced it).
     #[test]
@@ -1344,6 +1662,26 @@ mod mode_tests {
         let p = d.path().join("IMG_2.xmp");
         write_atomic(&p, b"new").unwrap();
         assert_ne!(mode(&p), 0o600, "not the mode of another file");
+    }
+
+    #[test]
+    fn a_secret_is_written_private_through_a_link_and_leaves_no_temp_file() {
+        let d = lcc_testkit::TempDir::new("safe-file-private");
+        let real = file(&d, 0o644);
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic_private(&link, b"secret").unwrap();
+        assert_eq!((fs::read(&real).unwrap(), mode(&real)), (b"secret".to_vec(), 0o600));
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "written through, not replaced");
+        let new = d.path().join("new");
+        write_atomic_private(&new, b"secret").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        // a write that can't land leaves nothing behind
+        let folder = d.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let before = fs::read_dir(&d).unwrap().count();
+        assert!(write_atomic_private(&folder, b"secret").is_err());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), before);
     }
 
     /// Pinned as it is: a replace is a new file renamed over the old one, so a hard link to the old one keeps the

@@ -236,7 +236,7 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
     (3.0 * DIALOG_W).min(room).max(1.0)
 }
 
-/// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
+/// Help ▸ What's New: the entries not released yet and the newest releases' changelogs, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
@@ -256,7 +256,7 @@ pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
         | Dialog::LightroomQuestion { .. }
         | Dialog::LightroomStopped { .. }
         | Dialog::DeleteEffects { .. }
-        | Dialog::GenfillConsent { .. }
+        | Dialog::GenfillSend { .. }
         | Dialog::StopWaiting { .. }
         | Dialog::VignettingCreateAnyway { .. }
         | Dialog::VignettingReplace { .. }
@@ -498,7 +498,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => "Install the SAM 3 Model",
         Dialog::SamModel { .. } => "Download the SAM 3 Model?",
         Dialog::AiModels { .. } => "AI Models",
-        Dialog::GenfillConsent { .. } => "Generative Fill",
+        Dialog::GenfillSend { .. } => "Generative Fill",
         Dialog::About => "About {app}",
         Dialog::Update => "Check for Updates",
         Dialog::Shortcuts => "Keyboard Shortcuts",
@@ -2059,9 +2059,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::ChartProfile { opts } => crate::chart_profile::body(app, ui, opts),
                 Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
                 Dialog::AiModels { error } => crate::panels::ai_models::body(app, ui, error),
-                Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
-                    crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *fill, *variations)
-                }
+                Dialog::GenfillSend { plan } => crate::panels::genfill_send::body(app, ui, plan),
                 Dialog::KeywordTag {
                     editing,
                     name,
@@ -2675,8 +2673,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
                     Dialog::SamModel { error, .. } if error.is_some() || sam_failed => "Try Again",
                     Dialog::SamModel { .. } => "Download",
-                    Dialog::GenfillConsent { fill: true, .. } => "Generate",
-                    Dialog::GenfillConsent { .. } => "Remove",
+                    Dialog::GenfillSend { .. } => "Cancel",
                     Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
@@ -3633,10 +3630,7 @@ pub(crate) fn album_entries(cat: &lcc_catalog::Catalog, editing: Option<u64>) ->
 
 pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
-        Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
-            app.run("genfill.consent", json!({"provider": provider, "accept": true}))?;
-            crate::panels::genfill::send(app, provider, *index, prompt, *fill, *variations)
-        }
+        Dialog::GenfillSend { .. } => Err(lcc_engine::genfill_send::NEEDS_PRESS.into()),
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
                 app.run("library.source", json!({"kind": "all"}))?;
@@ -6631,7 +6625,8 @@ fn only_shows(dlg: &Dialog) -> bool {
     matches!(dlg, Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none())
         || matches!(
             dlg,
-            Dialog::About
+            Dialog::GenfillSend { .. }
+            | Dialog::About
             | Dialog::Shortcuts
             | Dialog::ViewOptions
             | Dialog::Settings { .. }

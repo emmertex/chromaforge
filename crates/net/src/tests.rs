@@ -899,3 +899,40 @@ fn display_leaves_out_the_query() {
     let u = Url::parse("https://Models.Example:8443/a/b.onnx?token=secret").unwrap();
     assert_eq!(u.display(), "https://models.example:8443/a/b.onnx");
 }
+
+#[test]
+fn abort_unsent_breaks_off_an_upload_but_not_the_wait_for_its_reply() {
+    // the server takes the connection and reads nothing: the upload cannot finish
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, done) = std::sync::mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
+        let held = listener.accept();
+        let _ = done.recv();
+        drop(held);
+    });
+    let c = Client::new(ClientConfig { stall_timeout: Duration::from_secs(60), ..ClientConfig::default() }).unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = flag.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        f2.store(true, Ordering::Relaxed);
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let failed = c.post(&url).body("application/octet-stream", vec![7; 32 << 20]).abort_unsent(flag).send_staged();
+    assert_eq!(failed.err(), Some((NetError::Cancelled, Stage::Send)));
+    drop(release);
+    h.join().unwrap();
+
+    // raised once the whole request has arrived: the reply is still read
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = flag.clone();
+    let (port, _, h) = serve(1, move |_| {
+        f2.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        response("200 OK", &[], b"made")
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    assert_eq!(client().post(&url).body("application/octet-stream", vec![7; 1024]).abort_unsent(flag).send().unwrap().text().unwrap(), "made");
+    h.join().unwrap();
+}

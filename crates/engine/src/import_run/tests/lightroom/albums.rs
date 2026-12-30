@@ -288,7 +288,10 @@ fn a_layout_is_not_added_to_an_album_that_was_there_and_one_that_cant_be_read_is
     let first = import(&mut s, &data, false).import;
     let creation = album(&s, first, 5).creation.clone().expect("a saved print");
     let doc = lcc_layout::Document::from_json(&creation.document).unwrap();
-    let cells: Vec<_> = doc.pages[0].cells.iter().filter_map(|c| c.as_photo()).map(|p| p.photo.clone()).collect();
+    assert!(doc.pages.is_empty(), "a saved print is its settings");
+    let settings = lcc_print::PrintSettings::from_json(&doc.settings.unwrap().to_string()).unwrap();
+    let lcc_print::LayoutStyle::CustomPackage { pages } = settings.layout else { panic!("a custom package") };
+    let cells: Vec<_> = pages[0].cells.iter().filter_map(|c| c.as_photo()).map(|p| p.photo.clone()).collect();
     assert_eq!(cells, [Some(at_path(&s, "/lr/0001.jpg")[0].0.to_string()), None, None, None]);
     assert!(said(&s, first).iter().all(|l| l.0 == "layoutChanged") && !said(&s, first).is_empty());
     let again = import(&mut s, &data, false).import;

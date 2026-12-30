@@ -318,7 +318,13 @@ impl Session {
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let clears_undo = touches_existing(&op, &mut BTreeSet::new(), &mut BTreeSet::new(), 0) || self.undo.iter().any(|step| at_odds(&step.op, &op));
-        let seen = self.before_apply(&op, true)?;
+        // (a chunk that updates or takes back records waits for the queued writes, as any file change does, but not for
+        // one set aside at a tear: an import writes no sidecar, and that write's photo gets its sidecar written again
+        // from the library when it ends)
+        if crate::op_moves_files(&op) {
+            self.settle_queued_sidecar_writes()?;
+        }
+        let seen = self.before_apply(&op, false)?;
         point!("turn.before-apply");
         // (a new edit: one that would make a smart album include itself is refused, as for any other)
         let _inverse = self.catalog.apply_new(op)?;

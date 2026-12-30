@@ -84,7 +84,7 @@ pub(crate) fn content_key(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().filter(|h| ok_content_key(h))
 }
 
-fn ok_content_key(h: &str) -> bool {
+pub(super) fn ok_content_key(h: &str) -> bool {
     !h.is_empty() && h.len() <= 128 && !h.contains(":dup") && !h.starts_with(SHA1_KEY) && !h.chars().any(char::is_control)
 }
 
@@ -180,6 +180,8 @@ pub(super) fn info(p: &Photo) -> Value {
     q.exported = None;
     q.local = false;
     q.local_baseline = None;
+    // (the embedded-metadata baseline is about this device's file)
+    q.embedded = None;
     q.deleted = false;
     q.rating = 0;
     q.flag = lcc_catalog::Flag::None;
@@ -187,6 +189,7 @@ pub(super) fn info(p: &Photo) -> Value {
     if crate::remote::is_link_only(&q) {
         // what is here is Immich's preview: its hash, size and SHA-1 aren't the original's
         q.content_hash = None;
+        q.rewritten = None;
         q.sha1 = None;
         q.preview_only = None;
     }
@@ -221,12 +224,15 @@ pub(super) fn photo_from(info: &Value, key: &str, id: PhotoId, path: &str, impor
             p.sha1 = p.sha1.take().and_then(|h| lcc_hash::Sha1Digest::parse(&h)).map(|d| d.to_hex());
         }
     }
+    // (what the original was before the other device wrote metadata into it: true of the bytes, so true here)
+    p.rewritten = p.rewritten.take().filter(|r| ok_content_key(&r.from) && ok_content_key(&r.to));
     // (what the other device shows of it is no business of this one)
     p.preview_only = None;
     p.copy_of = None;
     p.copy_name = None;
     p.local = false;
     p.local_baseline = None;
+    p.embedded = None;
     p.deleted = false;
     p.history.clear();
     p.history_cursor = None;

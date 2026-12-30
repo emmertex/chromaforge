@@ -1554,7 +1554,7 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::start::toast_error::Generative Fill failed: {e}",
+   "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast_error::Generative Fill failed: {e}",
    "class": "failure"
   },
   {
@@ -1566,11 +1566,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Add a generative fill service and your API key in Settings → Generative Fill first.",
-   "class": "guidance"
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast_error::<e>#2",
+   "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Accept {}'s terms first: generate a fill once with the Remove tool's Generative mode, which shows what is sent.",
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
    "class": "guidance"
   },
   {
@@ -1603,6 +1603,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::failed::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::body::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2527,6 +2535,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/print_ui.rs::center::toast_error::<problem>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/print_ui.rs::persist_reported::toast_error::Print settings not saved: {e}",
    "class": "failure"
   },
@@ -2568,6 +2580,10 @@
   },
   {
    "key": "crates/ui-egui/src/print_ui.rs::cmd::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::template_browser::report::<saved>",
    "class": "failure"
   },
   {
