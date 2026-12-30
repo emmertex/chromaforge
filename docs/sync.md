@@ -167,10 +167,46 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 - Both need one: a device starts exchanges only with devices it can reach. An exchange carries changes both ways whoever starts it, but the regular look-in every 20 s is the job of the device with the lower id, so with one address changes can wait until the device that has it sends something.
 - `pairing.problem` in `sync.status` names a failure there is something to do about: `unreachable`, `notLooking`, `itself`.
 
+## Saving the replica
+
+`device_sync::store`, with the line format in `lcc_sync::log`.
+
+- A line holds the changed photos, memberships and collections in full, the small parts of the replica (devices,
+  cursors and hashes held only when they changed), a checksum, the `epoch` of the `replica.json` it follows and
+  `cat`: the number of the catalog's last record once the changes the line goes with are written.
+- A received batch is answered, which confirms it to the sender, only once it is on disk in both. The order: what
+  isn't saved yet gets its line, the batch is applied in memory, its line is written and synced, then the catalog.
+  Killed in between, the line is ahead of the catalog, is not used, and the batch comes again.
+- The batch's catalog changes go to the catalog's log as one op. An op over about 4 MB is written as several
+  records; the line names the last, so a kill in between leaves the line unused. What the written records hold then
+  looks like changes made here: the sender's values,
+  unless the sender has changed them since.
+- A line that can't be written takes the batch back (inverse changes in the catalog, the replica as on disk), so
+  neither holds it.
+- A batch that isn't taken is not confirmed and comes again. While a backup runs, or a slider is dragged on a photo
+  the batch holds, it only waits: no error. A drive that is full or can't be written is the link's error. Either way
+  the device skips its own fetch, still hands over the turn and serves the other side's files, and the exchange does
+  not count as a sync. An empty batch with nothing to save is always taken.
+- A choice made here (joining or leaving a group, what is shared or taken) is added and synced at once; anything
+  else at most 5 s later.
+- Loading reads `replica.json`, then the log's lines of its `epoch`. It stops at a torn or damaged line, or one
+  whose `cat` is past the catalog's. A damaged line with more behind it has the log copied to
+  `replica.log.damaged`; the log stays until the whole file is written again, and nothing is added to it. Lines past the catalog's are also cut off as the library opens, whether or not sync runs:
+  their numbers go to other changes.
+- A `replica.json` or log that can't be read (anything but not being there) is left as it is: nothing is written
+  or removed, sync is off for that library (its exchanges aren't answered) and it is read again every 5 s. The
+  reason, naming the file, is on each link and in `sync.status` as `catalogue.error`. Only a `replica.json` that
+  was read and doesn't parse is set aside (`replica.json.damaged`).
+- The whole file is written again, after the catalog, and the log emptied: as the library is closed or the app
+  quits, and when the log is over half its size (at least 4 MB).
+- A version of the app from before the log reads `replica.json` only. After a kill it can see a replica much older
+  than the catalog: everything since the last close or compaction, which can be days, not the 5 s it was before.
+
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local IPv4 addresses as `addresses` (`ip:port`), shown under This Device. The listener is IPv4 only on purpose (a global IPv6 address has no NAT in front of it), so IPv6 addresses aren't listed; a typed one is still dialled. An optional per-peer `address`, set by a pairing by address or in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again from the found list keeps it; connections still go through the paired handshake).
-- `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
+- `<catalogue>/sync/replica.json`: catalog replica (group, collections, records), whole.
+- `<catalogue>/sync/replica.log`: what changed in it since, a line per save ([Saving the replica](#saving-the-replica)).
 - `<catalogue>/sync/previews.json`: previews kept on open, by photo key: last viewed (Unix ms) and size.
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
 - `<catalogue>/Smart Previews/`, `<catalogue>/Thumbnails/`: smart previews and thumbnails, made here or fetched.

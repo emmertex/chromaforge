@@ -757,7 +757,11 @@ fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
             group_box(app, ui, t, st, &g);
             collections(app, ui, t, &cat, &g);
         }
-        None => start_box(app, ui, t, st, photos),
+        // (set up, perhaps, but the record that says so can't be read just now)
+        None => match cat.get("error").and_then(Value::as_str) {
+            Some(why) => super::settings::hint(ui, t, why),
+            None => start_box(app, ui, t, st, photos),
+        },
     }
 }
 

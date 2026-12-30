@@ -172,8 +172,10 @@ pub(super) fn keep_was(s: &Session, lib: &mut Lib, key: &str, info: &Value) {
     };
     // (the name of another photo here stays that photo's)
     let Some(was) = was.filter(|w| !lib.keys.contains_key(*w) && !lib.replica.photos.contains_key(*w)).map(str::to_string) else { return };
-    let Some(e) = lib.replica.photos.get_mut(key) else { return };
-    e.was = Some(was.clone());
+    if !lib.replica.photos.contains_key(key) {
+        return;
+    }
+    lib.replica.set_was(key, &was);
     lib.alias.entry(was).or_insert_with(|| key.to_string());
 }
 
@@ -244,7 +246,21 @@ pub(super) fn register_all(s: &Session, lib: &mut Lib) {
     }
 }
 
+/// Whether `key` is a photo a received batch brought that the replica doesn't know: listed under `Synced/`, without a
+/// file. (A batch of over 4 MB is several records in the catalogue's log, and a kill can leave only some.) It is left
+/// alone until the sender's next batch names it: as a photo of this device's own, its values would beat the sender's.
+fn stray(s: &Session, lib: &Lib, key: &str) -> bool {
+    !lib.replica.photos.contains_key(key)
+        && lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).is_some_and(|p| match &p.source {
+            Source::File { path } => std::path::Path::new(path).starts_with(lib.dir.join("Synced")) && !std::path::Path::new(path).exists(),
+            _ => false,
+        })
+}
+
 fn scan_photo(s: &Session, lib: &mut Lib, key: &str, now: u64) -> bool {
+    if stray(s, lib, key) {
+        return false;
+    }
     let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { return false };
     let known = lib.replica.photos.get(key);
     if known.is_some_and(|e| e.ghost.is_some()) {
@@ -273,6 +289,9 @@ fn scan_members(s: &Session, lib: &mut Lib, id: &str, cur: BTreeSet<String>, now
         };
         let immich = lib.replica.collection(id).is_some_and(|c| c.is_immich());
         for k in adds {
+            if stray(s, lib, &k) {
+                continue;
+            }
             changed |= scan_photo(s, lib, &k, now);
             changed |= lib.replica.set_member(id, &k, true, now);
             if immich {

@@ -160,6 +160,8 @@ fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel) -> Outcome {
     // what of theirs was taken and not yet confirmed to them
     let mut ack: Option<u64> = None;
     let mut acked: Option<u64> = None;
+    let mut refused: Option<Option<String>> = None;
+    let mut untaken = false;
     for _ in 0..MAX_CYCLES {
         let mut busy = false;
         let mut any = false;
@@ -181,6 +183,7 @@ fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel) -> Outcome {
             } else if sent > 0 {
                 // the other side couldn't take it now (a photo is being edited there): later
                 busy = true;
+                untaken = true;
             }
             let (got, their_more, their_upto) = (reply.items.len(), reply.more, reply.upto);
             match ask(hub, |r| Job::Apply { peer: peer.clone(), batch: Box::new(reply), reply: r })? {
@@ -193,16 +196,24 @@ fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel) -> Outcome {
                         acked = Some(their_upto);
                     }
                 }
-                Err(_) => busy = true,
+                Err(why) => {
+                    busy = true;
+                    refused = Some(why);
+                }
             }
             any |= sent + got > 0;
             if busy || (sent == 0 && !more && got == 0 && !their_more && ack.is_none()) {
                 break;
             }
         }
-        // files: mine, then theirs
-        let wants: Vec<Want> = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
-        let mine = fetch(hub, peer, ch, wants)?;
+        // files: mine (not after a batch this device couldn't take), then theirs
+        let mine = match refused {
+            Some(_) => 0,
+            None => {
+                let wants: Vec<Want> = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
+                fetch(hub, peer, ch, wants)?
+            }
+        };
         send(ch, &Msg::Turn)?;
         let theirs = serve_until_turn(hub, peer, ch)?;
         moved.files += mine;
@@ -211,7 +222,17 @@ fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel) -> Outcome {
         }
     }
     let _ = send(ch, &Msg::Bye { reason: String::new() });
-    Ok(moved)
+    ended(moved, refused, untaken)
+}
+
+/// How an exchange that ran to its end counts: not as a sync if a batch wasn't taken. Why, if this device can't write;
+/// one that only has to wait says nothing (as [`BUSY`]).
+fn ended(moved: Moved, refused: Option<Option<String>>, untaken: bool) -> Outcome {
+    match refused {
+        Some(why) => Err(why.unwrap_or_else(|| BUSY.into())),
+        None if untaken => Err(BUSY.into()),
+        None => Ok(moved),
+    }
 }
 
 /// The device that was called: answers until the other says goodbye.
@@ -240,20 +261,30 @@ fn follow(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, first: Hello) -> O
     let mut moved = Moved::default();
     let same = hello(hub, peer, ch, Some(first))?;
     let mut last: Option<(Outgoing, usize)> = None;
+    let mut refused: Option<Option<String>> = None;
+    let mut untaken = false;
     for _ in 0..MAX_CYCLES.saturating_mul(64) {
         match recv(ch) {
             Ok(Msg::Batch(b)) if same => {
-                if let Some((out, n)) = last.take()
-                    && b.ack == Some(out.upto)
-                {
-                    hub.ask(Job::Confirm { peer: peer.device_id.clone(), out });
-                    moved.sent += n;
+                if let Some((out, n)) = last.take() {
+                    if b.ack == Some(out.upto) {
+                        hub.ask(Job::Confirm { peer: peer.device_id.clone(), out });
+                        moved.sent += n;
+                    } else {
+                        untaken |= n > 0;
+                    }
                 }
                 let (got, upto) = (b.items.len(), b.upto);
-                let taken = ask(hub, |reply| Job::Apply { peer: peer.clone(), batch: Box::new(b), reply })?.is_ok();
-                if taken {
-                    moved.received += got;
-                }
+                let taken = match ask(hub, |reply| Job::Apply { peer: peer.clone(), batch: Box::new(b), reply })? {
+                    Ok(()) => {
+                        moved.received += got;
+                        true
+                    }
+                    Err(why) => {
+                        refused = Some(why);
+                        false
+                    }
+                };
                 let (mut batch, out): (Batch, Outgoing) = ask(hub, |reply| Job::Prepare { peer: peer.device_id.clone(), reply })?;
                 batch.ack = taken.then_some(upto);
                 let n = batch.items.len();
@@ -262,18 +293,21 @@ fn follow(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, first: Hello) -> O
             }
             Ok(Msg::Gets { wants }) if same => serve(hub, peer, ch, wants)?,
             Ok(Msg::Turn) if same => {
-                let wants: Vec<Want> = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
-                let files = fetch(hub, peer, ch, wants)?;
-                moved.files += files;
+                if refused.is_none() {
+                    let wants: Vec<Want> = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
+                    moved.files += fetch(hub, peer, ch, wants)?;
+                }
                 send(ch, &Msg::Turn)?;
             }
-            Ok(Msg::Bye { .. }) => return Ok(moved),
+            Ok(Msg::Bye { .. }) => break,
             Ok(_) => return Err("the other device spoke out of turn".into()),
             // the other side hung up after its goodbye was lost, or the network dropped
-            Err(e) => return if moved.sent + moved.received + moved.files > 0 || !same { Ok(moved) } else { Err(e) },
+            Err(e) if moved.sent + moved.received + moved.files == 0 && same => return Err(e),
+            Err(_) => break,
         }
     }
-    Ok(moved)
+    untaken |= last.is_some_and(|(_, n)| n > 0);
+    ended(moved, refused, untaken)
 }
 
 /// Answers the other side's requests for files until it hands the turn back. Says how many went.
@@ -848,6 +882,81 @@ pub(super) mod tests {
         let told = lock(&told).clone();
         let failed = lock(&hub.failed).values().next().map(|(name, _, _)| name.clone());
         (files, failed, told)
+    }
+
+    /// One exchange between a device that leads and one that answers, each refusing the other's batch or not: how it
+    /// ended for each, and what each was asked about files. The one that answers wants a file.
+    fn refusing(leads: Option<Option<String>>, follows: Option<Option<String>>) -> [(Result<(), String>, Vec<&'static str>); 2] {
+        let device = |refuses: Option<Option<String>>, wants: bool| {
+            let hub = Arc::new(super::super::testing::hub(None));
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (weak, notes) = (Arc::downgrade(&hub), asked.clone());
+            let session = move || {
+                let Some(hub) = weak.upgrade() else { return };
+                let jobs = std::mem::take(&mut *lock(&hub.jobs));
+                for job in jobs {
+                    match job {
+                        Job::Hello { reply, .. } => {
+                            let app = lcc_catalog::APP_VERSION.to_string();
+                            let hello = Hello {
+                                proto: proto::VERSION,
+                                app,
+                                name: "d".into(),
+                                now_ms: 1,
+                                group: Some("g".into()),
+                                catalogue: "c".into(),
+                                invite: None,
+                            };
+                            reply.send(hello).unwrap();
+                        }
+                        Job::Prepare { reply, .. } => reply.send((Batch { upto: 1, ..Default::default() }, Default::default())).unwrap(),
+                        Job::Apply { reply, .. } => reply.send(refuses.clone().map_or(Ok(()), Err)).unwrap(),
+                        Job::Wants { reply, .. } => {
+                            lock(&notes).push("wants");
+                            let want = Want { key: "k".into(), depth: Depth::Full, dest: std::env::temp_dir().join("lcc-never-written") };
+                            reply.send(if wants { vec![want] } else { Vec::new() }).unwrap();
+                        }
+                        Job::Locate { wants, reply, .. } => {
+                            lock(&notes).push("locate");
+                            reply.send(wants.iter().map(|_| Err(false)).collect()).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            *lock(&hub.waker) = Some(Arc::new(session));
+            (hub, asked)
+        };
+        let (mut mine, mut theirs) = channels();
+        let other = std::thread::spawn(move || {
+            let Ok(Msg::Hello(first)) = recv(&mut theirs) else { panic!("no hello") };
+            let (hub, asked) = device(follows, true);
+            let out = follow(&hub, &peer(), &mut theirs, first).map(|_| ());
+            (out, lock(&asked).clone())
+        });
+        let (hub, asked) = device(leads, false);
+        let out = lead(&hub, &peer(), &mut mine).map(|_| ());
+        let asked = lock(&asked).clone();
+        [(out, asked), other.join().unwrap()]
+    }
+
+    /// A batch a device can't take costs only that device's own fetch: the turn is handed over and the other side's
+    /// files are served. Why it can't write is the link's error; a backup or a drag says nothing. Neither counts as a
+    /// sync.
+    #[test]
+    fn a_refused_batch_still_serves_files_and_says_why_it_cannot_write() {
+        let full = || Some(Some("the drive is full".to_string()));
+        let [lead, follow] = refusing(full(), None);
+        assert_eq!(lead, (Err("the drive is full".into()), vec!["locate"]));
+        assert_eq!(follow.1, vec!["wants"]);
+        let [lead, follow] = refusing(Some(None), None);
+        assert_eq!(lead, (Err(BUSY.into()), vec!["locate"]), "quiet, and not a sync");
+        assert_eq!(follow.1, vec!["wants"]);
+        let [lead, follow] = refusing(None, full());
+        assert_eq!(follow, (Err("the drive is full".into()), Vec::new()));
+        assert_eq!(lead.0, Ok(()));
+        let [_, follow] = refusing(None, Some(None));
+        assert_eq!(follow, (Err(BUSY.into()), Vec::new()));
     }
 
     /// An original the app wrote metadata into goes under the key it always had, and is checked against the bytes it

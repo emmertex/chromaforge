@@ -46,11 +46,8 @@ pub(crate) fn hand_over(from: &mut Session, fp: &lcc_peer::Peer, to: &mut Sessio
         let batch: lcc_sync::proto::Batch = serde_json::from_slice(&serde_json::to_vec(&batch).unwrap()).unwrap();
         let mut lt = to.device_sync.lib.take().unwrap();
         super::catalog::scan(to, &mut lt);
-        super::catalog::apply(to, &mut lt, fp, &batch).unwrap();
-        // (as `Job::Apply` does: what the pills and counts show may have changed)
-        if !batch.items.is_empty() {
-            lt.generation = lt.generation.wrapping_add(1);
-        }
+        // (as `Job::Apply` does: on disk before it is confirmed)
+        super::store::receive(to, &mut lt, fp, &batch).unwrap();
         to.device_sync.lib = Some(lt);
         from.device_sync.lib.as_mut().unwrap().replica.confirmed(&tp.device_id, &out);
         if !out.more {

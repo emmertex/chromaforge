@@ -9,7 +9,7 @@
 //! - `lcc-sync` holds what a group of devices shares (the group, its collections with what each
 //!   owner allows and each device takes, which photos are in them, each photo's record) and
 //!   merges two copies of it. One [`lcc_sync::Replica`] per catalogue, in
-//!   `<catalogue>/sync/replica.json`.
+//!   `<catalogue>/sync/replica.json` and `replica.log` ([`store`]).
 //! - This module ties both to the catalogue: [`catalog`] tells the replica what changed here and
 //!   writes what other devices changed; [`wire`] runs the exchange with one device on its own
 //!   thread (records first, then the files each side still lacks: smart previews or originals).
@@ -28,12 +28,15 @@ pub(crate) mod progress;
 pub(crate) mod record;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod roll;
+pub(crate) mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_fp;
+#[cfg(test)]
+mod tests_log;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -130,8 +133,8 @@ pub(crate) enum Job {
     Prepare { peer: String, reply: Sender<(Batch, Outgoing)> },
     /// `peer` confirmed a batch.
     Confirm { peer: String, out: Outgoing },
-    /// Merge what `peer` sent; `Err` when it can't be taken now (asked again next time).
-    Apply { peer: lcc_peer::Peer, batch: Box<Batch>, reply: Sender<std::result::Result<(), String>> },
+    /// Merge what `peer` sent; `Err` when it can't be taken now (asked again next time): [`store::receive`].
+    Apply { peer: lcc_peer::Peer, batch: Box<Batch>, reply: Sender<std::result::Result<(), Option<String>>> },
     /// The files to ask `peer` for.
     Wants { peer: String, reply: Sender<Vec<Want>> },
     /// Where the files `peer` asks for are (`None`: not here, or not allowed; `later`: being made).
@@ -309,6 +312,8 @@ pub(crate) struct Lib {
     /// Files a device said it doesn't have (not asked again for a while).
     pub missing: HashMap<(String, String), Instant>,
     pub dirty: bool,
+    /// What of the replica is on disk ([`store`]).
+    pub saved: store::Saved,
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
     pub generation: u64,
@@ -398,6 +403,7 @@ impl Lib {
             online: Vec::new(),
             missing: HashMap::new(),
             dirty: false,
+            saved: store::Saved::default(),
             saved_at: Instant::now(),
             generation: 1,
             reconciled: None,
@@ -420,6 +426,8 @@ impl Lib {
 /// The session's sync state.
 #[derive(Default)]
 pub struct State {
+    /// The open library's replica can't be read just now ([`store::load`]).
+    pub(crate) unread: Option<store::Unread>,
     /// `<settings>/sync/peers.json`; `None` keeps the feature off (tests, `--memory`).
     pub store_path: Option<PathBuf>,
     /// Who can reach the service: 127.0.0.1 only unless [`Session::with_default_peers`] (the app)
@@ -773,7 +781,12 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
     let Some(l) = s.library.as_ref().filter(|l| l.on_disk) else { return Value::Null };
     let name = library_name(&l.dir);
     let Some(lib) = s.device_sync.lib.as_ref() else {
-        return json!({"name": name, "group": null, "collections": [], "undecided": [], "photos": s.catalog.photos().count()});
+        let mut v = json!({"name": name, "group": null, "collections": [], "undecided": [], "photos": s.catalog.photos().count()});
+        // (not a catalogue that was never set up: what says so can't be read just now)
+        if let Some(u) = s.device_sync.unread.as_ref().filter(|u| u.dir == l.dir) {
+            v["error"] = json!(u.why);
+        }
+        return v;
     };
     let r = &lib.replica;
     let me = r.device.as_str();
@@ -950,6 +963,7 @@ pub(crate) fn unpair(s: &mut Session, device: &str) -> Result<Value> {
     {
         let _ = lib.replica.leave(device, now_ms());
         touched(lib);
+        store::save_now(s);
     }
     let removed = match &s.device_sync.service {
         Some(svc) => svc.unpair(device).map_err(other)?,
@@ -1006,6 +1020,7 @@ pub(crate) fn rename(s: &mut Session, name: &str) -> Result<Value> {
     if let Some(lib) = &mut s.device_sync.lib {
         lib.replica.rename_me(&name, now_ms()).map_err(other)?;
         touched(lib);
+        store::save_now(s);
     }
     let a = s.activity.clone();
     s.device_sync.ensure(&a)?.rename(&name).map_err(other)?;
@@ -1033,57 +1048,31 @@ fn replica_path(dir: &Path) -> PathBuf {
 const MAX_REPLICA: u64 = 1 << 30;
 
 /// The replica kept in `path` of at most `max` bytes (a FIFO or a device in its place is not opened, and a file past the
-/// limit is not read): `None` when it can't be used.
-fn read_replica(path: &Path, max: u64) -> Option<Replica> {
-    serde_json::from_slice(&lcc_readcap::read(path, max).ok()?).ok()
+/// limit is not read). `Ok(None)`: it was read and is no replica.
+fn read_replica(path: &Path, max: u64) -> std::result::Result<Option<Replica>, lcc_readcap::ReadError> {
+    Ok(serde_json::from_slice(&lcc_readcap::read(path, max)?).ok())
 }
 
-fn load_replica(dir: &Path, device: &str) -> Replica {
+/// The replica of the catalogue in `dir`, a new one if it has none. `Err`: the file is there and can't be read just now.
+fn load_replica(dir: &Path, device: &str) -> std::result::Result<Replica, String> {
     let path = replica_path(dir);
+    #[cfg(test)]
+    lcc_catalog::fault::io("sync.read").map_err(|e| store::cant_read(&path, lcc_readcap::ReadError::Io(e)))?;
     match read_replica(&path, MAX_REPLICA) {
         // (a catalogue copied to another device starts over there: its cursors are the other device's)
-        Some(mut r) if r.device == device => {
+        Ok(Some(mut r)) if r.device == device => {
             r.rebuild();
-            r
+            Ok(r)
         }
-        Some(_) => Replica::new(device),
-        None => {
-            if path.is_file() {
-                // unreadable: kept aside, and sync starts over (the catalogue itself is untouched)
-                let _ = std::fs::rename(&path, path.with_extension("json.damaged"));
-                log::warn!("sync: {} couldn't be read; it was set aside and sync starts over", path.display());
-            }
-            Replica::new(device)
+        Ok(Some(_)) => Ok(Replica::new(device)),
+        Ok(None) => {
+            // no replica: kept aside, and sync starts over (the catalogue itself is untouched)
+            let _ = std::fs::rename(&path, path.with_extension("json.damaged"));
+            log::warn!("sync: {} couldn't be understood; it was set aside and sync starts over", path.display());
+            Ok(Replica::new(device))
         }
-    }
-}
-
-/// Writes the replica of `catalog`'s library. Not while an internal error has left that catalog half changed: the replica
-/// was told of records that are not in the library that is opened again.
-fn save_replica(lib: &mut Lib, catalog: &lcc_catalog::Catalog) {
-    if catalog.is_suspect() {
-        return;
-    }
-    lib.saved_at = Instant::now();
-    lib.kept.save(&lib.dir);
-    if !lib.dirty {
-        return;
-    }
-    // nothing is written for a catalogue that never synced
-    if lib.replica.group.is_none() && !replica_path(&lib.dir).is_file() {
-        lib.dirty = false;
-        return;
-    }
-    let path = replica_path(&lib.dir);
-    let written = serde_json::to_vec(&lib.replica).map_err(|e| e.to_string()).and_then(|bytes| {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        lcc_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| e.to_string())
-    });
-    match written {
-        Ok(()) => lib.dirty = false,
-        Err(e) => log::warn!("sync: couldn't save {}: {e}", path.display()),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Replica::new(device)),
+        Err(e) => Err(store::cant_read(&path, e)),
     }
 }
 
@@ -1100,16 +1089,31 @@ pub(crate) fn ensure_lib(s: &mut Session) {
     if s.device_sync.lib.as_ref().map(|l| &l.dir) == dir.as_ref() {
         return;
     }
+    // (the one left was written as this library opened, [`store::library_opening`])
     if let Some(mut old) = s.device_sync.lib.take() {
-        save_replica(&mut old, &s.catalog);
+        old.kept.save(&old.dir);
     }
     if let Some(h) = &s.device_sync.hub {
         // (they were files of the catalogue that is left)
         lock(&h.failed).clear();
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
-    let replica = load_replica(&dir, &device);
+    let opened = s.library.as_ref().map_or(0, |l| l.opened_seq);
+    let seq = match &s.device_sync.unread {
+        Some(u) if u.dir == dir && u.at.elapsed() < SAVE_EVERY => return,
+        Some(u) if u.dir == dir => u.seq,
+        _ => opened,
+    };
+    let (replica, saved) = match store::load(&dir, &device, seq) {
+        Ok(read) => read,
+        Err(why) => {
+            s.device_sync.unread = Some(store::Unread { dir, seq, at: Instant::now(), why });
+            return;
+        }
+    };
+    s.device_sync.unread = None;
     let mut lib = Lib::new(dir, replica);
+    lib.saved = saved;
     catalog::index(s, &mut lib);
     // the previews fetched on open: listed as the replica says, and back under their budget
     lib.kept = kept::Kept::load(&lib.dir);
@@ -1118,10 +1122,11 @@ pub(crate) fn ensure_lib(s: &mut Session) {
     kept::evict(s);
 }
 
-/// Writes the replica now (the catalogue is being closed, or the app quits).
+/// Writes the replica now (the catalogue is being closed, its changes written, or the app quits).
 pub(crate) fn flush(s: &mut Session) {
-    if let Some(lib) = &mut s.device_sync.lib {
-        save_replica(lib, &s.catalog);
+    if let Some(mut lib) = s.device_sync.lib.take() {
+        store::close(s, &mut lib);
+        s.device_sync.lib = Some(lib);
     }
 }
 
@@ -1173,6 +1178,7 @@ pub(crate) fn setup(s: &mut Session, device: &str, mode: Mode, keep_mine: bool) 
     touched(&mut lib);
     lib.revision = None;
     s.device_sync.lib = Some(lib);
+    store::save_now(s);
     out?;
     sync_now(s);
     status(s)
@@ -1209,6 +1215,7 @@ pub(crate) fn answer(s: &mut Session, device: &str, accept: bool) -> Result<Valu
     touched(&mut lib);
     lib.revision = None;
     s.device_sync.lib = Some(lib);
+    store::save_now(s);
     out?;
     lock(&hub.offers).retain(|o| o.peer.device_id != device);
     sync_now(s);
@@ -1222,6 +1229,7 @@ pub(crate) fn leave(s: &mut Session) -> Result<Value> {
     let me = lib.replica.device.clone();
     lib.replica.leave(&me, now_ms()).map_err(other)?;
     touched(lib);
+    store::save_now(s);
     sync_now(s);
     status(s)
 }
@@ -1270,6 +1278,7 @@ pub(crate) fn set_grant(s: &mut Session, p: &Value, grant: Grant) -> Result<Valu
     touched(&mut lib);
     lib.revision = None;
     s.device_sync.lib = Some(lib);
+    store::save_now(s);
     out?;
     status(s)
 }
@@ -1278,6 +1287,8 @@ pub(crate) fn set_grant(s: &mut Session, p: &Value, grant: Grant) -> Result<Valu
 pub(crate) fn set_take(s: &mut Session, p: &Value, take: Take) -> Result<Value> {
     ensure_lib(s);
     let Some(mut lib) = s.device_sync.lib.take() else { return Err(group_err(None)) };
+    let _ = store::ready(s, &mut lib);
+    let at = s.pending_log.len();
     let out = (|| -> Result<()> {
         let id = collection_id(&lib, p).ok_or_else(|| other(lcc_sync::replica::Refused::NoCollection))?;
         lib.replica.set_take(&id, take, now_ms()).map_err(other)?;
@@ -1285,6 +1296,8 @@ pub(crate) fn set_take(s: &mut Session, p: &Value, take: Take) -> Result<Value> 
     })();
     touched(&mut lib);
     catalog::reconcile(s, &mut lib);
+    store::one_record(s, at);
+    store::now(s, &mut lib);
     s.device_sync.lib = Some(lib);
     out?;
     sync_now(s);
@@ -1363,6 +1376,12 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
             lib.generation = lib.generation.wrapping_add(1);
         }
     }
+    if let Some(u) = &s.device_sync.unread {
+        let mut links = lock(&hub.links);
+        for peer in &online {
+            links.entry(peer.device_id.clone()).or_default().error = Some(u.why.clone());
+        }
+    }
     for peer in online {
         let Some(lib) = &s.device_sync.lib else { break };
         let r = &lib.replica;
@@ -1400,14 +1419,15 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
             }
         }
     }
-    if let Some(lib) = &mut s.device_sync.lib {
+    if let Some(mut lib) = s.device_sync.lib.take() {
         // nothing left to owe: the next change starts the clock again
         if lib.changed_at.is_some_and(|t| t.elapsed() > every.max(Duration::from_secs(60))) {
             lib.changed_at = None;
         }
         if (lib.dirty || lib.kept.dirty) && lib.saved_at.elapsed() >= SAVE_EVERY {
-            save_replica(lib, &s.catalog);
+            store::periodic(s, &mut lib);
         }
+        s.device_sync.lib = Some(lib);
     }
     Ok(json!({"running": true, "jobs": handled, "started": started}))
 }
@@ -1452,6 +1472,10 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
     let catalogue = library_dir(s).map(|d| library_name(&d)).unwrap_or_default();
     match job {
         Job::Hello { peer, reply } => {
+            // (no answer: saying "no group" would have the other device take this one off its list)
+            if s.device_sync.unread.is_some() {
+                return;
+            }
             let (group, invite) = match &s.device_sync.lib {
                 Some(lib) => {
                     let r = &lib.replica;
@@ -1519,20 +1543,20 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         }
         Job::Apply { peer, batch, reply } => {
             let Some(mut lib) = s.device_sync.lib.take() else {
-                let _ = reply.send(Err("no catalogue is open".into()));
+                let _ = reply.send(Err(None));
                 return;
             };
-            let r = catalog::apply(s, &mut lib, &peer, &batch);
-            if r.is_ok() && !batch.items.is_empty() {
-                lib.dirty = true;
-                lib.generation = lib.generation.wrapping_add(1);
+            // on disk before it is answered, which confirms it to the sender
+            let r = store::receive(s, &mut lib, &peer, &batch);
+            if !lib.saved.off {
+                s.device_sync.lib = Some(lib);
             }
-            s.device_sync.lib = Some(lib);
             let _ = reply.send(r);
         }
         Job::Wants { peer, reply } => {
             let wants = match &mut s.device_sync.lib {
-                Some(lib) if lib.replica.in_group_with(&peer) => {
+                // (not for a batch that isn't on disk yet)
+                Some(lib) if lib.replica.in_group_with(&peer) && !lib.saved.failed => {
                     let mut lib = s.device_sync.lib.take();
                     let w = lib.as_mut().map(|l| catalog::wants(s, l, &peer)).unwrap_or_default();
                     s.device_sync.lib = lib;
@@ -1605,7 +1629,7 @@ mod tests_hostile_reads {
     use super::*;
 
     #[test]
-    fn a_fifo_for_the_replica_starts_sync_over_without_being_opened_or_moved() {
+    fn a_fifo_for_the_replica_is_not_opened_nor_moved() {
         let dir = lcc_testkit::TempDir::new("lc-sync-replica-fifo");
         std::fs::create_dir_all(dir.join("sync")).unwrap();
         let path = replica_path(&dir);
@@ -1614,8 +1638,8 @@ mod tests_hostile_reads {
             return;
         }
         let d = dir.to_path_buf();
-        let device = lcc_testkit::within(10, move || load_replica(&d, "dev-a").device.clone()).expect("a FIFO must not be opened");
-        assert_eq!(device, "dev-a");
+        let read = lcc_testkit::within(10, move || load_replica(&d, "dev-a").map(drop)).expect("a FIFO must not be opened");
+        assert!(read.is_err_and(|why| why.contains("replica.json")), "nothing is started in its place");
         assert!(std::fs::symlink_metadata(&path).is_ok(), "not a plain file: left where it is, not set aside");
     }
 
@@ -1629,9 +1653,9 @@ mod tests_hostile_reads {
             let mut text = json.clone();
             text.push_str(&" ".repeat(usize::try_from(len - max).unwrap()));
             std::fs::write(&file, text).unwrap();
-            assert_eq!(read_replica(&file, max).is_some(), read, "{len} bytes under a limit of {max}");
+            assert_eq!(read_replica(&file, max).is_ok_and(|r| r.is_some()), read, "{len} bytes under a limit of {max}");
         }
-        assert!(read_replica(&file, max + 1).is_some(), "one above the file's size");
-        assert!(read_replica(&dir.join("none.json"), max).is_none());
+        assert!(read_replica(&file, max + 1).is_ok_and(|r| r.is_some()), "one above the file's size");
+        assert!(read_replica(&dir.join("none.json"), max).is_err());
     }
 }
