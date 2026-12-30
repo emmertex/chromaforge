@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "Některé řádky souborů s názvy míst nešlo přečíst a byly vynechány.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "Některé fotografie mají změny metadat, které ještě nejsou zapsány v souborech obrázků. Zapsat je teď, před ukončením aplikace {app}?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Některé soubory s názvy míst se nepodařilo stáhnout, takže mohou chybět názvy států a zemí. Aktualizujte názvy míst a zkuste to znovu.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Některé tiskové šablony měly už použitý název a byly přejmenovány. Před změnou souboru print.json se vedle něj uchová jeho kopie.",
   "Some rules need fixing (Edit Smart Collection…):": "Některá pravidla je třeba opravit (Upravit chytrou kolekci…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Některá uložená nastavení tisku se nepodařilo načíst. Než se soubor print.json změní, uloží se vedle něj jeho kopie.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Některá uložená nastavení tisku se nepodařilo přečíst. Zůstávají v print.json a nepoužívají se.",

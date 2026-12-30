@@ -52,7 +52,7 @@
   "A profile “{name}” is already there.": "Profil “{name}” sudah ada.",
   "A saved location named “{name}” already exists": "Lokasi tersimpan bernama “{name}” sudah ada",
   "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)": "Templat bernama {name} sudah ada: pilih nama lain (skrip dapat menimpanya dengan `replace: true`)",
-  "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name": "Templat bernama {name} sudah ada: untuk menimpanya, terapkan dulu (skrip dapat memberi `replace: true`), atau pilih nama lain",
+  "A template named {name} already exists: choose another name, or to save over it apply it, type its name in the Template Browser and press + (a script can give `replace: true`)": "Templat bernama {name} sudah ada: pilih nama lain, atau untuk menimpanya terapkan templat itu, ketik namanya di Peramban templat, lalu tekan + (skrip dapat memberi `replace: true`)",
   "A test information message. It stays {secs} s.": "Pesan informasi uji. Tampil selama {secs} dtk.",
   "A test message with a button. It stays {secs} s.": "Pesan uji dengan tombol. Tampil selama {secs} dtk.",
   "A test warning. It stays {secs} s.": "Peringatan uji. Tampil selama {secs} dtk.",

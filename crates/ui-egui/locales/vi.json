@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "Một số dòng trong các tệp tên địa danh không đọc được và đã bị bỏ qua.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "Một số ảnh có thay đổi siêu dữ liệu chưa được ghi vào tệp ảnh. Ghi ngay trước khi {app} thoát?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Một số tệp tên địa danh không tải được nên có thể thiếu tên bang và tên quốc gia. Hãy cập nhật địa danh để thử lại.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Một số mẫu in dùng tên đã có nên đã được đổi tên. Trước khi thay đổi print.json, một bản sao được giữ bên cạnh.",
   "Some rules need fixing (Edit Smart Collection…):": "Một số quy tắc cần sửa (Chỉnh sửa bộ sưu tập thông minh…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Không đọc được một số thiết lập in đã lưu. Trước khi thay đổi print.json, một bản sao được giữ bên cạnh.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Không đọc được một số thiết lập in đã lưu. Chúng vẫn nằm trong print.json và không được dùng.",

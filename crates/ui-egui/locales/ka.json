@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "ადგილების სახელების ფაილების ზოგიერთი სტრიქონი ვერ წაიკითხა და გამოტოვებულია.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "ზოგიერთი ფოტოს მეტამონაცემების ცვლილებები ჯერ არ არის ჩაწერილი გამოსახულების ფაილებში. ჩავწეროთ ახლავე, სანამ {app} დაიხურება?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "ადგილების სახელების ზოგიერთი ფაილი ვერ ჩამოიტვირთა, ამიტომ შტატების და ქვეყნების სახელები შეიძლება აკლდეს. განაახლეთ ადგილების სახელები, რომ ხელახლა სცადოთ.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "ბეჭდვის ზოგ შაბლონს უკვე გამოყენებული სახელი ჰქონდა და სახელი შეეცვალა. print.json-ის შეცვლამდე მის გვერდით ასლი ინახება.",
   "Some rules need fixing (Edit Smart Collection…):": "ზოგიერთ წესს გასწორება სჭირდება (სმარტ-კოლექციის რედაქტირება…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "ბეჭდვის ზოგიერთი შენახული პარამეტრი ვერ წაიკითხა. print.json-ის შეცვლამდე მის გვერდით ასლი ინახება.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "ბეჭდვის ზოგიერთი შენახული პარამეტრის წაკითხვა ვერ მოხერხდა. ისინი რჩება print.json-ში და არ გამოიყენება.",

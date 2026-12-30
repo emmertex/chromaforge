@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "Vissa rader i filerna med ortnamn gick inte att läsa och utelämnades.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "Några foton har metadataändringar som ännu inte har skrivits till bildfilerna. Vill du skriva dem nu, innan {app} avslutas?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Vissa filer med ortnamn kunde inte hämtas, så delstater och landsnamn kan saknas. Uppdatera ortnamnen för att försöka igen.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Vissa utskriftsmallar hade ett namn som redan användes och har bytt namn. En kopia av print.json sparas bredvid innan filen ändras.",
   "Some rules need fixing (Edit Smart Collection…):": "Vissa regler behöver rättas (Redigera smart samling…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Vissa sparade utskriftsinställningar kunde inte läsas. En kopia av print.json sparas bredvid innan filen ändras.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Vissa sparade utskriftsinställningar kunde inte läsas. De ligger kvar i print.json och används inte.",

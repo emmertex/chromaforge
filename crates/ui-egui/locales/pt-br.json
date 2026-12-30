@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "Algumas linhas dos arquivos de nomes de lugares não puderam ser lidas e foram omitidas.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "Algumas fotos têm alterações de metadados que ainda não foram gravadas nos arquivos de imagem. Gravar agora, antes de o {app} fechar?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Alguns arquivos de nomes de lugares não puderam ser baixados, então estados e nomes de países podem estar faltando. Atualize os nomes de lugares para tentar de novo.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Alguns modelos de impressão tinham um nome já em uso e foram renomeados. Antes de alterar o print.json, uma cópia é guardada ao lado dele.",
   "Some rules need fixing (Edit Smart Collection…):": "Algumas regras precisam ser corrigidas (Editar coleção inteligente…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Não foi possível ler algumas configurações de impressão salvas. Antes de alterar o print.json, uma cópia dele é mantida ao lado.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Não foi possível ler algumas configurações de impressão salvas. Elas permanecem em print.json, sem uso.",

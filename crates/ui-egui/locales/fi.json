@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "Joitakin paikannimitiedostojen rivejä ei voitu lukea, ja ne jätettiin pois.",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "Joidenkin kuvien metatietojen muutoksia ei ole vielä kirjoitettu kuvatiedostoihin. Kirjoitetaanko ne nyt, ennen kuin {app} sulkeutuu?",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Joitakin paikannimitiedostoja ei voitu ladata, joten osavaltioiden ja maiden nimiä voi puuttua. Päivitä paikannimet yrittääksesi uudelleen.",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "Joidenkin tulostusmallipohjien nimi oli jo käytössä, joten ne nimettiin uudelleen. Tiedostosta print.json säilytetään kopio sen vieressä ennen kuin sitä muutetaan.",
   "Some rules need fixing (Edit Smart Collection…):": "Joitakin sääntöjä pitää korjata (Muokkaa älykokoelmaa…):",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "Joitakin tallennettuja tulostusasetuksia ei voitu lukea. Ennen kuin print.json muutetaan, sen viereen tallennetaan kopio.",
   "Some saved print settings could not be read. They are left in print.json, unused.": "Joitakin tallennettuja tulostusasetuksia ei voitu lukea. Ne jäävät print.json-tiedostoon käyttämättöminä.",

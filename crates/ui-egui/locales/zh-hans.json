@@ -5895,6 +5895,7 @@
   "Some lines of the place name files could not be read and were left out.": "地名文件中的部分行无法读取，已被忽略。",
   "Some photos have metadata changes that are not yet written into their image files. Write them now, before {app} quits?": "部分照片的元数据更改尚未写入图像文件。要在 {app} 退出前立即写入吗？",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "部分地名文件未能下载，因此可能缺少州/省和国家名称。请更新地名后重试。",
+  "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.": "部分打印模板使用了已被占用的名称，已重命名。在更改 print.json 之前，会在旁边保留一份副本。",
   "Some rules need fixing (Edit Smart Collection…):": "有些规则需要修正（编辑智能集合…）：",
   "Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.": "部分已保存的打印设置无法读取。在更改 print.json 之前，会在其旁边保留一份副本。",
   "Some saved print settings could not be read. They are left in print.json, unused.": "部分已保存的打印设置无法读取。它们保留在 print.json 中，但不会使用。",
