@@ -3130,12 +3130,10 @@ impl LccApp {
         self.toast_as(ctx, ToastKind::Error, text);
     }
 
-    /// [`LccApp::toast_error`] for the error of engine command `id` run on the session directly, which
-    /// [`LccApp::run`] didn't see.
-    pub(crate) fn toast_command_error(&mut self, ctx: &egui::Context, id: &str, message: impl Into<String>) {
-        let message = message.into();
-        self.failed_command = Some((id.to_string(), message.clone()));
-        self.toast_error(ctx, message);
+    /// Note that engine command `id`, run on the session directly (so [`LccApp::run`] didn't see it), failed with
+    /// `message`: a toast or status line of that message then says first what failed. Call it before the toast.
+    pub(crate) fn command_failed(&mut self, id: &str, message: impl Into<String>) {
+        self.failed_command = Some((id.to_string(), message.into()));
     }
 
     /// `text` as a person reads it on a toast or the status line: translated when it can be

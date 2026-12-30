@@ -200,7 +200,10 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                     pg.draft = Some(draft);
                     pg.detected = None;
                 }),
-                Err(e) => app.toast_command_error(ui.ctx(), "editIn.savePreset", e.to_string()),
+                Err(e) => {
+                    app.command_failed("editIn.savePreset", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
+                }
             }
         }
     });
@@ -300,7 +303,8 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
         if save.clicked()
             && let Err((id, e)) = save_preset(app, old_name, draft)
         {
-            app.toast_command_error(ui.ctx(), id, e);
+            app.command_failed(id, e.clone());
+            app.toast_error(ui.ctx(), e);
         }
         let delete = ui.button(tr("Delete"));
         crate::widgets::register(ui.ctx(), "button:editorDelete", delete.rect);
@@ -310,7 +314,10 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
                     pg.open = None;
                     pg.draft = None;
                 }),
-                Err(e) => app.toast_command_error(ui.ctx(), "editIn.deletePreset", e.to_string()),
+                Err(e) => {
+                    app.command_failed("editIn.deletePreset", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
+                }
             }
         }
         let cancel = ui.button(tr("Cancel"));

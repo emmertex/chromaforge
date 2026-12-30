@@ -1085,7 +1085,8 @@ pub fn metadata_section(app: &mut LccApp, ui: &mut egui::Ui, photo: u64, photos:
             if let Some(new) = metadata_field_ui(ui, &plugin, photo, &f, mixed) {
                 let ids: Vec<u64> = if ids.is_empty() { vec![photo] } else { ids.to_vec() };
                 if let Err(e) = app.session.execute("plugin.setField", &json!({"plugin": plugin, "field": key, "value": new, "ids": ids})) {
-                    app.toast_command_error(ui.ctx(), "plugin.setField", e.to_string());
+                    app.command_failed("plugin.setField", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
                 }
             }
         }

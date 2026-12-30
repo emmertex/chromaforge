@@ -153,7 +153,10 @@ pub(crate) fn after_edit_saved(app: &mut LccApp, ctx: &egui::Context, ids: &[u64
             }),
             Ok(r) if r.field("started") == true => app.toast(ctx, crate::i18n::tr("Uploading the edited version to Immich…")),
             Ok(_) => {}
-            Err(e) => app.toast_command_error(ctx, "immich.uploadVersion", e.to_string()),
+            Err(e) => {
+                app.command_failed("immich.uploadVersion", e.to_string());
+                app.toast_error(ctx, e.to_string());
+            }
         }
     }
 }
@@ -203,11 +206,15 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         if ask.remember
             && let Err(e) = app.session.execute("immich.versionSettings", &json!({"resave": choice}))
         {
-            app.toast_command_error(ctx, "immich.versionSettings", e.to_string());
+            app.command_failed("immich.versionSettings", e.to_string());
+            app.toast_error(ctx, e.to_string());
         }
         match app.session.execute("immich.uploadVersion", &json!({"id": ask.photo, "resave": choice})) {
             Ok(_) => app.toast(ctx, crate::i18n::tr("Uploading the edited version to Immich…")),
-            Err(e) => app.toast_command_error(ctx, "immich.uploadVersion", e.to_string()),
+            Err(e) => {
+                app.command_failed("immich.uploadVersion", e.to_string());
+                app.toast_error(ctx, e.to_string());
+            }
         }
     }
     RESAVE.with_borrow_mut(|q| {
@@ -427,12 +434,14 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 false
             }
             Ok(r) if r.field("ok") == false => {
-                app.toast_command_error(ctx, "immich.fetchOriginal", r.field("error").field("message").as_str().unwrap_or("Immich"));
+                app.command_failed("immich.fetchOriginal", r.field("error").field("message").as_str().unwrap_or("Immich"));
+                app.toast_error(ctx, r.field("error").field("message").as_str().unwrap_or("Immich"));
                 true
             }
             Ok(_) => false,
             Err(e) => {
-                app.toast_command_error(ctx, "immich.fetchOriginal", e.to_string());
+                app.command_failed("immich.fetchOriginal", e.to_string());
+                app.toast_error(ctx, e.to_string());
                 true
             }
         };
@@ -775,7 +784,10 @@ pub(crate) fn unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &V
                 match app.session.execute("credentials.unlock", &json!({"passphrase": pass, "background": true})) {
                     Ok(r) if r.field("started") == true => {}
                     Ok(r) => app.toast(ui.ctx(), r.field("reason").as_str().unwrap_or("busy")),
-                    Err(e) => app.toast_command_error(ui.ctx(), "credentials.unlock", e.to_string()),
+                    Err(e) => {
+                        app.command_failed("credentials.unlock", e.to_string());
+                        app.toast_error(ui.ctx(), e.to_string());
+                    }
                 }
                 app.immich.cred = Value::Null;
             }
@@ -1342,10 +1354,14 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
             match app.session.execute("immich.pushSidecars", &json!({"account": id, "externalOnly": true, "background": true})) {
                 Ok(r) if r.field("started") == true => app.toast(ui.ctx(), crate::i18n::tr("Pushing XMP sidecars to Immich…")),
                 Ok(r) if r.field("ok") == false => {
-                    app.toast_command_error(ui.ctx(), "immich.pushSidecars", r.field("error").field("message").as_str().unwrap_or("Immich"))
+                    app.command_failed("immich.pushSidecars", r.field("error").field("message").as_str().unwrap_or("Immich"));
+                    app.toast_error(ui.ctx(), r.field("error").field("message").as_str().unwrap_or("Immich"));
                 }
                 Ok(r) => app.toast(ui.ctx(), r.field("reason").as_str().unwrap_or("Immich")),
-                Err(e) => app.toast_command_error(ui.ctx(), "immich.pushSidecars", e.to_string()),
+                Err(e) => {
+                    app.command_failed("immich.pushSidecars", e.to_string());
+                    app.toast_error(ui.ctx(), e.to_string());
+                }
             }
         }
         if text_button(ui, "immichRescan", crate::i18n::tr("Rescan in Immich"), false)

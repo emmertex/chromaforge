@@ -3791,7 +3791,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             let r = app.session.execute("keyword.export", &json!({"path": path})).map_err(|e| e.to_string());
             if let Err(e) = &r {
-                app.toast_command_error(&ctx, "keyword.export", e.clone());
+                app.command_failed("keyword.export", e.clone());
+                app.toast_error(&ctx, e.clone());
             }
             if let Ok(v) = &r {
                 let n = v["keywords"].as_u64().unwrap_or(0);
@@ -3910,7 +3911,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let r = app.session.execute("mask.exportEffects", &params).map_err(|e| e.to_string());
             match &r {
                 Ok(v) => app.toast(&ctx, crate::i18n::tr_format!("Exported {} effect preset{}", v["count"], if v["count"] == 1 { "" } else { "s" })),
-                Err(e) => app.toast_command_error(&ctx, "mask.exportEffects", e.clone()),
+                Err(e) => {
+                    app.command_failed("mask.exportEffects", e.clone());
+                    app.toast_error(&ctx, e.clone());
+                }
             }
             return Some(r);
         }
@@ -3952,7 +3956,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     app.toast(&ctx, crate::i18n::tr_format!("Exported the camera profile for {}", v["model"].as_str().unwrap_or_default()))
                 }
                 Ok(_) => app.toast(&ctx, crate::i18n::tr("Exported the look as a LUT")),
-                Err(e) => app.toast_command_error(&ctx, command, e.clone()),
+                Err(e) => {
+                    app.command_failed(command, e.clone());
+                    app.toast_error(&ctx, e.clone());
+                }
             }
             return Some(r);
         }

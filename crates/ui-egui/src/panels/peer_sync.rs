@@ -1197,7 +1197,8 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                             Ok(v) => app.peer_sync.status = Arc::new(v),
                             Err(e) => {
                                 let id = if g == Grant::None { "sync.skip" } else { "sync.allow" };
-                                app.toast_command_error(ui.ctx(), id, e.to_string());
+                                app.command_failed(id, e.to_string());
+                                app.toast_error(ui.ctx(), e.to_string());
                                 app.peer_sync.later.insert(album);
                             }
                         }

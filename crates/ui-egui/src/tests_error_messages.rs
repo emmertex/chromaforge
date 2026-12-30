@@ -114,7 +114,8 @@ fn a_command_of_the_app_is_named_by_its_menu_label() {
 fn an_engine_command_run_on_the_session_says_what_failed_too() {
     let mut app = app();
     set_language(Locale::De);
-    app.toast_command_error(&egui::Context::default(), "keyword.export", "no reason");
+    app.command_failed("keyword.export", "no reason");
+    app.toast_error(&egui::Context::default(), "no reason");
     let toasts = errors(&app);
     set_language(Locale::En);
     assert!(toasts.iter().any(|t| t.starts_with('„') && t.ends_with("no reason")), "{toasts:?}");
@@ -150,7 +151,8 @@ fn a_fixed_engine_message_is_shown_translated_without_a_lead_in() {
     const RUNNING: &str = "an export is already running: wait for it to finish, or stop it (activity.cancel)";
     let mut app = app();
     set_language(Locale::De);
-    app.toast_command_error(&egui::Context::default(), "app.export", RUNNING);
+    app.command_failed("app.export", RUNNING);
+    app.toast_error(&egui::Context::default(), RUNNING);
     let toasts = errors(&app);
     set_language(Locale::En);
     assert_eq!(toasts, [Locale::De.tr(RUNNING).to_string()]);
