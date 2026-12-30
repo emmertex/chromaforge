@@ -857,7 +857,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         } else {
             "Settings file problem"
         };
-        if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
+        let shown = crate::command_error::in_language(&text);
+        if plain_window(ctx, "settings-notice", title, &shown, None, &buttons).is_some() {
             app.notices.remove(0);
             app.model_notices.retain(|t| *t != text);
         }

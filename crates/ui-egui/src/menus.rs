@@ -3158,7 +3158,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "library.browse" if !cfg!(target_arch = "wasm32") => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before browsing folders".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before browsing folders").into()));
             }
             // listed and read in the background (see `import::browse`)
             let path = p.get("path").and_then(Value::as_str)?;
@@ -3167,7 +3167,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.import" => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before adding photos".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before adding photos").into()));
             }
             if let Some(path) = p.get("path").and_then(Value::as_str) {
                 let subfolders = p.get("subfolders").and_then(Value::as_bool).unwrap_or(true);
@@ -3194,7 +3194,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "file.addPhotos" => {
             if crate::lightroom_import::is_running(app) {
-                return Some(Err("finish Lightroom catalog import before adding photos".into()));
+                return Some(Err(lcc_brand::msgid("finish Lightroom catalog import before adding photos").into()));
             }
             let paths = match p.get("paths").and_then(Value::as_array) {
                 Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -3493,7 +3493,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 Some(x) => x.to_string(),
                 None => match lcc_engine::devices::devices_now().into_iter().next() {
                     Some(d) => d.path,
-                    None => return Some(Err("no camera or memory card found".into())),
+                    None => return Some(Err(lcc_brand::msgid("no camera or memory card found").into())),
                 },
             };
             // Cull before import on: the card's photos are browsed there, for culling before the import

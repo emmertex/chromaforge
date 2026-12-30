@@ -254,6 +254,46 @@ fn a_reason_inside_a_wrapper_is_translated_with_it() {
 }
 
 #[test]
+fn a_refused_photo_import_says_why_in_the_language() {
+    let mut app = app();
+    let message = app.run("library.import", json!({"paths": ["/no/such/card"], "subfolder": "a/b"})).unwrap_err();
+    assert!(message.ends_with("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)"), "{message}");
+    set_language(Locale::De);
+    app.toast_error(&egui::Context::default(), message);
+    let toasts = errors(&app);
+    set_language(Locale::En);
+    assert!(toasts.iter().any(|t| t.starts_with("Der Unterordner ist ein einzelner Ordnername")), "{toasts:?}");
+}
+
+#[test]
+fn a_launch_notice_about_a_refused_folder_names_it_and_says_why_in_the_language() {
+    let why = "a whole drive";
+    let notice = lcc_engine::said::message(
+        "{path} was not imported: it is {why}. To import from it, choose a folder inside it with File ▸ Import Photos…",
+        &[("path", &"/Volumes/CARD {why}"), ("why", &why)],
+    );
+    set_language(Locale::De);
+    let shown = crate::command_error::in_language(&notice);
+    set_language(Locale::En);
+    assert!(shown.starts_with("/Volumes/CARD {why} wurde nicht importiert: Es ist ein ganzes Laufwerk. "), "{shown}");
+}
+
+#[test]
+fn the_notice_window_shows_a_remembered_notice_in_the_language() {
+    let mut h = Headless::new(app(), [1200.0, 800.0], 1.0);
+    let notice = lcc_engine::said::message(
+        "{dir} was not opened: {app} opens one catalog at a time. Open it with File ▸ Open Catalog…",
+        &[("dir", &"/photos/second")],
+    );
+    h.app.ui.language = Locale::De;
+    h.app.notices.push(notice);
+    h.settle(std::time::Duration::from_secs(5));
+    let text = h.painted_text().join("\n");
+    set_language(Locale::En);
+    assert!(text.contains("/photos/second wurde nicht"), "{text}");
+}
+
+#[test]
 fn an_agent_reads_the_english_reason_in_any_language() {
     let mut h = Headless::new(app(), [1200.0, 800.0], 1.0);
     let ask = |h: &mut Headless| {
