@@ -230,12 +230,15 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
         crate::i18n::tr_format!("Areas that will be sent from this photo to {name}: {areas}.", name = name, areas = view.totals.areas)
     };
     ui.label(RichText::new(what).color(t.text));
-    let prompt = if view.erase {
-        crate::i18n::tr("No prompt: the area is erased.").to_string()
-    } else {
-        crate::i18n::tr_format!("Prompt: {p}", p = view.prompt)
+    let prompt = match (view.erase, view.edges) {
+        // (Fill Edges takes no prompt and erases nothing)
+        (true, true) => None,
+        (true, false) => Some(crate::i18n::tr("No prompt: the area is erased.").to_string()),
+        (false, _) => Some(crate::i18n::tr_format!("Prompt: {p}", p = view.prompt)),
     };
-    ui.add(egui::Label::new(RichText::new(prompt).color(t.text_label)).wrap());
+    if let Some(prompt) = prompt {
+        ui.add(egui::Label::new(RichText::new(prompt).color(t.text_label)).wrap());
+    }
     let line = |ui: &mut egui::Ui, s: String| {
         ui.add(egui::Label::new(RichText::new(s).size(11.0).color(t.text_label)).wrap());
     };

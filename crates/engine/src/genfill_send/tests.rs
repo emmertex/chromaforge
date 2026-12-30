@@ -268,6 +268,26 @@ fn a_change_to_the_photo_stops_what_was_not_sent_yet() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn an_area_given_a_fill_during_the_run_is_not_sent_on_top_of_it() {
+    let (mut s, mock, dir) = session("filled-mid-run", 2);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap();
+    until_it_asks_again(&mut s, &mock);
+    // the active area (the last added) goes first; the one still to come is given a fill (as restoring a saved one does)
+    let photo = s.active().unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    let stroke = d.spots[0].stroke_key();
+    d.spots[0].generated = Some(lcc_develop::GenFill { id: "0123456789abcdef".into(), variants: 1, stroke, ..Default::default() });
+    s.set_develop(photo, d, "test").unwrap();
+    let out = finish(&mut s);
+    assert_eq!(posts(&mock), 1, "{out:?}");
+    assert!(format!("{out:?}").contains("got a fill since"), "{out:?}");
+    assert_eq!(s.develop_of(photo).unwrap().spots[0].generated.as_ref().unwrap().id, "0123456789abcdef");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Poll a background run to its end.
 fn finish(s: &mut Session) -> Result<crate::genfill::Generated, String> {
     let mut out = None;

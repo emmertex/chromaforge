@@ -484,7 +484,7 @@ impl crate::Session {
         self.edge_fill.job = None;
         Some(outcome.and_then(|fill| {
             if job.library != self.library_generation {
-                return Err("another catalog was opened: the fill is saved in the one it was made for".into());
+                return Err("another catalog was opened, so the fill was not put on the photo; its file is in that catalog's folder".into());
             }
             let mut d = (*self.develop_of(job.photo).ok_or("the photo is gone")?).clone();
             // (it lands whatever happened meanwhile: the fill is kept with the crop's reach)

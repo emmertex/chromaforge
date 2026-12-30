@@ -319,6 +319,9 @@ struct Check {
     basis: u64,
     /// The areas of this send: their fills appearing is not a change.
     own: Vec<u64>,
+    /// The fill each area showed when the send was planned (`(stroke, fill id)`): one that got another since is not
+    /// paid for on top of it.
+    fills: Vec<(u64, Option<String>)>,
     key: String,
 }
 
@@ -447,7 +450,7 @@ fn finish_area(input: &BuildInput, item: &AreaItem, images: &[Image], cache: &Pa
     genfill::write_record(&input.dir.join(genfill::record_name(&item.id)), &Record { fill: fill.clone(), made })?;
     let mut warnings = Vec::new();
     if count < n as usize {
-        warnings.push(format!("the service sent {count} of the {n} images asked for; the request was not sent again"));
+        warnings.push(format!("{count} of the {n} images asked for arrived; nothing was sent again"));
     }
     if item.plan.scale < 0.95 {
         warnings.push(format!(
@@ -906,7 +909,11 @@ impl Session {
             Outgoing::Approved(a) => {
                 let p = &a.plan;
                 let own = areas.iter().map(|(_, k)| *k).collect();
-                let check = (!provider.is_local()).then(|| Check { basis: p.input.basis, own, key: p.input.key.clone() });
+                let fills = match &p.items {
+                    Items::Areas(items) => items.iter().map(|i| (i.stroke, i.spot.generated.as_ref().map(|g| g.id.clone()))).collect(),
+                    Items::Edges(_) => Vec::new(),
+                };
+                let check = (!provider.is_local()).then(|| Check { basis: p.input.basis, own, fills, key: p.input.key.clone() });
                 (p.input.library, check, p.view.totals.areas)
             }
             Outgoing::Local(input) => (input.library, None, u32::try_from(input.spots.len()).unwrap_or(u32::MAX)),
@@ -1033,6 +1040,12 @@ impl Session {
         }
         if self.genfill_basis_without(job.photo, &check.own) != Some(check.basis) {
             return Err("the photo changed".into());
+        }
+        // (the basis leaves out the fills this run puts on its own areas; the area about to be sent must still show
+        // the one it had)
+        let (index, stroke) = *lock(&job.area);
+        if check.fills.iter().any(|(k, id)| *k == stroke && *id != self.genfill_fill_id(job.photo, index, stroke)) {
+            return Err("an area got a fill since the send was approved".into());
         }
         let provider = Provider::parse(&job.provider)?;
         if !self.genfill.consented(&job.provider) {

@@ -592,18 +592,35 @@ fn net(e: NetError, tries: u32) -> GenError {
 /// Tries for read requests (`GET`): a broken connection is followed by a new one.
 const READ_TRIES: u32 = 3;
 
-/// Send one request, read the whole reply: `(status, body)`; each try a new connection (never
-/// reused). Failed GETs retry up to [`READ_TRIES`] times; a POST retrying a paid generation only
-/// when it certainly never reached the provider (broke while sending, or the provider's TLS layer
-/// refused it), so it is never paid for twice.
+/// A request that carries no picture and costs nothing (`GET`, `PUT`, `DELETE`); a generation goes through
+/// [`call_post`].
 fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, ctl: &Control) -> Result<(u16, Vec<u8>), GenError> {
     let verb = match method {
         "GET" => Method::Get,
-        "POST" => Method::Post,
         "PUT" => Method::Put,
         "DELETE" => Method::Delete,
         _ => return Err(GenError::Network(format!("unsupported request method {method}"))),
     };
+    send(verb, url, headers, body, ctl, &|| false)
+}
+
+/// Post one generation. `may_post` was asked for the first try by the caller and is asked again before a second one.
+fn call_post(url: &Url, headers: &[(&str, String)], body: &[u8], ctl: &Control, may_post: &dyn Fn() -> bool) -> Result<(u16, Vec<u8>), GenError> {
+    send(Method::Post, url, headers, Some(body), ctl, may_post)
+}
+
+/// Send one request, read the whole reply: `(status, body)`; each try a new connection (never
+/// reused). Failed GETs retry up to [`READ_TRIES`] times; a POST retrying a paid generation only
+/// when it certainly never reached the provider (broke while sending, or the provider's TLS layer
+/// refused it), so it is never paid for twice, and only if `may_post` still says yes.
+fn send(
+    verb: Method,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    ctl: &Control,
+    may_post: &dyn Fn() -> bool,
+) -> Result<(u16, Vec<u8>), GenError> {
     if body.is_some_and(|b| b.len() > MAX_REQUEST) {
         return Err(GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)));
     }
@@ -616,9 +633,10 @@ fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>
         ..ClientConfig::default()
     })
     .map_err(|e| net(e, 1))?;
-    lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag))
+    lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag, may_post))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_with(
     client: &Client,
     method: Method,
@@ -627,6 +645,7 @@ fn call_with(
     body: Option<&[u8]>,
     ctl: &Control,
     flag: &std::sync::Arc<AtomicBool>,
+    may_post: &dyn Fn() -> bool,
 ) -> Result<(u16, Vec<u8>), GenError> {
     let mut tries = 0u32;
     loop {
@@ -662,6 +681,10 @@ fn call_with(
                 return Err(GenError::Cancelled);
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        // a second POST is a second send: it is asked for like the first
+        if method == Method::Post && !may_post() {
+            return Err(GenError::Cancelled);
         }
     }
 }
@@ -991,8 +1014,8 @@ fn openai_with(
         if !(post.may_post)() {
             return Err(GenError::Cancelled);
         }
-        let (status, reply) =
-            call("POST", &at.url("/v1/images/edits")?, &[("Authorization", format!("Bearer {key}")), ("Content-Type", ct)], Some(&body), ctl)?;
+        let headers = [("Authorization", format!("Bearer {key}")), ("Content-Type", ct)];
+        let (status, reply) = call_post(&at.url("/v1/images/edits")?, &headers, &body, ctl, post.may_post)?;
         check_status(Provider::OpenAi, status, &reply)?;
         let v = json_body(&reply)?;
         let data = v.get("data").and_then(Value::as_array).ok_or_else(|| GenError::Provider("no images in the reply".into()))?;
@@ -1082,7 +1105,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
             if !(post.may_post)() {
                 return Err(GenError::Cancelled);
             }
-            let (status, reply) = call("POST", &at.url(&path)?, &headers, Some(&body), ctl)?;
+            let (status, reply) = call_post(&at.url(&path)?, &headers, &body, ctl, post.may_post)?;
             check_status(Provider::Bfl, status, &reply)?;
             let v = json_body(&reply)?;
             let polling =
@@ -1125,7 +1148,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
                 if !(post.may_post)() {
                     return Err(GenError::Cancelled);
                 }
-                let (status, reply) = call("POST", &at.url(&format!("/{model}"))?, &headers, Some(&body), ctl)?;
+                let (status, reply) = call_post(&at.url(&format!("/{model}"))?, &headers, &body, ctl, post.may_post)?;
                 check_status(Provider::Fal, status, &reply)?;
                 let v = json_body(&reply)?;
                 let status_url = v

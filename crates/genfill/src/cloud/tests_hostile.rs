@@ -337,3 +337,32 @@ fn a_truncated_or_silent_reply_is_a_network_error() {
     let base = serve(|_, _, _| Answer::Raw(Vec::new()));
     assert!(matches!(run(Provider::OpenAi, &base), Err(GenError::Network(_))));
 }
+
+/// A POST that never arrived is tried once more, and only after asking again: a yes given before the first try does
+/// not cover the second.
+#[test]
+fn a_post_is_sent_again_only_if_it_may_still_be_sent() {
+    // nothing listens here: the connection is refused, so nothing was delivered
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let at = Endpoint::mock(&format!("http://127.0.0.1:{port}")).unwrap();
+    let r = request();
+    for p in [Provider::OpenAi, Provider::Bfl, Provider::Fal] {
+        for yeses in [1, 2] {
+            let cancel = AtomicBool::new(false);
+            let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+            let asked = std::cell::Cell::new(0);
+            let may_post = || {
+                asked.set(asked.get() + 1);
+                asked.get() <= yeses
+            };
+            let models = models_for(p, r.intent);
+            let out = post_generation(p, KEY, &at, &r, &ctl, &Posting { models: &models, may_post: &may_post, stopping: &|| false });
+            assert_eq!(asked.get(), 2, "{p:?}");
+            if yeses == 1 {
+                assert_eq!(out.error, Some(GenError::Cancelled), "{p:?}");
+            } else {
+                assert!(matches!(&out.error, Some(GenError::Network(m)) if m.contains("tried 2 times")), "{p:?}: {:?}", out.error);
+            }
+        }
+    }
+}
