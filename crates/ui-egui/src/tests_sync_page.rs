@@ -7,12 +7,13 @@ use serde_json::{Value, json};
 use crate::headless::Headless;
 use crate::panels::peer_sync::Page;
 use crate::state::Dialog;
-use crate::tests_sync_fixture::{interrupted, running, status};
+use crate::tests_sync_fixture::{interrupted, paused, running, status};
 use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 const PHONE: [f32; 2] = [400.0, 860.0];
+const WIDE: [f32; 2] = [1400.0, 1000.0];
 
 fn rect(h: &Headless, id: &str) -> Option<egui::Rect> {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
@@ -194,13 +195,43 @@ fn a_wide_tab_shows_the_main_page_beside_the_chosen_one() {
 
 #[test]
 fn a_cut_off_exchange_is_a_quiet_line_and_an_error_stays_red() {
-    let mut h = open(PHONE, true, status(json!({"running": false, "last": 0, "error": "the clocks differ"})));
-    assert!(has(&h, "error:sync-link-pc"));
-    set(&mut h, status(interrupted()));
-    assert!(!has(&h, "error:sync-link-pc"), "cut off is not an error");
-    assert!(text(&h).contains("Paused: carries on by itself"), "{}", text(&h));
-    click(&mut h, "button:syncDevice-pc");
-    assert!(!has(&h, "error:sync-link-pc") && text(&h).contains("Paused: carries on by itself"));
+    for size in [PHONE, WIDE] {
+        let mut h = open(size, true, status(json!({"running": false, "last": 0, "error": "the clocks differ"})));
+        assert!(has(&h, "error:sync-link-pc"));
+        // the device answers, or is being tried: reconnecting, not paused
+        let mut trying = paused();
+        trying["running"] = json!(true);
+        for link in [interrupted(), trying] {
+            set(&mut h, status(link));
+            assert!(!has(&h, "error:sync-link-pc"), "cut off is not an error");
+            assert!(text(&h).contains("Reconnecting…") && !text(&h).contains("Paused"), "{size:?}: {}", text(&h));
+        }
+        set(&mut h, status(paused()));
+        assert!(!has(&h, "error:sync-link-pc"));
+        assert!(text(&h).contains("Paused: Desktop PC can't be reached"), "{size:?}: {}", text(&h));
+        assert!(has(&h, "button:syncNow"), "{size:?}");
+        click(&mut h, "button:syncDevice-pc");
+        assert!(text(&h).contains("Paused: Desktop PC can't be reached"), "{size:?}: {}", text(&h));
+        assert!(!has(&h, "error:sync-link-pc") && has(&h, "button:syncNow-pc"), "Sync Now where the pause is shown: {size:?}");
+        for (id, r) in h.app.widgets.iter().filter(|(w, _)| w.contains("sync")) {
+            assert!(r.left() >= -0.5 && r.right() <= size[0] + 0.5, "{size:?}: {id} {r:?}");
+        }
+    }
+}
+
+#[test]
+fn waiting_for_an_answer_shows_only_while_an_invitation_is_unanswered() {
+    const WAITING: &str = "Waiting for the invited devices to answer.";
+    for size in [PHONE, WIDE] {
+        // (`lap` is in the sync: an invitation kept for it has been answered)
+        let mut st = status(running());
+        st["catalogue"]["group"]["invited"] = json!(["lap"]);
+        let mut h = open(size, true, st.clone());
+        assert!(!text(&h).contains(WAITING), "{size:?}: {}", text(&h));
+        st["catalogue"]["group"]["invited"] = json!(["tablet"]);
+        set(&mut h, st);
+        assert!(text(&h).contains(WAITING), "{size:?}: {}", text(&h));
+    }
 }
 
 #[test]
@@ -240,18 +271,77 @@ fn a_removed_devices_page_falls_back_to_the_main_page() {
     assert!(has(&h, "button:syncDevice-pc") && !has(&h, "button:syncDevice-lap"));
 }
 
-#[test]
-fn keeping_everything_shows_mixed_and_asks_only_for_what_differs() {
+/// The desktop PC's collections with the archive set to none by hand: nothing of it is wanted, so no progress.
+fn one_different() -> Value {
     let mut st = status(running());
-    st["catalogue"]["collections"][2]["take"] = json!("previews");
+    let archive = &mut st["catalogue"]["collections"][2];
+    archive["take"] = json!("none");
+    archive["takes"] = json!({"me": "none"});
+    archive["progress"] = json!([]);
+    st["catalogue"]["progress"] = json!([{"depth": "thumb", "have": 4_150, "want": 4_150}]);
+    st["catalogue"]["details"] = json!({"have": 4_150, "want": 4_150});
+    st
+}
+
+/// What was asked of the engine: this session syncs nothing, so each command that runs leaves its error.
+fn asked(h: &Headless) -> Vec<&String> {
+    h.app.peer_sync.errors.keys().filter(|k| k.starts_with("col:")).collect()
+}
+
+#[test]
+fn the_collections_are_folded_until_asked_for_and_again_the_next_time() {
+    for modern in [true, false] {
+        let mut h = open(PHONE, modern, status(running()));
+        click(&mut h, "button:syncDevice-pc");
+        assert!(has(&h, "combo:syncEverything-pc") && !has(&h, "combo:syncPick-c2026"), "{modern}");
+        assert!(text(&h).contains("Everything from Desktop PC") && text(&h).contains("Optional. All use Thumbnails now."), "{}", text(&h));
+        click(&mut h, "button:syncSome-pc");
+        assert!(has(&h, "combo:syncPick-c2026") && text(&h).contains("Same as above"), "{}", text(&h));
+        click(&mut h, "button:syncBack");
+        click(&mut h, "button:syncDevice-pc");
+        assert!(!has(&h, "combo:syncPick-c2026"), "folded again: {modern}");
+    }
+}
+
+#[test]
+fn everything_leaves_a_collection_set_differently_alone() {
+    let mut h = open(PHONE, true, one_different());
+    click(&mut h, "button:syncDevice-pc");
+    assert!(text(&h).contains("Set differently: 1") && !text(&h).contains("Mixed"), "{}", text(&h));
+    click(&mut h, "combo:syncEverything-pc");
+    click(&mut h, "option:syncEverything-previews");
+    assert_eq!(asked(&h), ["col:c2025", "col:c2026"]);
+}
+
+#[test]
+fn same_as_above_puts_a_collection_back() {
+    let mut h = open(PHONE, true, one_different());
+    click(&mut h, "button:syncDevice-pc");
+    click(&mut h, "button:syncSome-pc");
+    click(&mut h, "combo:syncPick-archive");
+    click(&mut h, "option:syncSame-archive");
+    assert_eq!(asked(&h), ["col:archive"]);
+}
+
+#[test]
+fn one_collection_from_a_device_has_no_folded_row() {
+    let mut st = status(running());
+    st["catalogue"]["collections"].as_array_mut().unwrap().retain(|c| c["mine"] == true || c["id"] == "c2026");
     let mut h = open(PHONE, true, st);
     click(&mut h, "button:syncDevice-pc");
-    assert!(text(&h).contains("Mixed"), "{}", text(&h));
-    click(&mut h, "combo:syncEverything-pc");
-    click(&mut h, "option:syncEverything-thumbnails");
-    // (this session syncs nothing, so each command that runs leaves its error: one per collection asked for)
-    let asked: Vec<&String> = h.app.peer_sync.errors.keys().filter(|k| k.starts_with("col:")).collect();
-    assert_eq!(asked, ["col:archive"], "the other two are at that level already");
+    assert!(has(&h, "combo:syncEverything-pc") && !has(&h, "button:syncSome-pc") && !has(&h, "combo:syncPick-c2026"));
+}
+
+#[test]
+fn a_search_for_a_collection_opens_the_folded_row() {
+    let mut h = open(PHONE, true, status(running()));
+    h.app.modern_sheets.settings.search = "Archive 2010".into();
+    h.settle(SETTLE);
+    for _ in 0..12 {
+        h.step();
+    }
+    assert!(matches!(page(&h), Page::Device(_)), "{:?}", page(&h));
+    assert!(has(&h, "combo:syncPick-archive"), "{}", text(&h));
 }
 
 #[test]
@@ -354,4 +444,18 @@ fn the_sync_pages_are_drawn() {
     h.app.ui.settings.compact_layout = true;
     h.settle(SETTLE);
     shot(&mut h, "after-wide-compact");
+    // what is kept of a device: folded, open with one collection set differently, and paused
+    for (size, tag) in [(PHONE, "phone"), ([1400.0, 1000.0], "wide")] {
+        let mut h = open(size, true, status(running()));
+        click(&mut h, "button:syncDevice-pc");
+        shot(&mut h, &format!("after-{tag}-keep-closed"));
+        set(&mut h, one_different());
+        click(&mut h, "button:syncSome-pc");
+        crate::settings_screen::reveal(&mut h, "combo:syncPick-archive");
+        shot(&mut h, &format!("after-{tag}-keep-open"));
+        let mut h = open(size, true, status(interrupted()));
+        shot(&mut h, &format!("after-{tag}-paused-list"));
+        click(&mut h, "button:syncDevice-pc");
+        shot(&mut h, &format!("after-{tag}-paused"));
+    }
 }

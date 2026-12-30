@@ -16,7 +16,7 @@ Paired devices sync directly, on the same network or over a VPN. No account, no 
 **Settings ▸ Sync** has a main page and the pages it leads to. On a phone, or in a narrow window, tap a row to open its page; the arrow at the top of the page, **Esc** or Back on Android returns to the main page. A wide window shows the main page at the left and the chosen page at the right, **Sharing from this device** first. A search in Settings opens the page that has the words.
 
 - **This device**: the row **Sharing from this device**, with what it shares underneath.
-- **Other devices**: one row per device, with a dot (filled while it is online) and [a status line](#status-lines); **Pair a device**; syncing the open catalog; [Immich albums](#immich-albums).
+- **Other devices**: one row per device, with a dot (filled while it is online, orange while its exchange is paused) and [a status line](#status-lines); **Pair a device**; syncing the open catalog; [Immich albums](#immich-albums).
 - **Storage & downloads**: **Download full preview after** and **Previews kept on this device**.
 
 <NeedsImage what="Settings ▸ Sync on a phone: the main page, and the page of one other device" />
@@ -67,10 +67,11 @@ Each device has one line, on its row and on its page. The first of these that ap
 | *Getting photo details: ‹n› of ‹total›* | The photo records are arriving. |
 | *Thumbnails ‹n› of ‹total›* (or *Previews*, *Originals*) | Files are arriving; the largest kind still missing is shown. |
 | *Syncing…* | An exchange is running with nothing left to fetch. |
-| *Paused: carries on by itself while both apps are open* | The device is reachable but the last exchange was cut off, or it didn't answer (a phone app in the background, say). There is nothing to do. One that is away reads *Offline · last synced …*, without an error. One that shows as online but takes no connection shows why in red after ten tries (a firewall in the way, say). |
+| *Reconnecting…* | An exchange was cut off and the device is being tried again. |
+| *Paused: ‹device› can't be reached. Carries on by itself.* | The last try got no answer (a phone app in the background, say). There is nothing to do. One that is away reads *Offline · last synced …*, without an error. One that shows as online but takes no connection shows why in red after ten tries (a firewall in the way, say). |
 | *Live · synced …* or *Offline · last synced …* | Whether the device is reachable now, and the last exchange. |
 
-A device's page also shows how many changes and files the running or last exchange sent and received.
+A device's page also shows how many changes and files the running or last exchange sent and received, and has a **Sync Now** button after a cut-off.
 
 ## What this device shares
 Open **Sharing from this device**. What you share is for every synced device: there is no choice per device.
@@ -86,7 +87,9 @@ Open **Sharing from this device**. What you share is for every synced device: th
 | Originals, and others can add photos | Every device keeps the originals and can add photos. |
 
 ## What this device keeps of another
-Open the other device's page. **Shares with you** says what it lets you have, up to which level. Under **Keep on this device**, **Everything** sets every one of its collections at once, each up to what its owner allows; it shows *Mixed* when they differ. **Per collection** sets one: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too). A collection shared later keeps nothing until you choose. The device that holds the originals makes the thumbnails and previews in the background before they are asked for. On Linux and Android, this work respects any lower scheduling priority you already set for the app.
+Open the other device's page. **Shares with you** says what it lets you have, up to which level. Under **Keep on this device**, **Everything from ‹device›** sets what is kept of its collections: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too), each collection up to what its owner allows.
+
+To keep a few collections differently, open **Change for some collections** (shown when the device has more than one). Each says **Same as above** until you choose a level of its own; changing **Everything from ‹device›** leaves those you set differently as they are, and **Same as above** puts one back. A collection shared later keeps nothing until you choose. The device that holds the originals makes the thumbnails and previews in the background before they are asked for. On Linux and Android, this work respects any lower scheduling priority you already set for the app.
 
 A photo that is only a thumbnail on this device shows a small note while it is open ("Thumbnail", "Fetching preview…" or "Offline: editing thumbnail"). Once it has been on screen for a moment (**Settings ▸ Sync ▸ Download full preview after**, 2 seconds unless you choose otherwise), or at once when you zoom in, a device that has it is asked for its preview, ahead of the other thumbnails, and the picture sharpens when the preview arrives, with your edits as they were. Photos you swipe past are not downloaded. If no device is reachable you can go on editing the thumbnail: edits are saved and sync back as usual, and the preview is asked for again when a device is. Previews fetched this way are kept up to **Previews kept on this device** (Automatic scales with this device's storage); beyond that, those you viewed longest ago are removed and the photo is a thumbnail again until you open it again. The photo on screen, photos with edits still to sync and previews a collection takes are never removed.
 

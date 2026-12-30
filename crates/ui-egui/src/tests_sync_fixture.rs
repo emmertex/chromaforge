@@ -53,3 +53,10 @@ pub(crate) fn interrupted() -> Value {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     json!({"running": false, "last": now - 300, "error": null, "interrupted": true, "sent": 0, "received": 31, "files": 0})
 }
+
+/// One that was cut off, the other device not answering the last try.
+pub(crate) fn paused() -> Value {
+    let mut link = interrupted();
+    link["unheard"] = json!(1);
+    link
+}

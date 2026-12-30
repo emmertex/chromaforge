@@ -144,6 +144,10 @@ fn the_sync_collections_fit_a_phone_and_read_apart() {
     // this device's own on the sharing page, the other's on its page
     for (page, keys) in [("button:syncSharing", &["unfiled:a"][..]), ("button:syncDevice-b", &["roll:b", "unfiled:b"][..])] {
         click(&mut h, page);
+        // the other device's collections are folded until asked for
+        if page == "button:syncDevice-b" {
+            click(&mut h, "button:syncSome-b");
+        }
         for key in keys {
             let id = format!("combo:syncPick-{key}");
             crate::settings_screen::reveal(&mut h, &id);

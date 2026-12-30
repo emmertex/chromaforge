@@ -5044,7 +5044,7 @@ mod tests {
                     ("", "button:syncLeave"),
                     ("button:syncSharing", "combo:syncPick-c2"),
                     ("", "combo:syncPick-unfiled"),
-                    ("button:syncDevice-a", "combo:syncPick-c1"),
+                    ("button:syncDevice-a", "combo:syncEverything-a"),
                 ],
             ),
         ];
@@ -5097,6 +5097,9 @@ mod tests {
         h.settle(SETTLE);
         assert!(has(&h, "text:syncProgress"), "the catalog's line");
         let r = h.request("ui.clickWidget", json!({"id": "button:syncDevice-o"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "button:syncSome-o"}), Duration::from_secs(10));
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
         assert!(has(&h, "text:syncProgress-withprogress"), "a collection taken in part");

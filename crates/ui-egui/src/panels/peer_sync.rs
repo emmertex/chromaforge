@@ -72,6 +72,10 @@ struct Nav {
     offered: bool,
     /// "Share everything" was unticked, or a collection chosen by itself: the list stays.
     choosing: bool,
+    /// The device whose "Change for some collections" is folded open.
+    some: Option<String>,
+    /// A search reads a page with that row folded, to tell what only its collections say.
+    read_closed: bool,
     /// The Settings search the tab last went to.
     searched: String,
     /// How tall the tab was last drawn: kept while its pages are read for a search.
@@ -366,6 +370,8 @@ enum Tone {
     Error,
     Caution,
     Quiet,
+    /// Cut off and carrying on by itself: quiet words, an orange dot.
+    Paused,
 }
 
 fn number(v: &Value, key: &str) -> u64 {
@@ -421,7 +427,8 @@ fn taken_from(status: &Value, id: &str) -> ((u64, u64), Levels) {
 
 /// The one status line of the device `id`, from `sync.status` (the first that applies): not paired there or an
 /// error; while an exchange runs, the list of photos, their details, the deepest level of files still missing, or
-/// "Syncing…"; cut off and carrying on by itself; else live or offline with the last exchange.
+/// "Syncing…"; after a cut-off, "Reconnecting…" while the device is being tried, or paused when the last try got no
+/// answer; else live or offline with the last exchange.
 fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
     fn find<'a>(list: Option<&'a Value>, id: &str) -> Option<&'a Value> {
         list.and_then(Value::as_array).and_then(|a| a.iter().find(|d| s(d, "deviceId") == id))
@@ -439,7 +446,13 @@ fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
     if !error.is_empty() {
         return (error.to_string(), Tone::Error);
     }
+    // (the engine clears `interrupted` once both sides have said hello: running and interrupted is a try under way)
+    let interrupted = flag(link, "interrupted");
+    let reconnecting = || (tr("Reconnecting…").to_string(), Tone::Quiet);
     if flag(link, "running") {
+        if interrupted {
+            return reconnecting();
+        }
         let ((have, want), levels) = taken_from(status, id);
         if have < want {
             let line = if have == 0 {
@@ -463,10 +476,15 @@ fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
         };
         return (line, Tone::Quiet);
     }
-    if flag(link, "interrupted") {
-        return (tr("Paused: carries on by itself while both apps are open").to_string(), Tone::Quiet);
-    }
     let online = paired.or(member).is_some_and(|d| flag(d, "online"));
+    // (one that is away is offline: there is nothing for it to carry on with just now)
+    if online && interrupted {
+        if number(link, "unheard") == 0 {
+            return reconnecting();
+        }
+        let name = paired.or(member).map_or("", |d| s(d, "name"));
+        return (tr_format!("Paused: {name} can't be reached. Carries on by itself.", name = name), Tone::Paused);
+    }
     (idle_text(online, link.get("last").and_then(Value::as_i64).unwrap_or(0), now), Tone::Quiet)
 }
 
@@ -660,16 +678,27 @@ fn go_to_search(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, no
     if words.is_empty() {
         return false;
     }
-    let said: Vec<(Page, String)> = view
-        .pages()
-        .into_iter()
-        .enumerate()
-        .map(|(i, page)| {
-            let salt = format!("syncPage{i}");
-            let text = crate::settings_search::read_apart(app, ui, "sync", &salt, |app, ui| draw_page(app, ui, t, view, &page, now, true, true));
-            (page, text)
-        })
-        .collect();
+    // each page folded, and apart from it what its folded row holds: a word only there opens the row
+    let mut said: Vec<(Page, String)> = Vec::new();
+    let mut folded: Vec<(Page, String)> = Vec::new();
+    app.peer_sync.nav.read_closed = true;
+    for (i, page) in view.pages().into_iter().enumerate() {
+        let salt = format!("syncPage{i}");
+        let mut text = crate::settings_search::read_apart(app, ui, "sync", &salt, |app, ui| draw_page(app, ui, t, view, &page, now, true, true));
+        if let Page::Device(id) = &page {
+            let theirs: Vec<&Row> = view.rows.iter().filter(|r| !r.mine && !r.immich && r.owner_id == *id).collect();
+            if theirs.len() > 1 {
+                let salt = format!("syncFold{i}");
+                let inside = crate::settings_search::read_apart(app, ui, "sync", &salt, |app, ui| {
+                    fold_rows(app, ui, t, &theirs);
+                });
+                folded.push((page.clone(), std::mem::take(&mut text)));
+                text = format!("{}\n{inside}", folded.last().map_or("", |(_, closed)| closed.as_str()));
+            }
+        }
+        said.push((page, text));
+    }
+    app.peer_sync.nav.read_closed = false;
     let hits = |page: &Page| said.iter().find(|(p, _)| p == page).map_or(0, |(_, text)| words.iter().filter(|w| text.contains(w.as_str())).count());
     let open = app.peer_sync.nav.page.clone();
     let shown = if !wide {
@@ -683,6 +712,14 @@ fn go_to_search(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, no
         && hits(page) > shown
     {
         app.peer_sync.nav.page = page.clone();
+    }
+    let chosen = app.peer_sync.nav.page.clone();
+    if let Page::Device(id) = &chosen
+        && let Some((_, closed)) = folded.iter().find(|(p, _)| *p == chosen)
+        && let Some((_, all)) = said.iter().find(|(p, _)| *p == chosen)
+        && words.iter().any(|w| all.contains(w.as_str()) && !closed.contains(w.as_str()))
+    {
+        app.peer_sync.nav.some = Some(id.clone());
     }
     true
 }
@@ -705,6 +742,10 @@ fn on_screen(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, now: 
 /// The chosen page, or the main page and the page beside it.
 fn draw_shown(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, now: f64, wide: bool) {
     let page = app.peer_sync.nav.page.clone();
+    // (folded again each time the page is opened)
+    if app.peer_sync.nav.some.as_ref().is_some_and(|d| page != Page::Device(d.clone())) {
+        app.peer_sync.nav.some = None;
+    }
     if app.peer_sync.nav.drawn != page {
         app.peer_sync.nav.drawn = page.clone();
         ui.scroll_to_cursor_animation(Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
@@ -819,9 +860,11 @@ struct Entry<'a> {
     title: &'a str,
     /// Under the title, each wrapped.
     lines: Vec<(String, egui::Color32)>,
-    /// A device's dot: filled when it is online.
-    online: Option<bool>,
+    /// A device's dot ([`dot`]).
+    dot: Option<(&'static str, egui::Color32)>,
     selected: bool,
+    /// At the row's end: where a press leads.
+    chevron: Icon,
 }
 
 /// A row that leads to a page, a chevron at its end. Returns the response, and where the title and the first line
@@ -830,7 +873,7 @@ fn entry_row(ui: &mut egui::Ui, t: &Tokens, e: Entry) -> (egui::Response, egui::
     const PAD: f32 = 6.0;
     let finger = crate::dialog_frame::finger_sized(ui);
     let w = ui.available_width().max(80.0);
-    let dot_w = if e.online.is_some() { 18.0 } else { 0.0 };
+    let dot_w = if e.dot.is_some() { 18.0 } else { 0.0 };
     let text_w = (w - 2.0 * PAD - dot_w - 22.0).max(20.0);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::simple_singleline(e.title.to_string(), body, t.text);
@@ -842,7 +885,9 @@ fn entry_row(ui: &mut egui::Ui, t: &Tokens, e: Entry) -> (egui::Response, egui::
     let text_h = title.size().y + lines.iter().map(|(g, _)| g.size().y + 1.0).sum::<f32>();
     let h = (text_h + 2.0 * PAD).max(if finger { 48.0 } else { 32.0 });
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, e.selected, e.title));
+    // (a screen reader gets the lines too: a paused device's dot says nothing to it)
+    let said = std::iter::once(e.title).chain(e.lines.iter().map(|(text, _)| text.as_str())).collect::<Vec<_>>().join(", ");
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, e.selected, &said));
     register(ui.ctx(), e.id, r);
     let p = ui.painter();
     if e.selected || resp.is_pointer_button_down_on() {
@@ -854,8 +899,7 @@ fn entry_row(ui: &mut egui::Ui, t: &Tokens, e: Entry) -> (egui::Response, egui::
     let x = r.left() + PAD + dot_w;
     let mut y = r.center().y - text_h / 2.0;
     let title_rect = egui::Rect::from_min_size(egui::pos2(x, y), title.size());
-    if let Some(online) = e.online {
-        let (mark, color) = if online { ("●", t.accent) } else { ("○", t.text_dim) };
+    if let Some((mark, color)) = e.dot {
         p.text(egui::pos2(r.left() + PAD + 5.0, title_rect.center().y), egui::Align2::CENTER_CENTER, mark, t.font(11.0), color);
     }
     p.galley(title_rect.min, title, t.text);
@@ -870,7 +914,7 @@ fn entry_row(ui: &mut egui::Ui, t: &Tokens, e: Entry) -> (egui::Response, egui::
         p.galley(rect.min, galley, color);
     }
     let at = egui::pos2(r.right() - PAD - 7.0, r.center().y);
-    crate::icons::paint(p, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)), Icon::ChevronRight, t.text_dim);
+    crate::icons::paint(p, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)), e.chevron, t.text_dim);
     (resp, title_rect, first)
 }
 
@@ -878,7 +922,16 @@ fn tone_color(t: &Tokens, tone: Tone) -> egui::Color32 {
     match tone {
         Tone::Error => t.reject,
         Tone::Caution => t.caution,
-        Tone::Quiet => t.text_dim,
+        Tone::Quiet | Tone::Paused => t.text_dim,
+    }
+}
+
+/// A device's dot: orange while its exchange is paused, else filled when it is online and a ring when not.
+fn dot(t: &Tokens, online: bool, tone: Tone) -> (&'static str, egui::Color32) {
+    match (tone, online) {
+        (Tone::Paused, _) => ("●", t.caution),
+        (_, true) => ("●", t.accent),
+        (_, false) => ("○", t.text_dim),
     }
 }
 
@@ -919,6 +972,7 @@ fn sharing_summary(view: &View) -> String {
 
 fn open(app: &mut LccApp, ui: &egui::Ui, page: Page) {
     app.peer_sync.nav.page = page;
+    app.peer_sync.nav.some = None;
     app.peer_sync.confirm_remove = None;
     ui.ctx().request_repaint();
 }
@@ -952,8 +1006,14 @@ fn main_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, besid
     let title = if name.is_empty() { tr("This Device").to_string() } else { tr_format!("This device · {name}", name = name) };
     super::settings::heading_help(ui, t, &title, "sync");
     let summary = vec![(sharing_summary(view), t.text_dim)];
-    let entry =
-        Entry { id: "button:syncSharing", title: tr("Sharing from this device"), lines: summary, online: None, selected: selected(&Page::Sharing) };
+    let entry = Entry {
+        id: "button:syncSharing",
+        title: tr("Sharing from this device"),
+        lines: summary,
+        dot: None,
+        selected: selected(&Page::Sharing),
+        chevron: Icon::ChevronRight,
+    };
     if entry_row(ui, t, entry).0.clicked() {
         open(app, ui, Page::Sharing);
     }
@@ -976,7 +1036,14 @@ fn main_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, besid
         let (line, tone) = device_status(&st, &o.id, now);
         let page = Page::Device(o.id.clone());
         let id = format!("button:syncDevice-{}", o.id);
-        let entry = Entry { id: &id, title: &o.name, lines: vec![(line, tone_color(t, tone))], online: Some(o.online), selected: selected(&page) };
+        let entry = Entry {
+            id: &id,
+            title: &o.name,
+            lines: vec![(line, tone_color(t, tone))],
+            dot: Some(dot(t, o.online, tone)),
+            selected: selected(&page),
+            chevron: Icon::ChevronRight,
+        };
         let (resp, name_rect, line_rect) = entry_row(ui, t, entry);
         if o.paired.is_some() {
             register(ui.ctx(), format!("text:syncPaired-{}", o.id), name_rect);
@@ -996,7 +1063,9 @@ fn main_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, besid
         .group
         .as_ref()
         .and_then(|g| g.get("invited"))
-        .is_some_and(|i| i.as_array().is_some_and(|a| !a.is_empty()) || i.as_object().is_some_and(|o| !o.is_empty()))
+        .and_then(Value::as_array)
+        // (one that is in the sync has answered, whatever was kept of the invitation)
+        .is_some_and(|i| i.iter().any(|id| !view.others.iter().any(|o| o.member && Some(o.id.as_str()) == id.as_str())))
     {
         super::settings::hint(ui, t, "Waiting for the invited devices to answer.");
     }
@@ -1097,7 +1166,7 @@ fn share_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View
         super::settings::heading(ui, t, "Collections");
         let mut picked = Vec::new();
         for r in view.own() {
-            picked.extend(collection_row(ui, t, r));
+            picked.extend(collection_row(ui, t, r, None));
             error_line(app, ui, t, &format!("col:{}", r.key));
         }
         if !picked.is_empty() {
@@ -1120,9 +1189,14 @@ fn share_changes<'a>(own: impl Iterator<Item = &'a Row>, to: Grant) -> Vec<Chang
     own.filter(|r| r.grant != to).map(|r| (r.clone(), json!(to.id()), "sync.allow")).collect()
 }
 
-/// What keeps every collection of a device at `to`, each capped at what its owner allows: nothing for one already there.
-fn keep_changes(theirs: &[&Row], to: Take) -> Vec<Change> {
-    theirs.iter().filter(|r| r.take != to.min(r.most)).map(|r| ((*r).clone(), json!(to.min(r.most).id()), "sync.take")).collect()
+/// What keeps everything of a device at `to`, each capped at what its owner allows: the collections kept as
+/// everything was (`from`) and those nothing was ever chosen for. Nothing for one already there.
+fn keep_changes(theirs: &[&Row], from: Take, to: Take) -> Vec<Change> {
+    theirs
+        .iter()
+        .filter(|r| (!r.chosen || same(r, from)) && r.take != to.min(r.most))
+        .map(|r| ((*r).clone(), json!(to.min(r.most).id()), "sync.take"))
+        .collect()
 }
 
 /// The level offered first for a new collection: the one all this device's shared collections have, else previews.
@@ -1141,11 +1215,21 @@ fn apply(app: &mut LccApp, changes: Vec<Change>) {
     }
 }
 
-/// The level every collection of a device is kept at, each capped at what its owner allows; `None` when they differ.
-fn kept_level(rows: &[&Row]) -> Option<Take> {
+/// How much everything of a device is kept at: what most of its collections have, one capped at what its owner
+/// allows counting as having more; the lower of two levels as common.
+fn everything_level(rows: &[&Row]) -> Take {
     let shared = || rows.iter().filter(|r| r.most > Take::None);
-    let top = shared().map(|r| r.take).max().unwrap_or(Take::None);
-    shared().all(|r| r.take == top.min(r.most)).then_some(top)
+    let mut levels: Vec<Take> = shared().map(|r| r.take).collect();
+    levels.sort();
+    levels.dedup();
+    let mut best = (0, Take::None);
+    for level in levels {
+        let n = shared().filter(|r| same(r, level)).count();
+        if n > best.0 {
+            best = (n, level);
+        }
+    }
+    best.1
 }
 
 /// Another device: its status, its address, what it shares with this one and what to keep of it.
@@ -1156,7 +1240,8 @@ fn device_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, o: 
     card(ui);
     let (line, tone) = device_status(&st, id, unix_now());
     ui.horizontal_top(|ui| {
-        ui.label(RichText::new(if o.online { "●" } else { "○" }).color(if o.online { t.accent } else { t.text_dim }));
+        let (mark, color) = dot(t, o.online, tone);
+        ui.label(RichText::new(mark).color(color));
         let r = ui.add(egui::Label::new(RichText::new(line).color(tone_color(t, tone))).wrap());
         register(ui.ctx(), format!("text:syncPageStatus-{id}"), r.rect);
         if tone == Tone::Error && !beside {
@@ -1164,6 +1249,10 @@ fn device_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, o: 
         }
     });
     let link = st.field("links").field(id);
+    // (after a cut-off a person looks for it here, next to what says so)
+    if view.group.is_some() && o.member && flag(link, "interrupted") && text_button(ui, &format!("syncNow-{id}"), "Sync Now", true).clicked() {
+        run(app, &format!("dev:{id}"), "sync.now", json!({}));
+    }
     let (sent, got, files) = (number(link, "sent"), number(link, "received"), number(link, "files"));
     if sent.saturating_add(got).saturating_add(files) > 0 {
         let line = tr_format!("{sent} sent, {got} received, {files} files", sent = sent, got = got, files = files);
@@ -1200,14 +1289,8 @@ fn device_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, o: 
 
         if !theirs.is_empty() {
             super::settings::heading(ui, t, msgid("Keep on this device"));
-            keep_everything(app, ui, t, id, &theirs);
-            super::settings::heading(ui, t, "Per collection");
-            let mut picked = Vec::new();
-            for r in &theirs {
-                picked.extend(collection_row(ui, t, r));
-                error_line(app, ui, t, &format!("col:{}", r.key));
-            }
-            apply(app, picked);
+            keep_everything(app, ui, t, o, &theirs);
+            some_collections(app, ui, t, id, &theirs, reading);
         }
     }
 
@@ -1235,22 +1318,37 @@ fn device_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, o: 
     error_line(app, ui, t, &format!("dev:{id}"));
 }
 
-/// "Everything": sets how much is kept of every collection of a device at once, on a click only.
-fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, theirs: &[&Row]) {
+/// What is kept of this collection when it is set the same as everything at `level`.
+fn same(r: &Row, level: Take) -> bool {
+    r.take == level.min(r.most)
+}
+
+fn take_words(level: Take) -> &'static str {
+    TAKES.iter().find(|x| x.0 == level).map_or("None", |x| x.1)
+}
+
+/// "Everything from a device": sets how much is kept of its collections at once, on a click only. Those set
+/// differently stay as they are.
+fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, o: &Other, theirs: &[&Row]) {
+    let id = o.id.as_str();
     let most = theirs.iter().map(|r| r.most).max().unwrap_or(Take::None);
-    let level = kept_level(theirs);
-    let current = level.map_or("Mixed", |l| TAKES.iter().find(|x| x.0 == l).map_or("None", |x| x.1));
+    let level = everything_level(theirs);
     let mut chosen = None;
-    // ("Everything" is short: its choice fits beside it on a phone)
-    let side_by_side = ui.available_width() >= PICK_W + 100.0;
+    let side_by_side = ui.available_width() >= PICK_W + 110.0;
+    let text_w = if side_by_side { ui.available_width() - PICK_W - ui.spacing().item_spacing.x } else { ui.available_width() };
     let mut body = |ui: &mut egui::Ui| {
-        ui.add(egui::Label::new(RichText::new(tr("Everything")).color(t.text)));
-        if side_by_side {
-            ui.add_space((ui.available_width() - PICK_W).max(0.0));
-        }
-        let resp = egui::ComboBox::from_id_salt(format!("syncEverything-{id}")).selected_text(tr(current)).width(PICK_W).show_ui(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            // (in line with the folding row's words below)
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(tr_format!("Everything from {name}", name = o.name)).color(t.text)).wrap());
+            });
+        });
+        let current = tr(take_words(level));
+        let resp = egui::ComboBox::from_id_salt(format!("syncEverything-{id}")).selected_text(current).width(PICK_W).show_ui(ui, |ui| {
             for (k, label, why) in TAKES.iter().filter(|x| x.0 <= most) {
-                let r = ui.pick_label(level == Some(*k), tr(label));
+                let r = ui.pick_label(level == *k, tr(label));
                 register(ui.ctx(), format!("option:syncEverything-{}", k.id()), r.rect);
                 if r.clicked() {
                     chosen = Some(*k);
@@ -1266,8 +1364,63 @@ fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, th
         ui.vertical(|ui| body(ui));
     }
     if let Some(to) = chosen {
-        apply(app, keep_changes(theirs, to));
+        apply(app, keep_changes(theirs, level, to));
     }
+}
+
+/// "Change for some collections", folded until asked for: each of a device's collections, kept as everything
+/// is or otherwise. A device with one collection has no such row.
+fn some_collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, theirs: &[&Row], reading: bool) {
+    let folds = theirs.len() > 1;
+    // (off screen it is open, so a search of Settings finds what is in it)
+    let open = folds && (app.peer_sync.nav.some.as_deref() == Some(id) || (reading && !app.peer_sync.nav.read_closed));
+    let level = everything_level(theirs);
+    if folds {
+        let different = theirs.iter().filter(|r| !same(r, level)).count();
+        let line = if different == 0 {
+            tr_format!("Optional. All use {level} now.", level = tr(take_words(level)))
+        } else {
+            tr_format!("Set differently: {n}", n = different)
+        };
+        let button = format!("button:syncSome-{id}");
+        let entry = Entry {
+            id: &button,
+            title: tr("Change for some collections"),
+            lines: vec![(line, t.text_dim)],
+            dot: None,
+            selected: false,
+            chevron: if open { Icon::ChevronDown } else { Icon::ChevronRight },
+        };
+        if entry_row(ui, t, entry).0.clicked() {
+            app.peer_sync.nav.some = (!open).then(|| id.to_string());
+            ui.ctx().request_repaint();
+        }
+    }
+    if open {
+        let picked = fold_rows(app, ui, t, theirs);
+        apply(app, picked);
+    } else {
+        // (a command that failed is still said)
+        for r in theirs {
+            error_line(app, ui, t, &format!("col:{}", r.key));
+        }
+    }
+}
+
+/// The collections under "Change for some collections".
+fn fold_rows(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, theirs: &[&Row]) -> Vec<Change> {
+    let level = everything_level(theirs);
+    let mut picked = Vec::new();
+    for r in theirs {
+        ui.horizontal_top(|ui| {
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                picked.extend(collection_row(ui, t, r, Some(level)));
+                error_line(app, ui, t, &format!("col:{}", r.key));
+            });
+        });
+    }
+    picked
 }
 
 /// Previews from other devices: how long a photo that holds only its thumbnail is on screen before its full
@@ -1750,6 +1903,8 @@ struct Row {
     grant: Grant,
     take: Take,
     most: Take,
+    /// This device has chosen a level for it, "None" included.
+    chosen: bool,
     letters: String,
     pill: Option<Pill>,
     photos: u64,
@@ -1773,6 +1928,7 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
 
 fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
     let me_name = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "name").to_string()).unwrap_or_default();
+    let me_id = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "deviceId").to_string()).unwrap_or_default();
     let busy = exchanging(&app.peer_sync.status);
     let mut out = Vec::new();
     let mut listed: BTreeSet<u64> = BTreeSet::new();
@@ -1800,6 +1956,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: parse(c.field("grant")).unwrap_or_default(),
             take: parse(c.field("take")).unwrap_or_default(),
             most: parse(c.field("most")).unwrap_or_default(),
+            chosen: !c.field("takes").field(&me_id).is_null(),
             letters: s(&c, "letters").to_string(),
             pill: parse(c.field("pill")),
             photos: c.field("photos").as_u64().unwrap_or(0),
@@ -1818,6 +1975,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: Grant::None,
             take: Take::None,
             most: Take::None,
+            chosen: false,
             letters: "LN".into(),
             pill: None,
             photos: 0,
@@ -1839,6 +1997,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: Grant::None,
             take: Take::None,
             most: Take::None,
+            chosen: false,
             letters: "LN".into(),
             pill: None,
             photos: app.session.catalog.album_count(a.id) as u64,
@@ -1868,7 +2027,7 @@ fn immich_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View) {
     let h = egui::CollapsingHeader::new(RichText::new(title).strong().color(t.text)).id_salt("syncImmichAlbums").default_open(false).show(ui, |ui| {
         super::settings::hint(ui, t, "Previews or Full Quality keeps an album in step with Immich on this device: photos added to it on any device go to the album, and the album's photos come here.");
         for r in &immich {
-            picked.extend(collection_row(ui, t, r));
+            picked.extend(collection_row(ui, t, r, None));
             error_line(app, ui, t, &format!("col:{}", r.key));
         }
     });
@@ -1878,10 +2037,18 @@ fn immich_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View) {
 
 const PICK_W: f32 = 140.0;
 
-fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value, &'static str)> {
+/// One collection and its choice. `everything`: under "Change for some collections", where one kept as everything
+/// is says so, and the owner is the page's.
+fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row, everything: Option<Take>) -> Option<Change> {
     // (a long choice widens its drop-down: then it goes under the name)
-    let chosen = ui.painter().layout_no_wrap(tr(choice_words(r)).to_string(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
-    let pick_w = PICK_W.max(chosen + 40.0);
+    let words = if everything.is_some_and(|l| same(r, l)) { "Same as above" } else { choice_words(r) };
+    let chosen = ui.painter().layout_no_wrap(tr(words).to_string(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let mut pick_w = PICK_W.max(chosen + 40.0);
+    // (under "Change for some collections" every drop-down is as wide as the longest they usually say)
+    if everything.is_some() {
+        let same = ui.painter().layout_no_wrap(tr("Same as above").to_string(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+        pick_w = pick_w.max(same + 60.0);
+    }
     let narrow = ui.available_width() < pick_w + 160.0;
     let text_w = if narrow { ui.available_width() } else { ui.available_width() - pick_w - 12.0 };
     let mut out = None;
@@ -1893,7 +2060,8 @@ fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value,
             register(ui.ctx(), format!("text:syncCollection-{}", r.key), n.rect);
             let pill = r.pill.map(|p| p.text()).unwrap_or_else(|| r.letters.clone());
             let photos = tr_format!("{n} photos", n = group_of(r.photos));
-            let line = ui.add(egui::Label::new(RichText::new(format!("{} · {photos} · {pill}", r.owner)).size(11.0).color(t.text_dim)).truncate());
+            let said = if everything.is_some() { format!("{photos} · {pill}") } else { format!("{} · {photos} · {pill}", r.owner) };
+            let line = ui.add(egui::Label::new(RichText::new(said).size(11.0).color(t.text_dim)).truncate());
             if let Some(p) = &r.pill {
                 line.on_hover_text(super::sync_pill::tooltip(p));
             }
@@ -1902,8 +2070,16 @@ fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value,
                 register(ui.ctx(), format!("text:syncProgress-{}", r.key), l.rect);
             }
         });
-        if let Some((v, cmd)) = picker(ui, r) {
-            out = Some((r.clone(), v, cmd));
+        let mut choose = |ui: &mut egui::Ui| {
+            if let Some((v, cmd)) = picker(ui, r, everything, pick_w) {
+                out = Some((r.clone(), v, cmd));
+            }
+        };
+        if narrow {
+            choose(ui);
+        } else {
+            // (at the row's end, however wide its words make it)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), choose);
         }
     };
     if narrow {
@@ -1920,10 +2096,11 @@ fn choice_words(r: &Row) -> &'static str {
     if r.mine { grant_words(r.grant) } else { TAKES.iter().find(|(k, _, _)| *k == r.take).map_or("None", |x| x.1) }
 }
 
-fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
+fn picker(ui: &mut egui::Ui, r: &Row, everything: Option<Take>, width: f32) -> Option<(Value, &'static str)> {
     let mut out = None;
-    let current = choice_words(r);
-    let resp = egui::ComboBox::from_id_salt(format!("syncPick-{}", r.key)).selected_text(tr(current)).width(PICK_W).show_ui(ui, |ui| {
+    let follows = everything.is_some_and(|l| same(r, l));
+    let current = if follows { RichText::new(tr("Same as above")).color(Tokens::get(ui.ctx()).text_dim) } else { RichText::new(tr(choice_words(r))) };
+    let resp = egui::ComboBox::from_id_salt(format!("syncPick-{}", r.key)).selected_text(current).width(width).show_ui(ui, |ui| {
         let small = |ui: &mut egui::Ui, text: &str| {
             let t = Tokens::get(ui.ctx());
             ui.label(RichText::new(tr(text)).size(10.5).color(t.text_dim));
@@ -1936,6 +2113,13 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
                 small(ui, why);
             }
         } else {
+            if let Some(level) = everything {
+                let res = ui.pick_label(follows, tr("Same as above"));
+                register(ui.ctx(), format!("option:syncSame-{}", r.key), res.rect);
+                if res.clicked() && !follows {
+                    out = Some((json!(level.min(r.most).id()), "sync.take"));
+                }
+            }
             // (Immich has previews and originals, no thumbnails: `Replica::set_take` refuses them)
             for (k, label, why) in TAKES.iter().filter(|(k, _, _)| *k <= r.most && !(r.immich && *k == Take::Thumbnails)) {
                 let why = match (r.immich, k) {
@@ -1943,7 +2127,7 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
                     (true, Take::FullQuality) => "The originals come from Immich; edits go to your other devices.",
                     _ => why,
                 };
-                if ui.pick_label(*k == r.take, tr(label)).clicked() && *k != r.take {
+                if ui.pick_label(!follows && *k == r.take, tr(label)).clicked() && *k != r.take {
                     out = Some((json!(k.id()), "sync.take"));
                 }
                 small(ui, why);
@@ -2148,7 +2332,15 @@ mod tests {
     #[test]
     fn a_status_line_says_paused_when_cut_off_and_else_when_it_last_synced() {
         let paused = line(&with_link(json!({"running": false, "interrupted": true, "error": null}), json!({})));
-        assert_eq!(paused, ("Paused: carries on by itself while both apps are open".to_string(), Tone::Quiet));
+        assert_eq!(paused, ("Reconnecting…".to_string(), Tone::Quiet));
+        let trying = line(&with_link(json!({"running": true, "interrupted": true, "unheard": 3, "error": null}), json!({})));
+        assert_eq!(trying, ("Reconnecting…".to_string(), Tone::Quiet));
+        let gone = line(&with_link(json!({"running": false, "interrupted": true, "unheard": 1, "error": null}), json!({})));
+        assert_eq!(gone, ("Paused: Desktop PC can't be reached. Carries on by itself.".to_string(), Tone::Paused));
+        // away, it is offline with its last exchange
+        let mut away = with_link(json!({"running": false, "interrupted": true, "last": NOW - 60, "error": null}), json!({}));
+        away["paired"][0]["online"] = json!(false);
+        assert_eq!(line(&away), ("Offline · last synced 1 min ago".to_string(), Tone::Quiet));
         let mut st = with_link(json!({"running": false, "last": NOW - 10}), json!({}));
         assert_eq!(line(&st), ("Live · synced just now".to_string(), Tone::Quiet));
         st["links"]["d"]["last"] = json!(NOW - 7200);
@@ -2168,6 +2360,7 @@ mod tests {
             grant,
             take,
             most,
+            chosen: false,
             letters: String::new(),
             pill: None,
             photos: 0,
@@ -2198,22 +2391,38 @@ mod tests {
     }
 
     #[test]
-    fn keeping_everything_caps_each_collection_and_shows_mixed_when_they_differ() {
+    fn a_paused_devices_dot_is_orange_online_or_not() {
+        let t = Tokens::get(&egui::Context::default());
+        for online in [true, false] {
+            assert_eq!(dot(&t, online, Tone::Paused), ("●", t.caution));
+        }
+        assert_eq!(dot(&t, true, Tone::Quiet), ("●", t.accent));
+        assert_eq!(dot(&t, false, Tone::Quiet), ("○", t.text_dim));
+    }
+
+    #[test]
+    fn keeping_everything_caps_each_collection_and_leaves_those_set_differently() {
+        let chosen = |key, grant, take, most| Row { chosen: true, ..row(key, false, grant, take, most) };
         let rows = [
-            row("a", false, Grant::Serve, Take::Thumbnails, Take::FullQuality),
-            row("b", false, Grant::Preview, Take::Previews, Take::Previews),
-            row("c", false, Grant::None, Take::None, Take::None),
+            chosen("a", Grant::Serve, Take::FullQuality, Take::FullQuality),
+            chosen("b", Grant::Preview, Take::Previews, Take::Previews),
+            chosen("c", Grant::Sync, Take::None, Take::FullSync),
+            row("d", false, Grant::Sync, Take::None, Take::FullSync),
+            row("e", false, Grant::None, Take::None, Take::None),
         ];
         let rows: Vec<&Row> = rows.iter().collect();
-        assert_eq!(kept_level(&rows), None, "thumbnails and previews");
+        assert_eq!(everything_level(&rows[..3]), Take::FullQuality, "a capped one counts as the same");
         assert_eq!(
-            sent(&keep_changes(&rows, Take::FullQuality)),
-            [("a".to_string(), json!(Take::FullQuality.id()), "sync.take")],
-            "b is at its cap, and c shares nothing"
+            sent(&keep_changes(&rows, Take::FullQuality, Take::Thumbnails)),
+            [
+                ("a".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
+                ("b".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
+                ("d".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
+            ],
+            "c was set to none by hand, d never chosen, e shares nothing"
         );
-        let capped =
-            [row("a", false, Grant::Serve, Take::FullQuality, Take::FullQuality), row("b", false, Grant::Preview, Take::Previews, Take::Previews)];
-        assert_eq!(kept_level(&capped.iter().collect::<Vec<_>>()), Some(Take::FullQuality), "a capped one is not a difference");
+        assert_eq!(everything_level(&rows[1..3]), Take::None, "as common: the lower");
+        assert_eq!(everything_level(&[]), Take::None);
     }
 
     #[test]

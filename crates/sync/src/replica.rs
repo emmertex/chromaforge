@@ -262,6 +262,8 @@ impl Replica {
         let s = self.stamp(now_ms);
         let mut devices = BTreeMap::new();
         devices.insert(self.device.clone(), Lww::new(DeviceInfo { name: clean(my_name), left: false }, s));
+        // (invitations still out were for a group this device is no longer in)
+        self.invited.clear();
         self.group = Some(Group { id: id.to_string(), mode, keeper, devices });
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
@@ -279,6 +281,10 @@ impl Replica {
         let mut g = Group { id: group.id.clone(), mode: group.mode, keeper: group.keeper.clone(), devices: BTreeMap::new() };
         g.merge(group);
         g.devices.insert(self.device.clone(), Lww::new(DeviceInfo { name: clean(my_name), left: false }, s));
+        if !self.group.as_ref().is_some_and(|g| g.has(&self.device)) {
+            // (invitations still out were for a group this device is no longer in)
+            self.invited.clear();
+        }
         self.group = Some(g);
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
@@ -310,7 +316,11 @@ impl Replica {
         g.devices.insert(device.to_string(), Lww::new(DeviceInfo { name, left: true }, s));
         self.group_via = None;
         self.group_seq = self.next_seq(self.group_seq, Ref::Group);
-        self.invited.remove(device);
+        if device == self.device {
+            self.invited.clear();
+        } else {
+            self.invited.remove(device);
+        }
         Ok(())
     }
 

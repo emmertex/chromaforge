@@ -260,6 +260,22 @@ fn hostile_items_change_nothing_and_never_panic() {
     assert!(!a.r.may_fetch("stranger", "k", Depth::Preview));
 }
 
+/// A device that started a sync of its own and invited another, then left it to join that other's: it has no
+/// invitation out, so nothing is waited for.
+#[test]
+fn leaving_or_joining_a_sync_forgets_the_invitations_this_device_had_out() {
+    let (mut phone, mut pc) = (Replica::new("phone"), Replica::new("pc"));
+    phone.start_group("own", Mode::Catalogue, Some("phone".into()), "Phone", 1000).unwrap();
+    pc.start_group("g", Mode::Catalogue, Some("pc".into()), "PC", 1000).unwrap();
+    phone.invited.insert("pc".into());
+    phone.leave("phone", 2000).unwrap();
+    assert!(phone.invited.is_empty());
+    // (one an older build kept over the leaving goes when another sync is joined)
+    phone.invited.insert("pc".into());
+    phone.join_group(pc.group.as_ref().unwrap(), "Phone", 3000).unwrap();
+    assert!(phone.invited.is_empty());
+}
+
 #[test]
 fn a_second_group_is_refused_and_names_are_unique() {
     let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
