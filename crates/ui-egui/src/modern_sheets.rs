@@ -194,7 +194,7 @@ fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: The
         return Err("saving to Pictures and sharing need the Android app here; use `then: folder`".into());
     }
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let dir = dir.unwrap_or_else(export_dir);
     if dir.trim().is_empty() {

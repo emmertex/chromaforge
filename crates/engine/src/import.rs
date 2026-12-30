@@ -1035,7 +1035,12 @@ pub fn launch_path(arg: &str, cwd: Option<&Path>, home: Option<&Path>, dcim: imp
     } else {
         match cwd {
             Some(c) => c.join(given),
-            None => return Some(LaunchPath::Refused { path: arg.to_string(), why: "a relative path, and the working folder is unknown".into() }),
+            None => {
+                return Some(LaunchPath::Refused {
+                    path: arg.to_string(),
+                    why: lcc_brand::msgid("a relative path, and the working folder is unknown").into(),
+                });
+            }
         }
     };
     // `.` and `..` resolved by name (no file-system access)
@@ -1053,12 +1058,12 @@ pub fn launch_path(arg: &str, cwd: Option<&Path>, home: Option<&Path>, dcim: imp
     if abs.parent().is_none() {
         return Some(match dcim(&abs) {
             Some(d) => LaunchPath::Import(d.to_string_lossy().to_string()),
-            None => LaunchPath::Refused { path: shown, why: "a whole drive".into() },
+            None => LaunchPath::Refused { path: shown, why: lcc_brand::msgid("a whole drive").into() },
         });
     }
     let key = lcc_catalog::query::folder_key;
     if home.is_some_and(|h| key(&h.to_string_lossy()) == key(&shown)) {
-        return Some(LaunchPath::Refused { path: shown, why: "the whole home folder".into() });
+        return Some(LaunchPath::Refused { path: shown, why: lcc_brand::msgid("the whole home folder").into() });
     }
     if let Some(dir) = library_dir_of(&abs) {
         return Some(LaunchPath::Library(dir.to_string_lossy().to_string()));
@@ -2149,13 +2154,13 @@ impl Prepared {
 pub fn subfolder_error(name: &str) -> Option<String> {
     let n = name.trim();
     if n.is_empty() {
-        return Some("the subfolder has no name".into());
+        return Some(lcc_brand::msgid("the subfolder has no name").into());
     }
     if n.contains(['/', '\\']) {
-        return Some("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)".into());
+        return Some(lcc_brand::msgid("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)").into());
     }
     if matches!(n, "." | "..") || subfolder_name(Some(n)).is_none() {
-        return Some("the subfolder needs a name a folder can have".into());
+        return Some(lcc_brand::msgid("the subfolder needs a name a folder can have").into());
     }
     None
 }
@@ -2192,7 +2197,7 @@ impl ImportJob {
         let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
         let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
         if mode == ImportMode::Move && opts.local {
-            return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
+            return Err(crate::EngineError::Other(lcc_brand::msgid("browsing a folder never moves its files").into()));
         }
         let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         // where copies go: the chosen folder, else the library's Originals/
@@ -2207,7 +2212,7 @@ impl ImportJob {
                 None => root,
             });
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
-            return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
+            return Err(crate::EngineError::Other(lcc_brand::msgid("copying or moving needs a destination folder or an open catalog").into()));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         // browsing a folder shows its files (Local records for every one of them): no companions
@@ -4173,7 +4178,7 @@ pub(crate) fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Plac
         lcc_testkit::crash::step(&p.dst);
     }
     let saved = if s.backup_running() {
-        Err(EngineError::Other("a backup of the catalog is being made".into()))
+        Err(EngineError::Other(lcc_brand::msgid("a backup of the catalog is being made").into()))
     } else {
         s.persist().and_then(|()| s.flush_catalog())
     };

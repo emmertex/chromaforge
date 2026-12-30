@@ -485,14 +485,14 @@ pub fn token_example(tag: &str) -> String {
 pub fn folder_template_error(template: &str) -> Option<String> {
     let t = template.trim();
     if t.is_empty() {
-        return Some("the folder template is empty".into());
+        return Some(lcc_brand::msgid("the folder template is empty").into());
     }
     let b = t.as_bytes();
     if t.starts_with(['/', '\\', '~']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
-        return Some("the folder template must be relative to the destination (no leading /, \\, ~ or drive)".into());
+        return Some(lcc_brand::msgid("the folder template must be relative to the destination (no leading /, \\, ~ or drive)").into());
     }
     if t.split(['/', '\\']).any(|s| matches!(s.trim(), "." | "..")) {
-        return Some("the folder template may not contain . or .. folders".into());
+        return Some(lcc_brand::msgid("the folder template may not contain . or .. folders").into());
     }
     None
 }

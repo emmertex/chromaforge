@@ -427,7 +427,7 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
         // (a picture rendered at the file.s size needs no full render, only its own newer one)
         wanting = want.real.is_none();
         source = app.export_picture.detail.source(&want).map(|s| s.sdr.width.max(s.sdr.height));
-        failed_full = app.export_picture.detail.error(of).map(str::to_string);
+        failed_full = app.export_picture.detail.error(of).map(crate::command_error::in_language);
     } else {
         app.export_picture.detail.rest();
         app.export_picture.detail.busy = false;
@@ -455,7 +455,7 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
         (None, None) => {
             inside.rect_filled(at.rect, 0.0, Color32::from_gray(60));
         }
-        (None, Some(e)) => say(e.clone(), t.text_dim, room.center().y, NOTE),
+        (None, Some(e)) => say(crate::command_error::in_language(e), t.text_dim, room.center().y, NOTE),
     }
     // the sharp part over it: of these settings, or of the ones still shown until the new picture is there
     if zoomed.is_some()

@@ -22,6 +22,9 @@ fn other_crates() -> Vec<Source> {
             out.extend(sources_in(&dir.join("src")).into_iter().map(|s| Source { file: format!("{name}/{}", s.file), code: s.code }));
         }
     }
+    // the app's own launcher also hands the UI notices to show
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/app/src");
+    out.extend(sources_in(&app).into_iter().map(|s| Source { file: format!("app/{}", s.file), code: s.code }));
     out
 }
 

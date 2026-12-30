@@ -776,7 +776,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                 register(ui.ctx(), "field:importSubfolder", r.rect);
             });
             if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
-                note(ui, egui::RichText::new(e).color(t.caution));
+                note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
             }
         }
         form_row(ui, "Folders", |ui| {
@@ -818,7 +818,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             }
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
-                    note(ui, egui::RichText::new(e).color(t.caution));
+                    note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
                 }
                 None => crate::import::unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }

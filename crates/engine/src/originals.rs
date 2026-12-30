@@ -100,9 +100,11 @@ impl OriginalGuard {
         for n in &names {
             for (p, what) in self.index().get(n).into_iter().flatten() {
                 if same_file(p, target) {
-                    return Err(format!(
-                        "{} is {what} in the library: The app never writes over an original (choose another folder or file name)",
-                        target.display()
+                    return Err(crate::said::message(
+                        lcc_brand::msgid(
+                            "{path} is {what} in the library: The app never writes over an original (choose another folder or file name)",
+                        ),
+                        &[("path", &target.display()), ("what", &described(what))],
                     ));
                 }
             }
@@ -115,9 +117,11 @@ impl OriginalGuard {
         for n in &names {
             for (p, what) in links.get(n).into_iter().flatten() {
                 if same_file(p, target) {
-                    return Err(format!(
-                        "{} is {what} in the library: The app never writes over an original (choose another folder or file name)",
-                        target.display()
+                    return Err(crate::said::message(
+                        lcc_brand::msgid(
+                            "{path} is {what} in the library: The app never writes over an original (choose another folder or file name)",
+                        ),
+                        &[("path", &target.display()), ("what", &described(what))],
                     ));
                 }
             }
@@ -180,7 +184,10 @@ impl OriginalGuard {
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
         for (p, what) in self.index().get(&name).into_iter().flatten() {
             if same_folder(folder_of(p), folder_of(target)) {
-                return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
+                return Err(crate::said::message(
+                    lcc_brand::msgid("{path} would become {what} in the library (choose another folder or file name)"),
+                    &[("path", &target.display()), ("what", &described(what))],
+                ));
             }
         }
         Ok(())
@@ -192,6 +199,15 @@ impl OriginalGuard {
     pub fn claims(&self, target: &Path) -> bool {
         std::fs::symlink_metadata(target).is_err() && self.check_new(target).is_err()
     }
+}
+
+/// What the index calls a protected file, made translatable for the refusal that names it (not while indexing: a
+/// large library would fill the table of remembered messages with files nobody is told about).
+fn described(what: &str) -> String {
+    let named = |prefix, template| what.strip_prefix(prefix).map(|name| crate::said::message(template, &[("name", &name)]));
+    named("the original of ", lcc_brand::msgid("the original of {name}"))
+        .or_else(|| named("the XMP sidecar of ", lcc_brand::msgid("the XMP sidecar of {name}")))
+        .unwrap_or_else(|| what.to_string())
 }
 
 /// Whether folders `a` and `b` are the same: by identity when both are there, by path when one is

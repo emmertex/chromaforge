@@ -1485,14 +1485,18 @@ fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, home: Optio
             Some(LaunchPath::Library(dir)) if library.is_none() => library = Some(std::path::PathBuf::from(dir)),
             Some(LaunchPath::Library(dir)) => {
                 log::warn!("one library at a time: not opening {dir} given at launch");
-                notices
-                    .push(lcc_brand::fill(&format!("{dir} was not opened: {{app}} opens one catalog at a time. Open it with File ▸ Open Catalog…")));
+                notices.push(lcc_engine::said::message(
+                    lcc_brand::msgid("{dir} was not opened: {app} opens one catalog at a time. Open it with File ▸ Open Catalog…"),
+                    &[("dir", &dir)],
+                ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
             Some(LaunchPath::Refused { path, why }) => {
                 log::warn!("not importing {path} given at launch: {why}");
-                notices
-                    .push(format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File ▸ Import Photos…"));
+                notices.push(lcc_engine::said::message(
+                    lcc_brand::msgid("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File ▸ Import Photos…"),
+                    &[("path", &path), ("why", &why)],
+                ));
             }
             None => {}
         }
