@@ -153,7 +153,7 @@ pub(crate) fn deliver(b: &mut Session, w: &super::Want, bytes: &[u8]) {
     std::fs::create_dir_all(w.dest.parent().unwrap()).unwrap();
     std::fs::write(&w.dest, bytes).unwrap();
     let h = std::sync::Arc::new(hub(None));
-    super::answer_job(b, &h, super::Job::Got { key: w.key.clone(), depth: w.depth });
+    super::answer_job(b, &h, super::Job::Got { key: w.key.clone(), depth: w.depth, original: None });
 }
 
 /// A catalogue that holds only the thumbnails of `n` photos of `size` pixels: it takes a collection at Thumbnails from a

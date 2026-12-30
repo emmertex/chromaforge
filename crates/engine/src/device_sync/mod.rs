@@ -101,6 +101,25 @@ pub(crate) struct Want {
     pub dest: PathBuf,
 }
 
+/// A file here that another device asked for ([`catalog::locate`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Here {
+    pub path: PathBuf,
+    /// The content hash the catalogue has for an original (`None`: not read yet, or not an original). A file that no
+    /// longer is the one its key names is sent only while it is the one the catalogue describes.
+    pub content: Option<String>,
+}
+
+/// An original that came whole: what its bytes are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Arrived {
+    /// Its content hash.
+    pub content: String,
+    pub size: u64,
+    /// The upright size of its picture in pixels, read when the file is no longer the one its key names.
+    pub pixels: Option<(u32, u32)>,
+}
+
 /// What an exchange thread asks of the session (answered by `sync.tick`).
 pub(crate) enum Job {
     /// This device's hello for `peer`.
@@ -116,10 +135,11 @@ pub(crate) enum Job {
     /// The files to ask `peer` for.
     Wants { peer: String, reply: Sender<Vec<Want>> },
     /// Where the files `peer` asks for are (`None`: not here, or not allowed; `later`: being made).
-    Locate { peer: String, wants: Vec<(String, Depth)>, reply: Sender<Vec<std::result::Result<PathBuf, bool>>> },
-    /// A file arrived whole and checked.
-    Got { key: String, depth: Depth },
-    /// `peer` doesn't have the file.
+    Locate { peer: String, wants: Vec<(String, Depth)>, reply: Sender<Vec<std::result::Result<Here, bool>>> },
+    /// A file arrived whole and checked (`original`: what an original's bytes are).
+    Got { key: String, depth: Depth, original: Option<Arrived> },
+    /// `peer` isn't asked for the file for a while: it doesn't have it, what it sent was damaged, or the file can't be
+    /// taken in here.
     Missing { peer: String, key: String },
 }
 
@@ -145,6 +165,27 @@ struct Offer {
     catalogue: String,
 }
 
+/// Why a file another device has isn't here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Its bytes were not those of the file asked for.
+    Damaged,
+    /// It couldn't be written here.
+    Unwritten(String),
+    /// The exchange ended in it, before any more of it came, and why.
+    BrokenOff(String),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Damaged => f.write_str("arrived damaged"),
+            Fault::Unwritten(why) => write!(f, "couldn't be written: {why}"),
+            Fault::BrokenOff(why) => write!(f, "was broken off ({why})"),
+        }
+    }
+}
+
 /// Shared between the session and the exchange threads.
 pub(crate) struct Hub {
     /// This device's id.
@@ -155,6 +196,8 @@ pub(crate) struct Hub {
     pub links: Mutex<HashMap<String, Link>>,
     /// The photos whose files travel right now.
     pub moving: Mutex<HashSet<String>>,
+    /// The files that failed to come and have not come whole since: (device, key) → its name, why, and when.
+    failed: Mutex<HashMap<(String, String), (String, Fault, Instant)>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
     /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
@@ -180,6 +223,7 @@ impl Hub {
             running: Mutex::new(HashSet::new()),
             links: Mutex::new(HashMap::new()),
             moving: Mutex::new(HashSet::new()),
+            failed: Mutex::new(HashMap::new()),
             offers: Mutex::new(Vec::new()),
             tried: Mutex::new(HashMap::new()),
             waker: Mutex::new(waker),
@@ -196,6 +240,28 @@ impl Hub {
         if let Some(w) = waker {
             w();
         }
+    }
+
+    /// `name`, the file of photo `key`, didn't come from `device`.
+    fn came_not(&self, device: &str, key: &str, name: String, why: Fault) {
+        lock(&self.failed).insert((device.to_string(), key.to_string()), (name, why, Instant::now()));
+    }
+
+    /// A file of photo `key` came whole (from any device).
+    fn came_whole(&self, key: &str) {
+        lock(&self.failed).retain(|(_, k), _| k != key);
+    }
+
+    /// What to say of the files that failed to come from `device` within the last `within`, and have not come since.
+    fn failed_from(&self, device: &str, within: Duration) -> Option<String> {
+        let mut failed = lock(&self.failed);
+        failed.retain(|_, (_, _, at)| at.elapsed() < within);
+        let files: Vec<(&String, &Fault)> = failed.iter().filter(|((d, _), _)| d == device).map(|(_, (name, why, _))| (name, why)).collect();
+        let (first, why) = files.iter().min_by_key(|(name, _)| *name)?;
+        Some(match files.len() {
+            1 => format!("`{first}` {why}; it is asked for again later"),
+            n => format!("{n} files didn't come (`{first}` {why}); they are asked for again later"),
+        })
     }
 }
 
@@ -903,6 +969,7 @@ pub(crate) fn unpair(s: &mut Session, device: &str) -> Result<Value> {
     if let Some(h) = &s.device_sync.hub {
         lock(&h.offers).retain(|o| o.peer.device_id != device);
         lock(&h.links).remove(device);
+        lock(&h.failed).retain(|(d, _), _| d != device);
     }
     status(s)
 }
@@ -1035,6 +1102,10 @@ pub(crate) fn ensure_lib(s: &mut Session) {
     }
     if let Some(mut old) = s.device_sync.lib.take() {
         save_replica(&mut old, &s.catalog);
+    }
+    if let Some(h) = &s.device_sync.hub {
+        // (they were files of the catalogue that is left)
+        lock(&h.failed).clear();
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
     let replica = load_replica(&dir, &device);
@@ -1484,7 +1555,7 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
             };
             let _ = reply.send(found);
         }
-        Job::Got { key, depth } => {
+        Job::Got { key, depth, original } => {
             let mut on_open = false;
             if let Some(mut lib) = s.device_sync.lib.take() {
                 let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
@@ -1498,9 +1569,15 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                     lib.wanting.remove(&key);
                 }
                 // a grid cell that failed while the preview (or the original) was not there asks again
-                if let Some(id) = lib.keys.get(&key) {
-                    s.media.note_arrived(*id);
-                    if let Some(p) = s.catalog.photo(*id) {
+                if let Some(id) = lib.keys.get(&key).copied() {
+                    // (first: what follows goes by the file the photo has now)
+                    if let Some(file) = &original {
+                        // (its content hash may change now: the name it had with it is kept)
+                        catalog::keep_was(s, &mut lib, &key, &Value::Null);
+                        catalog::original_arrived(s, id, file);
+                    }
+                    s.media.note_arrived(id);
+                    if let Some(p) = s.catalog.photo(id) {
                         arrived_file(&mut s.media, p, old, depth);
                     }
                 }

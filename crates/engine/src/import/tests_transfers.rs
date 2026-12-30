@@ -81,6 +81,7 @@ fn transfer(src: &Path, dir: &Path, how: How, dng: bool) -> Transfer {
         path: src.to_string_lossy().into_owned(),
         info,
         sidecar: None,
+        own_packet: false,
         dir: dir.to_path_buf(),
         how,
         dng,
