@@ -601,12 +601,13 @@ fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>
         "DELETE" => Method::Delete,
         _ => return Err(GenError::Network(format!("unsupported request method {method}"))),
     };
-    send(verb, url, headers, body, ctl, &|| false)
+    send(verb, url, headers, body, ctl, None)
 }
 
-/// Post one generation. `may_post` was asked for the first try by the caller and is asked again before a second one.
-fn call_post(url: &Url, headers: &[(&str, String)], body: &[u8], ctl: &Control, may_post: &dyn Fn() -> bool) -> Result<(u16, Vec<u8>), GenError> {
-    send(Method::Post, url, headers, Some(body), ctl, may_post)
+/// Post one generation. `may_post` was asked for the first try by the caller and is asked again before a second one;
+/// `abort_unsent` breaks off a try that has not fully left.
+fn call_post(url: &Url, headers: &[(&str, String)], body: &[u8], ctl: &Control, post: &Posting) -> Result<(u16, Vec<u8>), GenError> {
+    send(Method::Post, url, headers, Some(body), ctl, Some(post))
 }
 
 /// Send one request, read the whole reply: `(status, body)`; each try a new connection (never
@@ -619,7 +620,7 @@ fn send(
     headers: &[(&str, String)],
     body: Option<&[u8]>,
     ctl: &Control,
-    may_post: &dyn Fn() -> bool,
+    post: Option<&Posting>,
 ) -> Result<(u16, Vec<u8>), GenError> {
     if body.is_some_and(|b| b.len() > MAX_REQUEST) {
         return Err(GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)));
@@ -633,7 +634,13 @@ fn send(
         ..ClientConfig::default()
     })
     .map_err(|e| net(e, 1))?;
-    lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag, may_post))
+    let run = |unsent: Option<(&std::sync::Arc<AtomicBool>, &dyn Fn() -> bool)>| {
+        lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag, unsent))
+    };
+    match post {
+        Some(p) => lcc_net::with_cancel(p.abort_unsent, |stop| run(Some((&stop, p.may_post)))),
+        None => run(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,13 +652,17 @@ fn call_with(
     body: Option<&[u8]>,
     ctl: &Control,
     flag: &std::sync::Arc<AtomicBool>,
-    may_post: &dyn Fn() -> bool,
+    // a generation's: the flag that breaks off an unfinished upload, and the question before a second try
+    post: Option<(&std::sync::Arc<AtomicBool>, &dyn Fn() -> bool)>,
 ) -> Result<(u16, Vec<u8>), GenError> {
     let mut tries = 0u32;
     loop {
         tries += 1;
         let once = || -> Result<(u16, Vec<u8>), (NetError, Stage)> {
             let mut req = client.request(method, &url.to_string()).identity_encoding().cancel(flag.clone());
+            if let Some((stop, _)) = post {
+                req = req.abort_unsent(stop.clone());
+            }
             for (k, v) in headers {
                 // the two headers a key travels in are marked, so nothing logs or forwards them
                 req = if matches!(*k, "Authorization" | "x-key") { req.secret_header(k, v) } else { req.header(k, v) };
@@ -683,7 +694,7 @@ fn call_with(
             std::thread::sleep(Duration::from_millis(25));
         }
         // a second POST is a second send: it is asked for like the first
-        if method == Method::Post && !may_post() {
+        if method == Method::Post && !post.is_some_and(|(_, may_post)| may_post()) {
             return Err(GenError::Cancelled);
         }
     }
@@ -862,6 +873,8 @@ pub struct Posting<'a> {
     /// Whether the user asked to stop: work still queued at the service is asked to be dropped. What the service has
     /// accepted is still waited for.
     pub stopping: &'a dyn Fn() -> bool,
+    /// Raised by the user's Cancel: a generation not yet fully sent is broken off. A reply is never cut off by it.
+    pub abort_unsent: &'a AtomicBool,
 }
 
 /// What a generation came to: every picture that arrived, and why it stopped short, when it did.
@@ -937,7 +950,8 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
 pub(crate) fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
     let models = models_for(p, r.intent);
     let may_post = || !ctl.cancel.load(Ordering::Relaxed);
-    let outcome = post_generation(p, key, at, r, ctl, &Posting { models: &models, may_post: &may_post, stopping: &|| false });
+    let post = Posting { models: &models, may_post: &may_post, stopping: &|| false, abort_unsent: ctl.cancel };
+    let outcome = post_generation(p, key, at, r, ctl, &post);
     match outcome.error {
         Some(e) => Err(e),
         None => Ok(outcome.images),
@@ -1015,7 +1029,7 @@ fn openai_with(
             return Err(GenError::Cancelled);
         }
         let headers = [("Authorization", format!("Bearer {key}")), ("Content-Type", ct)];
-        let (status, reply) = call_post(&at.url("/v1/images/edits")?, &headers, &body, ctl, post.may_post)?;
+        let (status, reply) = call_post(&at.url("/v1/images/edits")?, &headers, &body, ctl, post)?;
         check_status(Provider::OpenAi, status, &reply)?;
         let v = json_body(&reply)?;
         let data = v.get("data").and_then(Value::as_array).ok_or_else(|| GenError::Provider("no images in the reply".into()))?;
@@ -1105,7 +1119,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
             if !(post.may_post)() {
                 return Err(GenError::Cancelled);
             }
-            let (status, reply) = call_post(&at.url(&path)?, &headers, &body, ctl, post.may_post)?;
+            let (status, reply) = call_post(&at.url(&path)?, &headers, &body, ctl, post)?;
             check_status(Provider::Bfl, status, &reply)?;
             let v = json_body(&reply)?;
             let polling =
@@ -1148,7 +1162,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
                 if !(post.may_post)() {
                     return Err(GenError::Cancelled);
                 }
-                let (status, reply) = call_post(&at.url(&format!("/{model}"))?, &headers, &body, ctl, post.may_post)?;
+                let (status, reply) = call_post(&at.url(&format!("/{model}"))?, &headers, &body, ctl, post)?;
                 check_status(Provider::Fal, status, &reply)?;
                 let v = json_body(&reply)?;
                 let status_url = v

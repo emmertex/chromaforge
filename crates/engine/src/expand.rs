@@ -495,6 +495,13 @@ impl crate::Session {
         }))
     }
 
+    /// Stop a running Fill Edges that a service makes: the yes it was sent on is gone (consent, the key).
+    pub(crate) fn edge_fill_stop_sending(&mut self) {
+        if self.edge_fill.job.as_ref().is_some_and(|j| j.kind == EdgeFillKind::Generative) {
+            self.edge_fill_cancel();
+        }
+    }
+
     /// Cancel a running Fill Edges job; `false` when none is running.
     pub fn edge_fill_cancel(&mut self) -> bool {
         match &self.edge_fill.job {
@@ -505,6 +512,14 @@ impl crate::Session {
             _ => false,
         }
     }
+}
+
+/// A Fill Edges of `kind` still running on `photo`: its cancel flag.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn running_for_test(s: &mut crate::Session, photo: PhotoId, kind: EdgeFillKind) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, outcome: Mutex::new(None), cancel: cancel.clone() }));
+    cancel
 }
 
 #[cfg(test)]

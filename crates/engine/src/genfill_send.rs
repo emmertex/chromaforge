@@ -8,7 +8,8 @@
 //!    naming a service is made.
 //! 3. The runner posts the plan's bytes. Before each request of a run over areas it asks whether the photo, the
 //!    library, the consent and the key are still the ones approved, and whether the user cancelled. Fill Edges is one
-//!    request, made at once: those were checked by the press, and only Cancel is looked at again.
+//!    request, made at once: those were checked by the press; taking back consent or changing the key cancels it.
+//!    Cancel also breaks off a request that has not fully left.
 //!
 //! The model on this computer runs the same plans without a press (its approval refuses every other provider). Nothing
 //! outside this module calls `lcc_genfill::cloud::post_generation`.
@@ -159,7 +160,11 @@ pub fn set_key_by_user(s: &mut Session, provider: &str, key: Option<&str>) -> Re
     #[cfg(not(target_arch = "wasm32"))]
     {
         let p = lcc_genfill::cloud::Provider::parse(provider)?;
-        person(s, "genfill.setKey", |s| s.genfill.keys.set(p, key))
+        person(s, "genfill.setKey", |s| {
+            s.genfill.keys.set(p, key)?;
+            s.edge_fill_stop_sending();
+            Ok(())
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -199,15 +204,22 @@ impl Session {
         let (wanted, fills) = self.genfill.retry.as_ref().filter(|(w, _)| self.active() == Some(w.photo))?;
         let WantedJob::Areas(areas) = &wanted.job else { return Some(wanted.clone()) };
         let areas: Vec<(usize, u64)> =
-            areas.iter().zip(fills).filter(|((i, k), then)| self.genfill_fill_id(wanted.photo, *i, *k) == **then).map(|(area, _)| *area).collect();
+            areas.iter().zip(fills).filter(|((i, k), then)| !self.genfill_given_a_fill(wanted.photo, *i, *k, then)).map(|(area, _)| *area).collect();
         (!areas.is_empty()).then(|| Wanted { job: WantedJob::Areas(areas), ..wanted.clone() })
     }
 
-    /// The generation the area shows, if any.
-    fn genfill_fill_id(&self, photo: PhotoId, index: usize, stroke: u64) -> Option<String> {
-        let spots = &self.catalog.photo(photo)?.develop.spots;
+    /// The generations the area keeps (the one shown and the earlier ones).
+    fn genfill_fill_ids(&self, photo: PhotoId, index: usize, stroke: u64) -> Vec<String> {
+        let Some(p) = self.catalog.photo(photo) else { return Vec::new() };
+        let spots = &p.develop.spots;
         let spot = spots.get(index).filter(|s| s.stroke_key() == stroke).or_else(|| spots.iter().find(|s| s.stroke_key() == stroke));
-        spot.and_then(|s| s.generated.as_ref()).map(|g| g.id.clone())
+        spot.and_then(|s| s.generated.as_ref()).map(|g| g.generations().into_iter().map(|g| g.id).collect()).unwrap_or_default()
+    }
+
+    /// Whether the area has a generation it did not have when `then` was taken (restoring one, say). Undoing one, or
+    /// showing an earlier one, is not that.
+    fn genfill_given_a_fill(&self, photo: PhotoId, index: usize, stroke: u64, then: &[String]) -> bool {
+        self.genfill_fill_ids(photo, index, stroke).iter().any(|id| !then.contains(id))
     }
 }
 

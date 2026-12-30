@@ -319,9 +319,9 @@ struct Check {
     basis: u64,
     /// The areas of this send: their fills appearing is not a change.
     own: Vec<u64>,
-    /// The fill each area showed when the send was planned (`(stroke, fill id)`): one that got another since is not
+    /// The generations each area kept when the send was planned (`(stroke, ids)`): one given another since is not
     /// paid for on top of it.
-    fills: Vec<(u64, Option<String>)>,
+    fills: Vec<(u64, Vec<String>)>,
     key: String,
 }
 
@@ -482,11 +482,12 @@ fn post(
             Err(e) => Outcome { images: Vec::new(), error: Some(e) },
         };
     }
-    // Cancel means send nothing more: what was sent is waited for, so the transport itself is never cancelled
+    // Cancel means send nothing more: a request not fully sent is broken off (`abort_unsent`), and what was sent is
+    // waited for, so the wait for a reply is never cancelled
     let never = AtomicBool::new(false);
     let ctl = Control { cancel: &never, stall: STALL, deadline: DEADLINE, accepted: Some(accepted) };
     let stopping = || cancel.load(Ordering::Relaxed);
-    let posting = Posting { models: &input.models, may_post, stopping: &stopping };
+    let posting = Posting { models: &input.models, may_post, stopping: &stopping, abort_unsent: cancel };
     lcc_genfill::cloud::post_generation(input.provider, &input.key, &input.endpoint, request, &ctl, &posting)
 }
 
@@ -910,7 +911,12 @@ impl Session {
                 let p = &a.plan;
                 let own = areas.iter().map(|(_, k)| *k).collect();
                 let fills = match &p.items {
-                    Items::Areas(items) => items.iter().map(|i| (i.stroke, i.spot.generated.as_ref().map(|g| g.id.clone()))).collect(),
+                    Items::Areas(items) => items
+                        .iter()
+                        .map(|i| {
+                            (i.stroke, i.spot.generated.as_ref().map(|g| g.generations().into_iter().map(|g| g.id).collect()).unwrap_or_default())
+                        })
+                        .collect(),
                     Items::Edges(_) => Vec::new(),
                 };
                 let check = (!provider.is_local()).then(|| Check { basis: p.input.basis, own, fills, key: p.input.key.clone() });
@@ -1041,11 +1047,11 @@ impl Session {
         if self.genfill_basis_without(job.photo, &check.own) != Some(check.basis) {
             return Err("the photo changed".into());
         }
-        // (the basis leaves out the fills this run puts on its own areas; the area about to be sent must still show
-        // the one it had)
+        // (the basis leaves out the fills this run puts on its own areas; the area about to be sent must have
+        // no generation it did not have)
         let (index, stroke) = *lock(&job.area);
-        if check.fills.iter().any(|(k, id)| *k == stroke && *id != self.genfill_fill_id(job.photo, index, stroke)) {
-            return Err("an area got a fill since the send was approved".into());
+        if check.fills.iter().any(|(k, then)| *k == stroke && self.genfill_given_a_fill(job.photo, index, stroke, then)) {
+            return Err("an area was given a fill meanwhile".into());
         }
         let provider = Provider::parse(&job.provider)?;
         if !self.genfill.consented(&job.provider) {
@@ -1101,7 +1107,12 @@ impl Session {
         let left: Vec<(usize, u64)> = failed.iter().map(|(i, k, _)| (*i, *k)).chain(end.not_sent.iter().copied()).collect();
         if !left.is_empty() && job.run.library == self.library_generation {
             self.genfill.failed = failed.iter().map(|(_, k, e)| (*k, e.clone())).collect();
-            let fills = left.iter().map(|(i, k)| self.genfill_fill_id(job.photo, *i, *k)).collect();
+            // (an area not sent: as it was when the send was planned, so that a fill it was given meanwhile keeps it out)
+            let planned = |k: u64| {
+                let check = job.run.check.as_ref().filter(|_| end.not_sent.iter().any(|(_, s)| *s == k))?;
+                check.fills.iter().find(|(s, _)| *s == k).map(|(_, ids)| ids.clone())
+            };
+            let fills = left.iter().map(|(i, k)| planned(*k).unwrap_or_else(|| self.genfill_fill_ids(job.photo, *i, *k))).collect();
             self.genfill.retry = Some((Wanted { job: WantedJob::Areas(left), ..job.run.wanted.clone() }, fills));
         }
         let not_sent = end.not_sent.len();

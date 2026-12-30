@@ -356,7 +356,8 @@ fn a_post_is_sent_again_only_if_it_may_still_be_sent() {
                 asked.get() <= yeses
             };
             let models = models_for(p, r.intent);
-            let out = post_generation(p, KEY, &at, &r, &ctl, &Posting { models: &models, may_post: &may_post, stopping: &|| false });
+            let post = Posting { models: &models, may_post: &may_post, stopping: &|| false, abort_unsent: &cancel };
+            let out = post_generation(p, KEY, &at, &r, &ctl, &post);
             assert_eq!(asked.get(), 2, "{p:?}");
             if yeses == 1 {
                 assert_eq!(out.error, Some(GenError::Cancelled), "{p:?}");
@@ -364,5 +365,25 @@ fn a_post_is_sent_again_only_if_it_may_still_be_sent() {
                 assert!(matches!(&out.error, Some(GenError::Network(m)) if m.contains("tried 2 times")), "{p:?}: {:?}", out.error);
             }
         }
+    }
+}
+
+/// Cancel between the yes and the upload: the request never leaves.
+#[test]
+fn a_generation_cancelled_before_it_has_left_is_not_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let at = Endpoint::mock(&format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).unwrap();
+    let r = request();
+    for p in [Provider::OpenAi, Provider::Bfl, Provider::Fal] {
+        let (never, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
+        let ctl = Control { cancel: &never, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        // the yes is given, and Cancel is pressed right after it
+        let may_post = || !cancel.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let models = models_for(p, r.intent);
+        let post = Posting { models: &models, may_post: &may_post, stopping: &|| false, abort_unsent: &cancel };
+        let out = post_generation(p, KEY, &at, &r, &ctl, &post);
+        assert_eq!(out.error, Some(GenError::Cancelled), "{p:?}");
+        assert!(listener.accept().is_err(), "{p:?}: something connected");
     }
 }

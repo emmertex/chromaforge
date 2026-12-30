@@ -283,8 +283,52 @@ fn an_area_given_a_fill_during_the_run_is_not_sent_on_top_of_it() {
     s.set_develop(photo, d, "test").unwrap();
     let out = finish(&mut s);
     assert_eq!(posts(&mock), 1, "{out:?}");
-    assert!(format!("{out:?}").contains("got a fill since"), "{out:?}");
+    assert!(format!("{out:?}").contains("given a fill meanwhile"), "{out:?}");
     assert_eq!(s.develop_of(photo).unwrap().spots[0].generated.as_ref().unwrap().id, "0123456789abcdef");
+    // and Retry does not offer to buy it on top of that fill
+    assert!(s.genfill_retry().is_none(), "{:?}", s.genfill_retry().map(|w| w.job));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn showing_an_earlier_result_during_generate_again_does_not_stop_it() {
+    let (mut s, mock, dir) = session("again", 1);
+    set_up(&mut s, "bfl", KEY);
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    s.genfill.background = true;
+    generate(&mut s, json!({"provider": "bfl", "variations": 2})).unwrap();
+    poll_until(&mut s, "never sent", |s| {
+        assert!(s.genfill_poll().is_none());
+        posts(&mock) == 3
+    });
+    poll_until(&mut s, "never asked again", |s| super::native::asking(s.genfill.job.as_ref().unwrap()));
+    s.execute("spot.variation", &json!({"delta": -1})).unwrap();
+    let out = finish(&mut s);
+    assert_eq!(posts(&mock), 4, "{out:?}");
+    assert_eq!(out.unwrap().fill.variants, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn taking_back_consent_or_changing_the_key_cancels_a_fill_a_service_is_making() {
+    use lcc_develop::EdgeFillKind;
+    use std::sync::atomic::Ordering;
+    let (mut s, _mock, dir) = session("edge-consent", 0);
+    let photo = s.active().unwrap();
+    let running = |s: &mut Session, kind| crate::expand::running_for_test(s, photo, kind);
+    let c = running(&mut s, EdgeFillKind::Generative);
+    s.genfill_consent("openai", true).unwrap();
+    assert!(!c.load(Ordering::Relaxed), "giving consent stops nothing");
+    s.genfill_consent("openai", false).unwrap();
+    assert!(c.load(Ordering::Relaxed));
+    let c = running(&mut s, EdgeFillKind::Generative);
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    assert!(c.load(Ordering::Relaxed));
+    // the fill made on this computer sends nothing
+    let c = running(&mut s, EdgeFillKind::ContentAware);
+    s.genfill_consent("openai", false).unwrap();
+    assert!(!c.load(Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -109,9 +109,10 @@ plan are the bytes sent), and the price is worked out. Then:
   one's terms, `genfill.setKey` is refused, and neither `ui.dialog.confirm`, a control surface, a synthetic click nor
   a synthetic key press presses Send. Scripts can open the dialog; a person decides. With `local` nothing leaves the
   computer and the commands work.
-- **The run**: one request at a time, each area applied as it arrives (one undo step each). Cancel sends nothing more;
-  what was already sent is still received. Before each request the photo, the key and consent are checked again; if
-  any changed, the rest is not sent. A refused key, missing credit, rate limit, lost connection or a result that
+- **The run**: one request at a time, each area applied as it arrives (one undo step each). Cancel sends nothing more,
+  and breaks off a request still on its way out; what was already sent is still received. Before each request the
+  photo, the key and consent are checked again; if any changed, or the area was given a fill meanwhile, the rest is
+  not sent. Fill Edges is one request: taking back consent or changing the key cancels it. A refused key, missing credit, rate limit, lost connection or a result that
   cannot be saved stops the run; declined content and a service's own failure on one area do not. A plan lasts 15
   minutes and holds at most 16 requests.
 
@@ -128,7 +129,7 @@ plan are the bytes sent), and the price is worked out. Then:
 - **No double-charge retry:** BFL/fal polling URLs are retained for several minutes so **Retry** fetches the existing job instead of re-submitting.
 
 ### Networking (`crates/net`)
-- Fresh connection per request (no pooling). Retries up to 3× on read/fetch drops; auto-retries paid POST only if TLS/socket failed before reaching server.
+- Fresh connection per request (no pooling). Retries up to 3× on read/fetch drops; auto-retries paid POST only if TLS/socket failed before reaching server, and only if it may still be sent.
 - Uses non-blocking sockets (fixes Windows `BadRecordMac` caused by 250 ms timeout re-sends repeating bytes inside TLS records); feeds large bodies in ≤64 KiB chunks for `rustls` (fixes 6 MB upload failure). Tested against slow-reading loopback TLS server.
 
 - **OpenAI (GPT Image)**: best at following a written prompt and understanding the whole scene;

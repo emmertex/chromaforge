@@ -214,7 +214,7 @@ pub struct GenfillState {
     /// Areas of the last run that failed, with the error (stroke key, message).
     pub failed: Vec<(u64, String)>,
     /// What trying the last run's failed and unsent areas again would send.
-    pub(crate) retry: Option<(crate::genfill_send::Wanted, Vec<Option<String>>)>,
+    pub(crate) retry: Option<(crate::genfill_send::Wanted, Vec<Vec<String>>)>,
     /// The removal waiting for the user's yes ([`PendingRemoval`]).
     pub pending_removal: Option<PendingRemoval>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -824,7 +824,11 @@ impl crate::Session {
     /// Accept (or withdraw) `provider`'s terms.
     pub fn genfill_consent(&mut self, provider: &str, accept: bool) -> Result<(), String> {
         let today: String = (self.clock)().chars().take(10).collect();
-        self.genfill.set_consent(provider, accept, &today)
+        self.genfill.set_consent(provider, accept, &today)?;
+        if !accept {
+            self.edge_fill_stop_sending();
+        }
+        Ok(())
     }
 
     /// The photo's Generate spots that have no fill yet (their index and stroke), `first` excluded: what Generate on
