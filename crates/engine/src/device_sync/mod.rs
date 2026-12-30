@@ -888,6 +888,8 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
                 "most": if c.is_immich() { c.grant.v.most().min(Take::FullQuality) } else { c.grant.v.most() },
                 "private": r.is_private(c),
                 "takes": takes,
+                // its level was picked here: it stays, whatever is kept of everything from its device
+                "byHand": r.by_hand.contains(id),
                 "photos": progress.colls.get(id).map_or(0, |n| n.photos),
                 "progress": progress.colls.get(id).map_or_else(|| json!([]), progress::Counts::json),
                 "details": progress.colls.get(id).copied().unwrap_or_default().details(),
@@ -896,6 +898,9 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
             }));
         }
     }
+    // how much everything of each other device is kept at
+    let everything: serde_json::Map<String, Value> =
+        r.group.iter().flat_map(|g| g.members()).filter(|(id, _)| *id != me).map(|(id, _)| (id.clone(), json!(r.everything_from(id)))).collect();
     let (total, details) = (progress.total.json(), progress.total.details());
     let lacks = progress.lacks_json();
     drop(progress);
@@ -904,6 +909,9 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
         "name": name,
         "group": group,
         "collections": collections,
+        "everything": everything,
+        // the devices a level for everything is stored for: only their new collections are taken by themselves
+        "everythingChosen": r.everything.keys().collect::<Vec<_>>(),
         "undecided": catalog::undecided(s, lib),
         "unkeyed": unkeyed,
         "cameraRoll": r.camera_roll,
@@ -1357,12 +1365,18 @@ pub(crate) fn set_grant(s: &mut Session, p: &Value, grant: Grant) -> Result<Valu
     status(s)
 }
 
-/// What this device takes of a collection another device (or Immich) owns.
+/// What this device takes of a collection another device (or Immich) owns, or (`from`) of everything of a device.
 pub(crate) fn set_take(s: &mut Session, p: &Value, take: Take) -> Result<Value> {
     ensure_lib(s);
     let Some(mut lib) = s.device_sync.lib.take() else { return Err(group_err(None)) };
     let out = (|| -> Result<()> {
+        if let Some(owner) = p.get("from").and_then(Value::as_str) {
+            return lib.replica.take_everything(owner, take, now_ms()).map_err(other);
+        }
         let id = collection_id(&lib, p).ok_or_else(|| other(lcc_sync::replica::Refused::NoCollection))?;
+        if p.get("same").and_then(Value::as_bool) == Some(true) {
+            return lib.replica.take_same(&id, now_ms()).map_err(other);
+        }
         lib.replica.set_take(&id, take, now_ms()).map_err(other)?;
         Ok(())
     })();

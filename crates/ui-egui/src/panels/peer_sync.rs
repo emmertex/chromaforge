@@ -729,10 +729,10 @@ fn go_to_search(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, no
         let mut text = crate::settings_search::read_apart(app, ui, "sync", &salt, |app, ui| draw_page(app, ui, t, view, &page, now, true, true));
         if let Page::Device(id) = &page {
             let theirs: Vec<&Row> = view.rows.iter().filter(|r| !r.mine && !r.immich && r.owner_id == *id).collect();
-            if theirs.len() > 1 {
+            if view.others.iter().any(|o| o.id == *id && o.member) && folds(&theirs, above(view, id, &theirs)) {
                 let salt = format!("syncFold{i}");
                 let inside = crate::settings_search::read_apart(app, ui, "sync", &salt, |app, ui| {
-                    fold_rows(app, ui, t, &theirs);
+                    fold_rows(app, ui, t, &theirs, above(view, id, &theirs));
                 });
                 folded.push((page.clone(), std::mem::take(&mut text)));
                 text = format!("{}\n{inside}", folded.last().map_or("", |(_, closed)| closed.as_str()));
@@ -1231,16 +1231,6 @@ fn share_changes<'a>(own: impl Iterator<Item = &'a Row>, to: Grant) -> Vec<Chang
     own.filter(|r| r.grant != to).map(|r| (r.clone(), json!(to.id()), "sync.allow")).collect()
 }
 
-/// What keeps everything of a device at `to`, each capped at what its owner allows: the collections kept as
-/// everything was (`from`) and those nothing was ever chosen for. Nothing for one already there.
-fn keep_changes(theirs: &[&Row], from: Take, to: Take) -> Vec<Change> {
-    theirs
-        .iter()
-        .filter(|r| (!r.chosen || same(r, from)) && r.take != to.min(r.most))
-        .map(|r| ((*r).clone(), json!(to.min(r.most).id()), "sync.take"))
-        .collect()
-}
-
 /// The level offered first for a new collection: the one all this device's shared collections have, else previews.
 fn offered_level(rows: &[Row]) -> Grant {
     one_level(rows.iter().filter(|r| r.mine && !r.immich && r.grant != Grant::None).map(|r| r.grant)).unwrap_or(Grant::Preview)
@@ -1251,7 +1241,11 @@ fn apply(app: &mut LccApp, changes: Vec<Change>) {
     for (r, v, cmd) in changes {
         let mut params = r.target.clone();
         if let Some(o) = params.as_object_mut() {
-            o.insert(if cmd == "sync.allow" { "allow".into() } else { "take".into() }, v);
+            if v.is_null() {
+                o.insert("same".into(), json!(true));
+            } else {
+                o.insert(if cmd == "sync.allow" { "allow".into() } else { "take".into() }, v);
+            }
         }
         run(app, &format!("col:{}", r.key), cmd, params);
     }
@@ -1331,8 +1325,28 @@ fn device_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, view: &View, o: 
 
         if !theirs.is_empty() {
             super::settings::heading(ui, t, msgid("Keep on this device"));
-            keep_everything(app, ui, t, o, &theirs);
-            some_collections(app, ui, t, id, &theirs, reading);
+            if o.member {
+                let mut all = above(view, id, &theirs);
+                // (one collection is all of it: with no level stored, the drop-down says what that one has)
+                if !all.stored
+                    && let [one] = theirs.as_slice()
+                {
+                    all.level = one.take;
+                }
+                keep_everything(app, ui, t, o, &theirs, all.level);
+                if !all.stored {
+                    super::settings::hint(ui, t, "New collections aren't kept here until you choose a level.");
+                }
+                some_collections(app, ui, t, id, &theirs, all, reading);
+            } else {
+                // (it left the sync: nothing new comes, so each is set by itself)
+                let mut picked = Vec::new();
+                for r in &theirs {
+                    picked.extend(collection_row(ui, t, r, None));
+                    error_line(app, ui, t, &format!("col:{}", r.key));
+                }
+                apply(app, picked);
+            }
         }
     }
 
@@ -1365,16 +1379,42 @@ fn same(r: &Row, level: Take) -> bool {
     r.take == level.min(r.most)
 }
 
+/// What a device's collections are measured against: the level for everything from it.
+#[derive(Clone, Copy)]
+struct Above {
+    level: Take,
+    /// The person picked it (`everythingChosen`): collections not set one by one follow it.
+    stored: bool,
+}
+
+fn above(view: &View, id: &str, theirs: &[&Row]) -> Above {
+    let cat = view.cat.as_ref();
+    let stored = cat.is_some_and(|c| arr(c, "everythingChosen").iter().any(|d| d.as_str() == Some(id)));
+    let chosen = cat.filter(|_| stored).and_then(|c| parse(c.field("everything").field(id)));
+    Above { level: chosen.unwrap_or_else(|| everything_level(theirs)), stored }
+}
+
+/// Whether this collection is kept "Same as above". Before a level is stored, one that happens to be.
+fn follows(r: &Row, above: Above) -> bool {
+    !r.by_hand && (above.stored || same(r, above.level))
+}
+
+/// Whether a device's page has "Change for some collections": there is more than one, or the only one isn't kept
+/// as everything is.
+fn folds(theirs: &[&Row], all: Above) -> bool {
+    theirs.len() > 1 || theirs.iter().any(|r| !follows(r, all))
+}
+
 fn take_words(level: Take) -> &'static str {
     TAKES.iter().find(|x| x.0 == level).map_or("None", |x| x.1)
 }
 
-/// "Everything from a device": sets how much is kept of its collections at once, on a click only. Those set
-/// differently stay as they are.
-fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, o: &Other, theirs: &[&Row]) {
+/// "Everything from a device": sets how much is kept of its collections, and of those it shares later, on a click
+/// only. The engine leaves those set differently as they are.
+fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, o: &Other, theirs: &[&Row], level: Take) {
     let id = o.id.as_str();
-    let most = theirs.iter().map(|r| r.most).max().unwrap_or(Take::None);
-    let level = everything_level(theirs);
+    // (the level in force stays listed, also when it is more than is allowed just now)
+    let most = theirs.iter().map(|r| r.most).max().unwrap_or(Take::None).max(level);
     let mut chosen = None;
     let side_by_side = ui.available_width() >= PICK_W + 110.0;
     let text_w = if side_by_side { ui.available_width() - PICK_W - ui.spacing().item_spacing.x } else { ui.available_width() };
@@ -1406,21 +1446,24 @@ fn keep_everything(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, o: &Other, t
         ui.vertical(|ui| body(ui));
     }
     if let Some(to) = chosen {
-        apply(app, keep_changes(theirs, level, to));
+        run(app, &format!("dev:{id}"), "sync.take", json!({"from": id, "take": to.id()}));
+        // (with one collection the drop-down is that collection's too, also when it was set by itself)
+        if let [one] = theirs {
+            apply(app, vec![((*one).clone(), Value::Null, "sync.take")]);
+        }
     }
 }
 
 /// "Change for some collections", folded until asked for: each of a device's collections, kept as everything
-/// is or otherwise. A device with one collection has no such row.
-fn some_collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, theirs: &[&Row], reading: bool) {
-    let folds = theirs.len() > 1;
+/// is or otherwise. A device with one collection kept as everything is has no such row.
+fn some_collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, theirs: &[&Row], all: Above, reading: bool) {
+    let folds = folds(theirs, all);
     // (off screen it is open, so a search of Settings finds what is in it)
     let open = folds && (app.peer_sync.nav.some.as_deref() == Some(id) || (reading && !app.peer_sync.nav.read_closed));
-    let level = everything_level(theirs);
     if folds {
-        let different = theirs.iter().filter(|r| !same(r, level)).count();
+        let different = theirs.iter().filter(|r| !follows(r, all)).count();
         let line = if different == 0 {
-            tr_format!("Optional. All use {level} now.", level = tr(take_words(level)))
+            tr_format!("Optional. All use {level} now.", level = tr(take_words(all.level)))
         } else {
             tr_format!("Set differently: {n}", n = different)
         };
@@ -1439,7 +1482,7 @@ fn some_collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, t
         }
     }
     if open {
-        let picked = fold_rows(app, ui, t, theirs);
+        let picked = fold_rows(app, ui, t, theirs, all);
         apply(app, picked);
     } else {
         // (a command that failed is still said)
@@ -1450,14 +1493,13 @@ fn some_collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, t
 }
 
 /// The collections under "Change for some collections".
-fn fold_rows(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, theirs: &[&Row]) -> Vec<Change> {
-    let level = everything_level(theirs);
+fn fold_rows(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, theirs: &[&Row], all: Above) -> Vec<Change> {
     let mut picked = Vec::new();
     for r in theirs {
         ui.horizontal_top(|ui| {
             ui.add_space(12.0);
             ui.vertical(|ui| {
-                picked.extend(collection_row(ui, t, r, Some(level)));
+                picked.extend(collection_row(ui, t, r, Some(all)));
                 error_line(app, ui, t, &format!("col:{}", r.key));
             });
         });
@@ -1945,14 +1987,14 @@ struct Row {
     grant: Grant,
     take: Take,
     most: Take,
-    /// This device has chosen a level for it, "None" included.
-    chosen: bool,
     letters: String,
     pill: Option<Pill>,
     photos: u64,
     /// What this device holds of what it takes of it ([`progress_text`]; empty: nothing taken).
     progress: String,
     immich: bool,
+    /// Its level was picked here ([`follows`]).
+    by_hand: bool,
     target: Value,
 }
 
@@ -1970,7 +2012,6 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
 
 fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
     let me_name = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "name").to_string()).unwrap_or_default();
-    let me_id = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "deviceId").to_string()).unwrap_or_default();
     let busy = exchanging(&app.peer_sync.status);
     let mut out = Vec::new();
     let mut listed: BTreeSet<u64> = BTreeSet::new();
@@ -1998,12 +2039,12 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: parse(c.field("grant")).unwrap_or_default(),
             take: parse(c.field("take")).unwrap_or_default(),
             most: parse(c.field("most")).unwrap_or_default(),
-            chosen: !c.field("takes").field(&me_id).is_null(),
             letters: s(&c, "letters").to_string(),
             pill: parse(c.field("pill")),
             photos: c.field("photos").as_u64().unwrap_or(0),
             progress: progress_line(c.field("progress"), busy),
             immich: flag(&c, "immich"),
+            by_hand: flag(&c, "byHand"),
             target: json!({"collection": id}),
         });
     }
@@ -2017,12 +2058,12 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: Grant::None,
             take: Take::None,
             most: Take::None,
-            chosen: false,
             letters: "LN".into(),
             pill: None,
             photos: 0,
             progress: String::new(),
             immich: false,
+            by_hand: false,
             target: json!({"unfiled": true}),
         });
     }
@@ -2039,12 +2080,12 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             grant: Grant::None,
             take: Take::None,
             most: Take::None,
-            chosen: false,
             letters: "LN".into(),
             pill: None,
             photos: app.session.catalog.album_count(a.id) as u64,
             progress: String::new(),
             immich: false,
+            by_hand: false,
             target: json!({"album": a.id.0}),
         });
     }
@@ -2081,9 +2122,9 @@ const PICK_W: f32 = 140.0;
 
 /// One collection and its choice. `everything`: under "Change for some collections", where one kept as everything
 /// is says so, and the owner is the page's.
-fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row, everything: Option<Take>) -> Option<Change> {
+fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row, everything: Option<Above>) -> Option<Change> {
     // (a long choice widens its drop-down: then it goes under the name)
-    let words = if everything.is_some_and(|l| same(r, l)) { "Same as above" } else { choice_words(r) };
+    let words = if everything.is_some_and(|a| follows(r, a)) { "Same as above" } else { choice_words(r) };
     let chosen = ui.painter().layout_no_wrap(tr(words).to_string(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
     let mut pick_w = PICK_W.max(chosen + 40.0);
     // (under "Change for some collections" every drop-down is as wide as the longest they usually say)
@@ -2138,9 +2179,9 @@ fn choice_words(r: &Row) -> &'static str {
     if r.mine { grant_words(r.grant) } else { TAKES.iter().find(|(k, _, _)| *k == r.take).map_or("None", |x| x.1) }
 }
 
-fn picker(ui: &mut egui::Ui, r: &Row, everything: Option<Take>, width: f32) -> Option<(Value, &'static str)> {
+fn picker(ui: &mut egui::Ui, r: &Row, everything: Option<Above>, width: f32) -> Option<(Value, &'static str)> {
     let mut out = None;
-    let follows = everything.is_some_and(|l| same(r, l));
+    let follows = everything.is_some_and(|a| follows(r, a));
     let current = if follows { RichText::new(tr("Same as above")).color(Tokens::get(ui.ctx()).text_dim) } else { RichText::new(tr(choice_words(r))) };
     let resp = egui::ComboBox::from_id_salt(format!("syncPick-{}", r.key)).selected_text(current).width(width).show_ui(ui, |ui| {
         let small = |ui: &mut egui::Ui, text: &str| {
@@ -2155,11 +2196,11 @@ fn picker(ui: &mut egui::Ui, r: &Row, everything: Option<Take>, width: f32) -> O
                 small(ui, why);
             }
         } else {
-            if let Some(level) = everything {
+            if everything.is_some() {
                 let res = ui.pick_label(follows, tr("Same as above"));
                 register(ui.ctx(), format!("option:syncSame-{}", r.key), res.rect);
                 if res.clicked() && !follows {
-                    out = Some((json!(level.min(r.most).id()), "sync.take"));
+                    out = Some((Value::Null, "sync.take"));
                 }
             }
             // (Immich has previews and originals, no thumbnails: `Replica::set_take` refuses them)
@@ -2169,7 +2210,10 @@ fn picker(ui: &mut egui::Ui, r: &Row, everything: Option<Take>, width: f32) -> O
                     (true, Take::FullQuality) => "The originals come from Immich; edits go to your other devices.",
                     _ => why,
                 };
-                if ui.pick_label(!follows && *k == r.take, tr(label)).clicked() && *k != r.take {
+                // (also the level it has: picked here, it stays)
+                let res = ui.pick_label(!follows && *k == r.take, tr(label));
+                register(ui.ctx(), format!("option:syncTake-{}-{}", r.key, k.id()), res.rect);
+                if res.clicked() {
                     out = Some((json!(k.id()), "sync.take"));
                 }
                 small(ui, why);
@@ -2425,12 +2469,12 @@ mod tests {
             grant,
             take,
             most,
-            chosen: false,
             letters: String::new(),
             pill: None,
             photos: 0,
             progress: String::new(),
             immich: false,
+            by_hand: false,
             target: json!({"collection": key}),
         }
     }
@@ -2466,27 +2510,15 @@ mod tests {
     }
 
     #[test]
-    fn keeping_everything_caps_each_collection_and_leaves_those_set_differently() {
-        let chosen = |key, grant, take, most| Row { chosen: true, ..row(key, false, grant, take, most) };
+    fn everything_is_at_the_level_most_have_a_capped_one_counting_as_more() {
         let rows = [
-            chosen("a", Grant::Serve, Take::FullQuality, Take::FullQuality),
-            chosen("b", Grant::Preview, Take::Previews, Take::Previews),
-            chosen("c", Grant::Sync, Take::None, Take::FullSync),
-            row("d", false, Grant::Sync, Take::None, Take::FullSync),
-            row("e", false, Grant::None, Take::None, Take::None),
+            row("a", false, Grant::Serve, Take::FullQuality, Take::FullQuality),
+            row("b", false, Grant::Preview, Take::Previews, Take::Previews),
+            row("c", false, Grant::Sync, Take::None, Take::FullSync),
         ];
         let rows: Vec<&Row> = rows.iter().collect();
-        assert_eq!(everything_level(&rows[..3]), Take::FullQuality, "a capped one counts as the same");
-        assert_eq!(
-            sent(&keep_changes(&rows, Take::FullQuality, Take::Thumbnails)),
-            [
-                ("a".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
-                ("b".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
-                ("d".to_string(), json!(Take::Thumbnails.id()), "sync.take"),
-            ],
-            "c was set to none by hand, d never chosen, e shares nothing"
-        );
-        assert_eq!(everything_level(&rows[1..3]), Take::None, "as common: the lower");
+        assert_eq!(everything_level(&rows), Take::FullQuality);
+        assert_eq!(everything_level(&rows[1..]), Take::None, "as common: the lower");
         assert_eq!(everything_level(&[]), Take::None);
     }
 

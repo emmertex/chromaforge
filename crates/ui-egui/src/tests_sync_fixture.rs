@@ -32,6 +32,7 @@ pub(crate) fn status(link: Value) -> Value {
             ]},
             "progress": [{"depth": "thumb", "have": 13_350, "want": 22_550}],
             "details": {"have": 22_550, "want": 22_550},
+            "everything": {"pc": "thumbnails"}, "everythingChosen": ["pc"],
             "collections": [
                 theirs("c2026", "2026", 1_840, 1_840, "thumbnails"),
                 theirs("c2025", "2025", 2_310, 2_310, "thumbnails"),

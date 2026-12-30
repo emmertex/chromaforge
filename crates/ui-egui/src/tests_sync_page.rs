@@ -313,9 +313,23 @@ fn one_different() -> Value {
     let archive = &mut st["catalogue"]["collections"][2];
     archive["take"] = json!("none");
     archive["takes"] = json!({"me": "none"});
+    archive["byHand"] = json!(true);
     archive["progress"] = json!([]);
     st["catalogue"]["progress"] = json!([{"depth": "thumb", "have": 4_150, "want": 4_150}]);
     st["catalogue"]["details"] = json!({"have": 4_150, "want": 4_150});
+    st
+}
+
+/// A library from before: no level for everything from the desktop PC is stored.
+fn no_level(mut st: Value) -> Value {
+    st["catalogue"]["everythingChosen"] = json!([]);
+    st
+}
+
+/// Only the collection `c2026` from the desktop PC, as with a whole catalog shared.
+fn one_collection() -> Value {
+    let mut st = status(running());
+    st["catalogue"]["collections"].as_array_mut().unwrap().retain(|c| c["mine"] == true || c["id"] == "c2026");
     st
 }
 
@@ -340,13 +354,40 @@ fn the_collections_are_folded_until_asked_for_and_again_the_next_time() {
 }
 
 #[test]
-fn everything_leaves_a_collection_set_differently_alone() {
+fn everything_is_one_command_and_the_engines_level_is_shown() {
     let mut h = open(PHONE, true, one_different());
     click(&mut h, "button:syncDevice-pc");
     assert!(text(&h).contains("Set differently: 1") && !text(&h).contains("Mixed"), "{}", text(&h));
     click(&mut h, "combo:syncEverything-pc");
     click(&mut h, "option:syncEverything-previews");
-    assert_eq!(asked(&h), ["col:c2025", "col:c2026"]);
+    assert!(h.app.peer_sync.errors.contains_key("dev:pc") && asked(&h).is_empty(), "{:?}", h.app.peer_sync.errors);
+    let mut st = one_different();
+    st["catalogue"]["everything"] = json!({"pc": "previews"});
+    set(&mut h, st);
+    // the two that follow are waiting for the new level: only the one picked by hand differs
+    assert!(text(&h).contains("Set differently: 1"), "{}", text(&h));
+    assert!(!text(&h).contains("New collections aren't kept here"), "{}", text(&h));
+}
+
+#[test]
+fn with_no_level_stored_the_page_says_new_collections_ask_and_picking_the_shown_one_sends_it() {
+    let mut h = open(PHONE, true, no_level(status(running())));
+    click(&mut h, "button:syncDevice-pc");
+    assert!(text(&h).contains("New collections aren't kept here until you choose a level."), "{}", text(&h));
+    click(&mut h, "combo:syncEverything-pc");
+    click(&mut h, "option:syncEverything-thumbnails");
+    assert!(h.app.peer_sync.errors.contains_key("dev:pc"), "{:?}", h.app.peer_sync.errors);
+}
+
+/// The level a collection already has, picked in its own row, is sent: it then stays there.
+#[test]
+fn picking_the_level_a_collection_has_sends_it() {
+    let mut h = open(PHONE, true, status(running()));
+    click(&mut h, "button:syncDevice-pc");
+    click(&mut h, "button:syncSome-pc");
+    click(&mut h, "combo:syncPick-c2025");
+    click(&mut h, "option:syncTake-c2025-thumbnails");
+    assert_eq!(asked(&h), ["col:c2025"]);
 }
 
 #[test]
@@ -361,11 +402,84 @@ fn same_as_above_puts_a_collection_back() {
 
 #[test]
 fn one_collection_from_a_device_has_no_folded_row() {
-    let mut st = status(running());
-    st["catalogue"]["collections"].as_array_mut().unwrap().retain(|c| c["mine"] == true || c["id"] == "c2026");
-    let mut h = open(PHONE, true, st);
+    let mut h = open(PHONE, true, one_collection());
     click(&mut h, "button:syncDevice-pc");
     assert!(has(&h, "combo:syncEverything-pc") && !has(&h, "button:syncSome-pc") && !has(&h, "combo:syncPick-c2026"));
+}
+
+/// With one collection the drop-down for everything is that collection's too, also when it was set otherwise.
+#[test]
+fn one_collection_set_otherwise_is_changed_by_the_drop_down_for_everything() {
+    let mut st = one_collection();
+    let only = st["catalogue"]["collections"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == "c2026").unwrap();
+    only["take"] = json!("none");
+    only["byHand"] = json!(true);
+    st["catalogue"]["everything"] = json!({"pc": "previews"});
+    let mut h = open(PHONE, true, st);
+    click(&mut h, "button:syncDevice-pc");
+    click(&mut h, "combo:syncEverything-pc");
+    click(&mut h, "option:syncEverything-previews");
+    assert!(h.app.peer_sync.errors.contains_key("dev:pc"), "{:?}", h.app.peer_sync.errors);
+    assert_eq!(asked(&h), ["col:c2026"]);
+}
+
+/// The drop-down for everything says what new collections will get, also when the only one is allowed less.
+#[test]
+fn one_collection_allowed_less_than_the_stored_level_counts_as_following_it() {
+    let mut st = one_collection();
+    let only = st["catalogue"]["collections"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == "c2026").unwrap();
+    only["grant"] = json!("preview");
+    only["most"] = json!("previews");
+    only["take"] = json!("previews");
+    st["catalogue"]["everything"] = json!({"pc": "fullQuality"});
+    let mut h = open(PHONE, true, st);
+    click(&mut h, "button:syncDevice-pc");
+    assert!(text(&h).contains("Full Quality") && !has(&h, "button:syncSome-pc"), "{}", text(&h));
+}
+
+/// The only collection set by hand to something else has its row under "Change for some collections".
+#[test]
+fn one_collection_set_by_hand_has_its_folded_row() {
+    let mut st = one_collection();
+    let only = st["catalogue"]["collections"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == "c2026").unwrap();
+    only["take"] = json!("none");
+    only["byHand"] = json!(true);
+    st["catalogue"]["everything"] = json!({"pc": "previews"});
+    let mut h = open(PHONE, true, st);
+    click(&mut h, "button:syncDevice-pc");
+    assert!(text(&h).contains("Previews") && text(&h).contains("Set differently: 1"), "{}", text(&h));
+    click(&mut h, "button:syncSome-pc");
+    click(&mut h, "combo:syncPick-c2026");
+    click(&mut h, "option:syncTake-c2026-previews");
+    assert_eq!(asked(&h), ["col:c2026"]);
+    assert!(!h.app.peer_sync.errors.contains_key("dev:pc"), "the one collection alone");
+}
+
+/// Once its owner has left the sync, nothing new comes from it: what is left is set collection by collection.
+#[test]
+fn a_device_that_left_is_set_by_collection() {
+    for (mut st, rows) in [(one_collection(), 1), (status(running()), 3)] {
+        st["catalogue"]["group"]["devices"][1]["left"] = json!(true);
+        let mut h = open(PHONE, true, st);
+        click(&mut h, "button:syncDevice-pc");
+        assert!(!has(&h, "combo:syncEverything-pc") && !has(&h, "button:syncSome-pc"), "{rows}: {}", text(&h));
+        assert_eq!(h.app.widgets.iter().filter(|(w, _)| w.starts_with("combo:syncPick-")).count(), rows);
+        click(&mut h, "combo:syncPick-c2026");
+        click(&mut h, "option:syncTake-c2026-none");
+        assert_eq!(asked(&h), ["col:c2026"], "{rows}");
+    }
+}
+
+#[test]
+fn ticking_share_everything_says_when_it_lowers_what_others_may_add() {
+    let warning = "Ticking this stops others adding photos";
+    let mut h = open(PHONE, true, status(running()));
+    click(&mut h, "button:syncSharing");
+    assert!(!text(&h).contains(warning), "{}", text(&h));
+    let mut st = status(running());
+    st["catalogue"]["collections"][3]["grant"] = json!("sync");
+    set(&mut h, st);
+    assert!(text(&h).contains(warning), "{}", text(&h));
 }
 
 #[test]
@@ -485,6 +599,36 @@ fn the_sync_pages_are_drawn() {
         let mut h = open(size, true, status(running()));
         click(&mut h, "button:syncDevice-pc");
         shot(&mut h, &format!("after-{tag}-keep-closed"));
+        let row = rect(&h, "button:syncSome-pc").expect("the folded row");
+        let on_row = |h: &Headless| {
+            let at = h.view.ctx.memory(|m| m.focused()).and_then(|id| h.view.ctx.read_response(id));
+            at.is_some_and(|r| r.rect.center().distance(row.center()) < 1.0)
+        };
+        for _ in 0..80 {
+            if on_row(&h) {
+                break;
+            }
+            key(&mut h, "Tab");
+        }
+        assert!(on_row(&h), "Tab reaches the folded row: {tag}");
+        let accent = crate::theme::Tokens::get(&h.view.ctx).accent;
+        let ringed = h.view.painted_shapes().iter().any(
+            |s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == accent && r.stroke.width > 0.0 && r.rect.center().distance(row.center()) < 1.0),
+        );
+        assert!(ringed, "and the row with the keyboard is ringed: {tag}");
+        shot(&mut h, &format!("after-{tag}-keyboard"));
+        set(&mut h, no_level(status(running())));
+        shot(&mut h, &format!("after-{tag}-keep-nolevel"));
+        let mut one = one_collection();
+        let only = one["catalogue"]["collections"].as_array_mut().unwrap().iter_mut().find(|c| c["id"] == "c2026").unwrap();
+        only["take"] = json!("none");
+        only["byHand"] = json!(true);
+        only["progress"] = json!([]);
+        one["catalogue"]["progress"] = json!([]);
+        one["catalogue"]["details"] = json!({"have": 0, "want": 0});
+        set(&mut h, one);
+        shot(&mut h, &format!("after-{tag}-keep-one"));
+        set(&mut h, status(running()));
         set(&mut h, one_different());
         click(&mut h, "button:syncSome-pc");
         crate::settings_screen::reveal(&mut h, "combo:syncPick-archive");

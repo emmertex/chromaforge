@@ -5085,7 +5085,8 @@ mod tests {
         h.settle(SETTLE);
         let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
         let group = json!({"id": "g", "mode": "collections", "keeper": null, "invited": [],
-            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false}]});
+            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false},
+                {"deviceId": "o", "name": "Phone", "me": false, "online": true, "paired": true, "left": false}]});
         let progress = json!([{"depth": "preview", "have": 10, "want": 20}, {"depth": "full", "have": 0, "want": 2}]);
         let c = |id: &str, progress: Value| {
             json!({"id": id, "album": null, "name": id, "kind": "album", "owner": "o", "ownerName": "Phone", "mine": false,

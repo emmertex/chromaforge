@@ -2346,6 +2346,35 @@ fn after_a_gap_in_the_ticks_the_address_is_tried_and_the_exchange_made_at_once()
     assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 }
 
+/// What is chosen for everything from a device is applied to the collections it has, and to one it allows later.
+#[test]
+fn a_collection_allowed_later_is_taken_as_everything_from_its_device_is() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-everything");
+    let port = 35000 + (std::process::id() % 2000) as u16;
+    let (mut a, mut b) = (session(&dir, "a", port), session(&dir, "b", port));
+    let trip = a.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    pair_up(&mut a, &mut b);
+    let (a_id, b_id) = (device_id(&mut a), device_id(&mut b));
+    a.execute("sync.setup", &json!({"device": b_id, "mode": "collections"})).unwrap();
+    a.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    b.execute("sync.answer", &json!({"device": a_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "b to see Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let v = b.execute("sync.take", &json!({"from": a_id, "take": "previews"})).unwrap();
+    assert_eq!(v["catalogue"]["everything"][a_id.as_str()], "previews", "{v}");
+    assert_eq!(collection(&v, "Trip").unwrap()["take"], "previews", "{v}");
+    assert_eq!((&v["catalogue"]["everythingChosen"], &collection(&v, "Trip").unwrap()["byHand"]), (&json!([a_id]), &json!(false)), "{v}");
+    let cid = collection(&v, "Trip").unwrap()["id"].clone();
+    let v = b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    assert_eq!(collection(&v, "Trip").unwrap()["byHand"], true, "{v}");
+    let v = b.execute("sync.take", &json!({"collection": cid, "same": true})).unwrap();
+    assert_eq!(collection(&v, "Trip").unwrap()["byHand"], false, "{v}");
+    let later = a.execute("album.create", &json!({"name": "Later"})).unwrap()["id"].as_u64().unwrap();
+    a.execute("sync.allow", &json!({"album": later, "allow": "serve"})).unwrap();
+    tick_until(&mut [&mut a, &mut b], "b to take Later", |all| collection(&status(all[1]), "Later").is_some_and(|c| c["take"] == "previews"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── files the other device can't supply ──────────────────────────────────────────────────────
 
 /// An exchange in which `a` answers for each file `b` asks for as `answer` says (`None`: as it really is; `Some(later)`:
