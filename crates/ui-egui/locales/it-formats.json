@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} {n} foto{:.0}",
   "{weekday}, {day}": "{weekday} {day}",
   "{weekday}, {day} {month} {year}": "{weekday} {day}/{month:02}/{year}",
+  "{what} failed: {e}": "Operazione “{what}” non riuscita: {e}",
   "{what} merge added": "Unione {what} aggiunta",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Unione {what} aggiunta a {mp}, la dimensione massima di un panorama (la dimensione piena è {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Unione {what} aggiunta a {mp}: la dimensione piena, {full}, richiede più memoria di quella disponibile su questo computer",

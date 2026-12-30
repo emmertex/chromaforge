@@ -51,3 +51,23 @@ impl From<CommandError> for String {
         e.message
     }
 }
+
+/// What a person reads for command `id`'s error `message`: in a language other than English, "<what> failed: <message>",
+/// so that an English reason says in their language what it is about. In English, and for a message that is already one
+/// of the language's fixed translations, the message as it is. The engine's prefix naming the command is dropped from the
+/// reason here, as a toast does for a message that stands alone. Replies to agents and scripts don't come through here.
+pub(crate) fn with_lead_in(id: &str, message: String) -> String {
+    let language = crate::i18n::language();
+    if language == crate::i18n::Locale::En || crate::i18n::is_translation(language, &message) {
+        return message;
+    }
+    let id = lcc_engine::canonical_id(id);
+    let label = lcc_engine::command_specs()
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.label)
+        .or_else(|| crate::menus::ui_commands().find(|c| c.0 == id).map(|c| c.1));
+    let Some(label) = label else { return message };
+    let what = crate::i18n::tr(label).trim_end_matches('…');
+    crate::i18n::tr_format!("{what} failed: {e}", what = what, e = crate::state::plain_toast_text(message)).to_string()
+}

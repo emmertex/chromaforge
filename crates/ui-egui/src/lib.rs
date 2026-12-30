@@ -353,6 +353,8 @@ mod tests_enter_in_dialog_fields;
 #[cfg(test)]
 mod tests_error_kinds;
 #[cfg(test)]
+mod tests_error_messages;
+#[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_example_machine;
@@ -1435,6 +1437,9 @@ pub struct LccApp {
     /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
     /// drag that runs several commands is one interaction, and tells of its first failure once.
     reported_pass: Option<u64>,
+    /// The last command that failed, with its message, so that the message can be shown with what failed
+    /// ([`LccApp::as_shown`]).
+    failed_command: Option<(String, String)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -2026,6 +2031,7 @@ impl LccApp {
             pending_picks: vec![],
             pending_job: None,
             reported_pass: None,
+            failed_command: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -2261,7 +2267,9 @@ impl LccApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
-        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e)).inspect_err(|message| {
+            self.failed_command = Some((id.to_string(), message.clone()));
+        })
     }
 
     /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
@@ -2295,7 +2303,10 @@ impl LccApp {
             Err(e) if e.kind == ErrorKind::Cancelled => None,
             Err(e) => match self.ask_about(id, again, e) {
                 Ok(reply) => Some(reply),
-                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+                Err(message) => {
+                    self.failed_command = Some((id.to_string(), message.clone()));
+                    self.report_once(ctx, Err::<Value, String>(message))
+                }
             },
         }
     }
@@ -2374,6 +2385,9 @@ impl LccApp {
         let result = self.run_typed_inner(id, params);
         // Grid is in one place: a command that put it on both displays hands it to whoever asked
         second_swap::reconcile(self, before);
+        if let Err(e) = &result {
+            self.failed_command = Some((id.to_string(), e.message.clone()));
+        }
         result
     }
 
@@ -2646,6 +2660,8 @@ impl LccApp {
         match &r {
             Err(e) => {
                 log::warn!("{id}: {e}");
+                // recorded here too: the toasts below come before this command returns
+                self.failed_command = Some((id.to_string(), e.message.clone()));
                 self.ui.status = e.message.clone();
                 self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
@@ -2671,7 +2687,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.aiKeywords" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2690,7 +2707,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.autoOrient" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2729,7 +2747,8 @@ impl LccApp {
                             }
                         }
                         _ => {
-                            self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                            let text = self.as_shown(e.message.clone());
+                            self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                         }
                     }
                 }
@@ -3107,7 +3126,25 @@ impl LccApp {
 
     /// A toast for an error the user has to read and act on. For a `Result`, use [`LccApp::report`].
     pub fn toast_error(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        let text = self.as_shown(text.into());
         self.toast_as(ctx, ToastKind::Error, text);
+    }
+
+    /// [`LccApp::toast_error`] for the error of engine command `id` run on the session directly, which
+    /// [`LccApp::run`] didn't see.
+    pub(crate) fn toast_command_error(&mut self, ctx: &egui::Context, id: &str, message: impl Into<String>) {
+        let message = message.into();
+        self.failed_command = Some((id.to_string(), message.clone()));
+        self.toast_error(ctx, message);
+    }
+
+    /// `text` as a person reads it on a toast or the status line: the message of the command that failed last
+    /// says first what failed ([`command_error::with_lead_in`]), anything else stays as it is.
+    pub(crate) fn as_shown(&self, text: String) -> String {
+        match &self.failed_command {
+            Some((id, message)) if *message == text => command_error::with_lead_in(id, text),
+            _ => text,
+        }
     }
 
     /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would

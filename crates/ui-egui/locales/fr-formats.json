@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} {n} photo{}",
   "{weekday}, {day}": "{weekday} {day}",
   "{weekday}, {day} {month} {year}": "{weekday} {day} {month} {year}",
+  "{what} failed: {e}": "Échec de « {what} » : {e}",
   "{what} merge added": "Fusion de {what} ajoutée",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Fusion de {what} ajoutée en {mp}, la plus grande taille possible pour un panorama (taille complète : {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Fusion de {what} ajoutée en {mp} : la taille complète, {full}, demande plus de mémoire que n’en a cet ordinateur",

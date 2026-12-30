@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} {n} ảnh{:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
   "{weekday}, {day} {month} {year}": "{weekday}, {day}/{month}/{year}",
+  "{what} failed: {e}": "“{what}” không thành công: {e}",
   "{what} merge added": "Đã thêm ghép {what}",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Đã thêm ảnh ghép {what} ở {mp}, mức lớn nhất một panorama có thể có (kích thước đầy đủ là {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Đã thêm ảnh ghép {what} ở {mp}: kích thước đầy đủ {full} cần nhiều bộ nhớ hơn máy tính này có",

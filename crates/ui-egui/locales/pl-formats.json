@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} (zdjęcia: {n}){:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
   "{weekday}, {day} {month} {year}": "{weekday}, {day}.{month:02}.{year}",
+  "{what} failed: {e}": "Nie udało się wykonać „{what}”: {e}",
   "{what} merge added": "Dodano po scaleniu: {what}",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Dodano scalenie {what} w rozdzielczości {mp}, największej możliwej dla panoramy (pełny rozmiar: {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Dodano scalenie {what} w rozdzielczości {mp}: pełny rozmiar, {full}, wymaga więcej pamięci, niż ma ten komputer",

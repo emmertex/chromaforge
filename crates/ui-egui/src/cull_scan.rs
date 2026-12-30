@@ -34,7 +34,7 @@ pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
         match app.session.execute("library.findSimilar", &json!({"pump":true})) {
             Ok(v) if v.field("active") == true => keep_alive = true,
             Ok(v) => similar_summary(app, ctx, &v),
-            Err(e) => app.toast_error(ctx, e.to_string()),
+            Err(e) => app.toast_command_error(ctx, "library.findSimilar", e.to_string()),
         }
     }
     if keep_alive {

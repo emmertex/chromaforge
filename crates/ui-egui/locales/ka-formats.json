@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} (ფოტო: {n}){:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
   "{weekday}, {day} {month} {year}": "{weekday}, {day:02}.{month:02}.{year}",
+  "{what} failed: {e}": "„{what}“ ვერ შესრულდა: {e}",
   "{what} merge added": "{what}: გაერთიანება დაემატა",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "{what}: გაერთიანება დაემატა {mp} ზომით, რაც პანორამის მაქსიმუმია (სრული ზომაა {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "{what}: გაერთიანება დაემატა {mp} ზომით: სრულ ზომას ({full}) იმაზე მეტი მეხსიერება სჭირდება, ვიდრე ამ კომპიუტერს აქვს",

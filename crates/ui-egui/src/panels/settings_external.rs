@@ -200,7 +200,7 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                     pg.draft = Some(draft);
                     pg.detected = None;
                 }),
-                Err(e) => app.toast_error(ui.ctx(), e.to_string()),
+                Err(e) => app.toast_command_error(ui.ctx(), "editIn.savePreset", e.to_string()),
             }
         }
     });
@@ -298,9 +298,9 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
         let save = ui.button(tr("Save"));
         crate::widgets::register(ui.ctx(), "button:editorSave", save.rect);
         if save.clicked()
-            && let Err(e) = save_preset(app, old_name, draft)
+            && let Err((id, e)) = save_preset(app, old_name, draft)
         {
-            app.toast_error(ui.ctx(), e.to_string());
+            app.toast_command_error(ui.ctx(), id, e);
         }
         let delete = ui.button(tr("Delete"));
         crate::widgets::register(ui.ctx(), "button:editorDelete", delete.rect);
@@ -310,7 +310,7 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
                     pg.open = None;
                     pg.draft = None;
                 }),
-                Err(e) => app.toast_error(ui.ctx(), e.to_string()),
+                Err(e) => app.toast_command_error(ui.ctx(), "editIn.deletePreset", e.to_string()),
             }
         }
         let cancel = ui.button(tr("Cancel"));
@@ -325,11 +325,12 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
     ui.add_space(4.0);
 }
 
-fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), String> {
+/// Saves the draft (and drops the preset it was renamed from); an error says which command failed.
+fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), (&'static str, String)> {
     let params = draft.to_params();
-    app.session.execute("editIn.savePreset", &params).map_err(|e| e.to_string())?;
+    app.session.execute("editIn.savePreset", &params).map_err(|e| ("editIn.savePreset", e.to_string()))?;
     if params.get("name").and_then(|v| v.as_str()).is_some_and(|n| n != old_name) {
-        app.session.execute("editIn.deletePreset", &json!({"name": old_name})).map_err(|e| e.to_string())?;
+        app.session.execute("editIn.deletePreset", &json!({"name": old_name})).map_err(|e| ("editIn.deletePreset", e.to_string()))?;
     }
     page(|pg| {
         pg.open = params.get("name").and_then(|v| v.as_str()).map(str::to_string);

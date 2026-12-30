@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} {n} foto{:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
   "{weekday}, {day} {month} {year}": "{weekday}, {day:02}/{month:02}/{year}",
+  "{what} failed: {e}": "{what} gagal: {e}",
   "{what} merge added": "Hasil penggabungan {what} ditambahkan",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Hasil penggabungan {what} ditambahkan dengan resolusi {mp}, resolusi maksimum untuk panorama (resolusi penuhnya {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Hasil penggabungan {what} ditambahkan dengan resolusi {mp}: resolusi penuhnya ({full}) memerlukan memori melebihi kapasitas komputer ini",

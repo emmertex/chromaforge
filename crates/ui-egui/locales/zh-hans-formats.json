@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} {n} 张照片{:.0}",
   "{weekday}, {day}": "{day}日 {weekday}",
   "{weekday}, {day} {month} {year}": "{year}年{month}月{day}日 {weekday}",
+  "{what} failed: {e}": "“{what}”失败：{e}",
   "{what} merge added": "已添加 {what} 合并",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "已添加 {what} 合并（{mp}），这是全景图的最大尺寸（完整尺寸：{full}）",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "已添加 {what} 合并（{mp}）：完整尺寸（{full}）所需的内存超出了这台电脑的内存",

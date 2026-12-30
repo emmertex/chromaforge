@@ -269,6 +269,12 @@ pub(crate) fn translations(language: Locale) -> std::collections::BTreeSet<&'sta
     language.catalog().values().map(String::as_str).collect()
 }
 
+/// Whether `text` is one of `language`'s fixed translations. A translation filled in with values isn't
+/// found: only the catalog's own lines are compared.
+pub(crate) fn is_translation(language: Locale, text: &str) -> bool {
+    language.catalog().values().any(|translation| translation == text)
+}
+
 /// The messages whose translation depends on where they appear, as (context, English message): one
 /// English word with two meanings in the UI (`Tracking`: the book's letter spacing and the camera's
 /// AF area). Such a place asks for `"<context>|<English>"`, through [`tr`] or any helper that

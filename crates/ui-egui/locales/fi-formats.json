@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} kuvia: {n}{:.0}",
   "{weekday}, {day}": "{weekday} {day}.",
   "{weekday}, {day} {month} {year}": "{weekday} {day}.{month}.{year}",
+  "{what} failed: {e}": "Toiminto ”{what}” epäonnistui: {e}",
   "{what} merge added": "{what}: yhdistetty kuva lisätty",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "{what}: yhdistetty kuva lisätty koossa {mp}, joka on suurin mahdollinen panoraama (täysi koko on {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "{what}: yhdistetty kuva lisätty koossa {mp}: sen täysi koko, {full}, vaatisi enemmän muistia kuin tällä tietokoneella on",

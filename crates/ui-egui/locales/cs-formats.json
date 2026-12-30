@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb}: fotografií: {n}{:.0}",
   "{weekday}, {day}": "{weekday}, {day}.",
   "{weekday}, {day} {month} {year}": "{weekday}, {day}. {month}. {year:04}",
+  "{what} failed: {e}": "Akce „{what}“ se nezdařila: {e}",
   "{what} merge added": "Přidáno sloučení {what}",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "Přidáno sloučení {what} v rozlišení {mp}, což je nejvyšší možné rozlišení panoramatu (plné rozlišení je {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "Přidáno sloučení {what} v rozlišení {mp}: plné rozlišení {full} vyžaduje více paměti, než má tento počítač",

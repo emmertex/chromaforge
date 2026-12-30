@@ -866,6 +866,7 @@
   "{verb} {n} Photo{}": "{verb} (фото: {n}){:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
   "{weekday}, {day} {month} {year}": "{weekday}, {day:02}.{month:02}.{year}",
+  "{what} failed: {e}": "Не вдалося виконати «{what}»: {e}",
   "{what} merge added": "{what}: об’єднання додано",
   "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})": "{what}: об’єднання додано в розмірі {mp}, це найбільший розмір панорами (повний розмір: {full})",
   "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has": "{what}: об’єднання додано в розмірі {mp}: для повного розміру ({full}) бракує пам’яті цього комп’ютера",
