@@ -13,7 +13,7 @@
 
 `.github/workflows/pr-check.yml` reads the title and description of each pull request to `staging` and lists what [`CONTRIBUTING.md`](../CONTRIBUTING.md) asks for that is missing; missing release notes and manual pages are warnings. The report is in the job summary (the pull request's Checks tab); it posts no comment. It is not a required check, so a red run blocks no merge.
 
-It runs on a GitHub-hosted runner on `pull_request_target`, so it needs no approval for a fork's pull request. Because that event runs in the base repository, the job checks out only the default branch and reads the pull request from the API: never add a step that checks out or runs the pull request's code. In a public repository GitHub blocks the event unless an Actions policy allows it (Settings → Actions → Policies). Its tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
+It runs on a GitHub-hosted runner on `pull_request`, so a fork's run waits for approval like `ci`, again after each push or edit. The job uses the base branch's script and template and reads the pull request from the API. Do not move it to `pull_request_target`: that event runs in this repository without approval. Its tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
 ## Gate matrix
 

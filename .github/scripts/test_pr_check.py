@@ -106,6 +106,12 @@ class Body(unittest.TestCase):
         for extra in ("<!-- added by a bot -->", "`<!-- What you changed and where. -->`"):
             self.assertEqual(run(pr(body=GOOD + extra))[0], [], extra)
 
+    def test_only_an_issue_title_has_to_name_its_issue(self):
+        body = GOOD.replace("Fixes #12", "")
+        self.assertEqual(run(pr(body=body))[0], ["No `Fixes #123` or `Part of #123`"])
+        for title in ("Catalog: folders are read", "LR-IMP-FORMATS: folders are read"):
+            self.assertEqual(run(pr(title, body))[0], [], title)
+
     def test_no_issue_and_no_manual_line_fail(self):
         body = GOOD.replace("Fixes #12", "").replace("User Manual:", "Manual pages")
         self.assertEqual(

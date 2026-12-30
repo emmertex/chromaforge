@@ -201,7 +201,8 @@ def check(template, pr, pages):
     if not is_small(files):
         repo = r"(?:[\w.-]{1,100}/[\w.-]{1,100})"
         issue = rf"(?:{repo}?#\d|https://github\.com/{repo}/issues/\d)"
-        if not re.search(
+        # other titles (`Area: summary`, a checklist id) need have no issue
+        if title.startswith("Issue #") and not re.search(
             rf"(?i)(?<![a-z0-9])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of)(?![a-z0-9])[*_:]* +{issue}", visible
         ):
             failures.append(("No `Fixes #123` or `Part of #123`", "Name the issue this is for."))
