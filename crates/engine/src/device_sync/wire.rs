@@ -743,23 +743,14 @@ pub(super) mod tests {
     #[test]
     fn a_received_file_is_put_in_place_where_the_full_flush_is_refused() {
         let dir = lcc_testkit::TempDir::new("lcc-engine-sync-smb");
-        let source = dir.join("source.raw");
-        std::fs::write(&source, b"original").unwrap();
-        let key = hash_file(&source).unwrap();
-        let (a, b) = (lcc_peer::Identity::generate("A").unwrap(), lcc_peer::Identity::generate("B").unwrap());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let sender = std::thread::spawn(move || {
-            let mut ch = Channel::handshake(listener.accept().unwrap().0, &b, false).unwrap();
-            ch.send_bytes(b"original").unwrap();
-            ch
-        });
-        let mut ch = Channel::handshake(std::net::TcpStream::connect(address).unwrap(), &a, true).unwrap();
-        let _sender = sender.join().unwrap();
-        let want = Want { key, depth: Depth::Full, dest: dir.join("in/one.raw") };
+        let (mut ch, mut sender) = channels();
+        sender.send_bytes(b"original").unwrap();
+        let want = Want { key: key(b"original"), depth: Depth::Full, dest: dir.join("one.raw") };
+        let part = Part::open(&want.dest).unwrap();
         let _smb = lcc_sysmem::full_sync_unsupported();
         let before = lcc_sysmem::plain_fsyncs_on_this_thread();
-        receive(&mut ch, &want, 8, 0, &AtomicBool::new(false)).unwrap();
+        let received = receive(&mut ch, &want, part, 8, 0, None, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(received, Came::Whole(Some(_))));
         assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
         assert_eq!(std::fs::read(&want.dest).unwrap(), b"original");
     }
