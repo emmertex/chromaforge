@@ -41,7 +41,7 @@ pub fn summary_text(s: &BatchSummary) -> String {
     if s.failed > 0 {
         m += &tr_format!(", {n} failed", n = s.failed);
         if let Some(why) = s.reasons.first() {
-            m += &format!(": {why}");
+            m += &format!(": {}", crate::command_error::in_language(why));
         }
     }
     if s.cancelled {
@@ -609,7 +609,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
             let size = crate::look::dense(ui).map_or(11.0, |s| s.text.body);
             let r = ui.add(egui::Label::new(RichText::new(line).font(t.font(size)).color(t.text_dim)).truncate());
             if let Some(why) = task.first_failure.as_deref().filter(|_| task.failed > 0) {
-                r.on_hover_text(why);
+                r.on_hover_text(crate::command_error::in_language(why));
             }
         }
         if stoppable && task.stop_warning.is_some() {

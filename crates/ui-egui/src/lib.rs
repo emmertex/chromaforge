@@ -3138,9 +3138,13 @@ impl LccApp {
         self.toast_error(ctx, message);
     }
 
-    /// `text` as a person reads it on a toast or the status line: the message of the command that failed last
-    /// says first what failed ([`command_error::with_lead_in`]), anything else stays as it is.
+    /// `text` as a person reads it on a toast or the status line: translated when it can be
+    /// ([`command_error::translated`]), else the message of the command that failed last says first what failed
+    /// ([`command_error::with_lead_in`]), and anything else stays as it is.
     pub(crate) fn as_shown(&self, text: String) -> String {
+        if let Some(translated) = command_error::translated(&text) {
+            return translated;
+        }
         match &self.failed_command {
             Some((id, message)) if *message == text => command_error::with_lead_in(id, text),
             _ => text,

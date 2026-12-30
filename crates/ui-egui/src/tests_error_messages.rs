@@ -132,6 +132,92 @@ fn an_ai_command_that_fails_says_what_failed() {
 }
 
 #[test]
+fn a_message_with_values_is_shown_translated_with_them() {
+    let name = "a {kb}\n.jpg";
+    let message = lcc_engine::said::message("cannot fit within {kb} KB", &[("kb", &name)]);
+    let app = app();
+    set_language(Locale::De);
+    let shown = app.as_shown(message.clone());
+    let refusal = app.as_shown(format!("invalid parameters for `app.export`: {message}"));
+    set_language(Locale::En);
+    assert_eq!(shown, format!("passt nicht in {name} KB"));
+    assert_eq!(refusal, format!("Passt nicht in {name} KB"), "a refusal that names its command is looked up by its reason");
+    assert_eq!(app.as_shown(message.clone()), message, "English is what the engine said");
+}
+
+#[test]
+fn a_fixed_engine_message_is_shown_translated_without_a_lead_in() {
+    const RUNNING: &str = "an export is already running: wait for it to finish, or stop it (activity.cancel)";
+    let mut app = app();
+    set_language(Locale::De);
+    app.toast_command_error(&egui::Context::default(), "app.export", RUNNING);
+    let toasts = errors(&app);
+    set_language(Locale::En);
+    assert_eq!(toasts, [Locale::De.tr(RUNNING).to_string()]);
+    assert_ne!(toasts[0], RUNNING);
+}
+
+#[test]
+fn text_the_catalogs_do_not_have_is_left_as_written() {
+    set_language(Locale::De);
+    let name = "can't read {app}.jpg".to_string();
+    let shown = app().as_shown(name.clone());
+    set_language(Locale::En);
+    assert_eq!(shown, name);
+}
+
+#[test]
+fn an_export_that_fails_says_why_in_the_language() {
+    let dir = std::env::temp_dir().join(format!("export-errors-{}", std::process::id()));
+    let mut app = app();
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    // exports run in the background with this one, as in the app
+    app.services.write_shared = Some(std::sync::Arc::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    set_language(Locale::De);
+    let ctx = egui::Context::default();
+    // two photos: the failures are then listed photo by photo in the export's own message
+    let ids: Vec<u64> = app.session.catalog.photos().take(2).map(|p| p.id.0).collect();
+    app.run("app.export", json!({"ids": ids, "format": "jpeg", "limitKb": 1, "dir": dir.to_string_lossy(), "background": true})).unwrap();
+    assert!(app.export.is_some(), "the export runs in the background");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while app.export.is_some() {
+        crate::export_task::poll(&mut app, &ctx);
+        assert!(std::time::Instant::now() < deadline, "export did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let toasts: Vec<String> = app.ui.toasts.iter().map(|t| t.text.clone()).collect();
+    set_language(Locale::En);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(toasts.iter().any(|t| t.contains("passt nicht in 1 KB")), "{toasts:?}");
+}
+
+#[test]
+fn the_activity_summary_translates_the_reason_and_not_the_name() {
+    const RUNNING: &str = "an export is already running: wait for it to finish, or stop it (activity.cancel)";
+    // (a file named like a message of the catalogs stays as it is)
+    let name = crate::video_ui::NOT_FOR_VIDEO;
+    let why = lcc_engine::said::message("{name}: {why}", &[("name", &name), ("why", &RUNNING)]);
+    set_language(Locale::De);
+    let summary = lcc_engine::activity::BatchSummary {
+        id: 1,
+        seq: 1,
+        kind: "export",
+        label: "Export".into(),
+        done: 1,
+        failed: 1,
+        total: 1,
+        cancelled: false,
+        reasons: vec![why.clone()],
+        seconds: 0.0,
+        reported: false,
+    };
+    let shown = crate::panels::activity::summary_text(&summary);
+    set_language(Locale::En);
+    assert!(shown.ends_with(&format!("{name}: {}", Locale::De.tr(RUNNING))), "{shown}");
+    assert_eq!(summary.reasons, [why], "what agents read stays English");
+}
+
+#[test]
 fn an_agent_reads_the_english_reason_in_any_language() {
     let mut h = Headless::new(app(), [1200.0, 800.0], 1.0);
     let ask = |h: &mut Headless| {

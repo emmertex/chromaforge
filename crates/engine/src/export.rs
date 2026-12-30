@@ -1638,7 +1638,7 @@ pub const DEFAULT_EXPORT_LONG_EDGE: u32 = 3000;
 /// folders at once would only race the first (the same rule as the front end's `an export is already running`).
 pub fn ensure_none_running(activity: &crate::activity::Activity) -> Result<(), String> {
     if activity.is_running("export") {
-        Err("an export is already running: wait for it to finish, or stop it (activity.cancel)".into())
+        Err(lcc_brand::msgid("an export is already running: wait for it to finish, or stop it (activity.cancel)").into())
     } else {
         Ok(())
     }
@@ -2954,7 +2954,7 @@ fn fit_jpeg(
             return Ok((b, pick));
         }
         if pick <= 1 {
-            return Err(format!("cannot fit within {kb} KB"));
+            return Err(crate::said::message(lcc_brand::msgid("cannot fit within {kb} KB"), &[("kb", &kb)]));
         }
         // the mosaic misjudged this photo: correct the curve with what this encode gave
         (q_at, file_at) = (pick, b.len());

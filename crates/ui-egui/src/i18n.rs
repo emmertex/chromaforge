@@ -275,6 +275,12 @@ pub(crate) fn is_translation(language: Locale, text: &str) -> bool {
     language.catalog().values().any(|translation| translation == text)
 }
 
+/// `language`'s translation of `text`, only when the catalog has it: unlike [`tr`], safe for text that may hold a
+/// person's own words, which comes back `None` and not filled in.
+pub(crate) fn lookup(language: Locale, text: &str) -> Option<&'static str> {
+    language.catalog().get(text).map(String::as_str).filter(|translation| *translation != text)
+}
+
 /// The messages whose translation depends on where they appear, as (context, English message): one
 /// English word with two meanings in the UI (`Tracking`: the book's letter spacing and the camera's
 /// AF area). Such a place asks for `"<context>|<English>"`, through [`tr`] or any helper that

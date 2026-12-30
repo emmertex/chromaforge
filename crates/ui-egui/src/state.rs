@@ -1574,16 +1574,17 @@ pub use crate::toast::{Toast, ToastKind};
 /// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
 /// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
 pub fn plain_toast_text(text: String) -> String {
-    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
-        if let Some(rest) = text.strip_prefix(head)
-            && let Some((_, reason)) = rest.split_once(tail)
-            && !reason.trim().is_empty()
-        {
-            let mut chars = reason.trim().chars();
-            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-        }
-    }
-    text
+    let Some(reason) = refusal_reason(&text) else { return text };
+    let mut chars = reason.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The reason in a refusal that names a command, as the engine wrote it; `None` for any other text.
+pub(crate) fn refusal_reason(text: &str) -> Option<&str> {
+    [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")].into_iter().find_map(|(head, tail)| {
+        let (_, reason) = text.strip_prefix(head)?.split_once(tail)?;
+        Some(reason.trim()).filter(|reason| !reason.is_empty())
+    })
 }
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
