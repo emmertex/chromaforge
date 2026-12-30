@@ -13,12 +13,16 @@
 //! `ICMProfile` is a `REG_MULTI_SZ` of file names in the system colour directory
 //! (`%SystemRoot%\System32\spool\drivers\color`); the default profile is the last one.
 //!
+//! While that monitor is in HDR or has automatic colour management on, no profile is read and the display is
+//! sRGB: Windows then takes the window's colours as sRGB (scRGB for an HDR surface) and converts them for the
+//! monitor itself, so a profile applied here would be applied a second time.
+//!
 //! `NNNN` is the entry of the monitor showing the window (`lcc_winmonitor`, which holds the `unsafe`
 //! calls). Only that entry is read: a monitor without a profile is sRGB, never another's profile.
 //! A profile file is read again when its name, size or time changes.
 //!
 //! Sources: Microsoft's Windows Color System documentation (profile associations, per-user
-//! profiles, the colour directory); own design.
+//! profiles, the colour directory; "ICC profile behavior with Advanced Color"); own design.
 
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -56,15 +60,19 @@ impl ScreenProfile {
         Self { window, read: None, last: None }
     }
 
-    /// The default profile of the monitor showing the window, or `None` (then previews are sRGB). While Windows
-    /// can't say which monitor that is, the answer before stands.
+    /// The default profile of the monitor showing the window, or `None` (then previews are sRGB): it has none, or
+    /// Windows converts its colours. While Windows can't say which monitor that is, the answer before stands.
     pub fn icc(&mut self) -> Option<Vec<u8>> {
-        let Some(entry) = lcc_winmonitor::monitor_of_window(self.window).and_then(lcc_winmonitor::registry_entry) else {
+        let Some(monitor) = lcc_winmonitor::monitor_of_window(self.window) else {
+            return self.last.clone();
+        };
+        let entry = || lcc_winmonitor::registry_entry(monitor);
+        let Some(name) = profile_for(lcc_winmonitor::advanced_color(monitor), entry, registry::device) else {
             return self.last.clone();
         };
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let dir = std::path::Path::new(&root).join("System32").join("spool").join("drivers").join("color");
-        let path = profile_of(&entry, registry::device).and_then(|name| profile_path(&dir, &name));
+        let path = name.and_then(|name| profile_path(&dir, &name));
         let stamp = path.and_then(|p| {
             let meta = std::fs::metadata(&p).ok()?;
             Some((p, meta.len(), meta.modified().ok()))
@@ -110,6 +118,22 @@ fn default_profile(device: &Device) -> Option<&str> {
 /// is asked for.
 fn profile_of(entry: &str, device: impl FnOnce(&str) -> Device) -> Option<String> {
     default_profile(&device(entry)).map(str::to_owned)
+}
+
+/// The profile to use for a monitor: `advanced` says whether Windows converts its colours (`None`: it can't
+/// say, and the profile is used). The outer `None`: not known, the answer before stands. The inner one: sRGB.
+fn profile_for(advanced: Option<bool>, entry: impl FnOnce() -> Option<String>, device: impl FnOnce(&str) -> Device) -> Option<Option<String>> {
+    if advanced == Some(true) {
+        return Some(None);
+    }
+    Some(profile_of(&entry()?, device))
+}
+
+/// `monitor` as `Services::screen_monitor` answers it: another value while Windows converts its colours, so a
+/// switch of HDR or automatic colour management is followed like a move to another monitor.
+pub fn screen_id(monitor: u64, advanced: Option<bool>) -> u64 {
+    // a monitor handle is a sign-extended 32-bit value: flipping bit 62 gives one that no handle has
+    if advanced == Some(true) { monitor ^ (1 << 62) } else { monitor }
 }
 
 /// Where a profile named in the registry lives: a bare file name in the colour directory, or an
@@ -167,6 +191,28 @@ mod tests {
             assert_eq!(got.as_deref(), want, "{entry}");
             assert_eq!(asked, [entry]);
         }
+    }
+
+    /// In HDR and with automatic colour management the display is sRGB, whatever profile it has.
+    #[test]
+    fn no_profile_while_windows_converts_the_colours() {
+        let device = |_: &str| dev(true, &["own.icm"], &[]);
+        let entry = || Some("0003".to_owned());
+        assert_eq!(profile_for(Some(true), entry, device), Some(None));
+        assert_eq!(profile_for(Some(false), entry, device), Some(Some("own.icm".to_owned())));
+        assert_eq!(profile_for(None, entry, device), Some(Some("own.icm".to_owned())), "no answer: the profile");
+        assert_eq!(profile_for(Some(true), || None, device), Some(None));
+        assert_eq!(profile_for(Some(false), || None, device), None, "no entry: the answer before stands");
+    }
+
+    #[test]
+    fn a_change_of_mode_counts_as_another_screen() {
+        for monitor in [1, 0x0001_0001, 0xffff_ffff_8001_0001] {
+            assert_eq!(screen_id(monitor, Some(false)), monitor);
+            assert_eq!(screen_id(monitor, None), monitor);
+            assert_ne!(screen_id(monitor, Some(true)), monitor);
+        }
+        assert_ne!(screen_id(1, Some(true)), screen_id(2, Some(true)));
     }
 
     #[test]

@@ -4623,6 +4623,7 @@ dependencies = [
  "lcc-brand",
  "lcc-cli",
  "lcc-codecs",
+ "lcc-color",
  "lcc-diag",
  "lcc-engine",
  "lcc-firstclick",

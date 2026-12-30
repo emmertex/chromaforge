@@ -774,7 +774,7 @@ fn basic_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings)
             app.ui.toggle_flyout("sdrRendition");
         }
         if open {
-            let sdr_shown = !super::detail::hdr_shown(app);
+            let sdr_shown = app.hdr_headroom.is_none() || !app.ui.hdr_preview;
             if !sdr_shown {
                 egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(
                     ui,

@@ -491,6 +491,8 @@ pub struct FinishParams {
     pub out_trc: OutputTrc,
     /// Soft proofing (CPU only; the GPU path declines proof renders).
     pub proof: Option<crate::output::ProofParams>,
+    /// Set with a display target: its linear RGB → linear sRGB, for an HDR view (`finish_deep`).
+    pub deep_to_srgb: Option<[[f32; 3]; 3]>,
     pub hl: f32,
     pub sh: f32,
     /// Process V17's global Highlights / Shadows: the shift (EV) of each base tone ([`crate::tone_lift`]), which
@@ -661,6 +663,7 @@ impl FinishParams {
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
+            deep_to_srgb: None,
             hl: (s.light.highlights / 100.0) as f32,
             sh: (s.light.shadows / 100.0) as f32,
             lift: None,
@@ -700,6 +703,7 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
+        self.deep_to_srgb = Some(d.to_linear_srgb());
     }
 }
 
@@ -951,6 +955,7 @@ pub(crate) fn finish_deep(
     info: &SourceInfo,
     space: OutputSpace,
     depth: OutputDepth,
+    display: Option<&crate::DisplaySpace>,
     proof: Option<crate::Proof>,
     post: &Post<'_, '_>,
 ) -> DeepImage {
@@ -960,7 +965,12 @@ pub(crate) fn finish_deep(
     fp.lift = p.tone_lift.clone();
     fp.edge_pull = p.edge_pull.clone();
     fp.proof = proof.map(|pr| pr.params(space));
+    // (only an HDR view renders into a display's primaries; files keep their output space)
+    if let Some(d) = display.filter(|_| depth == OutputDepth::F32Hdr) {
+        fp.for_display(d, proof);
+    }
     let trc = fp.out_trc;
+    let to_srgb = fp.deep_to_srgb;
     let samples = match depth {
         OutputDepth::F32Linear => {
             let v = finish_post(p, &fp, true, post, false, |_, _, e| e.map(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
@@ -969,7 +979,10 @@ pub(crate) fn finish_deep(
         OutputDepth::F32Hdr => {
             // the sRGB curve extended past 1 (it is unbounded), so values up to `peak` survive
             let peak = fp.peak;
-            let v = finish_post(p, &fp, true, post, true, |_, _, e| e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
+            let v = finish_post(p, &fp, true, post, true, |_, _, e| {
+                let c = e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak));
+                to_srgb.map_or(c, |m| m.map(|row| row[0] * c[0] + row[1] * c[1] + row[2] * c[2]))
+            });
             DeepSamples::F32(v.into_flattened())
         }
         _ => {

@@ -2284,9 +2284,12 @@ fn display_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     cards.card_help(ui, "Monitor profile", "display", |ui| {
 let current = app.renderer.display().cloned();
 let screen = current.as_ref().is_some_and(|d| d.path == crate::SCREEN_PROFILE);
+// Windows converts this monitor's colours itself: no profile is used, and none can be chosen
+let managed = app.screen_managed;
 row(ui, t, crate::i18n::tr("Profile"), |ui| {
 let name = match &current {
 Some(d) => d.profile.description.clone(),
+None if managed == Some(crate::ScreenManaged::Hdr) => crate::i18n::tr("Managed by Windows (HDR)").to_string(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
 let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
@@ -2300,6 +2303,7 @@ let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).res
 register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
 });
 }
+if managed.is_none() {
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2318,6 +2322,7 @@ if !can {
 hint_beside(ui, t, "not available here");
 }
 });
+}
 if let Some(e) = &app.display_error {
 ui.label(RichText::new(e).size(11.0).color(t.reject));
 }
@@ -2348,13 +2353,18 @@ let text = [("red", "R"), ("green", "G"), ("blue", "B")].map(xy).join("   ");
 ui.label(RichText::new(text).size(11.0).color(t.text_dim));
 });
 }
-hint(
-ui,
-t,
-crate::i18n::tr(
-"Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
-),
-);
+let about = match managed {
+Some(crate::ScreenManaged::Hdr) => "Windows manages this monitor's colours while it is in HDR, so no monitor profile is applied. The histogram, the preview caches and exports are not affected.",
+Some(crate::ScreenManaged::AutoColour) => "Windows manages this monitor's colours (automatic colour management), so no monitor profile is applied. The histogram, the preview caches and exports are not affected.",
+None => "Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
+};
+hint(ui, t, crate::i18n::tr(about));
+if managed == Some(crate::ScreenManaged::Hdr) {
+hint(ui, t, crate::i18n::tr("Only the HDR view shows colours beyond sRGB."));
+}
+if managed.is_some() && !app.ui.settings.display_profile.is_empty() {
+hint(ui, t, crate::i18n::tr("The profile you chose is not used while Windows manages the colours. It is used again on a monitor in standard SDR."));
+}
 #[cfg(target_os = "linux")]
 hint(ui, t, crate::i18n::tr("Profiles assigned in your desktop's colour settings are usually in ~/.local/share/icc."));
 });
@@ -3270,7 +3280,9 @@ pub fn forget_library(settings: &mut crate::state::AppSettings, path: &str) -> b
 /// (macOS), else the display is treated as sRGB) and keep it as the setting; no `path`: report
 /// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
-/// `path: null, screen: true` for the screen's profile.
+/// `path: null, screen: true` for the screen's profile. Where Windows converts the monitor's colours itself (HDR,
+/// automatic colour management) no profile is in use, a choice is an error, and the report is
+/// `{path: null, description, managedByWindows (hdr|autoColour), savedPath}`.
 pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let path = match p.get("path") {
         None => None,
@@ -3278,9 +3290,16 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         Some(Value::String(s)) => Some(s.trim().to_string()),
         Some(_) => return Err("app.displayProfile: path must be a string or null".into()),
     };
+    // (asked afresh: the answer may be a second old, and a command can come before the first frame's)
+    app.read_screen_managed();
     if let Some(path) = path {
+        if app.screen_managed.is_some() {
+            return Err("app.displayProfile: Windows manages the colours of this monitor, so no profile can be chosen; \
+                        move the window to a monitor in standard SDR"
+                .into());
+        }
         let d = lcc_engine::display::Display::load_opt(&path).map_err(|e| format!("app.displayProfile: {e}"))?;
-        app.renderer.set_display(d);
+        app.set_chosen_display(d);
         app.ui.settings.display_profile = path.clone();
         app.display_applied = Some(path);
         app.display_error = None;
@@ -3290,6 +3309,14 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }
+    }
+    if let Some(managed) = app.screen_managed {
+        let saved = Some(app.ui.settings.display_profile.clone()).filter(|p| !p.is_empty());
+        let by = match managed {
+            crate::ScreenManaged::Hdr => "hdr",
+            crate::ScreenManaged::AutoColour => "autoColour",
+        };
+        return Ok(json!({"path": null, "description": "sRGB (Windows manages this monitor's colours)", "managedByWindows": by, "savedPath": saved}));
     }
     Ok(match app.renderer.display() {
         Some(d) if d.path == crate::SCREEN_PROFILE => {

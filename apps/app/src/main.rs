@@ -37,6 +37,9 @@ mod displays;
 mod editors;
 mod first_frame;
 mod hdr_display;
+#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, test))]
+mod hdr_gamut_windows;
 mod hdr_probe;
 mod logging;
 mod logi_plugin;
@@ -45,7 +48,6 @@ mod native_dialog;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod reveal;
-#[cfg(any(target_os = "linux", windows))]
 mod screen_icc;
 #[cfg(target_os = "macos")]
 mod screen_profile;
@@ -1075,11 +1077,28 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         }),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
-        // Windows: which monitor the window is on, so a move to another one is followed once the window rests
+        // Windows: which monitor the window is on and whether Windows converts its colours, so a move to another one, or
+        // a switch of HDR, is followed once the window rests
         #[cfg(windows)]
-        screen_monitor: window_handle(cc).map(|window| Box::new(move || lcc_winmonitor::monitor_of_window(window)) as lcc_ui_egui::ScreenMonitorFn),
+        screen_monitor: window_handle(cc).map(|window| {
+            Box::new(move || {
+                lcc_winmonitor::monitor_of_window(window).map(|m| screen_profile_windows::screen_id(m, lcc_winmonitor::advanced_color(m)))
+            }) as lcc_ui_egui::ScreenMonitorFn
+        }),
         #[cfg(not(windows))]
         screen_monitor: None,
+        #[cfg(windows)]
+        screen_managed: window_handle(cc).map(|window| {
+            Box::new(move || {
+                let monitor = lcc_winmonitor::monitor_of_window(window)?;
+                (lcc_winmonitor::advanced_color(monitor) == Some(true)).then(|| match lcc_winmonitor::hdr(monitor) {
+                    Some(false) => lcc_ui_egui::ScreenManaged::AutoColour,
+                    _ => lcc_ui_egui::ScreenManaged::Hdr,
+                })
+            }) as lcc_ui_egui::ScreenManagedFn
+        }),
+        #[cfg(not(windows))]
+        screen_managed: None,
         // Settings ▸ Interface ▸ Click through: macOS asks the window's view on
         // each such click; elsewhere the click is always passed on
         #[cfg(target_os = "macos")]
@@ -1179,7 +1198,18 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         system_theme: appearance::service(),
         // playing video frames graded on the window GPU (wgpu renderer only)
         video_gpu: cc.wgpu_render_state.as_ref().map(|s| Box::new(video_gpu::WindowVideoGpu::new(s)) as Box<dyn lcc_ui_egui::VideoGpu>),
-        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>),
+        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| {
+            // Windows: while the window's monitor is in HDR, HDR views go out to that monitor's colour range
+            #[cfg(windows)]
+            let h = match window_handle(cc) {
+                Some(window) => {
+                    let mut range = hdr_gamut_windows::HdrGamut::new(window);
+                    h.with_gamut(Box::new(move || range.space()))
+                }
+                None => h,
+            };
+            Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>
+        }),
         surface_store: surface_store(),
         pick_surface_file: Some(Box::new(|| {
             file_dialog()

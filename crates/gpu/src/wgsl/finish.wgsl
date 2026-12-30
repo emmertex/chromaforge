@@ -1759,7 +1759,10 @@ fn finish_output(x: u32, y: u32, d: vec3<f32>) {
     if (deep) {
         // linear in the output primaries (`finish::finish_deep`): up to `peak` (HDR) or 1
         let q = max(e, vec3<f32>(0.0));
-        let lin = clamp(vec3<f32>(srgb_to_lin(q.x), srgb_to_lin(q.y), srgb_to_lin(q.z)), vec3<f32>(0.0), vec3<f32>(peak));
+        var lin = clamp(vec3<f32>(srgb_to_lin(q.x), srgb_to_lin(q.y), srgb_to_lin(q.z)), vec3<f32>(0.0), vec3<f32>(peak));
+        if (pu(F_DEEP_WIDE) != 0u) {
+            lin = mul3(mat_at(F_DEEP_TO_SRGB), lin);
+        }
         let o = pu(F_DEEP_OFF) + 3u * i;
         out[o] = bitcast<u32>(lin.x);
         out[o + 1u] = bitcast<u32>(lin.y);
