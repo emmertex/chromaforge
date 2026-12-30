@@ -44,6 +44,10 @@ fn plain(a: &Album) -> bool {
 /// to its SHA-1 key (catalogues synced before photos were keyed by SHA-1, and photos hashed while
 /// the catalogue was closed).
 pub(super) fn index(s: &Session, lib: &mut Lib) {
+    #[cfg(test)]
+    {
+        lib.walks.index += 1;
+    }
     lib.album_sig.clear();
     lib.keys.clear();
     lib.ids.clear();
@@ -571,9 +575,11 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
         return false;
     };
     let now = now_ms();
+    // (albums are compared one by one below, so a change of theirs alone, as each batch of photo details from another
+    // device makes, doesn't call for a look at every photo)
     let touched = lib
         .revision
-        .and_then(|r| s.catalog.touched_since(r))
+        .and_then(|r| s.catalog.photos_touched_since(r))
         // (a photo that is gone may leave its key to another import of the same bytes, which only a full walk finds)
         .filter(|ids| !ids.iter().any(|id| lib.ids.contains_key(id) && s.catalog.photo(*id).is_none()));
     match &touched {

@@ -579,6 +579,7 @@ fn a_large_removal() {
         super::store::receive(&mut p.b, &mut l, &from, &batch).unwrap();
     }
     super::catalog::scan(&p.b, &mut l);
+    let walks = l.walks;
     let start = Instant::now();
     let mut steps = Vec::new();
     loop {
@@ -591,6 +592,8 @@ fn a_large_removal() {
     }
     println!("{N} photos taken out in {:?}: {steps:?}", start.elapsed());
     assert_eq!(steps.iter().map(|s| s.0).collect::<Vec<_>>(), [5000, 5000, 2000]);
+    assert_eq!(l.walks.reconcile, walks.reconcile);
+    assert_eq!(l.walks.index, walks.index, "no full look at the library after it");
     assert_eq!(p.b.catalog.photos().count(), 2);
     let idle = Instant::now();
     assert_eq!(super::cleanup::run(&mut p.b, &mut l, &HashSet::new()), 0);

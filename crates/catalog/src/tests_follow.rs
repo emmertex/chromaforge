@@ -134,3 +134,23 @@ fn plugin_fields_and_a_revision_set_from_outside() {
     assert_eq!(c.touched_since(old), None);
     assert_eq!(c.aspects_since(c.revision), None);
 }
+
+/// What looks at albums itself is told the changed photos across album changes, and nothing across any other change
+/// that says not which photos it reaches.
+#[test]
+fn an_album_change_leaves_the_changed_photos_listed() {
+    let mut c = library();
+    let before = c.revision;
+    c.apply(Op::SetRating { id: PhotoId(3), rating: 1 }).unwrap();
+    c.apply(Op::SetAlbumPhotos { id: PLAIN, photos: vec![PhotoId(1)] }).unwrap();
+    c.apply(Op::RenameAlbum { id: PLAIN, name: "Other".into() }).unwrap();
+    assert_eq!(c.touched_since(before), None);
+    assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(3)]));
+    // a batch that fails leaves what was known
+    assert!(
+        c.apply(Op::Batch { ops: vec![Op::SetBrowsed { folder: "/p".into(), at: None }, Op::SetRating { id: PhotoId(999), rating: 1 }] }).is_err()
+    );
+    assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(3)]));
+    c.apply(Op::SetLabelName { label: ColorLabel::Red, name: Some("Keep".into()) }).unwrap();
+    assert_eq!(c.photos_touched_since(before), None);
+}

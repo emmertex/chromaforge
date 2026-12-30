@@ -43,6 +43,8 @@ mod tests_log;
 #[cfg(test)]
 mod tests_own_values;
 #[cfg(test)]
+mod tests_pace;
+#[cfg(test)]
 mod tests_reimport;
 mod wire;
 
@@ -354,6 +356,16 @@ pub(crate) struct Lib {
     pub planned_ids: HashMap<PhotoId, (bool, bool)>,
     /// The smart previews held only because their photos were opened, under a disk budget ([`kept`]).
     pub kept: kept::Kept,
+    /// How often the whole library was walked (tests: what a step costs doesn't depend on its size).
+    #[cfg(test)]
+    pub walks: Walks,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Walks {
+    /// `catalog::index`.
+    pub index: u64,
 }
 
 impl Drop for Lib {
@@ -433,6 +445,8 @@ impl Lib {
             smart_listed: 0,
             planned_ids: HashMap::new(),
             kept: kept::Kept::default(),
+            #[cfg(test)]
+            walks: Walks::default(),
         }
     }
 }
