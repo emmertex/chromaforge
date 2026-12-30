@@ -46,7 +46,7 @@ fn queues(s: &Session) -> Vec<crate::rename::SidecarMove> {
 }
 fn session(path: &Path) -> Session {
     let mut s = Session::new();
-    let photo = Photo::new(
+    let mut photo = Photo::new(
         PhotoId(1),
         Source::File { path: path.to_string_lossy().into_owned() },
         path.file_name().unwrap().to_str().unwrap(),
@@ -55,6 +55,8 @@ fn session(path: &Path) -> Session {
         3,
         "",
     );
+    // its original has been read: automatic XMP writing passes over one that has not
+    photo.content_hash = Some("read".into());
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     s.selection = crate::Selection::single(PhotoId(1));
     s

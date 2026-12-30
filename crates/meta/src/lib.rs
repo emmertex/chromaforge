@@ -46,7 +46,7 @@ mod xmp_merge;
 /// The longest camera serial number kept.
 pub const MAX_SERIAL: usize = 64;
 
-pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
+pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description, tidy_profile_name};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
 pub use datetime::{DatePrecision, DateTime};
 pub use exif::{exif_has_gps_coordinates, from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
@@ -54,7 +54,7 @@ pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
-pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
+pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp, merge_original_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use nikon_notes::CameraNotes;
 pub use positions::{UnverifiablePosition, stated_positions};
@@ -102,8 +102,8 @@ pub struct Flash {
 }
 
 /// A named region of interest on a photo (MWG Region Guidelines, `mwg-rs:Regions`): most often a face,
-/// drawn by Lightroom, digiKam, Picasa or similar tools. Read-only for now — the app does not write
-/// regions yet (see `docs/xmp-interop.md`).
+/// drawn by Lightroom, digiKam, Picasa or similar tools. Read from sidecars and embedded XMP, and written
+/// through [`regions_element`] (see `docs/xmp-interop.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     /// Normalized to the image's full, oriented frame (`Metadata::width`/`height`), y-down, 0..1 on

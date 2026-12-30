@@ -5,7 +5,7 @@
 //!   LC_PREVIEW_RAW="/run/user/1000/gvfs/smb-share:.../DSCF0001.RAF" \
 //!     cargo test --release -p lcc-engine --test it preview_read:: -- --nocapture
 //!
-//! Not every raw has a preview the header can point at: a Nikon NEF or NRW keeps its JPEG in the maker note, so
+//! Not every raw has a preview that can be read on its own: a Nikon NRW, for one, is always read whole, so
 //! `preview_window` answers `None` and the app reads the file whole. For such a file the test checks the whole-file
 //! route still finds a preview and records a skip naming the file, because the header-only property does not apply.
 use std::time::Instant;
@@ -38,7 +38,7 @@ fn check_preview_read(path: &str) -> Vec<u8> {
     let started = Instant::now();
     let window = lcc_engine::files::preview_window(path, usize::MAX)
         .unwrap_or_else(|e| panic!("{path}: the preview could not be read: {e}"))
-        .unwrap_or_else(|| panic!("{path}: the header points at no preview, so the whole file would be read (expected only for a format that keeps its preview in a maker note, such as a Nikon NEF)"));
+        .unwrap_or_else(|| panic!("{path}: the header points at no preview, so the whole file would be read (expected only for a format that is read whole, such as a Nikon NRW)"));
     check_window(path, window, started.elapsed())
 }
 
@@ -92,7 +92,7 @@ fn a_real_files_preview_reads_only_the_header_and_the_preview() {
             check_window(&path, window, started.elapsed());
         }
         Ok(None) => {
-            // The header points at no preview (a Nikon NEF or NRW keeps it in the maker note), so the app reads the whole
+            // No preview can be read on its own (a Nikon NRW, for one), so the app reads the whole
             // file. That route must still find a preview; the header-only property has nothing to measure here.
             let loader = lcc_engine::files::fs_preview_loader();
             assert!(

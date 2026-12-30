@@ -1497,6 +1497,57 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    // issue #2258: image files are read and written by the desktop app only
+    if app.session.host.has_files().is_ok() {
+        cards.card(ui, "Metadata in image files", |ui| {
+            const PREFS: &str = "library.embeddedMetadataPreferences";
+            let mut e = app.session.embedded;
+            hint(ui, t, crate::i18n::tr("Only JPEG originals take part. Other photos are reported as not supported."));
+            if app.session.host.writes_when_quitting().is_err() {
+                // (Android: the system ends the app, and no quit asks)
+                hint(
+                    ui,
+                    t,
+                    crate::i18n::tr(
+                        "Android can end {app} without asking: write pending metadata with “Write Pending Metadata Now” in the Metadata menu.",
+                    ),
+                );
+            } else if check(ui, "settings.embeddedOnClose", &mut e.write_on_close, "Write pending metadata into image files when quitting") {
+                let _ = app.run(PREFS, json!({"writeOnClose": e.write_on_close}));
+            }
+            hint(ui, t, crate::i18n::tr("Compared, read and written:"));
+            if check(ui, "settings.embeddedRating", &mut e.rating, "Rating") {
+                let _ = app.run(PREFS, json!({"rating": e.rating}));
+            }
+            if check(ui, "settings.embeddedLabel", &mut e.label, "Label") {
+                let _ = app.run(PREFS, json!({"label": e.label}));
+            }
+            if check(ui, "settings.embeddedPick", &mut e.pick, "Flag") {
+                let _ = app.run(PREFS, json!({"pick": e.pick}));
+            }
+            if check(ui, "settings.embeddedTitle", &mut e.title, "Title") {
+                let _ = app.run(PREFS, json!({"title": e.title}));
+            }
+            if check(ui, "settings.embeddedCaption", &mut e.caption, "Caption") {
+                let _ = app.run(PREFS, json!({"caption": e.caption}));
+            }
+            if check(ui, "settings.embeddedKeywords", &mut e.keywords, "Keywords") {
+                let _ = app.run(PREFS, json!({"keywords": e.keywords}));
+            }
+            if check(ui, "settings.embeddedPeople", &mut e.people, "People") {
+                let _ = app.run(PREFS, json!({"people": e.people}));
+            }
+            if check(ui, "settings.embeddedCreator", &mut e.creator, "Creator") {
+                let _ = app.run(PREFS, json!({"creator": e.creator}));
+            }
+            if check(ui, "settings.embeddedCopyright", &mut e.copyright, "Copyright") {
+                let _ = app.run(PREFS, json!({"copyright": e.copyright}));
+            }
+            if check(ui, "settings.embeddedGps", &mut e.gps, "GPS") {
+                let _ = app.run(PREFS, json!({"gps": e.gps}));
+            }
+        });
+    }
     if app.session.library.is_none() {
         cards.card(ui, "", |ui| hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits.")));
     }
@@ -2234,11 +2285,17 @@ let name = match &current {
 Some(d) => d.profile.description.clone(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
-ui.label(RichText::new(name).color(t.text));
-if screen {
-hint(ui, t, crate::i18n::tr("this screen's profile"));
-}
+let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
+register(ui.ctx(), "label:settingsDisplayProfile", r.rect);
 });
+// under the name, not beside it: a long name left the hint a sliver, a letter or two a line. A row
+// of its own with no label, so it starts where the name starts
+if screen {
+row(ui, t, "", |ui| {
+let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).response;
+register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
+});
+}
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
@@ -2833,6 +2890,8 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
+    // (closing the catalog is not refused while an import runs, and would stop it)
+    app.session.library_change_refusal().map_err(|e| e.to_string())?;
     // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
     // is not held back by it: the switch stops the backup and writes nothing of that catalog)
     if app.session.backup_running() && !app.session.is_torn() {
@@ -2919,11 +2978,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     app.session.close_library().map_err(|e| e.to_string())?;
     let new_catalog = crate::catalog_ui::is_new_catalog(&dir);
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
-    app.lightroom_last = None;
-    app.lightroom_result = None;
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
-        app.ui.dialog = None;
-    }
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
@@ -3068,6 +3123,8 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         "Renaming the catalog",
         lcc_engine::activity::Cancel::MustFinish("closes, renames and reopens the catalog, undoing it on failure"),
     );
+    // (photos kept in the catalog's folder move along with it)
+    app.session.settle_embedded_folders().map_err(|e| format!("{C}: {e}"))?;
     // save and release the catalog (its log file and lock); on failure it stays open as it was
     app.session.close_library().map_err(|e| format!("{C}: the catalog couldn't be saved, so it was not renamed: {e}"))?;
     app.session.library = None;
@@ -3090,8 +3147,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             Err(r) => format!("{why}; reopening the old catalog failed too: {r}"),
         });
     }
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;

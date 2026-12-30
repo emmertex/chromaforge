@@ -4,7 +4,7 @@
 //! order: `planes × height × row_bytes` where `row_bytes` depends on depth
 //! (depth 1 packs 8 pixels per byte, MSB first).
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use crate::error::{PsdError, Result};
 use crate::header::{Version, row_bytes};
@@ -318,6 +318,15 @@ fn inflate_checked(data: &[u8], expected: u64, keep: bool) -> Result<Vec<u8>> {
     }
 }
 
+/// Whether `data` is exactly a table of `rows` row lengths of `version`'s width followed by the
+/// rows it counts.
+pub(crate) fn rle_is_whole(data: &[u8], rows: usize, version: Version) -> bool {
+    let size: usize = if version.is_psb() { 4 } else { 2 };
+    let Some(table) = rows.checked_mul(size).and_then(|n| data.get(..n)) else { return false };
+    let sum = table.chunks_exact(size).try_fold(0u64, |sum, c| sum.checked_add(c.iter().fold(0, |v, &b| (v << 8) | u64::from(b))));
+    sum == data.len().checked_sub(table.len()).map(|n| n as u64)
+}
+
 fn read_count(r: &mut Reader<'_>, v: Version) -> Result<usize> {
     Ok(if v.is_psb() { r.u32()? as usize } else { r.u16()? as usize })
 }
@@ -352,8 +361,11 @@ fn encode_rle(decoded: &[u8], layout: &PlaneLayout) -> Result<Vec<u8>> {
     if rows == 0 {
         return Ok(Vec::new());
     }
-    // Rows are independent, so they pack in parallel chunks and concatenate in order.
-    let threads = if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |v| v.get()).clamp(1, 32) };
+    // Rows are independent, so they pack in parallel chunks and concatenate in order. A small
+    // plane is not worth a thread, and no thread gets fewer than one row.
+    const BYTES_PER_THREAD: usize = 64 << 10;
+    let cpus = if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |v| v.get()).clamp(1, 32) };
+    let threads = cpus.min(rows).min(decoded.len() / BYTES_PER_THREAD).max(1);
     let chunk_rows = rows.div_ceil(threads).max(1);
     struct Chunk {
         counts: Vec<u8>,
@@ -383,14 +395,19 @@ fn encode_rle(decoded: &[u8], layout: &PlaneLayout) -> Result<Vec<u8>> {
                 .map(|t| {
                     let first = t * chunk_rows;
                     let count = chunk_rows.min(rows.saturating_sub(first));
-                    scope.spawn(move || pack_chunk(first, count))
+                    // a refused thread is not an error: its chunk is packed here below
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, move || pack_chunk(first, count));
+                    (first, count, worker.ok())
                 })
                 .collect();
             // Join every worker first, then surface the first error like the sequential
             // path would instead of aborting the scope with a thread panic.
             let mut all = Vec::with_capacity(threads);
-            for h in handles {
-                all.push(h.join().map_err(|_| PsdError::LimitExceeded("an RLE worker panicked"))??);
+            for (first, count, worker) in handles {
+                all.push(match worker {
+                    Some(h) => h.join().map_err(|_| PsdError::LimitExceeded("an RLE worker panicked"))??,
+                    None => pack_chunk(first, count)?,
+                });
             }
             Ok(all)
         })?
@@ -419,32 +436,11 @@ pub fn zip_compress(data: &[u8]) -> Vec<u8> {
 /// Decompresses a zlib stream, requiring at least `expected` output bytes and
 /// returning exactly `expected`.
 ///
-/// The output is reserved fallibly and read in chunks, never past `expected`
-/// bytes, so a stream declaring a huge size reports an error on a machine
-/// without that much memory instead of aborting.
+/// The stream is read to its end, so its checksum is verified; up to 1 MiB past `expected` is
+/// tolerated. The output is reserved fallibly, so a stream declaring a huge size reports an error
+/// on a machine without that much memory instead of aborting.
 pub fn zip_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
-    const OOM: PsdError = PsdError::LimitExceeded("not enough memory for the decoded channel data");
-    const CHUNK: usize = 1 << 20;
-    let mut dec = flate2::read::ZlibDecoder::new(data).take(u64::try_from(expected).unwrap_or(u64::MAX));
-    let mut out = Vec::new();
-    // Deflate expands at most ~1032:1, so this is the most a valid stream can need.
-    out.try_reserve_exact(expected.min(data.len().saturating_mul(1032))).map_err(|_| OOM)?;
-    let mut buf = vec![0u8; CHUNK.min(expected).max(1)];
-    loop {
-        let n = match dec.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(PsdError::Decompress(e.to_string())),
-        };
-        let chunk = buf.get(..n).ok_or_else(|| PsdError::Decompress("zlib reader overran its buffer".into()))?;
-        out.try_reserve(n).map_err(|_| OOM)?;
-        out.extend_from_slice(chunk);
-    }
-    if out.len() < expected {
-        return Err(PsdError::Decompress(format!("zlib stream produced {} of {} bytes", out.len(), expected)));
-    }
-    Ok(out)
+    inflate_checked(data, expected as u64, true)
 }
 
 /// Applies horizontal delta prediction in place (encoder side).
@@ -587,14 +583,27 @@ mod tests {
     }
 
     #[test]
+    fn zip_decompress_verifies_the_checksum() {
+        let src = vec![3u8; 5000];
+        let mut z = zip_compress(&src);
+        assert_eq!(zip_decompress(&z, src.len()).unwrap(), src);
+        *z.last_mut().unwrap() ^= 0xff;
+        for expected in [src.len(), 1000, 0] {
+            assert!(zip_decompress(&z, expected).is_err(), "expected {expected}");
+        }
+    }
+
+    #[test]
     fn zip_decompress_exact_and_truncated() {
         let src: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let z = zip_compress(&src);
         assert_eq!(zip_decompress(&z, src.len()).unwrap(), src);
-        // Asking for fewer bytes returns exactly that many.
-        assert_eq!(zip_decompress(&z, 1000).unwrap(), &src[..1000]);
+        // Asking for a little less returns exactly that many; far less than the stream holds is
+        // refused rather than inflated to its end.
+        assert_eq!(zip_decompress(&z, src.len() - 1000).unwrap(), &src[..src.len() - 1000]);
+        assert!(zip_decompress(&z, 1000).is_err());
         assert!(zip_decompress(&z, src.len() + 1).is_err());
-        assert!(zip_decompress(&z, 0).unwrap().is_empty());
+        assert!(zip_decompress(&zip_compress(&src[..1000]), 0).unwrap().is_empty());
     }
 
     #[test]

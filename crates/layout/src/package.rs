@@ -90,12 +90,17 @@ mod tests {
     #[test]
     fn package_fits_on_one_page_without_overlap() {
         let items = [Size::inches(5.0, 7.0), Size::inches(2.5, 3.5), Size::inches(2.5, 3.5), Size::inches(2.5, 3.5), Size::inches(2.5, 3.5)];
-        // with no gap a 5×7 and four wallets exactly fill a letter page inside half-inch margins
+        // with no gap a 5×7 and four wallets fill the height of a letter page inside quarter-inch margins
         let pages = auto_layout(&letter(), &items, 0.0).unwrap();
         assert_eq!(pages.len(), 1);
+        let mut placed: Vec<usize> = pages[0].iter().map(|r| r.0).collect();
+        placed.sort_unstable();
+        assert_eq!(placed, [0, 1, 2, 3, 4], "every item once");
         let rects: Vec<Rect> = pages[0].iter().map(|r| r.1).collect();
+        let content = letter().content();
         for (a, ra) in rects.iter().enumerate() {
-            assert!(letter().content().x <= ra.x && ra.right() <= letter().content().right() + 1e-3);
+            assert!(content.x <= ra.x && ra.right() <= content.right() + 1e-3);
+            assert!(content.y <= ra.y && ra.bottom() <= content.bottom() + 1e-3);
             for rb in rects.iter().skip(a + 1) {
                 assert!(!ra.intersects(rb), "{ra:?} {rb:?}");
             }
@@ -116,5 +121,87 @@ mod tests {
         assert_eq!(auto_layout(&letter(), &[Size::inches(20.0, 20.0)], 0.0), Err(LayoutError::DoesNotFit(0)));
         assert!(auto_layout(&letter(), &[Size::new(f32::NAN, 1.0)], 0.0).is_err());
         assert!(auto_layout(&letter(), &[Size::new(10.0, 10.0)], -1.0).is_err());
+    }
+
+    fn square_page() -> Page {
+        Page::new(Size::new(100.0, 100.0))
+    }
+
+    /// The thousandth of a point of slack, for an item against the area, at the end of a shelf and at the foot of a page.
+    #[test]
+    fn a_thousandth_of_a_point_over_still_fits() {
+        let page = square_page();
+        for (side, ok) in [(100.0, true), (100.0005, true), (100.01, false)] {
+            assert_eq!(auto_layout(&page, &[Size::new(side, 10.0)], 0.0).is_ok_and(|p| p[0][0].1.w == side), ok, "width {side}");
+            assert_eq!(auto_layout(&page, &[Size::new(10.0, side)], 0.0).is_ok_and(|p| p[0][0].1.h == side), ok, "height {side}");
+        }
+        // two side by side: on one shelf up to the slack, the second on the next beyond it
+        for (second, shelf_y) in [(50.0, 0.0), (50.0005, 0.0), (50.01, 10.0)] {
+            let p = auto_layout(&page, &[Size::new(50.0, 10.0), Size::new(second, 10.0)], 0.0).unwrap();
+            assert_eq!(p[0][1].1.y, shelf_y, "second {second}");
+        }
+        // ending exactly on the slack is still on the shelf (with a gap, a wrap would move it down)
+        let edge = 100.0f32 + 1e-3;
+        assert_eq!(auto_layout(&page, &[Size::new(edge, 10.0)], 5.0).map(|p| p[0][0].1.y), Ok(0.0));
+        // two one under the other: one page up to the slack, two beyond it
+        for (second, pages) in [(50.0, 1), (50.0005, 1), (50.01, 2)] {
+            let p = auto_layout(&page, &[Size::new(100.0, 50.0), Size::new(100.0, second)], 0.0).unwrap();
+            assert_eq!(p.len(), pages, "second {second}");
+        }
+        // four 52.5 mm cells across 210 mm: sizes that are not exact in binary still make one row
+        let a4 = Page::new(Size::mm(210.0, 297.0));
+        let p = auto_layout(&a4, &[Size::mm(52.5, 74.25); 16], 0.0).unwrap();
+        assert_eq!(p.len(), 1, "4 × 4 on A4");
+        assert_eq!(p[0].iter().filter(|r| r.1.y == 0.0).count(), 4);
+    }
+
+    #[test]
+    fn a_shelf_is_the_tallest_items_height_and_a_gap_below_the_last() {
+        let items = [Size::new(60.0, 20.0), Size::new(60.0, 30.0), Size::new(30.0, 10.0)];
+        let p = auto_layout(&square_page(), &items, 5.0).unwrap();
+        // tallest first, each tagged with its place in the input
+        assert_eq!(p[0], [(1, Rect::new(0.0, 0.0, 60.0, 30.0)), (0, Rect::new(0.0, 35.0, 60.0, 20.0)), (2, Rect::new(65.0, 35.0, 30.0, 10.0))]);
+        // equal heights keep the input's order
+        let p = auto_layout(&square_page(), &[Size::new(10.0, 10.0), Size::new(20.0, 10.0), Size::new(30.0, 10.0)], 0.0).unwrap();
+        assert_eq!(p[0].iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_item_is_turned_only_when_it_does_not_fit_as_given() {
+        let page = Page::new(Size::new(100.0, 200.0));
+        let size = |s: Size| auto_layout(&page, &[s], 0.0).map(|p| (p[0][0].1.w, p[0][0].1.h));
+        assert_eq!(size(Size::new(90.0, 80.0)), Ok((90.0, 80.0)), "fits either way: as given");
+        assert_eq!(size(Size::new(100.0, 200.0)), Ok((100.0, 200.0)), "exactly the area");
+        assert_eq!(size(Size::new(150.0, 80.0)), Ok((80.0, 150.0)));
+        let items = [Size::new(10.0, 10.0), Size::new(101.0, 201.0)];
+        assert_eq!(auto_layout(&page, &items, 0.0), Err(LayoutError::DoesNotFit(1)), "the item that doesn't");
+    }
+
+    #[test]
+    fn sizes_gaps_and_counts_are_limited() {
+        let page = square_page();
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(auto_layout(&page, &[Size::new(bad, 10.0)], 0.0).is_err(), "width {bad}");
+            assert!(auto_layout(&page, &[Size::new(10.0, bad)], 0.0).is_err(), "height {bad}");
+        }
+        for bad in [-0.001, f32::NAN, f32::INFINITY] {
+            assert!(auto_layout(&page, &[Size::new(10.0, 10.0)], bad).is_err(), "gap {bad}");
+        }
+        let one = Size::new(100.0, 100.0);
+        assert_eq!(auto_layout(&page, &vec![one; crate::MAX_CELLS], 0.0).map(|p| p.len()), Ok(crate::MAX_CELLS));
+        assert!(auto_layout(&page, &vec![one; crate::MAX_CELLS + 1], 0.0).is_err());
+    }
+
+    #[test]
+    fn package_pages_are_cropping_photo_cells_and_no_items_is_one_blank_page() {
+        let pages = package_pages(&square_page(), &[Size::new(100.0, 60.0), Size::new(100.0, 60.0)], 0.0).unwrap();
+        assert_eq!(pages.len(), 2);
+        for p in &pages {
+            assert_eq!(p.cells.len(), 1);
+            assert_eq!(p.cells[0].rect, Rect::new(0.0, 0.0, 100.0, 60.0));
+            let cell = p.cells[0].as_photo().unwrap();
+            assert_eq!((cell.fit, cell.zoom, cell.photo.as_deref()), (crate::Fit::Fill, 1.0, None));
+        }
+        assert_eq!(package_pages(&square_page(), &[], 0.0).unwrap(), vec![PageLayout::default()]);
     }
 }

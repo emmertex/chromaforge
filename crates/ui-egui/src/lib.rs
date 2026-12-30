@@ -73,6 +73,8 @@ mod drop_overlay;
 pub mod duplicates_ui;
 mod edit_in;
 pub mod email_photo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod embedded_ui;
 mod enhance_pump;
 pub mod enhance_ui;
 mod export_detail;
@@ -96,7 +98,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;
@@ -105,10 +106,13 @@ pub mod import_tab;
 pub mod keyboard;
 pub mod legacy;
 pub mod libtools;
+mod lightroom_ask;
 pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
+#[cfg(not(target_arch = "wasm32"))]
+mod lightroom_streamed;
 pub mod links;
 pub mod look;
 pub mod loupe_timing;
@@ -339,6 +343,8 @@ mod tests_edit_panels;
 #[cfg(test)]
 mod tests_edit_sections;
 #[cfg(test)]
+mod tests_embedded_ui;
+#[cfg(test)]
 mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
@@ -386,6 +392,10 @@ mod tests_follow_window;
 mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
+#[cfg(test)]
+mod tests_genfill_retired;
+#[cfg(test)]
+mod tests_genfill_send;
 #[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
@@ -472,6 +482,8 @@ mod tests_libtools;
 mod tests_lightroom_destination;
 #[cfg(test)]
 mod tests_lightroom_publish;
+#[cfg(test)]
+mod tests_lightroom_streamed;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
@@ -601,6 +613,8 @@ mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
 #[cfg(test)]
+mod tests_quit_metadata;
+#[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_rating;
@@ -629,6 +643,8 @@ mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
+mod tests_second_menu;
+#[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
 mod tests_section_keys;
@@ -636,6 +652,8 @@ mod tests_section_keys;
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
+#[cfg(test)]
+mod tests_settings_display;
 #[cfg(test)]
 mod tests_settings_look;
 #[cfg(test)]
@@ -670,6 +688,8 @@ mod tests_space_hold;
 mod tests_speed_edit;
 #[cfg(test)]
 mod tests_stand_in_crop;
+#[cfg(test)]
+mod tests_startup_graphics;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
@@ -879,11 +899,6 @@ pub trait HdrOutput {
     /// whether a zoomed view may keep its recent HDR windows ([`render::hdr_cache_fit`]).
     fn gpu_memory(&mut self) -> Option<u64> {
         None
-    }
-    /// Whether the window surface is extended linear sRGB (macOS EDR / Windows scRGB): when
-    /// true, the renderer should skip monitor profile conversion (P2-3).
-    fn extended(&self) -> bool {
-        false
     }
     /// The headroom [`Self::upload_texels`] takes texels for, when it takes them: an HDR view
     /// rendered on the GPU then has its texels made there and comes back without float samples.
@@ -1238,6 +1253,9 @@ pub enum QuitPrompt {
     Switch { text: String, then: PendingSwitch },
     /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
     BackupIncomplete(String),
+    /// Metadata changes wait to be written into their image files (issue #2258): Write and Quit, Quit Without Writing, or
+    /// Cancel. It stays up while they are written, and when some could not be.
+    Metadata(String),
 }
 
 impl QuitPrompt {
@@ -1249,7 +1267,7 @@ impl QuitPrompt {
             | QuitPrompt::Backup(text)
             | QuitPrompt::BackupFailed(text)
             | QuitPrompt::Switch { text, .. } => text,
-            QuitPrompt::BackupIncomplete(text) => text,
+            QuitPrompt::BackupIncomplete(text) | QuitPrompt::Metadata(text) => text,
         }
     }
 }
@@ -1361,6 +1379,8 @@ pub struct LccApp {
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
     /// what only the user may do (allow a plug-in's permission) ignores a click in it.
     pub(crate) synthetic_frame: bool,
+    /// Where a send to a paid service stands: the person's press, and when something else last acted.
+    pub(crate) send_ui: panels::genfill_send::SendUi,
     /// Input the test harness gives as the user's ([`headless::Headless::click_as_user`]): one
     /// event per frame, never marked synthetic. Nothing outside the harness fills it.
     pub(crate) user_events: Vec<egui::Event>,
@@ -1578,6 +1598,10 @@ pub struct LccApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Why it did not come to its end, typed, for a command that waits for it.
+    pub(crate) lightroom_error: Option<CommandError>,
+    /// The library (its generation) whose unfinished import was asked about when it opened, or found to be none.
+    pub(crate) unfinished_offered: Option<u64>,
     /// Catalog dialogs and the Open Recent list (`catalog_ui`).
     pub catalog_ui: catalog_ui::CatalogUi,
     /// Getting Started, the guide after a first start (`onboarding`).
@@ -1978,6 +2002,7 @@ impl LccApp {
             plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
+            send_ui: Default::default(),
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
@@ -2073,6 +2098,8 @@ impl LccApp {
             handoff: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_error: None,
+            unfinished_offered: None,
             catalog_ui: Default::default(),
             onboarding: Default::default(),
             lightroom_result: None,
@@ -2217,6 +2244,13 @@ impl LccApp {
             object.entry("show").or_insert(Value::Bool(true));
             params = Value::Object(object);
         }
+        // the metadata inside image files: the window that says what would be done, or was (a call that names
+        // `background` pumps the job itself)
+        if !cfg!(target_arch = "wasm32") && menubar::is_image_file_job(id) && params.get("background").is_none() {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
         params
     }
 
@@ -2226,9 +2260,19 @@ impl LccApp {
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
 
-    /// What a yes to a large job's question runs again (kept only where it would).
+    /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
     fn asked_again(id: &str, params: &Value) -> Option<Value> {
-        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+        let asks = |id| {
+            matches!(
+                id,
+                "export.contactSheet"
+                    | "print.render"
+                    | lcc_engine::lightroom_import::IMPORT
+                    | lcc_engine::lightroom_import::START_OVER
+                    | lcc_engine::lightroom_import::FORGET
+            )
+        };
+        (menubar::is_print_job(id) || asks(id)).then(|| params.clone())
     }
 
     /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
@@ -2279,13 +2323,22 @@ impl LccApp {
     /// button drops it. Every other error is its message.
     fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
         if e.kind == ErrorKind::NeedsConfirmation
-            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
             && let Some(mut params) = again.clone()
         {
-            self.pin_photos(id, &mut params);
-            self.pending_job = Some((id.to_string(), params));
-            self.ui.dialog = Some(state::Dialog::PrintReview { review });
-            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+            use lcc_engine::import_question::Question;
+            match e.data.as_ref().and_then(Question::from_wire) {
+                Some(Question::Print(review)) => {
+                    self.pin_photos(id, &mut params);
+                    self.pending_job = Some((id.to_string(), params));
+                    self.ui.dialog = Some(state::Dialog::PrintReview { review });
+                    return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+                }
+                Some(Question::Import(question)) => {
+                    self.ui.dialog = Some(lightroom_ask::dialog(*question, false, id, params));
+                    return Ok(serde_json::json!({"asked": true, "dialog": "lightroomQuestion"}));
+                }
+                None => {}
+            }
         }
         if e.kind == ErrorKind::ResourceLimit
             && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
@@ -2357,6 +2410,15 @@ impl LccApp {
                 slideshow_ui::job_command(self, id, &params)
             }
             "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            // (what it asks keeps its figures, as theirs do)
+            "library.inspectLightroom"
+            | lcc_engine::lightroom_import::IMPORT
+            | lcc_engine::lightroom_import::START_OVER
+            | lcc_engine::lightroom_import::FORGET => {
+                // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
+                let ctx = self.tasks.repaint.clone().unwrap_or_default();
+                Some(lightroom_import::command(self, id, &params, &ctx))
+            }
             "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
             _ => print_ui::job_command(self, id, &params),
         };
@@ -3375,17 +3437,25 @@ impl LccApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise, the device warm-up). Metadata still being written into an image file
+    /// is given up at once, and gets the same time to take the new file away it was writing beside the
+    /// original. `false`: the deadline passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
+        self.session.embedded_stop();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = web_time::Instant::now();
+        let (t0, limit) = (web_time::Instant::now(), timeout);
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lcc_engine::gpu::wait_idle(timeout);
-        stopped && idle
+        #[cfg(not(target_arch = "wasm32"))]
+        let timeout = limit.saturating_sub(t0.elapsed());
+        let files = self.session.embedded_files_done(timeout);
+        if !files {
+            log::warn!("quit: an image file was still being written, and a temporary file may be left beside it");
+        }
+        stopped && idle && files
     }
 
     /// Whether the GPU of the HDR output has room for zoomed views' recent HDR windows on this
@@ -3613,11 +3683,17 @@ impl LccApp {
         self.lap(&mut lap, "logic.syncFolders");
         import::tick(self, ctx);
         lightroom_import::tick(self, ctx);
+        lightroom_ask::offer_unfinished(self);
         self.lap(&mut lap, "logic.import");
         recheck::tick(self);
         read_originals::tick(self);
         self.lap(&mut lap, "logic.readOriginals");
         tasks::poll(self, ctx);
+        // a paid fill asks before each request: answered here, so a hidden window doesn't hold it up
+        self.session.genfill_answer_waiting();
+        if self.session.genfill.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.lap(&mut lap, "logic.tasks");
         #[cfg(not(target_arch = "wasm32"))]
         panels::update::poll(self, ctx);
@@ -3764,6 +3840,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
             self.ui.sidecars_waiting = waiting;
+            if ready {
+                embedded_ui::poll(self, ctx);
+            }
         }
         self.lap(&mut lap, "logic.sidecars");
         // Settings → Import: open the import review when a camera or card is connected
@@ -3930,6 +4009,8 @@ impl LccApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        // (each time: opening another library can bring another session)
+        self.session.draws_a_window = true;
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4264,6 +4345,9 @@ impl LccApp {
             raw.hovered_files = self.drop_hover.iter().map(|p| egui::HoveredFile { path: file(p), ..Default::default() }).collect();
         }
         self.synthetic_frame = !self.synthetic.is_empty();
+        if self.synthetic_frame {
+            panels::genfill_send::outside(self);
+        }
         if self.synthetic.is_empty() {
             if !self.user_events.is_empty() {
                 let e = self.user_events.remove(0);
@@ -4377,7 +4461,8 @@ impl LccApp {
             "slow_frame",
             &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
         );
-        let ran = std::mem::take(&mut self.frame_log);
+        // (the frame's log stays as it is for whoever reads it after the frame)
+        let ran = self.frame_log.clone();
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
             self.perf.update_ms,
@@ -4543,6 +4628,7 @@ impl LccApp {
         self.lap(&mut lap, "prep.tick");
         if !held {
             crate::panels::genfill::frame(self, &ctx);
+            crate::panels::genfill_send::frame(self, &ctx);
         }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {

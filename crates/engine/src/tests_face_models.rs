@@ -633,3 +633,35 @@ fn recognition_cannot_be_turned_on_without_a_chosen_model() {
     assert!(s.execute("faces.enable", &json!({"enabled": true})).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The desktop app asks on the thread that draws the window, where a driver that never answers hides it; a one-shot
+/// CLI or MCP call has to wait for the list, or it never sees the cards.
+#[test]
+fn only_a_session_that_draws_no_window_waits_for_the_graphics_cards() {
+    let asks = lcc_gpu::steps::driver_asks_on_this_thread;
+    let mut s = crate::Session::with_demo();
+    s.draws_a_window = true;
+    let before = asks();
+    s.execute("faces.gpu", &serde_json::json!({})).unwrap();
+    assert_eq!(asks(), before, "a window's session waited for a driver");
+    s.draws_a_window = false;
+    s.execute("faces.gpu", &serde_json::json!({})).unwrap();
+    assert!(asks() > before, "a CLI call got no chance to list the cards");
+}
+
+#[test]
+fn a_window_asks_where_recognition_runs_without_waiting_for_the_driver() {
+    let d = temp("window-recognition");
+    std::fs::create_dir_all(d.join("models")).unwrap();
+    std::fs::write(d.join("models").join("settings.json"), br#"{"embedder":"sface-2021dec"}"#).unwrap();
+    let mut s = session(&d);
+    s.draws_a_window = true;
+    while lcc_gpu::adapters_or_list_later().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::cmd::face_detect::set_gpu_state_for_test("recognition", Default::default());
+    let before = lcc_gpu::steps::driver_asks_on_this_thread();
+    let st = crate::cmd::face_detect::recognition_gpu_state(&s);
+    assert!(st.checking, "the check belongs on a thread of its own: {st:?}");
+    assert_eq!(lcc_gpu::steps::driver_asks_on_this_thread(), before, "the window's thread asked a driver");
+}

@@ -126,6 +126,60 @@ pub(crate) fn one_photo(originals: &Path, settings: &str) -> Vec<Table> {
     ]
 }
 
+/// A catalog of `n` photos (Photos/1.ARW …, of which the first is there), the first in a collection "Trip" that is in a set, as `root/<name>.lrcat`.
+pub(crate) fn catalog(root: &Path, name: &str, n: i64) -> PathBuf {
+    catalog_with(root, name, n, |_| {})
+}
+
+pub(crate) fn catalog_with(root: &Path, name: &str, n: i64, more: impl FnOnce(&mut Vec<Table>)) -> PathBuf {
+    let originals = root.join(format!("originals-{name}"));
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    std::fs::write(originals.join("Photos/1.ARW"), b"one").unwrap();
+    let mut tables = one_photo(&originals, "s = { Exposure2012 = 0.5 }");
+    tables[2].rows.clear();
+    tables[3].rows.clear();
+    for i in 1..=n {
+        let file = format!("{i}.ARW");
+        tables[2].rows.push(vec![
+            Field::Integer(i),
+            Field::Text(format!("file-{i}")),
+            Field::Text(i.to_string()),
+            text("ARW"),
+            Field::Integer(1),
+            Field::Text(file),
+        ]);
+        tables[3].rows.push(vec![
+            Field::Integer(i),
+            Field::Text(format!("{name}-image-{i}")),
+            text("RAW"),
+            Field::Integer(10),
+            Field::Integer(20),
+            Field::Null,
+            Field::Integer(0),
+            Field::Integer(3),
+            Field::Integer(i),
+            Field::Real(814_504_925.0),
+        ]);
+    }
+    tables.push(Table {
+        name: "AgLibraryCollection",
+        columns: "id_local INTEGER PRIMARY KEY, creationId, name, parent",
+        rows: vec![
+            vec![Field::Integer(1), text("com.adobe.ag.library.group"), text("Set"), Field::Null],
+            vec![Field::Integer(2), text("com.adobe.ag.library.collection"), text("Trip"), Field::Integer(1)],
+        ],
+    });
+    tables.push(Table {
+        name: "AgLibraryCollectionImage",
+        columns: "id_local INTEGER PRIMARY KEY, collection, image",
+        rows: vec![vec![Field::Integer(1), Field::Integer(2), Field::Integer(1)]],
+    });
+    more(&mut tables);
+    let path = root.join(format!("{name}.lrcat"));
+    write(&path, &tables);
+    path
+}
+
 /// The format header an import archive starts with (`lightroom_archive`'s), before its zlib-compressed JSON.
 pub(crate) const ARCHIVE_HEADER: &[u8] = b"LC-LRARCH\0\x01Z";
 

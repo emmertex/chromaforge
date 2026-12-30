@@ -25,7 +25,7 @@ impl HdrLayer {
         let ExportPreview { sdr, hdr, .. } = preview;
         let Some(hdr) = hdr else { return Ok((sdr, None)) };
         if o.gain_map() {
-            let (map, meta) = crate::export::gain_map_of(&sdr, &hdr, o, check)?;
+            let (map, meta) = crate::export::gain_map_of(&sdr, &hdr, o, o.format == crate::export::ExportFormat::Jpeg, check)?;
             return Ok((sdr, Some(HdrLayer::Gain { map, meta })));
         }
         check()?;

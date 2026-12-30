@@ -317,3 +317,25 @@ mod ai {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// A photo enhanced for one library is never imported into another that was opened meanwhile.
+#[test]
+fn an_enhance_job_of_another_library_is_dropped() {
+    let dir = temp_dir("other-library");
+    let src = dir.join("IMG_1.dng");
+    std::fs::write(&src, bayer_dng(64, 48)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("a"), false).unwrap();
+    let id = import(&mut s, &src);
+    assert_eq!(s.execute("enhance.rawDetails", &json!({"ids": [id]})).unwrap()["queued"], 1);
+    s.open_library(dir.join("b"), false).unwrap();
+    // (long enough for the job to finish and be taken in, if it still were)
+    for _ in 0..100 {
+        let v = s.execute("enhance.pump", &json!({})).unwrap();
+        assert!(v["made"].as_array().is_none_or(Vec::is_empty), "{v}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(s.catalog.len(), 0);
+    assert!(!s.activity.list().iter().any(|t| t.kind == "enhance"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
