@@ -56,7 +56,7 @@ Phase 1 targets (500k: open <2 s, filter <100 ms, RSS <2 GB) met: 0.75 s open, <
 | `remote_identity`, `remote_identity_by_remote` | `(photo_id, service, account)` ↔ `(service, account, remote_id)` |
 | `folders`, `keywords`, `idx_camera`, `idx_captured_day` | value → photo ids |
 
-Format 4 fields: `Photo.sha1` (`Op::SetSha1`, `photos_with_sha1`), `Photo.xmp` (`XmpStamp`, `Op::SetXmpStamp`, `Photo::xmp_status`), `Op::SetRemote` / `link_remote_op`, `Op::SetPreview`. Format 34 adds to the stamp `rule` (which fingerprint rule made it) and `stated` (which properties the sidecar stated, so one removed elsewhere is cleared), and to its file identity the nanoseconds.
+Format 4 fields: `Photo.sha1` (`Op::SetSha1`, `photos_with_sha1`), `Photo.xmp` (`XmpStamp`, `Op::SetXmpStamp`, `Photo::xmp_status`), `Op::SetRemote` / `link_remote_op`, `Op::SetPreview`. Format 35 adds to the stamp `rule` (which fingerprint rule made it) and `stated` (which properties the sidecar stated, so one removed elsewhere is cleared), and to its file identity the nanoseconds.
 
 ## Folder layout, backups, integrity
 

@@ -28,6 +28,27 @@ Namespace prefix `lc:` resolves to `xmp_namespace_uri` / `xmp_namespace_prefix` 
 
 Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`, `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:CaptionWriter`/`Category`/`SupplementalCategories`, `Iptc4xmpCore:SubjectCode`, `photoshop:City`/`State`/`Country`/`AuthorsPosition`, `Iptc4xmpCore:CountryCode`, `Iptc4xmpCore:CreatorContactInfo`, and the namespaces `lcvid:*` (clip trim and poster), `lcpx:*` (pixel-filter stack) and `lcpf:*` (plug-in custom fields). `OWNED` in `crates/engine/src/sidecar.rs` is the list the save uses; no test compares it with this page, so where they differ the code is right.
 
+## Embedded JPEG XMP
+
+`photo.writeMetadataToImageFiles` and `photo.syncMetadataWithImageFiles` ([control-protocol.md](control-protocol.md)) write into the XMP packet of JPEG originals, by a list of their own (`OWNED` in `crates/engine/src/embedded_sync.rs`), much shorter than the sidecar's. A category owns exact properties, never a namespace; writing it removes them and states what the catalog has. Everything else in the packet stays byte for byte, and `lc:settings` never goes in.
+
+| Category | Properties |
+|---|---|
+| `rating` | `xmp:Rating` (0 to 5, never `-1`) |
+| `label` | `xmp:Label` (the catalog's name for the colour) |
+| `pick` | `lc:flag` (`pick`, `reject`, or absent), `lc:rating` (removed) |
+| `title` | `dc:title` (all languages) |
+| `caption` | `dc:description` (all languages) |
+| `keywords` | `dc:subject`, `lr:hierarchicalSubject` |
+| `people` | `mwg-rs:Regions` |
+| `creator` | `dc:creator` |
+| `copyright` | `dc:rights`, `xmpRights:Marked` |
+| `gps` | `exif:GPSLatitude`, `exif:GPSLongitude` (and `exif:GPSAltitude`, `exif:GPSAltitudeRef` when the position is cleared) |
+
+- Another app's reject (`xmp:Rating` -1) is taken back only when the flag and the stars are written together.
+- Exif and IPTC are not written. XMP wins over them on read, so a changed value is read back; a cleared one that they still state is not, and is reported as held.
+- A file without a packet gets one after its JFIF and Exif segments.
+
 ## Merge, precedence & JPEG rereading
 
 - **Sidecar wins** over catalog except **capture time** of a non-raw image, where valid embedded EXIF/IPTC wins; a raw's sidecar time wins over its Exif (Lightroom's Edit Capture Time writes the corrected time there) (EXIF timestamps with >3 clock components skipped, falling back to DateTimeDigitized, IFD0 DateTime, or embedded XMP). Fallback order when absent: sidecar `exif:DateTimeOriginal` → `photoshop:DateCreated` → `xmp:CreateDate` (ISO 8601; year `1983` or month `1983-04` preserved without day padding).

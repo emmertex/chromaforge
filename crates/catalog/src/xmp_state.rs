@@ -16,7 +16,7 @@ pub struct XmpStamp {
     #[serde(default, skip_serializing_if = "is_false")]
     pub disagrees: bool,
     /// The rule `fingerprint` was made by ([`Photo::xmp_fingerprint_by`]); a stamp is compared by its own rule. 0 in a
-    /// stamp from before format 34.
+    /// stamp from before format 35.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rule: u8,
     /// Which properties the sidecar stated when the library was last in step with it, one bit each (the engine's table
@@ -63,7 +63,7 @@ pub const FINGERPRINT_RULE: u8 = 1;
 pub struct SidecarStat {
     pub mtime: i64,
     pub size: u64,
-    /// 0 where the file system keeps none, and in a stamp from before format 34.
+    /// 0 where the file system keeps none, and in a stamp from before format 35.
     #[serde(default, skip_serializing_if = "is_zero_bits")]
     pub nanos: u32,
 }
@@ -220,7 +220,7 @@ impl Photo {
         self.xmp_fingerprint_by(FINGERPRINT_RULE)
     }
 
-    /// The fingerprint by rule `rule`; 0 when it can't be made. Rule 0 (stamps from before format 34) is FNV-1a over
+    /// The fingerprint by rule `rule`; 0 when it can't be made. Rule 0 (stamps from before format 35) is FNV-1a over
     /// the JSON of (rating, flag, label, meta, develop) as serde writes it. Rule 1 covers the stated capture time and a
     /// clip's trim and poster too, and leaves out members that say nothing ([`copy_canonical`]).
     pub fn xmp_fingerprint_by(&self, rule: u8) -> u64 {

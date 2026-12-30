@@ -13,7 +13,7 @@
     { "name": "Catalog Opened Again", "file": "src/torn_notice.rs", "function": "show", "kind": "modal", "id": ["torn-notice"], "survey": "the reopen notice", "content": "question", "width": 456, "scrolls": false },
     { "name": "Add Your Camera Roll?", "file": "src/camera_roll.rs", "function": "prompt", "kind": "modal", "id": ["camera-roll-prompt"], "survey": "the camera-roll question", "content": "question", "width": 436, "scrolls": false },
     {
-      "name": "Catalog dialogs (New Catalog, Catalog Settings, Export as Catalog, Import from Another Catalog, the XMP conflict, Refine Photos, Restore from Backup, Welcome)", "file": "src/catalog_ui.rs", "function": "show", "kind": "modal", "id": ["catalog-dialog"], "survey": "New Catalog (a catalog dialog)",
+      "name": "Catalog dialogs (New Catalog, Catalog Settings, Export as Catalog, Import from Another Catalog, the XMP conflict, Refine Photos, Restore from Backup, Metadata in Image Files, Welcome)", "file": "src/catalog_ui.rs", "function": "show", "kind": "modal", "id": ["catalog-dialog"], "survey": "New Catalog (a catalog dialog)",
       "notModalWhen": "Welcome: no library is open behind it, and the menu bar is its way to Settings, About and Check for Updates (issue #929)",
       "shows": [
         { "name": "Welcome", "variant": "Welcome", "content": "form", "width": 440 },
@@ -23,7 +23,8 @@
         { "name": "Import from Another Catalog", "variant": "ImportCatalog", "content": "form", "width": 440 },
         { "name": "the XMP conflict", "variant": "XmpConflict", "content": "question", "width": 440 },
         { "name": "Refine Photos", "variant": "Refine", "content": "question", "width": 440 },
-        { "name": "Restore Catalog from Backup", "variant": "RestoreCatalog", "content": "content", "width": 440 }
+        { "name": "Restore Catalog from Backup", "variant": "RestoreCatalog", "content": "content", "width": 440 },
+        { "name": "Metadata in Image Files", "variant": "EmbeddedSync", "content": "form", "width": 440 }
       ]
     },
     { "name": "Review Comments", "file": "src/comments_ui.rs", "function": "show", "kind": "modal", "id": ["review-comments"], "content": "content", "width": 560 },

@@ -145,6 +145,7 @@ a window whose size is kept *across restarts* keeps its place as long.
 | `catalog_ui.rs`: the XMP conflict | question | no | 440 | – | – | the middle | while open | yes |
 | `catalog_ui.rs`: Refine Photos | question | no | 440 | – | – | the middle | while open | yes |
 | `catalog_ui.rs`: Restore Catalog from Backup | content | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
+| `catalog_ui.rs`: Metadata in Image Files | form | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
 | Review Comments | content | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
 | Find Duplicates | content | both | 820 | 280 × 160 | until quit | the middle | until quit | yes |
 | Edit In Presets | form | both | 420 | 280 × 160 | until quit | the middle | until quit | yes |

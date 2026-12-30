@@ -451,14 +451,13 @@ impl FolderChanges {
     pub fn importable_duplicates(&self, library: &Catalog) -> Vec<&ImportCandidate> {
         let hash_of = |c: &ImportCandidate| self.probes.get(&c.path).and_then(|p| p.content_hash.as_deref());
         let wanted: std::collections::HashSet<&str> = self.duplicates.iter().filter_map(hash_of).collect();
-        let mut trashed = std::collections::HashSet::new();
+        let mut trashed: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !wanted.is_empty() {
             for p in library.photos().filter(|p| p.deleted) {
-                if let Some(h) = p.content_hash.as_deref().map(base_hash)
-                    && wanted.contains(h)
-                {
-                    trashed.insert(h.to_string());
-                }
+                // (what the photo's file was before the app wrote metadata into it counts too, as in an import)
+                let earlier = p.earlier_content_hash();
+                let held = p.content_hash.as_deref().into_iter().chain(earlier.as_deref()).map(base_hash);
+                trashed.extend(held.filter(|h| wanted.contains(*h)).map(str::to_string));
             }
         }
         self.duplicates

@@ -50,6 +50,9 @@ pub struct PhotoFacts {
     pub file_size: u64,
     #[serde(default)]
     pub content_hash: Option<String>,
+    /// What the file was before the app wrote metadata into it ([`Photo::rewritten`]).
+    #[serde(default)]
+    pub rewritten: Option<crate::Rewritten>,
     #[serde(default)]
     pub meta: FactsMeta,
     /// Browsed, not in the library; and its capture time, else its file's date: what tells a browsed photo without a

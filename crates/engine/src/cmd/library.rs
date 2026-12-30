@@ -1300,7 +1300,7 @@ fn show_one(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// [`show_source`], noted for Go Back.
-fn choose_source(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn choose_source(s: &mut Session, p: &Value) -> Result<Value> {
     let before = crate::view::SourceHistory::params_of(s);
     let r = show_source(s, p)?;
     let after = crate::view::SourceHistory::params_of(s);

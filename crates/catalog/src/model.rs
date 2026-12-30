@@ -540,6 +540,14 @@ pub struct Photo {
     /// Catalog format 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<crate::xmp_state::XmpStamp>,
+    /// The embedded-metadata sync baseline (see [`crate::embedded_state`]). Catalog format 34.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<crate::embedded_state::EmbeddedStamp>,
+    /// The file is the photo's original with metadata the app wrote into it (issue #2258): what it was before, and what
+    /// it became. It says something only while [`Photo::content_hash`] is what it became
+    /// ([`Photo::first_content_hash`]), so nothing has to clear it. Catalog format 34.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten: Option<Box<Rewritten>>,
     /// Plug-in custom metadata fields, `"<plug-in id>/<field key>"` → value: an in-memory index of
     /// what the plug-ins' own data (the source) holds for the photo, so rules can search them and
     /// sidecars carry them. Never saved with the catalog (the format doesn't change); the engine
@@ -550,6 +558,26 @@ pub struct Photo {
     /// before the video module). Catalog format 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoMeta>,
+}
+
+/// Two files that hold the same picture: `to` is `from` with other metadata, written by the app ([`Photo::rewritten`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rewritten {
+    /// The content hash of the file before the app first wrote into it.
+    pub from: String,
+    /// The content hash of the file as the app last wrote it.
+    pub to: String,
+}
+
+/// The content hash that names a photo's picture (its `:dup<id>` mark included): that of the file as it was before the
+/// app wrote metadata into it, when `content_hash` is of a file it wrote (`rewritten`), else `content_hash` itself.
+pub fn first_content_hash<'a>(content_hash: Option<&'a str>, rewritten: Option<&Rewritten>) -> Option<std::borrow::Cow<'a, str>> {
+    let hash = content_hash?;
+    let (base, mark) = hash.split_at(hash.find(':').unwrap_or(hash.len()));
+    Some(match rewritten.filter(|r| r.to == base && !r.from.is_empty()) {
+        Some(r) => format!("{}{mark}", r.from).into(),
+        None => hash.into(),
+    })
 }
 
 /// A video clip: what its file holds (from a probe) plus the user's trim and poster frame.
@@ -1407,8 +1435,22 @@ impl Photo {
             local_baseline: None,
             sha1: None,
             xmp: None,
+            embedded: None,
+            rewritten: None,
             plugin_fields: Default::default(),
             video: None,
+        }
+    }
+    /// What names the photo's picture, whatever metadata the app wrote into its file: see [`first_content_hash`].
+    pub fn first_content_hash(&self) -> Option<std::borrow::Cow<'_, str>> {
+        first_content_hash(self.content_hash.as_deref(), self.rewritten.as_deref())
+    }
+    /// The content hash the photo's file had before the app wrote metadata into it (with the `:dup<id>` mark of
+    /// [`Photo::content_hash`]); `None` for every other file. A copy of that file is a copy of this photo.
+    pub fn earlier_content_hash(&self) -> Option<String> {
+        match self.first_content_hash() {
+            Some(std::borrow::Cow::Owned(hash)) => Some(hash),
+            _ => None,
         }
     }
     /// [`Photo::captured`], unless it is still the file-date guess import made

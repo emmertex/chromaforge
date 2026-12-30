@@ -114,6 +114,8 @@ impl Photo {
             embedded_lens: _,
             sha1: _,
             xmp: _,
+            embedded: _,
+            rewritten: _,
             preview_only: _,
             preview_checked: _,
             local_baseline: _,
@@ -436,6 +438,8 @@ impl Op {
             | Op::SetSha1 { id, .. }
             | Op::SetKind { id, .. }
             | Op::SetXmpStamp { id, .. }
+            | Op::SetEmbeddedStamp { id, .. }
+            | Op::SetRewritten { id, .. }
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
