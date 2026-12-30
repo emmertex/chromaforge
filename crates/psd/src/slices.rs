@@ -10,7 +10,7 @@
 //! version reads. Unknown fields are not kept here; callers that need a byte-exact round trip
 //! keep the raw resource while the slices are unchanged.
 
-use crate::descriptor::{Descriptor, Id, UnicodeString, Value, VersionedDescriptor};
+use crate::descriptor::{Descriptor, Id, UnicodeString, Value, VersionedDescriptor, vec_for_count};
 use crate::error::{PsdError, Result};
 use crate::io::{Reader, WriteExt};
 
@@ -81,13 +81,13 @@ fn put_ustr(out: &mut Vec<u8>, s: &str) {
 
 // ---------- descriptor helpers (versions 7/8 and the v6 tail) ----------
 
-/// A number as `i64`; float casts saturate (NaN reads as 0).
+/// A number as `i64`; float casts saturate, and NaN is no number.
 fn d_int(d: &Descriptor, key: &str) -> Option<i64> {
     match d.get(key)? {
         Value::Integer(v) => Some(i64::from(*v)),
         Value::LargeInteger(v) => Some(*v),
-        Value::Double(v) => Some(*v as i64),
-        Value::UnitFloat { value, .. } => Some(*value as i64),
+        Value::Double(v) if !v.is_nan() => Some(*v as i64),
+        Value::UnitFloat { value, .. } if !value.is_nan() => Some(*value as i64),
         _ => None,
     }
 }
@@ -125,7 +125,7 @@ fn d_bool(d: &Descriptor, key: &str) -> bool {
 }
 
 fn d_bounds(d: &Descriptor, key: &str) -> Option<[i32; 4]> {
-    let Value::Descriptor(b) = d.get(key)? else { return None };
+    let b = d.get(key)?.as_object()?;
     let g = |k: &str| d_i32(b, k).unwrap_or(0);
     // top, left, bottom, right
     Some([g("Top "), g("Left"), g("Btom"), g("Rght")])
@@ -149,8 +149,8 @@ fn kind_from(s: &str) -> u32 {
 
 fn slice_from_descriptor(d: &Descriptor) -> SliceRecord {
     let b = d_bounds(d, "bounds").unwrap_or_default();
-    let color = match (d_enum(d, "bgColorType").as_deref(), d.get("bgColor")) {
-        (Some("Clr "), Some(Value::Descriptor(c))) => {
+    let color = match (d_enum(d, "bgColorType").as_deref(), d.get("bgColor").and_then(Value::as_object)) {
+        (Some("Clr "), Some(c)) => {
             let g = |k: &str| d_int(c, k).unwrap_or(0).clamp(0, 255) as u8;
             let a = if c.get("alpha").is_some() { g("alpha") } else { 255 };
             [a, g("Rd  "), g("Grn "), g("Bl  ")]
@@ -209,13 +209,7 @@ impl SlicesResource {
                 let vd = VersionedDescriptor::read(&mut r)?;
                 let d = &vd.descriptor;
                 let slices = match d.get("slices") {
-                    Some(Value::List(items)) => items
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::Descriptor(s) => Some(slice_from_descriptor(s)),
-                            _ => None,
-                        })
-                        .collect(),
+                    Some(Value::List(items)) => items.iter().filter_map(|v| v.as_object().map(slice_from_descriptor)).collect(),
                     _ => Vec::new(),
                 };
                 Ok(SlicesResource { version, bounds: d_bounds(d, "bounds").unwrap_or_default(), group_name: d_text(d, "baseName"), slices })
@@ -231,7 +225,8 @@ impl SlicesResource {
         if n > r.remaining() / 16 {
             return Err(PsdError::invalid("slice count exceeds the resource size"));
         }
-        let mut slices = Vec::with_capacity(n);
+        // a record in memory is far larger than the 16 bytes it needs in the file
+        let mut slices: Vec<SliceRecord> = vec_for_count(n as u32);
         for _ in 0..n {
             let id = r.u32()?;
             let group_id = r.u32()?;
@@ -274,12 +269,17 @@ impl SlicesResource {
             && let Ok(vd) = VersionedDescriptor::read(r)
             && let Some(Value::List(items)) = vd.descriptor.get("slices")
         {
+            // the first slice of each id, as a search from the start would find
+            let mut by_id = std::collections::HashMap::with_capacity(slices.len());
+            for (i, s) in slices.iter().enumerate() {
+                by_id.entry(s.id).or_insert(i);
+            }
             for v in items {
-                let Value::Descriptor(d) = v else { continue };
+                let Some(d) = v.as_object() else { continue };
                 // An entry without a usable id belongs to no slice (not to slice 0).
                 let Some(id) = d_u32(d, "sliceID") else { continue };
                 let extra = slice_from_descriptor(d);
-                if let Some(s) = slices.iter_mut().find(|s| s.id == id) {
+                if let Some(s) = by_id.get(&id).and_then(|&i| slices.get_mut(i)) {
                     s.outsets = extra.outsets;
                 }
             }
@@ -362,6 +362,12 @@ impl SlicesResource {
                 if let Some(l) = s.layer_id.filter(|_| s.origin == 1) {
                     d = d.with("layerID", Value::Integer(l as i32));
                 }
+                if s.color != [0; 4] {
+                    let [a, r, g, b] = s.color.map(|v| Value::Integer(i32::from(v)));
+                    d = d
+                        .with("bgColor", Value::Descriptor(Descriptor::new("RGBC").with("Rd  ", r).with("Grn ", g).with("Bl  ", b).with("alpha", a)));
+                }
+                let background = if s.color == [0; 4] { "None" } else { "Clr " };
                 d.with("Nm  ", Value::Text(UnicodeString::new(&s.name)))
                     .with("Type", enumerated("ESliceType", kind))
                     .with("bounds", bounds_descriptor([s.rect[1], s.rect[0], s.rect[3], s.rect[2]]))
@@ -373,7 +379,7 @@ impl SlicesResource {
                     .with("cellText", Value::Text(UnicodeString::new(&s.cell_text)))
                     .with("horzAlign", enumerated("ESliceHorzAlign", "default"))
                     .with("vertAlign", enumerated("ESliceVertAlign", "default"))
-                    .with("bgColorType", enumerated("ESliceBGColorType", "None"))
+                    .with("bgColorType", enumerated("ESliceBGColorType", background))
                     .with("topOutset", Value::Integer(s.outsets[0]))
                     .with("leftOutset", Value::Integer(s.outsets[1]))
                     .with("bottomOutset", Value::Integer(s.outsets[2]))

@@ -232,6 +232,9 @@ fn run_steps(s: &mut Session, name: &str, steps: &[Step], photos: Vec<lcc_catalo
             };
             // a saved action may not have come from the user: it starts only programs they set up
             super::edit_in::refuse_program_choice(s, &st.command, &st.params).map_err(stopped)?;
+            if crate::lightroom_import::decides_an_unfinished_import(&st.command, &st.params) {
+                return Err(stopped("it takes back or gives up an unfinished catalog import, which an action can't do".to_string()));
+            }
             s.execute(&st.command, &st.params).map_err(|e| stopped(e.to_string()))?;
             ran += 1;
         }

@@ -29,6 +29,8 @@ pub(crate) struct Server {
     deleted: Vec<String>,
     /// Failure injection: assets whose `PUT /assets/{id}` answers 503.
     fail_update: Vec<String>,
+    /// Failure injection: the asset whose faces answer 503.
+    fail_faces: Option<String>,
     /// Failure injection: `PUT /albums/{id}/assets` answers 503.
     album_add_down: bool,
     /// Failure injection: assets an album add refuses (200, `success: false`), as a real server
@@ -347,6 +349,9 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
         }
         ("GET", "/api/faces") => {
             let id = query.trim_start_matches("id=");
+            if st.fail_faces.as_deref() == Some(id) {
+                return resp("503 Service Unavailable", "application/json", b"{}");
+            }
             json(json!(st.faces.iter().filter(|(a, _)| a == id).map(|(_, f)| f.clone()).collect::<Vec<_>>()))
         }
         ("GET", "/api/people") => json(json!({"people": st.people, "hasNextPage": false})),
@@ -1805,6 +1810,137 @@ fn a_download_that_finishes_in_another_library_is_not_adopted() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(still_link_only, "the result of the other library's download was not applied");
     assert!(errors.is_empty(), "and it left nothing behind: {errors:?}");
+}
+
+/// `n` more photos in the catalog, each linked to an asset of its own with one face (Ann).
+fn more_linked_with_a_face(s: &mut Session, state: &Shared, like: PhotoId, n: usize) -> Vec<PhotoId> {
+    let account = s.catalog.remote_links().iter().next().unwrap().account_id.clone();
+    let model = lcc_catalog::Photo::clone(s.catalog.photo(like).unwrap());
+    let first = s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1;
+    let ids: Vec<PhotoId> = (0..n as u64).map(|i| PhotoId(first + i)).collect();
+    let mut ops = Vec::new();
+    for id in &ids {
+        let name = format!("many-{}.png", id.0);
+        let path = std::env::temp_dir().join(&name).to_string_lossy().into_owned();
+        let p = lcc_catalog::Photo { id: *id, file_name: name, source: lcc_catalog::Source::File { path }, sha1: None, ..model.clone() };
+        ops.push(Op::AddPhoto { photo: Box::new(p) });
+    }
+    s.commit("Add", Op::Batch { ops }).unwrap();
+    let mut st = state.lock().unwrap();
+    st.people = vec![json!({"id": "p-ann", "name": "Ann"})];
+    for id in &ids {
+        let asset = format!("many-{}", id.0);
+        let op = lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+            photo_id: *id,
+            service: lcc_immich::link::SERVICE.to_string(),
+            account_id: account.clone(),
+            remote_id: asset.clone(),
+            remote_checksum: None,
+            remote_updated_at: None,
+            last_synced_at: Some(lcc_catalog::rules::now()),
+            sync_state: lcc_catalog::SyncState::Synced,
+        });
+        s.apply_system(op).unwrap();
+        let face = json!({"id": format!("f-{asset}"), "boundingBoxX1": 4, "boundingBoxY1": 3, "boundingBoxX2": 20, "boundingBoxY2": 15, "imageWidth": 40, "imageHeight": 30, "person": {"id": "p-ann", "name": "Ann"}});
+        st.faces.push((asset, face));
+    }
+    ids
+}
+
+fn wait_answer(s: &mut Session, key: &str) -> Value {
+    let t = Instant::now();
+    loop {
+        let a = s.execute("immich.answer", &json!({"key": key})).unwrap();
+        if a["done"] == true {
+            return a["result"].clone();
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "timed out: {a}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn with_faces(s: &Session, ids: &[PhotoId]) -> usize {
+    ids.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| p.people() == ["Ann"])).count()
+}
+
+/// Import People reads every linked photo, not the first `PEOPLE_CAP` each time. When the server goes away on the way,
+/// what was read is kept and the next import adds the rest. A call that waits for the server still stops at the cap and
+/// says so.
+#[test]
+fn a_background_people_import_reads_every_linked_photo() {
+    let Setup { mut s, state, one, dir, .. } = setup("people-all");
+    let n = crate::cmd::immich::sync::PEOPLE_CAP + 30;
+    // the two photos of `setup` are linked first, and have no face
+    let first_part = n - 32;
+    let ids = more_linked_with_a_face(&mut s, &state, one, n);
+    let run = |s: &mut Session| {
+        let r = s.execute("immich.importPeople", &json!({"background": true})).unwrap();
+        wait_answer(s, r["key"].as_str().unwrap())
+    };
+    state.lock().unwrap().fail_faces = Some(format!("many-{}", ids[n - 10].0));
+    let r = run(&mut s);
+    assert_eq!((&r["ok"], &r["photos"], &r["more"]), (&json!(false), &json!(n - 10), &json!(true)), "{r}");
+    assert_eq!(r["error"]["retryable"], true, "{r}");
+    assert_eq!(with_faces(&s, &ids), n - 10);
+    state.lock().unwrap().fail_faces = None;
+    let r = run(&mut s);
+    assert_eq!((&r["ok"], &r["photos"], &r["added"], &r["more"]), (&json!(true), &json!(10), &json!(10), &json!(false)), "{r}");
+    assert_eq!(r["people"][0]["name"], "Ann");
+    assert_eq!(with_faces(&s, &ids), n);
+    // each part is an undo step; the answer adds the parts up
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(with_faces(&s, &ids), 0);
+    let r = run(&mut s);
+    assert_eq!((&r["photos"], &r["added"]), (&json!(n), &json!(n)), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(with_faces(&s, &ids), first_part);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("immich.importPeople", &json!({})).unwrap();
+    assert_eq!((&r["photos"], &r["more"]), (&json!(first_part), &json!(true)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping the import keeps the faces read until then, says there are more, and lets it be started again.
+#[test]
+fn a_stopped_people_import_keeps_what_it_read() {
+    let Setup { mut s, state, hits, one, dir, .. } = setup("people-stopped");
+    let ids = more_linked_with_a_face(&mut s, &state, one, 1000);
+    let before = hits.load(Ordering::SeqCst);
+    let r = s.execute("immich.importPeople", &json!({"background": true})).unwrap();
+    let t = Instant::now();
+    while hits.load(Ordering::SeqCst) < before + 150 {
+        assert!(t.elapsed() < Duration::from_secs(20), "the import never got going");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // (the server waits while the row is stopped)
+    let guard = state.lock().unwrap();
+    let row = s.activity.list().into_iter().find(|t| t.label == "Importing people from Immich").unwrap();
+    s.activity.cancel(row.id).unwrap();
+    drop(guard);
+    let r = wait_answer(&mut s, r["key"].as_str().unwrap());
+    let got = with_faces(&s, &ids);
+    assert_eq!((&r["ok"], &r["photos"], &r["more"]), (&json!(true), &json!(got), &json!(true)), "{r}");
+    assert!((100..1000).contains(&got), "{got}");
+    let r = s.execute("immich.importPeople", &json!({"background": true})).unwrap();
+    let r = wait_answer(&mut s, r["key"].as_str().unwrap());
+    assert_eq!((&r["photos"], &r["more"]), (&json!(1000 - got), &json!(false)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part that comes in after a library switch is not written, and the key stays taken until the worker has ended.
+#[test]
+fn the_parts_of_a_people_import_are_dropped_in_another_library() {
+    let Setup { mut s, state, one, dir, .. } = setup("people-parts-other-library");
+    let ids = more_linked_with_a_face(&mut s, &state, one, crate::cmd::immich::sync::PEOPLE_CAP + 30);
+    let r = s.execute("immich.importPeople", &json!({"background": true})).unwrap();
+    s.renew_library_identity();
+    let r = wait_answer(&mut s, r["key"].as_str().unwrap());
+    assert_eq!(r["error"]["kind"], "libraryChanged", "{r}");
+    assert!(!s.activity.list().iter().any(|t| t.label == "Importing people from Immich"));
+    assert_eq!(with_faces(&s, &ids), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A background people import that comes back after a library switch writes nothing, and releases

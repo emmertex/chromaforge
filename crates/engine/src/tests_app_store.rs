@@ -842,3 +842,44 @@ fn the_six_retired_values_keep_their_own_keys_through_prefs_json_and_shared_json
     assert_eq!(s.legacy_print, [None, None]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_profile_move_after_a_store_merge_leaves_the_hash_of_a_photo_alone() {
+    let root = temp("fp");
+    let (store, a, b) = (root.join("store"), root.join("a"), root.join("b"));
+    for (dir, body) in [
+        (&a, "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"),
+        (&b, "LUT_3D_SIZE 2\n0 0 0\n0.5 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"),
+    ] {
+        let mut s = own(dir);
+        std::fs::create_dir_all(dir.join("Profiles")).unwrap();
+        let f = dir.join("Profiles").join("look.cube");
+        std::fs::write(&f, body).unwrap();
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: "lut:look".into(),
+            name: "Look".into(),
+            group: "G".into(),
+            file: f.to_string_lossy().into(),
+        });
+        let id = s.catalog.alloc_photo_id();
+        let mut p =
+            lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+        std::sync::Arc::make_mut(&mut p.develop).profile.id = "lut:look".into();
+        p.edited = Some("2026-01-02T00:00:00".into());
+        p.rating = 4;
+        s.commit("Add", lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.save_prefs().unwrap();
+        s.persist().unwrap();
+    }
+    let only = |s: &Session| {
+        let p = s.catalog.photos().next().unwrap().clone();
+        (p.develop.profile.id.clone(), lcc_catalog::record::fp(&p).unwrap())
+    };
+    let (old_id, before) = only(&own(&b));
+    drop(with_store(&store, &a));
+    // the merge moves b's photo to the profile's new id (`apply_store_remap`, as the library opens)
+    let (new_id, after) = only(&with_store(&store, &b));
+    assert_ne!(old_id, new_id, "the photo's profile id moved");
+    assert_eq!(before, after, "the profile move is not a change of the record");
+    let _ = std::fs::remove_dir_all(&root);
+}

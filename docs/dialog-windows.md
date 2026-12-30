@@ -145,6 +145,7 @@ a window whose size is kept *across restarts* keeps its place as long.
 | `catalog_ui.rs`: the XMP conflict | question | no | 440 | – | – | the middle | while open | yes |
 | `catalog_ui.rs`: Refine Photos | question | no | 440 | – | – | the middle | while open | yes |
 | `catalog_ui.rs`: Restore Catalog from Backup | content | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
+| `catalog_ui.rs`: Metadata in Image Files | form | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
 | Review Comments | content | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
 | Find Duplicates | content | both | 820 | 280 × 160 | until quit | the middle | until quit | yes |
 | Edit In Presets | form | both | 420 | 280 × 160 | until quit | the middle | until quit | yes |
@@ -210,12 +211,14 @@ a window whose size is kept *across restarts* keeps its place as long.
 | `dialogs.rs`: aiModels | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: lightroomCatalog | question | no | 440 | – | – | the middle | while open | yes |
 | `dialogs.rs`: lightroomDestination | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
+| `dialogs.rs`: lightroomQuestion | question | no | 480 | – | – | the middle | while open | yes |
+| `dialogs.rs`: lightroomStopped | question | no | 480 | – | – | the middle | while open | yes |
 | `dialogs.rs`: saveEffect | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: manageEffects | content | both | 560 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
 | `dialogs.rs`: profileManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
 | `dialogs.rs`: deleteEffects | question | no | 380 | – | – | the middle | while open | yes |
-| `dialogs.rs`: genfillConsent | question | no | 380 | – | – | the middle | while open | yes |
+| `dialogs.rs`: genfillSend | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: stopWaiting | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: vignettingCreateAnyway | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: vignettingReplace | question | no | 380 | – | – | the middle | while open | yes |

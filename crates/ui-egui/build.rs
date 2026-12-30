@@ -11,21 +11,21 @@
 //! language has no arm for it, and a message no catalog has formats the English source through the
 //! macro's last arm. `i18n::tests::translation_gaps_report` lists the gaps per language.
 //!
-//! And it joins What's New (`$OUT_DIR/whats-new.md`, read by `panels::dialogs::WHATS_NEW`): upstream's entries in
-//! `docs/whats-new.md` plus ours, one file each in `docs/whats-new/` (`lcc_notes::join_whats_new`). The joined
-//! text is never committed, so pull requests that each add an entry never touch the same file. A malformed entry
-//! fails the build with its file name and what's wrong (`cargo xtask notes --check` says the same).
+//! And it writes What's New (`$OUT_DIR/whats-new.md`, read by `panels::dialogs::WHATS_NEW`): the entries in
+//! `docs/changelog/unreleased/`, then the newest releases of `docs/changelog/`, as the app shows them
+//! (`lcc_notes::whats_new`). The text is never committed. A malformed entry fails the build with its file name and
+//! what's wrong (`cargo xtask notes --check` says the same).
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     // The directory itself, so a catalog added or removed reruns this script.
     println!("cargo:rerun-if-changed=locales");
-    println!("cargo:rerun-if-changed=locales/fork");
+    check_catalogs()?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("tr-formats.rs"), generate()?)?;
     fs::write(out.join("whats-new.md"), whats_new()?)?;
@@ -36,20 +36,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn whats_new() -> Result<String, Box<dyn std::error::Error>> {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let docs = manifest.parent().and_then(|crates| crates.parent()).ok_or("no workspace above the crate")?.join("docs");
-    let (upstream, ours) = (docs.join("whats-new.md"), docs.join("whats-new"));
-    // the folder itself too, so an entry added or removed reruns this script
-    println!("cargo:rerun-if-changed={}", upstream.display());
-    println!("cargo:rerun-if-changed={}", ours.display());
-    let text = fs::read_to_string(&upstream).map_err(|e| format!("{}: {e}", upstream.display()))?;
-    let entries = lcc_notes::read_entries(lcc_notes::Kind::WhatsNew, &ours).map_err(|errors| {
+    let changelogs = docs.join("changelog");
+    let unreleased = changelogs.join("unreleased");
+    // the folders themselves too, so an entry added or removed reruns this script
+    println!("cargo:rerun-if-changed={}", changelogs.display());
+    println!("cargo:rerun-if-changed={}", unreleased.display());
+    let entries = lcc_notes::read_unreleased(&unreleased).map_err(|errors| {
         // one per line on stderr, which cargo shows when the build fails (the returned error prints escaped)
-        eprintln!("What's New entries to fix (docs/whats-new/README.md):");
+        eprintln!("release-note entries to fix (docs/changelog/unreleased/README.md):");
         for e in &errors {
             eprintln!("  {e}");
         }
-        format!("{} malformed What's New entr{} (listed above)", errors.len(), if errors.len() == 1 { "y" } else { "ies" })
+        format!("{} malformed release-note entr{} (listed above)", errors.len(), if errors.len() == 1 { "y" } else { "ies" })
     })?;
-    Ok(lcc_notes::join_whats_new(&text, &entries))
+    Ok(lcc_notes::whats_new(&entries, &lcc_notes::read_releases(&changelogs)?))
 }
 
 /// `ja` → `Ja`, `zh-hans` → `ZhHans`: the `Locale` variant the `language_table!` entry declares.
@@ -71,6 +71,28 @@ fn capitalize(part: &str) -> String {
     }
 }
 
+/// The build fails on what would otherwise go unseen until the app shows English: a plain catalog
+/// that isn't a JSON object of strings (the app reads those at run time), or a catalog in a folder
+/// inside `locales/`, which nothing reads.
+fn check_catalogs() -> Result<(), Box<dyn std::error::Error>> {
+    let is_json = |path: &Path| path.extension().is_some_and(|ext| ext == "json");
+    for entry in fs::read_dir("locales")? {
+        let path = entry?.path();
+        if path.is_dir() {
+            for inner in fs::read_dir(&path)? {
+                let inner = inner?.path();
+                if is_json(&inner) {
+                    return Err(format!("{}: nothing reads this; put its messages in locales/<code>.json", inner.display()).into());
+                }
+            }
+        } else if is_json(&path) {
+            let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            serde_json::from_str::<BTreeMap<String, String>>(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn generate() -> Result<String, Box<dyn std::error::Error>> {
     let mut catalogs: Vec<(String, String, BTreeMap<String, String>)> = Vec::new();
     for entry in fs::read_dir("locales")? {
@@ -82,7 +104,6 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
         let variant = variant_for(code)?;
         let mut messages: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/{name}: {error}"))?;
-        messages.extend(fork_overlay(&name)?);
         messages.retain(|_, translated| !translated.is_empty());
         catalogs.push((code.to_string(), variant, messages));
     }
@@ -125,14 +146,4 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
 fn brand_fill(text: &str) -> String {
     let esc = |s: &str| s.replace('{', "{{").replace('}', "}}");
     text.replace("{app}", &esc(lcc_brand::DISPLAY_NAME)).replace("{cli}", &esc(lcc_brand::CLI_BINARY)).replace("{env}", &esc(lcc_brand::ENV_PREFIX))
-}
-
-/// The fork's own messages for a catalog (`locales/fork/<name>`, fork-owned), over upstream's.
-fn fork_overlay(name: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
-    let path = PathBuf::from("locales/fork").join(name);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    println!("cargo:rerun-if-changed=locales/fork/{name}");
-    Ok(serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/fork/{name}: {error}"))?)
 }

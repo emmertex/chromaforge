@@ -443,9 +443,22 @@ fn a_copys_bytes_set_its_destinations_stall_time() {
         let call = h.start(jobs, 4);
         wait_until(|| started.load(Ordering::SeqCst) == 2, "the copies to /b");
         call.settle(&h, 3);
-        h.advance(by);
-        call.settle(&h, 3);
-        assert_eq!(call.done.load(Ordering::SeqCst) == 2, stalled, "{by} ns");
+        // (in small steps: in one jump, the card reads as silent for all of it whenever the
+        // spinner hasn't run since the last tick, and is declared in the destination's place.
+        // The last step takes what is left, so each case reaches its own silence in one move)
+        let mut left = by;
+        while left > 0 {
+            let step = if left < 2 * SEC { left } else { SEC };
+            h.advance(step);
+            call.settle(&h, 3);
+            left -= step;
+        }
+        // (the count is the caller thread's: ticks alone don't say it has the outcomes yet)
+        if stalled {
+            wait_until(|| call.done.load(Ordering::SeqCst) == 2, "the stalled copies' outcomes");
+        } else {
+            assert_eq!(call.done.load(Ordering::SeqCst), 0, "{by} ns");
+        }
         stop.store(true, Ordering::SeqCst);
         hung.release();
         let r = call.join();

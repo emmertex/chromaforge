@@ -1,3 +1,3 @@
 ## Interface
 
-- **Section keys go by position:** `Ctrl+1` to `Ctrl+9` (`⌘1`–`⌘9`) fold or unfold the right column's sections in the order they are shown, in every module with a column of panels, instead of naming fixed Develop sections.
+- **Number keys fold panel sections by position:** Ctrl+1 to Ctrl+9 (⌘ on a Mac) follow the right column from top to bottom, in every module. A key you gave a section by name still works.

@@ -55,13 +55,14 @@ const SAME_SENSOR: &[(&str, &str, &str)] = &[
     ("Fujifilm", "GFX100S II", "GFX 100"),
 ];
 
-/// Normalise a model name: drop case, the brand, a leading `EOS`, a trailing `DIGITAL`.
-fn key(brand: &str, model: &str) -> String {
+/// Normalise a model name: drop case, the brand, a leading `EOS`, a trailing `DIGITAL`, never the last word left. The
+/// camera database (`lcc_camdb`) matches its models by this too.
+pub fn key(brand: &str, model: &str) -> String {
     let mut words: Vec<String> = model.split_whitespace().map(str::to_uppercase).collect();
-    if words.first().is_some_and(|w| *w == brand) {
+    if words.len() > 1 && words.first().is_some_and(|w| *w == brand) {
         words.remove(0);
     }
-    if words.first().is_some_and(|w| w == "EOS") {
+    if words.len() > 1 && words.first().is_some_and(|w| w == "EOS") {
         words.remove(0);
     }
     if words.len() > 1 && words.last().is_some_and(|w| w == "DIGITAL") {
@@ -70,7 +71,8 @@ fn key(brand: &str, model: &str) -> String {
     words.join(" ")
 }
 
-fn brand(make: &str) -> String {
+/// First word of a make, upper case ("NIKON CORPORATION" → "NIKON").
+pub fn brand(make: &str) -> String {
     make.split_whitespace().next().unwrap_or_default().to_uppercase()
 }
 
@@ -179,7 +181,7 @@ pub fn find_camera(camera: &str) -> Option<&'static Camera> {
 }
 
 /// The file's as-shot white (`AsShotNeutral` or vendor multipliers; `None` when unknown) converted through
-/// `camera`'s matrices instead of its own tags: the catalog's As Shot view of a JPEG-fit raw.
+/// `camera`'s matrices: the catalog's As Shot view of a JPEG-fit raw. A `color` that has matrices of its own keeps them.
 pub fn as_shot_white_through(camera: &Camera, color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Option<Xy> {
     if color.as_shot_white_xy.is_none()
         && color.as_shot_neutral.is_none()
@@ -288,7 +290,7 @@ mod tests {
             }
         }
         {
-            // GFX100S II is not in the table: raws fall back to the neutral colour.
+            // GFX100S II is not in the table itself: it resolves to the same sensor's GFX 100 row.
             assert_eq!(find(Some("FUJIFILM"), "GFX100S II").map(|c| c.model), Some("GFX 100"),);
         }
         {

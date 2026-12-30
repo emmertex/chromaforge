@@ -1184,7 +1184,7 @@ pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
 pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
+pub const LOUPE_EDGE_CEILING: u32 = lcc_engine::media::MAX_VIEW_EDGE as u32;
 
 /// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
 /// than the photos there are (a window holds only what is on screen, so the frame costs nothing).
@@ -2684,6 +2684,24 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
+    /// What a catalog import asks before it goes on (`crate::lightroom_ask`).
+    LightroomQuestion {
+        question: Box<lcc_engine::import_question::ImportQuestion>,
+        /// Its figures are being worked out: it can't be answered yet.
+        counting: bool,
+        /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
+        command: String,
+        params: serde_json::Value,
+    },
+    /// A catalog import that began and stopped, with the ways to go on.
+    LightroomStopped {
+        summary: String,
+        details: Vec<String>,
+        /// The command that goes on with it.
+        goes_on: Option<(String, serde_json::Value)>,
+        /// The record it stopped at (`skipRecord`).
+        rejected: Option<serde_json::Value>,
+    },
     ContactSheet {
         options: lcc_engine::creations::ContactSheetOptions,
     },
@@ -3174,15 +3192,11 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
-    /// Before a generative fill provider is used for the first time: what is uploaded (the crop,
-    /// shown), the provider's data policy and the cost; OK agrees and generates spot `index`.
-    GenfillConsent {
-        provider: String,
-        index: usize,
-        prompt: String,
-        /// Generative Fill (invent what the prompt says) rather than Remove.
-        fill: bool,
-        variations: u32,
+    /// A planned send to a generative fill service: what is uploaded (shown), where, the price and
+    /// the service's data policy. Only its own Send button, pressed by the person, sends
+    /// ([`crate::panels::genfill_send`]); OK and `ui.dialog.confirm` do not.
+    GenfillSend {
+        plan: String,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
     /// `task` and `warning` are shown as given (translated, names in); confirming runs `activity.cancel` for `id`.

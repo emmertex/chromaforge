@@ -69,6 +69,7 @@ lcc-updater = { path = "crates/updater" }
 lcc-credentials = { path = "crates/credentials" }
 lcc-hash = { path = "crates/hash" }
 lcc-filters = { path = "crates/filters" }
+lcc-pluginkit = { path = "crates/pluginkit" }
 lcc-fuzzkit = { path = "crates/fuzzkit" }
 lcc-layout = { path = "crates/layout" }
 lcc-immich = { path = "crates/immich" }

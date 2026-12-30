@@ -44,9 +44,16 @@ fn getting_started_describes_the_made_up_computer_only_when_asked() {
 
 #[test]
 fn settings_ai_models_shows_a_made_up_model_folder_only_when_asked() {
-    let (_, text) = screen(true, "app.settings", json!({"tab": "ai"}));
+    // the folder is below the model list, which is longer in a build of the whole workspace: scroll to it
+    let ai = |example| {
+        let (mut h, _) = screen(example, "app.settings", json!({"tab": "ai"}));
+        crate::settings_screen::reveal(&mut h, "button:samFolderChoose");
+        h.painted_text().join("\n")
+    };
+    let text = ai(true);
     assert!(text.contains(example_machine::SAM3_DIR), "{text}");
-    let (_, text) = screen(false, "app.settings", json!({"tab": "ai"}));
+    let text = ai(false);
+    assert!(text.contains("SAM 3 model folder"), "the folder's section is on screen: {text}");
     assert!(!text.contains(example_machine::SAM3_DIR), "a person sees their own folder: {text}");
 }
 

@@ -160,11 +160,11 @@ pub fn png_encode(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Ve
     Ok(out)
 }
 
-/// Largest image a provider may send back (pixels).
-pub const MAX_DECODE_PIXELS: u64 = 40_000_000;
+/// Longest side of an image a provider may send back: twice the longest side the app sends.
+pub const MAX_DECODE_SIDE: usize = 4096;
 
 /// Decode a PNG to interleaved 8-bit RGB `(w, h, rgb)`; grey, alpha and 16-bit PNGs are converted.
-/// Not a PNG, or larger than [`MAX_DECODE_PIXELS`]: an error.
+/// Not a PNG, or a side over [`MAX_DECODE_SIDE`] (told by the header, before anything is decoded): an error.
 pub fn png_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if bytes.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
         let kind = if bytes.get(..3) == Some(b"\xff\xd8\xff") { "a JPEG" } else { "not a PNG" };
@@ -175,7 +175,7 @@ pub fn png_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut reader = dec.read_info().map_err(|e| format!("damaged PNG: {e}"))?;
     let info = reader.info();
     let (w, h) = (info.width as usize, info.height as usize);
-    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS || w == 0 || h == 0 {
+    if w > MAX_DECODE_SIDE || h > MAX_DECODE_SIDE || w == 0 || h == 0 {
         return Err(format!("the provider sent a {w}×{h} image"));
     }
     let size = reader.output_buffer_size().ok_or("damaged PNG")?;
@@ -212,7 +212,7 @@ pub fn png_decode_mask(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>, Option<Ve
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().map_err(|e| format!("damaged PNG: {e}"))?;
     let (w, h) = (reader.info().width as usize, reader.info().height as usize);
-    if (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
+    if w > MAX_DECODE_SIDE || h > MAX_DECODE_SIDE {
         return Err("mask too large".into());
     }
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("damaged PNG")?];

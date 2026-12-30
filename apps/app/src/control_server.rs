@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 /// Longest accepted request line (bytes, without the newline). Requests are small JSON objects;
 /// anything longer is refused and the connection closed.
-pub const MAX_LINE: usize = 4 * 1024 * 1024;
+pub const MAX_LINE: usize = control_auth::MAX_REQUEST_LINE;
 /// Authenticated connections served at once; a further one is refused after its `auth`.
 pub const MAX_CONNECTIONS: usize = 16;
 /// Connections not yet authenticated at once; further ones get an error line and are closed.
