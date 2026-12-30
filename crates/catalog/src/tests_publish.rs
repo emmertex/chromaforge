@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::journal::{LOG, SNAPSHOT};
+use crate::journal::LOG;
 use crate::safe_file::trace::{self, Step};
 use crate::store::{FsStore, Store, published_not_durable};
 
@@ -24,6 +24,7 @@ fn after_last_rename(dir: &Path) -> Vec<Step> {
 #[cfg(unix)]
 #[test]
 fn a_replaced_catalog_file_keeps_its_permissions() {
+    use crate::journal::SNAPSHOT;
     use std::os::unix::fs::PermissionsExt;
     let dir = folder("mode");
     let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
