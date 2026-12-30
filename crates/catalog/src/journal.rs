@@ -389,19 +389,15 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
 /// without opening the library.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
 pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
-    std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
-}
-
-/// Whether a log line is a whole, checksummed record: what makes a bad line before it damage, not a torn tail
-/// ([`Journal::open`] drops a bad line with no record after it as torn, and keeps the log as damaged when one follows).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
-pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
-    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|l| decode_record(l.trim_end_matches('\r')))
+        .or_else(|| resync(line, last, decode_line).map(|(_, record)| record))
 }
 
 /// One log line, decoded.
-enum Line {
-    Record(u64, Op),
+pub(crate) enum Line<T = Op> {
+    Record(u64, T),
     /// The CRC matches — the line is exactly what was written — but the op doesn't parse: it
     /// was written by a newer version of the app (an op or field this version doesn't know), not damaged.
     Newer(u64),
@@ -409,27 +405,182 @@ enum Line {
     Bad,
 }
 
-fn decode_line(line: &str) -> Line {
-    let parts = || {
-        let rest = line.strip_prefix("{\"seq\":")?;
-        let (seq, rest) = rest.split_once(",\"crc\":")?;
-        let (crc, rest) = rest.split_once(",\"op\":")?;
-        let body = rest.strip_suffix('}')?;
-        Some((seq.parse::<u64>().ok()?, crc.parse::<u32>().ok()?, body))
-    };
-    let Some((seq, crc, body)) = parts() else { return Line::Bad };
-    if crc32fast::hash(body.as_bytes()) != crc {
-        return Line::Bad;
-    }
+/// A log line's frame, `{"seq":N,"crc":C,"op":{…}}`, with the CRC checked: (N, the op's JSON).
+pub(crate) fn frame(line: &str) -> Option<(u64, &str)> {
+    let rest = line.strip_prefix("{\"seq\":")?;
+    let (seq, rest) = rest.split_once(",\"crc\":")?;
+    let (crc, rest) = rest.split_once(",\"op\":")?;
+    let body = rest.strip_suffix('}')?;
+    let (seq, crc) = (seq.parse::<u64>().ok()?, crc.parse::<u32>().ok()?);
+    (crc32fast::hash(body.as_bytes()) == crc).then_some((seq, body))
+}
+
+pub(crate) fn decode_line(line: &str) -> Line {
+    let Some((seq, body)) = frame(line) else { return Line::Bad };
     match serde_json::from_str(body) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
 }
 
+/// Where [`Follow`] stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LogEnd {
+    /// The log was read to its end: every line was a record that follows, one already held, or blank.
+    #[default]
+    Clean,
+    /// A line that doesn't read, with no record after it: the end of an append the app never finished. Nothing
+    /// committed is left out.
+    Torn,
+    /// A line that doesn't read with a record after it, or a record that skips a number. The line starts at byte `at`;
+    /// `unread` lines from it on (blank ones not counted) are not followed.
+    Damaged { at: usize, unread: usize },
+    /// A record only a newer version understands, at the stop or anywhere after it.
+    Newer(u64),
+}
+
+/// A log followed from the record after `seq`: **the one rule for which records of a log count**, for every reader of
+/// one (the open, the import from a catalog, the older library's import, the copy of a library, the close's check).
+/// Yields the records in order, each the next number after the last; what a reader does with one that doesn't apply is
+/// the reader's. A record already held is passed over, a torn start of a failed append with its retry on the same line
+/// reads as the retry, and the rest of the rule is [`LogEnd`], read once the iteration is over.
+pub(crate) struct Follow<'a, T> {
+    log: &'a [u8],
+    decode: fn(&str) -> Line<T>,
+    pos: usize,
+    stopped: bool,
+    /// The number of the last record yielded (`seq` as given, before the first).
+    pub(crate) seq: u64,
+    /// Records read, those already held included.
+    pub(crate) records: usize,
+    /// Records already held.
+    pub(crate) stale: usize,
+    /// Torn starts passed over to reach the record that retried them.
+    pub(crate) torn_fragments: usize,
+    /// The byte offset just past the last line read.
+    pub(crate) good_end: usize,
+    /// The last record read has no newline after it.
+    pub(crate) needs_newline: bool,
+    pub(crate) end: LogEnd,
+}
+
+impl<'a, T> Follow<'a, T> {
+    pub(crate) fn new(log: &'a [u8], seq: u64, decode: fn(&str) -> Line<T>) -> Follow<'a, T> {
+        Follow {
+            log,
+            decode,
+            pos: 0,
+            stopped: false,
+            seq,
+            records: 0,
+            stale: 0,
+            torn_fragments: 0,
+            good_end: 0,
+            needs_newline: false,
+            end: LogEnd::Clean,
+        }
+    }
+
+    fn read(&self, line: &[u8]) -> Line<T> {
+        std::str::from_utf8(line).map_or(Line::Bad, |l| (self.decode)(l.trim_end_matches('\r')))
+    }
+
+    /// The end at the line at `self.pos`, which doesn't follow; `skips` when it is a record past the next number. Such
+    /// a record is not a torn tail: the log belongs to a later state than the one held (a store restored from an older
+    /// copy over a log that routinely holds records).
+    fn judge(&self, next: usize, skips: bool) -> LogEnd {
+        let mut record_follows = skips;
+        for l in self.log.get(next..).unwrap_or_default().split(|b| *b == b'\n') {
+            match self.read(l) {
+                Line::Record(..) => record_follows = true,
+                // (refused before anything is modified)
+                Line::Newer(seq) => return LogEnd::Newer(seq),
+                Line::Bad => {}
+            }
+        }
+        if !record_follows {
+            return LogEnd::Torn;
+        }
+        let unread = self.log.get(self.pos..).unwrap_or_default().split(|b| *b == b'\n').filter(|l| !blank(l)).count();
+        LogEnd::Damaged { at: self.pos, unread }
+    }
+}
+
+/// Whether a log line is an empty one, which says nothing.
+fn blank(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| l.trim().is_empty())
+}
+
+impl<T> Iterator for Follow<'_, T> {
+    type Item = (u64, T);
+
+    fn next(&mut self) -> Option<(u64, T)> {
+        while !self.stopped {
+            let log = self.log;
+            let rest = log.get(self.pos..).filter(|r| !r.is_empty())?;
+            let (len, next, has_newline) = match rest.iter().position(|b| *b == b'\n') {
+                Some(i) => (i, self.pos + i + 1, true),
+                None => (rest.len(), log.len(), false),
+            };
+            let line = rest.get(..len).unwrap_or_default();
+            if blank(line) {
+                (self.pos, self.good_end) = (next, next);
+                continue;
+            }
+            let mut read = self.read(line);
+            if !matches!(read, Line::Record(..))
+                && let Some((at, (seq, op))) = resync(line, self.seq, self.decode)
+            {
+                // the torn start of a failed append, then the retried records (older builds appended them right after
+                // the fragment)
+                log::warn!("catalog log: skipped a partial record ({at} bytes) left by a failed write");
+                self.torn_fragments += 1;
+                read = Line::Record(seq, op);
+            }
+            let found = match read {
+                Line::Record(seq, _) if seq <= self.seq => {
+                    self.stale += 1;
+                    None
+                }
+                Line::Record(seq, op) if Some(seq) == self.seq.checked_add(1) => {
+                    self.seq = seq;
+                    Some((seq, op))
+                }
+                Line::Record(seq, _) => {
+                    let skips = seq > self.seq.saturating_add(1);
+                    self.end = self.judge(next, skips);
+                    self.stopped = true;
+                    return None;
+                }
+                Line::Newer(seq) => {
+                    self.end = LogEnd::Newer(seq);
+                    self.stopped = true;
+                    return None;
+                }
+                Line::Bad => {
+                    self.end = self.judge(next, false);
+                    self.stopped = true;
+                    return None;
+                }
+            };
+            self.records += 1;
+            (self.pos, self.good_end, self.needs_newline) = (next, next, !has_newline);
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+}
+
 /// The error for a library written by a newer version of the app.
 fn newer(what: String) -> CatalogError {
     CatalogError::Newer(format!("{what}; this version reads catalog format v{VERSION} and older"))
+}
+
+/// The refusal of a log that holds record `seq`, written by a newer version.
+pub(crate) fn newer_record(seq: u64) -> CatalogError {
+    newer(format!("{LOG} record {seq} holds a change this version doesn't know"))
 }
 
 /// Refuse a log that holds a record a newer build wrote ([`Line::Newer`]), as [`Journal::open`]
@@ -485,7 +636,7 @@ fn check_line(l: &[u8], overlong: bool) -> Result<()> {
         return Ok(());
     }
     if let Ok(Line::Newer(seq)) = std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
-        return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
+        return Err(newer_record(seq));
     }
     Ok(())
 }
@@ -497,7 +648,7 @@ fn check_line(l: &[u8], overlong: bool) -> Result<()> {
 /// JSON object, found in one backwards pass over its braces (outside strings), so a damaged line full
 /// of record starts stays linear. Not simply the last `{"seq":` either: a smart-album rule's value can
 /// be an object with a `seq` key of its own. Port of upstream PR #2153.
-fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
+fn resync<T>(line: &[u8], last: u64, decode: fn(&str) -> Line<T>) -> Option<(usize, (u64, T))> {
     const START: &[u8] = b"{\"seq\":";
     let end = line.iter().rposition(|b| *b != b'\r')? + 1;
     let line = line.get(..end)?;
@@ -517,8 +668,8 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
                     depth = depth.checked_sub(1)?;
                     if depth == 0 {
                         let record = line.get(at..).filter(|r| at > 0 && r.starts_with(START))?;
-                        let rec = decode_record(std::str::from_utf8(record).ok()?)?;
-                        return (rec.0 <= last.saturating_add(1)).then_some((at, rec));
+                        let Line::Record(seq, op) = decode(std::str::from_utf8(record).ok()?) else { return None };
+                        return (seq <= last.saturating_add(1)).then_some((at, (seq, op)));
                     }
                 }
                 _ => {}
@@ -755,82 +906,28 @@ impl Journal {
         };
         let log = log.unwrap_or_default();
 
-        // Scan records; `good_end` is the byte offset just past the last good record.
-        let mut pos = 0usize;
-        let mut good_end = 0usize;
-        let mut damaged_at: Option<usize> = None;
+        let mut follow = Follow::new(&log, j.seq, decode_line);
         // records that are whole and follow on, but whose change the catalog refused
         let mut refused = 0usize;
-        let mut needs_newline = false;
-        while pos < log.len() {
-            let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
-                Some(i) => (pos + i, pos + i + 1, true),
-                None => (log.len(), log.len(), false),
-            };
-            let line = std::str::from_utf8(&log[pos..line_end]).ok().map(|l| l.trim_end_matches('\r'));
-            if line.is_some_and(|l| l.trim().is_empty()) {
-                pos = next;
-                good_end = next;
-                continue;
+        for (seq, op) in follow.by_ref() {
+            if let Err(e) = catalog.apply(op) {
+                log::error!("catalog log: record {seq} could not be applied: {e}");
+                report.failed += 1;
+                refused += 1;
+            } else {
+                report.replayed += 1;
             }
-            let mut record = line.and_then(decode_record);
-            if record.is_none()
-                && let Some((at, r)) = resync(&log[pos..line_end], j.seq)
-            {
-                // the torn start of a failed append, then the retried records (older builds
-                // appended them right after the fragment)
-                log::warn!("catalog log: skipped a partial record ({at} bytes) left by a failed write");
-                report.torn_fragments += 1;
-                record = Some(r);
-            }
-            if record.is_none()
-                && let Some(Line::Newer(seq)) = line.map(decode_line)
-            {
-                return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
-            }
-            match record {
-                Some((seq, op)) if seq <= j.seq => {
-                    // already in the snapshot
-                    let _ = op;
-                    report.stale += 1;
-                }
-                Some((seq, op)) if Some(seq) == j.seq.checked_add(1) => {
-                    if let Err(e) = catalog.apply(op) {
-                        log::error!("catalog log: record {seq} could not be applied: {e}");
-                        report.failed += 1;
-                        refused += 1;
-                    } else {
-                        report.replayed += 1;
-                    }
-                    j.seq = seq;
-                }
-                _ => {
-                    // bad record (or a gap): torn tail if nothing good follows, else damage
-                    // A well-formed record that doesn't follow the store (its number is past the next one) is not a torn
-                    // tail: the log belongs to a later state than the store holds (a store restored from an older copy
-                    // over a log that now routinely holds records). It is kept as a damaged copy, as when good records
-                    // follow a bad one, not dropped unannounced.
-                    let gap = matches!(record, Some((seq, _)) if seq > j.seq.saturating_add(1));
-                    let mut rest_has_good = gap;
-                    for l in log[next..].split(|b| *b == b'\n') {
-                        match std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
-                            Ok(Line::Record(..)) => rest_has_good = true,
-                            // refused before anything is modified
-                            Ok(Line::Newer(seq)) => return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know"))),
-                            Ok(Line::Bad) | Err(_) => {}
-                        }
-                    }
-                    if rest_has_good {
-                        damaged_at = Some(pos);
-                    }
-                    break;
-                }
-            }
-            j.log_records += 1;
-            pos = next;
-            good_end = next;
-            needs_newline = !has_nl;
+            j.seq = seq;
         }
+        let damaged_at = match follow.end {
+            LogEnd::Newer(seq) => return Err(newer_record(seq)),
+            LogEnd::Damaged { at, .. } => Some(at),
+            LogEnd::Clean | LogEnd::Torn => None,
+        };
+        report.stale += follow.stale;
+        report.torn_fragments += follow.torn_fragments;
+        j.log_records = follow.records as _;
+        let (good_end, needs_newline) = (follow.good_end, follow.needs_newline);
 
         // (a refused change is in no snapshot: without a copy of the log, the next snapshot would lose it)
         if damaged_at.is_some() || refused > 0 {
@@ -1489,10 +1586,10 @@ mod tests_resync {
         }
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, decode_line).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
-        assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 100, decode_line).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 
     /// The retried record is taken only where it continues the log: its number is at most the last one read plus one.
@@ -1505,9 +1602,9 @@ mod tests_resync {
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
         for (last, takes) in [(0, false), (3, false), (4, true), (5, true), (9, true)] {
-            assert_eq!(resync(&line, last).map(|(at, (seq, _))| (at, seq)), takes.then_some((fragment, 5)), "last = {last}");
+            assert_eq!(resync(&line, last, decode_line).map(|(at, (seq, _))| (at, seq)), takes.then_some((fragment, 5)), "last = {last}");
         }
-        assert!(resync(&line, u64::MAX).is_some(), "the largest number never wraps past the record");
+        assert!(resync(&line, u64::MAX, decode_line).is_some(), "the largest number never wraps past the record");
     }
 }
 

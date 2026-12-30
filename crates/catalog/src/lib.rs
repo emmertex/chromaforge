@@ -2469,6 +2469,9 @@ mod tests_record;
 mod tests_repair;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+mod tests_replay;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests_restore;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
