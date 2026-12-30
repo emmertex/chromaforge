@@ -176,7 +176,7 @@ fn error_replies_are_classified_by_status_and_typed_code() {
     for (status, body) in [("500 Internal Server Error", "<html>oops</html>"), ("503 Service Unavailable", "")] {
         let base = serve(move |_, _, _| http(status, "application/json", body.as_bytes()));
         let e = run(OpenAi, &base).unwrap_err();
-        assert!(matches!(&e, GenError::Provider(m) if m.starts_with(&status[..3])), "{e:?}");
+        assert!(matches!(&e, GenError::Failed(m) if m.starts_with(&status[..3])), "{e:?}");
     }
     // status line that is no status at all
     let base = serve(|_, _, _| http("abc nonsense", "application/json", b""));

@@ -98,10 +98,10 @@ fn nothing_to_fill_and_bad_arguments_are_errors() {
     assert!(s.execute("crop.fillEdges", &json!({"mode": "sideways"})).is_err());
     assert!(s.execute("crop.extend", &json!({"on": "yes"})).is_err());
     assert_eq!(s.execute("crop.clearFill", &json!({})).unwrap()["cleared"], false);
-    // generative needs consent and a key, and sends nothing without them
+    // a service is never sent to by a command
     s.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap();
     let e = s.execute("crop.fillEdges", &json!({"mode": "generative", "provider": "openai"})).unwrap_err().to_string();
-    assert!(e.contains("terms"), "{e}");
+    assert!(e.contains("press Send"), "{e}");
     let e = s.execute("crop.fillEdges", &json!({"mode": "generative", "provider": "nobody"})).unwrap_err().to_string();
     assert!(e.contains("unknown provider"), "{e}");
 }
@@ -127,11 +127,13 @@ fn a_generative_fill_comes_from_the_service() {
     let mut s = extended();
     s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
     s.genfill.mock = Some(mock.base.clone());
-    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
+    s.genfill_consent("openai", true).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
     let (before, ..) = render(&mut s);
-    let r = s.execute("crop.fillEdges", &json!({"mode": "generative", "provider": "openai"})).unwrap();
-    assert_eq!((r["filled"]["kind"].clone(), r["filled"]["provider"].clone()), (json!("generative"), json!("openai")), "{r}");
+    crate::genfill_send::testing::fill_edges(&mut s, "openai", "").unwrap();
+    let id = s.active().unwrap();
+    let fill = s.develop_of(id).unwrap().edge_fill.clone().unwrap();
+    assert_eq!((fill.kind, fill.fill.provider.as_str()), (lcc_develop::EdgeFillKind::Generative, "openai"), "{fill:?}");
     assert_eq!(mock.seen().len(), 1, "one request");
     let (px, w, h, blank) = render(&mut s);
     assert!(!blank);

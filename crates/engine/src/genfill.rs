@@ -5,12 +5,11 @@
 //!   spot's [`GenFill`] refers to it. Renders get the files through [`Session::genfill_store`]
 //!   ([`GenStore`]), read on the render thread and kept in a small shared cache. A missing or
 //!   damaged file renders the spot as a content-aware Fill and the panel offers Generate again.
-//! * **Generating** ([`Session::genfill_start`]): only when the user clicked Generate, only to a
-//!   provider whose terms they accepted ([`Session::genfill_consent`]), only with their own key.
-//!   A worker thread loads the photo's full-size source, cuts the context crop around the spot
-//!   ([`plan`]), sends it with the fixed transform ([`Neutral`]), brings the results back to
-//!   linear as-shot light, matches them to the photo around the hole and writes the patches. The
-//!   job holds an activity row with ✕ the whole time.
+//! * **Generating**: a send to a service goes through [`crate::genfill_send`] only: planned from
+//!   the full-size photo, shown, and started by the person's press. The plan cuts the context crop
+//!   around each spot ([`plan`]) and encodes it with the fixed transform ([`Neutral`]); the run
+//!   brings the results back to linear as-shot light, matches them to the photo around the hole
+//!   and writes the patches.
 //! * **Keys and consent** live in the app's settings folder (see [`lcc_genfill::cloud::keys`]).
 //! * **A paid result is never lost** (test note 5). Each generation's patches and a small record of it
 //!   (`<id>.json`: the stroke it was made for, the service, the prompt) are written before it is shown. A finished
@@ -23,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lcc_catalog::{Photo, PhotoId};
@@ -164,21 +163,6 @@ pub enum JobState {
     Cancelled,
 }
 
-/// A running or finished generation.
-pub struct Job {
-    pub photo: PhotoId,
-    pub spot: usize,
-    pub stroke: u64,
-    pub provider: String,
-    /// The spot as it was when the generation started (the result goes back on it whatever happens meanwhile).
-    spot_at: Spot,
-    state: Mutex<JobState>,
-    result: Mutex<Option<Generated>>,
-    cancel: Arc<AtomicBool>,
-    #[cfg(not(target_arch = "wasm32"))]
-    resume: Resume,
-}
-
 /// What trying a failed generation again needs to fetch, rather than pay for again, what the service already
 /// accepted: the same generation (its id, so its files are the same) and the requests the service accepted.
 #[cfg(not(target_arch = "wasm32"))]
@@ -197,20 +181,7 @@ pub struct Resume {
 
 /// How long a service keeps a result to fetch (Black Forest Labs: 10 minutes): a Retry later sends a new request.
 #[cfg(not(target_arch = "wasm32"))]
-const RESUME_FOR: std::time::Duration = std::time::Duration::from_secs(9 * 60);
-
-impl Job {
-    pub fn state(&self) -> JobState {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn set(&self, s: JobState) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = s;
-    }
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
+pub(crate) const RESUME_FOR: std::time::Duration = std::time::Duration::from_secs(9 * 60);
 
 /// What a finished generation made.
 #[derive(Clone, Debug)]
@@ -235,28 +206,15 @@ pub fn effective_prompt(prompt: &str) -> String {
     prompt.trim().to_string()
 }
 
-/// A Generate spot waiting for its turn: one job runs at a time, so a photo's other areas follow the first.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
-pub struct QueuedGen {
-    pub photo: PhotoId,
-    /// The spot, found again by its stroke (spots are added and removed meanwhile).
-    pub stroke: u64,
-    pub provider: lcc_genfill::cloud::Provider,
-    pub prompt: String,
-    /// Generative Fill (`mode: fill`), else Remove.
-    pub fill: bool,
-    pub variations: u32,
-}
-
 /// The session's generative fill state.
 #[derive(Default)]
 pub struct GenfillState {
-    /// The photo's other areas still to generate after the running job (Generate on several areas).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub queue: std::collections::VecDeque<QueuedGen>,
-    /// Areas of the current run that failed, with the error (stroke key, message).
+    /// Planning a send, and the planned one waiting for its press.
+    pub send: crate::genfill_send::SendState,
+    /// Areas of the last run that failed, with the error (stroke key, message).
     pub failed: Vec<(u64, String)>,
+    /// What trying the last run's failed and unsent areas again would send.
+    pub(crate) retry: Option<(crate::genfill_send::Wanted, Vec<Option<String>>)>,
     /// The removal waiting for the user's yes ([`PendingRemoval`]).
     pub pending_removal: Option<PendingRemoval>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,7 +231,7 @@ pub struct GenfillState {
     pub cache: Arc<PatchCache>,
     /// This session's own folder name for a library that is not on disk ([`Session::genfill_dir`]).
     pub scratch: Scratch,
-    pub job: Option<Arc<Job>>,
+    pub job: Option<Arc<crate::genfill_send::Job>>,
     /// The last finished job's warnings or error, for the panel.
     pub last: Option<Result<Generated, String>>,
     /// A generation that failed after the service accepted (and billed) it: Generate or Retry on the same spot with
@@ -385,7 +343,7 @@ impl GenfillState {
             None => serde_json::Value::Null,
         };
         let job = self.job.as_ref();
-        json!({"running": running, "done": done, "total": total, "provider": job.map(|j| j.provider.clone()), "photo": job.map(|j| j.photo.0), "spot": job.map(|j| j.spot), "last": last})
+        json!({"running": running, "done": done, "total": total, "provider": job.map(|j| j.provider.clone()), "photo": job.map(|j| j.photo.0), "spot": job.map(|j| j.area().0), "last": last})
     }
 }
 
@@ -535,7 +493,7 @@ pub fn plan(
 
 impl Plan {
     /// Distance (px) from source pixel centre `(x, y)` to the nearest dab's hole edge (≤ 0 inside).
-    fn field(&self) -> Plane {
+    pub(crate) fn field(&self) -> Plane {
         let [x0, y0, x1, y1] = self.rect;
         let (w, h) = (x1 - x0, y1 - y0);
         let mut d = Plane { width: w, height: h, data: vec![f32::MAX; w * h] };
@@ -556,24 +514,17 @@ impl Plan {
         }
         d
     }
-
-    /// Requests a generation of `variations` takes with `provider` (`remove`: no prompt): one
-    /// for the whole area (some services take one per variation).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn requests(&self, provider: lcc_genfill::cloud::Provider, variations: u32, remove: bool) -> u32 {
-        lcc_genfill::cloud::requests_for(provider, variations, remove)
-    }
 }
 
 /// Crop `[x0,y0,x1,y1)` of `img` resized to `send`.
-fn cut(img: &Rgb32f, c: [usize; 4], send: (usize, usize)) -> Rgb32f {
+pub(crate) fn cut(img: &Rgb32f, c: [usize; 4], send: (usize, usize)) -> Rgb32f {
     let (w, h) = (c[2].saturating_sub(c[0]).max(1), c[3].saturating_sub(c[1]).max(1));
     let crop = Rgb32f::from_fn(w, h, |x, y| img.data.get((c[1] + y) * img.width + c[0] + x).copied().unwrap_or_default());
     if (w, h) == send { crop } else { lcc_raster::resample::resize(&crop, send.0, send.1, lcc_raster::resample::Filter::Mitchell) }
 }
 
 /// The mask of the crop at its send size (255 = generate): the hole's pixels.
-fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
+pub(crate) fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
     let (cw, ch) = ((t.crop[2] - t.crop[0]) as f64, (t.crop[3] - t.crop[1]) as f64);
     let (sw, sh) = t.send;
     let mut m = vec![0u8; sw * sh];
@@ -600,12 +551,12 @@ fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
 
 /// The most memory one variation's copy of the filled area may take (2 GiB: a 170 MP area).
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_VARIATION_BYTES: usize = 2 << 30;
+pub(crate) const MAX_VARIATION_BYTES: usize = 2 << 30;
 
 /// A copy of `base` for one variation to be pasted into, or an error when it is past
 /// [`MAX_VARIATION_BYTES`] or can't be reserved (never an allocation abort).
 #[cfg(not(target_arch = "wasm32"))]
-fn variation_canvas(base: &Rgb32f) -> Result<Rgb32f, String> {
+pub(crate) fn variation_canvas(base: &Rgb32f) -> Result<Rgb32f, String> {
     let too_big = || format!("not enough memory to fill a {}×{} area; paint a smaller area", base.width, base.height);
     let pixels = base.width.checked_mul(base.height).filter(|n| *n == base.data.len());
     if pixels.and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 3]>())).is_none_or(|b| b > MAX_VARIATION_BYTES) {
@@ -619,7 +570,7 @@ fn variation_canvas(base: &Rgb32f) -> Result<Rgb32f, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// One request's results for a tile: decoded to linear light at the crop's native size.
-fn receive(img: &lcc_genfill::cloud::Image, neutral: lcc_genfill::Neutral, t: &Tile) -> Option<Rgb32f> {
+pub(crate) fn receive(img: &lcc_genfill::cloud::Image, neutral: lcc_genfill::Neutral, t: &Tile) -> Option<Rgb32f> {
     let lin = neutral.decode(img.width, img.height, &img.rgb)?;
     Some(to_native(lin, t))
 }
@@ -639,7 +590,7 @@ fn to_native(lin: Rgb32f, t: &Tile) -> Rgb32f {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Paste the result into the working patch `gen` (rect-sized) where the hole and its margin are.
-fn paste(p: &Plan, field: &Plane, t: &Tile, res: &Rgb32f, gen_img: &mut Rgb32f) {
+pub(crate) fn paste(p: &Plan, field: &Plane, t: &Tile, res: &Rgb32f, gen_img: &mut Rgb32f) {
     let [rx0, ry0, rx1, ry1] = p.rect;
     // the whole ring `finish` measures the match over: a part left as the original would read as already matching
     let reach = (p.feather + p.ring) as f32;
@@ -657,12 +608,18 @@ fn paste(p: &Plan, field: &Plane, t: &Tile, res: &Rgb32f, gen_img: &mut Rgb32f) 
 
 #[cfg(not(target_arch = "wasm32"))]
 /// The finished patch of one variation: matched to the photo, with its blend weight.
-fn finish(src: &Rgb32f, p: &Plan, field: &Plane, mut gen_img: Rgb32f, provider: &str, neutral: lcc_genfill::Neutral) -> Result<PatchLayer, String> {
+pub(crate) fn finish(
+    orig: &Rgb32f,
+    p: &Plan,
+    field: &Plane,
+    mut gen_img: Rgb32f,
+    provider: &str,
+    neutral: lcc_genfill::Neutral,
+) -> Result<PatchLayer, String> {
     let [rx0, ry0, rx1, ry1] = p.rect;
-    let orig = Rgb32f::from_fn(rx1 - rx0, ry1 - ry0, |x, y| src.data.get((ry0 + y) * src.width + rx0 + x).copied().unwrap_or_default());
     let area: Vec<bool> = field.data.iter().map(|d| f64::from(*d) < p.feather).collect();
     let ring: Vec<bool> = field.data.iter().map(|d| f64::from(*d) >= p.feather && f64::from(*d) < p.feather + p.ring).collect();
-    let _ = lcc_genfill::matching::match_to_surroundings(&mut gen_img, &orig, &area, &ring);
+    let _ = lcc_genfill::matching::match_to_surroundings(&mut gen_img, orig, &area, &ring);
     // outside the blend area the patch is the photo itself (its weight is 0 there)
     for (i, a) in area.iter().enumerate() {
         if !a && let (Some(g), Some(o)) = (gen_img.data.get_mut(i), orig.data.get(i)) {
@@ -755,26 +712,6 @@ pub fn preview_crop(src: &Rgb32f, p: &Plan) -> Option<(usize, usize, Vec<u8>, Ve
     Some((t.send.0, t.send.1, neutral.encode(&crop), tile_mask(p, &field, t)))
 }
 
-/// What a generation needs, taken from the session on its thread.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct Work {
-    pub provider: lcc_genfill::cloud::Provider,
-    pub key: String,
-    pub endpoint: lcc_genfill::cloud::Endpoint,
-    pub spot: Spot,
-    pub settings: Arc<DevelopSettings>,
-    pub source: crate::media::SourceRef,
-    pub header: lcc_pipeline::SourceInfo,
-    pub prompt: String,
-    /// What the tool asked for (never inferred from the prompt text).
-    pub intent: lcc_genfill::cloud::Intent,
-    pub variations: u32,
-    pub dir: PathBuf,
-    pub id: String,
-    /// What the service accepted so far (kept for a Retry).
-    pub accepted: Arc<lcc_genfill::cloud::Accepted>,
-}
-
 /// The record of a generation kept next to its patches (`<id>.json`), so it can be restored onto the photo
 /// whatever happened to its spot.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -788,101 +725,6 @@ pub struct Record {
 /// Name of generation `id`'s record file.
 pub fn record_name(id: &str) -> String {
     format!("{id}.json")
-}
-
-/// Run a generation (on any thread): load the full-size source, send the crop(s), write the
-/// patches. `progress(done, total)` after each request.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(u32, u32)) -> Result<Generated, String> {
-    use lcc_genfill::cloud::{Control, Request, generate};
-    let source = w.source.load_source()?;
-    let src = source.image.clone();
-    let info = source.info_or(w.header.clone());
-    let lim = Limits::for_provider(w.provider);
-    let p = plan(&w.spot, &w.settings, info.lens.as_ref(), src.width, src.height, lim)?;
-    let remove = w.intent == lcc_genfill::cloud::Intent::Erase;
-    let n = w.variations.clamp(1, MAX_VARIATIONS);
-    let total = p.requests(w.provider, n, remove);
-    if total > MAX_REQUESTS {
-        return Err(format!("this would take {total} requests; paint a smaller area or ask for fewer variations"));
-    }
-    let field = p.field();
-    let [rx0, ry0, rx1, ry1] = p.rect;
-    let base = Rgb32f::from_fn(rx1 - rx0, ry1 - ry0, |x, y| src.data.get((ry0 + y) * src.width + rx0 + x).copied().unwrap_or_default());
-    let ctl =
-        Control { cancel, stall: std::time::Duration::from_secs(180), deadline: std::time::Duration::from_secs(600), accepted: Some(&w.accepted) };
-    progress(0, total);
-    let seed = u64::from_str_radix(&w.id, 16).unwrap_or(1);
-    // one request for the whole area (never several pieces)
-    let t = &p.tile;
-    let crop = cut(&src, t.crop, t.send);
-    let neutral = lcc_genfill::Neutral::for_crop(&crop);
-    let req = Request {
-        width: t.send.0,
-        height: t.send.1,
-        rgb: neutral.encode(&crop),
-        mask: tile_mask(&p, &field, t),
-        prompt: w.prompt.clone(),
-        intent: w.intent,
-        variations: n,
-        seed,
-    };
-    // this computer reports every step; a service is one request
-    let out = if w.provider.is_local() {
-        lcc_genfill::local::generate(&req, cancel, progress)
-    } else {
-        generate(w.provider, &w.key, &w.endpoint, &req, &ctl)
-    }
-    .map_err(|e| e.to_string())?;
-    progress(total, total);
-    let count = out.len().min(n as usize);
-    if count == 0 {
-        return Err("the provider sent no image".into());
-    }
-    let photo_dir = &w.dir;
-    let variants = count as u32;
-    let short = (count < n as usize).then(|| format!("the service sent {count} of the {n} images asked for; the request was not sent again"));
-    let fill = GenFill {
-        id: w.id.clone(),
-        variants,
-        variant: 0,
-        provider: w.provider.info().id.to_string(),
-        prompt: w.prompt.trim().to_string(),
-        stroke: w.spot.stroke_key(),
-        scale: p.scale,
-        made_for: Some(GenStroke { points: w.spot.points.clone(), size: w.spot.size }),
-        earlier: Vec::new(),
-        place: 0,
-    };
-    // one variation at a time, its copy of the area reserved fallibly: the memory a fill takes is one
-    // area's worth whatever the number of variations (patches written before the record are unused
-    // until it is, so a failure part-way leaves nothing shown)
-    for (k, img) in out.iter().take(count).enumerate() {
-        let res = receive(img, neutral, t).ok_or("the provider sent an unreadable image")?;
-        let mut g = variation_canvas(&base)?;
-        paste(&p, &field, t, &res, &mut g);
-        let layer = finish(&src, &p, &field, g, w.provider.info().id, neutral)?;
-        let path = photo_dir.join(fill.file_name(k as u32));
-        write_patch(&path, &layer)?;
-        cache.forget(&path);
-    }
-    // the record that lets it be restored whatever happens to its spot (written before it is shown)
-    let made = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    write_record(&photo_dir.join(record_name(&w.id)), &Record { fill: fill.clone(), made })?;
-    let mut warnings: Vec<String> = short.into_iter().collect();
-    if p.scale < 0.95 {
-        warnings.push(format!(
-            "generated at {:.0} % of the photo's resolution: the filled area is softer than the rest (paint a smaller area for a sharper fill)",
-            p.scale * 100.0
-        ));
-    }
-    // a fall back to another model is said in plain words
-    #[cfg(not(target_arch = "wasm32"))]
-    warnings.extend(lcc_genfill::cloud::take_model_note());
-    if w.endpoint.is_mock() {
-        warnings.push("made by the local mock server (<PREFIX>_GENFILL_MOCK), not a provider".into());
-    }
-    Ok(Generated { fill, warnings })
 }
 
 /// Generative fill's settings files: keys and accepted terms.
@@ -979,246 +821,21 @@ impl crate::Session {
         preview_crop(&src, &small).ok_or_else(|| "nothing to send".into())
     }
 
-    /// [`Session::genfill_preview`] by provider id (an error where generative fill isn't available).
-    pub fn genfill_preview_by_id(&mut self, id: PhotoId, index: usize, provider: &str) -> Result<(usize, usize, Vec<u8>, Vec<u8>), String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let pr = lcc_genfill::cloud::Provider::parse(provider)?;
-            self.genfill_preview(id, index, pr)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (id, index, provider);
-            Err("generative fill is not available in the web version".into())
-        }
-    }
-
     /// Accept (or withdraw) `provider`'s terms.
     pub fn genfill_consent(&mut self, provider: &str, accept: bool) -> Result<(), String> {
         let today: String = (self.clock)().chars().take(10).collect();
         self.genfill.set_consent(provider, accept, &today)
     }
 
-    /// Start generating spot `index` of photo `id` (see the module docs); waits unless
-    /// [`GenfillState::background`]. Returns the finished generation when it waited.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn genfill_start(
-        &mut self,
-        id: PhotoId,
-        index: usize,
-        provider: lcc_genfill::cloud::Provider,
-        prompt: &str,
-        fill: bool,
-        variations: u32,
-    ) -> Result<Option<Generated>, String> {
-        use crate::activity::Cancel;
-        let intent = lcc_genfill::cloud::Intent::of(fill, prompt);
-        if intent == lcc_genfill::cloud::Intent::Fill && prompt.trim().is_empty() {
-            return Err("Generative Fill needs a prompt: write what to add inside the selection".into());
-        }
-        let pid = provider.info().id;
-        // an instruction to remove something goes to the service as a Remove, not as a description of what to paint
-        let prompt = effective_prompt(prompt);
-        let prompt = prompt.as_str();
-        if self.genfill.running() {
-            return Err("a generative fill is already running; wait for it or cancel it".into());
-        }
-        let key = self.genfill.credentials(provider)?;
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
-        let spot = p.develop.spots.get(index).cloned().ok_or("no such spot")?;
-        if spot.points.is_empty() {
-            return Err("the spot has no area".into());
-        }
-        if prompt.chars().count() > 1000 {
-            return Err("the prompt is too long (at most 1000 characters)".into());
-        }
-        // an area too large for one request is refused here, before any activity or upload (the
-        // worker plans again on the full-size source)
-        if p.width >= 16 && p.height >= 16 {
-            plan(&spot, &p.develop, crate::media::render_lens(&p), p.width as usize, p.height as usize, Limits::for_provider(provider))?;
-        }
-        // a generation the service accepted before failing is fetched, not sent (and paid for) again
-        let n = variations.clamp(1, MAX_VARIATIONS);
-        let resume = self
-            .genfill
-            .resume
-            .clone()
-            .filter(|r| {
-                r.photo == id
-                    && r.stroke == spot.stroke_key()
-                    && r.provider == pid
-                    && r.prompt == prompt.trim()
-                    && r.intent == intent
-                    && r.variations == n
-            })
-            .filter(|r| r.at.elapsed() < RESUME_FOR);
-        let (gen_id, accepted) = match &resume {
-            Some(r) => (r.id.clone(), r.accepted.clone()),
-            None => (new_id(id.0), Arc::new(lcc_genfill::cloud::Accepted::default())),
-        };
-        let work = Work {
-            provider,
-            key,
-            endpoint: self.genfill.endpoint(provider)?,
-            spot: spot.clone(),
-            settings: p.develop.clone(),
-            source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
-            header: crate::media::source_info(&p),
-            prompt: prompt.trim().to_string(),
-            intent,
-            variations: n,
-            dir: self.genfill_dir(id),
-            id: gen_id.clone(),
-            accepted: accepted.clone(),
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job = Arc::new(Job {
-            photo: id,
-            spot: index,
-            stroke: spot.stroke_key(),
-            provider: pid.to_string(),
-            spot_at: spot.clone(),
-            state: Mutex::new(JobState::Running { done: 0, total: 0 }),
-            result: Mutex::new(None),
-            cancel: cancel.clone(),
-            resume: Resume {
-                photo: id,
-                stroke: spot.stroke_key(),
-                provider: pid.to_string(),
-                prompt: prompt.trim().to_string(),
-                intent,
-                variations: n,
-                id: gen_id,
-                accepted,
-                at: web_time::Instant::now(),
-            },
-        });
-        let guard = self.activity.start("genfill", "Generating fill", Cancel::Flag(cancel.clone()));
-        guard.detail(provider.info().name);
-        let handle = guard.handle();
-        let cache = self.genfill.cache.clone();
-        let j = job.clone();
-        let body = move || {
-            let progress = |d: u32, t: u32| {
-                handle.progress(u64::from(d), u64::from(t));
-                j.set(JobState::Running { done: d, total: t });
-            };
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&work, &cancel, &cache, &progress)))
-                .unwrap_or_else(|_| Err("the generative fill stopped unexpectedly".into()));
-            match r {
-                Ok(g) => {
-                    *j.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(g);
-                    j.set(JobState::Done);
-                }
-                Err(_) if cancel.load(Ordering::Relaxed) => j.set(JobState::Cancelled),
-                Err(e) => j.set(JobState::Failed(e)),
-            }
-        };
-        self.genfill.job = Some(job.clone());
-        if self.genfill.background {
-            std::thread::Builder::new()
-                .name("genfill".into())
-                .spawn(move || {
-                    let _guard = guard;
-                    body();
-                })
-                .map_err(|e| format!("could not start the generative fill: {e}"))?;
-            return Ok(None);
-        }
-        body();
-        drop(guard);
-        match self.genfill_poll().into_iter().next() {
-            Some(Err(e)) => Err(e),
-            Some(Ok(g)) => Ok(Some(g)),
-            None => Err("the generative fill ended without a result".into()),
-        }
-    }
-
-    /// Apply a finished generation to its spot (one undo step) and report it. Cheap when nothing
-    /// is running: the app calls it every frame.
-    pub fn genfill_poll(&mut self) -> Option<Result<Generated, String>> {
-        let job = self.genfill.job.clone()?;
-        // what the service accepted before a failure or a cancel is kept for a Retry (it is billed)
-        #[cfg(not(target_arch = "wasm32"))]
-        let kept = |s: &mut Self| -> bool {
-            if job.resume.accepted.is_empty() {
-                return false;
-            }
-            s.genfill.resume = Some(Resume { at: web_time::Instant::now(), ..job.resume.clone() });
-            true
-        };
-        #[cfg(target_arch = "wasm32")]
-        let kept = |_: &mut Self| false;
-        let out = match job.state() {
-            JobState::Running { .. } => return None,
-            JobState::Cancelled => {
-                kept(self);
-                Err("cancelled".to_string())
-            }
-            JobState::Failed(e) => {
-                if kept(self) {
-                    Err(format!("{e}. The service already made it: Retry within a few minutes fetches it without paying again."))
-                } else {
-                    Err(e)
-                }
-            }
-            JobState::Done => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.genfill.resume.as_ref().is_some_and(|r| r.id == job.resume.id) {
-                    self.genfill.resume = None;
-                }
-                let g = job.result.lock().unwrap_or_else(PoisonError::into_inner).take();
-                match g {
-                    None => Err("the generative fill ended without a result".into()),
-                    Some(mut g) => self.genfill_apply(&job, &g.fill).map(|note| {
-                        g.warnings.extend(note);
-                        g
-                    }),
-                }
-            }
-        };
-        self.genfill.job = None;
-        self.genfill.last = Some(out.clone());
-        #[cfg(not(target_arch = "wasm32"))]
-        self.genfill_next(&job, &out);
-        Some(out)
-    }
-
-    /// After a job: start the next queued area. A failed area is noted and the rest go on; Cancel drops the rest.
-    /// When the last one is done, a failure among them is what the panel shows (with its Retry).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn genfill_next(&mut self, job: &Job, out: &Result<Generated, String>) {
-        if matches!(out, Err(e) if e == "cancelled") {
-            self.genfill.queue.clear();
-            return;
-        }
-        if let Err(e) = out {
-            self.genfill.failed.push((job.stroke, e.clone()));
-        }
-        while let Some(q) = self.genfill.queue.pop_front() {
-            let index =
-                self.develop_of(q.photo).and_then(|d| d.spots.iter().position(|s| s.stroke_key() == q.stroke && s.mode == SpotMode::Generate));
-            let Some(index) = index else { continue };
-            match self.genfill_start(q.photo, index, q.provider, &q.prompt, q.fill, q.variations) {
-                Ok(_) => return,
-                Err(e) => self.genfill.failed.push((q.stroke, e)),
-            }
-        }
-        if let Some((_, first)) = self.genfill.failed.first() {
-            let n = self.genfill.failed.len();
-            self.genfill.last = Some(Err(format!("{n} area{} could not be generated: {first}", if n == 1 { "" } else { "s" })));
-        }
-    }
-
-    /// The photo's Generate spots that have no fill yet (their strokes), `first` excluded: what Generate on several
-    /// areas sends after it.
-    pub fn genfill_waiting(&self, id: PhotoId, first: usize) -> Vec<u64> {
+    /// The photo's Generate spots that have no fill yet (their index and stroke), `first` excluded: what Generate on
+    /// several areas sends after it.
+    pub fn genfill_waiting(&self, id: PhotoId, first: usize) -> Vec<(usize, u64)> {
         let Some(d) = self.develop_of(id) else { return Vec::new() };
         d.spots
             .iter()
             .enumerate()
             .filter(|(i, s)| *i != first && s.mode == SpotMode::Generate && s.generated.is_none() && !s.points.is_empty())
-            .map(|(_, s)| s.stroke_key())
+            .map(|(i, s)| (i, s.stroke_key()))
             .collect()
     }
 
@@ -1226,33 +843,38 @@ impl crate::Session {
     /// that spot went meanwhile (spots added or deleted before it), else back on its stroke (the spot was moved or
     /// resized meanwhile), else on a spot of its own again (the spot was deleted). Generate Again keeps the spot's
     /// earlier generations. Returns a note when the spot had changed.
-    fn genfill_apply(&mut self, job: &Job, fill: &GenFill) -> Result<Option<String>, String> {
-        let mut d = (*self.develop_of(job.photo).ok_or("the photo is gone")?).clone();
-        let same = |s: &Spot| s.stroke_key() == job.stroke && s.mode == SpotMode::Generate;
+    pub(crate) fn genfill_apply(&mut self, photo: PhotoId, at: usize, stroke: u64, spot_at: &Spot, fill: &GenFill) -> Result<Option<String>, String> {
+        let mut d = (*self.develop_of(photo).ok_or("the photo is gone")?).clone();
+        let same = |s: &Spot| s.stroke_key() == stroke && s.mode == SpotMode::Generate;
         let found = d
             .spots
-            .get(job.spot)
+            .get(at)
             .filter(|s| same(s))
-            .map(|_| job.spot)
+            .map(|_| at)
             .or_else(|| d.spots.iter().position(same))
-            .or_else(|| d.spots.get(job.spot).filter(|s| s.mode == SpotMode::Generate).map(|_| job.spot));
+            .or_else(|| d.spots.get(at).filter(|s| s.mode == SpotMode::Generate).map(|_| at));
         let (index, note) = match found {
             Some(i) if d.spots.get(i).is_some_and(same) => (i, None),
             Some(i) => (i, Some("The spot was changed while it was generating: it is back where the fill was made.".to_string())),
             None => {
-                d.spots.push(Spot { mode: SpotMode::Generate, generated: None, ..job.spot_at.clone() });
+                d.spots.push(Spot { mode: SpotMode::Generate, generated: None, ..spot_at.clone() });
                 (d.spots.len() - 1, Some("The spot was removed while it was generating: it is back with its fill.".to_string()))
             }
         };
         let sp = d.spots.get_mut(index).ok_or("the spot is gone")?;
         sp.mode = SpotMode::Generate;
         sp.generated = Some(match &sp.generated {
-            Some(prev) => prev.followed_by(fill.clone()),
+            Some(prev) => {
+                let mut next = prev.followed_by(fill.clone());
+                next.earlier.retain(|e| e.id != next.id);
+                next.place = next.earlier.len() as u32;
+                next
+            }
             None => fill.clone(),
         });
         sp.put_back();
-        self.set_develop(job.photo, d, "Generative Fill").map_err(|e| e.to_string())?;
-        if self.active() == Some(job.photo) && note.is_some() {
+        self.set_develop(photo, d, "Generative Fill").map_err(|e| e.to_string())?;
+        if self.active() == Some(photo) && note.is_some() {
             self.active_spot = Some(index);
         }
         Ok(note)
@@ -1420,13 +1042,16 @@ impl crate::Session {
 
     /// Cancel the running generation (if any).
     pub fn genfill_cancel(&mut self) -> bool {
-        match &self.genfill.job {
-            Some(j) if matches!(j.state(), JobState::Running { .. }) => {
+        let planning = self.genfill_planning();
+        self.genfill_plan_drop();
+        let running = match &self.genfill.job {
+            Some(j) if self.genfill.running() => {
                 j.cancel();
                 true
             }
             _ => false,
-        }
+        };
+        planning || running
     }
 }
 
@@ -1508,7 +1133,8 @@ mod tests {
             let [x0, y0, x1, y1] = p.rect;
             let mut patch = Rgb32f::filled(x1 - x0, y1 - y0, [0.2, 0.3, 0.4]);
             paste(&p, &field, &p.tile, &shifted, &mut patch);
-            let layer = finish(&src, &p, &field, patch, "test", lcc_genfill::Neutral::for_crop(&src)).unwrap();
+            let orig = Rgb32f::filled(x1 - x0, y1 - y0, [0.2, 0.3, 0.4]);
+            let layer = finish(&orig, &p, &field, patch, "test", lcc_genfill::Neutral::for_crop(&src)).unwrap();
             let centre = layer.rgb.data[(layer.rgb.height / 2) * layer.rgb.width + layer.rgb.width / 2];
             for (got, want) in centre.iter().zip([0.2, 0.3, 0.4]) {
                 assert!((got / want - 1.0).abs() < 0.02, "size {size}: {centre:?}");

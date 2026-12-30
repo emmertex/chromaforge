@@ -216,6 +216,16 @@ fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>
     (names, waiting)
 }
 
+/// What leaving costs while a paid generative fill is on its way: said beside the question to quit or switch.
+fn paid_work(running: &[lcc_engine::activity::TaskInfo]) -> Option<String> {
+    running.iter().any(|t| matches!(t.kind, "genfill" | "genfillEdges")).then(|| {
+        crate::i18n::tr(
+            "A paid generative fill is still on its way: leaving now loses what has not arrived, and it may still be billed. Cancel this to wait for it.",
+        )
+        .to_string()
+    })
+}
+
 /// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
 /// ones it can't stop and may cut off; `None` when none is running.
 pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
@@ -252,7 +262,7 @@ pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Optio
         1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
         n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
     };
-    let parts: Vec<String> = [stops, told, lost, keeps, cut].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, paid_work(&running), told, lost, keeps, cut].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
@@ -319,7 +329,7 @@ pub(crate) fn switch_question(activity: &lcc_engine::activity::Activity) -> Opti
             names = names(&stopping)
         )),
     };
-    let parts: Vec<String> = [stops, told, lost, keeps, waits, winding].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, paid_work(&running), told, lost, keeps, waits, winding].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 

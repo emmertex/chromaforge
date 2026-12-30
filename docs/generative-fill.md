@@ -6,7 +6,7 @@
 |---|---|---|
 | **Remove** | Click = content-matched Heal (re-picks on move); painted stroke = Content-Aware Fill | Auto |
 | **Content-Aware** | Local AI network (MI-GAN default, LaMa optional), `crates/inpaint` | None |
-| **Generative** | FLUX.2 klein on this computer, or a cloud image model (BYO API key); off until set up; sends only on **Generate** | None |
+| **Generative** | FLUX.2 klein on this computer, or a cloud image model (BYO API key); off until set up; sends to a service only on your press | None |
 | **Heal** | Gradient-domain (Poisson) blend: source texture + destination boundary tone/colour | Pin (auto-initialized) |
 | **Clone** | Direct source copy with soft edge | Pin |
 
@@ -43,7 +43,7 @@ else the interpreter; both give ORT's pixels on the test picture (`cargo test -p
 ## Remove modes
 
 - **Generative**: cloud image model you choose and pay for (own API key). Off until set up; nothing is sent until you
-  click **Remove** or **Generate**. The button decides what is asked, never the box's words:
+  press for it in the app ([Sending](#sending)). The button decides what is asked, never the box's words:
   - **Remove**, box empty: erases the selection, continues the background (the service's erase model where it has one).
   - **Remove**, with text: instruction edit ("remove the red cup") inside the selection only. Services with no
     instruction edit (fal.ai) refuse in plain words; the text is never sent to an inpainting model (6 Dec: a
@@ -91,8 +91,29 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 ### Setup, Keys & Consent
 - **Keys:** Pasted in Settings ▸ Generative Fill or via `CHROMAFORGE_GENFILL_<PROVIDER>_KEY`. Saved in `<settings>/genfill-keys.json` (0600 on macOS/Linux; never in catalog, XMP, exports, logs, or command responses; `genfill.providers` shows source + last 4 chars; `genfill.setKey` & `spot.generate` unjournaled; key stripped from provider errors). The file is replaced whole under a lock (`genfill-keys.lock`), so two saves keep both keys and a failed save keeps the old file. A keys file that can't be read, or a saved or environment value that is no key, is reported (`genfill.providers` `keyProblem`, Settings) and nothing is sent: no other key or service stands in, and the file is not written over. Native Keychain/Credential Manager (`crates/sysmem`) is a follow-up.
-- **Consent:** First Generate per provider previews upload crop, resolution, cost, training/provenance summary; **Generate** persists per-provider consent (withdrawable in Settings).
-- **UI:** Panel lists configured providers (**Set Up a Service…** if none), **Variations** (1–4, default 1, persisted), request/cost estimate, and failed-generation **Retry** / **Dismiss**.
+- **Consent:** pressing **Send** in the first Send dialog for a service records consent for it (withdrawable in Settings).
+- **UI:** Panel lists configured providers (**Set Up a Service…** if none), **Variations** (1–4, default 1, persisted), request/cost estimate, **Show What Will Be Sent**, and failed-generation **Retry** (the areas that failed or were not sent, while their photo is the active one, less any given a fill since) / **Dismiss**. A chosen service that is no longer set up is said; no other stands in for it.
+
+### Sending
+
+Every Generate, Remove, Fill Edges and Retry first plans: the photo is loaded, each upload is built (the bytes in the
+plan are the bytes sent), and the price is worked out. Then:
+
+- **At once** only when all of these hold: one area, one request, the service's terms already accepted, a known price,
+  nothing to retry or restore, the plan matches what the panel showed beside the button, and the press was the
+  person's own pointer click.
+- **Otherwise the Send dialog**: a picture of every upload (the area to fill tinted), the prompt, the server and model
+  list, which key pays, requests, price and the service's data policy. **Show What Will Be Sent** opens it at any time;
+  Fill Edges always does. Its **Send** button arms half a second after the dialog opens.
+- **No command sends.** `spot.generate` and `crop.fillEdges` refuse an online service, `genfill.consent` cannot accept
+  one's terms, `genfill.setKey` is refused, and neither `ui.dialog.confirm`, a control surface, a synthetic click nor
+  a synthetic key press presses Send. Scripts can open the dialog; a person decides. With `local` nothing leaves the
+  computer and the commands work.
+- **The run**: one request at a time, each area applied as it arrives (one undo step each). Cancel sends nothing more;
+  what was already sent is still received. Before each request the photo, the key and consent are checked again; if
+  any changed, the rest is not sent. A refused key, missing credit, rate limit, lost connection or a result that
+  cannot be saved stops the run; declined content and a service's own failure on one area do not. A plan lasts 15
+  minutes and holds at most 16 requests.
 
 ### Prices and failures
 - **Price:** `lcc_genfill::cloud::price` computes it from each service's formula for the size sent, for every area Generate will send; shown as *About* or *Up to* (an upper bound), rounded up to the cent, with the date the pricing pages were read (`PRICES_CHECKED`). With `CHROMAFORGE_GENFILL_OPENAI_MODEL` set the price is unknown and shown so.
@@ -119,6 +140,7 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
   whether it trains on uploads. Fill up to $0.05 per MP; erase about $0.02.
 
 ### Testing & Mock Server
+- **Mock in the app:** a send to the mock needs your press too; tests use the harness's person input or `send_by_user`.
 - **Live check (paid):** `GENFILL_REAL=1 cargo run --release -p lcc-engine --example genfill_check` (verified 2026-10-16 with OpenAI `gpt-image-1.5` on wedding photos: 1270 px crop at 81% in 46 s).
 - **Local mock:** `chromaforge-cli genfill-mock --port 18510` + `CHROMAFORGE_GENFILL_MOCK=http://127.0.0.1:18510` (loopback-only; uses local content-aware fill). A value the app can't use stops generation with a message; only an unset or blank one means the real service.
 
@@ -129,10 +151,10 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 | `spot.add` | `{mode: generate, points, size, …}` | a Generative spot (renders as Fill until generated) |
 | `spot.fromMask` | `{mask, mode?: fill\|generate, deleteMask?}` | a spot covering the mask |
 | `genfill.providers` | `{}` | providers, key status (never the key), consent, policy, price for a 1 MP area, `mock` / `mockError` |
-| `genfill.setKey` | `{provider, key \| null}` | stores or forgets your key |
-| `genfill.consent` | `{provider, accept}` | records or withdraws consent |
-| `genfill.plan` | `{index?, provider?, mode?: remove\|fill, variations?, prompt?, previewPath?}` | requests, cost (`usd` this area, `usdTotal` every area, `upTo`), the crop, scale, warnings; sends nothing; an error for an area too large for one request. `previewPath` is a new `.png` file: an existing one is refused |
-| `spot.generate` | `{index?, provider?, mode?: remove\|fill (remove), variations?, prompt?}` | generates (background in the app, activity row with ✕) |
+| `genfill.setKey` | `{provider, key \| null}` | always refused: keys are entered in Settings; scripts use the environment variable |
+| `genfill.consent` | `{provider, accept}` | `local`: enables or disables the model. Online services: `accept: false` withdraws; accepting is refused |
+| `genfill.plan` | `{index?, provider?, mode?: remove\|fill, variations?, prompt?, previewPath?}` | requests and images of the whole send, areas, `leftOut`, cost (`usd` this area, `usdTotal` the send, `upTo`), this area's crop and scale, warnings; sends nothing; an error for an area too large for one request. `previewPath` is a new `.png` file: an existing one is refused |
+| `spot.generate` | `{index?, provider?: local, mode?: remove\|fill (remove), variations?, prompt?, all?}` | generates on this computer (background in the app, activity row with ✕); refused for online services |
 | `spot.variation` | `{index?, variant \| result \| delta}` | which result a spot shows (`result`, `delta`: across every generation kept) |
 | `spot.putBack` | `{index?}` | a moved or resized generated spot back where its fill was made |
 | `genfill.results` | `{}` | every generation in the library for the photo: id, service, prompt, when, the spot that keeps it |
@@ -164,5 +186,5 @@ parts, each adding or subtracting an area (one undo step each):
 
 Compiled into the spot's fill strokes (≤ 900 dabs), so Content-Aware, Heal and Clone read one thing. Remove/Generate on
 it follow `mode` as above (`spot.generate` `mode: remove|fill`; never an instruction prefix in the prompt).
-`spot.generate` with more than one paid request needs `confirm: true`; `all: true` also generates the photo's other
-Generate areas without a fill, one after another (a failed area is noted, Cancel drops the rest).
+`all: true` also generates the photo's other Generate areas without a fill, one after another, as the app's buttons do
+(a failed area is noted, Cancel drops the rest).

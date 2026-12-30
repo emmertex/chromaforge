@@ -48,8 +48,8 @@ fn fill_edges_names_the_service_it_would_use_before_sending_for_a_retired_saved_
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
     h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
     h.app.session.genfill.mock = Some(base);
-    run(&mut h, "genfill.setKey", json!({"provider": "openai", "key": "test-genfill-key-0123456789"}));
-    run(&mut h, "genfill.consent", json!({"provider": "openai", "accept": true}));
+    lcc_engine::genfill_send::set_key_by_user(&mut h.app.session, "openai", Some("test-genfill-key-0123456789")).unwrap();
+    h.app.session.genfill_consent("openai", true).unwrap();
     h.app.ui.view = ViewMode::Detail;
     run(&mut h, "panel.crop", json!({}));
     click(&mut h, "check:cropExtend");
@@ -65,7 +65,11 @@ fn fill_edges_names_the_service_it_would_use_before_sending_for_a_retired_saved_
     assert!(said.iter().any(|t| t.contains("Stability AI") && t.contains("OpenAI")), "{said:?}");
 
     click(&mut h, "button:fillEdgesGenerative");
-    assert!(h.step_until(T, |_| calls.load(Ordering::SeqCst) > 0), "the second press sends");
+    assert!(
+        h.step_until(T, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::GenfillSend { .. }))),
+        "the second press shows what would be sent"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "and sends nothing itself");
 }
 
 /// Someone whose only service was the retired one is told so, not only that none is set up.
@@ -114,8 +118,8 @@ fn the_estimate_follows_an_edit_elsewhere_on_the_photo() {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
     h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
     h.app.session.genfill.mock = Some(service().0);
-    run(&mut h, "genfill.setKey", json!({"provider": "openai", "key": "test-genfill-key-0123456789"}));
-    run(&mut h, "genfill.consent", json!({"provider": "openai", "accept": true}));
+    lcc_engine::genfill_send::set_key_by_user(&mut h.app.session, "openai", Some("test-genfill-key-0123456789")).unwrap();
+    h.app.session.genfill_consent("openai", true).unwrap();
     h.app.ui.view = ViewMode::Detail;
     h.app.ui.genfill_provider = "openai".into();
     h.app.ui.right = crate::state::RightPanel::Remove;

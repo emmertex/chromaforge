@@ -107,7 +107,7 @@
         { "name": "presetsManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across restarts" },
         { "name": "profileManager", "content": "content", "width": 920, "opens": "920 × four fifths of the screen, 900 at most", "least": "560 × 360", "kept": "across restarts" },
         { "name": "deleteEffects", "content": "question", "width": 380 },
-        { "name": "genfillConsent", "content": "question", "width": 380 },
+        { "name": "genfillSend", "content": "question", "width": 380 },
         { "name": "stopWaiting", "content": "question", "width": 380 },
         { "name": "vignettingCreateAnyway", "content": "question", "width": 380 },
         { "name": "vignettingReplace", "content": "question", "width": 380 },

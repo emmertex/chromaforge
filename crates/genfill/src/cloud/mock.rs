@@ -39,6 +39,16 @@ pub struct Seen {
     pub prompt: Option<String>,
     /// The model field it received (OpenAI).
     pub model: Option<String>,
+    /// [`pixel_sum`] of the picture and mask it received, where both were.
+    pub sum: Option<u64>,
+}
+
+/// A checksum of a picture and its mask as received (for tests that compare them with what was shown).
+pub fn pixel_sum(rgb: &[u8], mask: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (rgb, mask).hash(&mut h);
+    h.finish()
 }
 
 struct State {
@@ -268,6 +278,7 @@ fn handle(mut s: TcpStream, st: &State) {
                 return reply_json(&mut s, 400, &json!({"error": {"message": "image and mask must be PNGs of the same size"}}));
             };
             seen.image = Some((w, h));
+            seen.sum = Some(pixel_sum(&rgb, &m));
             let refused = seen.model.clone().filter(|m| st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
             if let Some(m) = refused {
@@ -314,6 +325,7 @@ fn handle(mut s: TcpStream, st: &State) {
                 );
             };
             seen.image = Some((w, h));
+            seen.sum = Some(pixel_sum(&rgb, &m));
             record(seen);
             st.results
                 .lock()

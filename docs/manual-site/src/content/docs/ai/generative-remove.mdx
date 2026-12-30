@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="ai-remove" menu="the Remove tool in the Develop panels" alt="The Remove tool in its Generative mode" />
 
 <Aside type="caution" title="Local or online: your choice">
-With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing is paid for. The online services upload a crop of your photo (never the whole photo or its metadata) to the service you pick; they cost money on your account and some may train on uploads. The consent dialog shows an online service's cost and policy before its first use.
+With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing is paid for. The online services upload a crop of your photo (for Fill Edges, a reduced copy of the visible part of it), never its metadata, to the service you pick; they cost money on your account and some may train on uploads. Nothing is sent without your click in the app.
 </Aside>
 
 - **Where**: Edit ▸ **Remove**, the Generative tool (cloud icon). Paint over the area, then choose what happens inside it: **Remove** erases it (leave the text box empty) or follows your text as an instruction ("remove the glare", "make the shirt white"); **Generate** adds what your text says ("add a tree", "add a shadow", "add sun flare"). Either one changes only the area you painted. The Remove panel acts only on what you paint in it: it has no button that generates into a mask.
@@ -20,7 +20,10 @@ With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing i
 - **This computer (FLUX.2 klein)**: an open model (Apache-2.0) run through ONNX Runtime, on the graphics card when it can. It does all three jobs, needs no key or consent and costs nothing. It is quick with about 8 GB of graphics memory; on the processor alone a fill takes minutes. It works at up to 1024 px per fill, so large areas come out softer, and it is less exact than the online services. The first fill after starting the app loads the model, which takes a little longer.
 - **Online services**: OpenAI (default) and Black Forest Labs do all three jobs (erase, follow your text, add from your text). fal.ai erases only; a text request needs OpenAI or Black Forest Labs. Settings ▸ Generative Fill lists what each is best at, its limits, price for a 1 MP area, whether it trains on uploads and what marks it adds. Model names live in one table in the source, so a service's newer model is a one-line change. Stability AI is no longer offered: it retired the service Chromaforge used on 10 December 2026. Photos you filled with it are unchanged; if it was the service you last used and no other is set up, the Remove panel, Fill Edges and Settings ▸ Generative Fill say so.
 - **What it costs**: the panel says **About** or **Up to** an amount for everything **Generate** will send, worked out from the service's published prices for the size of each area (hover it for the date they were read). Your service's bill is what counts.
-- **First Generate per service** shows the crop, its size and the cost, and how many areas are sent when more than one has no fill; **Remove** or **Generate** records consent for that service. Settings withdraws it.
+- **The Send window** shows exactly what will be uploaded, the prompt, the service, which key pays, the number of requests and the price. It opens the first time you use a service, when more than one request would be made (several areas or variations), when the price isn't known, for Fill Edges, for every retry, and whenever you click **Show What Will Be Sent**. Its **Send** button works half a second after the window opens; pressing it the first time also accepts that service's terms. Settings withdraws that.
+- **One click sends** only the plain case: one area, one request, a known price shown in the panel, and a service you have used before.
+- **Scripts can't send.** Commands, the control server, automation and control surfaces can open the Send window but can't press **Send**, accept a service's terms or save a key. The model on this computer works from scripts as before.
+- **Cancel and Retry**: **Cancel** sends nothing more; what was already sent still arrives. **Retry**, while that photo is still in front, shows the areas that failed or were not sent; an area you have filled since is left out. If the photo changes while several areas are being sent, the rest are not sent. If you quit or switch catalogs while a paid fill is on its way, the app says what that costs.
 - **Variations**: 1 to 4, each a paid result with an online service. Generate Again keeps earlier results; **Restore** brings back any past fill.
 - **When a service says no**: the message tells a refused key, an account that may not use the model, missing credit, too many requests and declined content apart. If a service sends fewer images than you asked for, you are told, and the request is not sent again.
 - **One request or none.** An area too large for one request is refused before anything is sent. A large area is downscaled and the patch comes out softer (the panel says so).
@@ -31,6 +34,8 @@ With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing i
 <Shot name="ai-settings-genfill" alt="Settings, Generative Fill tab: a card per service with its key field" />
 
 <NeedsImage what="A distraction removed with Generative on the demo photo, spot pin visible, variation arrows" />
+
+<NeedsImage what="The Send window: the picture that will be uploaded, tinted where it will be filled, with server, key, requests and price" />
 
 ## Limits
 

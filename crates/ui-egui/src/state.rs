@@ -3192,15 +3192,11 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
-    /// Before a generative fill provider is used for the first time: what is uploaded (the crop,
-    /// shown), the provider's data policy and the cost; OK agrees and generates spot `index`.
-    GenfillConsent {
-        provider: String,
-        index: usize,
-        prompt: String,
-        /// Generative Fill (invent what the prompt says) rather than Remove.
-        fill: bool,
-        variations: u32,
+    /// A planned send to a generative fill service: what is uploaded (shown), where, the price and
+    /// the service's data policy. Only its own Send button, pressed by the person, sends
+    /// ([`crate::panels::genfill_send`]); OK and `ui.dialog.confirm` do not.
+    GenfillSend {
+        plan: String,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
     /// `task` and `warning` are shown as given (translated, names in); confirming runs `activity.cancel` for `id`.

@@ -76,7 +76,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `messages.settings` / `notifications.testFire` | `{size?, opacity?, displayMs?, position?, background?}` / `{kind}` | Message styling (`size` 0.5–2, `opacity` 0.1–1, `displayMs` 500–10000); test notification |
 | `ui.clipboard` | `{action: cut\|copy\|paste, text?}` | Focused `TextField` clipboard |
 | `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3. (The *command* `ui.setValue {id, value}`, run with `engine.execute`, is another thing: it moves one interface value such as `ui.brushSize`; see `command_list`) |
-| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Confirm/cancel open dialog |
+| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Confirm/cancel open dialog. The generative fill Send window cannot be confirmed this way: sending to a paid service needs the user's own press |
 | `ui.dropFiles` | `{paths: [...], hover?}` | Simulate OS drag hover (`dropOverlay`) or file drop |
 | `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png` |
 | `activity.list` / `activity.cancel` | — / `{id}` or `{all: true}` | Inspect/cancel background tasks |

@@ -217,7 +217,7 @@ a window whose size is kept *across restarts* keeps its place as long.
 | `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
 | `dialogs.rs`: profileManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across restarts | the middle | until quit | yes |
 | `dialogs.rs`: deleteEffects | question | no | 380 | – | – | the middle | while open | yes |
-| `dialogs.rs`: genfillConsent | question | no | 380 | – | – | the middle | while open | yes |
+| `dialogs.rs`: genfillSend | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: stopWaiting | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: vignettingCreateAnyway | question | no | 380 | – | – | the middle | while open | yes |
 | `dialogs.rs`: vignettingReplace | question | no | 380 | – | – | the middle | while open | yes |

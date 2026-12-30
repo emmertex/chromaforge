@@ -406,6 +406,8 @@ pub enum GenError {
     Refused(String),
     /// Network, timeouts, TLS.
     Network(String),
+    /// The service failed this one request (a server error, or a task it reports as failed): the next one may work.
+    Failed(String),
     /// Anything else the provider said.
     Provider(String),
     /// Generating on this computer failed (the model is missing, can't load, ran out of memory…).
@@ -426,7 +428,7 @@ impl std::fmt::Display for GenError {
             GenError::RateLimited(e) => write!(f, "too many requests, try again in a minute: {e}"),
             GenError::Refused(e) => write!(f, "the provider declined to generate this: {e}"),
             GenError::Network(e) => write!(f, "could not reach the provider: {e}"),
-            GenError::Provider(e) => write!(f, "the provider returned an error: {e}"),
+            GenError::Failed(e) | GenError::Provider(e) => write!(f, "the provider returned an error: {e}"),
             GenError::Local(e) => write!(f, "{e}"),
         }
     }
@@ -493,6 +495,11 @@ impl Endpoint {
             Some(v) => Endpoint::mock(v).map_err(|e| unusable(&e)),
             None => Err(unusable("it is not text")),
         }
+    }
+
+    /// The server requests are sent to, as shown to the user before a send.
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     pub fn is_mock(&self) -> bool {
@@ -741,6 +748,7 @@ fn check_status(p: Provider, status: u16, body: &[u8]) -> Result<(), GenError> {
         (None, 403) if p == Provider::Fal => GenError::Payment(text),
         (None, 403) => GenError::NoAccess(text),
         (None, 429) => GenError::RateLimited(text),
+        (None, 500..=599) => GenError::Failed(format!("{status}: {text}")),
         (None, _) => GenError::Provider(format!("{status}: {text}")),
     })
 }
@@ -797,27 +805,80 @@ fn openai_size(w: usize, h: usize) -> &'static str {
     }
 }
 
-/// Run one generation (module docs); results come back in the provider's sizes.
-pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
+/// The models a request of `intent` may be sent to with `p`, in the order tried. Only OpenAI has more than one: a
+/// typed "no such model" (not billed) moves on to the next. The user's own model (`<PREFIX>_GENFILL_OPENAI_MODEL`) is
+/// the whole list.
+pub fn models_for(p: Provider, intent: Intent) -> Vec<String> {
+    let info = p.info();
+    let first = match intent {
+        Intent::Erase => info.remove_model,
+        Intent::Edit => info.edit_model,
+        Intent::Fill => info.fill_model,
+    };
+    if p != Provider::OpenAi {
+        return vec![first.to_string()];
+    }
+    if let Some(own) = openai_model_override() {
+        return vec![own];
+    }
+    let mut models = vec![first.to_string()];
+    for m in OPENAI_MODELS {
+        if !models.iter().any(|x| x == m) {
+            models.push(m.to_string());
+        }
+    }
+    models
+}
+
+/// What the caller decides about a generation's requests while they are made.
+pub struct Posting<'a> {
+    /// The models that may be asked ([`models_for`]); nothing else is.
+    pub models: &'a [String],
+    /// Asked before every request that carries the picture or is billed: `false` sends nothing more.
+    pub may_post: &'a dyn Fn() -> bool,
+    /// Whether the user asked to stop: work still queued at the service is asked to be dropped. What the service has
+    /// accepted is still waited for.
+    pub stopping: &'a dyn Fn() -> bool,
+}
+
+/// What a generation came to: every picture that arrived, and why it stopped short, when it did.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub images: Vec<Image>,
+    pub error: Option<GenError>,
+}
+
+impl Outcome {
+    fn failed(e: GenError) -> Outcome {
+        Outcome { images: Vec::new(), error: Some(e) }
+    }
+}
+
+/// Run one generation (module docs); results come back in the provider's sizes. The one way out of this crate to a
+/// service: the engine calls it only for a send the user approved.
+pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control, post: &Posting) -> Outcome {
     if p.is_local() {
-        return local(r, ctl);
+        return match local(r, ctl) {
+            Ok(images) => Outcome { images, error: None },
+            Err(e) => Outcome::failed(e),
+        };
     }
     let key = key.trim();
     if key.is_empty() {
-        return Err(GenError::NoKey);
+        return Outcome::failed(GenError::NoKey);
     }
     if r.width == 0 || r.height == 0 || r.width.checked_mul(r.height) != Some(r.mask.len()) || r.mask.len().checked_mul(3) != Some(r.rgb.len()) {
-        return Err(GenError::Provider("the crop and its mask differ in size".into()));
+        return Outcome::failed(GenError::Provider("the crop and its mask differ in size".into()));
     }
     let text = r.prompt.trim();
     match r.intent {
         Intent::Fill | Intent::Edit if text.is_empty() => {
-            return Err(GenError::Provider(
+            return Outcome::failed(GenError::Provider(
                 "write what to do first: Generative Fill needs a prompt, and so does Remove with an instruction (leave Remove empty to erase)".into(),
             ));
         }
         Intent::Edit if p.info().edit_model.is_empty() => {
-            return Err(GenError::Provider(format!(
+            return Outcome::failed(GenError::Provider(format!(
                 "{} cannot follow a written instruction when removing: clear the text to erase the area, or choose OpenAI or Black Forest Labs",
                 p.info().name
             )));
@@ -826,13 +887,14 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     }
     let n = r.variations.clamp(1, 8);
     let started = Instant::now();
-    let out = match p {
-        Provider::OpenAi => openai(key, at, r, n, ctl),
-        Provider::Bfl => (0..n).map(|i| bfl(key, at, r, i, ctl, started)).collect(),
-        Provider::Fal => fal(key, at, r, n, ctl, started),
-        Provider::Local => local(r, ctl),
+    let mut out = Vec::new();
+    let done = match p {
+        Provider::OpenAi => openai(key, at, r, n, ctl, post, &mut out),
+        Provider::Bfl => (0..n).try_for_each(|i| bfl(key, at, r, i, ctl, started, post).map(|image| out.push(image))),
+        Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out),
+        Provider::Local => local(r, ctl).map(|images| out.extend(images)),
     };
-    out.map_err(|e| match e {
+    let error = done.err().map(|e| match e {
         GenError::Unauthorized(t) => GenError::Unauthorized(redact(&t, key)),
         GenError::NoAccess(t) => GenError::NoAccess(redact(&t, key)),
         GenError::NoModel(t) => GenError::NoModel(redact(&t, key)),
@@ -840,9 +902,23 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
         GenError::RateLimited(t) => GenError::RateLimited(redact(&t, key)),
         GenError::Refused(t) => GenError::Refused(redact(&t, key)),
         GenError::Network(t) => GenError::Network(redact(&t, key)),
+        GenError::Failed(t) => GenError::Failed(redact(&t, key)),
         GenError::Provider(t) => GenError::Provider(redact(&t, key)),
         e => e,
-    })
+    });
+    Outcome { images: out, error }
+}
+
+/// [`post_generation`] with the default models and nothing held back, for the tests of the requests themselves.
+#[cfg(test)]
+pub(crate) fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
+    let models = models_for(p, r.intent);
+    let may_post = || !ctl.cancel.load(Ordering::Relaxed);
+    let outcome = post_generation(p, key, at, r, ctl, &Posting { models: &models, may_post: &may_post, stopping: &|| false });
+    match outcome.error {
+        Some(e) => Err(e),
+        None => Ok(outcome.images),
+    }
 }
 
 /// The models tried on OpenAI's edits endpoint, newest first (from OpenAI's image docs, 2026-12). `<PREFIX>_GENFILL_OPENAI_MODEL`
@@ -859,43 +935,43 @@ pub fn take_model_note() -> Option<String> {
     MODEL_NOTE.with(|n| n.borrow_mut().take())
 }
 
-fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
-    let mut models: Vec<String> = openai_model_override().into_iter().collect();
-    let first = match r.intent {
-        Intent::Erase => OPENAI.remove_model,
-        Intent::Edit => OPENAI.edit_model,
-        Intent::Fill => OPENAI.fill_model,
-    };
-    for m in std::iter::once(first).chain(OPENAI_MODELS) {
-        if !models.iter().any(|x| x == m) {
-            models.push(m.to_string());
-        }
-    }
+fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, post: &Posting, out: &mut Vec<Image>) -> Result<(), GenError> {
     let mut skipped: Vec<String> = Vec::new();
-    for (k, model) in models.iter().enumerate() {
-        match openai_with(model, key, at, r, n, ctl) {
-            Ok(v) => {
+    for (k, model) in post.models.iter().enumerate() {
+        let had = out.len();
+        match openai_with(model, key, at, r, n, ctl, post, out) {
+            Ok(()) => {
                 if !skipped.is_empty() {
                     let note = format!("OpenAI did not offer '{}' to your account, so '{model}' made this one.", skipped.join("', '"));
                     MODEL_NOTE.with(|n| *n.borrow_mut() = Some(note));
                 }
-                return Ok(v);
+                return Ok(());
             }
-            Err(GenError::NoModel(_)) if k + 1 < models.len() => skipped.push(model.clone()),
+            // (only before anything came back: a picture already made is never asked for again of another model)
+            Err(GenError::NoModel(_)) if k + 1 < post.models.len() && out.len() == had => skipped.push(model.clone()),
             Err(e) => return Err(e),
         }
     }
     Err(GenError::Provider("no OpenAI image model could be used".into()))
 }
 
-fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
+#[allow(clippy::too_many_arguments)]
+fn openai_with(
+    model: &str,
+    key: &str,
+    at: &Endpoint,
+    r: &Request,
+    n: u32,
+    ctl: &Control,
+    post: &Posting,
+    out: &mut Vec<Image>,
+) -> Result<(), GenError> {
     let (image, mask) = pngs(Provider::OpenAi, r)?;
     let prompt = match r.intent {
         Intent::Erase => REMOVE_PROMPT.to_string(),
         Intent::Edit => edit_prompt(r.prompt.trim()),
         Intent::Fill => fill_prompt(r.prompt.trim()),
     };
-    let mut out = Vec::new();
     // one request returns up to per_request images; a short reply is never asked for again (it would be billed again)
     let mut left = n;
     while left > 0 {
@@ -912,7 +988,7 @@ fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: 
             .file("image", "image.png", "image/png", &image)
             .file("mask", "mask.png", "image/png", &mask);
         let (ct, body) = m.finish();
-        if ctl.cancel.load(Ordering::Relaxed) {
+        if !(post.may_post)() {
             return Err(GenError::Cancelled);
         }
         let (status, reply) =
@@ -929,7 +1005,7 @@ fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: 
             out.push(decode_b64_png(b)?);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline.
@@ -978,7 +1054,7 @@ fn fetch_image(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<I
     decode_png(&bytes)
 }
 
-fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: Instant) -> Result<Image, GenError> {
+fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: Instant, post: &Posting) -> Result<Image, GenError> {
     let (image, mask) = pngs(Provider::Bfl, r)?;
     let seed = r.seed.wrapping_add(u64::from(i)) % 4_294_967_294;
     let (path, body) = match r.intent {
@@ -1003,6 +1079,9 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         Some(p) => p,
         None => {
             let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
+            if !(post.may_post)() {
+                return Err(GenError::Cancelled);
+            }
             let (status, reply) = call("POST", &at.url(&path)?, &headers, Some(&body), ctl)?;
             check_status(Provider::Bfl, status, &reply)?;
             let v = json_body(&reply)?;
@@ -1017,13 +1096,15 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         "Ready" => Ok(true),
         "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
         s if s.contains("Moderated") => Err(GenError::Refused(s.to_string())),
+        s @ ("Error" | "Failed") => Err(GenError::Failed(format!("status {s}"))),
         s => Err(GenError::Provider(format!("status {s}"))),
     })?;
     let sample = res.pointer("/result/sample").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no result image".into()))?;
     fetch_image(Provider::Bfl, at, sample, ctl)
 }
 
-fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: Instant) -> Result<Vec<Image>, GenError> {
+#[allow(clippy::too_many_arguments)]
+fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: Instant, post: &Posting, out: &mut Vec<Image>) -> Result<(), GenError> {
     let (image, mask) = pngs(Provider::Fal, r)?;
     let erase = r.intent == Intent::Erase;
     let (img_uri, mask_uri) = (format!("data:image/png;base64,{}", b64_encode(&image)), format!("data:image/png;base64,{}", b64_encode(&mask)));
@@ -1041,6 +1122,9 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             Some(a) => a,
             None => {
                 let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
+                if !(post.may_post)() {
+                    return Err(GenError::Cancelled);
+                }
                 let (status, reply) = call("POST", &at.url(&format!("/{model}"))?, &headers, Some(&body), ctl)?;
                 check_status(Provider::Fal, status, &reply)?;
                 let v = json_body(&reply)?;
@@ -1055,6 +1139,17 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
                     .ok_or_else(|| GenError::Provider("no result address in the reply".into()))?
                     .to_string();
                 ctl.remember(Provider::Fal, slot, json!({"status": status_url, "response": response_url}));
+                // stopped while this was on its way: ask the service to drop it, if it has not started it
+                // (the status read below says what happened; one already running finishes and is fetched)
+                if (post.stopping)()
+                    && let Some(cancel_url) = v.get("cancel_url").and_then(Value::as_str)
+                {
+                    match at.follow(Provider::Fal, cancel_url).and_then(|u| call("PUT", &u, &headers[..1], None, ctl)) {
+                        Ok((status, _)) if (200..300).contains(&status) => {}
+                        Ok((status, _)) => log::info!("generative fill: the queued request was not cancelled ({status})"),
+                        Err(e) => log::info!("generative fill: the queued request was not cancelled ({e})"),
+                    }
+                }
                 (status_url, response_url)
             }
         };
@@ -1080,7 +1175,6 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         imgs.into_iter().take(asked as usize).map(|u| fetch_image(Provider::Fal, at, u, ctl)).collect()
     };
     if erase {
-        let mut out = Vec::new();
         for slot in 0..n {
             out.extend(one(
                 slot,
@@ -1089,7 +1183,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
                 1,
             )?);
         }
-        Ok(out)
+        Ok(())
     } else {
         one(
             0,
@@ -1097,6 +1191,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             json!({"prompt": r.prompt.trim(), "image_url": img_uri, "mask_url": mask_uri, "num_images": n.min(FAL.per_request), "output_format": "png", "safety_tolerance": "2", "sync_mode": true, "seed": r.seed % 4_294_967_294}),
             n.min(FAL.per_request),
         )
+        .map(|images| out.extend(images))
     }
 }
 

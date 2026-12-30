@@ -313,12 +313,12 @@ fn a_generative_fill_decodes_a_photo_for_its_file_content() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
     s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
     s.genfill.mock = Some(mock.base.clone());
-    s.execute("genfill.consent", &serde_json::json!({"provider": "openai", "accept": true})).unwrap();
-    s.execute("genfill.setKey", &serde_json::json!({"provider": "openai", "key": KEY})).unwrap();
+    s.genfill_consent("openai", true).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
     s.execute("spot.add", &serde_json::json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
     assert_decodes_for_the_photos_content("spot.generate", &mut s, &probe, full_source_uncached(&probe), |s| {
         // (what the service makes of the probe's 16-pixel picture is not what is asked: only that it decoded for it)
-        let _ = s.execute("spot.generate", &serde_json::json!({"provider": "openai"}));
+        let _ = crate::genfill_send::testing::generate(s, serde_json::json!({"provider": "openai"}));
     });
 }
 

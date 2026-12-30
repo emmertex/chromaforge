@@ -374,6 +374,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
     if let Err(e) = event_budget(app.synthetic.len(), &req.method, p) {
         return err(e);
     }
+    // whatever is asked from outside, nothing is sent to a paid service for a moment
+    crate::panels::genfill_send::outside(app);
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
@@ -831,6 +833,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                     d,
                     crate::state::Dialog::Import { .. }
                         | crate::state::Dialog::SamModel { .. }
+                        | crate::state::Dialog::GenfillSend { .. }
                         | crate::state::Dialog::SmartRules { .. }
                         | crate::state::Dialog::SaveEffect { .. }
                         | crate::state::Dialog::CaptureTime { .. }

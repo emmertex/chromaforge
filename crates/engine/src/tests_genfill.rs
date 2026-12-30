@@ -71,21 +71,15 @@ fn blue() -> Filler {
 }
 
 #[test]
-fn generate_needs_consent_and_a_key_and_never_shows_the_key() {
+fn a_send_needs_a_key_and_the_press_and_never_shows_the_key() {
     let dir = temp("consent");
     let (mut s, mock) = session(&dir, mean_filler());
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
-    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
-    assert!(e.contains("terms"), "{e}");
-    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
-    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
+    let e = crate::genfill_send::testing::generate(&mut s, json!({"provider": "openai"})).unwrap_err();
     assert!(e.contains("API key"), "{e}");
-    let r = s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
-    assert_eq!(r["configured"], true);
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
     let listing = s.execute("genfill.providers", &json!({})).unwrap();
-    for v in [&r, &listing] {
-        assert!(!v.to_string().contains(KEY), "the key is never returned: {v}");
-    }
+    assert!(!listing.to_string().contains(KEY), "the key is never returned: {listing}");
     let local = listing["providers"].as_array().unwrap().iter().find(|p| p["local"] == true).unwrap();
     assert_eq!(local["configured"], false);
     assert_eq!(local["consented"], false);
@@ -93,15 +87,26 @@ fn generate_needs_consent_and_a_key_and_never_shows_the_key() {
     let openai = listing["providers"].as_array().unwrap().iter().find(|p| p["id"] == "openai").unwrap().clone();
     assert_eq!(
         (openai["consented"].clone(), openai["keySource"].clone(), openai["keyHint"].clone()),
-        (json!(true), json!("settings"), json!("6789"))
+        (json!(false), json!("settings"), json!("6789"))
     );
-    // setKey is never journaled (the key stays out of every log)
+    // planning sends nothing and accepts nothing
+    let wanted = crate::genfill_send::testing::wanted(&s, &json!({"provider": "openai"}));
+    s.genfill_plan_start(wanted).unwrap();
+    s.genfill_plan_poll().unwrap().unwrap();
+    let view = s.genfill_plan_view().unwrap();
+    assert_eq!(view.key_hint, "6789");
+    assert!(!format!("{view:?}").contains(KEY), "{view:?}");
+    assert!(mock.seen().is_empty() && !s.genfill.consented("openai"));
+    // the press accepts the terms and sends
+    crate::genfill_send::send_by_user(&mut s, &view.id).unwrap();
+    assert!(s.genfill.consented("openai"));
+    assert_eq!(posts(&mock), 1);
+    // nothing of it is journaled (the key stays out of every log)
     assert!(!s.journal.iter().any(|(_, p)| p.to_string().contains(KEY)));
-    // nothing went to the provider before Generate
-    assert!(mock.seen().is_empty());
     // a key the provider refuses: an error without the key in it
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": "wrong-key-0000000000"})).unwrap();
-    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some("wrong-key-0000000000")).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.2, 0.2]], "size": 0.03})).unwrap();
+    let e = crate::genfill_send::testing::generate(&mut s, json!({"provider": "openai"})).unwrap_err();
     assert!(e.contains("refused") && !e.contains("wrong-key-0000000000"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -110,16 +115,13 @@ fn generate_needs_consent_and_a_key_and_never_shows_the_key() {
 fn a_generated_patch_renders_under_later_white_balance_and_exposure() {
     let dir = temp("render");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     let before = pixel(&mut s, 0.5, 0.5);
     let plan = s.execute("genfill.plan", &json!({"provider": "bfl", "variations": 2})).unwrap();
     assert_eq!((plan["requests"].as_u64(), plan["soft"].as_bool()), (Some(2), Some(false)), "{plan}");
-    // two paid requests are confirmed first
-    let e = s.execute("spot.generate", &json!({"provider": "bfl", "variations": 2})).unwrap_err().to_string();
-    assert!(e.contains("paid requests"), "{e}");
-    let r = s.execute("spot.generate", &json!({"provider": "bfl", "variations": 2, "confirm": true})).unwrap();
+    let r = crate::genfill_send::testing::generate(&mut s, json!({"provider": "bfl", "variations": 2})).unwrap();
     assert_eq!(r["generated"]["variants"], 2, "{r}");
     let id = s.active().unwrap();
     let sp = s.develop_of(id).unwrap().spots[0].clone();
@@ -199,8 +201,8 @@ fn a_fill_is_one_request_or_none() {
     });
     let (mut s, mock) = session(&dir, slow);
     s.genfill.background = true;
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    s.genfill_consent("openai", true).unwrap();
     let id = s.active().unwrap();
     let (pw, ph) = (s.catalog.photo(id).unwrap().width, s.catalog.photo(id).unwrap().height);
     assert!(pw.max(ph) >= 3000, "the demo photo is large enough to test this ({pw}×{ph})");
@@ -209,7 +211,7 @@ fn a_fill_is_one_request_or_none() {
     s.execute("spot.add", &json!({"mode": "generate", "points": pts, "size": 0.2})).unwrap();
     let e = s.execute("genfill.plan", &json!({"provider": "openai"})).unwrap_err().to_string();
     assert!(e.ends_with(crate::genfill::TOO_LARGE), "{e}");
-    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
+    let e = crate::genfill_send::testing::generate(&mut s, json!({"provider": "openai"})).unwrap_err();
     assert!(e.ends_with("The model can't take an area this large. Please select a smaller area."), "{e}");
     assert_eq!(generations(&mock), 0, "nothing was sent");
     assert!(s.genfill.job.is_none() && !s.activity.list().iter().any(|t| t.kind == "genfill"), "no job, no activity row");
@@ -219,11 +221,14 @@ fn a_fill_is_one_request_or_none() {
     let plan = s.execute("genfill.plan", &json!({"provider": "openai"})).unwrap();
     assert_eq!(plan["requests"], 1, "{plan}");
     assert!(plan["usd"].as_f64().unwrap() > 0.0 && plan["crop"]["w"].as_u64().unwrap() > 0, "{plan}");
-    assert_eq!(s.execute("spot.generate", &json!({"provider": "openai", "prompt": "a lawn"})).unwrap()["started"], true);
+    assert_eq!(
+        crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai", "prompt": "a lawn"})).unwrap()["started"],
+        true
+    );
     // a background generation holds a cancellable activity row until it is applied, one at a time
     let rows = s.activity.list();
     assert!(rows.iter().any(|t| t.kind == "genfill" && t.cancellable), "{:?}", rows.iter().map(|t| t.kind).collect::<Vec<_>>());
-    assert!(s.execute("spot.generate", &json!({"provider": "openai"})).is_err(), "one at a time");
+    assert!(crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai"})).is_err(), "one at a time");
     let t0 = std::time::Instant::now();
     let done = loop {
         if let Some(r) = s.genfill_poll() {
@@ -245,10 +250,10 @@ fn a_fill_is_one_request_or_none() {
 fn generated(tag: &str, provider: &str) -> (Session, MockServer, std::path::PathBuf) {
     let dir = temp(tag);
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": provider, "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": provider, "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, provider, Some(KEY)).unwrap();
+    s.genfill_consent(provider, true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    s.execute("spot.generate", &json!({"provider": provider})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": provider})).unwrap();
     (s, mock, dir)
 }
 
@@ -321,7 +326,7 @@ fn a_paid_generation_is_never_lost() {
 
     // Generate Again keeps the earlier result
     s.set_develop(id, made, "Edit Spot").unwrap();
-    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl"})).unwrap();
     let second = shown(&s, 0).unwrap();
     assert_ne!(g, second);
     let r = s.execute("spot.variation", &json!({"delta": -1})).unwrap();
@@ -360,10 +365,19 @@ fn a_finished_generation_lands_whatever_happened_to_its_spot() {
         std::thread::sleep(std::time::Duration::from_millis(150));
         (blue())(w, h, rgb, mask, v)
     });
-    let (mut s, _mock) = session(&dir, slow);
+    let (mut s, mock) = session(&dir, slow);
     s.genfill.background = true;
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
+    // the run asks the session before it sends: poll until the request is at the service
+    let sent = |s: &mut Session, n: usize| {
+        let t0 = std::time::Instant::now();
+        while posts(&mock) < n {
+            assert!(s.genfill_poll().is_none(), "finished before it was sent");
+            assert!(t0.elapsed().as_secs() < 60, "never sent");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     let wait = |s: &mut Session| {
         let t0 = std::time::Instant::now();
         loop {
@@ -376,14 +390,16 @@ fn a_finished_generation_lands_whatever_happened_to_its_spot() {
     };
     // moved while generating
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl"})).unwrap();
+    sent(&mut s, 1);
     s.execute("spot.update", &json!({"index": 0, "move": [0.05, 0.0]})).unwrap();
     let r = wait(&mut s).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("back where the fill was made")), "{:?}", r.warnings);
     assert_eq!(shown(&s, 0).as_deref(), Some(r.fill.id.as_str()));
     // deleted while generating
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.2, 0.3]], "size": 0.03})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "bfl", "index": 1})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl", "index": 1})).unwrap();
+    sent(&mut s, 2);
     s.execute("spot.delete", &json!({"index": 1})).unwrap();
     let r = wait(&mut s).unwrap();
     assert_eq!(shown(&s, 1).as_deref(), Some(r.fill.id.as_str()), "the spot came back with its fill");
@@ -396,14 +412,14 @@ fn a_finished_generation_lands_whatever_happened_to_its_spot() {
 fn retry_fetches_an_accepted_generation_instead_of_paying_again() {
     let dir = temp("resume");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     mock.drop_next("/v1/get_result", 3);
-    let e = s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap_err().to_string();
+    let e = crate::genfill_send::testing::generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
     assert!(e.contains("Retry") && e.contains("without paying again"), "{e}");
     assert_eq!(posts(&mock), 1);
-    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl"})).unwrap();
     assert_eq!(posts(&mock), 1, "fetched, not bought again");
     assert!(shown(&s, 0).is_some());
     assert!(s.genfill.resume.is_none());
@@ -448,17 +464,14 @@ fn the_question_names_the_mask_and_its_share() {
 fn every_selected_area_is_generated_not_only_the_first() {
     let dir = temp("two-areas");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.25, 0.3]], "size": 0.03})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.75, 0.7]], "size": 0.03})).unwrap();
     let id = s.active().unwrap();
     let plan = s.execute("genfill.plan", &json!({"provider": "bfl", "index": 0})).unwrap();
     assert_eq!(plan["areas"], 2, "the estimate counts both areas: {plan}");
-    // two areas mean two sets of paid requests: confirmed first
-    let e = s.execute("spot.generate", &json!({"provider": "bfl", "index": 0, "all": true})).unwrap_err().to_string();
-    assert!(e.contains("paid requests"), "two areas are confirmed first: {e}");
-    s.execute("spot.generate", &json!({"provider": "bfl", "index": 0, "all": true, "confirm": true})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, json!({"provider": "bfl", "index": 0, "all": true})).unwrap();
     let d = s.develop_of(id).unwrap();
     assert!(
         d.spots.iter().all(|sp| sp.shown_gen().is_some()),
@@ -475,10 +488,10 @@ fn remove_and_generate_route_by_mode_never_by_the_words() {
     let words = "Remove red patch from skin. Leave the necklace as it is";
     let run = |params: Value| {
         let (mut s, mock) = session(&dir, blue());
-        s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-        s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+        crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+        s.genfill_consent("bfl", true).unwrap();
         s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-        s.execute("spot.generate", &params).unwrap();
+        crate::genfill_send::testing::generate(&mut s, params.clone()).unwrap();
         mock.seen().into_iter().map(|x| x.path).collect::<Vec<String>>()
     };
     // Remove with text: instruction edit (FLUX.2 [pro]), never erase or the old FLUX.1 Fill inpaint
@@ -493,10 +506,10 @@ fn remove_and_generate_route_by_mode_never_by_the_words() {
     assert!(paths.iter().any(|p| p.contains("erase")), "{paths:?}");
     // a service with no instruction edit says so before anything is sent
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "fal", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "fal", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "fal", Some(KEY)).unwrap();
+    s.genfill_consent("fal", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    assert!(s.execute("spot.generate", &json!({"provider": "fal", "prompt": words})).is_err());
+    assert!(crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "fal", "prompt": words})).is_err());
     assert!(mock.seen().is_empty(), "nothing sent");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -505,13 +518,13 @@ fn remove_and_generate_route_by_mode_never_by_the_words() {
 fn an_instruction_edit_changes_the_photo_only_inside_the_spot() {
     let dir = temp("instruction-inside");
     let (mut s, _mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     let far = pixel(&mut s, 0.1, 0.1);
     let near_before = pixel(&mut s, 0.5, 0.5);
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     // (the service returns the whole picture blue: only the spot may show it)
-    s.execute("spot.generate", &json!({"provider": "bfl", "prompt": "make it blue"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl", "prompt": "make it blue"})).unwrap();
     assert_eq!(pixel(&mut s, 0.1, 0.1), far, "far from the spot nothing changes");
     assert_ne!(pixel(&mut s, 0.5, 0.5), near_before, "inside the spot the edit shows");
     let _ = std::fs::remove_dir_all(dir);
@@ -530,12 +543,12 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
         (mean_filler())(w, h, rgb, mask, v)
     });
     let (mut s, _mock) = session(&dir, filler);
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     let before = pixel(&mut s, 0.5, 0.5);
     let around = ring_mean(&mut s);
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "bfl"})).unwrap();
     let (w, h, rgb, mask) = sent.lock().unwrap().clone().expect("the provider was sent a request");
     assert_eq!((rgb.len(), mask.len()), (w * h * 3, w * h));
     // the mask marks a hole (white = fill), and a small one
@@ -562,13 +575,13 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
 fn a_model_openai_will_not_give_falls_back_to_the_next_and_says_so() {
     let dir = temp("model-fallback");
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    s.genfill_consent("openai", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     let first = lcc_genfill::cloud::OPENAI_MODELS[0];
     let second = lcc_genfill::cloud::OPENAI_MODELS[1];
     mock.reject_model(first);
-    let r = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap();
+    let r = crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai"})).unwrap();
     let models: Vec<Option<String>> = mock.seen().into_iter().filter(|x| x.path == "/v1/images/edits").map(|x| x.model).collect();
     assert_eq!(models, vec![Some(first.to_string()), Some(second.to_string())], "one refused try, one that worked: {models:?}");
     let note = r["warnings"].to_string();
@@ -588,7 +601,6 @@ fn stability_is_retired_and_says_so() {
     assert_eq!(ids, ["local", "openai", "bfl", "fal"]);
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     for (cmd, params) in [
-        ("genfill.setKey", json!({"provider": "stability", "key": KEY})),
         ("genfill.consent", json!({"provider": "stability", "accept": true})),
         ("genfill.plan", json!({"provider": "stability"})),
         ("spot.generate", json!({"provider": "stability"})),
@@ -596,8 +608,7 @@ fn stability_is_retired_and_says_so() {
         let e = s.execute(cmd, &params).unwrap_err().to_string();
         assert!(e.contains("retired"), "{cmd}: {e}");
     }
-    let id = s.active().unwrap();
-    let e = s.genfill_preview_by_id(id, 0, "stability").unwrap_err();
+    let e = crate::genfill_send::set_key_by_user(&mut s, "stability", Some(KEY)).unwrap_err();
     assert!(e.contains("retired"), "{e}");
     s.execute("crop.extend", &json!({"on": true})).unwrap();
     s.execute("crop.drag", &json!({"handle": "left", "from": [0.0, 0.5], "to": [-0.3, 0.5]})).unwrap();
@@ -622,10 +633,10 @@ fn a_stored_stability_key_and_consent_are_ignored() {
     let list = s.execute("genfill.providers", &json!({})).unwrap();
     let openai = list["providers"].as_array().unwrap().iter().find(|p| p["id"] == "openai").unwrap().clone();
     assert_eq!((openai["configured"].as_bool(), openai["consented"].as_bool()), (Some(true), Some(true)), "{openai}");
-    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.genfill_consent("bfl", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "openai"})).unwrap();
+    crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai"})).unwrap();
     assert!(shown(&s, 0).is_some());
     for (file, has) in [("genfill-keys.json", ["openai", "bfl"]), ("genfill-consent.json", ["openai", "bfl"])] {
         let v: Value = serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap();
@@ -669,8 +680,8 @@ fn an_edit_made_with_stability_looks_the_same() {
 fn ready(tag: &str) -> (Session, MockServer, std::path::PathBuf) {
     let dir = temp(tag);
     let (mut s, mock) = session(&dir, blue());
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
-    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    s.genfill_consent("openai", true).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
     (s, mock, dir)
 }
@@ -714,9 +725,9 @@ fn a_broken_key_is_named_and_nothing_is_sent() {
         assert_eq!(p["configured"], true, "{p}");
         assert!(p["keyProblem"].as_str().is_some_and(|e| e.contains("can't be read")), "{p}");
     }
-    let e = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap_err().to_string();
+    let e = crate::genfill_send::testing::generate(&mut s, json!({"provider": "openai"})).unwrap_err();
     assert!(e.contains("genfill-keys.json"), "{e}");
-    assert!(s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).is_err());
+    assert!(crate::genfill_send::set_key_by_user(&mut s, "bfl", Some(KEY)).is_err());
     assert_eq!(std::fs::read(dir.join("genfill-keys.json")).unwrap(), b"{damaged");
     assert!(mock.seen().is_empty());
     let _ = std::fs::remove_dir_all(dir);
@@ -731,7 +742,7 @@ fn an_unusable_mock_setting_sends_nothing() {
         assert!(list["mock"] == false && list["mockError"].is_string(), "{bad}: {list}");
         let plan = s.execute("genfill.plan", &json!({"provider": "openai"})).unwrap();
         assert!(!plan["warnings"].as_array().unwrap().is_empty(), "{bad}: {plan}");
-        assert!(s.execute("spot.generate", &json!({"provider": "openai"})).is_err(), "{bad}");
+        assert!(crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai"})).is_err(), "{bad}");
     }
     assert!(mock.seen().is_empty());
     s.genfill.mock = Some(mock.base.clone());
@@ -744,7 +755,7 @@ fn an_unusable_mock_setting_sends_nothing() {
 fn a_short_reply_is_said_and_not_asked_for_again() {
     let (mut s, mock, dir) = ready("short-reply");
     mock.send_at_most(1);
-    let r = s.execute("spot.generate", &json!({"provider": "openai", "variations": 3})).unwrap();
+    let r = crate::genfill_send::testing::generate(&mut s, serde_json::json!({"provider": "openai", "variations": 3})).unwrap();
     assert_eq!(r["generated"]["variants"], 1, "{r}");
     assert!(r["warnings"].to_string().contains("1 of the 3"), "{r}");
     assert_eq!(posts(&mock), 1);
@@ -791,7 +802,7 @@ fn a_saved_key_file_is_private() {
     let file = dir.join("genfill-keys.json");
     std::fs::write(&file, b"{}").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
+    crate::genfill_send::set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(dir);
 }

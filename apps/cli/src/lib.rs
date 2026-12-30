@@ -1604,7 +1604,7 @@ fn genfill_mock(args: &[String]) -> Result<(), String> {
     let server =
         lcc_genfill::cloud::mock::MockServer::start(port, key.as_deref(), filler).map_err(|e| format!("genfill-mock: 127.0.0.1:{port}: {e}"))?;
     eprintln!(
-        "{} genfill-mock: listening on {} ({fill} fill{}); set {}={} for {}",
+        "{} genfill-mock: listening on {} ({fill} fill{}); set {}={} for {} (a send still needs your press in the app)",
         lcc_brand::CLI_BINARY,
         server.base,
         if key.is_some() { ", key required" } else { "" },

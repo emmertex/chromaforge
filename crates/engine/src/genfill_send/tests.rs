@@ -1,0 +1,478 @@
+//! The gate (only the person's press sends), and what a run sends.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::testing::{self, set_up, wanted};
+use super::{NEEDS_PRESS, PLAN_TTL, send_by_user, set_key_by_user};
+use crate::Session;
+use lcc_genfill::cloud::mock::{MockServer, mean_filler, pixel_sum};
+
+const KEY: &str = "test-genfill-key-0123456789";
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-genfill-gate-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A demo session wired to a mock service, with `areas` Generate spots and no key yet.
+fn session(tag: &str, areas: usize) -> (Session, MockServer, PathBuf) {
+    let dir = temp(tag);
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let mut s = Session::with_demo();
+    s.genfill.keys = crate::genfill::key_store(Some(dir.join("genfill-keys.json")));
+    s.genfill.mock = Some(mock.base.clone());
+    for i in 0..areas {
+        let at = 0.25 + 0.2 * i as f64;
+        s.execute("spot.add", &json!({"mode": "generate", "points": [[at, at]], "size": 0.03})).unwrap();
+    }
+    (s, mock, dir)
+}
+
+fn posts(mock: &MockServer) -> usize {
+    mock.seen().iter().filter(|x| x.method == "POST").count()
+}
+
+fn generate(s: &mut Session, p: Value) -> Result<Value, String> {
+    testing::generate(s, p)
+}
+
+/// Plan `p` and leave it waiting for its press.
+fn plan(s: &mut Session, p: Value) -> String {
+    let w = wanted(s, &p);
+    s.genfill_plan_start(w).unwrap();
+    s.genfill_plan_poll().unwrap().unwrap();
+    s.genfill_plan_view().unwrap().id
+}
+
+/// Poll the run until `done` says so.
+fn poll_until(s: &mut Session, what: &str, mut done: impl FnMut(&mut Session) -> bool) {
+    let started = Instant::now();
+    while !done(s) {
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn no_command_sends_accepts_terms_or_saves_a_key() {
+    let (mut s, mock, dir) = session("commands", 1);
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+    for accepted in [false, true] {
+        if accepted {
+            s.genfill_consent("openai", true).unwrap();
+        }
+        for p in [json!({}), json!({"provider": "openai"}), json!({"provider": "openai", "confirm": true, "all": true})] {
+            let e = refused(&mut s, "spot.generate", p.clone());
+            assert!(e.contains(NEEDS_PRESS), "{p}: {e}");
+        }
+        assert_eq!(s.genfill.consented("openai"), accepted);
+    }
+    s.genfill_consent("openai", false).unwrap();
+    let e = refused(&mut s, "genfill.consent", json!({"provider": "openai", "accept": true}));
+    assert!(e.contains("in the app"), "{e}");
+    assert!(!s.genfill.consented("openai"));
+    for p in [json!({"provider": "openai", "key": "another-key-000000000"}), json!({"provider": "openai", "key": ""})] {
+        let e = refused(&mut s, "genfill.setKey", p);
+        assert!(e.contains("in Settings"), "{e}");
+    }
+    assert_eq!(s.execute("genfill.providers", &json!({})).unwrap()["providers"][1]["keyHint"], "6789");
+    s.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap_or_default();
+    s.execute("crop.extend", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap();
+    let e = refused(&mut s, "crop.fillEdges", json!({"mode": "generative", "provider": "openai"}));
+    assert!(e.contains(NEEDS_PRESS), "{e}");
+    assert!(s.edge_fill.job.is_none() && s.genfill.job.is_none());
+    assert_eq!(posts(&mock), 0, "{:?}", mock.seen());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_plan_is_sent_once_and_only_as_it_was_shown() {
+    let (mut s, mock, dir) = session("stale", 1);
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    let refused = |s: &mut Session, id: &str, why: &str| {
+        let e = send_by_user(s, id).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+        assert!(!s.genfill.consented("openai"), "a refused press accepts nothing");
+    };
+    // another id
+    plan(&mut s, json!({}));
+    refused(&mut s, "0000", "not waiting");
+    // the photo changed since
+    let id = plan(&mut s, json!({}));
+    s.execute("spot.update", &json!({"index": 0, "move": [0.1, 0.0]})).unwrap();
+    refused(&mut s, &id, "the photo changed");
+    // the key changed since
+    let id = plan(&mut s, json!({}));
+    set_key_by_user(&mut s, "openai", Some("another-key-000000000")).unwrap();
+    refused(&mut s, &id, "the API key changed");
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    // another library since
+    let id = plan(&mut s, json!({}));
+    s.library_generation += 1;
+    refused(&mut s, &id, "the photo changed");
+    // dropped
+    let id = plan(&mut s, json!({}));
+    s.genfill_plan_drop();
+    refused(&mut s, &id, "not waiting");
+    assert_eq!(posts(&mock), 0);
+    // as shown: sent, and not a second time
+    let id = plan(&mut s, json!({}));
+    send_by_user(&mut s, &id).unwrap();
+    assert!(send_by_user(&mut s, &id).is_err());
+    assert_eq!(posts(&mock), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_plan_lasts_a_quarter_of_an_hour() {
+    let made = web_time::Instant::now();
+    assert!(!super::native::expired(made, made));
+    assert!(!super::native::expired(made, made + PLAN_TTL - Duration::from_millis(1)));
+    assert!(super::native::expired(made, made + PLAN_TTL));
+    // (a clock read before the plan was made is not "expired")
+    assert!(!super::native::expired(made + Duration::from_secs(1), made));
+    assert_eq!(PLAN_TTL, Duration::from_secs(900));
+}
+
+#[test]
+fn one_send_takes_at_most_sixteen_requests() {
+    use lcc_genfill::cloud::{Intent, Provider};
+    let mut t = super::native::Tally::new();
+    for _ in 0..4 {
+        assert!(t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 4, 0));
+    }
+    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1, 0), "the 17th request");
+    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1, 1), "nothing is added once an area was left out");
+    assert_eq!((t.totals.requests, t.totals.areas, t.totals.left_out), (16, 4, 2));
+    // the model on this computer has no limit: nothing is paid for
+    let mut t = super::native::Tally::new();
+    for _ in 0..17 {
+        assert!(t.add(Provider::Local, Intent::Erase, (512, 512), 1, 0));
+    }
+    assert_eq!((t.totals.areas, t.totals.left_out), (17, 0));
+}
+
+#[test]
+fn every_area_is_in_the_plan_and_its_price() {
+    let (mut s, mock, dir) = session("totals", 2);
+    set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    let index = s.active_spot.unwrap();
+    plan(&mut s, json!({"provider": "bfl", "index": index}));
+    let one = s.genfill_plan_view().unwrap();
+    plan(&mut s, json!({"provider": "bfl", "index": index, "all": true}));
+    let two = s.genfill_plan_view().unwrap();
+    assert_eq!((one.totals.areas, one.totals.requests, one.pictures), (1, 1, 1), "{one:?}");
+    assert_eq!((two.totals.areas, two.totals.requests, two.pictures), (2, 2, 2), "{two:?}");
+    assert!(two.totals.cents.unwrap() > one.totals.cents.unwrap(), "{:?} {:?}", two.totals, one.totals);
+    assert_eq!(posts(&mock), 0, "planning sends nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_is_posted_is_what_the_plan_shows() {
+    let (mut s, mock, dir) = session("pictures", 0);
+    set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
+    s.execute("crop.extend", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap();
+    let photo = s.active().unwrap();
+    let edges = super::Wanted { photo, job: super::WantedJob::Edges, provider: "openai".into(), prompt: String::new(), fill: false, variations: 1 };
+    s.genfill_plan_start(edges).unwrap();
+    s.genfill_plan_poll().unwrap().unwrap();
+    let view = s.genfill_plan_view().unwrap();
+    assert!(view.edges && view.pictures == 1, "{view:?}");
+    let shown = {
+        let (w, h, rgb, mask) = s.genfill_plan_picture(0).unwrap();
+        ((w, h), pixel_sum(rgb, mask))
+    };
+    assert!(mock.seen().is_empty(), "nothing is sent before the press");
+    send_by_user(&mut s, &view.id).unwrap();
+    let sent = mock.seen().into_iter().find(|x| x.method == "POST").unwrap();
+    assert_eq!((sent.image.unwrap(), sent.sum.unwrap()), shown);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_service_without_a_key_is_not_swapped_for_another() {
+    let (mut s, mock, dir) = session("swap", 1);
+    set_up(&mut s, "openai", KEY);
+    let e = generate(&mut s, json!({"provider": "bfl"})).unwrap_err();
+    assert!(e.contains("API key"), "{e}");
+    assert_eq!(posts(&mock), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn after_cancel_nothing_more_is_sent() {
+    let (mut s, mock, dir) = session("cancel", 3);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    let photo = s.active().unwrap();
+    generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap();
+    poll_until(&mut s, "never sent", |s| {
+        assert!(s.genfill_poll().is_none());
+        posts(&mock) == 1
+    });
+    assert!(s.genfill_cancel());
+    let mut out = None;
+    poll_until(&mut s, "never finished", |s| {
+        out = s.genfill_poll();
+        out.is_some()
+    });
+    assert_eq!(posts(&mock), 1);
+    // what was sent is still used, and the rest can be tried again
+    let filled = s.develop_of(photo).unwrap().spots.iter().filter(|x| x.shown_gen().is_some()).count();
+    assert_eq!(filled, 1, "{out:?}");
+    let retry = s.genfill_retry().expect("two areas were not sent");
+    assert!(matches!(&retry.job, super::WantedJob::Areas(a) if a.len() == 2), "{retry:?}");
+    assert_eq!(posts(&mock), 1, "asking what to try again sends nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_refused_key_stops_the_run() {
+    let (mut s, mock, dir) = session("bad-key", 3);
+    set_up(&mut s, "bfl", "wrong-key-0000000000");
+    let e = generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap_err();
+    assert!(e.contains("refused"), "{e}");
+    assert_eq!(posts(&mock), 1, "{e}");
+    let retry = s.genfill_retry().unwrap();
+    assert!(matches!(&retry.job, super::WantedJob::Areas(a) if a.len() == 3), "{retry:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_change_to_the_photo_stops_what_was_not_sent_yet() {
+    let (mut s, mock, dir) = session("changed", 2);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap();
+    poll_until(&mut s, "never sent", |s| {
+        assert!(s.genfill_poll().is_none());
+        posts(&mock) == 1
+    });
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9]})).unwrap();
+    let mut out = None;
+    poll_until(&mut s, "never finished", |s| {
+        out = s.genfill_poll();
+        out.is_some()
+    });
+    assert_eq!(posts(&mock), 1);
+    assert!(format!("{out:?}").contains("the photo changed"), "{out:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Poll a background run to its end.
+fn finish(s: &mut Session) -> Result<crate::genfill::Generated, String> {
+    let mut out = None;
+    poll_until(s, "never finished", |s| {
+        out = s.genfill_poll();
+        out.is_some()
+    });
+    out.unwrap()
+}
+
+/// Poll until the first request has gone, then wait, without answering, for the run to ask for its second.
+fn until_it_asks_again(s: &mut Session, mock: &MockServer) {
+    poll_until(s, "never sent", |s| {
+        assert!(s.genfill_poll().is_none());
+        posts(mock) == 1
+    });
+    poll_until(s, "never asked again", |s| super::native::asking(s.genfill.job.as_ref().unwrap()));
+}
+
+#[test]
+fn cancel_while_the_run_waits_to_send_sends_nothing() {
+    let (mut s, mock, dir) = session("cancel-asking", 3);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap();
+    until_it_asks_again(&mut s, &mock);
+    assert!(s.genfill_cancel());
+    let out = finish(&mut s);
+    assert_eq!(posts(&mock), 1, "{out:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_result_still_owed_for_part_of_an_area_is_fetched_not_bought_again() {
+    let (mut s, mock, dir) = session("partial", 1);
+    set_up(&mut s, "bfl", KEY);
+    s.genfill.background = true;
+    let photo = s.active().unwrap();
+    generate(&mut s, json!({"provider": "bfl", "variations": 3})).unwrap();
+    until_it_asks_again(&mut s, &mock);
+    // the second request is accepted, and its picture does not arrive (every try of it)
+    mock.drop_next("/mock/sample/", 3);
+    let e = finish(&mut s).unwrap_err();
+    assert!(e.contains("without paying again"), "{e}");
+    assert_eq!(posts(&mock), 2, "{e}");
+    let filled = |s: &Session| s.develop_of(photo).unwrap().spots[0].generated.clone().unwrap();
+    assert_eq!(filled(&s).variants, 1);
+    let retry = s.genfill_retry().expect("the area is short of what was asked");
+    s.genfill_plan_start(retry.clone()).unwrap();
+    poll_until(&mut s, "never planned", |s| s.genfill_plan_poll().is_some());
+    let view = s.genfill_plan_view().unwrap();
+    assert_eq!((view.resumed, view.totals.requests), (2, 1), "only the third is new: {view:?}");
+    send_by_user(&mut s, &view.id).unwrap();
+    finish(&mut s).unwrap();
+    assert_eq!(posts(&mock), 3);
+    let fill = filled(&s);
+    assert_eq!((fill.variants, fill.earlier.len()), (3, 0), "one generation, now whole: {fill:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_run_over_many_areas_finishes_in_the_app_and_says_what_it_left() {
+    let (mut s, mock, dir) = session("many", 0);
+    set_up(&mut s, "bfl", KEY);
+    for i in 0..5 {
+        let at = 0.15 + 0.17 * i as f64;
+        s.execute("spot.add", &json!({"mode": "generate", "points": [[at, at]], "size": 0.02})).unwrap();
+    }
+    s.genfill.background = true;
+    let photo = s.active().unwrap();
+    generate(&mut s, json!({"provider": "bfl", "all": true, "variations": 4})).unwrap();
+    let g = finish(&mut s).unwrap();
+    assert_eq!(posts(&mock), 16, "{:?}", g.warnings);
+    assert_eq!(s.develop_of(photo).unwrap().spots.iter().filter(|x| x.shown_gen().is_some()).count(), 4);
+    let first = g.warnings.first().unwrap();
+    assert!(first.contains("1 area more to send"), "what was left is the line a toast shows: {:?}", g.warnings);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_area_that_cannot_be_planned_is_named_when_the_run_ends() {
+    let (mut s, mock, dir) = session("skipped", 1);
+    set_up(&mut s, "bfl", KEY);
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.02, 0.02], [0.98, 0.98]], "size": 0.5})).unwrap();
+    s.execute("spot.select", &json!({"index": 0})).unwrap();
+    let out = generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap();
+    assert_eq!(posts(&mock), 1);
+    assert!(out["warnings"][0].as_str().unwrap().starts_with("left out: "), "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn retry_is_for_the_photo_in_front_and_not_for_an_area_filled_since() {
+    let (mut s, mock, dir) = session("retry", 3);
+    set_up(&mut s, "bfl", "wrong-key-0000000000");
+    generate(&mut s, json!({"provider": "bfl", "all": true})).unwrap_err();
+    let photo = s.active().unwrap();
+    let areas = |s: &Session| match s.genfill_retry().map(|r| r.job) {
+        Some(super::WantedJob::Areas(a)) => a.len(),
+        _ => 0,
+    };
+    assert_eq!(areas(&s), 3);
+    let other = s.catalog.photos().map(|p| p.id).find(|id| *id != photo).unwrap();
+    s.execute("library.select", &json!({"ids": [other.0]})).unwrap();
+    assert_eq!(areas(&s), 0, "not while another photo is in front");
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(areas(&s), 3);
+    // one is given a fill (as restoring a saved one does)
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    let stroke = d.spots[1].stroke_key();
+    d.spots[1].generated = Some(lcc_develop::GenFill { id: "0123456789abcdef".into(), variants: 1, stroke, ..Default::default() });
+    s.set_develop(photo, d, "test").unwrap();
+    assert_eq!(areas(&s), 2);
+    assert_eq!(posts(&mock), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_finished_run_is_read_before_the_next_one_starts() {
+    let (mut s, mock, dir) = session("unread", 1);
+    set_up(&mut s, "openai", KEY);
+    s.genfill.background = true;
+    generate(&mut s, json!({})).unwrap();
+    poll_until(&mut s, "never finished", |s| {
+        s.genfill_answer_waiting();
+        !s.genfill.running()
+    });
+    assert!(generate(&mut s, json!({})).unwrap_err().contains("still being put"));
+    assert_eq!(posts(&mock), 1);
+    finish(&mut s).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every Rust source file under `dir`.
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n != "target") {
+                sources(&path, out);
+            }
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The gate holds only while these have no other callers. A new one is a way to spend money, upload a photo, accept
+/// terms or change a key without the person: put it through a plan and their press, or their own button, instead.
+#[test]
+fn the_post_and_the_press_have_no_other_callers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let mut files = Vec::new();
+    sources(&root.join("crates"), &mut files);
+    sources(&root.join("apps"), &mut files);
+    assert!(files.len() > 100, "the sources were not found under {}", root.display());
+    let calls = |name: &str, allowed: &[&[&str]]| {
+        for f in &files {
+            let Ok(text) = std::fs::read(f) else { continue };
+            let text = String::from_utf8_lossy(&text);
+            if !text.contains(&format!("{name}(")) {
+                continue;
+            }
+            let ok = allowed.iter().any(|parts| {
+                let tail: PathBuf = parts.iter().collect();
+                f.ancestors().any(|a| a.ends_with(&tail))
+            });
+            assert!(ok, "{name} is called from {}", f.display());
+        }
+    };
+    calls("post_generation", &[&["crates", "genfill"], &["crates", "engine", "src", "genfill_send"], &["genfill_send", "native.rs"]]);
+    calls(
+        "send_by_user",
+        &[
+            &["crates", "engine", "src", "genfill_send"],
+            &["genfill_send.rs"],
+            &["engine", "src", "tests_genfill.rs"],
+            &["ui-egui", "src", "panels", "genfill.rs"],
+            &["ui-egui", "src", "panels", "genfill_send.rs"],
+            &["engine", "examples", "genfill_check.rs"],
+        ],
+    );
+    calls(
+        "set_key_by_user",
+        &[
+            &["crates", "engine", "src", "genfill_send"],
+            &["genfill_send.rs"],
+            &["engine", "src", "tests_genfill.rs"],
+            &["engine", "src", "tests_expand.rs"],
+            &["engine", "src", "tests_source_key.rs"],
+            &["ui-egui", "src", "panels", "genfill.rs"],
+            &["ui-egui", "src", "tests_genfill_send.rs"],
+            &["ui-egui", "src", "tests_genfill_retired.rs"],
+            &["engine", "examples", "genfill_check.rs"],
+        ],
+    );
+    // (the command refuses `accept: true` for a service: `no_command_sends_accepts_terms_or_saves_a_key`)
+    calls(
+        "genfill_consent",
+        &[
+            &["crates", "engine", "src"],
+            &["ui-egui", "src", "panels", "genfill.rs"],
+            &["ui-egui", "src", "tests_genfill_send.rs"],
+            &["ui-egui", "src", "tests_genfill_retired.rs"],
+        ],
+    );
+}

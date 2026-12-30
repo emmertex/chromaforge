@@ -1554,7 +1554,7 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::start::toast_error::Generative Fill failed: {e}",
+   "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast_error::Generative Fill failed: {e}",
    "class": "failure"
   },
   {
@@ -1571,10 +1571,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Accept {}'s terms first: generate a fill once with the Remove tool's Generative mode, which shows what is sent.",
    "class": "guidance"
   },
   {
@@ -1607,6 +1603,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::failed::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::body::toast_error::<e>",
    "class": "failure"
   },
   {

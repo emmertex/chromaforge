@@ -96,6 +96,7 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+pub mod genfill_send;
 pub mod guard;
 pub mod hdr_texture;
 pub mod history_groups;
