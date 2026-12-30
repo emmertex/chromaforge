@@ -545,12 +545,19 @@ fn a_surveys_hdr_photo_at_100_percent_has_the_loupes_pixels() {
 }
 
 /// The screen pixels of `area`, keyed by the photo pixel each shows, of a photo drawn 1:1 at `img`.
+/// What a toast covers is left out: a background job's message ("Previews ready…") comes up when the
+/// job ends, at any moment.
 fn photo_pixels(h: &Headless, img: Rect, area: Rect) -> std::collections::HashMap<(i64, i64), egui::Color32> {
     let screen = h.paint();
     let area = area.intersect(img);
+    // (with room for its shadow)
+    let toasts: Vec<Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("toast:")).map(|(_, r)| r.expand(16.0)).collect();
     let mut out = std::collections::HashMap::new();
     for y in area.top().ceil() as usize..area.bottom().floor() as usize {
         for x in area.left().ceil() as usize..area.right().floor() as usize {
+            if toasts.iter().any(|t| t.contains(pos2(x as f32, y as f32))) {
+                continue;
+            }
             if let Some(p) = screen.pixels.get(y * screen.size[0] + x) {
                 out.insert(((x as f32 - img.left()).round() as i64, (y as f32 - img.top()).round() as i64), *p);
             }
@@ -628,6 +635,7 @@ fn survey_at_100_percent_shows_the_loupes_pixels() {
 }
 
 /// Four demo photos selected, `free` as the system's free memory; `budget` for the caches, in originals' worth.
+/// The system reports no memory pressure, whatever the computer running the test says.
 fn selected(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<PhotoId>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
@@ -636,6 +644,7 @@ fn selected(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<Ph
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[0]}}), T);
     h.settle(T);
     h.app.survey_zoom.free_memory = Some(free);
+    h.app.survey_zoom.under_pressure = Some(|| false);
     if let Some(n) = room {
         let p = h.app.session.catalog.photo(ids[0]).unwrap();
         let one = p.width as usize * p.height as usize * 12;
@@ -689,18 +698,31 @@ fn the_memory_limit_holds_how_many_are_decoded_ahead() {
     assert!(h.app.survey_zoom.sharp(ids[3]));
 }
 
-#[test]
-fn nothing_is_decoded_ahead_when_memory_is_short_and_zooming_still_works() {
-    let (mut h, ids) = fresh_survey(|| Some(1 << 30), None);
+/// Survey stands long past the dwell: nothing is decoded ahead, and a zoom still gets sharp.
+fn holds_back(mut h: Headless, ids: &[PhotoId]) {
     for _ in 0..90 {
         h.step();
     }
     h.settle(T);
     // (the loupe may have decoded the active photo before Survey was entered)
-    assert_eq!(originals_held(&h, &ids)[1..], [false; 3]);
+    assert_eq!(originals_held(&h, ids)[1..], [false; 3]);
     h.app.survey_zoom.set(ids[0], View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
     h.settle(T);
     assert!(h.app.survey_zoom.sharp(ids[0]));
+}
+
+#[test]
+fn nothing_is_decoded_ahead_when_memory_is_short_and_zooming_still_works() {
+    let (h, ids) = fresh_survey(|| Some(1 << 30), None);
+    holds_back(h, &ids);
+}
+
+#[test]
+fn nothing_is_decoded_ahead_under_memory_pressure_and_zooming_still_works() {
+    let (mut h, ids) = selected(plenty, None);
+    h.app.survey_zoom.under_pressure = Some(|| true);
+    run(&mut h, "view.survey");
+    holds_back(h, &ids);
 }
 
 #[test]
