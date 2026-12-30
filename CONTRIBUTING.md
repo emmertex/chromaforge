@@ -18,7 +18,7 @@ Rules: [`AGENTS.md`](AGENTS.md). Discord: [server](https://discord.gg/c3dfYATzsQ
 - **Second reader:** before opening, run the [review prompt](docs/review-prompt.md) with a reader that didn't write the change, and say in "How it was checked" what it found and what you did about it. A translation or one-line fix may skip it.
 - **Opening:** once, when ready (unfinished work is a draft). One change per PR: unrelated fixes and clean-ups go in their own.
 - **Title:** `<task/checklist-id>: …` (e.g. `LR-IMP-FORMATS: …`), `Issue #<n>: …`, or with neither `Area: summary`.
-- **Body:** fill the [template](.github/PULL_REQUEST_TEMPLATE.md) (licence conversion: [`licence-conversion.md`](.github/PULL_REQUEST_TEMPLATE/licence-conversion.md)), with `Fixes #<n>` or `Part of #<n>`; a translation or one-line fix needs only Problem, Change and How it was checked.
+- **Body:** fill the [template](.github/PULL_REQUEST_TEMPLATE.md) (licence conversion: [`licence-conversion.md`](.github/PULL_REQUEST_TEMPLATE/licence-conversion.md)), with `Fixes #<n>` or `Part of #<n>` when there is an issue (always with an `Issue #<n>:` title; delete the line when there is none); a translation or one-line fix needs only Problem, Change and How it was checked.
 - **Sources:** algorithm PRs include `Sources:` (paper, spec, or `"own design"`).
 - **Licence:** core contributions are `GPL-3.0-or-later` ([`LICENSE`](LICENSE)). Adopted code keeps its licence + `NOTICE` entry. Pre-2026-11-30 own code conversion: [`docs/licence-conversion.md`](docs/licence-conversion.md).
 
