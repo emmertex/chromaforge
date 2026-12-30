@@ -170,9 +170,9 @@ pub struct Replica {
     pub device: String,
     pub group: Option<Group>,
     #[serde(default)]
-    group_seq: u64,
+    pub(crate) group_seq: u64,
     #[serde(default)]
-    group_via: Option<String>,
+    pub(crate) group_via: Option<String>,
     #[serde(default)]
     pub invited: BTreeSet<String>,
     #[serde(default)]
@@ -197,8 +197,18 @@ pub struct Replica {
     pub seq: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held: BTreeMap<String, Vec<Item>>,
+    /// Which whole copy of the replica this is: the lines of its change log ([`crate::log`]) name the one they follow.
+    /// `0`: none yet.
+    #[serde(default)]
+    pub epoch: u64,
+    /// The number of the catalogue's last change when the whole copy was written.
+    #[serde(default)]
+    pub cat: u64,
     #[serde(skip)]
     by_seq: BTreeMap<u64, Ref>,
+    /// The entries changed since they were last written ([`crate::log`]).
+    #[serde(skip)]
+    pub(crate) changed: BTreeSet<Ref>,
 }
 
 impl Replica {
@@ -225,7 +235,18 @@ impl Replica {
         self.seq = self.seq.max(self.by_seq.keys().next_back().copied().unwrap_or(0));
     }
 
+    /// Whether an entry changed that no line of the change log holds yet.
+    pub fn has_changes(&self) -> bool {
+        !self.changed.is_empty()
+    }
+
+    /// Everything changed so far is on disk.
+    pub fn clear_changes(&mut self) {
+        self.changed.clear();
+    }
+
     fn next_seq(&mut self, old: u64, r: Ref) -> u64 {
+        self.changed.insert(r.clone());
         self.by_seq.remove(&old);
         self.seq = self.seq.saturating_add(1);
         self.by_seq.insert(self.seq, r);
@@ -637,6 +658,7 @@ impl Replica {
             stamps.push((name, FieldState { d, s }));
         }
         let e = self.photos.entry(key.to_string()).or_default();
+        self.changed.insert(Ref::Photo(key.to_string()));
         e.have = have;
         e.ghost = None;
         let wrote = !stamps.is_empty() || fresh;
@@ -688,6 +710,7 @@ impl Replica {
             taken = true;
         }
         let e = self.photos.entry(key.to_string()).or_default();
+        self.changed.insert(Ref::Photo(key.to_string()));
         let g = e.ghost.get_or_insert_with(Default::default);
         if g.info.is_null() && !info.is_null() {
             g.info = info.clone();
@@ -701,6 +724,7 @@ impl Replica {
 
     pub fn adopt(&mut self, key: &str, digests: &[(&str, u64)], have: Depth) {
         let Some(e) = self.photos.get_mut(key) else { return };
+        self.changed.insert(Ref::Photo(key.to_string()));
         e.ghost = None;
         e.have = have;
         for (name, d) in digests {
@@ -715,6 +739,7 @@ impl Replica {
         let mut moved = false;
         if let Some(o) = self.photos.remove(old) {
             moved = true;
+            self.changed.insert(Ref::Photo(old.to_string()));
             self.by_seq.remove(&o.seq);
             match self.photos.get_mut(new) {
                 None => {
@@ -756,6 +781,7 @@ impl Replica {
             let Some(m) = self.members.get_mut(&coll) else { continue };
             let Some(o) = m.remove(old) else { continue };
             moved = true;
+            self.changed.insert(Ref::Member(coll.clone(), old.to_string()));
             self.by_seq.remove(&o.seq);
             let e = m.entry(new.to_string()).or_insert_with(|| MemberEntry { on: o.on.clone(), seq: 0, via: None });
             e.on.merge(&o.on);
@@ -781,6 +807,15 @@ impl Replica {
     pub fn set_have(&mut self, key: &str, have: Depth) {
         if let Some(e) = self.photos.get_mut(key) {
             e.have = have;
+            self.changed.insert(Ref::Photo(key.to_string()));
+        }
+    }
+
+    /// Keeps the key photo `key` had before it ([`PhotoEntry::was`]).
+    pub fn set_was(&mut self, key: &str, was: &str) {
+        if let Some(e) = self.photos.get_mut(key) {
+            e.was = Some(was.to_string());
+            self.changed.insert(Ref::Photo(key.to_string()));
         }
     }
 
