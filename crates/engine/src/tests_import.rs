@@ -4695,19 +4695,13 @@ fn reload_copy_family_metadata(select_sibling: bool) {
     );
     s.execute("edit.undo", &json!({})).unwrap();
     for old in &before {
-        assert_eq!(but_sha1(s.catalog.photo(old.id).unwrap()), but_sha1(old));
+        assert_eq!(s.catalog.photo(old.id).unwrap(), old);
     }
     s.execute("edit.redo", &json!({})).unwrap();
     for old in &before {
         assert_ne!(s.catalog.photo(old.id).unwrap().content_hash, old.content_hash);
     }
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A photo but for its SHA-1, which is of the file on disk and outside undo: an undone reload does not bring the old
-/// bytes' one back.
-fn but_sha1(p: &lcc_catalog::Photo) -> lcc_catalog::Photo {
-    lcc_catalog::Photo { sha1: None, ..p.clone() }
 }
 
 fn reload_relinked_virtual_copy(from_copy: bool) {
@@ -4753,7 +4747,7 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
     }
     s.execute("edit.undo", &json!({})).unwrap();
     for old in &before {
-        assert_eq!(but_sha1(s.catalog.photo(old.id).unwrap()), but_sha1(old), "reload remains one undo step");
+        assert_eq!(s.catalog.photo(old.id).unwrap(), old, "reload remains one undo step");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

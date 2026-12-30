@@ -498,33 +498,3 @@ fn reload_gives_a_never_read_virtual_copy_its_masters_body_serial() {
     let serial = |id| s.catalog.photo(PhotoId(id)).unwrap().meta.camera_serial.clone();
     assert_eq!((serial(1), serial(2), serial(3)), ("1234567".into(), "1234567".into(), "KEEP".into()));
 }
-
-/// A SHA-1 names bytes: when the content hash moves it is replaced by the new file's, and when the read has none it is
-/// dropped for the back-fill. The same content keeps it, and so does a photo never hashed (nothing says it moved).
-#[test]
-fn a_sha1_of_bytes_that_are_gone_is_replaced_or_dropped() {
-    let old = "0123456789abcdef0123456789abcdef01234567";
-    let with = |id: u64, path: &str, hash: Option<&str>| {
-        let mut p = photo(id, path);
-        p.content_hash = hash.map(str::to_string);
-        p.sha1 = Some(old.into());
-        p
-    };
-    let mut s = session(vec![
-        with(1, "/x/a.jpg", Some("other")),
-        with(2, "/x/bad.jpg", Some("other")),
-        with(3, "/x/b.jpg", Some("hash-/x/b.jpg")),
-        with(4, "/x/c.jpg", Some("hash-/x/c.jpg:dup4")),
-        with(5, "/x/d.jpg", None),
-    ]);
-    reload(&mut s, &[1, 2, 3, 4, 5]);
-    assert_eq!(sha1(&s, 1), Some(sha1_for("/x/a.jpg")), "replaced");
-    assert_eq!(sha1(&s, 2), None, "the read's SHA-1 is malformed: dropped, not kept");
-    for id in [3, 4, 5] {
-        assert_eq!(sha1(&s, id).as_deref(), Some(old), "photo {id} keeps it");
-    }
-    assert!(!queued(&s).contains(&2), "nothing to look up for a dropped one: {:?}", queued(&s));
-    // undoing the reload doesn't bring the old one back: the file on disk is still the new one
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(sha1(&s, 1), Some(sha1_for("/x/a.jpg")));
-}

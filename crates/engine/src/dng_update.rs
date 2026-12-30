@@ -362,8 +362,8 @@ pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Va
 /// The ops that make the catalog describe the file `d` rewrote at `path` (its size and content hash, as Reload records
 /// them; Find Missing, duplicate detection and Same Content match on them), for photo `id` and every photo sharing that
 /// file ([`crate::cmd::convert::shares_reload_source`]: its virtual copies), appended to `ops`; returns those photos.
-/// A content hash's `:dup` mark (a duplicate imported on purpose) is kept. A SHA-1 is of the old bytes and is dropped,
-/// as Reload drops it: the background back-fill computes the new file's.
+/// A content hash's `:dup` mark (a duplicate imported on purpose) is kept. The SHA-1 is left as it is, as Reload
+/// leaves it: one not yet known is filled from the new file by the background back-fill.
 fn describe_rewritten(s: &Session, id: PhotoId, path: &str, d: &Done, ops: &mut Vec<Op>) -> Vec<PhotoId> {
     let Some(ph) = s.catalog.photo(id).filter(|p| matches!(&p.source, Source::File { path: at } if at == path)) else { return Vec::new() };
     let family: Vec<&lcc_catalog::Photo> = s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, ph)).map(|p| &**p).collect();
@@ -378,9 +378,6 @@ fn describe_rewritten(s: &Session, id: PhotoId, path: &str, d: &Done, ops: &mut 
             preview_only: p.preview_only.clone(),
             preview_checked: p.preview_checked.clone(),
         });
-        if p.sha1.is_some() {
-            ops.push(Op::SetSha1 { id: p.id, sha1: None });
-        }
     }
     family.iter().map(|p| p.id).collect()
 }
