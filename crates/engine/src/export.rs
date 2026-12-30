@@ -4932,7 +4932,9 @@ impl PreparedExport {
                 let RenderWork { job, hdr_job, meta, opts, src_px, sdr_job: _, preview_scale: _ } = *w;
                 let mut t = lap_clock();
                 check()?;
+                let skipped = lcc_pipeline::spot_memory::skipped_here();
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
+                let spot_left_out = lcc_pipeline::spot_memory::skipped_here() != skipped;
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
                 // a JPEG holds one Exif and one XMP segment: text too long for them is left out and named, not a
@@ -4949,6 +4951,9 @@ impl PreparedExport {
                 lap("encode", &mut t);
                 warnings.extend(too_long);
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
+                if spot_left_out {
+                    warnings.push(format!("{file_name}: a healing or fill spot is too large for this computer's memory and was left out"));
+                }
                 Ok(Exported {
                     file_name,
                     body: ExportedBody::Bytes(bytes),
@@ -9018,6 +9023,34 @@ mod tests {
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
         let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
         assert!(job.notes.is_empty(), "{:?}", job.notes);
+    }
+
+    /// A spot with no room for its buffers is left out of the file, and the export says so.
+    #[test]
+    fn an_export_says_that_a_spot_too_large_for_memory_was_left_out() {
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut d = (*s.develop_of(id).expect("develop")).clone();
+        d.spots = vec![lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(0.43, 0.57)],
+            size: 0.05,
+            source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+            ..Default::default()
+        }];
+        s.set_develop(id, d, "Heal").expect("set");
+        let export = |s: &mut crate::Session| {
+            let o = ExportOptions { resize: Some(Resize::long_edge(200)), ..Default::default() };
+            prepare_export(s, id, &o, 1).unwrap().run_until(&|| false).unwrap()
+        };
+        let says = |e: &Exported| e.warnings.iter().any(|w| w.contains("healing or fill spot"));
+        lcc_pipeline::spot_memory::hold_notices_for_test();
+        assert!(!says(&export(&mut s)));
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let done = export(&mut s);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(says(&done), "{:?}", done.warnings);
+        let name = s.catalog.photo(id).map(|p| p.file_name.clone());
+        assert!(s.take_notices().contains(&crate::notice::Notice::SpotTooLarge { photos: name }));
     }
 
     /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`

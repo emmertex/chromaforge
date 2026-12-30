@@ -264,7 +264,12 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     let existing = lcc_raw::dngupdate::embedded_xmp(&file).map_err(|e| e.to_string())?;
     let xmp = merged_xmp(existing, item.xmp.as_ref().ok_or("no packet was prepared")?)?;
     let export = item.export.ok_or("no preview was prepared")?;
+    // a preview without one of the photo's spots is not written into the file, which may be the only copy
+    let left_out = lcc_pipeline::spot_memory::skipped_here();
     let upright = export.run()?;
+    if lcc_pipeline::spot_memory::skipped_here() != left_out {
+        return Err("a healing or fill spot is too large for this computer's memory, so the preview would be missing it; nothing was written. Make the spot smaller, or split it".into());
+    }
     #[cfg(test)]
     WHILE_RENDERING.with(|h| h.borrow().as_ref().map(|h| h(path)));
     let upright = lcc_codecs::decode(&upright.contents()?, lcc_codecs::DecodeOptions::default())

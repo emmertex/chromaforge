@@ -446,9 +446,13 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // (the grid thumbnail's cache: the render puts its picture there itself)
         let thumbs = j.cache.as_ref().map(|c| c.cache().clone());
         let generation = j.cache_generation;
+        let spots_left_out = lcc_pipeline::spot_memory::skipped_here();
         let r = j.run();
+        // (a render with no memory for a spot is not the edit's picture: not kept, and the photo not counted as built)
+        let whole = lcc_pipeline::spot_memory::skipped_here() == spots_left_out;
+        ok &= whole;
         // (a render during which the AI models changed is not kept: either key would name the other model's picture)
-        if let (Ok(img), true) = (r.rendered.as_ref(), made.is_none_or(|m| m.keepable())) {
+        if let (Ok(img), true) = (r.rendered.as_ref(), whole && made.is_none_or(|m| m.keepable())) {
             let img = Arc::new(img.image.clone());
             let real = match keep {
                 Some(((cache, key), generation)) => {

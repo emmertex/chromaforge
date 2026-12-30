@@ -2559,6 +2559,8 @@ impl RenderJob {
     /// it, so a few such panics used to stop every render).
     pub fn run(self) -> RenderResult {
         let failed = self.failed(String::new());
+        // (a spot left out of this render is reported as this photo's)
+        let photo = self.photo.0;
         // thumbnails go to the second graphics card when there is one: the editing card keeps the views
         let thumb = self.cache.is_some();
         // a render a newer request replaced stops its plug-in filters; what it made then isn't the
@@ -2573,7 +2575,7 @@ impl RenderJob {
             });
             if cut { RenderResult { rendered: Err(SUPERSEDED.into()), ..r } } else { r }
         };
-        let mut result = if thumb { lcc_gpu::prefer_helper(run) } else { run() };
+        let mut result = lcc_pipeline::spot_memory::about(photo, || if thumb { lcc_gpu::prefer_helper(run) } else { run() });
         if let (Some(why), Ok(r)) = (base_curve, &mut result.rendered) {
             r.warnings.push(why);
         }
@@ -2612,6 +2614,7 @@ impl RenderJob {
 
     /// The photo's render.
     fn run_photo(self) -> RenderResult {
+        let spots_left_out = lcc_pipeline::spot_memory::skipped_here();
         if self.load_only {
             return match self.source.load_source() {
                 Ok(source) => RenderResult {
@@ -2890,8 +2893,9 @@ impl RenderJob {
                 let meta = placement_bytes(self.placement.as_ref());
                 // (kept under what actually backed this render, not what the job expected when it was made: the
                 // better file may have come since; and not at all when the AI models changed while it ran: either key
-                // would name the other model's picture)
-                let keepable = made.keepable();
+                // would name the other model's picture; nor a render that had no memory for a spot, which is not the
+                // edit's picture and may have room next time)
+                let keepable = made.keepable() && lcc_pipeline::spot_memory::skipped_here() == spots_left_out;
                 if let Some(cache) = self.cache.as_ref().map(JobCache::cache)
                     && let Some(key) = cache_key
                     && keepable

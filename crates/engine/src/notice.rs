@@ -85,6 +85,9 @@ pub enum Notice {
     SyncHeldFuture { device: String, minutes: u64 },
     /// The files of an installed AI model in `folder` were refused or couldn't be loaded (`why`).
     ModelRefused { model: RefusedModel, why: String, folder: String },
+    /// A healing or fill spot is too large for this computer's memory, so renders leave it out. `photos`: the file names of
+    /// the photos concerned, as far as they are known.
+    SpotTooLarge { photos: Option<String> },
 }
 
 impl Notice {
@@ -100,6 +103,12 @@ impl Notice {
             Notice::SyncHeldFuture { device, minutes } => format!(
                 "Changes from {device} are dated {minutes} minutes in the future, so they are held back until then. Set the clock on {device} to the right time."
             ),
+            Notice::SpotTooLarge { photos } => {
+                let on = photos.as_ref().map(|p| format!(" on {p}")).unwrap_or_default();
+                format!(
+                    "A healing or fill spot{on} is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones."
+                )
+            }
             Notice::ModelRefused { model, why, folder } => match model {
                 RefusedModel::Subject => format!(
                     "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. If its files are damaged, delete {folder} and download the model again in Settings ▸ AI Models."
@@ -121,11 +130,32 @@ impl Notice {
 impl crate::Session {
     /// Notices not handed out yet (each is handed out once).
     pub fn take_notices(&mut self) -> Vec<Notice> {
+        self.take_notices_holding_spots(false)
+    }
+
+    /// [`Self::take_notices`] for a front end that shows one spot window at a time: with `hold` (one is still up), the
+    /// spots left out since are not taken, and are handed out together by a later call.
+    pub fn take_notices_holding_spots(&mut self, hold: bool) -> Vec<Notice> {
         let mut out = std::mem::take(&mut self.notices);
         // (models are loaded on render and job threads, which have no session to tell)
         let models = [&self.segmenter.subject.refusal, &self.segmenter.depth.refusal, &self.segmenter.scene.refusal, &self.ml.refusal];
         out.extend(models.into_iter().filter_map(Refusal::take_untold));
+        if !hold && let Some(photos) = lcc_pipeline::spot_memory::take_notice() {
+            let n = self.spot_notice(&photos);
+            log::warn!("{}", n.english());
+            out.push(n);
+        }
         out
+    }
+
+    /// The notice for spots left out of the photos `photos` (their ids).
+    fn spot_notice(&self, photos: &[u64]) -> Notice {
+        // (more names than this would not be read)
+        const NAMED: usize = 3;
+        let names: Vec<&str> = photos.iter().filter_map(|id| self.catalog.photo(lcc_catalog::PhotoId(*id))).map(|p| p.file_name.as_str()).collect();
+        let more = if names.len() > NAMED { ", …" } else { "" };
+        let photos = names.get(..names.len().min(NAMED)).filter(|n| !n.is_empty()).map(|n| format!("{}{more}", n.join(", ")));
+        Notice::SpotTooLarge { photos }
     }
 
     /// Queues a notice for the user (an equal one still waiting is not repeated).

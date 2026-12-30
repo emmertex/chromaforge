@@ -5513,6 +5513,7 @@ dependencies = [
  "lcc-raster",
  "lcc-raw",
  "lcc-scenes",
+ "lcc-sysmem",
  "lcc-testkit",
  "proptest",
  "rayon",
