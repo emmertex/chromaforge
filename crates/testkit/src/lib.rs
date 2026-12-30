@@ -186,6 +186,8 @@ pub enum Need {
     Input,
     /// Something the operating system provides (system ICC profiles, …).
     System,
+    /// More memory than the computer has: the test asks for work that is refused on a smaller one.
+    Memory,
     /// Support this build doesn't have yet (a decoder that refuses a file variant, an optional
     /// cargo feature that is off).
     Feature,
@@ -203,6 +205,7 @@ impl Need {
             Need::Model => "model",
             Need::Input => "input",
             Need::System => "system",
+            Need::Memory => "memory",
             Need::Feature => "feature",
             Need::Probe => "probe",
         }

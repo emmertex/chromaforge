@@ -40,6 +40,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1345,7 +1346,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     .id_salt("plugin-list")
                                     .auto_shrink([false, false])
                                     .max_height(ui.available_height())
-                                    .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
+                                    .show_following(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
                             });
                         });
                     });
@@ -1359,9 +1360,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         ui.set_min_height(body_h);
                         ui.set_max_width(w);
                         if let Some(e) = selected {
-                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
-                                page_ui(ui, e, &mut s.tab, s.page.as_mut(), &mut s.removing, &installs, &mut actions);
-                            });
+                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(body_h).show_following(
+                                ui,
+                                |ui| {
+                                    page_ui(ui, e, &mut s.tab, s.page.as_mut(), &mut s.removing, &installs, &mut actions);
+                                },
+                            );
                         }
                     });
                 });

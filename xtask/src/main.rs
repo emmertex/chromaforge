@@ -4,6 +4,7 @@ mod android;
 mod apk;
 mod assets;
 mod bench;
+mod big_tests;
 mod brand;
 mod ci_lock;
 mod ci_quick;
@@ -22,6 +23,7 @@ mod package_size;
 mod parity;
 mod process_versions;
 mod quarantine;
+mod ram_disk;
 mod rename;
 mod run_alone;
 mod sdk;
@@ -282,11 +284,7 @@ pub fn cargo() -> Command {
     // tests run. Scope these overridable defaults to CI, including parity/WASM
     // subprocesses, without changing ordinary developer builds or GPU coverage.
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
-        static JOBS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let jobs = JOBS.get_or_init(|| {
-            let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())).to_string()
-        });
+        let jobs = ci_memory_and_jobs().1.to_string();
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
         // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
         // nextest is capped at 4: at one thread per core, full CI runs timed out tests and the Linux
@@ -316,6 +314,17 @@ fn keep_demo_scenes(c: &mut Command) {
             c.env(key, dist::target_dir(&root()).join("tmp").join("demo-scenes"));
         }
     }
+}
+
+/// The memory free when CI starts, in MB (half of what is installed where free memory can't be read), and the build
+/// jobs and test threads it gets ([`ci_jobs`]). Measured once: the threads and what a big test claims of them
+/// ([`big_tests`]) come from the same figure.
+pub(crate) fn ci_memory_and_jobs() -> (Option<u64>, usize) {
+    static MEASURED: std::sync::OnceLock<(Option<u64>, usize)> = std::sync::OnceLock::new();
+    *MEASURED.get_or_init(|| {
+        let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
+        (ram_mb, ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())))
+    })
 }
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -507,6 +516,8 @@ fn test_selected(
     }
     // as many threads as cores, fewer on a machine short of memory; the tests that can't take that are listed
     let threads = ci_jobs(available_ram_mb(), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // detached when this returns; only made when a program that gains from it is among these
+    let ram_disk = ram_disk::for_tests(binaries.iter().any(|(name, ..)| ram_disk::wanted(name)), available_ram_mb());
     let mut failed = Vec::new();
     let mut flaky = Vec::new();
     for (name, manifest, exe, target) in &binaries {
@@ -515,6 +526,9 @@ fn test_selected(
             let mut c = Command::new(exe);
             c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
             keep_demo_scenes(&mut c);
+            if let Some(disk) = ram_disk.as_ref().filter(|_| ram_disk::wanted(name)) {
+                c.env("TMPDIR", disk.tmp());
+            }
             c
         };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();

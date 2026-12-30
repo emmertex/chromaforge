@@ -17,6 +17,7 @@ use crate::LccApp;
 use crate::catalog_ui::CatalogDialog;
 use crate::json_ext::JsonExt as _;
 use crate::panels::notices::{self, Choice};
+use crate::widgets::FollowFocus as _;
 
 const CHECK: &str = "photo.checkEmbeddedMetadata";
 const READ: &str = "photo.readMetadataFromImageFiles";
@@ -598,7 +599,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
         }
         let lines = lines(app, &c.report);
         if !lines.is_empty() {
-            egui::ScrollArea::vertical().id_salt("embedded-photos").max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("embedded-photos").max_height(120.0).min_scrolled_height(120.0).show_following(ui, |ui| {
                 for line in lines {
                     ui.label(egui::RichText::new(line).weak());
                 }

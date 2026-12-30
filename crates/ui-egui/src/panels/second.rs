@@ -183,6 +183,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
         if class != egui::ViewportClass::EmbeddedWindow {
+            crate::focus_ring::paint(ctx);
             follow(app, ctx);
             // (the main window's own pass of this looks at its own menus only)
             crate::popup_guard::end(app, ctx);
