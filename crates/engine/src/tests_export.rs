@@ -3225,3 +3225,36 @@ fn a_full_size_preview_goes_where_its_memory_fits() {
     let ram = crate::memory::installed_ram().unwrap_or(usize::MAX);
     assert!(full_preview_limit() <= crate::memory::budget() && full_preview_limit() <= ram / 4);
 }
+
+/// The HDR side of a preview holds the exported file's own gain map.
+#[test]
+fn an_hdr_previews_gain_map_is_the_exported_files() {
+    use crate::export::{Destination, prepare_export, run_batch};
+    use crate::export_hdr_preview::HdrLayer;
+    use lcc_codecs::gainmap;
+    let dir = temp_dir("hdr-preview-map");
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+    let o = ExportOptions::from_json(
+        &json!({"longEdge": 320, "hdr": true, "colorSpace": "displayP3", "sharpen": "screen", "watermark": {"text": "test", "size": 8}}),
+    );
+    let prepared = prepare_preview_at(&mut s, id, &o, u32::MAX).unwrap().keep_hdr(true);
+    let (sdr, layer) = HdrLayer::split(prepared.preview_until(&|| false).unwrap(), &o, &|| Ok(())).unwrap();
+    let Some(HdrLayer::Gain { map, meta }) = layer else { panic!("a gain map") };
+
+    let item = prepare_export(&mut s, id, &o, 1).unwrap();
+    let out = dir.join("a.jpg").to_string_lossy().to_string();
+    let to = Destination::on_disk(dir.to_string_lossy().to_string(), Some(out.clone()));
+    let mut write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+    let done = run_batch(vec![item], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), true, &mut |_, _| true);
+    assert!(std::path::Path::new(&out).exists(), "{done:?}");
+    let file = gainmap::read_jpeg(&std::fs::read(&out).unwrap()).unwrap();
+
+    // the preview's map, written as the export writes it, decodes to the file's
+    let image = lcc_codecs::EncodeImage::rgba8(&sdr);
+    let again = gainmap::encode_jpeg(&image, &map, &meta, o.quality, lcc_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let again = gainmap::read_jpeg(&again).unwrap();
+    assert_eq!(again.meta, file.meta);
+    assert_eq!(again.gain, file.gain);
+}

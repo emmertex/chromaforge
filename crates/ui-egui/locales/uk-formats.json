@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "Генеративні заливки зараз займають {size}.",
   "Go Back to Version {version}": "Повернутися до версії {version}",
   "Goes into the group “{group}” that exists already.": "Потрапить до наявної групи «{group}».",
+  "HDR shows a {n} px version": "HDR показує версію {n} px",
   "Healed {n} blemishes": "Виправлено вад шкіри: {n}",
   "Healed {n} dust spot{}": "Усунено пилових плям: {n}{:.0}",
   "Hold the key: {name}": "Утримуйте клавішу: {name}",

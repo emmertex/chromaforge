@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "I riempimenti generativi occupano ora {size}.",
   "Go Back to Version {version}": "Torna alla versione {version}",
   "Goes into the group “{group}” that exists already.": "Va nel gruppo «{group}», che esiste già.",
+  "HDR shows a {n} px version": "L’HDR mostra una versione da {n} px",
   "Healed {n} blemishes": "Imperfezioni corrette: {n}",
   "Healed {n} dust spot{}": "Macchie di polvere corrette: {n}{:.0}",
   "Hold the key: {name}": "Tieni premuto il tasto: {name}",

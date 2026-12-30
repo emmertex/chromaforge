@@ -5,14 +5,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::{Rect, TextureHandle, pos2, vec2};
+use egui::{Rect, TextureHandle, TextureId, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::activity::Cancel;
-use lcc_engine::export::{ExportOptions, FullPreview, PREVIEW_LONG_EDGE};
+use lcc_engine::export::{ExportOptions, FullPreview, PREVIEW_LONG_EDGE, PreparedExport};
+use lcc_engine::export_hdr_preview::HdrLayer;
 use lcc_raster::Rgba8;
 
 use crate::LccApp;
 use crate::export_fit::Placed;
+use crate::export_hdr::{self, Hdr, Part, Rendered, Screen};
 
 /// Screen pixels uploaded beyond the visible part, on each side, so that a small pan shows sharp pixels at once.
 const MARGIN_PX: f32 = 256.0;
@@ -22,7 +24,9 @@ const MARGIN_PX: f32 = 256.0;
 pub(crate) struct Source {
     /// Which settings it shows.
     pub of: u64,
-    pub sdr: Arc<Rgba8>,
+    pub pic: Rendered,
+    /// HDR was asked of the render (a picture without it then has none to give).
+    pub asked_hdr: bool,
 }
 
 /// What the zoomed view wants now.
@@ -35,6 +39,8 @@ pub(crate) struct Wish {
     pub file: [usize; 2],
     /// The picture's render, when it is the file's own size.
     pub real: Option<Source>,
+    /// The screen HDR is shown on, when it is.
+    pub screen: Option<Screen>,
 }
 
 struct FullJob {
@@ -47,6 +53,10 @@ struct FullJob {
 pub(crate) struct Window {
     pub of: u64,
     pub tex: TextureHandle,
+    /// The same part in HDR.
+    pub hdr: Option<TextureId>,
+    /// The screen the HDR one was made for ([`Screen::key`]).
+    lit_for: Option<u32>,
     /// The part of the picture it shows, 0 to 1 each way.
     pub covers: Rect,
     scale: f32,
@@ -56,11 +66,12 @@ pub(crate) struct Window {
 
 struct Cut {
     of: u64,
+    screen: Option<u32>,
     covers: Rect,
     scale: f32,
     from: usize,
     nearest: bool,
-    done: Arc<Mutex<Option<Rgba8>>>,
+    done: Arc<Mutex<Option<(Rgba8, Option<Part>)>>>,
 }
 
 #[derive(Default)]
@@ -98,7 +109,7 @@ impl Detail {
     /// The long edge of the full version held (tests).
     #[cfg(test)]
     pub(crate) fn full_edge(&self) -> Option<usize> {
-        self.full.as_ref().map(|s| s.sdr.width.max(s.sdr.height))
+        self.full.as_ref().map(|s| s.pic.sdr.width.max(s.pic.sdr.height))
     }
 
     /// Free everything and stop the full render (it ends at its next step). Called every frame the tab is away.
@@ -119,7 +130,8 @@ impl Detail {
 
     /// Every frame on the tab, zoomed or not: take finished work over, and cancel and free what is of other settings or
     /// another photo.
-    pub(crate) fn tend(&mut self, ctx: &egui::Context, of: u64) {
+    /// Returns the HDR part to put up with the window just taken over.
+    pub(crate) fn tend(&mut self, ctx: &egui::Context, of: u64) -> Option<Part> {
         // the full version of other settings is memory held for nothing
         if self.full.as_ref().is_some_and(|s| s.of != of) {
             self.full = None;
@@ -140,21 +152,20 @@ impl Detail {
             }
         }
         let cut = self.cut.as_ref().and_then(|c| c.done.lock().unwrap_or_else(PoisonError::into_inner).take());
-        if let Some(picture) = cut
-            && let Some(c) = self.cut.take()
-        {
-            let color = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.as_bytes());
-            // the file's own pixels as squares; anything else smooth
-            let options = if c.nearest { crate::render::PHOTO_TEXTURE } else { egui::TextureOptions::LINEAR };
-            let tex = match self.window.take() {
-                Some(mut w) => {
-                    w.tex.set(color, options);
-                    w.tex
-                }
-                None => ctx.load_texture("export-tab-window", color, options),
-            };
-            self.window = Some(Window { of: c.of, tex, covers: c.covers, scale: c.scale, from: c.from });
-        }
+        let (picture, hdr) = cut?;
+        let c = self.cut.take()?;
+        let color = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.as_bytes());
+        // the file's own pixels as squares; anything else smooth
+        let options = if c.nearest { crate::render::PHOTO_TEXTURE } else { egui::TextureOptions::LINEAR };
+        let tex = match self.window.take() {
+            Some(mut w) => {
+                w.tex.set(color, options);
+                w.tex
+            }
+            None => ctx.load_texture("export-tab-window", color, options),
+        };
+        self.window = Some(Window { of: c.of, tex, hdr: None, lit_for: c.screen, covers: c.covers, scale: c.scale, from: c.from });
+        hdr
     }
 }
 
@@ -162,7 +173,9 @@ impl Detail {
 pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, at: Placed, area: Rect, ready: bool, paused: bool) {
     let detail = &app.export_picture.detail;
     let source = detail.source(wish);
-    let needs_full = !app.export_picture.inline() && source.is_none() && wish.real.is_none() && detail.error(wish.of).is_none();
+    // a full version rendered before HDR was to be shown has none: it is rendered again, with it
+    let lacks = source.as_ref().is_none_or(|s| wish.screen.is_some() && !s.asked_hdr && s.pic.hdr.is_none());
+    let needs_full = !app.export_picture.inline() && lacks && wish.real.is_none() && detail.error(wish.of).is_none();
     if needs_full && ready && !paused && detail.job.is_none() {
         start_full(app, ctx, wish);
     }
@@ -176,21 +189,37 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, at: Pla
 fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
     let limit = app.export_picture.detail.limit.unwrap_or_else(lcc_engine::export::full_preview_limit);
     let Some(photo) = app.session.catalog.photo(wish.photo) else { return };
-    let plan = lcc_engine::export::full_preview(photo, &wish.opts, limit);
+    let hdr = wish.screen.is_some();
+    let (plan, hdr_fits) = match hdr {
+        true => lcc_engine::export::full_preview_with_hdr(photo, &wish.opts, limit),
+        false => (lcc_engine::export::full_preview(photo, &wish.opts, limit), false),
+    };
     let gpu = lcc_engine::export::export_gpu() && plan != FullPreview::OnProcessor;
-    let (edge, bytes) = match plan {
+    let (edge, mut bytes) = match plan {
         FullPreview::TooLarge => (PREVIEW_LONG_EDGE, 0),
         _ => (u32::MAX, lcc_engine::export::full_preview_bytes(photo, &wish.opts, gpu)),
     };
-    let prepared = match lcc_engine::export::prepare_preview_at(&mut app.session, wish.photo, &wish.opts, edge) {
-        Ok(p) => p.keep_hdr(false),
+    if hdr_fits {
+        let (w, h) = lcc_engine::export::written_size(photo, &wish.opts);
+        bytes = bytes.saturating_add(w.saturating_mul(h).saturating_mul(lcc_engine::export::GAIN_MAP_BYTES_PER_PX));
+    }
+    // HDR that doesn't fit at full size comes from a smaller render of its own, and the SDR picture stays the file's
+    let with_first = hdr && (hdr_fits || plan == FullPreview::TooLarge);
+    let mut prepare = |edge: u32, keep: bool| {
+        lcc_engine::export::prepare_preview_at(&mut app.session, wish.photo, &wish.opts, edge)
+            .map(|p| p.keep_hdr(keep))
+            .map(|p| if plan == FullPreview::OnProcessor { p.on_processor() } else { p })
+    };
+    let prepared =
+        prepare(edge, with_first).and_then(|first| Ok((first, (hdr && !with_first).then(|| prepare(PREVIEW_LONG_EDGE, true)).transpose()?)));
+    let (first, smaller) = match prepared {
+        Ok(p) => p,
         Err(e) => {
             app.export_picture.detail.failed = Some((wish.of, e));
             ctx.request_repaint();
             return;
         }
     };
-    let prepared = if plan == FullPreview::OnProcessor { prepared.on_processor() } else { prepared };
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(Mutex::new(None));
     let guard = app.session.activity.start(
@@ -202,6 +231,7 @@ fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
     let hold = app.export_picture.hold.clone();
     let started = std::thread::Builder::new().name("lc-export-tab-full".into()).spawn({
         let (cancel, done, ctx, of) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.of);
+        let opts = wish.opts.clone();
         move || {
             let _guard = guard;
             #[cfg(test)]
@@ -209,9 +239,11 @@ fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
             let stopped = || cancel.load(Ordering::Relaxed);
             let result = match lcc_engine::export::hold_preview_memory(bytes, &stopped) {
                 None => Err("cancelled".to_string()),
-                Some(_memory) => prepared.preview_as_exported_until(&stopped).map(|p| {
-                    let sdr = if p.space == lcc_pipeline::OutputSpace::Srgb { p.sdr } else { p.to_display().0 };
-                    Source { of, sdr: Arc::new(sdr) }
+                Some(_memory) => render(first, &opts, with_first, &stopped).and_then(|mut pic| {
+                    if let Some(smaller) = smaller {
+                        pic.hdr = render(smaller, &opts, true, &stopped)?.hdr;
+                    }
+                    Ok(Source { of, pic, asked_hdr: hdr })
                 }),
             };
             *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
@@ -226,6 +258,19 @@ fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
         }
         Err(e) => detail.failed = Some((wish.of, format!("the preview could not be started: {e}"))),
     }
+}
+
+/// The export's picture as `prepared` renders it: SDR, and HDR when it keeps it.
+pub(crate) fn render(prepared: PreparedExport, opts: &ExportOptions, hdr: bool, stop: &dyn Fn() -> bool) -> Result<Rendered, String> {
+    let mut preview = prepared.preview_as_exported_until(stop)?;
+    // (a file that holds only HDR is rendered in HDR whatever is asked: not kept when it is not to be shown)
+    preview.hdr = preview.hdr.filter(|_| hdr);
+    let space = preview.space;
+    let check = || if stop() { Err("cancelled".to_string()) } else { Ok(()) };
+    let (sdr, layer) = HdrLayer::split(preview, opts, &check)?;
+    let sdr = Arc::new(sdr);
+    let hdr = layer.map(|layer| Hdr { base: Arc::clone(&sdr), layer: Arc::new(layer) });
+    Ok(Rendered { sdr, space, hdr })
 }
 
 /// The visible part of the picture drawn at `at` in `area`, 0 to 1 each way.
@@ -243,10 +288,15 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
         return;
     }
     let seen = visible(at, area);
-    let from = source.sdr.width.max(source.sdr.height);
+    let from = source.pic.sdr.width.max(source.pic.sdr.height);
+    let screen = wish.screen.filter(|_| source.pic.hdr.is_some());
     let covered = detail.window.as_ref().is_some_and(|w| {
         // (a pixel of slack: the part is cut at whole source pixels)
-        w.of == source.of && w.from == from && w.scale == at.scale && w.covers.expand(1e-4).contains_rect(seen)
+        w.of == source.of
+            && w.from == from
+            && w.scale == at.scale
+            && w.covers.expand(1e-4).contains_rect(seen)
+            && (screen.is_none() || w.lit_for == Screen::key(screen))
     });
     if covered {
         return;
@@ -255,34 +305,22 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
     let on_screen = vec2(wish.file[0] as f32, wish.file[1] as f32) * at.scale;
     let margin = vec2(MARGIN_PX, MARGIN_PX) / on_screen.max(vec2(1.0, 1.0));
     let want = Rect::from_min_max(seen.min - margin, seen.max + margin).intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
-    let (sw, sh) = (source.sdr.width.max(1), source.sdr.height.max(1));
+    let (sw, sh) = (source.pic.sdr.width.max(1), source.pic.sdr.height.max(1));
     let x0 = ((want.left() * sw as f32).floor().max(0.0) as usize).min(sw - 1);
     let y0 = ((want.top() * sh as f32).floor().max(0.0) as usize).min(sh - 1);
     let x1 = ((want.right() * sw as f32).ceil().max(0.0) as usize).clamp(x0 + 1, sw);
     let y1 = ((want.bottom() * sh as f32).ceil().max(0.0) as usize).clamp(y0 + 1, sh);
     let covers = Rect::from_min_max(pos2(x0 as f32 / sw as f32, y0 as f32 / sh as f32), pos2(x1 as f32 / sw as f32, y1 as f32 / sh as f32));
     // the screen pixels that part covers: a source with more of them is scaled down, else uploaded as it is
-    let screen = [(covers.width() * on_screen.x).round().max(1.0) as usize, (covers.height() * on_screen.y).round().max(1.0) as usize];
+    let size = [(covers.width() * on_screen.x).round().max(1.0) as usize, (covers.height() * on_screen.y).round().max(1.0) as usize];
     let real = sw.max(sh) >= wish.file[0].max(wish.file[1]);
     let done = Arc::new(Mutex::new(None));
     let display = app.renderer.display().cloned();
     let work = {
-        let (done, ctx, src) = (Arc::clone(&done), ctx.clone(), Arc::clone(&source.sdr));
+        let (done, ctx, pic) = (Arc::clone(&done), ctx.clone(), source.pic.clone());
         move || {
-            let (w, h) = (x1 - x0, y1 - y0);
-            let mut part = Rgba8::new(w, h);
-            for (row, out) in part.data.chunks_mut(w).enumerate() {
-                let start = (y0 + row).saturating_mul(sw).saturating_add(x0);
-                if let Some(line) = src.data.get(start..start.saturating_add(out.len())) {
-                    out.copy_from_slice(line);
-                }
-            }
-            let mut part = if screen[0] < w { crate::export_preview::resize8(&part, screen[0], screen[1]) } else { part };
-            if let Some(d) = &display
-                && let Err(e) = d.profile.from_srgb(&mut part)
-            {
-                log::warn!("display profile: {e}");
-            }
+            let region = [covers.left(), covers.top(), covers.width(), covers.height()];
+            let part = export_hdr::part(&pic, region, size, screen, display.as_deref());
             *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
             ctx.request_repaint();
         }
@@ -296,7 +334,10 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
     };
     let detail = &mut app.export_picture.detail;
     match started {
-        Ok(()) => detail.cut = Some(Cut { of: source.of, covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done }),
+        Ok(()) => {
+            detail.cut =
+                Some(Cut { of: source.of, screen: Screen::key(screen), covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done })
+        }
         Err(e) => log::warn!("export preview: the zoomed view could not be started: {e}"),
     }
 }

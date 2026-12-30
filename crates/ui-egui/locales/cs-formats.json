@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "Generativní výplně nyní zabírají {size}.",
   "Go Back to Version {version}": "Zpět na verzi {version}",
   "Goes into the group “{group}” that exists already.": "Půjde do existující skupiny „{group}“.",
+  "HDR shows a {n} px version": "HDR zobrazuje verzi {n} px",
   "Healed {n} blemishes": "Vyretušované nedokonalosti: {n}",
   "Healed {n} dust spot{}": "Retušované prachové skvrny: {n}{:.0}",
   "Hold the key: {name}": "Podržte klávesu: {name}",

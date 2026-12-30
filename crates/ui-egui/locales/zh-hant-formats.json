@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "生成式填滿目前佔用 {size}。",
   "Go Back to Version {version}": "返回版本 {version}",
   "Goes into the group “{group}” that exists already.": "將放入已存在的群組「{group}」。",
+  "HDR shows a {n} px version": "HDR 顯示的是 {n} px 版本",
   "Healed {n} blemishes": "已修復 {n} 處瑕疵",
   "Healed {n} dust spot{}": "已修復 {n} 個灰塵斑點{:.0}",
   "Hold the key: {name}": "請按住按鍵：{name}",

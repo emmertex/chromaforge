@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "გენერაციული შევსებების ზომა ახლა: {size}.",
   "Go Back to Version {version}": "ვერსიაზე {version} დაბრუნება",
   "Goes into the group “{group}” that exists already.": "მოხვდება არსებულ ჯგუფში „{group}“.",
+  "HDR shows a {n} px version": "HDR აჩვენებს {n} px ვერსიას",
   "Healed {n} blemishes": "აღდგენილია ლაქა: {n}",
   "Healed {n} dust spot{}": "აღდგენილია მტვრის ლაქა: {n}{:.0}",
   "Hold the key: {name}": "დააჭირეთ და არ აუშვათ ღილაკი: {name}",

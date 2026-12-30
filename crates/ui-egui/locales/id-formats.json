@@ -259,6 +259,7 @@
   "Generative fills take {size} now.": "Isian generatif saat ini memakai {size}.",
   "Go Back to Version {version}": "Kembali ke Versi {version}",
   "Goes into the group “{group}” that exists already.": "Masuk ke grup “{group}” yang sudah ada.",
+  "HDR shows a {n} px version": "HDR menampilkan versi {n} px",
   "Healed {n} blemishes": "{n} noda diperbaiki",
   "Healed {n} dust spot{}": "{n} bintik debu diperbaiki{:.0}",
   "Hold the key: {name}": "Tahan tombol: {name}",

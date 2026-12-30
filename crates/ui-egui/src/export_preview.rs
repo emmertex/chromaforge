@@ -35,7 +35,7 @@ const SEEN: &str = "export-preview-seen";
 const DEBOUNCE: f64 = 0.15;
 
 const OFF_IN_FILE: &str = "HDR output is off: turn it on under File Settings to write HDR files.";
-const FORMAT_IS_SDR: &str = "This format can't carry HDR: JPEG, AVIF, PNG, JPEG XL or 32-bit TIFF can.";
+pub(crate) const FORMAT_IS_SDR: &str = "This format can't carry HDR: JPEG, AVIF, PNG, JPEG XL or 32-bit TIFF can.";
 const PHOTO_IS_SDR: &str = "This photo has no HDR edit.";
 const DISPLAY_OFF: &str = "HDR display is off: turn it on under Settings ▸ Display (it applies at the next launch).";
 const PREVIEW_OFF: &str = "HDR Preview is off: turn it on under View ▸ Loupe Info ▸ HDR Preview.";
