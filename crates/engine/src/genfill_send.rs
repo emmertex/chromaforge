@@ -162,7 +162,7 @@ pub fn set_key_by_user(s: &mut Session, provider: &str, key: Option<&str>) -> Re
         let p = lcc_genfill::cloud::Provider::parse(provider)?;
         person(s, "genfill.setKey", |s| {
             s.genfill.keys.set(p, key)?;
-            s.edge_fill_stop_sending();
+            s.edge_fill_stop_sending(p.info().id);
             Ok(())
         })
     }

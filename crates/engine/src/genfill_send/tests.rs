@@ -311,23 +311,26 @@ fn showing_an_earlier_result_during_generate_again_does_not_stop_it() {
 }
 
 #[test]
-fn taking_back_consent_or_changing_the_key_cancels_a_fill_a_service_is_making() {
-    use lcc_develop::EdgeFillKind;
+fn taking_back_consent_or_changing_the_key_cancels_the_fill_that_service_is_making() {
     use std::sync::atomic::Ordering;
     let (mut s, _mock, dir) = session("edge-consent", 0);
     let photo = s.active().unwrap();
-    let running = |s: &mut Session, kind| crate::expand::running_for_test(s, photo, kind);
-    let c = running(&mut s, EdgeFillKind::Generative);
+    let running = |s: &mut Session, to| crate::expand::running_for_test(s, photo, to);
+    let c = running(&mut s, Some("openai"));
     s.genfill_consent("openai", true).unwrap();
     assert!(!c.load(Ordering::Relaxed), "giving consent stops nothing");
+    s.genfill_consent("bfl", false).unwrap();
+    set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    assert!(!c.load(Ordering::Relaxed), "another service's consent and key are not this one's");
     s.genfill_consent("openai", false).unwrap();
     assert!(c.load(Ordering::Relaxed));
-    let c = running(&mut s, EdgeFillKind::Generative);
+    let c = running(&mut s, Some("openai"));
     set_key_by_user(&mut s, "openai", Some(KEY)).unwrap();
     assert!(c.load(Ordering::Relaxed));
     // the fill made on this computer sends nothing
-    let c = running(&mut s, EdgeFillKind::ContentAware);
+    let c = running(&mut s, None);
     s.genfill_consent("openai", false).unwrap();
+    set_key_by_user(&mut s, "openai", None).unwrap();
     assert!(!c.load(Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(dir);
 }

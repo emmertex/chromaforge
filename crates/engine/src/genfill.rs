@@ -826,7 +826,7 @@ impl crate::Session {
         let today: String = (self.clock)().chars().take(10).collect();
         self.genfill.set_consent(provider, accept, &today)?;
         if !accept {
-            self.edge_fill_stop_sending();
+            self.edge_fill_stop_sending(provider);
         }
         Ok(())
     }

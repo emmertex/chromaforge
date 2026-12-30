@@ -339,6 +339,8 @@ pub struct Job {
     pub kind: EdgeFillKind,
     /// Which opening of which library it is for.
     library: u64,
+    /// The service it sends to; `None` when it is made on this computer.
+    to: Option<String>,
     outcome: Mutex<Option<Result<EdgeFill, String>>>,
     cancel: Arc<AtomicBool>,
 }
@@ -404,17 +406,17 @@ impl crate::Session {
             #[cfg(not(target_arch = "wasm32"))]
             None,
         )?;
-        self.edge_fill_run(id, work, false)
+        self.edge_fill_run(id, work, None)
     }
 
-    /// Start a planned generative edge fill (`service`: it goes to a service, and is billed).
+    /// Start a planned generative edge fill (`to`: the service it goes to, which bills it; `None` for this computer).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn edge_fill_send(&mut self, id: PhotoId, send: EdgeSend, service: bool) -> Result<Option<EdgeFill>, String> {
+    pub(crate) fn edge_fill_send(&mut self, id: PhotoId, send: EdgeSend, to: Option<String>) -> Result<Option<EdgeFill>, String> {
         if self.edge_fill.running() {
             return Err("an edge fill is already running; wait for it or cancel it".into());
         }
         let work = self.edge_fill_work(id, EdgeFillKind::Generative, Some(Box::new(send)))?;
-        self.edge_fill_run(id, work, service)
+        self.edge_fill_run(id, work, to)
     }
 
     fn edge_fill_work(
@@ -436,11 +438,12 @@ impl crate::Session {
         })
     }
 
-    fn edge_fill_run(&mut self, id: PhotoId, work: Work, service: bool) -> Result<Option<EdgeFill>, String> {
+    fn edge_fill_run(&mut self, id: PhotoId, work: Work, to: Option<String>) -> Result<Option<EdgeFill>, String> {
         use crate::activity::Cancel;
+        let service = to.is_some();
         let kind = work.kind;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Arc::new(Job { photo: id, kind, library: self.library_generation, outcome: Mutex::new(None), cancel: cancel.clone() });
+        let job = Arc::new(Job { photo: id, kind, library: self.library_generation, to, outcome: Mutex::new(None), cancel: cancel.clone() });
         let activity = if service { "genfillEdges" } else { "edgeFill" };
         let guard = self.activity.start(activity, "Filling edges", Cancel::Flag(cancel.clone()));
         let cache = self.genfill.cache.clone();
@@ -495,9 +498,9 @@ impl crate::Session {
         }))
     }
 
-    /// Stop a running Fill Edges that a service makes: the yes it was sent on is gone (consent, the key).
-    pub(crate) fn edge_fill_stop_sending(&mut self) {
-        if self.edge_fill.job.as_ref().is_some_and(|j| j.kind == EdgeFillKind::Generative) {
+    /// Stop a running Fill Edges that `provider` makes: the yes it was sent on is gone (consent, the key).
+    pub(crate) fn edge_fill_stop_sending(&mut self, provider: &str) {
+        if self.edge_fill.job.as_ref().is_some_and(|j| j.to.as_deref() == Some(provider)) {
             self.edge_fill_cancel();
         }
     }
@@ -514,11 +517,13 @@ impl crate::Session {
     }
 }
 
-/// A Fill Edges of `kind` still running on `photo`: its cancel flag.
+/// A Fill Edges going to `to` still running on `photo`: its cancel flag.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn running_for_test(s: &mut crate::Session, photo: PhotoId, kind: EdgeFillKind) -> Arc<AtomicBool> {
+pub(crate) fn running_for_test(s: &mut crate::Session, photo: PhotoId, to: Option<&str>) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
-    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, outcome: Mutex::new(None), cancel: cancel.clone() }));
+    let to = to.map(str::to_string);
+    let kind = EdgeFillKind::Generative;
+    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, to, outcome: Mutex::new(None), cancel: cancel.clone() }));
     cancel
 }
 

@@ -857,7 +857,8 @@ impl Session {
         let photo = plan.input.wanted.photo;
         let approved = Approved { plan };
         if edges {
-            self.edge_fill_send(photo, Outgoing::Approved(approved), !provider.is_local()).map(|_| ())
+            let to = (!provider.is_local()).then(|| provider.info().id.to_string());
+            self.edge_fill_send(photo, Outgoing::Approved(approved), to).map(|_| ())
         } else {
             let wanted = approved.plan.input.wanted.clone();
             self.genfill_start(wanted, Outgoing::Approved(approved)).map(|_| ())
@@ -895,7 +896,7 @@ impl Session {
             variations: 1,
         };
         let input = self.genfill_build_input(&wanted)?;
-        self.edge_fill_send(photo, Outgoing::Local(Box::new(input)), false)
+        self.edge_fill_send(photo, Outgoing::Local(Box::new(input)), None)
     }
 
     /// Start a run over areas.
