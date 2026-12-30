@@ -281,11 +281,14 @@ pub fn cargo() -> Command {
         });
         // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
         // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
+        // nextest is capped at 4: at one thread per core, full CI runs timed out tests and the Linux
+        // runners dropped offline.
+        let nextest = jobs.parse::<usize>().map_or(4, |n| n.min(4)).to_string();
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
             ("CARGO_BUILD_JOBS", jobs.as_str()),
             ("RUST_TEST_THREADS", jobs.as_str()),
-            ("NEXTEST_TEST_THREADS", jobs.as_str()),
+            ("NEXTEST_TEST_THREADS", nextest.as_str()),
         ] {
             if std::env::var_os(key).is_none() {
                 c.env(key, value);

@@ -1610,7 +1610,7 @@ fn custom_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::Expor
 }
 
 /// `packet` with the photo's regions (`mwg-rs:Regions`) at the end of its description; unchanged when there are none.
-fn with_regions(packet: String, p: &Photo) -> String {
+pub(crate) fn with_regions(packet: String, p: &Photo) -> String {
     let Some(el) = lcc_meta::regions_element(&written_regions(p), Some((p.width, p.height))) else { return packet };
     match packet.rfind("  </rdf:Description>") {
         Some(at) => {
@@ -1629,7 +1629,7 @@ fn with_regions(packet: String, p: &Photo) -> String {
 /// The regions a sidecar gets: all of the photo's but the unnamed faces Detect Faces found, which it finds again and
 /// which would otherwise put a box in the sidecar of every photo with a face; named and ignored faces, boxes drawn by
 /// hand or read from a file, pets and focus areas all go.
-fn written_regions(p: &Photo) -> Vec<lcc_meta::Region> {
+pub(crate) fn written_regions(p: &Photo) -> Vec<lcc_meta::Region> {
     p.meta.regions.iter().filter(|r| !crate::cmd::face_detect::is_detected(r)).cloned().collect()
 }
 

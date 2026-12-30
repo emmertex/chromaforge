@@ -2477,7 +2477,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // file's XMP: the catalog's settings apply to them.
     let changed: HashSet<_> = files.promoted_changed.iter().collect();
     let added: HashSet<_> = files.imported.iter().filter(|id| !changed.contains(id)).copied().map(PhotoId).collect();
-    let duplicates: HashMap<_, _> = files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), PhotoId(id)))).collect();
+    let duplicates: HashMap<_, _> =
+        files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_ref())))).collect();
     let mut by_path: HashMap<_, _> =
         s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
     let mut ids = HashMap::new();
@@ -2556,8 +2557,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
                 let master = from.or_else(|| s.catalog.photo(master_id).map(|p| &**p)).ok_or_else(|| error("virtual copy master is unavailable"))?;
                 StartFrom::Master { id, master }
-            } else if let Some(twin) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
-                StartFrom::SameContent { id, twin }
+            } else if let Some((twin, file)) = duplicates.get(&key(&src.path)).and_then(|(id, file)| Some((s.catalog.photo(*id)?, *file))) {
+                StartFrom::SameContent { id, twin, file }
             } else {
                 StartFrom::Catalog { id }
             }
@@ -2604,6 +2605,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if mapped.was_local && promoted.insert(p.id) {
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
+                // (as `import::promote_ops`: a baseline from when it was browsed would have the catalog's values wait to
+                // be written into the file)
+                if old.embedded.is_some() {
+                    ops.push(Op::SetEmbeddedStamp { id: p.id, stamp: None });
+                }
             }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },

@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Edges",
             [],
             None,
-            "{mode?: contentAware (default: from the photo itself, on this computer) | generative (a generative fill service, with YOUR key, after you accepted its terms), provider? (generative; openai), prompt? (generative; empty: continue the scene)}: fill what the extended crop shows past the photo; one undo step. In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {filled: {kind, id, rect, scale, provider}}. Never journaled or replayed.",
+            "{mode?: contentAware (default: from the photo itself, on this computer) | generative (a model on this computer; any online service is refused here: sending to a paid service needs the user's press on Send in the app), provider? (generative; give `local`: the default is an online service), prompt? (generative; empty: continue the scene)}: fill what the extended crop shows past the photo; one undo step. In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {filled: {kind, id, rect, scale, provider}}. Never journaled or replayed.",
             has_active,
             fill_edges
         ),

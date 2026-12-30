@@ -374,6 +374,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
     if let Err(e) = event_budget(app.synthetic.len(), &req.method, p) {
         return err(e);
     }
+    // whatever is asked from outside, nothing is sent to a paid service for a moment
+    crate::panels::genfill_send::outside(app);
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
@@ -730,7 +732,11 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(
                 app.catalog_ui.dialog,
-                Some(crate::catalog_ui::CatalogDialog::XmpConflict { .. } | crate::catalog_ui::CatalogDialog::Refine { .. })
+                Some(
+                    crate::catalog_ui::CatalogDialog::XmpConflict { .. }
+                        | crate::catalog_ui::CatalogDialog::Refine { .. }
+                        | crate::catalog_ui::CatalogDialog::EmbeddedSync(_)
+                )
             ) {
                 app.catalog_ui.dialog = None;
             }
@@ -831,6 +837,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                     d,
                     crate::state::Dialog::Import { .. }
                         | crate::state::Dialog::SamModel { .. }
+                        | crate::state::Dialog::GenfillSend { .. }
                         | crate::state::Dialog::SmartRules { .. }
                         | crate::state::Dialog::SaveEffect { .. }
                         | crate::state::Dialog::CaptureTime { .. }
@@ -849,6 +856,16 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
         None => match app.catalog_ui.dialog.take() {
             Some(crate::catalog_ui::CatalogDialog::XmpConflict { command, ids, .. }) => app.run(&command, json!({"ids": ids, "confirmed": true})),
             Some(crate::catalog_ui::CatalogDialog::Refine { .. }) => app.run("library.refine", json!({"confirmed": true})),
+            // the numbers on screen are not those of the choices any more: the window waits for the new preview
+            Some(waits @ crate::catalog_ui::CatalogDialog::EmbeddedSync(_)) if crate::embedded_ui::working(app) => {
+                app.catalog_ui.dialog = Some(waits);
+                Err("the preview is still being made".into())
+            }
+            // (what has nothing to do, or is done, is only closed)
+            Some(crate::catalog_ui::CatalogDialog::EmbeddedSync(shown)) => match shown.confirmed() {
+                Some((command, params)) => app.run(&command, params),
+                None => Ok(Value::Null),
+            },
             other => {
                 app.catalog_ui.dialog = other;
                 Err("no dialog open".into())

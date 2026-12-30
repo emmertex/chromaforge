@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use crate::json_ext::JsonExt as _;
 use lcc_engine::creations::JobOutput;
 use lcc_engine::job_memory::JobBudget;
@@ -391,7 +394,7 @@ fn save_template(pu: &mut PrintUi, name: &str, folder: Option<Option<String>>, r
     // (an entry this version couldn't read is a template of the person's too)
     if !replace && (at.is_some() || pu.store.templates.iter().any(named)) {
         return Err(crate::i18n::tr_format!(
-            "A template named {name} already exists: to save over it apply it first (a script can give `replace: true`), or choose another name",
+            "A template named {name} already exists: choose another name, or to save over it apply it, type its name in the Template Browser and press + (a script can give `replace: true`)",
             name = name
         ));
     }
@@ -445,22 +448,29 @@ fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
     crate::book::photo_info(app, id)
 }
 
+/// The photos a Custom Package already has in a cell ([`PrintSettings::placed_photos`]): an id written some other
+/// way than [`ids_text`] writes it is not one of them, as in the job itself.
+fn placed_ids(settings: &PrintSettings) -> HashSet<u64> {
+    settings.placed_photos().iter().filter_map(|p| p.parse().ok().filter(|id: &u64| id.to_string() == *p)).collect()
+}
+
+/// The photos a job deals into its cells, in order: the selection, else everything shown, less the placed ones.
+fn dealt_photos<'a>(settings: &PrintSettings, session: &'a mut lcc_engine::Session) -> Cow<'a, [PhotoId]> {
+    let placed = placed_ids(settings);
+    let all: &[PhotoId] = if session.selection.ids.is_empty() { session.visible() } else { &session.selection.ids };
+    if placed.is_empty() { all.into() } else { all.iter().filter(|id| !placed.contains(&id.0)).copied().collect() }
+}
+
 /// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
 /// listed, so a job of the whole catalog costs no more to preview than a short one.
 fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usize), String> {
     let count = job_count(app, false);
     check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
-    let pages = app.print.settings.page_count(count).map_err(|e| e.to_string())?;
-    let page = page.min(pages.saturating_sub(1));
     let settings = &app.print.settings;
-    let doc = if app.session.selection.ids.is_empty() {
-        let photos = app.session.visible();
-        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
-    } else {
-        let photos = &app.session.selection.ids;
-        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
-    }
-    .map_err(|e| e.to_string())?;
+    let photos = dealt_photos(settings, &mut app.session);
+    let pages = settings.page_count(photos.len()).map_err(|e| e.to_string())?;
+    let page = page.min(pages.saturating_sub(1));
+    let doc = settings.build_page(photos.len(), page, |range| ids_text(photos.get(range).unwrap_or_default())).map_err(|e| e.to_string())?;
     Ok((doc, page, pages))
 }
 
@@ -468,7 +478,14 @@ fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usiz
 fn job_size(app: &mut LccApp) -> Result<(usize, usize), String> {
     let count = job_count(app, false);
     check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
-    Ok((app.print.settings.page_count(count).map_err(|e| e.to_string())?, count))
+    let placed = placed_ids(&app.print.settings);
+    let dealt = if placed.is_empty() {
+        count
+    } else {
+        let all: &[PhotoId] = if app.session.selection.ids.is_empty() { app.session.visible() } else { &app.session.selection.ids };
+        all.iter().filter(|id| !placed.contains(&id.0)).count()
+    };
+    Ok((app.print.settings.page_count(dealt).map_err(|e| e.to_string())?, count))
 }
 
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
@@ -569,19 +586,31 @@ fn stored_json(pu: &PrintUi) -> Value {
     Value::Object(out)
 }
 
-/// `name` if no template of `taken` has it (any case), else the first of `name 2`, `name 3`… that none has.
-fn free_name(name: String, taken: &[String]) -> String {
-    let used = |n: &str| taken.iter().any(|t| t.eq_ignore_ascii_case(n));
-    if !used(&name) {
-        return name;
-    }
-    let mut i = 2usize;
-    loop {
-        let next = format!("{name} {i}");
-        if !used(&next) {
-            return next;
+/// The template names already taken while `print.json` is read. Looking one up stays quick however many templates
+/// share a name, so no file can hold up the Print module.
+#[derive(Default)]
+struct Names {
+    /// Every name taken, in lower case: names differ by more than case.
+    taken: HashSet<String>,
+    /// Per shared name, the next number to try.
+    next: HashMap<String, usize>,
+}
+
+impl Names {
+    /// `name` if it isn't taken (any case), else the first of `name 2`, `name 3`… that isn't; taken from now on.
+    fn take(&mut self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if self.taken.insert(key.clone()) {
+            return name.to_string();
         }
-        i = i.saturating_add(1);
+        let i = self.next.entry(key).or_insert(2);
+        loop {
+            let free = format!("{name} {i}");
+            *i = i.saturating_add(1);
+            if self.taken.insert(free.to_ascii_lowercase()) {
+                return free;
+            }
+        }
     }
 }
 
@@ -592,6 +621,8 @@ struct Unread {
     lost: Vec<String>,
     /// Templates and certificates that are written back as they were.
     kept: Vec<String>,
+    /// How many templates were renamed because their name was taken: the file is copied first too.
+    renamed: usize,
 }
 
 /// Reads `print.json`'s contents into `pu`. Templates and certificates that can't be read, and keys of the
@@ -599,8 +630,9 @@ struct Unread {
 fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
     let mut problems = Vec::new();
     let mut kept = Vec::new();
+    let mut renamed = 0usize;
     let Some(root) = v.as_object() else {
-        return Unread { lost: vec!["it does not hold a JSON object".into()], kept };
+        return Unread { lost: vec!["it does not hold a JSON object".into()], kept, renamed: 0 };
     };
     let known = stored_json(&PrintUi::default());
     pu.store.keys = root.iter().filter(|(k, _)| known.get(k.as_str()).is_none()).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -641,7 +673,10 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
         pu.template = t;
     }
     if let Some(entries) = typed(root, "userTemplates", &mut problems, list) {
-        let mut names: Vec<String> = builtin_templates().into_iter().map(|t| t.0).collect();
+        let mut names = Names::default();
+        for t in builtin_templates() {
+            names.take(&t.0);
+        }
         pu.user_templates.clear();
         pu.store.templates.clear();
         for entry in entries {
@@ -659,11 +694,10 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
                 Ok((name, folder, settings, extra, dropped)) => {
                     problems.extend(dropped.map(|k| format!("a saved template: {k} is unknown")));
                     // a name two templates share, or a built-in's, would leave one that can't be applied
-                    let free = free_name(name.clone(), &names);
+                    let free = names.take(&name);
                     if free != name {
-                        log::warn!("print template {name:?} is now {free:?}: the name was taken");
+                        renamed = renamed.saturating_add(1);
                     }
-                    names.push(free.clone());
                     pu.user_templates.push(UserTemplate { name: free, folder, settings, extra });
                 }
                 Err(e) => {
@@ -733,7 +767,7 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) -> Unread {
     if let Some(on) = typed(root, "infoOverlay", &mut problems, flag) {
         pu.info_overlay = on;
     }
-    Unread { lost: problems, kept }
+    Unread { lost: problems, kept, renamed }
 }
 
 pub fn ensure_loaded(app: &mut LccApp) {
@@ -759,12 +793,31 @@ pub fn ensure_loaded(app: &mut LccApp) {
             let message = if !unread.lost.is_empty() {
                 log::warn!("{}: {}; a copy is kept before it is rewritten", path.display(), [unread.lost, unread.kept].concat().join("; "));
                 pu.store.hold = Hold::CopyFirst(bytes);
-                Some(crate::i18n::tr("Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed."))
-            } else if !unread.kept.is_empty() {
-                log::warn!("{}: {}; left in the file", path.display(), unread.kept.join("; "));
-                Some(crate::i18n::tr("Some saved print settings could not be read. They are left in print.json, unused."))
+                Some(
+                    crate::i18n::tr("Some saved print settings could not be read. A copy of print.json is kept beside it before it is changed.")
+                        .to_string(),
+                )
             } else {
-                None
+                let mut said = Vec::new();
+                if unread.renamed > 0 {
+                    log::warn!(
+                        "{}: {} templates renamed, their names were taken; a copy is kept before it is rewritten",
+                        path.display(),
+                        unread.renamed
+                    );
+                    pu.store.hold = Hold::CopyFirst(bytes);
+                    said.push(
+                        crate::i18n::tr(
+                            "Some print templates had a name already in use and were renamed. A copy of print.json is kept beside it before it is changed.",
+                        )
+                        .to_string(),
+                    );
+                }
+                if !unread.kept.is_empty() {
+                    log::warn!("{}: {}; left in the file", path.display(), unread.kept.join("; "));
+                    said.push(crate::i18n::tr("Some saved print settings could not be read. They are left in print.json, unused.").to_string());
+                }
+                (!said.is_empty()).then(|| said.join(" "))
             };
             if let Some(message) = message {
                 pu.store.problem = Some(message.to_string());
@@ -3602,17 +3655,19 @@ mod tests {
     fn templates_that_share_a_name_are_told_apart_and_guides_persist() {
         let dir = store_dir("lcc-print-names");
         let names = ["Mine", "mine", "2×2 Cells", "Mine 2"];
-        let file = json!({"userTemplates": names.map(template_entry)});
-        std::fs::write(dir.join("print.json"), file.to_string()).unwrap();
+        let file = json!({"userTemplates": names.map(template_entry)}).to_string();
+        std::fs::write(dir.join("print.json"), &file).unwrap();
         let mut app = app_in(&dir);
         let st = app.run("printui.state", json!({})).unwrap();
         assert_eq!(st["userTemplates"], json!(["Mine", "mine 2", "2×2 Cells 2", "Mine 2 2"]));
-        assert!(st["storeWarning"].is_null(), "nothing is lost by it");
+        assert!(st["storeWarning"].as_str().is_some_and(|w| w.contains("renamed")), "{st}");
+        assert!(!dir.join("print-unread.json").exists(), "opening writes nothing");
 
         for key in ["show", "rulers", "margins", "cells", "bleed"] {
             app.run("printui.guides", json!({ key: false })).unwrap();
         }
         app.run("printui.guides", json!({"dimensions": true})).unwrap();
+        assert_eq!(std::fs::read(dir.join("print-unread.json")).unwrap(), file.as_bytes(), "the names as they were");
         let mut again = app_in(&dir);
         let g = again.run("printui.state", json!({})).unwrap()["guides"].clone();
         for (key, want) in [("show", false), ("rulers", false), ("margins", false), ("cells", false), ("bleed", false), ("dimensions", true)] {
@@ -3621,8 +3676,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// However many templates share a name, the file is read: looking for a free name doesn't try every number again
+    /// for each of them.
+    #[test]
+    fn a_file_of_templates_with_one_name_is_read() {
+        let mut names = Names::default();
+        for (given, got) in [("A", "A"), ("A 2", "A 2"), ("a", "a 3"), ("A", "A 4"), ("A 2", "A 2 2")] {
+            assert_eq!(names.take(given), got);
+        }
+        let entry = json!({"name": "Same", "settings": {}});
+        let mut pu = PrintUi::default();
+        let unread = apply_stored(&mut pu, &json!({"userTemplates": vec![entry; 50_000]}));
+        assert_eq!((pu.user_templates.len(), unread.renamed), (50_000, 49_999));
+        assert_eq!(pu.user_templates.last().map(|t| t.name.as_str()), Some("Same 50000"));
+    }
+
+    /// A template that can't be read is still told of when another one is renamed.
+    #[test]
+    fn a_rename_does_not_hide_an_unread_template() {
+        let dir = store_dir("lcc-print-rename-unread");
+        let unreadable = json!({"name": "Broken"});
+        let file = json!({"userTemplates": [template_entry("Mine"), template_entry("mine"), unreadable]}).to_string();
+        std::fs::write(dir.join("print.json"), file).unwrap();
+        let mut app = app_in(&dir);
+        let st = app.run("printui.state", json!({})).unwrap();
+        let warning = st["storeWarning"].as_str().unwrap_or_default();
+        assert!(warning.contains("renamed") && warning.contains("left in print.json"), "{st}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn demo_app() -> LccApp {
         LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default())
+    }
+
+    /// The Print module counts and previews the pages the job will have: a placed photo isn't dealt again.
+    #[test]
+    fn the_preview_does_not_deal_a_placed_photo_again() {
+        let mut app = demo_app();
+        // nothing selected: the job is everything shown
+        app.session.selection.ids.clear();
+        let shown = app.session.visible().to_vec();
+        let cell = |x: f32, photo: Option<String>| {
+            let mut c = lcc_layout::Cell::photo(lcc_layout::Rect::new(x, 36.0, 100.0, 100.0));
+            c.as_photo_mut().unwrap().photo = photo;
+            c
+        };
+        let placed = shown[0].0.to_string();
+        let cells = vec![cell(36.0, Some(placed.clone())), cell(236.0, None)];
+        app.print.settings.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells, guides: Vec::new() }] };
+
+        let dealt = shown.len() - 1;
+        assert_eq!(job_size(&mut app).unwrap(), (dealt, shown.len()));
+        let (doc, at, pages) = page_document(&mut app, dealt - 1).unwrap();
+        assert_eq!((at, pages), (dealt - 1, dealt));
+        let held: Vec<_> = doc.pages[0].photo_cells().filter_map(|c| c.photo.clone()).collect();
+        assert_eq!(held, [placed, shown[dealt].0.to_string()]);
     }
 
     /// An argument of the wrong type is refused: none is replaced by the current value or the printer,

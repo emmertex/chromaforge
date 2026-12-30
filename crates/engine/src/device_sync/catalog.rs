@@ -6,18 +6,18 @@
 //! (`Lib::base`), so a photo another device added that isn't in the catalogue's collection yet is
 //! never mistaken for one that was taken out here.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use lcc_catalog::{Album, AlbumId, Op, PhotoId, Source};
+use lcc_catalog::{Album, AlbumId, Op, Photo, PhotoId, Source};
 use lcc_sync::model::{Collection, CollectionKind, Grant, Mode, Take};
 use lcc_sync::pill::Depth;
 use lcc_sync::proto::{Batch, MAX_ITEMS};
 use lcc_sync::replica::{Item, Outgoing, Ref};
 use serde_json::{Value, json};
 
-use super::{Lib, Want, now_ms, record};
+use super::{Arrived, Here, Lib, Want, now_ms, record};
 use crate::Session;
 
 /// How often the photos in no collection are worked out again.
@@ -27,7 +27,11 @@ const MAX_BATCH_BYTES: usize = 24 << 20;
 /// Files asked of a device at a time.
 const WANTS: usize = 24;
 /// How long a device that said it lacks a file isn't asked for it again.
-const ASK_AGAIN: Duration = Duration::from_secs(600);
+pub(super) const ASK_AGAIN: Duration = Duration::from_secs(600);
+
+/// In a photo's facts as they are sent: the key it had before the one it is sent under, when its content hash no longer
+/// says so. (An older build passes over it.)
+const WAS: &str = "was";
 
 fn plain(a: &Album) -> bool {
     a.smart.is_none() && !a.quick
@@ -50,6 +54,10 @@ pub(super) fn index(s: &Session, lib: &mut Lib) {
             if let Some(old) = record::content_key(p).filter(|c| *c != k) {
                 lib.alias.insert(old.to_string(), k.clone());
                 lib.replica.rekey(old, &k);
+            }
+            // (its content hash may have changed since the photo moved to this key)
+            if let Some(was) = lib.replica.photos.get(&k).and_then(|e| e.was.clone()) {
+                lib.alias.insert(was, k.clone());
             }
             lib.keys.insert(k.clone(), p.id);
             lib.ids.insert(p.id, k);
@@ -107,20 +115,29 @@ pub(super) fn local_key<'a>(lib: &'a Lib, key: &'a str) -> &'a str {
 /// its SHA-1 key whose content hash names a photo here that isn't hashed yet is merged under
 /// that photo's key for now, and the photo is hashed next (`remote::State::sha1_first`). The
 /// other device's SHA-1 is only a hint: the key moves when this device's own hash is done, and
-/// only to what it computed (a wrong claim leaves the photo as it is). A photo only told of
-/// (no file here to hash) moves to the key the other device uses.
+/// only to what it computed (a wrong claim leaves the photo as it is). A photo only told of, or listed
+/// here without its original (nothing here to hash), moves to the key the other device uses. The other
+/// device may have written metadata into the file since: then `info` also says what the photo's key
+/// was before (`was`, see [`prepare`]).
 fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> String {
     let k = local_key(lib, key).to_string();
     if k != key || lib.keys.contains_key(&k) || lib.replica.photos.contains_key(&k) {
         return k;
     }
-    let (Some(_), Some(h)) = (record::sha1_of_key(key), info.get("content_hash").and_then(Value::as_str)) else { return k };
-    if h == key || h.len() > 128 {
-        return k;
-    }
-    if let Some(id) = lib.keys.get(h).copied() {
-        let unhashed = s.catalog.photo(id).is_some_and(|p| p.sha1.is_none() && record::content_key(p) == Some(h));
-        if unhashed {
+    let Some(sha1) = record::sha1_of_key(key) else { return k };
+    let names = ["content_hash", WAS].into_iter().filter_map(|field| info.get(field).and_then(Value::as_str));
+    for h in names.filter(|h| *h != key && h.len() <= 128) {
+        if let Some(id) = lib.keys.get(h).copied() {
+            let unhashed = s.catalog.photo(id).is_some_and(|p| p.sha1.is_none() && record::content_key(p) == Some(h));
+            if !unhashed {
+                continue;
+            }
+            let without_file = lib.replica.photos.get(h).is_some_and(|e| e.ghost.is_none() && e.have < Depth::Full);
+            if without_file && s.apply_system(Op::SetSha1 { id, sha1: Some(sha1.clone()) }).is_ok() {
+                reindex(s, lib, id);
+                crate::cmd::convert::queue_link_check(s, &[id]);
+                return lib.ids.get(&id).cloned().unwrap_or(k);
+            }
             lib.hints.insert(key.to_string(), h.to_string());
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -128,12 +145,36 @@ fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> Stri
                 s.remote.sha1_idle_at = None;
             }
             return h.to_string();
+        } else if lib.replica.photos.contains_key(h) {
+            lib.replica.rekey(h, key);
+            lib.alias.insert(h.to_string(), key.to_string());
+            break;
         }
-    } else if lib.replica.photos.contains_key(h) {
-        lib.replica.rekey(h, key);
-        lib.alias.insert(h.to_string(), key.to_string());
     }
-    key.to_string()
+    k
+}
+
+/// Keeps what photo `key` was called before it had this key, as another device's facts about it (`info`) say, or else the
+/// content hash it has here: its file can change here too, and with it the hash. A device that still lists the photo
+/// under that name is understood by it, and is told of it by this device as well, whichever it hears from first.
+pub(super) fn keep_was(s: &Session, lib: &mut Lib, key: &str, info: &Value) {
+    if record::sha1_of_key(key).is_none() {
+        return;
+    }
+    let content = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).and_then(|p| record::content_key(p));
+    let known = lib.replica.photos.get(key).and_then(|e| e.was.as_deref());
+    let told = info.get(WAS).and_then(Value::as_str).filter(|h| record::ok_content_key(h));
+    let was = match (known, told) {
+        (None, told) => told.or(content),
+        // (the content hash the photo has says nothing its record doesn't)
+        (Some(k), Some(_)) if Some(k) == content => told,
+        _ => None,
+    };
+    // (the name of another photo here stays that photo's)
+    let Some(was) = was.filter(|w| !lib.keys.contains_key(*w) && !lib.replica.photos.contains_key(*w)).map(str::to_string) else { return };
+    let Some(e) = lib.replica.photos.get_mut(key) else { return };
+    e.was = Some(was.clone());
+    lib.alias.entry(was).or_insert_with(|| key.to_string());
 }
 
 /// The photos this device should hold more of than it does.
@@ -367,6 +408,16 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
     changed
 }
 
+/// What another device is told of photo `p`, known here as `key`: its facts and its fields.
+fn photo_record(s: &Session, lib: &Lib, key: &str, p: &Photo) -> (Value, BTreeMap<String, Value>) {
+    let mut info = record::info(p);
+    let was = lib.replica.photos.get(key).and_then(|e| e.was.as_deref()).filter(|was| p.content_hash.as_deref() != Some(*was));
+    if let (Some(was), Some(facts)) = (was, info.as_object_mut()) {
+        facts.insert(WAS.into(), json!(was));
+    }
+    (info, record::values(p, &s.catalog))
+}
+
 /// What to send `peer` now.
 pub(super) fn prepare(s: &Session, lib: &Lib, peer: &str) -> (Batch, Outgoing) {
     let r = &lib.replica;
@@ -381,9 +432,7 @@ pub(super) fn prepare(s: &Session, lib: &Lib, peer: &str) -> (Batch, Outgoing) {
         let items: Vec<Item> = out
             .refs
             .iter()
-            .filter_map(|x| {
-                r.item(x, |key| lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).map(|p| (record::info(p), record::values(p, &s.catalog))))
-            })
+            .filter_map(|x| r.item(x, |key| lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).map(|p| photo_record(s, lib, key, p))))
             .collect();
         let size: usize = items.iter().map(|i| serde_json::to_vec(i).map_or(0, |b| b.len())).sum();
         if size > MAX_BATCH_BYTES && limit > 1 {
@@ -470,6 +519,7 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
                             let d = s.catalog.photo(id).map_or(0, |p| record::digest(p, &s.catalog, name));
                             lib.replica.accept_field(key, name, d, lww.s, from, now);
                         }
+                        keep_was(s, lib, key, info);
                     }
                     _ => {
                         lib.replica.merge_ghost(key, info, fields, from, now);
@@ -504,12 +554,14 @@ fn display_name(lib: &Lib, c: &Collection) -> String {
     }
 }
 
-/// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its
 /// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its key in the name when
 /// taken. `listed` holds the files the catalogue's photos are at, built on first use and kept by the caller (a batch
-/// scans the catalogue once, not per photo); the caller adds the path once its photo is in the catalogue.
+/// scans the catalogue once, not per photo); the caller adds the path once its photo is in the catalogue. On Windows the
+/// file is called what Windows allows: another system's name can hold a `?` or be `CON.jpg`.
 pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<PathBuf>>, name: &str, key: &str) -> PathBuf {
     let dir = lib.dir.join("Synced");
+    let portable = if cfg!(windows) { crate::rename::portable_name(name, '-') } else { String::new() };
+    let name = if portable.is_empty() { name } else { portable.as_str() };
     let plain = dir.join(name);
     let listed = listed.get_or_insert_with(|| {
         s.catalog
@@ -581,6 +633,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, 
     let digests: Vec<(&str, u64)> =
         s.catalog.photo(id).map(|p| record::digests(p, &s.catalog).into_iter().map(|(n, d, _)| (n, d)).collect()).unwrap_or_default();
     lib.replica.adopt(key, &digests, have);
+    keep_was(s, lib, key, &ghost.info);
 }
 
 /// Brings the catalogue in line with the replica: the collections other devices own, the photos
@@ -740,16 +793,51 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     out
 }
 
+/// The original of photo `id` came. When its bytes are not those the photo's record told of (metadata was written into
+/// the original on the device it came from, before or after the record was sent), the catalogue describes the file that
+/// is here now: its size, dimensions and content hash, for the photo and its virtual copies. The SHA-1, which names the
+/// photo on every device, stays. A photo without a content hash is left as one whose original is still to be read.
+pub(super) fn original_arrived(s: &mut Session, id: PhotoId, file: &Arrived) {
+    let Some(ph) = s.catalog.photo(id).cloned() else { return };
+    let mut ops = Vec::new();
+    for p in std::iter::once(id).chain(s.catalog.copies_of(id)).filter_map(|id| s.catalog.photo(id)) {
+        let Some(old) = p.content_hash.as_deref() else { continue };
+        let base = crate::sync::base_hash(old);
+        if base == file.content || !crate::cmd::convert::shares_reload_source(p, &ph) {
+            continue;
+        }
+        // (the `:dup` mark of a duplicate imported on purpose is kept)
+        let mark = old.get(base.len()..).unwrap_or_default();
+        // (the recorded size turned is no other size: which way is up is settled when the file is decoded)
+        let (width, height) = file.pixels.filter(|&(w, h)| (h, w) != (p.width, p.height)).unwrap_or((p.width, p.height));
+        ops.push(Op::SetContent {
+            id: p.id,
+            width,
+            height,
+            file_size: file.size,
+            content_hash: Some(format!("{}{mark}", file.content)),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        });
+    }
+    if ops.is_empty() {
+        return;
+    }
+    if let Err(e) = s.apply_system(Op::Batch { ops }) {
+        log::warn!("sync: photo {}: its original came, but the catalogue's record of the file could not be changed: {e}", id.0);
+    }
+}
+
 /// Where the files `peer` asks for are. `Err(true)`: being made, ask again; `Err(false)`: not
 /// here, or `peer` may not have it. A thumbnail or smart preview that isn't built yet, of a photo
 /// whose original is here, goes to the front of the builder's queue ([`super::build::urgent`]); the
 /// builder makes the rest ahead of their asking.
-pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<PathBuf, bool>> {
+pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<Here, bool>> {
     let smart_dir = s.media.smart_dir.clone();
     let thumb_dir = s.media.thumb_dir.clone();
     // (photo, depth, where its answer goes) of the proxies to make now
     let mut build: Vec<(lcc_catalog::PhotoId, Depth, usize)> = Vec::new();
-    let mut found: Vec<Result<PathBuf, bool>> = Vec::with_capacity(wants.len());
+    let mut found: Vec<Result<Here, bool>> = Vec::with_capacity(wants.len());
     for (i, (key, depth)) in wants.iter().enumerate() {
         let r = (|| {
             let key = local_key(lib, key);
@@ -760,14 +848,17 @@ pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(Strin
             let p = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).ok_or(false)?;
             let Source::File { path } = &p.source else { return Err(false) };
             let dir = match depth {
-                Depth::Full if have >= Depth::Full => return Ok(PathBuf::from(path)),
+                Depth::Full if have >= Depth::Full => {
+                    let content = p.content_hash.as_deref().map(|h| crate::sync::base_hash(h).to_string());
+                    return Ok(Here { path: PathBuf::from(path), content });
+                }
                 Depth::Preview => smart_dir.as_ref(),
                 Depth::Thumb => thumb_dir.as_ref(),
                 _ => return Err(false),
             };
             let proxy = crate::smart::sharded_file_path(dir.ok_or(false)?, p);
             if proxy.is_file() {
-                Ok(proxy)
+                Ok(Here { path: proxy, content: None })
             } else if have >= Depth::Full {
                 // made from the original now; the other device asks again
                 build.push((p.id, *depth, i));

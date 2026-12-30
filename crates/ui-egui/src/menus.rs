@@ -4096,7 +4096,7 @@ pub(crate) fn loupe_to_grid(app: &mut LccApp) {
 }
 
 /// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
-fn grid_to_return_to(app: &LccApp) -> ViewMode {
+pub(crate) fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
 
