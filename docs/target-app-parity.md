@@ -129,7 +129,7 @@ Weights/depth: Import 15%/80%, Browse 10%/85%, Rate/flag 5%/90%, Basic sliders 2
 
 ## Stage
 
-- **Current**: **Alpha** (~62% vs ~75% beta bar). Alpha gate ([ROADMAP.md](../ROADMAP.md)) passes on macOS.
+- **Current**: **Alpha** (~62% vs ~75% beta bar). Alpha gate passes on macOS.
 - **To beta (~280–480 h, ~13 pts)**: 5 `B` gaps in [gaps.md](gaps.md) (~170–310 h) + ~92 open core bugs (40–80 h) + stability: full sensor decode for CR3 variants & HE NEF, measured colour + scored fidelity suite for popular cameras, Subject/Sky/People masks, macOS/Windows/Linux CI test execution.
 
 ## Effort calibration

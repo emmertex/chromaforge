@@ -15,6 +15,22 @@
 
 It runs on a GitHub-hosted runner on `pull_request`, so a fork's run waits for approval like `ci`, again after each push or edit. The job uses the base branch's script and template and reads the pull request from the API. Do not move it to `pull_request_target`: that event runs in this repository without approval. Its tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
+## Repository rules check (advisory)
+
+`cargo xtask rules` checks the contributor rules that the committed files alone decide, without building the app:
+
+- every crate root under `crates/` and `apps/` has `#![forbid(unsafe_code)]`, or is a listed `unsafe` helper
+- each crate's `license` field is the one [`AGENTS.md`](../AGENTS.md) and [`license-status.md`](license-status.md) give it
+- workflow actions and reusable workflows are pinned by commit
+- relative links in Markdown (`href` and `src` too), the manual's page links included, reach a file or a page
+- fonts, media files and files over 1,000,000 bytes are listed
+- workflows, scripts, container images and toolchain files name the Rust version `rust-toolchain.toml` pins
+- corpus pins are unique and hashed, and raw files named `<type>-<camera>…` in `crates/` and `apps/` are pinned (other corpus names are not checked)
+
+Exceptions are in [`ci/rules.toml`](../ci/rules.toml), each with its reason; an entry that excuses nothing fails too.
+
+`.github/workflows/rules.yml` runs it on each pull request to `staging`, on the self-hosted Linux runner, and fails when it takes over 2 minutes. It is not a required check. Like `ci`, a fork's run waits for approval.
+
 ## Gate matrix
 
 | Trigger | Linux (`Linux (cargo xtask ci)`) | macOS / Windows |
