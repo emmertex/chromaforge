@@ -4953,6 +4953,7 @@ dependencies = [
  "lcc-brand",
  "lcc-raster",
  "lcc-readcap",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-zipread",
  "miniz_oxide 0.8.9",
@@ -5123,6 +5124,7 @@ version = "26.52.1"
 dependencies = [
  "lcc-brand",
  "lcc-net",
+ "lcc-sysmem",
  "log",
  "sha2 0.10.9",
 ]
@@ -5404,6 +5406,7 @@ dependencies = [
  "lcc-brand",
  "lcc-onnxrt",
  "lcc-readcap",
+ "lcc-sysmem",
  "lcc-testkit",
  "log",
  "serde",
@@ -5420,6 +5423,7 @@ dependencies = [
  "flate2",
  "lcc-brand",
  "lcc-fuzzkit",
+ "lcc-sysmem",
  "log",
  "rustls",
  "rustls-rustcrypto",
@@ -5759,6 +5763,7 @@ name = "lcc-tether"
 version = "26.52.1"
 dependencies = [
  "lcc-fuzzkit",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-watch",
  "nusb",
@@ -5922,6 +5927,7 @@ dependencies = [
  "filmcraft-prores",
  "lcc-brand",
  "lcc-raster",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-video",
  "thiserror 2.0.21",

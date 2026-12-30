@@ -407,7 +407,7 @@ fn run(
     let mut out = mux.finish().map_err(enc)?;
     out.flush().map_err(io)?;
     let file = out.into_inner().map_err(|e| io(e.error()))?;
-    file.sync_all().map_err(io)?;
+    lcc_sysmem::sync_file(&file, false).map_err(io)?;
     let frames = total as u64;
     Ok(ClipReport {
         frames,

@@ -133,6 +133,9 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "raster"],
     &["brand", "tiff"],
     &["brand", "sysmem"],
+    // a finished download is flushed with the fallback for shares that refuse the full flush
+    &["sysmem", "net"],
+    &["sysmem", "fetch"],
     &["brand", "diag"],
     // the gallery's settings record which rules their text codes follow, a number `meta` defines
     &["meta", "webgallery"],

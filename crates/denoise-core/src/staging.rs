@@ -31,7 +31,7 @@ pub(crate) fn write_through_temp<E: From<std::io::Error>>(
         fill(&mut out)?;
         out.flush()?;
         let file = out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
-        file.sync_all()?;
+        lcc_sysmem::sync_file(&file, false)?;
         drop(file);
         std::fs::rename(&tmp, dest)?;
         Ok(())
@@ -90,6 +90,19 @@ mod tests {
         write_through_temp::<std::io::Error>(&dest, |w| w.write_all(b"new")).unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A library on an SMB share (issue #1407) refuses the full flush: the denoised picture is still saved.
+    #[test]
+    fn a_staged_file_is_written_where_the_full_flush_is_refused() {
+        let d = dir("smb");
+        let dest = d.join("product.bin");
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        write_through_temp::<std::io::Error>(&dest, |w| w.write_all(b"pixels")).unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pixels");
         let _ = std::fs::remove_dir_all(d);
     }
 }

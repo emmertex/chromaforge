@@ -49,6 +49,18 @@ fn session_file_round_trips_and_damage_is_reported() {
     assert!(list_folder_with(&d.join("nope"), |_, _| false).is_err(), "a folder that can't be read is an error, not an empty listing");
 }
 
+/// A session file in a library on an SMB share (issue #1407), where the full flush is refused.
+#[test]
+fn the_session_file_is_saved_where_the_full_flush_is_refused() {
+    let d = lcc_testkit::TempDir::new("lcc-tether-smb-session");
+    let s = StudioSession::new("A", "/w");
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+    StudioSession::save(Some(&s), &d).unwrap();
+    assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+    assert_eq!(StudioSession::load(&d).unwrap(), Some(s));
+}
+
 #[test]
 fn full_disk_save_leaves_no_temp_file() {
     let d = lcc_testkit::TempDir::new("lcc-tether-full");
