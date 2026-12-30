@@ -37,19 +37,24 @@ const MORE_KEYS: [&str; 13] = [
 
 /// A window under test: a `Dialog` by its kind, or one the surveys open.
 #[derive(Clone)]
-enum Opens {
+pub(crate) enum Opens {
     Dialog(Box<Dialog>),
     Step(fn(&mut Headless)),
 }
 
 fn windows(dense: bool) -> Vec<(String, Opens)> {
+    surfaces().into_iter().filter(|(name, _)| !no_window(name, dense)).collect()
+}
+
+/// Every dialog, Settings tab and window, whether or not a layout draws it as one.
+pub(crate) fn surfaces() -> Vec<(String, Opens)> {
     let dialogs = dialogs().into_iter().map(|(kind, d)| (kind, Opens::Dialog(Box::new(d))));
     // (the survey opens the first of its tabs)
     let tab = |key: &str| (format!("Settings {key}"), Opens::Dialog(Box::new(Dialog::Settings { tab: key.into() })));
     let tabs = crate::panels::settings::TABS.iter().skip(1).map(|(key, ..)| tab(key));
     let dialogs = dialogs.chain(tabs);
     let rest = crate::tests_dialogs::window_rows().into_iter().map(|(name, open, _)| (name, open)).chain(more_windows());
-    dialogs.chain(rest.map(|(name, open)| (name.to_string(), Opens::Step(open)))).filter(|(name, _)| !no_window(name, dense)).collect()
+    dialogs.chain(rest.map(|(name, open)| (name.to_string(), Opens::Step(open)))).collect()
 }
 
 /// A text the last frame painted in a window, where, and what of it may show.
@@ -135,6 +140,15 @@ fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &
         h.app.ui.settings.settings_size = Some(TALL);
     }
     (0..4).for_each(|_| h.step());
+    put_up(&mut h, window);
+    h.size = size.into();
+    (0..16).for_each(|_| h.step());
+    let texts = painted(&h);
+    (h, texts)
+}
+
+/// Puts `window` up in the app.
+pub(crate) fn put_up(h: &mut Headless, window: &Opens) {
     match window {
         Opens::Dialog(d) => {
             let mut d = (**d).clone();
@@ -146,12 +160,8 @@ fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &
             }
             h.app.ui.dialog = Some(d);
         }
-        Opens::Step(open) => open(&mut h),
+        Opens::Step(open) => open(h),
     }
-    h.size = size.into();
-    (0..16).for_each(|_| h.step());
-    let texts = painted(&h);
-    (h, texts)
 }
 
 /// The languages this build has the letters of: without craft-fonts (`CRAFT_FONTS_DIR`) Georgian and the CJK languages are

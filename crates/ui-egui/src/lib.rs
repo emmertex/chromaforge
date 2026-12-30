@@ -428,6 +428,8 @@ mod tests_hover_pointer;
 mod tests_i18n_coverage;
 #[cfg(test)]
 mod tests_i18n_sweep;
+#[cfg(test)]
+mod tests_id_clash;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_immich_ui;
 #[cfg(test)]
