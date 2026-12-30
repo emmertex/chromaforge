@@ -28,6 +28,12 @@ const FRAME: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_m
 /// How soon to look again at what it waits for.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test on the window's thread: the next reading or counting thread it starts panics.
+    pub(crate) static PANIC_NEXT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The streamed side of a [`LightroomTask`].
 pub(crate) struct Streamed {
     work: Work,
@@ -188,10 +194,16 @@ pub(crate) fn start_import(app: &mut LccApp, request: Request, params: &Value, w
     let (cancel, progress) = (Arc::new(AtomicBool::new(false)), LightroomProgress::default());
     let (tx, rx) = mpsc::channel();
     let (stop, seen, repaint) = (cancel.clone(), progress.clone(), ctx.clone());
+    #[cfg(test)]
+    let broken = PANIC_NEXT_WORKER.take();
     std::thread::Builder::new()
         .name("lc-lightroom-read".into())
         .spawn(move || {
-            let read = lcc_engine::guard::catch("reading a Lightroom catalog", || preparation.run(&stop, &seen.catalog_total, &seen.catalog_done));
+            let read = lcc_engine::guard::catch("reading a Lightroom catalog", || {
+                #[cfg(test)]
+                assert!(!broken, "a test asked for a panic");
+                preparation.run(&stop, &seen.catalog_total, &seen.catalog_done)
+            });
             let _ = tx.send(Found::Read(Box::new(read.unwrap_or_else(|e| Err(EngineError::Other(e))))));
             repaint.request_repaint();
         })
@@ -253,10 +265,16 @@ fn start_counting(
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (catalog, stop, repaint, of) = (app.session.catalog.clone(), cancel.clone(), ctx.clone(), what.clone());
+    #[cfg(test)]
+    let broken = PANIC_NEXT_WORKER.take();
     std::thread::Builder::new()
         .name("lc-lightroom-count".into())
         .spawn(move || {
-            let counted = lcc_engine::guard::catch("counting what an import did", || of.count(&catalog, &stop));
+            let counted = lcc_engine::guard::catch("counting what an import did", || {
+                #[cfg(test)]
+                assert!(!broken, "a test asked for a panic");
+                of.count(&catalog, &stop)
+            });
             let _ = tx.send(Found::Counted(Box::new(counted.unwrap_or_else(|e| Err(EngineError::Other(e))))));
             repaint.request_repaint();
         })

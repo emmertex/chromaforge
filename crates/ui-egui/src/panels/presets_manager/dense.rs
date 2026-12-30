@@ -181,7 +181,7 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
                 }
                 Row::Confirm(g) => {
                     let ids: Vec<String> = members(app, g).map(|p| p.id.clone()).collect();
-                    let others: Vec<String> = all_groups.iter().filter(|o| *o != g && !o.starts_with(&format!("{g}/"))).cloned().collect();
+                    let others: Vec<String> = all_groups.iter().filter(|o| !crate::preset_order::in_subtree(o, g)).cloned().collect();
                     match super::confirm_group_delete(ui, &t, g, ids.len(), &others, &mut st.move_to) {
                         Some(Some(to)) => {
                             actions.extend(ids.iter().map(|id| ("preset.move", json!({"id": id, "group": to}))));

@@ -296,24 +296,25 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let preset = NamingPreset { name: name.to_string(), template: template.to_string() };
                 let full = s.naming_presets.len() >= MAX_NAMING_PRESETS;
+                let before = s.naming_presets.clone();
                 match s.naming_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
                     Some(x) => *x = preset,
                     None if full => return Err(bad(c, "too many naming presets")),
                     None => s.naming_presets.push(preset),
                 }
-                s.save_prefs()?;
+                super::save_prefs_or_restore(s, |s| &mut s.naming_presets, before)?;
                 Ok(naming_presets_json(s))
             }
         ),
         cmd!("naming.deletePreset", "Delete File Naming Preset", [], None, "{name}: user presets only → presets", always, |s, p| {
             let c = "naming.deletePreset";
             let name = str_param(p, "name").ok_or_else(|| bad(c, "missing `name`"))?;
-            let before = s.naming_presets.len();
+            let before = s.naming_presets.clone();
             s.naming_presets.retain(|x| !x.name.eq_ignore_ascii_case(name.trim()));
-            if s.naming_presets.len() == before {
+            if s.naming_presets.len() == before.len() {
                 return Err(bad(c, format!("no user naming preset “{name}”")));
             }
-            s.save_prefs()?;
+            super::save_prefs_or_restore(s, |s| &mut s.naming_presets, before)?;
             Ok(naming_presets_json(s))
         }),
         cmd!(query "photo.renameTokens", "Rename Template Tags", [], None, "{} → {tokens: [{tag, aliases, meaning, example}], dateDirectives: [{directive, meaning}], notes: [..], sample}: the file-name template tags shared by photo.rename, library.import (rename) and app.export (naming); examples are for a sample photo", always, |_, _| {
@@ -564,22 +565,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("label.saveSet", format!("`{name}` is a built-in set")));
                 }
                 let set = LabelSet { name: name.clone(), names: ColorLabel::ALL.map(|l| s.catalog.custom_label_name(l).unwrap_or("").to_string()) };
+                let before = s.label_sets.clone();
                 match s.label_sets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)) {
                     Some(x) => *x = set,
                     None => s.label_sets.push(set),
                 }
-                s.save_prefs()?;
+                super::save_prefs_or_restore(s, |s| &mut s.label_sets, before)?;
                 Ok(json!({"name": name}))
             }
         ),
         cmd!("label.deleteSet", "Delete Color Label Set", [], None, "{name}: user sets only", always, |s, p| {
             let name = str_param(p, "name").ok_or_else(|| bad("label.deleteSet", "missing `name`"))?;
-            let before = s.label_sets.len();
+            let before = s.label_sets.clone();
             s.label_sets.retain(|x| !x.name.eq_ignore_ascii_case(name));
-            if s.label_sets.len() == before {
+            if s.label_sets.len() == before.len() {
                 return Err(bad("label.deleteSet", format!("no user label set `{name}`")));
             }
-            s.save_prefs()?;
+            super::save_prefs_or_restore(s, |s| &mut s.label_sets, before)?;
             Ok(json!({"deleted": name}))
         }),
         // ---- what dialogs remember

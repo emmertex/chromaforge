@@ -309,13 +309,7 @@ fn upload_hdr(app: &mut LccApp, fitted: &Fitted) -> Option<TextureId> {
 }
 
 fn show_fit(app: &mut LccApp, ctx: &egui::Context, key: u64, fit: [usize; 2], fitted: Arc<Fitted>, want_hdr: bool) {
-    let mut img = fitted.sdr.clone();
-    if let Some(d) = app.renderer.display()
-        && let Err(e) = d.profile.from_srgb(&mut img)
-    {
-        log::warn!("display profile: {e}");
-    }
-    let color = Arc::new(egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes()));
+    let color = Arc::new(app.renderer.display_pixels(fitted.sdr.clone()));
     let old = ctx.data(|d| d.get_temp::<Arc<Shown>>(Id::new(SHOWN)));
     ctx.data_mut(|d| d.remove::<Arc<Shown>>(Id::new(SHOWN)));
     let sdr = match old {

@@ -202,12 +202,7 @@ fn watermark_preview(app: &mut LccApp, ui: &mut egui::Ui, wm: &lcc_engine::expor
             };
             lcc_engine::export::draw_watermark_preview(&mut img, wm, export_short);
             // shown through the monitor profile like every other preview
-            if let Some(d) = app.renderer.display()
-                && let Err(e) = d.profile.from_srgb(&mut img)
-            {
-                log::warn!("display profile: {e}");
-            }
-            let color = std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes()));
+            let color = std::sync::Arc::new(app.renderer.display_pixels(img));
             let tex = match shown {
                 Some((.., mut tex)) => {
                     tex.set(color, egui::TextureOptions::LINEAR);
