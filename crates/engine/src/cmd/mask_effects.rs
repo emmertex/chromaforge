@@ -46,6 +46,10 @@ pub const FIELDS: &[&str] = &[
     "recolor_from_b",
 ];
 
+/// Recolor's parts in [`FIELDS`]: its Amount (`recolor`), then what goes with it.
+pub const RECOLOR_FIELDS: &[&str] =
+    &["recolor", "recolor_r", "recolor_g", "recolor_b", "recolor_range", "recolor_from_r", "recolor_from_g", "recolor_from_b"];
+
 /// Brush settings an effect can carry (Lightroom keeps these per brush, not in presets).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,10 +192,9 @@ pub fn set(a: &LocalAdjustments, k: &str, v: f64) -> LocalAdjustments {
 /// channels and Range only with its Amount.
 pub fn changed_fields(a: &LocalAdjustments) -> Vec<String> {
     let on = a.recolor.abs() > 1e-9;
-    let with_amount = ["recolor", "recolor_r", "recolor_g", "recolor_b", "recolor_range", "recolor_from_r", "recolor_from_g", "recolor_from_b"];
     let mut out: Vec<String> = FIELDS
         .iter()
-        .filter(|k| get(a, k).abs() > 1e-9 && **k != "color_hue" && (on || !with_amount.contains(&**k)))
+        .filter(|k| get(a, k).abs() > 1e-9 && **k != "color_hue" && (on || !RECOLOR_FIELDS.contains(&**k)))
         .map(|k| k.to_string())
         .collect();
     if a.color_sat.abs() > 1e-9 {

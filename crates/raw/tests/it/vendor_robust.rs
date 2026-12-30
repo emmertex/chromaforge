@@ -76,7 +76,9 @@ fn rw2_of(format: u16, bits: u16, n: usize) -> Vec<u8> {
     let u16s = |v: &[u16]| Value::Undefined(v.iter().flat_map(|x| x.to_le_bytes()).collect());
     let build = |off: u32| {
         let mut ifd = IfdBuilder::new();
-        for (tag, v) in [(2, W as u16), (3, H as u16), (4, 2), (5, 4), (6, H as u16), (7, W as u16), (9, 2), (0x0a, bits), (0x1c, 128), (0x1d, 128)] {
+        for (tag, v) in
+            [(2, W as u16), (3, H as u16), (4, 2), (5, 4), (6, H as u16), (7, W as u16), (9, 2), (0x0a, bits), (0x1c, 128), (0x1d, 128), (0x1e, 128)]
+        {
             ifd.set(tag, Value::Short(vec![v]));
         }
         for (tag, v) in [(0x2f, 2u16), (0x30, 6), (0x31, H as u16 - 2), (0x32, W as u16 - 2)] {

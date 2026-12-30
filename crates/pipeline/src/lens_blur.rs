@@ -112,6 +112,11 @@ pub fn renders(s: &DevelopSettings, depth: Option<&Depth>, cap: usize) -> bool {
 /// What makes the blurred image (for the render caches' keys): the global blur with its distance
 /// grid, and the masks that blur.
 pub fn key(s: &DevelopSettings, depth: Option<&Depth>, cap: usize) -> Option<String> {
+    key_at(s, depth, cap, crate::auto_mask::model_generation())
+}
+
+/// [`key`] with `models` as the generation of the installed AI models ([`crate::auto_mask::model_generation`]).
+fn key_at(s: &DevelopSettings, depth: Option<&Depth>, cap: usize, models: u64) -> Option<String> {
     let lb = &s.lens_blur;
     let mut k = match depth {
         Some(d) if lb.active() => format!("{lb:?}{:?}{}x{}", d.source, d.grid.width, d.grid.height),
@@ -121,6 +126,12 @@ pub fn key(s: &DevelopSettings, depth: Option<&Depth>, cap: usize) -> Option<Str
         // (the bokeh shape is the global one's; a mask's luminance / colour ranges select on the
         // exposed image)
         k.push_str(&format!("|{m:?}{:?}{}", lb.bokeh, s.light.exposure.to_bits()));
+    }
+    // (the depth map and a mask's automatic selection come from a model: installing or removing one changes them)
+    let from_a_model =
+        (depth.is_some() && lb.active()) || blurring_masks(s, cap).any(|m| m.components.iter().any(|c| crate::auto_mask::wants(&c.shape)));
+    if from_a_model {
+        k.push_str(&format!("|models {models}"));
     }
     (!k.is_empty()).then_some(k)
 }
@@ -451,6 +462,10 @@ mod tests {
     fn the_blur_grows_away_from_the_sharp_band() {
         assert_eq!(coc(0.5, 0.5, 0.2), 0.0);
         assert_eq!(coc(0.59, 0.5, 0.2), 0.0);
+        // the band is the Focal Range in all, half of it to each side: it ends 0.1 from the focus
+        assert_eq!(coc(0.599, 0.5, 0.2), 0.0);
+        assert_eq!(coc(0.401, 0.5, 0.2), 0.0);
+        assert!(coc(0.65, 0.5, 0.2) > 0.0 && coc(0.35, 0.5, 0.2) > 0.0);
         let near = coc(0.75, 0.5, 0.2);
         let far = coc(0.95, 0.5, 0.2);
         assert!(near > 0.0 && near < far && far <= 1.0, "{near} {far}");
@@ -458,6 +473,26 @@ mod tests {
             let v = coc(d, f, r);
             assert!((0.0..=1.0).contains(&v), "{v}");
         }
+    }
+
+    /// A blurred image made with a model's depth map or selection is not reused once a model is installed or removed.
+    #[test]
+    fn the_cache_key_follows_the_installed_models() {
+        let depth = Depth { grid: Arc::new(Plane::filled(4, 4, 1.0)), source: DepthSource::Model };
+        let global = on();
+        assert!(key_at(&global, Some(&depth), 8, 1).is_some());
+        assert_ne!(key_at(&global, Some(&depth), 8, 1), key_at(&global, Some(&depth), 8, 2));
+        // a mask with an automatic selection, without the global blur
+        let mut auto = radial_mask(100.0);
+        if let Some(c) = auto.components.first_mut() {
+            c.shape = MaskShape::Subject;
+        }
+        let auto = DevelopSettings { masks: vec![auto], ..Default::default() };
+        assert_ne!(key_at(&auto, None, 8, 1), key_at(&auto, None, 8, 2));
+        // a drawn mask reads no model: its blur is kept; nothing blurring has no key at all
+        let drawn = DevelopSettings { masks: vec![radial_mask(100.0)], ..Default::default() };
+        assert_eq!(key_at(&drawn, None, 8, 1), key_at(&drawn, None, 8, 2));
+        assert_eq!(key_at(&DevelopSettings::default(), Some(&depth), 8, 1), None);
     }
 
     #[test]

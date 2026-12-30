@@ -297,7 +297,7 @@ fn undeclared_permission_groups_need_the_users_yes() {
         other => panic!("{other:?}"),
     }
     assert_eq!(m.get(ID).unwrap().plugin.manifest().version, "1.0.0");
-    let i = m.install_update(ID, &wider, true, false).unwrap();
+    let i = m.install_update(ID, &wider, true, true).unwrap();
     assert_eq!(i.plugin.manifest().version, "2.0.0");
     assert_eq!(i.effective(), Permissions { catalog: true, ..Permissions::default() }, "new permissions aren't granted");
 }

@@ -117,9 +117,20 @@ fn steps(c: f32, half: f32, step: f32) -> Vec<f32> {
     (-n..=n).map(|i| c + i as f32 * step).collect()
 }
 
+/// Longest grid searched exhaustively: the search's cost grows with the fourth power of the edge.
+const SEARCH_EDGE: usize = 768;
+/// Most points the refinement of a larger grid compares.
+const REFINE_POINTS: usize = 200_000;
+
 /// Register feature grids `a` (ours) and `b` (export, same pixel size). `max_shift` and `max_scale` are
 /// fractions of the width / of 1.
 pub fn register(a: &Grid<f32>, b: &Grid<f32>, max_shift: f32, max_scale: f32) -> Transform {
+    if a.w.max(a.h) > SEARCH_EDGE {
+        let t = register(&half(a), &half(b), max_shift, max_scale);
+        let stride = (a.w.saturating_mul(a.h) as f64 / REFINE_POINTS as f64).sqrt().ceil() as usize;
+        let shifts: Vec<(f32, f32)> = grid2(1.0, 0.5).into_iter().map(|(x, y)| (t.tx * 2.0 + x, t.ty * 2.0 + y)).collect();
+        return search(&points(a, stride), (a.w, a.h), b, &steps(t.scale, 0.002, 0.001), &shifts);
+    }
     // coarse, at half resolution
     let (ah, bh) = (half(a), half(b));
     let pts = points(&ah, 1);
@@ -162,6 +173,28 @@ mod tests {
         let t = register(&feature(&a), &feature(&b), 0.05, 0.04);
         assert!((t.scale - s).abs() < 0.004, "{t:?}");
         assert!((t.tx - tx).abs() < 0.75 && (t.ty - ty).abs() < 0.75, "{t:?}");
+        assert!(t.score > 0.8, "{t:?}");
+    }
+
+    #[test]
+    fn a_large_grid_is_registered_from_a_smaller_one() {
+        let (w, h) = (1700usize, 1100usize);
+        let at = |x: f32, y: f32| scene(x / 4.0, y / 4.0);
+        let a = Grid { w, h, data: (0..w * h).map(|i| at((i % w) as f32 + 0.5, (i / w) as f32 + 0.5)).collect() };
+        let (s, tx, ty) = (1.011f32, 13.0f32, -9.0f32);
+        let b = Grid {
+            w,
+            h,
+            data: (0..w * h)
+                .map(|i| {
+                    let (u, v) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                    at((u - w as f32 / 2.0 - tx) / s + w as f32 / 2.0, (v - h as f32 / 2.0 - ty) / s + h as f32 / 2.0)
+                })
+                .collect(),
+        };
+        let t = register(&feature(&a), &feature(&b), 0.04, 0.04);
+        assert!((t.scale - s).abs() < 0.004, "{t:?}");
+        assert!((t.tx - tx).abs() < 1.5 && (t.ty - ty).abs() < 1.5, "{t:?}");
         assert!(t.score > 0.8, "{t:?}");
     }
 

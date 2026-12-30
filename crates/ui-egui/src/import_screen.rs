@@ -77,7 +77,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
 
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
 
-        let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
+        let traffic = crate::panels::topbar::window_buttons_width(app);
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("import-back"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
@@ -751,6 +751,26 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                     }
                 });
             });
+        }
+        // Lightroom Classic's Into Subfolder: one folder inside Into, the Folders below inside it
+        let r = crate::dialog_frame::checkbox(ui, &mut d.into_subfolder, crate::i18n::tr("Into Subfolder"));
+        register(ui.ctx(), "check:importSubfolder", r.rect);
+        if d.into_subfolder {
+            form_row(ui, "Subfolder", |ui| {
+                if crate::dialog_frame::lib_form(ui) {
+                    let rect = ui.max_rect();
+                    let tf =
+                        crate::text_field::TextField::singleline("field:importSubfolder", &mut d.subfolder).hint(crate::i18n::tr("Subfolder name"));
+                    crate::panels::lib_form::text_in(ui, rect, tf, "field:importSubfolder", 1);
+                    return;
+                }
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut d.subfolder).hint_text(crate::i18n::tr("Subfolder name")).desired_width(f32::INFINITY));
+                register(ui.ctx(), "field:importSubfolder", r.rect);
+            });
+            if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
+                note(ui, egui::RichText::new(e).color(t.caution));
+            }
         }
         form_row(ui, "Folders", |ui| {
             let opts = [("date", "By day"), ("month", "By month"), ("flat", "One folder"), ("custom", "Custom…")];

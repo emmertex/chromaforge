@@ -4,11 +4,8 @@
 use std::path::{Path, PathBuf};
 
 /// Frozen history keeps the old wording: released notes and changelogs, and the upstream review ledger.
-/// `docs/whats-new` (the frozen file and the per-change entries) is free text anyone adds to, so it is not read.
+/// The entries not released yet are under `docs/changelog` too: free text anyone adds to, so they are not read.
 const FROZEN: &[&str] = &["docs/changelog", "docs/whats-new", "docs/upstream-pr-reviews", "target/", "node_modules", "dist/", ".astro"];
-
-/// Catalog keys that translate a line of frozen history (`docs/whats-new.md`), so the old wording stays in them.
-const FROZEN_KEYS: &[&str] = &["Slideshow, second window, All Metadata, System Info."];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -49,14 +46,10 @@ fn nothing_calls_the_secondary_display_the_second_window_or_monitor() {
         }
         let Ok(text) = std::fs::read_to_string(&f) else { continue };
         for (n, line) in text.lines().enumerate() {
-            if old_wording(line) && !FROZEN_KEYS.iter().any(|k| line.contains(k)) {
+            if old_wording(line) {
                 hits.push(format!("{rel}:{}: {}", n + 1, line.trim()));
             }
         }
     }
-    assert!(
-        hits.is_empty(),
-        "say \"Secondary Display\", not the old names (a genuine other use: add its file to FROZEN or its catalog key to FROZEN_KEYS):\n{}",
-        hits.join("\n")
-    );
+    assert!(hits.is_empty(), "say \"Secondary Display\", not the old names (a genuine other use: add its file to FROZEN):\n{}", hits.join("\n"));
 }

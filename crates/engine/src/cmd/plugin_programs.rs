@@ -129,8 +129,9 @@ pub fn hooks_running() -> bool {
 /// What a `program.end` hook sees: catalog requests relayed to the session's thread when the app
 /// answers them (refused at once otherwise), and the session's desktop to look programs up.
 /// Starting a program from there is refused: a run starts from a command, whose user is there
-/// (unless the program's entry says `hooks: true`, a standing grant). `.1`: the run's row, once the
-/// app has given up on it after Quit Anyway its requests are refused.
+/// (unless the program's entry says `hooks: true`, a standing grant). Every catalog write a hook's
+/// plug-in may ask for is relayed (only prepare steps and jobs refuse `library.remove`, in `lcc_plugins`).
+/// `.1`: the run's row, once the app has given up on it after Quit Anyway its requests are refused.
 struct HookHost(RelayHost, Option<TaskHandle>);
 
 impl HookHost {
@@ -157,6 +158,11 @@ impl HostApi for HookHost {
     fn library_add(&mut self, params: &Value) -> Result<Value, String> {
         self.reachable()?;
         self.0.ask_within(Relayed::LibraryAdd, params, ANSWER_WAIT)
+    }
+
+    fn library_remove(&mut self, params: &Value) -> Result<Value, String> {
+        self.reachable()?;
+        self.0.ask_within(Relayed::LibraryRemove, params, ANSWER_WAIT)
     }
 
     fn library_import(&mut self, params: &Value) -> Result<Value, String> {
@@ -584,4 +590,36 @@ pub(crate) fn background_log(id: &str, line: &str) {
 pub(crate) fn background_plan() -> Vec<lcc_plugins::background::Planned> {
     let candidates = super::plugins::manager().as_ref().map(Manager::background_candidates).unwrap_or_default();
     candidates.into_iter().filter_map(lcc_plugins::background::Candidate::checked).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::cmd::plugins::relay_host;
+    use crate::cmd::plugins::tests::turn;
+
+    /// A `program.end` (or watch, or timer) hook reaches the session for `library.remove` as it does
+    /// for the other catalog writes: refused while nothing answers the session's requests (with
+    /// that reason, not "not available"), and answered by the session once something does.
+    #[test]
+    fn a_hook_removes_photos_through_the_session_like_its_other_catalog_writes() {
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned().first().map(|p| p.0).unwrap();
+        forget_answered();
+        let (relay, requests) = relay_host(&s);
+        let mut host = hook_host(relay);
+        let e = host.library_remove(&json!({"ids": [id.to_string()]})).unwrap_err();
+        assert!(e.contains("can't be reached"), "refused for the reason a hook's other writes are: {e}");
+        ANSWERED.store(true, Ordering::Relaxed);
+        let worker = std::thread::spawn(move || host.library_remove(&json!({"ids": [id.to_string()]})));
+        let asked = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+        asked.answer(&mut s);
+        let r = worker.join().unwrap().unwrap();
+        forget_answered();
+        assert_eq!(r["removed"], 1, "{r}");
+        assert!(s.catalog.photo(lcc_catalog::PhotoId(id)).is_some_and(|p| !p.in_library()), "moved to Recently Deleted");
+    }
 }

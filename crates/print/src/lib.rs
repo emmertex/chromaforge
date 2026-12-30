@@ -34,7 +34,7 @@ pub enum PrintError {
     /// An `ipps://` printer's certificate is not trusted (printers usually sign their own). The
     /// fingerprint is what the user compares with the printer's status page before trusting it.
     #[error(
-        "the printer {printer} has a certificate this computer doesn't trust (printers usually make their own). Its SHA-256 fingerprint is {fingerprint}. Compare it with the one on the printer's status or web page, then choose Trust Certificate in the Print Job panel (or run print.trustCertificate), or turn on trusting printer certificates on first use"
+        "the printer {printer} has a certificate this computer doesn't trust (printers usually make their own). Its SHA-256 fingerprint is {fingerprint}. Compare it with the one on the printer's status or web page, then choose Trust Certificate in the Print Job panel (or run printui.trustCertificate), or turn on trusting printer certificates on first use"
     )]
     UntrustedCertificate { printer: String, fingerprint: String },
 }

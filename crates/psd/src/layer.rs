@@ -293,7 +293,9 @@ impl LayerMask {
     fn write(&self, out: &mut Vec<u8>) {
         self.rect.write(out);
         out.put_u8(self.default_color);
-        out.put_u8(self.flags);
+        // the flag bytes announce what follows, so they are written from what is there
+        let has_parameters = if self.parameters.is_some() { Self::FLAG_PARAMETERS } else { 0 };
+        out.put_u8(self.flags & !Self::FLAG_PARAMETERS | has_parameters);
         let write_real = |out: &mut Vec<u8>| {
             if let Some(real) = &self.real {
                 out.put_u8(real.flags);
@@ -305,7 +307,9 @@ impl LayerMask {
             write_real(out);
         }
         if let Some(p) = &self.parameters {
-            out.put_u8(p.flags);
+            let present = [p.user_density.is_some(), p.user_feather.is_some(), p.vector_density.is_some(), p.vector_feather.is_some()];
+            let present = present.iter().enumerate().fold(0u8, |f, (bit, &on)| f | u8::from(on) << bit);
+            out.put_u8(p.flags & 0xF0 | present);
             if let Some(v) = p.user_density {
                 out.put_u8(v);
             }
@@ -558,6 +562,10 @@ impl LayerRecord {
     /// Decodes a channel's samples (planar, big-endian).
     pub fn decode_channel(&self, id: i16, depth: u16, version: Version) -> Result<Vec<u8>> {
         let ch = self.channel(id).ok_or_else(|| PsdError::invalid(format!("layer has no channel {id}")))?;
+        // the mask's samples are of the mask's rectangle, which only its record says
+        if matches!(id, CHANNEL_USER_MASK | CHANNEL_REAL_USER_MASK) && !matches!(self.mask, MaskData::Mask(_)) {
+            return Err(PsdError::invalid(format!("mask channel {id} without a mask record")));
+        }
         let (w, h) = self.channel_rect(id).size()?;
         ch.decode(w, h, depth, version)
     }

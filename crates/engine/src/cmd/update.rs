@@ -350,7 +350,7 @@ mod tests {
             let guard = ReadOnly(dir.clone());
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
             if std::fs::write(dir.join("probe"), b"x").is_ok() {
-                eprintln!("skipped: {} is still writable (running as root?)", dir.display());
+                lcc_testkit::skip!(System, "{} is still writable (running as root?)", dir.display());
                 return None;
             }
             Some(guard)

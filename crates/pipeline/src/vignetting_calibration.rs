@@ -89,8 +89,12 @@ pub fn embed(m: &VignettingMeasurement) -> Option<EmbeddedVignettingMap> {
     m.validate().ok()?;
     let ev: Vec<f64> = m.gains.iter().map(|g| f64::from(*g).max(1.0).log2()).collect();
     let window = m.window.map(|w| [w.sensor[0], w.sensor[1], w.origin[0], w.origin[1], w.size[0], w.size[1]]);
-    let s = &m.source;
-    let source = lcc_develop::VignettingMapOrigin {
+    EmbeddedVignettingMap::from_ev(m.sensor, m.grid, window, origin_of(&m.source), &ev)
+}
+
+/// A reference shot's facts as a map carries them.
+pub fn origin_of(s: &lcc_raw::vignetting_calibration::VignettingCalibrationSource) -> lcc_develop::VignettingMapOrigin {
+    lcc_develop::VignettingMapOrigin {
         make: s.make.clone(),
         model: s.model.clone(),
         serial: s.serial.clone(),
@@ -100,8 +104,7 @@ pub fn embed(m: &VignettingMeasurement) -> Option<EmbeddedVignettingMap> {
         sha1: s.sha1.clone(),
         // (the file name and capture date are the caller's to add: a measured map doesn't know them)
         ..Default::default()
-    };
-    EmbeddedVignettingMap::from_ev(m.sensor, m.grid, window, source, &ev)
+    }
 }
 
 /// Where a render finds the flat-field maps the settings reference by id (the engine reads them from the catalog),

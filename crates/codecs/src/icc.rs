@@ -88,7 +88,7 @@ fn text_of(t: &ProfileText) -> Option<String> {
             }
         }
     };
-    let s = s.trim_end_matches('\0').trim().to_string();
+    let s = lcc_meta::tidy_profile_name(&s);
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -245,6 +245,19 @@ pub(crate) fn cms_to_linear_rec2020(icc: &[u8], samples: &[f32], channels: usize
 mod tests {
     use super::*;
     use lcc_color::{DISPLAY_P3, PROPHOTO, SRGB};
+
+    /// A profile has one name: the decoder's and the source-colour column's agree.
+    #[test]
+    fn the_description_is_tidied_as_the_source_colour_name_is() {
+        let mut p = ColorProfile::new_srgb();
+        for name in ["Bad\u{1}\nName \0".to_string(), "n".repeat(1000)] {
+            p.description = Some(ProfileText::PlainString(name));
+            let bytes = p.encode().unwrap();
+            let got = parse(&bytes).unwrap().description;
+            assert!(got.as_deref().is_some_and(|d| !d.chars().any(char::is_control) && d.len() < 500), "{got:?}");
+            assert_eq!(got, lcc_meta::icc_description(&bytes));
+        }
+    }
 
     #[test]
     fn write_then_parse_recognises() {

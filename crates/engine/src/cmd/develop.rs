@@ -539,7 +539,8 @@ fn user_preset<'a>(s: &'a mut Session, p: &Value, c: &str) -> Result<&'a mut Pre
     Ok(pr)
 }
 
-/// Change version `p.index` of the active photo (`f` gets it and the current settings).
+/// Change version `p.index` of the active photo (`f` gets it and the current settings). A change the user makes on
+/// purpose should clear `auto`, or the version is still dropped with the automatic ones.
 fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce(&mut Version, std::sync::Arc<DevelopSettings>)) -> Result<Value> {
     let id = active(s, c)?;
     let i = index_req(p, "index", c)?;
@@ -739,12 +740,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            let reset = |d: &mut DevelopSettings, dims| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
+            };
+            edit(s, "develop.resetControl", spec.label, |d| {
+                reset(d, dims);
                 Ok(())
-            })
+            })?;
+            // a multi-photo interaction: the other photos' value is reset along, as `develop.adjust` moves it
+            for other in s.interaction_others() {
+                let Some(d) = s.develop_of(other) else { continue };
+                let mut nd = (*d).clone();
+                reset(&mut nd, crop_dims(s, other));
+                if nd != *d {
+                    s.set_develop_silent(other, nd, spec.label)?;
+                }
+            }
+            ok()
         }),
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
@@ -1037,17 +1051,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle (a corner with the lock on also takes `portrait`: the locked ratio stands upright or lies flat, the opposite corner staying; default the box's own); stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
                 let (w, h) = crop_dims(s, id);
+                // (no handle: a new crop is drawn)
                 let handle = match p.get("handle") {
-                    Some(Value::String(n)) => CropHandle::from_name(n),
-                    Some(v) => v.as_u64().and_then(|i| u8::try_from(i).ok()).and_then(CropHandle::from_index),
-                    None => None,
-                }
-                .ok_or_else(|| bad("crop.drag", "unknown handle"))?;
+                    Some(Value::String(n)) if n == "new" => None,
+                    Some(Value::String(n)) => Some(CropHandle::from_name(n).ok_or_else(|| bad("crop.drag", "unknown handle"))?),
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|i| u8::try_from(i).ok())
+                            .and_then(CropHandle::from_index)
+                            .ok_or_else(|| bad("crop.drag", "unknown handle"))?,
+                    ),
+                    None => return Err(bad("crop.drag", "unknown handle")),
+                };
+                let portrait = p.get("portrait").and_then(Value::as_bool);
                 let point = |k: &str| -> Result<Point> {
                     match numbers(p.get(k)).as_deref() {
                         Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
@@ -1069,12 +1090,36 @@ pub fn specs() -> Vec<CommandSpec> {
                     // orientation is reinterpreted per image, so the frame itself is the truth.
                     // `keepRatio` (Shift held) asks for the same thing for one drag without touching the lock.
                     let ratio = (d.crop.aspect.is_some() || keep_ratio).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    let Some(handle) = handle else {
+                        // the lock keeps its two sides, turned the way the drag asks
+                        let ratio = ratio.filter(|_| d.crop.aspect.is_some()).map(|a| {
+                            let upright = portrait.unwrap_or_else(|| lcc_geom::draw_portrait(None, (to.x - from.x) * w, (to.y - from.y) * h));
+                            if (a < 1.0) == upright { a } else { 1.0 / a }
+                        });
+                        d.crop.geometry = lcc_geom::draw_crop(start, from, to, w, h, ratio, d.crop.extend);
+                        let r = d.crop.geometry.rect_px(w, h);
+                        if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) {
+                            d.crop.aspect = d.crop.aspect.map(|(x, y)| if x != y && (x > y) != (r.width() > r.height()) { (y, x) } else { (x, y) });
+                        }
+                        return Ok(());
+                    };
+                    // a locked corner may be turned while it is pulled (an open lock never is, Shift or not)
+                    let corner = matches!(handle, CropHandle::TopLeft | CropHandle::TopRight | CropHandle::BottomRight | CropHandle::BottomLeft);
+                    let turn = portrait.filter(|_| corner && d.crop.aspect.is_some());
+                    let ratio = ratio.map(|a| if turn.is_some_and(|upright| (a < 1.0) != upright) { 1.0 / a } else { a });
+                    let before = d.crop.geometry.rect_px(w, h);
                     // (Extend Past the Edge lets it reach past the photo, issue #861)
                     d.crop.geometry = if d.crop.extend {
                         lcc_geom::drag_crop_extended(start, handle, from, to, w, h, ratio)
                     } else {
                         drag_crop(start, handle, from, to, w, h, ratio)
                     };
+                    // the lock's two sides are swapped each time the box turns over, as `crop.rotateAspect` swaps them
+                    let after = d.crop.geometry.rect_px(w, h);
+                    let turned = |r: Rect| ((r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height())).then(|| r.width() > r.height());
+                    if turn.is_some() && matches!((turned(before), turned(after)), (Some(a), Some(b)) if a != b) {
+                        d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
+                    }
                     Ok(())
                 })
             }
@@ -2298,7 +2343,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("version.rename", "Rename Version", [], None, "{index, name}", has_active, |s, p| {
             let c = "version.rename";
             let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?.to_string();
-            edit_version(s, p, c, "Rename Version", |v, _| v.name = name)
+            edit_version(s, p, c, "Rename Version", |v, _| {
+                v.name = name;
+                // (a version the user named is theirs: it is not dropped with the automatic ones)
+                v.auto = false;
+            })
         }),
         cmd!(
             "version.sync",
@@ -2327,7 +2376,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!("version.update", "Update Version with Current Settings", [], None, "{index}", has_active, |s, p| {
-            edit_version(s, p, "version.update", "Update Version", |v, current| v.settings = current)
+            edit_version(s, p, "version.update", "Update Version", |v, current| {
+                v.settings = current;
+                // (an automatic version the user brought up to date is theirs now)
+                v.auto = false;
+            })
         }),
         cmd!("history.clear", "Clear History", [], None, "{}: keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;

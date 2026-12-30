@@ -16,26 +16,17 @@ use lcc_pipeline::{OutputDepth, OutputSpace, Quality, RenderRequest};
 use lcc_raster::{Plane, Rgb32f};
 use serde::{Deserialize, Serialize};
 
-use crate::cmd::edit_in::{MAX_LAYER_PIXELS, MAX_LAYERS, PSD_MAX_SIDE};
+use crate::cmd::edit_in::{LayeredDocument, MAX_LAYER_PIXELS, MAX_LAYERS, layered_document, psd_pixels};
 
 /// The layered document's format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LayersFormat {
-    /// PSD, or PSB when a side passes 30,000 px.
+    /// PSD, or PSB when a side passes 30,000 px or the layers pass the 4 GiB a PSD can count.
     #[default]
     Psd,
     /// Always PSB.
     Psb,
-}
-
-impl LayersFormat {
-    pub fn extension(self) -> &'static str {
-        match self {
-            LayersFormat::Psd => "psd",
-            LayersFormat::Psb => "psb",
-        }
-    }
 }
 
 /// What `merge.hdr {layers: true, …}` writes beside (or instead of nothing but) the DNG.
@@ -161,13 +152,13 @@ fn trim(v: f64) -> String {
 /// The layered document: `frames` (aligned, in the caller's order, named by `names`) bottom to top in shooting order
 /// (the first source at the top), the merged result under them and the deghost map over them when asked.
 /// `progress(fraction)` returns false to cancel.
-pub fn write(
+pub(crate) fn write(
     r: &HdrResult,
     frames: Vec<AlignedFrame>,
     names: &[String],
     opts: &LayerOutput,
     progress: &dyn Fn(f32) -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<LayeredDocument, String> {
     let (w, h) = (r.radiance.width, r.radiance.height);
     if w == 0 || h == 0 {
         return Err("nothing to write".into());
@@ -229,21 +220,14 @@ pub fn write(
         layers.push(Layer { name: "Deghost map".into(), rgba, visible: false });
         step(&mut done)?;
     }
-    psd(layers, cw, ch, opts)
+    psd(layers, cw, ch, opts, &|| progress(1.0))
 }
 
-fn psd(layers: Vec<Layer>, w: usize, h: usize, opts: &LayerOutput) -> Result<Vec<u8>, String> {
+fn psd(layers: Vec<Layer>, w: usize, h: usize, opts: &LayerOutput, keep_going: &dyn Fn() -> bool) -> Result<LayeredDocument, String> {
     let (w32, h32) = (u32::try_from(w).map_err(|_| "too large")?, u32::try_from(h).map_err(|_| "too large")?);
     let eight = opts.bit_depth == 8;
-    let pixels = |v: Vec<u16>| {
-        if eight {
-            lcc_psd::PixelData::Rgba8(v.into_iter().map(|x| ((u32::from(x) * 255 + 32_767) / 65_535) as u8).collect())
-        } else {
-            lcc_psd::PixelData::Rgba16(v)
-        }
-    };
     let mut b = lcc_psd::PsdBuilder::new(w32, h32).depth(if eight { 8 } else { 16 });
-    if opts.format == LayersFormat::Psb || w32 > PSD_MAX_SIDE || h32 > PSD_MAX_SIDE {
+    if opts.format == LayersFormat::Psb {
         b = b.version(lcc_psd::Version::Psb);
     }
     b = b.icc_profile(lcc_codecs::icc::write_named(crate::export::named_space(opts.color_space)));
@@ -263,15 +247,22 @@ fn psd(layers: Vec<Layer>, w: usize, h: usize, opts: &LayerOutput) -> Result<Vec
             o[3] = oa;
         }
     }
+    // white under the transparency, for a reader that takes only the colour
     let comp: Vec<u16> =
-        comp.as_chunks::<4>().0.iter().flat_map(|p| [p[0] as u16, p[1] as u16, p[2] as u16, (p[3] * 65535.0 + 0.5) as u16]).collect();
+        comp.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                if p[3] > 0.0 { [p[0] as u16, p[1] as u16, p[2] as u16, (p[3] * 65535.0 + 0.5) as u16] } else { [u16::MAX, u16::MAX, u16::MAX, 0] }
+            })
+            .collect();
     for l in layers {
-        let mut spec = lcc_psd::LayerSpec::new(l.name, 0, 0, w32, h32, pixels(l.rgba));
+        let mut spec = lcc_psd::LayerSpec::new(l.name, 0, 0, w32, h32, psd_pixels(l.rgba, eight));
         spec.visible = l.visible;
         b.push_layer(spec);
     }
-    b.composite(pixels(comp));
-    b.to_bytes().map_err(|e| e.to_string())
+    b.composite(psd_pixels(comp, eight));
+    layered_document(b, keep_going)
 }
 
 #[cfg(test)]
@@ -286,5 +277,37 @@ mod tests {
         assert!(e.contains("limit"), "{e}");
         assert!(o.check_size(MAX_LAYERS + 1, 1).is_err());
         assert!(o.check_size(5, 24_000_000).is_ok());
+    }
+
+    fn layer(w: usize, alpha: u16) -> Vec<Layer> {
+        vec![Layer { name: "a".into(), rgba: [1000, 2000, 3000, alpha].repeat(w), visible: true }]
+    }
+
+    /// The name's extension says what the document is, not what was asked for.
+    #[test]
+    fn a_document_a_psd_cannot_hold_is_written_and_named_as_a_psb() {
+        let o = LayerOutput::default();
+        for (w, extension, version) in [(30_000, "psd", 1), (30_001, "psb", 2)] {
+            let d = psd(layer(w, u16::MAX), w, 1, &o, &|| true).unwrap();
+            assert_eq!((d.extension, d.bytes[5]), (extension, version), "{w}");
+        }
+        let o = LayerOutput { format: LayersFormat::Psb, ..o };
+        assert_eq!(psd(layer(2, u16::MAX), 2, 1, &o, &|| true).unwrap().extension, "psb");
+    }
+
+    #[test]
+    fn the_merged_image_is_white_where_it_is_transparent() {
+        let o = LayerOutput::default();
+        let mut rgba = vec![0, 0, 0, 0];
+        rgba.extend([1000, 2000, 3000, u16::MAX]);
+        let d = psd(vec![Layer { name: "a".into(), rgba, visible: true }], 2, 1, &o, &|| true).unwrap();
+        let planes = lcc_psd::pixels::samples_u16(&lcc_psd::PsdFile::from_bytes(&d.bytes).unwrap().decode_merged().unwrap());
+        assert_eq!(planes, [u16::MAX, 1000, u16::MAX, 2000, u16::MAX, 3000, 0, u16::MAX]);
+    }
+
+    #[test]
+    fn encoding_the_document_can_be_cancelled() {
+        let o = LayerOutput::default();
+        assert_eq!(psd(layer(2, u16::MAX), 2, 1, &o, &|| false).unwrap_err(), "cancelled");
     }
 }

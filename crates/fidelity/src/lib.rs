@@ -331,6 +331,26 @@ mod tests {
     use super::*;
     use lcc_color::{SRGB, transfer::encode_srgb8};
 
+    /// The camera profiler has its own CIEDE2000 (on XYZ and a white); the two must score alike.
+    #[test]
+    fn the_profilers_delta_e_is_this_one() {
+        use lcc_camprof::color::{ciede2000, xyz_to_lab};
+        use lcc_camprof::linalg::Vec3;
+        let white = lcc_camprof::target::dng_d50();
+        let colours = [[0.2, 0.18, 0.1], [0.9643, 1.0, 0.8251], [0.001, 0.0008, 0.0002], [0.4, 0.3, 0.05], [0.1, 0.05, 0.3], [0.3, 0.5, 0.2]];
+        for a in colours {
+            for b in colours {
+                let (a, b) = (Vec3::from_array(a), Vec3::from_array(b));
+                let lab = |xyz| {
+                    let v: Vec3 = xyz_to_lab(xyz, white);
+                    v.v
+                };
+                let (theirs, ours) = (ciede2000(a, b, white), delta_e2000(lab(a), lab(b)));
+                assert!((theirs - ours).abs() < 1e-6, "{a:?} {b:?}: {theirs} vs {ours}");
+            }
+        }
+    }
+
     #[test]
     fn de2000_matches_sharma_test_pairs() {
         // Sharma, Wu & Dalal (2005) table 1: pairs 1, 7, 13, 17, 25, 34

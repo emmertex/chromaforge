@@ -1,15 +1,13 @@
 # CI and landing changes
 
-> **Last updated:** 2026-11-29 (`CHROMAFORGE_SKIP_LAN_TESTS` via `lcc_testkit::lan_tests`)
-
 ## Branch & PR workflow (`staging` → `main` → `release`)
 
-- **Default branch**: `staging`. Open PRs against `staging`, enable auto-merge (`gh pr merge <n> --repo <owner>/<repo> --auto --merge`). PRs to `staging` run fast gate only (no tests).
-- **Batching to `main`**: open batch PR `staging` → `main` (`gh pr create --base main --head staging --fill`), auto-merge. Runs full gate + SIL.
-- **Rulesets** protect `refs/heads/main` and `refs/heads/staging` explicitly (never `~DEFAULT_BRANCH`): no force-push, no delete, PR required (0 approvals, merge commits), `"Linux (cargo xtask ci)"` must pass.
+- **Default branch**: `staging`. Open PRs against `staging`. PRs to `staging` run fast gate only (no tests), so don't enable auto-merge on them: whoever merges reads the diff first.
+- **Batching to `main`**: open batch PR `staging` → `main` (`gh pr create --base main --head staging --fill`), enable auto-merge (`gh pr merge <n> --repo <owner>/<repo> --auto --merge`); only this PR uses it. Runs full gate + SIL.
+- **Rulesets** protect `refs/heads/main` and `refs/heads/staging` explicitly (never `~DEFAULT_BRANCH`): no force-push, no delete, PR required (no approvals except as below, merge commits), `"Linux (cargo xtask ci)"` must pass. A PR touching a code-owned path ([`CODEOWNERS`](../.github/CODEOWNERS)) also needs a code owner's approval.
 - **`staging`, `main`, `release` are permanent**: never `--delete-branch`, never use `main` as a PR head.
 - **Urgent fixes on `main`**: branch `fix/...` from `main`, PR to `main`, then sync back via throwaway branch (`git switch -c sync/main-to-staging-<date> origin/main` → PR to `staging`).
-- **`release` branch**: `release-source.yml` rejects PRs whose tree differs from `main` tip. Dispatch CI on commit (all 3 OSes green), verify green Nightly ancestor, then push to `release` (`release.yml` skips re-running CI).
+- **`release` branch**: `release-source.yml` rejects PRs whose tree differs from `main` tip. Dispatch CI on commit (all 3 OSes green), verify green Nightly ancestor, then merge a PR into `release`, which needs one approval from someone other than the author and the last pusher ([`release-process.md`](release-process.md); `release.yml` skips re-running CI).
 
 ## Gate matrix
 
@@ -20,9 +18,29 @@
 | Push → `main` | skipped if batch PR marker `ci-tree-<tree>` exists; else full | same; else build + clippy + tests |
 | Push → `release` | none | none |
 
-- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
+- **`cargo xtask ci --fast`**, one line per step, in the order they run:
+  - `fmt`
+  - `brand`
+  - `quarantine`: `cargo xtask quarantine check`
+  - `docs`
+  - `notes`: release-note entries (`docs/changelog/unreleased/README.md`)
+  - `i18n`: sorted catalogs, one set of them
+  - `windows`: `crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`
+  - `toasts`: `crates/ui-egui/toasts.json` errors ≠ plain toast
+  - `threads`: `crates/engine/threads.json`. Every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked
+  - `process-versions`: the numbers in `crates/develop/src/settings.rs` are V1 to Vn in order, and each has its row in `docs/process-versions.md`
+  - `clippy`: `-D warnings`; denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*` (JSON via `json_ext::JsonExt::field`)
+  - `heif`: clippy of `lcc-codecs` with the `heif` feature
+  - `stamp`: fmt + clippy of `sdk/stamp`; `--quick` runs its clippy only on changes
+  - `parity`
+  - `layers`
+  - `assets`
+  - `deny`
+  - `wasm`: single `cargo check`, per-crate fallback on failure; then `cargo clippy` of `lcc-web` for wasm32 with `ci/wasm-clippy/clippy.toml`, which refuses the std clocks: they compile there and panic in the browser, so use `web_time`
+  - `android`: `cargo xtask android check` (arm64; a full run adds x86_64), and `clippy` on `lcc-android`
+- **SDK tests** (`sdk-test`, full runs and `--quick`, not `--fast`): `cargo test` in every workspace under `sdk/` (the plug-in SDK, the examples, the stamp tool), which the root workspace excludes; `--quick` runs them when a file under `sdk/`, the toolchain or `.cargo/` changed.
 - **SIL**: `cargo xtask sil` (incl. `lcc-sync` proptests). Engine roundtrip (`crates/engine/tests/it/roundtrip.rs`) runs in `cargo test -p lcc-engine`.
-- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests). Affected test helper: `cargo xtask affected-tests --base origin/staging`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
+- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). When `lcc-engine` or `lcc-ui-egui` was among the tested crates, `parity` takes the command and control ids from its test binary instead of building the CLI. Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
 - **Deduplication & other triggers**: green full-gate Linux PR uploads `ci-tree-<tree>` (14d) so `main` push skips; `main` runs `cancel-in-progress`. Brand test (`cargo xtask brand test`) runs on `main`-targeted PRs; Windows ARM64 weekly/dispatch; Manual/Nix/Packaging on `main` push.
 
 ## Caches & test execution
@@ -32,22 +50,25 @@
 - **Demo scene cache**: `tmp/demo-scenes` or `CHROMAFORGE_DEMO_SCENE_CACHE` (`crates/engine/src/scene_disk.rs`, 16 GB cap).
 - **Nextest**: full CI (`CI=true` or `XTASK_NEXTEST=1`) uses `.config/nextest.toml` profile `ci` (2 retries → FLAKY; slow 2m, kill 10m), plus `cargo test --workspace --doc`. macOS/Windows run `cargo xtask quarantine test`.
 - **Quarantine** (`ci/quarantine.toml`): platform-specific flaky exclusions; requires `issue = "#N"` and short `until` date; `cargo xtask quarantine check` / `filter --platform macos`.
+- **Run alone** (`ci/run-alone.toml`, the flake queue): tests run with as many threads as cores (fewer when memory is short; `RUST_TEST_THREADS` overrides). **A test that turns flaky under that load is fixed, or put on the list; the thread count is not lowered for it.** nextest is capped at 4 threads: at one per core, full runs timed tests out and the Linux runners dropped offline. Under nextest (full CI) the listed tests are a second run, one at a time, that still gates; a test nextest reports FLAKY is a candidate. Otherwise (`ci --quick`, `affected-tests`, a local full `ci`) each test program runs less the listed tests, which run one at a time afterwards, each in a process of its own (a test can be upset by what another left behind), and still gate. A test that fails with the others is run again alone, when no more than five failed and the program did not crash. Passing there passes the step, is said once all the programs have run (`ci --quick` also puts it in `target/ci/summary.md`), and counts a strike in the clone's git directory (`run-alone-strikes.tsv`, shared by its worktrees). At the second strike the gate prints the entry to add to the list, with a review date. Each entry has a `kind`: `load`, `order` or `unexplained` (the list’s header says which is which); a test that also fails alone is fixed, not listed. Look before pushing: a real race also passes on its own. Failed tests are worked out from libtest's `--logfile` (deprecated upstream): the names `--list` gives, less the ignored and listed ones and the log's `ok` lines. A run that exits successfully without an `ok` line for each of its tests fails.
 
 ## Fuzzing & loopback mocks
 
 - **Nightly fuzz** (`.github/workflows/fuzz.yml`): `cargo xtask fuzz all --parallel --secs 1800` across `raw`, `tiff`, `codecs`, `meta`, `develop`, `lightroom`, `peer`; crashes uploaded as `fuzz-crashes` (`target/fuzz/crashes/`, `logs/`). Fold crash inputs into SIL hostile-input tables.
-- **No external network in tests**: in-process `127.0.0.1` `TcpListener` mocks for genfill (`crates/genfill/src/cloud/mock.rs`, `tests_hostile.rs`), Immich (`crates/immich/src/tests.rs`, `tests_immich_sync.rs`), IPP (`crates/print/testprinter.rs`, `tests_mockprinter.rs`), slideshow (SIL).
+- **No external network in tests**: in-process `127.0.0.1` `TcpListener` mocks for genfill (`crates/genfill/src/cloud/mock.rs`, `tests_hostile.rs`), Immich (`crates/immich/src/tests.rs`, `tests_immich_sync.rs`), IPP (`crates/print/src/testprinter.rs`, `tests_mockprinter.rs`), slideshow (SIL).
 
 ## Nightly & release gate (`.github/workflows/nightly.yml`, 03:17 UTC)
 
 | Job | Runner | Scope |
 |---|---|---|
 | Corpus + fonts | self-hosted Linux | `cargo xtask corpus --download`, craft-fonts, `photocraft-corpus` (`SHA256SUMS`), full `ci` + `skips check`, uploads `nightly-ci-report` |
-| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3) |
+| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3), nextest profile `gpu-software`: one process per test, no retries, a test is killed after 6m, the first failure ends the run |
 | macOS / Windows full | mac0 / win0 | `cargo build --workspace` + `cargo xtask quarantine test` |
 | Web smoke | `rust:1.100.0-bookworm` | `packaging/web/smoke.sh` (`cargo xtask web --dev`, headless Chromium `?store=memory`) |
+| Package size | self-hosted Linux, `ubuntu:22.04` | `package-size.yml`: `packaging/linux/package.sh` (AppImage, deb, rpm, tar.gz) then `cargo xtask package-size` against `packaging/size-budget.toml`; own `lcc-nightly-*` volumes, no release, upload or secrets. Dispatch it alone to check a budget fix on its branch (`gh workflow run package-size.yml --ref <branch>`; one package build, a cold first run takes longer; needs the workflow on the default branch) |
 | Report | self-hosted Linux | Opens/updates or closes `"Nightly full run failing"` issue |
 
+- **Package size red**: a download grew more than 10 % over its budget entry (the log lists each file against its entry). Find what grew, or, if the growth is wanted, re-seed with `cargo xtask package-size --update <files>` and say why in the PR. Linux only; Android and the other OSes are checked at release time.
 - **Release gate**: `release.yml` checks newest completed `nightly.yml` ancestor of release commit (`git merge-base --is-ancestor`); non-success blocks tag release.
 - **Skip gate** (`cargo xtask skips check` / `write --report <path>`): checks `target/ci/report.json` against `ci/skip-allowlist.toml`. Excludes `probe` skips (`CHROMAFORGE_PROBES=1`, `cargo xtask bench --strict` >20% regression gate).
 - **LAN tests**: default `Reach::Loopback` avoids OS firewall prompts; multicast tests require `CHROMAFORGE_LAN_TESTS` (`lcc_testkit::lan_tests`); `CHROMAFORGE_SKIP_LAN_TESTS` skips all device-sync tests; macOS CI skips LAN discovery (`two_devices_find_each_other_over_the_network`) due to runner timeout.

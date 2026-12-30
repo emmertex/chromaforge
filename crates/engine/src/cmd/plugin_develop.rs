@@ -89,3 +89,29 @@ pub(super) fn virtual_copy(s: &mut Session, photo: &str, name: Option<&str>) -> 
     let copy = super::organize::virtual_copy_one(s, id, name).map_err(|e| e.to_string())?.ok_or_else(|| format!("{M}: no photo {photo}"))?;
     Ok(json!({"photo": copy.0.to_string()}))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::media::SourceLevel;
+    use crate::tests_source_key::{assert_decodes_for_the_photos_content, probe_session};
+
+    /// `photo.pixels` decodes for the photo's file content (review 6439, F05): it takes the decode a render of the same
+    /// content holds, and never one of the file as it was before a Reload.
+    #[test]
+    fn photo_pixels_decodes_a_photo_for_its_file_content() {
+        let (mut s, probe) = probe_session();
+        let id = probe.id;
+        assert_decodes_for_the_photos_content(
+            "photo.pixels",
+            &mut s,
+            &probe,
+            move |s| {
+                let p = (**s.catalog.photo(id).unwrap()).clone();
+                s.media.source_ref(&p, SourceLevel::for_size(256))
+            },
+            |s| {
+                super::pixels(s, &id.0.to_string(), 256).unwrap();
+            },
+        );
+    }
+}

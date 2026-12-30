@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::{Color32, ColorImage, RawInput, TextureId, ViewportCommand, ViewportId};
 use serde_json::{Value, json};
@@ -274,6 +275,10 @@ pub struct Headless {
     pub window_focused: bool,
     /// The simulated window is covered or minimized (off by default).
     pub window_occluded: bool,
+    /// Where the simulated window is on the desktop (`None`: the host doesn't say).
+    pub window_position: Option<egui::Pos2>,
+    /// The simulated window is minimised (off by default).
+    pub window_minimized: bool,
     /// The pretend host asks the window to close in the next frame, as the close button or the system does
     /// (`close_requested`); the app may answer `CancelClose` ([`Self::window_commands`]).
     pub host_close: bool,
@@ -284,6 +289,22 @@ pub struct Headless {
     pub last_cursor: egui::CursorIcon,
     /// Files the pretend host drops on the window in the next frame (as a desktop host reports a drag-and-drop).
     pub dropped: Vec<std::path::PathBuf>,
+    /// Stays the last field: fields drop in this order, so it runs once `app` is gone.
+    #[cfg(test)]
+    _give_back: GiveBack,
+}
+
+/// Gives back what a dropped session's renders left in the GPU's recycled buffers. The pool is the whole process's, so
+/// without this a test that opens several sessions in turn keeps the earlier ones' buffers while it renders the next:
+/// memory that tests run side by side on a 16 GB machine don't have. It does not lower what one large session needs.
+#[cfg(test)]
+struct GiveBack;
+
+#[cfg(test)]
+impl Drop for GiveBack {
+    fn drop(&mut self) {
+        lcc_engine::memory::trim_now();
+    }
 }
 
 /// A file the pretend host drops on the window ([`Headless::dropped`]).
@@ -356,9 +377,13 @@ impl Headless {
             window_maximized: false,
             window_focused: true,
             window_occluded: false,
+            window_position: None,
+            window_minimized: false,
             host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
+            #[cfg(test)]
+            _give_back: GiveBack,
         }
     }
 
@@ -401,6 +426,8 @@ impl Headless {
             info.maximized = Some(self.window_maximized);
             info.focused = Some(self.window_focused);
             info.occluded = Some(self.window_occluded);
+            info.minimized = Some(self.window_minimized);
+            info.outer_rect = self.window_position.map(|p| egui::Rect::from_min_size(p, egui::vec2(800.0, 600.0)));
             if std::mem::take(&mut self.host_close) {
                 info.events.push(egui::ViewportEvent::Close);
             }
@@ -480,6 +507,8 @@ impl Headless {
             || self.app.ui.modern.gesture_busy()
             // (the Export screen's preview renders on its own thread)
             || crate::export_preview::busy(&self.view.ctx)
+            || self.app.export_picture.busy
+            || self.app.export_picture.detail.busy
             || marketplace_busy()
     }
 
@@ -2806,6 +2835,8 @@ mod tests {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         // (preset groups start folded)
         let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
         h.app.ui.group_open.extend(groups.into_iter().map(|g| (g, true)));
@@ -2886,6 +2917,8 @@ mod tests {
         // groups start folded: unfold them all, so thousands of rows could be built
         h.app.ui.group_open.extend((0..10).map(|g| (format!("preset:Big {g:02}"), true)));
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("engine.execute", json!({"command": "panel.presets"}), t);
         h.app.ui.preset_thumbs = true;
         h.settle(SETTLE);
@@ -2935,12 +2968,19 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let smart = h.app.session.catalog.albums().find(|a| a.is_smart()).expect("smart album").id;
         assert_eq!(h.app.session.catalog.album_count(smart), n);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(smart), "the new collection is shown");
+        // back to every photo for the rest
+        h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+        h.step();
         let r = h.request("ui.clickWidget", json!({"id": "dropdown:filter-faces"}), t);
         assert_eq!(r["ok"], true, "dropdown:filter-faces: {r}");
         h.request("engine.execute", json!({"command": "library.filter", "params": {"faces": "1"}}), t);
         assert_eq!(h.app.session.filter.faces.as_deref(), Some("1"));
         let chips = lcc_engine::filter_chips(&h.app.session.filter, &h.app.session.catalog);
         assert!(chips.iter().any(|c| c.label == "Faces: 1"));
+        // (the dropdown is still open: a click away from it would only close it)
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.step();
         h.request("ui.clickWidget", json!({"id": "button:filterClear"}), t);
         assert_eq!(h.app.session.filter, Default::default());
         assert_eq!(h.app.session.visible_cloned().len(), all);
@@ -3027,12 +3067,6 @@ mod tests {
         let r = h.request("ui.clickWidget", json!({"id": "keywordShow:travel|italy"}), t);
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(h.app.session.visible_cloned().len(), 2);
-        h.app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: "travel".into(), to: "trips".into() });
-        h.settle(SETTLE);
-        let r = h.request("ui.dialog.confirm", json!({}), t);
-        assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(h.app.session.filter.keyword.as_deref(), Some("trips|italy"));
-        assert_eq!(h.app.session.visible_cloned().len(), 2);
         // Keywords panel: suggestions co-occurring with the photo's keywords
         h.request("engine.execute", json!({"command": "library.clearFilter"}), t);
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[1]]}}), t);
@@ -3045,48 +3079,8 @@ mod tests {
         h.settle(SETTLE);
     }
 
-    /// Rename Keyword's name field is a shared text field. It opens with the name selected, so
-    /// typing replaces it, and Return renames; right-click ▸ Paste works too; Esc cancels the
-    /// dialog and renames nothing.
-    #[test]
-    fn the_rename_keyword_field_selects_pastes_and_cancels() {
-        let mut h = demo([1200.0, 800.0]);
-        let t = Duration::from_secs(10);
-        let first = h.app.session.visible_cloned()[0].0;
-        h.request("engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [first], "addKeywords": ["travel"]}}), t);
-        let keywords = |h: &Headless| h.app.session.catalog.photo(lcc_catalog::PhotoId(first)).unwrap().meta.keywords.clone();
-        let open = |h: &mut Headless, name: &str| {
-            h.app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: name.into(), to: name.into() });
-            h.settle(SETTLE);
-        };
-        let ask = |h: &mut Headless, method: &str, params: serde_json::Value| {
-            let r = h.request(method, params.clone(), t);
-            assert_eq!(r["ok"], true, "{method} {params}: {r}");
-            h.settle(SETTLE);
-        };
-        // typing replaces the selected name
-        open(&mut h, "travel");
-        ask(&mut h, "ui.text", json!({"text": "trips"}));
-        ask(&mut h, "ui.key", json!({"key": "Enter"}));
-        assert!(keywords(&h).contains(&"trips".to_string()) && !keywords(&h).contains(&"travel".to_string()), "{:?}", keywords(&h));
-        assert_eq!(h.app.ui.dialog, None);
-        // the menu's Paste
-        open(&mut h, "trips");
-        h.view.clipboard = "weddings".into();
-        ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordName", "button": "right"}));
-        ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordName:paste"}));
-        ask(&mut h, "ui.key", json!({"key": "Enter"}));
-        assert!(keywords(&h).contains(&"weddings".to_string()), "{:?}", keywords(&h));
-        // Esc cancels
-        open(&mut h, "weddings");
-        ask(&mut h, "ui.text", json!({"text": "parties"}));
-        ask(&mut h, "ui.key", json!({"key": "Escape"}));
-        assert_eq!(h.app.ui.dialog, None, "Esc closed the dialog");
-        assert!(keywords(&h).contains(&"weddings".to_string()), "renamed nothing: {:?}", keywords(&h));
-    }
-
-    /// Return confirms the one-field dialogs: New Album, Rename Album, New Smart Album, Merge
-    /// Keywords and a text prompt (here: renaming an album). Their name opens selected, so typing
+    /// Return confirms the one-field dialogs: New Album, Rename Album, New Smart Album and a
+    /// text prompt (here: renaming an album). Their name opens selected, so typing
     /// replaces it. Return did nothing: the field took the focus back on every frame, so egui never
     /// reported the focus Return gives up.
     #[test]
@@ -3094,8 +3088,6 @@ mod tests {
         use crate::state::Dialog;
         let mut h = demo([1200.0, 800.0]);
         let t = Duration::from_secs(10);
-        let first = h.app.session.visible_cloned()[0].0;
-        h.request("engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [first], "addKeywords": ["holiday"]}}), t);
         let album = |h: &Headless, name: &str| h.app.session.catalog.albums().find(|a| a.name == name).map(|a| a.id.0);
         let garden = album(&h, "Garden").expect("the demo's Garden album");
         let confirm = |h: &mut Headless, dialog: Dialog, typed: &str| {
@@ -3114,9 +3106,6 @@ mod tests {
         assert_eq!(album(&h, "Flowers"), Some(garden), "Rename Album");
         confirm(&mut h, Dialog::NewSmartAlbum { name: "Smart Album".into(), parent: None }, "Everything");
         assert!(album(&h, "Everything").is_some(), "New Smart Album");
-        confirm(&mut h, Dialog::MergeKeywords { from: vec!["holiday".into()], into: String::new() }, "travel");
-        let keywords = h.app.session.catalog.photo(lcc_catalog::PhotoId(first)).unwrap().meta.keywords.clone();
-        assert!(keywords.contains(&"travel".to_string()) && !keywords.contains(&"holiday".to_string()), "Merge Keywords: {keywords:?}");
         let prompt = Dialog::TextPrompt {
             title: "Rename Album".into(),
             hint: "Name".into(),
@@ -4324,7 +4313,7 @@ mod tests {
     }
 
     /// Local: a folder's photos show without joining the library; the breadcrumb, Include
-    /// subfolders and Add to My Photos work from the grid header.
+    /// subfolders work from the grid header, which offers no way of adding the photos but Import.
     #[test]
     fn browse_a_local_folder() {
         let dir = lcc_testkit::TempDir::new("lc-ui-browse");
@@ -4367,9 +4356,8 @@ mod tests {
         assert_eq!(h.request("ui.clickWidget", json!({"id": "check:includeSubfolders"}), t)["ok"], true);
         h.settle(SETTLE);
         assert_eq!(h.app.session.visible_cloned().len(), 2);
-        assert_eq!(h.request("ui.clickWidget", json!({"id": "button:addToLibrary"}), t)["ok"], true);
-        h.settle(SETTLE);
-        assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before + 2);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:addToLibrary"), "no Add button in the header");
+        assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before, "browsing adds nothing");
         // Truncated ancestors remain clickable and still open the original, unabridged path.
         let inner = dir.join("inner");
         h.request("engine.execute", json!({"command": "library.browse", "params": {"path": inner.to_string_lossy()}}), t);
@@ -4407,7 +4395,7 @@ mod tests {
         };
         let ids = |h: &mut Headless| -> Vec<String> { rects(h).into_iter().map(|(id, _)| id).collect() };
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         // the Local Folders panel at the top of the column (it comes last by default)
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
@@ -4508,7 +4496,7 @@ mod tests {
         }
         let path = dir.to_string_lossy().to_string();
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
         let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), t);
@@ -5988,6 +5976,9 @@ mod tests {
                 Ok(egui::TextureId::User(700 + u64::from(view)))
             }
         }
+        // (the photo has no source colour, so a background reader starts on it and `settle` waits
+        // for it; the reader would stay paused while any other test had a picture rendering)
+        lcc_engine::sched::dont_wait_for_other_screens();
         for native in [[3264, 2448], [6000, 4000], [3265, 2449]] {
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 for hdr in [false, true] {
@@ -6043,19 +6034,31 @@ mod tests {
                     h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap();
                     assert!(h.settle(SETTLE));
                     assert_eq!(bounds(&h), still, "drag: {native:?}, {ppp}x, HDR {hdr}");
+                    // (headless frames take about 1 ms but each counts as 1/60 s, so the refine of a
+                    // still photo would come due long before a draft has rendered and could replace
+                    // it unseen: hold the drag in drafts until the draft has been looked at)
+                    h.app.still_refine.never = true;
                     h.app.run("develop.set", json!({"values": {"light.exposure": 0.25}})).unwrap();
-                    // (a drag drafts once it changes the photo, not when it begins, and the full
-                    // render replaces the draft soon after: watch the frames in between)
-                    let mut drafted = false;
-                    for _ in 0..2000 {
-                        h.step();
-                        if shown_size(&h) != still_size {
-                            drafted = true;
-                            assert_eq!(bounds(&h), still, "draft: {native:?}, {ppp}x, HDR {hdr}");
-                            break;
-                        }
+                    // (a drag drafts once it changes the photo, not when it begins)
+                    assert!(
+                        h.step_until(SETTLE, |h| {
+                            assert_eq!(bounds(h), still, "draft: {native:?}, {ppp}x, HDR {hdr}");
+                            shown_size(h) != still_size
+                        }),
+                        "the test exercises a real texture-size transition: {native:?}, {ppp}x, HDR {hdr}"
+                    );
+                    // the full render then takes the draft's place in the open drag (an HDR drag
+                    // shows its drafts until the release)
+                    h.app.still_refine.never = false;
+                    if !hdr {
+                        assert!(
+                            h.step_until(SETTLE, |h| {
+                                assert_eq!(bounds(h), still, "refine: {native:?}, {ppp}x");
+                                shown_size(h) == still_size
+                            }),
+                            "the full render replaces the draft: {native:?}, {ppp}x"
+                        );
                     }
-                    assert!(drafted, "the test exercises a real texture-size transition");
                     assert!(h.settle(SETTLE));
                     assert_eq!(bounds(&h), still, "update: {native:?}, {ppp}x, HDR {hdr}");
                     h.app.run("develop.endInteraction", json!({})).unwrap();

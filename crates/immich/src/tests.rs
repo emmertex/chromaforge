@@ -1167,7 +1167,7 @@ fn publish_server_with(fail_uploads: usize, arrived: bool, trashed: bool) -> (St
                     response("201 Created", br#"{"id":"as-1","status":"created"}"#)
                 }
             }
-            ("GET", "/api/assets/as-1") => response("200 OK", format!(r#"{{"id":"as-1","isTrashed":{trashed},"deviceId":"dev"}}"#).as_bytes()),
+            ("GET", "/api/assets/as-1") => response("200 OK", format!(r#"{{"id":"as-1","isTrashed":{trashed}}}"#).as_bytes()),
             ("POST", "/api/trash/restore/assets") => response("204 No Content", b""),
             ("PUT", "/api/albums/al-1/assets") | ("PUT", "/api/albums/al-new/assets") => response("200 OK", br#"[{"id":"as-1","success":true}]"#),
             _ => response("404 Not Found", br#"{"message":"Not found"}"#),
@@ -1214,9 +1214,10 @@ fn a_renamed_collection_renames_its_remembered_album() {
 fn failed_uploads_are_retried_without_duplicates() {
     // two 503s, then it goes through
     let (url, seen) = publish_server(2, false);
-    assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1");
+    assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1+u:r", "uploaded by the app");
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST" && r.target == "/api/assets").count(), 3);
-    // the upload arrived although the answer was lost: the retry finds it by checksum
+    // the upload arrived although the answer was lost: the retry finds it by checksum (and can't
+    // tell it from an asset the user had, so it is not marked as the app's: never trashed)
     let (url, seen) = publish_server(1, true);
     assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1");
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST" && r.target == "/api/assets").count(), 1);

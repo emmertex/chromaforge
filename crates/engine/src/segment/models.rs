@@ -184,6 +184,9 @@ pub struct ModelStatus {
     /// Shown in the model dialog (others are downloadable by command only).
     pub offered: bool,
     pub download: DownloadStatus,
+    /// Why the installed files didn't load at the last try.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[cfg(feature = "sam")]
@@ -489,6 +492,8 @@ impl Segmenter {
                 credit: None,
                 offered: true,
                 download: self.download_status(),
+                // (SAM 3's click and Describe masks say why themselves, when used)
+                problem: None,
             },
             ModelStatus {
                 id: "subject".into(),
@@ -502,6 +507,7 @@ impl Segmenter {
                 credit: None,
                 offered: true,
                 download: self.subject.download_status(),
+                problem: self.subject.refusal.why(),
             },
         ];
         out.extend(reg::MODELS.iter().map(|m| ModelStatus {
@@ -516,6 +522,11 @@ impl Segmenter {
             credit: (!m.credit.is_empty()).then(|| m.credit.to_string()),
             offered: m.offered,
             download: self.open_download_status(m.key),
+            problem: match m.key {
+                "depth" => self.depth.refusal.why(),
+                "scene" => self.scene.refusal.why(),
+                _ => None,
+            },
         }));
         out
     }

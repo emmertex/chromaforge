@@ -608,7 +608,7 @@ fn best_displacement(reference: &[f32], fine: &[f32]) -> Option<f64> {
         }
     }
     let n = (2 * CA_HALF + 1) as f32;
-    (best.0 < CA_MATCH_SSD * n && best.1.abs() < CA_MAX_SHIFT * CA_SUB).then(|| best.1 as f64 / CA_SUB as f64)
+    (best.0 < CA_MATCH_SSD * n && best.1.abs() < CA_MAX_SHIFT * CA_SUB).then_some(best.1 as f64 / CA_SUB as f64)
 }
 
 /// The radial scale `α` of displacement = α · r from observations `(r, displacement, weight)`: a weighted least

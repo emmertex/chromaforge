@@ -132,6 +132,7 @@ fn remove_if_stale(dir: &Path) -> bool {
         // is gone, so that a job just making it can't take it in between)
         Ok(lock) => lock.try_lock().is_ok() && remove(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
             let old = std::fs::metadata(dir).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED_AFTER));
             old && remove(dir)
         }

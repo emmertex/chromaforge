@@ -42,8 +42,19 @@ pub fn set_active(set: KeymapSet) {
 }
 
 pub fn default_in(set: KeymapSet, b: &Bindable) -> Option<&'static str> {
+    // `shortcuts::handle` asks for every command's default each frame: one hash lookup, not a scan of CLASSIC
+    // (the first entry for an id wins, as the scan found it)
+    static CLASSIC_BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, Option<&'static str>>> = std::sync::OnceLock::new();
     if set == KeymapSet::Classic
-        && let Some((_, sc)) = CLASSIC.iter().find(|(id, _)| *id == b.id)
+        && let Some(sc) = CLASSIC_BY_ID
+            .get_or_init(|| {
+                let mut m = std::collections::HashMap::with_capacity(CLASSIC.len());
+                for (id, sc) in CLASSIC {
+                    m.entry(*id).or_insert(*sc);
+                }
+                m
+            })
+            .get(b.id)
     {
         return *sc;
     }
@@ -123,7 +134,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("view.histogram", Some("Cmd+0")),
     ("view.zoomFit", None),
     ("view.slideshow", Some("Cmd+Enter")),
-    ("view.leftPanel", None),
     ("view.gradingMode", None),
     ("stack.ungroup", Some("Cmd+Shift+G")),
     ("masks.updateAi", Some("Cmd+Alt+U")),

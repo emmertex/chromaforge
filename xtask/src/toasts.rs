@@ -158,12 +158,12 @@ fn number_keys(found: &mut [Site]) {
     }
 }
 
-fn is_test_file(rel: &str) -> bool {
+pub(crate) fn is_test_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     (name.starts_with("tests_") && name.ends_with(".rs")) || name == "tests.rs" || name == "headless.rs" || format!("/{rel}").contains("/tests/")
 }
 
-fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -185,13 +185,13 @@ fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 // ---- reading one file ----
 
-fn is_ident(b: u8) -> bool {
+pub(crate) fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Same length as `src`, with comments blanked and string contents replaced by `x`, so a paren or a keyword inside a
 /// string or comment is never taken for code. Strings keep their quotes; their text is read from `src`.
-fn mask(src: &str) -> String {
+pub(crate) fn mask(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
     let n = b.len();
@@ -296,7 +296,7 @@ fn char_literal_len(src: &str, i: usize) -> Option<usize> {
 }
 
 /// `start` is just past the opening paren. Returns the argument spans and the index past the closing paren.
-fn split_args(m: &[u8], start: usize) -> (Vec<(usize, usize)>, usize) {
+pub(crate) fn split_args(m: &[u8], start: usize) -> (Vec<(usize, usize)>, usize) {
     let (mut depth, mut i, mut a, mut spans) = (1, start, start, Vec::new());
     while i < m.len() && depth > 0 {
         match m.get(i).copied().unwrap_or(0) {
@@ -330,7 +330,7 @@ fn collapse(s: &str) -> String {
 }
 
 /// The first string literal in `src[a..b]`, its whitespace collapsed.
-fn first_literal(src: &str, a: usize, b: usize) -> Option<String> {
+pub(crate) fn first_literal(src: &str, a: usize, b: usize) -> Option<String> {
     let s = src.get(a..b)?;
     let open = s.find('"')?;
     let bytes = s.as_bytes();
@@ -366,7 +366,7 @@ fn test_cut(src: &str) -> usize {
 }
 
 /// Each `fn name` (position of the `fn`, the name).
-fn functions(m: &str) -> Vec<(usize, String)> {
+pub(crate) fn functions(m: &str) -> Vec<(usize, String)> {
     let b = m.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

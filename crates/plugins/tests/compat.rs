@@ -212,7 +212,7 @@ fn a_downgrade_needs_confirming() {
     assert_eq!(std::fs::read(dir.join("t.dg.wasm")).unwrap(), installed);
     assert_eq!(std::fs::read(dir.join("plugins.json")).unwrap(), state);
 
-    let p = m.install_bytes(&older, None, true).unwrap();
+    let p = m.install_bytes_by_user(&older, None, true).unwrap();
     assert_eq!(p.plugin.manifest().version, "1.3.0");
     assert_eq!(p.effective(), Permissions { catalog: true, ..Default::default() }, "grant kept, cut back to the request");
     assert!(p.log.iter().any(|l| l.text == "downgraded from 1.4.0 to 1.3.0"), "{:?}", p.log);
@@ -457,6 +457,55 @@ fn unknown_manifest_fields_are_named_and_the_install_goes_ahead() {
         "{:?}",
         p.log
     );
+}
+
+/// What the app keeps for a plug-in goes only with the plug-in: one that is disabled, whose file is missing or doesn't
+/// load, or that needs a newer host is still installed.
+#[test]
+fn a_plug_in_that_cant_run_is_still_known() {
+    let dir = folder("known");
+    let mut m = Manager::open(&dir).unwrap();
+    for id in ["t.off", "t.missing", "t.broken", "t.newer", "t.gone"] {
+        m.install_bytes(&plugin(id, "1.0.0", &[], false), None, false).unwrap();
+    }
+    m.set_enabled("t.off", false).unwrap();
+    m.uninstall("t.gone").unwrap();
+    drop(m);
+    std::fs::remove_file(dir.join("t.missing.wasm")).unwrap();
+    std::fs::write(dir.join("t.broken.wasm"), b"not a module").unwrap();
+    std::fs::write(dir.join("t.newer.wasm"), plugin("t.newer", "1.0.0", &["jobs"], false)).unwrap();
+    let m = Manager::open_with_features(&dir, &[]).unwrap();
+    for id in ["t.off", "t.missing", "t.broken", "t.newer"] {
+        assert!(m.knows(id), "{id}: {:?}", m.failed);
+    }
+    for id in ["t.missing", "t.broken", "t.newer"] {
+        assert!(m.get(id).is_none(), "{id} doesn't run");
+    }
+    assert!(!m.knows("t.gone") && !m.knows("t.never"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dialog that doesn't say how its window behaves is noted in the plug-in's log when it is installed and when it is
+/// loaded, and so is a value the host doesn't know; the plug-in works either way.
+#[test]
+fn a_dialog_with_no_window_behaviour_is_in_the_log() {
+    let dir = folder("dialog-keeps");
+    let dialog = json!([{"key": "k", "label": "K", "type": "text"}]);
+    let manifest = json!({"id": "t.keeps", "name": "K", "version": "1.0.0", "commands": [
+        {"id": "none", "label": "None", "dialog": dialog},
+        {"id": "odd", "label": "Odd", "dialog": dialog, "dialogKeeps": "forever"},
+        {"id": "good", "label": "Good", "dialog": dialog, "dialogKeeps": "fixed"},
+    ]});
+    let has = |p: &lcc_plugins::Installed, words: [&str; 2]| p.log.iter().any(|l| words.iter().all(|w| l.text.contains(w)));
+    let mut m = Manager::open(&dir).unwrap();
+    let p = m.install_bytes(&module(&manifest), None, false).unwrap();
+    let noted = |p: &lcc_plugins::Installed| has(p, ["names no", ": none."]) && has(p, ["doesn't know", ": odd (\"forever\")"]);
+    assert!(noted(p), "{:?}", p.log);
+    drop(m);
+    let m = Manager::open(&dir).unwrap();
+    let p = m.get("t.keeps").unwrap();
+    assert!(noted(p), "{:?}", p.log);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

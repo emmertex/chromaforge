@@ -8,6 +8,7 @@ use lcc_color::{D50, D65, REC2020, bradford};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 
 use crate::display::MAX_PROFILE_BYTES;
+use crate::guarded_option as guarded;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProofIntent {
@@ -42,10 +43,6 @@ pub struct ProofTable {
 }
 
 pub const PROOF_GRID: usize = 33;
-
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
-}
 
 /// Builds proof table; never panics on hostile profiles.
 pub fn proof_table(bytes: &[u8], intent: ProofIntent, paper_ink: bool) -> Result<ProofTable, String> {

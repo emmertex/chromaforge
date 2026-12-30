@@ -120,7 +120,7 @@ pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: boo
     let first_photo = page.photos().next();
     let mut out = Vec::new();
     for c in &page.cells {
-        let rect = c.rect.to_points(trim).inset(&c.padding.insets());
+        let rect = c.content_rect(trim);
         match &c.content {
             CellContent::Text { text, style } => {
                 let (t, kerns) = expand_kerned(text, &info(photos, first_photo, num, pages), &style.kerns);
@@ -277,7 +277,7 @@ const EDGE_EPS: f32 = 0.01;
 /// `r` with every side that lies on the trim edge (of a `w`×`h` trim) pushed out by `bleed`, so
 /// art that reaches the trim also reaches the cut-off margin: trimmed slightly off register, no strip
 /// of page colour shows. A rectangle clear of the edge is unchanged.
-fn into_bleed(r: Rect, w: f32, h: f32, bleed: f32) -> Rect {
+pub(crate) fn into_bleed(r: Rect, w: f32, h: f32, bleed: f32) -> Rect {
     if bleed <= 0.0 {
         return r;
     }
@@ -412,7 +412,7 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
         .iter()
         .filter_map(|c| match &c.content {
             CellContent::Photo { photo, fill, zoom, pan, .. } if photo.is_some() || opt.editor => Some(Cell {
-                rect: into_bleed(c.rect.to_points(trim).inset(&c.padding.insets()), trim.w, trim.h, bleed),
+                rect: into_bleed(c.content_rect(trim), trim.w, trim.h, bleed),
                 kind: lcc_layout::CellKind::Photo(PhotoCell {
                     photo: photo.clone(),
                     fit: if *fill { Fit::Fill } else { Fit::Fit },

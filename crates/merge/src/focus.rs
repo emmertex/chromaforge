@@ -10,9 +10,9 @@
 //!    none of them is left out (and reported), and so is every frame not chained to the largest
 //!    group. The frame that sees the smallest part of the scene becomes the reference, so every
 //!    other frame covers it.
-//! 2. **Brightness**: each frame's against the one it is chained to, measured as the median log
-//!    ratio of their aligned luminance thumbnails where both are well exposed (EXIF only when that
-//!    fails: auto ISO may change the tags without changing the raw data), chained to the reference.
+//! 2. **Brightness**: each frame's against the one it is chained to, measured as the ratio of the sums of their
+//!    aligned luminance thumbnails where both are well exposed (EXIF only when that fails: auto ISO may change the
+//!    tags without changing the raw data), chained to the reference and held to ±4 EV.
 //! 3. **Fuse** at full size, one frame at a time ([`Fuser`]), outwards from the reference: each
 //!    frame's chained alignment is refined at full size against its neighbour, already aligned
 //!    ([`crate::refine`], a similarity; on small versions 8× below the frame the chain was up to
@@ -43,8 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::align::{self, Alignment, model_name};
 use crate::features::Features;
-use crate::frame::{Frame, FrameColor};
-use crate::pano::blend::{Buf, down_into, sub_up, up};
+use crate::frame::{ColourKind, Frame, FrameColor, consensus_of};
+use crate::pano::blend::{Buf, add_up, down_into, sub_up};
 use crate::refine;
 use crate::{MergeError, Progress, Result, check};
 
@@ -66,8 +66,10 @@ const REFINE_RADIUS: usize = 8;
 pub const BRIDGE: usize = 3;
 /// Long edge of the luminance thumbnails brightness is measured on.
 const THUMB_EDGE: usize = 320;
-/// How many small versions are read at once (≈ 0.4 GB each for a 60 MP raw).
-const PARALLEL_LOADS: usize = 8;
+/// How many small versions are read at once (≈ 0.4 GB each for a 60 MP raw). A file that cannot be binned
+/// (a linear or JPEG XL DNG, a TIFF) is decoded whole for its small version, so this is no more than the
+/// decoders the engine's memory estimate counts for a focus stack.
+pub const PARALLEL_LOADS: usize = 4;
 /// Brightness steps between linked frames smaller than this (EV) are taken as none.
 const STEADY: f64 = 0.05;
 
@@ -134,6 +136,14 @@ struct Small {
     clip: f32,
     /// Brings the frame's median luminance to 0.18 (for matching at full size, [`refine::luma`]).
     gain: f32,
+    /// [`Frame::wb_multipliers`].
+    wb: Option<[f32; 3]>,
+    colour: ColourKind,
+}
+
+/// The merge error for a frame-sized buffer that couldn't be reserved.
+fn out_of_memory(e: lcc_raster::AllocError) -> MergeError {
+    MergeError::Mismatch(format!("{e}; close other apps or stack smaller photos"))
 }
 
 fn no_pixels(i: usize) -> MergeError {
@@ -169,6 +179,8 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             thumb,
             clip: f.clip,
             gain,
+            wb: f.wb_multipliers,
+            colour: ColourKind::of(&f),
         })
     };
     // a few at a time: reading a raw takes the whole sensor's samples, binned or not
@@ -181,6 +193,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     if small.iter().any(|s| s.width != sw || s.height != sh) {
         return Err(MergeError::Mismatch("focus stacking needs photos of the same size".into()));
     }
+    ColourKind::require_one(small.iter().map(|s| &s.colour))?;
 
     // links: `link[i] = (j, j → i)` with j < i, the nearest earlier frame i aligns to
     let mut link: Vec<Option<(usize, Alignment)>> = vec![None; n];
@@ -237,8 +250,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         let Some(inv) = h.inverse() else { return f64::INFINITY };
         let (w, ht) = (sw as f64, sh as f64);
         let c: Vec<Point> = [(0.0, 0.0), (w, 0.0), (w, ht), (0.0, ht)].iter().map(|&(x, y)| inv.apply(Point::new(x, y))).collect();
-        let s: f64 = (0..4).map(|k| c[k].x * c[(k + 1) % 4].y - c[(k + 1) % 4].x * c[k].y).sum();
-        let a = s.abs() / 2.0;
+        let a = align::polygon_area(&c);
         if a.is_finite() { a } else { f64::INFINITY }
     };
     let reference = used.iter().copied().min_by(|&a, &b| footprint(&chain[a]).total_cmp(&footprint(&chain[b])).then(a.cmp(&b))).unwrap_or(best);
@@ -256,7 +268,10 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             lb[i] = lb[*j] + if step.abs() < STEADY * std::f64::consts::LN_2 { 0.0 } else { step };
         }
     }
-    let ev: Vec<f64> = (0..n).map(|i| if root[i] == best { (lb[i] - lb[reference]) / std::f64::consts::LN_2 } else { 0.0 }).collect();
+    // held to what the gain may be, so the report says what was done
+    let ev: Vec<f64> = (0..n)
+        .map(|i| if root[i] == best { ((lb[i] - lb[reference]) / std::f64::consts::LN_2).clamp(-MAX_GAIN_EV, MAX_GAIN_EV) } else { 0.0 })
+        .collect();
     check(progress, 0.3, "Stacking")?;
 
     // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's chained alignment is
@@ -296,7 +311,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             (false, None) => (if opts.align { model_name::SIMILARITY } else { model_name::NONE }, 0, 0.0),
         };
         alignments[i] = Alignment { h: hfull, model, inliers, rms };
-        let gain = (-ev[i] * std::f64::consts::LN_2).exp().clamp(1.0 / 16.0, 16.0) as f32;
+        let gain = (-ev[i] * std::f64::consts::LN_2).exp() as f32;
         if opts.align {
             let l = refine::luma(&f.image, small[i].gain, f.clip);
             if i == reference {
@@ -334,13 +349,19 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     };
     let (w, h) = (fu.fw, fu.fh);
     let fused = fu.finish();
-    let mut image = Rgb32f::new(w, h);
+    let mut image = Rgb32f::try_new(w, h).map_err(out_of_memory)?;
     image.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, p) in row.iter_mut().enumerate() {
             let o = (y * fused.w + x) * 3;
             *p = std::array::from_fn(|c| fused.data.get(o + c).copied().unwrap_or(0.0).max(0.0).powi(2));
         }
     });
+    // the stack's white balance is the median of its frames', as an HDR merge's and a panorama's: a CR2's
+    // or NEF's colour tags have none, and a raw with a matrix of its own may have no neutral
+    let mut color = r.color;
+    if let Some(multipliers) = consensus_of(used.iter().filter_map(|&i| small.get(i).and_then(|s| s.wb))) {
+        color.set_as_shot_multipliers(multipliers);
+    }
     check(progress, 1.0, "Stacking")?;
     Ok(FocusResult {
         image,
@@ -348,7 +369,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         alignments,
         skipped,
         ev,
-        color: r.color,
+        color,
         raw: r.raw,
         orientation: r.orientation,
         metadata: r.metadata,
@@ -365,7 +386,8 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
 /// differently blurred frames lean one way, and a stack chains a hundred such steps. `None` when
 /// too few pixels compare.
 fn log_ratio((a, clip_a): (&Plane, f32), (b, clip_b): (&Plane, f32), h: &Homography, small_w: usize) -> Option<f64> {
-    let ht = align::scale_homography(h, a.width as f64 / small_w.max(1) as f64);
+    // (`scale_homography` takes `h`'s pixels per target pixel: small-frame pixels per thumbnail pixel)
+    let ht = align::scale_homography(h, small_w.max(1) as f64 / a.width.max(1) as f64);
     // clipped highlights, with the margin a blur spreads them over
     let (near_a, near_b) = (local_max(a, 2), local_max(b, 2));
     let (sa, sb, n) = (0..a.height)
@@ -397,6 +419,14 @@ fn local_max(p: &Plane, r: usize) -> Plane {
     Plane::from_fn(p.width, p.height, |x, y| (y.saturating_sub(r)..=(y + r).min(p.height - 1)).map(|j| rows.get(x, j)).fold(f32::MIN, f32::max))
 }
 
+/// The most a frame's brightness is changed to match the reference (EV).
+const MAX_GAIN_EV: f64 = 4.0;
+
+/// Peak memory of a stack per pixel of its largest frame, beyond the decoder's own (bytes): the fuser's pyramids (48:
+/// two of 3 channels and three of 1, a third more for their levels), the frame being added (12) and up to three
+/// luminance planes beside it (12).
+pub const WORKING_BYTES_PER_PIXEL: usize = 72;
+
 /// Soft max-activity pyramid fusion (see the module docs), one frame at a time: [`Fuser::fill`]
 /// puts a frame on the canvas, [`Fuser::add`] adds its pyramid to the weighted sums.
 struct Fuser {
@@ -425,8 +455,10 @@ impl Fuser {
         let too_big = || MergeError::Mismatch(format!("{w} × {h} pixels is too large to stack"));
         let (cw, ch) = (w.div_ceil(m).checked_mul(m).ok_or_else(too_big)?, h.div_ceil(m).checked_mul(m).ok_or_else(too_big)?);
         cw.checked_mul(ch).and_then(|p| p.checked_mul(3)).ok_or_else(too_big)?;
-        let pyramid = |c: usize| (0..=levels).map(|l| Buf::new(cw >> l, ch >> l, c)).collect::<Vec<_>>();
-        Ok(Fuser { fw: w, fh: h, levels, acc: pyramid(3), wsum: pyramid(1), floor: Vec::new(), g: pyramid(3), m: pyramid(1), top: pyramid(1) })
+        // the pyramids are what a stack holds: reserved fallibly, so a frame too large for the machine is an error
+        let pyramid = |c: usize| (0..=levels).map(|l| Buf::try_new(cw >> l, ch >> l, c).map_err(out_of_memory)).collect::<Result<Vec<_>>>();
+        let (acc, wsum, g, m, top) = (pyramid(3)?, pyramid(1)?, pyramid(3)?, pyramid(1)?, pyramid(1)?);
+        Ok(Fuser { fw: w, fh: h, levels, acc, wsum, floor: Vec::new(), g, m, top })
     }
 
     /// Put a frame (`fw × fh`) on the canvas: √(value × `gain`) and validity, resampled through `h`
@@ -477,7 +509,7 @@ impl Fuser {
             // energy of the band's luminance, summed over the window
             let mut e = Plane::new(band.w, band.h);
             e.data.par_iter_mut().zip(band.data.par_chunks(3)).for_each(|(e, b)| {
-                let y = 0.25 * b[0] + 0.6 * b[1] + 0.15 * b[2];
+                let y = align::luma([b[0], b[1], b[2]]);
                 *e = y * y;
             });
             let e = gaussian(&e, ACTIVITY_SIGMA);
@@ -545,11 +577,10 @@ impl Fuser {
         }
         drop(wsum);
         let Some(mut res) = acc.pop() else { return Buf::new(fw, fh, 3) };
-        while let Some(band) = acc.pop() {
-            let mut u = up(&res, band.w, band.h);
-            drop(res);
-            u.data.par_iter_mut().zip(band.data.par_iter()).for_each(|(a, b)| *a += b);
-            res = u;
+        // in place: nothing more is allocated
+        while let Some(mut band) = acc.pop() {
+            add_up(&mut band, &res);
+            res = band;
         }
         res
     }
@@ -608,6 +639,79 @@ mod tests {
         out
     }
 
+    /// Brightness is measured through the alignment of the work images brought to thumbnail pixels: a pair magnified 3 %
+    /// and shifted over an uneven scene reads as the exposure it was taken with, whether the work image is the size of
+    /// its thumbnail or several times it.
+    #[test]
+    fn brightness_is_measured_through_the_alignment_at_thumbnail_size() {
+        const TW: usize = 320;
+        const TH: usize = 200;
+        // uneven in the scene's own coordinates (0..1 across the frame): a wrongly placed pixel reads another brightness
+        let scene = |u: f64, v: f64| (0.1 + 0.25 * u + 0.15 * v) as f32;
+        for ww in [TW, 2 * TW, 1200] {
+            let s = ww as f64 / TW as f64;
+            let (w, h) = (ww as f64, TH as f64 * s);
+            let m = 1.03;
+            let motion = Homography([m, 0.0, (1.0 - m) * w / 2.0 + 0.02 * w, 0.0, m, (1.0 - m) * h / 2.0 + 0.01 * h, 0.0, 0.0, 1.0]);
+            let back = motion.inverse().unwrap();
+            for gain in [1.0f32, std::f32::consts::SQRT_2] {
+                let thumb = |g: f32, to_scene: &Homography| {
+                    Plane::from_fn(TW, TH, |x, y| {
+                        let p = to_scene.apply(Point::new((x as f64 + 0.5) * s, (y as f64 + 0.5) * s));
+                        g * scene(p.x / w, p.y / h)
+                    })
+                };
+                let (a, b) = (thumb(1.0, &Homography::IDENTITY), thumb(gain, &back));
+                let off_ev = (log_ratio((&a, 1.0), (&b, 1.0), &motion, ww).unwrap() - f64::from(gain).ln()) / std::f64::consts::LN_2;
+                assert!(off_ev.abs() < 0.02, "work width {ww}, gain {gain}: {off_ev} EV off");
+            }
+        }
+    }
+
+    /// The stack is white balanced as its aligned frames agree (the maker-note multipliers), also for a raw
+    /// whose colour tags have a matrix and no neutral; with no multipliers the reference's tags stay.
+    #[test]
+    fn the_stack_takes_the_frames_white_balance() {
+        let t = texture(64, 48);
+        let tags = lcc_raw::ColorData { as_shot_white_xy: None, as_shot_neutral: None, ..Default::default() };
+        let stack = |wb: [Option<[f32; 3]>; 3], reference_tags: &lcc_raw::ColorData| {
+            let load = |i: usize, _: Load| {
+                let mut f = Frame::from_linear_rec2020(t.clone(), None);
+                f.color = FrameColor::Camera(Box::new(reference_tags.clone()));
+                f.wb_multipliers = wb[i];
+                Ok(f)
+            };
+            let r = stack_focus(3, &load, &FocusOptions { align: false }, &crate::no_progress).unwrap();
+            let FrameColor::Camera(c) = r.color else { panic!("camera colour") };
+            c.as_shot_neutral
+        };
+        let (a, b, c) = (Some([2.0, 1.0, 1.5]), Some([2.0, 1.0, 1.6]), Some([3.0, 1.0, 4.0]));
+        // the median of the three, not any one frame's
+        assert_eq!(stack([a, b, c], &tags), Some([0.5, 1.0, 1.0 / f64::from(1.6f32)]));
+        // one voter is enough; unusable multipliers don't vote
+        assert_eq!(stack([None, Some([f32::NAN, 1.0, 1.0]), a], &tags), Some([0.5, 1.0, 1.0 / 1.5]));
+        assert_eq!(stack([None; 3], &tags), None);
+        let own = lcc_raw::ColorData { as_shot_neutral: Some([0.6, 1.0, 0.7]), ..tags.clone() };
+        assert_eq!(stack([None; 3], &own), Some([0.6, 1.0, 0.7]));
+    }
+
+    /// A brightness step below [`STEADY`] is measuring noise and taken as none; one above it is kept.
+    #[test]
+    fn brightness_steps_under_the_steady_threshold_are_taken_as_none() {
+        let t = texture(320, 200);
+        for (step, kept) in [(0.04f32, false), (0.049, false), (0.051, true), (0.06, true)] {
+            for step_ev in [step, -step] {
+                let frames = [t.clone(), t.map(|p| p.map(|v| v * step_ev.exp2()))];
+                let load = |i: usize, _: Load| Ok(Frame::from_linear_rec2020(frames[i].clone(), None));
+                let r = stack_focus(2, &load, &FocusOptions { align: false }, &crate::no_progress).unwrap();
+                // (frame 0 is the reference: the two see the same)
+                assert_eq!(r.reference, 0);
+                let want = if kept { f64::from(step_ev) } else { 0.0 };
+                assert!((r.ev[1] - want).abs() < 5e-4, "{step_ev} EV read as {}", r.ev[1]);
+            }
+        }
+    }
+
     /// The reference frame's unread opcodes reach the result (only that frame's: it is the one whose lens corrections the
     /// stack's DNG carries), for the DNG written from it to refuse.
     #[test]
@@ -661,6 +765,18 @@ mod tests {
         assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
         let changed = out.data.iter().zip(&t.data).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02)).count();
         assert!(changed < 30, "{changed} pixels changed");
+    }
+
+    /// Frames whose pyramids the machine can't hold are an error, not an abort.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_frame_past_memory_is_an_error_not_an_abort() {
+        for side in [1usize << 24, 1 << 30] {
+            let e = Fuser::new(side, side).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("not enough memory"), "{side}: {e:?}");
+        }
+        // past `usize` altogether: refused before anything is reserved
+        assert!(Fuser::new(usize::MAX - 7, 16).is_err());
     }
 
     #[test]

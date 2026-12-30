@@ -10,7 +10,7 @@
 //!   alignment, sharpness-weighted multi-band fusion, one frame in memory at a time).
 //! - [`output`]: results as linear DNGs (16-bit float for HDR) with the source's colour tags.
 //!
-//! Every algorithm here is our own implementation from published papers (cited in each module);
+//! Every algorithm here is our own implementation, from published papers (cited by the modules that follow one);
 //! no code from GPL projects was consulted.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]

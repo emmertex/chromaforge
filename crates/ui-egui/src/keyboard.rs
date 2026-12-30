@@ -28,6 +28,7 @@ pub(crate) fn answer_waiting(app: &LccApp) -> bool {
         || !app.notices.is_empty()
         || catalog_dialog_modal(app)
         || app.onboarding.wizard.is_some()
+        || crate::torn_notice::open(app)
         || library_problem_modal(app)
 
         || app.modern_sheets.export.is_some()

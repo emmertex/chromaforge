@@ -664,7 +664,8 @@ fn browsing_a_folder_lists_its_photos_without_adding_them() {
     assert_eq!((r["photos"].as_u64(), r["new"].as_u64()), (Some(3), Some(1)));
     // add one to the library
     let first = s.visible_cloned()[0];
-    s.execute("photo.addToLibrary", &serde_json::json!({"ids": [first.0]})).unwrap();
+    let lcc_catalog::Source::File { path } = s.catalog.photo(first).unwrap().source.clone() else { panic!("a file") };
+    s.execute("library.import", &serde_json::json!({"paths": [path]})).unwrap();
     // importing the folder for real brings in the rest (no duplicates of the browsed ones)
     let r = s.execute("library.import", &serde_json::json!({"paths": [dir.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
@@ -1715,6 +1716,74 @@ fn the_grids_stand_in_keeps_the_edited_thumbnail_it_shows() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// After an update of the app a photo's thumbnail for the new version is not cached: its kept thumbnail of the same
+/// settings fills the cell while the new one renders.
+#[test]
+fn an_update_shows_the_kept_thumbnail_while_the_new_one_renders() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptupdsrc");
+    let lib = temp_dir("keptupdlib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    let first = s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders").image;
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    let job = s.thumb_job(a, CELL).unwrap();
+    let r = s.quick_thumb_job(&job).expect("the kept thumbnail stands in").run();
+    assert_eq!(r.quick, Some(crate::media::QuickSource::Last));
+    assert!(mean_diff(&r.rendered.expect("a picture").image, &first) < 2.0);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A kept thumbnail of other settings than the photo's current ones never stands in.
+#[test]
+fn an_edit_since_the_kept_thumbnail_is_never_shown_as_the_old_look() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptedsrc");
+    let lib = temp_dir("keptedlib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders");
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    let p = s.catalog.photo(a).unwrap().clone();
+    s.media.rendered.remove(crate::media::latest_thumb_key(&p));
+    let mut bright = (*s.catalog.photo(a).unwrap().develop).clone();
+    bright.light.exposure = 2.0;
+    s.set_develop(a, bright, "Exposure").unwrap();
+    let job = s.thumb_job(a, CELL).unwrap();
+    let quick = s.quick_thumb_job(&job);
+    assert!(quick.map(|q| q.run()).is_none_or(|r| r.quick != Some(crate::media::QuickSource::Last)));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// With no kept thumbnail there is nothing to stand in: the render is the first picture.
+#[test]
+fn nothing_kept_means_no_stand_in() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptnonesrc");
+    let lib = temp_dir("keptnonelib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders");
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    // (everything cached is gone: the kept thumbnail, and the latest-thumbnail alias that would stand in too)
+    s.media.rendered.clear();
+    let job = s.thumb_job(a, CELL).unwrap();
+    assert!(s.quick_thumb_job(&job).is_none());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #1534: the decoder facts a render interprets its settings against (a camera colour model,
 /// the file's local tone map, its semantic mattes) must be stored with the smart preview, so an
 /// edit made while the original is offline renders the same picture as the online source instead
@@ -1741,6 +1810,7 @@ fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
             ..Default::default()
         },
         developed_for: lcc_color::Xy { x: 0.32, y: 0.35 },
+        deferred_tables_gain: None,
     };
     let mut mattes = Mattes::default();
     mattes.push(
@@ -1793,7 +1863,8 @@ fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
         assert_eq!(r["built"], 1, "{r}");
         s.set_develop(id, edit, "reproduction").unwrap();
         let dir = s.media.smart_dir.clone().unwrap();
-        let stored = crate::smart::load(&crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap())).unwrap();
+        let stored =
+            crate::smart::load(&crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap()), crate::media::StandIn::SmartPreview).unwrap();
         let mut online = s.render_job(id, 96, 96, false, true).unwrap();
         // the proxy's own (post-JPEG) pixels, with the facts the original source had: the offline
         // render must reach the same picture through the facts the proxy stored
@@ -3198,6 +3269,7 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
         assert!(!crate::smart::look_checked(&dir), "no marker");
         let cur = crate::camera_preview::LOOK_VERSION;
         let enc = crate::smart::ENCODE_VERSION;
+        let v14 = crate::camera_preview::LOOK_VERSION_V14;
         let linear = crate::linear_dng::VERSION;
         for (text, checked) in [
             (String::new(), false),
@@ -3212,10 +3284,13 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
             (format!("{cur} banana\n"), false),
             // Written before linear DNGs were checked, or damaged there: scanned once more too.
             (format!("{cur} {enc}\n"), false),
-            (format!("{cur} {enc} {}\n", linear - 1), false),
-            (format!("{cur} {enc} banana\n"), false),
-            (format!("{cur} {enc} {linear}\n"), true),
-            (format!(" {} {} {}\n", cur + 1, enc + 1, linear + 1), true),
+            (format!("{cur} {enc} {} {v14}\n", linear - 1), false),
+            (format!("{cur} {enc} banana {v14}\n"), false),
+            // written before the fit of processes V1 to V14 was recorded: scanned once more, for their photos' proxies
+            (format!("{cur} {enc} {linear}\n"), false),
+            (format!("{cur} {enc} {linear} {}\n", v14 + 1), false),
+            (format!("{cur} {enc} {linear} {v14}\n"), true),
+            (format!(" {} {} {} {v14}\n", cur + 1, enc + 1, linear + 1), true),
         ] {
             std::fs::write(dir.join("look-version"), &text).unwrap();
             assert_eq!(crate::smart::look_checked(&dir), checked, "{text:?}");
@@ -4080,7 +4155,7 @@ fn an_unlistable_folder_is_reported_by_the_scan() {
     write_png(&src.join("a.png"), 1);
     write_png(&src.join("locked").join("b.png"), 2);
     let Some(locked) = Unlistable::new(&src.join("locked")) else {
-        eprintln!("skipped: this process can still list a folder it was denied");
+        lcc_testkit::skip!(System, "this process can still list a folder it was denied");
         let _ = std::fs::remove_dir_all(&src);
         return;
     };
@@ -4675,6 +4750,28 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
         assert_eq!(s.catalog.photo(old.id).unwrap(), old, "reload remains one undo step");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The public Panasonic DC-G9 (raw format 5, 12-bit) and DC-S1 (raw format 6, 14-bit) samples (skipped without the
+/// corpus) import as photos: the raw decoder reads them, so the import must not turn them away.
+#[test]
+fn corpus_panasonic_format_5_and_6_raws_import() {
+    let dir = lcc_brand::env_os("CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .join("raw");
+    for name in ["rw2-panasonic-g9.rw2", "rw2-panasonic-s1.rw2"] {
+        let path = dir.join(name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            lcc_testkit::skip!(Corpus, "{} absent", path.display());
+            return;
+        };
+        let probe = crate::files::probe_bytes(name, &bytes);
+        assert!(probe.is_ok(), "{name}: probe: {probe:?}");
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        assert_eq!(ids(&r, "imported"), 1, "{name}: {r}");
+    }
 }
 
 /// `library.import` with a rename template numbers from `renameStart` and reports the number the next file

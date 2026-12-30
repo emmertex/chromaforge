@@ -176,6 +176,9 @@ pub fn prepare_named(bytes: &[u8], file_name: Option<&str>) -> Result<Prepared, 
         return Err("not a raw file: a camera profile is made from a raw photo of the chart".into());
     }
     let raw = lcc_raw::decode(bytes).map_err(|e| e.to_string())?;
+    if lcc_raw::color::is_rendered_rgb(&raw.color) {
+        return Err("this DNG holds rendered colour, not the camera's own, so no camera profile would apply to it: use the camera's raw file".into());
+    }
     let frame = frame_of(&raw)?;
     let camera_model = camera_model_of(&raw, bytes);
     let orientation = raw.orientation;
@@ -231,7 +234,7 @@ pub fn scan_path(path: &str) -> Option<ChartScan> {
     }
     let bytes = std::fs::read(path).ok()?;
     lcc_raw::probe(&bytes)?;
-    let raw = lcc_raw::decode(&bytes).ok()?;
+    let raw = lcc_raw::decode(&bytes).ok().filter(|r| !lcc_raw::color::is_rendered_rgb(&r.color))?;
     let frame = frame_of(&raw).ok()?;
     let located = lcc_camprof::find_chart(&frame)?;
     let prep = Prepared {
@@ -301,8 +304,8 @@ fn measured_light(prep: &Prepared, located: &Located) -> Option<f64> {
     let greys = chart.mid_grey_ids();
     let m = lcc_camprof::reference::measure_rotated(&prep.frame, chart, &located.corners, lcc_camprof::SAMPLE_FRACTION, located.turns % 4);
     let mut sum = [0.0f64; 3];
-    for (id, rgb) in m.ids.iter().zip(&m.camera_rgb) {
-        if greys.contains(&id.as_str()) {
+    for (index, (id, rgb)) in m.ids.iter().zip(&m.camera_rgb).enumerate() {
+        if greys.contains(&id.as_str()) && !m.is_clipped(index) {
             for c in 0..3 {
                 sum[c] += rgb[c];
             }
@@ -335,7 +338,7 @@ pub struct Request {
 }
 
 /// Where the chart of `prep` lies for `req`.
-pub fn locate(prep: &Prepared, req: &Request) -> Result<Located, String> {
+pub fn locate(prep: &Prepared, req: &Request, warnings: &mut Vec<String>) -> Result<Located, String> {
     let frame = prep.frame.as_ref();
     match req.corners {
         Some(c) => {
@@ -347,7 +350,11 @@ pub fn locate(prep: &Prepared, req: &Request) -> Result<Located, String> {
                 Some(key) => lcc_camprof::reference::by_key(key).ok_or_else(|| format!("unknown chart `{key}`"))?,
                 None => prep.located.map(|l| l.chart).unwrap_or_else(lcc_camprof::chart),
             };
-            let corners = if req.refine { lcc_camprof::refine(frame, chart, &corners, 0).map(|l| l.corners).unwrap_or(corners) } else { corners };
+            let refined = req.refine.then(|| lcc_camprof::refine(frame, chart, &corners, 0));
+            if matches!(refined, Some(None)) {
+                warnings.push("the corners could not be aligned to the chart, so they are used as given".into());
+            }
+            let corners = refined.flatten().map_or(corners, |l| l.corners);
             let turns = match req.turns {
                 Some(t) => t % 4,
                 None => lcc_camprof::orient(frame, chart, &corners),
@@ -448,6 +455,16 @@ pub fn bodies_differ(a: &Prepared, b: &Prepared) -> Option<(String, String)> {
     }
 }
 
+/// What [`Outcome::warnings`] says of `n` patches too bright to read; `None` for none.
+pub fn clipped_warning(n: usize) -> Option<String> {
+    const TIP: &str = "For the best profile, photograph the chart about one stop darker.";
+    match n {
+        0 => None,
+        1 => Some(format!("1 chart patch is too bright to read and was left out. {TIP}")),
+        n => Some(format!("{n} chart patches are too bright to read and were left out. {TIP}")),
+    }
+}
+
 /// Fit a profile to the chart in `first` (and, for a dual-illuminant profile, `second`).
 /// `options.illuminant` is ignored: each photo's light comes from its [`Request`].
 pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>, options: &BuildOptions) -> Result<Outcome, String> {
@@ -455,8 +472,8 @@ pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>
     if options.camera_model.trim().is_empty() {
         options.camera_model = first.0.camera_model.clone();
     }
-    let la = locate(first.0, first.1)?;
     let mut warnings = Vec::new();
+    let la = locate(first.0, first.1, &mut warnings)?;
     let (ia, ea) = light_of(first.0, first.1, &la, &mut warnings);
     let named = !options.name.trim().is_empty();
     if !named && second.is_none() {
@@ -464,12 +481,15 @@ pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>
     }
     let Some((prep_b, req_b)) = second else {
         let built = lcc_camprof::build(&first.0.frame, &la, &BuildOptions { illuminant: ia, ..options }).map_err(|e| e.to_string())?;
-        return Ok(Outcome { dcp: built.dcp.clone(), warnings, calibrations: vec![Calibration { built, shot: 0, estimated: ea }] });
+        warnings.extend(clipped_warning(built.patches_clipped));
+        let mut dcp = built.dcp.clone();
+        without_analog_balance(&mut dcp, 0, &first.0.color)?;
+        return Ok(Outcome { dcp, warnings, calibrations: vec![Calibration { built, shot: 0, estimated: ea }] });
     };
     if prep_b.camera_model != first.0.camera_model {
         return Err(format!("the two chart photos are from different cameras ({} and {})", first.0.camera_model, prep_b.camera_model));
     }
-    let lb = locate(prep_b, req_b)?;
+    let lb = locate(prep_b, req_b, &mut warnings)?;
     let (ib, eb) = light_of(prep_b, req_b, &lb, &mut warnings);
     if !named {
         options.name = default_name(first.0, &[&ia, &ib], options.natural);
@@ -480,15 +500,32 @@ pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>
         &options,
     )
     .map_err(|e| e.to_string())?;
-    // (build_dual puts the lower colour temperature first)
-    let first_is_low = lcc_camprof::illuminant_cct(&ia).unwrap_or(0.0) <= lcc_camprof::illuminant_cct(&ib).unwrap_or(0.0);
+    let source = dual.source;
     let [low, high] = dual.calibrations;
-    let calibrations = if first_is_low {
-        vec![Calibration { built: low, shot: 0, estimated: ea }, Calibration { built: high, shot: 1, estimated: eb }]
-    } else {
-        vec![Calibration { built: low, shot: 1, estimated: eb }, Calibration { built: high, shot: 0, estimated: ea }]
-    };
-    Ok(Outcome { dcp: dual.dcp, warnings, calibrations })
+    warnings.extend(clipped_warning(low.patches_clipped + high.patches_clipped));
+    let lights = [ea, eb];
+    let calibrations = [low, high]
+        .into_iter()
+        .zip(source)
+        .map(|(built, shot)| Calibration { built, shot, estimated: lights.get(shot).copied().flatten() })
+        .collect::<Vec<_>>();
+    let mut dcp = dual.dcp;
+    for (slot, calibration) in calibrations.iter().enumerate() {
+        let color = if calibration.shot == 0 { &first.0.color } else { &prep_b.color };
+        without_analog_balance(&mut dcp, slot, color)?;
+    }
+    Ok(Outcome { dcp, warnings, calibrations })
+}
+
+/// Take the file's `AnalogBalance` out of fitted matrix `slot` ([`lcc_raw::color::without_analog_balance`]).
+fn without_analog_balance(dcp: &mut lcc_raw::dcp::Dcp, slot: usize, color: &lcc_raw::ColorData) -> Result<(), String> {
+    if let Some(Some(matrix)) = dcp.color.color_matrix.get_mut(slot) {
+        *matrix = lcc_raw::color::without_analog_balance(*matrix, color.analog_balance);
+    }
+    if !lcc_raw::dcp::matrices_in_range(&dcp.color) {
+        return Err("the fitted colour matrices are out of range".into());
+    }
+    Ok(())
 }
 
 /// The fit report as JSON (`ΔE` is CIEDE2000; corners normalised to each photo's frame). The
@@ -513,6 +550,7 @@ pub fn report_json(preps: &[&Prepared], out: &Outcome) -> Value {
                 "matrixMeanDeltaE": r3(b.matrix_mean_delta_e),
                 "patchesRead": b.patches_read,
                 "patchesUsed": b.patches_used,
+                "patchesLeftOut": b.patches_clipped,
                 "neutralIds": b.neutral_ids,
                 "corners": corners,
                 "turns": b.located.turns,
@@ -525,6 +563,7 @@ pub fn report_json(preps: &[&Prepared], out: &Outcome) -> Value {
                     "matrixDeltaE": r3(p.matrix_delta_e),
                     "referenceLab": p.reference_lab.map(r3),
                     "renderedLab": p.rendered_lab.map(r3),
+                    "leftOut": p.left_out,
                 })).collect::<Vec<_>>(),
             })
         })
@@ -580,7 +619,7 @@ impl OnExists {
 
 /// The id of the imported profile named `name` for `model`, if there is one.
 pub fn existing(name: &str, model: &str) -> Option<String> {
-    lcc_raw::dcp::library().into_iter().find(|(_, d)| d.name.trim() == name.trim() && d.model == model).map(|(id, _)| id)
+    lcc_raw::dcp::library().into_iter().find(|(_, d)| d.name.trim() == name.trim() && lcc_raw::dcp::same_camera(&d.model, model)).map(|(id, _)| id)
 }
 
 /// How many photos develop with camera profile `id`.
@@ -594,11 +633,42 @@ pub fn free_name(name: &str, model: &str) -> String {
     (2..10_000).map(|n| format!("{base} {n}")).find(|n| existing(n, model).is_none()).unwrap_or_else(|| base.to_string())
 }
 
+/// Whether a profile for `model` is one the renderer would use for `photo` (it matches the camera the photo's Exif
+/// names, and renders with the default profile otherwise).
+fn serves(model: &str, photo: &lcc_catalog::Photo) -> bool {
+    let cameras = [photo.meta.camera.trim(), photo.meta.camera_model.trim()];
+    // a photo whose camera the catalog hasn't read can't be told apart
+    cameras.iter().all(|c| c.is_empty()) || cameras.iter().any(|camera| lcc_raw::dcp::covers_model(model, camera))
+}
+
+/// What is said of chart photos a profile for `model` was not applied to.
+pub fn not_applied_warning(model: &str, n: usize) -> Option<String> {
+    let photos = match n {
+        0 => return None,
+        1 => "1 chart photo".to_string(),
+        n => format!("{n} chart photos"),
+    };
+    Some(format!("the profile is for “{model}”, which is not the camera of {photos}, so it was not applied there"))
+}
+
+/// Add what [`install`] answered to the build's `report`, with a warning for photos it left out.
+pub fn merge_installed(report: &mut Value, installed: &Value) {
+    let left_out = installed["notApplied"].as_array().map_or(0, Vec::len);
+    let warning = installed["cameraModel"].as_str().and_then(|model| not_applied_warning(model, left_out));
+    if let (Some(o), Some(i)) = (report.as_object_mut(), installed.as_object()) {
+        o.extend(i.clone());
+        if let (Some(w), Some(list)) = (warning, o.entry("warnings").or_insert_with(|| json!([])).as_array_mut()) {
+            list.push(json!(w));
+        }
+    }
+}
+
 /// File `dcp` among the user's imported camera profiles, in `library` (the camera-profiles folder's
 /// `dcp/`), so it is chosen per photo right away (`develop.cameraProfile`); the photos in `apply_to`
-/// develop with it, and `bodies` (body keys, `model|body`) start with it. A profile of the same name
-/// for the camera is handled as `on_exists` says. → `{id, name, cameraModel, file, applied, bodies,
-/// replaced}`, or, with [`OnExists::Ask`] and a profile there, `{exists: {id, name, usedBy},
+/// develop with it, and `bodies` (body keys, `model|body`) start with it. A photo of another camera than the
+/// profile names is left as it is (`notApplied`), and no body starts with a profile that serves none of them. A profile
+/// of the same name for the camera is handled as `on_exists` says. → `{id, name, cameraModel, file, applied,
+/// notApplied, bodies, replaced}`, or, with [`OnExists::Ask`] and a profile there, `{exists: {id, name, usedBy},
 /// keepBothName}` (nothing saved).
 pub fn install(
     s: &mut crate::Session,
@@ -666,9 +736,14 @@ pub fn install(
     register(&id, dcp.clone());
     let mut ops = Vec::new();
     let mut applied = Vec::new();
+    let mut not_applied = Vec::new();
     for &photo in apply_to {
         let Some(ph) = s.catalog.photo(photo) else { continue };
-        if applied.contains(&photo.0) {
+        if applied.contains(&photo.0) || not_applied.contains(&photo.0) {
+            continue;
+        }
+        if !serves(&dcp.model, ph) {
+            not_applied.push(photo.0);
             continue;
         }
         // a replaced profile's photos are decoded again below; the others switch to it
@@ -691,7 +766,8 @@ pub fn install(
         }
     }
     let mut set_bodies = Vec::new();
-    for b in bodies {
+    let serves_none = applied.is_empty() && !not_applied.is_empty();
+    for b in bodies.iter().filter(|_| !serves_none) {
         let b = b.trim();
         if !b.is_empty() && b.len() <= 200 {
             s.body_profiles.insert(b.to_string(), id.clone());
@@ -702,7 +778,7 @@ pub fn install(
         s.save_prefs()?;
     }
     Ok(
-        json!({"id": id, "name": dcp.name, "cameraModel": dcp.model, "file": file.to_string_lossy(), "bodies": set_bodies, "applied": applied, "replaced": replaced}),
+        json!({"id": id, "name": dcp.name, "cameraModel": dcp.model, "file": file.to_string_lossy(), "bodies": set_bodies, "applied": applied, "notApplied": not_applied, "replaced": replaced}),
     )
 }
 
@@ -813,6 +889,9 @@ pub fn demo_chart_dng(width: usize, height: usize, corners: &ChartCorners, light
     demo_chart_dng_of_body(width, height, corners, light, true_matrix, None)
 }
 
+/// The luminance a white of 100 % has in the demo charts, as a fraction of the white level.
+const DEMO_EXPOSURE: f64 = 0.5;
+
 /// [`demo_chart_dng`] from the camera body with serial number `serial` (DNG `CameraSerialNumber`).
 pub fn demo_chart_dng_of_body(
     width: usize,
@@ -822,17 +901,31 @@ pub fn demo_chart_dng_of_body(
     true_matrix: bool,
     serial: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    demo_chart_dng_exposed(width, height, corners, light, true_matrix, serial, DEMO_EXPOSURE)
+}
+
+/// [`demo_chart_dng_of_body`] at `exposure` (0.5 as usual). As on some real cameras the sensor's maximum is above the white
+/// level the file states, by 8 %, so a blown patch reads 1.08.
+pub fn demo_chart_dng_exposed(
+    width: usize,
+    height: usize,
+    corners: &ChartCorners,
+    light: &str,
+    true_matrix: bool,
+    serial: Option<&str>,
+    exposure: f64,
+) -> Result<Vec<u8>, String> {
     use lcc_raw::{BlackLevel, Cfa, ColorData, DngWriteOptions, Mat3, Metadata, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect};
     if width < 8 || height < 8 || width > 8000 || height > 8000 {
         return Err("the demo chart photo must be 8 to 8000 pixels each way".into());
     }
     let tag = lcc_camprof::illuminants::ExifLightSource::from_name(light).ok_or_else(|| format!("unknown light `{light}`"))?;
     let lit = lcc_camprof::illuminants::white_point_by_name("1931_2", light).map_err(|e| e.to_string())?;
-    let rgb = lcc_camprof::synthetic::chart_frame(width, height, corners, 0, lit, 0.5);
+    let rgb = lcc_camprof::synthetic::chart_frame(width, height, corners, 0, lit, exposure);
     let (w, h) = (2 * width, 2 * height);
     let (black, white) = (256.0f32, 16000.0f32);
     let mut data = vec![0u16; w * h];
-    let s = |v: f32| (black + v.clamp(0.0, 1.0) * (white - black)).round() as u16;
+    let s = |v: f32| (black + v.clamp(0.0, 1.08) * (white - black)).round() as u16;
     for (i, [r, g, b]) in rgb.iter().enumerate() {
         let (x, y) = (i % width, i / width);
         for (dx, dy, v) in [(0, 0, *r), (1, 0, *g), (0, 1, *g), (1, 1, *b)] {

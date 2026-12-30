@@ -516,22 +516,24 @@ pub fn encode_avif_gain_map(
     #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
     {
         // rav1e asserts internally: a panic there is an export error, not a crash
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let file = crate::encode::encode_avif(base, quality, speed, meta)?;
-            let parsed = read_base(&file)?;
-            let av1 = encode_gain_av1(gain, quality, speed)?;
-            let (head, data) = assemble(&parsed, gain, m, &av1)?;
-            let payload = data.iter().map(Vec::len).fold(0usize, |a, n| a.saturating_add(n));
-            let mut out = Vec::with_capacity(head.len().saturating_add(payload.saturating_add(8)));
-            out.extend_from_slice(&head);
-            out.extend_from_slice(&u32::try_from(payload.saturating_add(8)).map_err(|_| bad("the file would be over 4 GiB"))?.to_be_bytes());
-            out.extend_from_slice(b"mdat");
-            for d in &data {
-                out.extend_from_slice(d);
-            }
-            Ok(out)
-        }))
-        .unwrap_or_else(|_| Err(bad("the AV1 encoder panicked")))
+        crate::guarded(
+            crate::Caught::Encoder("gain map AVIF: the AV1 encoder"),
+            std::panic::AssertUnwindSafe(|| {
+                let file = crate::encode::encode_avif(base, quality, speed, meta)?;
+                let parsed = read_base(&file)?;
+                let av1 = encode_gain_av1(gain, quality, speed)?;
+                let (head, data) = assemble(&parsed, gain, m, &av1)?;
+                let payload = data.iter().map(Vec::len).fold(0usize, |a, n| a.saturating_add(n));
+                let mut out = Vec::with_capacity(head.len().saturating_add(payload.saturating_add(8)));
+                out.extend_from_slice(&head);
+                out.extend_from_slice(&u32::try_from(payload.saturating_add(8)).map_err(|_| bad("the file would be over 4 GiB"))?.to_be_bytes());
+                out.extend_from_slice(b"mdat");
+                for d in &data {
+                    out.extend_from_slice(d);
+                }
+                Ok(out)
+            }),
+        )
     }
     #[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
     {

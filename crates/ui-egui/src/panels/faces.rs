@@ -875,8 +875,9 @@ pub fn name_editor(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         outcome = Editor::Cancel;
     }
-    if !opening && ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !shown.response.rect.contains(p))
-    {
+    let pressed_outside =
+        ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !shown.response.rect.contains(p));
+    if !opening && (pressed_outside || crate::popup_guard::ended_edit(ctx)) {
         outcome = Editor::Cancel;
     }
     outcome

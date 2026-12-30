@@ -997,6 +997,8 @@ pub fn render(
 
     // 5. per-pixel stage
     let mut fp = finish_params(plan, info, prep.air, req.space, deep);
+    fp.lift = plan.tone_lift.clone();
+    fp.edge_pull = plan.edge_pull.clone();
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
     // (a deep render is in the output space, as on the CPU: `finish::finish_deep`)
@@ -1064,6 +1066,8 @@ pub fn render(
         cx.gpu.buffer(per_pixel * rows.min(h) * w)
     });
     let band_at = (crate::params::index("MASK_N"), crate::params::index("MASK_I0"));
+    // the colours between the finish kernel's three parts (WARP only, #2550)
+    let mid = gpu.split_finish().then(|| [cx.gpu.buffer(3 * n), cx.gpu.buffer(3 * n)]);
     for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
         p[y0_at] = y0 as u32;
         if let (Some((planes, chroma)), Some(band), (Some(mn_at), Some(mi_at))) = (split, &band, band_at) {
@@ -1086,22 +1090,35 @@ pub fn render(
             Some(MaskAlpha::Split { .. }) => band.as_ref(),
             None => None,
         };
-        cx.run(
-            "main",
-            &p,
-            &[
-                Some(&lin),
-                Some(&prep.log_l),
-                Some(&prep.base),
-                prep.clarity.as_deref(),
-                tex_buf.as_deref(),
-                prep.dark.as_deref(),
-                mask_buf,
-                Some(&aux),
-                Some(&out),
-            ],
-            groups2(w, rows.min(h - y0), [16, 16]),
-        );
+        let mut bufs: [Option<&Buf>; 9] = [
+            Some(&lin),
+            Some(&prep.log_l),
+            Some(&prep.base),
+            prep.clarity.as_deref(),
+            tex_buf.as_deref(),
+            prep.dark.as_deref(),
+            mask_buf,
+            Some(&aux),
+            Some(&out),
+        ];
+        let groups = groups2(w, rows.min(h - y0), [16, 16]);
+        match &mid {
+            // WARP's three parts (#2550): each writes its colour to the out slot's buffer, the next reads it at the image's
+            Some([mid, mid2]) => {
+                let [.., to] = &mut bufs;
+                *to = Some(mid);
+                cx.run("finish_a", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid);
+                *to = Some(mid2);
+                cx.run("finish_a2", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid2);
+                *to = Some(&out);
+                cx.run("finish_b", &p, &bufs, groups);
+            }
+            None => cx.run("main", &p, &bufs, groups),
+        }
     }
     // (the plan's warnings: worked out once, for whichever way the render returns)
     let warnings = lcc_pipeline::plan_warnings(plan);
@@ -1478,7 +1495,9 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let s = &*plan.settings;
-    if lcc_pipeline::lin_needs_cpu(s, info) {
+    // (process V17: a camera profile's tables after the white balance; `None` inside when they don't fit the kernel)
+    let tables = local::deferred_tables(info, s).map(|(t, gain)| profile_table_words(&t, gain));
+    if lcc_pipeline::lin_needs_cpu(s, info) || matches!(tables, Some(None)) {
         // content-aware Fill spots / the camera's local tone map: the whole stage on the CPU
         let mut img = match host.sampled.take() {
             Some(i) => i,
@@ -1490,9 +1509,25 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         let m = local::wb_matrix_for(info, s);
         let mut p = vec![m.is_some() as u32];
         p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
-        p.push(local::wb_floors(s.process.process()) as u32);
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        // `wb_floor`: the clip at 0, after the matrix (P[11]) or after the tables (P[42])
+        let floor = local::prophoto_floor(info, s);
+        let floor_words = || {
+            // (the floor's kind, `wb_floor` in map.wgsl: 2 per ProPhoto channel, 1 per Rec.2020 channel, 0 none)
+            let kind = if floor.is_some() { 2 } else { u32::from(local::wb_floors(s.process.process())) };
+            let mut f = vec![kind];
+            f.extend(floor.unwrap_or_default().iter().flatten().flatten().map(|v| v.to_bits()));
+            f
+        };
+        if let Some(Some((words, entries))) = &tables {
+            p.extend_from_slice(words);
+            p.extend(floor_words());
+            let entries = cx.gpu.upload(entries);
+            map(cx, "wb_tables_k", n, &p, [Some(sampled), Some(&entries), None], &out);
+        } else {
+            p.extend(floor_words());
+            map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        }
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
         let out = defringe(cx, out, plan);
         let out = spots(cx, out, plan);
@@ -1536,6 +1571,33 @@ fn post_nr(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, host: &mut Host) -> Buf {
     let buf = cx.gpu.upload(rgb_words(&host_img));
     host.lin = Some(Arc::new(host_img));
     buf
+}
+
+/// The parameters of `wb_tables_k` after the white-balance matrix (P[11..42]: the matrices into and out of ProPhoto,
+/// the baseline gain, both tables' headers) and the tables' entries; `None` when a table's shape doesn't match its
+/// entries (the CPU applies the tables then).
+fn profile_table_words(t: &lcc_raw::profile::ProfileTables, gain: f32) -> Option<(Vec<u32>, Vec<f32>)> {
+    let (hue_sat, look, to, from) = t.parts();
+    let mut words: Vec<u32> = to.iter().chain(from).flatten().map(|v| v.to_bits()).collect();
+    words.push(gain.to_bits());
+    let mut entries: Vec<f32> = Vec::new();
+    for table in [hue_sat, look] {
+        let Some(table) = table else {
+            words.extend([0; 6]);
+            continue;
+        };
+        let (h, s, v) = (table.hue_divisions, table.sat_divisions, table.val_divisions);
+        let count = h.checked_mul(s)?.checked_mul(v)?;
+        if h == 0 || s == 0 || v == 0 || table.data.len() != count {
+            return None;
+        }
+        let first = u32::try_from(entries.len() / 3).ok()?;
+        let dims = [h, s, v].map(u32::try_from);
+        let [Ok(h), Ok(s), Ok(v)] = dims else { return None };
+        words.extend([1, h, s, v, u32::from(table.srgb_value), first]);
+        entries.extend(table.data.iter().flatten());
+    }
+    Some((words, entries))
 }
 
 /// Smooth Skin (`lcc_pipeline::skin`) on the device, in place on `img`, from the CPU's plan

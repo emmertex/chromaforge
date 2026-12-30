@@ -282,6 +282,14 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
         (made, exif_written) = lcc_raw::dngupdate::update_with_exif(&file, &preview_jpeg(&upright, turn, &item.jpeg)?, xmp.as_bytes(), &exif)
             .map_err(|e| e.to_string())?;
     }
+    // the merge readers look at a bounded packet: past it a merged DNG would silently stop being one
+    let merge = lcc_raw::linear_source::linear_source(&file);
+    if merge.is_some() && lcc_raw::linear_source::linear_source(&made.bytes) != merge {
+        return Err(format!(
+            "it is a merge, and with this much metadata its merge record could no longer be read (the limit for the embedded XMP is {} MiB): shorten the caption or keywords, or remove some masks",
+            lcc_raw::merge_provenance::MAX_PACKET_BYTES >> 20
+        ));
+    }
     // The original is replaced only by a file that reads back as written (a raw may have no other copy), and only
     // while it is still the file that was read, checked right before the rename: its length and time first, then
     // every byte. A same-size edit within a volume's timestamp granularity, or by a tool that keeps the time

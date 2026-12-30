@@ -113,6 +113,46 @@ fn update_to_current_process_is_one_undo_step_and_only_when_needed() {
     assert_eq!(s.execute("develop.updateProcess", &json!({})).unwrap()["changed"], 1);
 }
 
+/// Photos saved as process 9 (main's released V9, and the daily builds whose Lightroom tone is now V17) move to 10
+/// together: one Update to Current Process over the whole selection, keeping every slider.
+#[test]
+fn update_to_current_process_moves_a_selection_from_9_to_10() {
+    assert_eq!(ProcessVersion::LATEST, lcc_develop::Process::V18.version());
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(3).collect();
+    let nine = lcc_develop::Process::V9.version();
+    for (k, id) in ids.iter().enumerate() {
+        put(&mut s, *id, nine, 0.1 * k as f64);
+    }
+    select(&mut s, &ids);
+    assert!(update_info(&s).enabled);
+    let r = s.execute("develop.updateProcess", &json!({})).unwrap();
+    assert_eq!(r, json!({"changed": 3, "process": 18}));
+    for (k, id) in ids.iter().enumerate() {
+        let d = s.develop_of(*id).unwrap();
+        assert_eq!((d.process, d.light.exposure), (ProcessVersion(18), 0.1 * k as f64));
+    }
+}
+
+/// A photo on V17 stays there until Update to Current Process moves it to V18; new photos and Reset start at V18.
+#[test]
+fn a_v17_photo_moves_to_v18_only_when_updated() {
+    let (v17, v18) = (lcc_develop::Process::V17.version(), lcc_develop::Process::V18.version());
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    assert_eq!((process(&s, id), DevelopSettings::default().process), (v18, v18), "new photos start at V18");
+    put(&mut s, id, v17, 0.5);
+    select(&mut s, &[id]);
+    assert_eq!(process(&s, id), v17);
+    assert!(update_info(&s).enabled);
+    let r = s.execute("develop.updateProcess", &json!({})).unwrap();
+    assert_eq!(r, json!({"changed": 1, "process": 18}));
+    assert_eq!((process(&s, id), s.develop_of(id).unwrap().light.exposure), (v18, 0.5));
+    put(&mut s, id, v17, 0.5);
+    s.execute("develop.reset", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(process(&s, id), v18);
+}
+
 #[test]
 fn virtual_copies_inherit_the_process() {
     let mut s = Session::with_demo();

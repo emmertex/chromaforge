@@ -106,6 +106,25 @@ fn a_grid_click_below_the_last_row_clears_the_selection_and_the_active_photo() {
     assert_eq!(state(&h), (vec![], None));
 }
 
+/// While a text field is being typed in, that click only ends the edit.
+#[test]
+fn a_grid_click_on_empty_space_while_typing_keeps_the_selection() {
+    let mut h = library();
+    let ids = three(&mut h);
+    select(&mut h, &ids, ids[1]);
+    let spot = below_last_row(&mut h);
+    let r = h.request("ui.clickWidget", json!({"id": "field:search"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.view.ctx.text_edit_focused(), "the search field has the keys");
+    let before = state(&h);
+    click(&mut h, spot, json!({}));
+    assert!(!h.view.ctx.text_edit_focused(), "the click ends the edit");
+    assert_eq!(state(&h), before, "and keeps the selection");
+    click(&mut h, spot, json!({}));
+    assert_eq!(state(&h), (vec![], None), "the next click clears it");
+}
+
 #[test]
 fn a_grid_click_right_of_the_last_photo_clears_the_selection_and_the_active_photo() {
     let mut h = library();
@@ -177,6 +196,23 @@ fn a_click_on_a_date_header_keeps_its_behaviour() {
     assert_eq!(selected, [ids[0]], "a click on the date header ({}) selects its group", header.0);
 }
 
+/// While a text field is being typed in, that click only ends the edit.
+#[test]
+fn a_click_on_a_date_header_while_typing_keeps_the_selection() {
+    let mut h = library();
+    let ids = three(&mut h);
+    select(&mut h, &ids, ids[1]);
+    let header = h.app.widgets.iter().find(|(w, _)| w.starts_with("group:")).map(|(_, r)| r.center()).expect("a date header on screen");
+    let r = h.request("ui.clickWidget", json!({"id": "field:search"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.view.ctx.text_edit_focused(), "the search field has the keys");
+    let before = state(&h);
+    click(&mut h, header, json!({}));
+    assert!(!h.view.ctx.text_edit_focused(), "the click ends the edit");
+    assert_eq!(state(&h), before, "and keeps the selection");
+}
+
 #[test]
 fn deselect_all_still_clears_the_selection_and_the_active_photo() {
     let mut h = library();
@@ -217,6 +253,27 @@ fn click_after_the_last_cell_clears(compact: bool) {
         assert!(last + 20.0 < strip.right(), "{module}: room after the last photo ({last} in {strip:?})");
         click(&mut h, pos2(last + 20.0, y), json!({}));
         assert_eq!(state(&h), (vec![], None), "{module}: a click after the last photo clears");
+    }
+}
+
+/// While a text field is being typed in, that click only ends the edit.
+#[test]
+fn a_filmstrip_click_after_the_last_cell_while_typing_keeps_the_selection() {
+    for compact in [true, false] {
+        let mut h = film(compact, "module.library");
+        let ids = three(&mut h);
+        select(&mut h, &ids, ids[1]);
+        let cells = film_cells(&h);
+        let last = cells.iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+        let y = cells.first().expect("cells").center().y;
+        let r = h.request("ui.clickWidget", json!({"id": "field:search"}), T);
+        assert_eq!(r["ok"], true, "compact {compact}: {r}");
+        h.settle(SETTLE);
+        assert!(h.view.ctx.text_edit_focused(), "compact {compact}: the search field has the keys");
+        let before = state(&h);
+        click(&mut h, pos2(last + 20.0, y), json!({}));
+        assert!(!h.view.ctx.text_edit_focused(), "compact {compact}: the click ends the edit");
+        assert_eq!(state(&h), before, "compact {compact}: and keeps the selection");
     }
 }
 

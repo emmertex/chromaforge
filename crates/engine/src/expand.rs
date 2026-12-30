@@ -349,7 +349,7 @@ impl crate::Session {
         if !p.develop.crop.extend {
             return Err(NOTHING_TO_FILL.into());
         }
-        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, p.embedded_lens.as_deref(), p.width as usize, p.height as usize).is_none() {
+        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, crate::media::render_lens(&p), p.width as usize, p.height as usize).is_none() {
             return Err(NOTHING_TO_FILL.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -358,7 +358,7 @@ impl crate::Session {
             (EdgeFillKind::Generative, g) => {
                 let (pid, prompt) = g.unwrap_or_default();
                 let pid = if pid.is_empty() { lcc_genfill::cloud::DEFAULT.info().id } else { pid };
-                let provider = lcc_genfill::cloud::Provider::from_id(pid).ok_or_else(|| format!("unknown provider `{pid}`"))?;
+                let provider = lcc_genfill::cloud::Provider::parse(pid)?;
                 if !provider.is_local() && !self.genfill.consented(provider.info().id) {
                     return Err(format!("accept {}'s terms first (Settings ▸ Generative Fill)", provider.info().name));
                 }

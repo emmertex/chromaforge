@@ -105,6 +105,10 @@ fn dialogs_open_on_their_name_and_tab_escape_and_return_work_from_there() {
     assert!(h.app.ui.dialog.is_none(), "Enter confirmed the dialog");
     assert!(h.app.session.catalog.albums().any(|a| a.name == "Holiday"), "the typed name made the album");
 
+    // the new collection is shown, and empty: back to the photos, one selected, for the option to be there
+    h.app.run("library.source", json!({"kind": "all"})).unwrap();
+    let first = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [first]})).unwrap();
     open(&mut h, new_album("Trip", true));
     let r = h.request("ui.clickWidget", json!({"id": "check:albumIncludeSelected"}), T);
     assert_eq!(r["ok"], true, "{r}");

@@ -23,9 +23,14 @@ struct Flaky {
     background: bool,
     /// While set, writing `presets.json` waits (a share that answers slowly).
     hold: Arc<AtomicBool>,
+    /// The failures are those of a full drive (told by the I/O error's kind), not another error.
+    full: bool,
 }
 
 impl Flaky {
+    fn failure(&self) -> std::io::Error {
+        std::io::Error::new(if self.full { std::io::ErrorKind::StorageFull } else { std::io::ErrorKind::Other }, "disk full")
+    }
     fn failing(&self) -> bool {
         self.fail.load(Ordering::SeqCst)
     }
@@ -49,13 +54,13 @@ impl Store for Flaky {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if self.failing() && !self.appends_only {
-            return Err(std::io::Error::other("disk full"));
+            return Err(self.failure());
         }
         self.files.write_atomic(name, data)
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         if self.failing() && !self.snapshots_only {
-            return Err(std::io::Error::other("disk full"));
+            return Err(self.failure());
         }
         self.files.append(name, data)
     }
@@ -296,7 +301,10 @@ impl Store for ThreadedLog {
     fn log_progress(&self, name: &str) -> Option<lcc_catalog::store::LogProgress> {
         (name == lcc_catalog::journal::LOG).then(|| {
             let p = self.progress.lock().unwrap();
-            lcc_catalog::store::LogProgress { durable_len: p.0, failed: p.1.clone() }
+            lcc_catalog::store::LogProgress {
+                durable_len: p.0,
+                failed: p.1.clone().map(|why| lcc_catalog::store::LogFailure::new(std::io::ErrorKind::Other, why)),
+            }
         })
     }
 }
@@ -680,6 +688,21 @@ fn closing_the_library_makes_the_saver_forget_what_it_cached() {
     assert_eq!(cached(&s), 0, "the closed library's file is not trusted by the next one");
 }
 
+/// So does closing one whose catalog an internal error left half changed: its presets are sound, and are on disk.
+#[test]
+fn closing_a_torn_library_saves_its_presets_and_makes_the_saver_forget_them() {
+    let (mut s, files) = background_session();
+    s.execute("preset.create", &json!({"name": "A"})).unwrap();
+    lcc_catalog::fault::arm(lcc_catalog::fault::Fault::PanicInApply);
+    let op = lcc_catalog::Op::SetRating { id: lcc_catalog::PhotoId(1), rating: 1 };
+    let torn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.catalog.apply(op)));
+    lcc_catalog::fault::disarm();
+    assert!(torn.is_err() && s.is_torn());
+    s.close_library().unwrap();
+    assert!(stored_presets(&files).contains("\"A\""));
+    assert_eq!(s.presets_saver.as_ref().expect("the saver started").cached_hashes(), 0);
+}
+
 /// A library whose own presets.json (`presets`, or none) is read by a session that had another library open.
 fn switch_to(s: &mut Session, name: &str, presets: Option<serde_json::Value>) -> MemStore {
     s.close_library().unwrap();
@@ -732,4 +755,24 @@ fn a_library_switch_shows_only_the_new_librarys_own_presets() {
     let written = String::from_utf8_lossy(&b.get("presets.json").unwrap_or_default()).into_owned();
     assert!(written.contains("From B"), "{written}");
     assert!(!written.contains("From A") && !written.contains("A's same") && !written.contains("a-only"), "{written}");
+}
+
+/// A full drive is told by the kind of the I/O error, through the log writer's and the journal's errors to the command: it is
+/// `DiskFull` where another write failure is `NotSaved`, and both are the same kind of reply (`notSaved`).
+#[test]
+fn a_full_drive_is_told_by_its_kind_and_another_failure_is_not() {
+    for (full, wanted_full) in [(true, true), (false, false)] {
+        let store = Flaky { full, ..Default::default() };
+        let mut s = open(&store, true);
+        store.set_failing(true);
+        let e = s.execute("photo.rate", &json!({"rating": 4})).unwrap_err();
+        assert_eq!(matches!(e, EngineError::DiskFull(_)), wanted_full, "{e:?}");
+        assert_eq!(matches!(e, EngineError::NotSaved(_)), !wanted_full, "{e:?}");
+        assert_eq!(e.kind(), crate::ErrorKind::NotSaved);
+        // the text of an error says nothing: a message that merely mentions a full disk is not one
+        assert!(e.to_string().contains("disk full"));
+        // once there is room the queued change is written
+        store.set_failing(false);
+        s.persist().unwrap();
+    }
 }

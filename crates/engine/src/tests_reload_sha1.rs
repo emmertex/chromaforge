@@ -468,3 +468,33 @@ fn read_originals_fills_the_camera_serial_and_lens_range() {
     assert_eq!((m(1).camera_serial.as_str(), m(1).lens_range), ("1234567", Some((14.0, 30.0))));
     assert_eq!((m(2).camera_serial.as_str(), m(2).lens_range), ("KEEP", Some((24.0, 70.0))), "nothing set is overwritten");
 }
+
+/// A photo whose camera the catalog knew (an import of a drive that wasn't connected) is still one whose original was
+/// never read: finding it reads it.
+#[test]
+fn find_missing_reads_a_never_read_photo_whose_camera_the_catalog_knew() {
+    let mut known = never_read(1, "/gone/a.jpg");
+    (known.meta.camera, known.meta.iso) = ("NIKON Z 9".into(), Some(100));
+    let mut s = session(vec![known]);
+    let found = json!({"found": [{"id": 1, "from": "/gone/a.jpg", "to": "/found/a.jpg", "by": "name"}], "missing": 0, "ambiguous": []});
+    s.execute("library.findMissing", &found).unwrap();
+    assert_eq!(sha1(&s, 1), Some(sha1_for("/found/a.jpg")));
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().width, 30);
+}
+
+/// Reading a never-read master gives its virtual copy the body the file names, so the two are one body.
+#[test]
+fn reload_gives_a_never_read_virtual_copy_its_masters_body_serial() {
+    let master = never_read(1, "/x/a.jpg");
+    let mut own = copy_of(3, &master);
+    own.meta.camera_serial = "KEEP".into();
+    let mut s = session(vec![master.clone(), copy_of(2, &master), own]);
+    s.media.file_probe = Some(Arc::new(|path: &str| {
+        let mut i = info_for(path);
+        i.meta.camera_serial = "1234567".into();
+        Ok(i)
+    }));
+    reload(&mut s, &[1]);
+    let serial = |id| s.catalog.photo(PhotoId(id)).unwrap().meta.camera_serial.clone();
+    assert_eq!((serial(1), serial(2), serial(3)), ("1234567".into(), "1234567".into(), "KEEP".into()));
+}

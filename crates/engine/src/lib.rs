@@ -27,6 +27,7 @@ mod background_merge;
 pub mod backup_task;
 pub mod base64;
 pub mod base_curves;
+pub mod before_group;
 pub(crate) mod bg_refresh;
 pub mod bounded_read;
 pub(crate) mod camera_preview;
@@ -59,6 +60,7 @@ pub mod doc_path;
 pub mod duplicates;
 pub mod dust_map;
 pub mod email;
+pub mod embedded_sync;
 pub mod enhance;
 mod errors;
 pub mod expand;
@@ -101,6 +103,11 @@ pub mod history_groups;
 pub mod identity;
 pub mod import;
 mod import_move;
+pub mod import_question;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import_run;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import_turn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
 mod io_sched;
@@ -109,19 +116,25 @@ pub mod legacy;
 pub mod lens_download;
 pub mod lens_profiles;
 pub mod library;
+mod lightroom_albums;
 mod lightroom_archive;
 pub mod lightroom_catalog;
 pub mod lightroom_folder;
+pub mod lightroom_import;
 pub mod lightroom_job;
+mod lightroom_map;
 mod lightroom_print;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
+#[cfg(not(target_arch = "wasm32"))]
+mod lightroom_stream;
 pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
+pub mod mask_coverage;
 pub mod media;
 pub mod memory;
 pub mod merge;
@@ -173,6 +186,7 @@ pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
 mod sidecar_owner;
+pub use sidecar_owner::path_key;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
 mod skip_record;
@@ -184,6 +198,7 @@ mod source_colour;
 mod source_colour_scan;
 pub mod source_report;
 pub mod source_rules;
+pub mod sparse_read;
 pub mod spill;
 pub mod subject_store;
 pub mod sync;
@@ -191,6 +206,7 @@ mod sync_same;
 pub mod template_folders;
 pub mod text;
 pub mod timelapse;
+pub mod torn;
 pub mod ui_languages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
@@ -209,6 +225,8 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use cmd::catalog::caches_left_out as catalog_backup_left_out;
+#[cfg(not(target_arch = "wasm32"))]
+pub use cmd::catalog::linked_left_out as catalog_backup_linked_left_out;
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind, add_error_fields};
@@ -217,6 +235,8 @@ use lcc_catalog::{Catalog, Filter, Op, PhotoId, Sort};
 use lcc_develop::DevelopSettings;
 /// A measurement's status line (`_status`, ABI v1.1, #1398), for the Plug-in Filters panel.
 pub use lcc_filters::analysis_status as plugin_analysis_status;
+/// A filter parameter's key as a label, for a parameter that declares none.
+pub use lcc_filters::humanise as plugin_param_label;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
 pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, UnionMember, filter_chips};
@@ -271,9 +291,21 @@ pub enum EngineError {
     /// The job needs more than this computer can give it; `refusal` has the figures.
     #[error("{msg}")]
     ResourceLimit { refusal: refusal::Refusal, msg: String },
-    /// The job is large enough to ask about first; nothing ran. `review` says how large.
+    /// The command asks before it goes on (a large print, an import that updates photos …); nothing ran.
     #[error("{msg}")]
-    NeedsConfirmation { review: lcc_print::review::Review, msg: String },
+    NeedsConfirmation { question: import_question::Question, msg: String },
+    /// An import (or the taking back of one) began and did not come to its end. What it had done stays, and it can go on;
+    /// `report` is the result it would have returned, as far as it got.
+    #[error("{msg}")]
+    ImportStopped { how: import_question::StoppedHow, report: Box<Value>, msg: String },
+    /// The catalog in memory was left half changed by an internal error and was not saved ([`torn`]). `state` says what
+    /// became of the library: a frontend decides on it, not on the message.
+    #[error("{msg}")]
+    LibraryTorn { state: torn::TornState, msg: String },
+    /// The drive is full: the change is applied in memory and queued, as for [`EngineError::NotSaved`], and the app will
+    /// retry. Told by the I/O error's kind, never by its text.
+    #[error("saved in memory but not written to disk: {0}; the app will retry")]
+    DiskFull(String),
     #[error("{0}")]
     Other(String),
 }
@@ -281,7 +313,10 @@ pub enum EngineError {
 /// The diagnostics outcome of an engine error (issue #1363): a cancel, or a job that waits for a yes, is
 /// `cancelled` (nothing ran); anything else `failed`.
 pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
-    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. }) {
+    let cancelled = |how: &import_question::StoppedHow| *how == import_question::StoppedHow::Cancelled;
+    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. })
+        || matches!(e, EngineError::ImportStopped { how, .. } if cancelled(how))
+    {
         lcc_diag::Outcome::Cancelled
     } else {
         lcc_diag::Outcome::Failed
@@ -385,6 +420,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each one begun gets its own number, so whoever began it can tell it from another
+    /// of the same name on the same photo.
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -440,6 +478,7 @@ fn albums_depend_on_clock(catalog: &Catalog, albums: Vec<lcc_catalog::AlbumId>) 
 
 /// Source of [`Session::visible_shared`] generations (process-wide, so two sessions never share one).
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static INTERACTION_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct Session {
@@ -556,6 +595,11 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// The import run that holds the library, while there is one ([`import_turn::ImportRun`]): in memory only, never stored. It is
+    /// what refuses a restore, a library switch and a second import; it ends when the run is dropped, or when a library is
+    /// opened (a reopen after a tear included).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_run: std::sync::Weak<import_turn::RunToken>,
     /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
     /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
     /// when the command ends.
@@ -566,6 +610,12 @@ pub struct Session {
     pub(crate) appearance: identity::Appearance,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
+    /// Which metadata categories go into image files, and whether pending changes are written when quitting ([`embedded_sync`]).
+    pub embedded: embedded_sync::EmbeddedPrefs,
+    /// The image-file metadata job waiting for its pump; dropped when another library opens.
+    pub embedded_run: embedded_sync::Run,
+    /// Where the app runs: what can be done with image files there ([`embedded_sync::Host`]).
+    pub host: embedded_sync::Host,
     /// A catalog read off the interface's thread ([`library::load_catalog`]) waiting for the
     /// next [`Session::open_library`] of its folder, which takes it instead of reading it again.
     pub(crate) staged_catalog: Option<library::LoadedCatalog>,
@@ -577,6 +627,9 @@ pub struct Session {
     /// The background sidecar writer, when the host turned it on ([`Session::set_background_sidecar_writes`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sidecar_writer: Option<sidecar_writer::Writer>,
+    /// Writers set aside because a write of theirs had not returned when a torn library was let go ([`torn`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) stuck_sidecars: Vec<torn::StuckSidecar>,
     /// How long a file operation waits for the background sidecar writes queued before it ([`Session::settle_sidecar_writes`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sidecar_flush_limit: std::time::Duration,
@@ -588,6 +641,9 @@ pub struct Session {
     pub(crate) filter_analyses: cmd::plugin_filters::Analyses,
     /// Where the host keeps face models (one folder each); `None` where there is no file system (the web).
     pub face_models_dir: Option<std::path::PathBuf>,
+    /// Commands run on a thread that draws a window: a status of the graphics cards answers with what is known and has
+    /// them listed in the background, instead of waiting for a driver that may never answer.
+    pub draws_a_window: bool,
     /// Where the host keeps shared AI / ML models (CLIP embeddings, scoring/culling/orientation heads); `None` on the web.
     pub ml_models_dir: Option<std::path::PathBuf>,
     /// Face model downloads started this session (the staged files wait in `<face_models_dir>/.downloads`).
@@ -640,6 +696,8 @@ pub struct Session {
     /// A restore being made on a thread of its own ([`Session::start_restore`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restore: Option<restore_task::RestoreTask>,
+    /// What tears of the catalog left, and whether the user has seen them ([`torn`]).
+    pub(crate) torn: torn::Torn,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -723,11 +781,8 @@ pub struct Session {
     /// The camera profile each camera body starts with (`profile_bodies::key` → `dcp:…`, `cal:…` or `lc`),
     /// applied to that body's raws at import ([`profile_bodies`]).
     pub body_profiles: std::collections::BTreeMap<String, String>,
-    /// The Import panel's camera profile choice as it stands (Automatic / one for all / per body):
-    /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
-    pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
-    pub(crate) file_serials: profile_bodies::FileSerials,
+    pub(crate) file_serials: std::sync::Arc<profile_bodies::FileSerials>,
     /// Browsed photos as they render with their body's camera profile ([`Session::rendered_photo`]).
     pub(crate) browse_renders: profile_bodies::BrowseRenders,
     /// The app-wide store of presets, profiles and habits shared by every library (`None`: each
@@ -1115,23 +1170,31 @@ impl Session {
             change_seq: 0,
             silent_changes: 0,
             skip_auto_write: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_run: std::sync::Weak::new(),
             skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
             appearance: Default::default(),
             stems: Default::default(),
             folder_metadata: None,
+            embedded: Default::default(),
+            embedded_run: Default::default(),
+            host: Default::default(),
             staged_catalog: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             sidecar_writer: None,
             #[cfg(not(target_arch = "wasm32"))]
+            stuck_sidecars: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             sidecar_flush_limit: std::time::Duration::from_secs(30),
             denoise: Default::default(),
             ml: Default::default(),
             filter_analyses: Default::default(),
             face_models_dir: None,
+            draws_a_window: false,
             ml_models_dir: None,
             face_downloads: Default::default(),
             lens_db: Default::default(),
@@ -1162,6 +1225,7 @@ impl Session {
             restore_of_closed: false,
             #[cfg(not(target_arch = "wasm32"))]
             restore: None,
+            torn: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1197,7 +1261,6 @@ impl Session {
             profile_hidden: Vec::new(),
             profile_edits: Default::default(),
             body_profiles: Default::default(),
-            import_profile_choice: Default::default(),
             file_serials: Default::default(),
             browse_renders: Default::default(),
             app_store: None,
@@ -1333,11 +1396,22 @@ impl Session {
         "folder.metadataPump",
         "immich.setSync",
         "immich.sync",
+        "photo.embeddedMetadataPump",
         "remote.pump",
         "sync.answer",
         "sync.now",
         "sync.take",
     ];
+
+    /// Whether an import of this library runs or is not over (interrupted, cancelled, failed, damaged). What fills in by
+    /// itself anything of a photo that the import compares waits until it is: a photo that has changed since the import touched it is not put back when the import is taken
+    /// back, and one that was added would be reported as changed by the user.
+    pub fn photos_wait_for_import(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.import_active() || !self.unfinished_imports().is_empty();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
 
     /// The web build builds no backup beside the session and restores through its host.
     #[cfg(target_arch = "wasm32")]
@@ -1351,6 +1425,10 @@ impl Session {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn closed_for_restore(&self, id: &str) -> EngineError {
+        // (closed by an internal error, not by a restore: its own words, and a typed error)
+        if self.torn_closed().is_some() && self.restore_stopped().is_some() {
+            return self.torn_error(torn::TornState::LeftClosed, &format!("`{id}` was not run"));
+        }
         EngineError::Other(if self.restore_stopped().is_some() {
             format!("the library is closed: its restore did not leave it open. Open it again before `{id}` can run")
         } else {
@@ -1366,6 +1444,9 @@ impl Session {
             return Err(refusal::test_error(params));
         }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        self.command_from_outside();
+        // (a catalog that an internal error left half changed runs nothing until the library is open again)
+        self.refuse_while_torn(id)?;
         // a backup being built is of the library as it was when it started: nothing that changes it runs meanwhile
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some()
@@ -1402,6 +1483,8 @@ impl Session {
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
     /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        self.command_from_outside();
+        self.refuse_while_torn(id)?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some() {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
@@ -1417,6 +1500,8 @@ impl Session {
         let log_start = self.pending_log.len();
         let logged_before = self.logged_ops;
         let was_active = self.active();
+        // (a command that runs while the catalog is already suspect is one that changes nothing of it: see `torn`)
+        let suspect_before = self.catalog.is_suspect();
         let (commits_before, silent_before) = (self.commits, self.silent_changes);
         // where the view stood, and the history: a command that changes the view and leaves the history as it was is navigation
         let navigating = (self.depth == 0 && self.record_view_steps).then(|| (self.view_state(), self.undo_mark(), self.redo.len()));
@@ -1424,6 +1509,15 @@ impl Session {
         // last-resort guard: a panic in a command is that command's error, not a crash
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // A torn or panicked apply left the records half changed: nothing of them is saved, written beside the originals
+        // (the automatic version and the sidecar auto-write below would) or sent anywhere. The library is opened again
+        // from what is on disk, if it can be now, and the command did not succeed whatever it said.
+        if self.depth == 0 && self.catalog.is_suspect() && !suspect_before {
+            // (they are of this command: the next one, after the reopen, writes its sidecars as ever)
+            self.skip_auto_write = false;
+            self.skip_auto_write_of.clear();
+            return Err(self.command_tore_the_catalog(id, &r));
+        }
         // what it changed, for the overlay (before auto versions and follow-ups add their own)
         if self.depth == 0
             && let (Ok(v), Some(params)) = (&r, journal)
@@ -1494,7 +1588,7 @@ impl Session {
             if persisted.is_ok() && produced && self.wait_for_catalog_log {
                 persisted = self.flush_catalog();
             }
-            if let Err(e @ EngineError::NotSaved(_)) = persisted
+            if let Err(e @ (EngineError::NotSaved(_) | EngineError::DiskFull(_))) = persisted
                 && produced
                 && r.is_ok()
             {
@@ -1592,12 +1686,25 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_with(label, op, true)
+    }
+
+    /// [`Session::commit`] for records whose files are already in the system trash: they follow even while sidecar
+    /// writes are stuck (the most such a write can leave behind is an `.xmp` with no photo).
+    pub(crate) fn commit_files_gone(&mut self, label: &str, op: Op) -> Result<()> {
+        self.flush_sidecar_writes();
+        self.commit_with(label, op, false)
+    }
+
+    fn commit_with(&mut self, label: &str, op: Op, settle: bool) -> Result<()> {
+        // (an import's chunk or ending is saved by its own checkpoint turn, never as an undo step)
+        op.check_recordable()?;
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let fwd = op.clone();
-        let inv = self.apply_through(op, Catalog::apply_new)?;
-        let upright = fwd.clone();
+        let inv = self.apply_through(op, Catalog::apply_new, settle)?;
+        let edit = fwd.clone();
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -1623,57 +1730,85 @@ impl Session {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         // after the undo step, so a correction worked out now is journalled after the edit it completes
-        self.upright_after(&upright);
-        // photos whose Smooth Skin now wants the skin found get it
-        self.skin_after(&upright);
-        self.vignetting_after(&upright);
+        self.follow_ups_of(&edit);
         Ok(())
+    }
+
+    /// The background work that an edit asks for: an Upright analysis, the search for the skin that Smooth Skin wants, what goes
+    /// with a flat-field map that is withdrawn. An import asks for it too, from its photos' settings.
+    fn follow_ups_of(&mut self, edit: &Op) {
+        self.upright_after(edit);
+        self.skin_after(edit);
+        self.vignetting_after(edit);
     }
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply)
+        self.apply_through(op, Catalog::apply, true)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>) -> Result<Op> {
+    fn apply_through(
+        &mut self,
+        op: Op,
+        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>,
+        settle: bool,
+    ) -> Result<Op> {
+        let seen = self.before_apply(&op, settle)?;
+        let inv = apply(&mut self.catalog, op)?;
+        self.after_apply(seen);
+        Ok(inv)
+    }
+
+    /// What `apply_through` does before the catalog takes an op: settle the sidecar writes that the op could race, and note
+    /// which photos' caches the op will leave stale. (Split from the rest so that an import's chunk can say that it is applied
+    /// between the two: [`import_turn`].)
+    fn before_apply(&mut self, op: &Op, settle: bool) -> Result<Applying> {
         // a sidecar write still queued for a photo whose file moves, goes or changes would land at the old place
-        if op_moves_files(&op) {
+        if settle && op_moves_files(op) {
             self.settle_sidecar_writes()?;
         }
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
         // batch here also cloned every photo, although commit already keeps the journal copy.
-        let mut invalidated = Vec::new();
-        // photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524)
-        let mut replaced = Vec::new();
-        let mut added_photo = false;
-        // photos whose file moved: a preview build's jobs for them are made again with the new path
-        let mut moved = Vec::new();
-        let mut pending = vec![&op];
+        let mut seen = Applying::default();
+        let mut pending = vec![op];
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetContent { id, .. } => {
-                    invalidated.push(*id);
-                    replaced.push(*id);
+                    seen.invalidated.push(*id);
+                    let before = self.catalog.photo(*id);
+                    seen.replaced.push(ReplacedFile {
+                        id: *id,
+                        hash: before.and_then(|p| p.content_hash.clone()),
+                        pixels: before.map(|p| media::content_key(p)),
+                    });
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } => {
-                    invalidated.push(*id);
-                    moved.push(*id);
+                    seen.invalidated.push(*id);
+                    seen.moved.push(*id);
                 }
-                Op::RemovePhoto { id } => invalidated.push(*id),
+                Op::RemovePhoto { id } => seen.invalidated.push(*id),
                 // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new
                 // one, and so does a trim, which moves the default poster into the trimmed range
-                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } | Op::SetVideoTrim { id, .. } => invalidated.push(*id),
+                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } | Op::SetVideoTrim { id, .. } => seen.invalidated.push(*id),
                 Op::AddPhoto { photo } => {
-                    invalidated.push(photo.id);
-                    added_photo = true;
+                    seen.invalidated.push(photo.id);
+                    seen.added_photo = true;
                 }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
         }
-        let inv = apply(&mut self.catalog, op)?;
+        // metadata is not written any more into a file that the photo leaves or that was replaced (whoever moves files on
+        // disk has waited for that before: `settle_embedded_write`)
+        self.call_off_embedded_write(|id| seen.invalidated.contains(&id));
+        Ok(seen)
+    }
+
+    /// What `apply_through` does after the catalog took an op: forget what the session cached of the photos it replaced.
+    fn after_apply(&mut self, seen: Applying) {
+        let Applying { invalidated, replaced, moved, added_photo } = seen;
         for id in invalidated {
             self.media.forget(id);
         }
@@ -1685,16 +1820,15 @@ impl Session {
             // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
             crate::subject_store::library_grew(self.catalog.len());
         }
-        for id in &replaced {
-            self.ml.content_replaced(*id);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        for id in replaced {
+        for ReplacedFile { id, hash, pixels } in replaced {
+            // (the app wrote metadata into the file: other bytes, the same picture)
+            if self.catalog.photo(id).is_some_and(|p| p.content_hash != hash && pixels.is_some_and(|key| media::content_key(p) == key)) {
+                continue;
+            }
+            self.ml.content_replaced(id);
+            #[cfg(not(target_arch = "wasm32"))]
             self.faces.content_replaced(id);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = replaced;
-        Ok(inv)
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -1766,6 +1900,7 @@ impl Session {
     /// scan, a raw's as-shot white read by a decode, raws rechecked after an update): journaled like any op, but not
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
+        op.check_recordable()?;
         let fwd = op.clone();
         self.catalog.apply(op)?;
         self.pending_log.push(fwd);
@@ -1897,6 +2032,7 @@ impl Session {
 
     /// Apply and journal (so it is saved) without an undo step: a change the app made by itself, not the user.
     pub(crate) fn apply_unrecorded(&mut self, op: Op) -> Result<()> {
+        op.check_recordable()?;
         let fwd = op.clone();
         self.catalog.apply(op)?;
         self.pending_log.push(fwd);
@@ -2067,6 +2203,9 @@ impl Session {
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
         if entry.folder.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves_of(entry).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        }
+        if entry.folder.is_some() {
+            self.settle_embedded_folders().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
         }
         rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
@@ -2574,6 +2713,13 @@ impl Session {
         ))
     }
 
+    /// The adjustments of the selected mask on the active photo. None with no mask selected, or a selection that names no
+    /// mask any more (after an undo): the masking sliders and `mask.adjust` then mean [`mask_next`](Self::mask_next).
+    pub fn selected_mask_adjust(&self) -> Option<lcc_develop::LocalAdjustments> {
+        let mask = self.active_mask?;
+        self.develop_of(self.active()?)?.masks.iter().find(|m| m.id == mask).map(|m| m.adjust)
+    }
+
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
         self.begin_interaction_with(label, &[])
     }
@@ -2604,7 +2750,8 @@ impl Session {
         } else {
             Vec::new()
         };
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, crop_edited: false, others, along });
+        let serial = INTERACTION_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.interaction = Some(Interaction { serial, label: label.into(), photo: id, original, crop_edited: false, others, along });
         Ok(())
     }
 
@@ -3508,6 +3655,27 @@ pub fn json_delta(old: &Value, new: &Value) -> Option<Value> {
     }
 }
 
+/// What an op that is about to be applied will leave stale in the session's caches ([`Session::before_apply`]).
+#[derive(Default)]
+struct Applying {
+    /// Photos the op replaces or removes: their decoded sources go.
+    invalidated: Vec<PhotoId>,
+    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524), unless
+    /// the pixels are the same.
+    replaced: Vec<ReplacedFile>,
+    /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
+    moved: Vec<PhotoId>,
+    added_photo: bool,
+}
+
+/// A photo whose file an op replaces, as it was before: its content hash, and what named its pixels (`None`: the photo is
+/// not there yet).
+struct ReplacedFile {
+    id: PhotoId,
+    hash: Option<String>,
+    pixels: Option<String>,
+}
+
 /// Whether `op` changes where a photo's file is, or removes or replaces it.
 fn op_moves_files(op: &Op) -> bool {
     let mut pending = vec![op];
@@ -3564,7 +3732,11 @@ mod tests_backup_task;
 #[cfg(test)]
 mod tests_brightness;
 #[cfg(test)]
+mod tests_browse_hashes;
+#[cfg(test)]
 mod tests_browse_profile;
+#[cfg(test)]
+mod tests_cache_keys;
 #[cfg(test)]
 mod tests_camera_layers;
 #[cfg(test)]
@@ -3611,6 +3783,9 @@ mod tests_edit_in;
 mod tests_edit_roundtrip;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
+mod tests_embedded_sync;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests_enhance;
 #[cfg(test)]
 mod tests_expand;
@@ -3632,6 +3807,8 @@ mod tests_export_metadata_custom;
 mod tests_export_new_files;
 #[cfg(test)]
 mod tests_export_privacy;
+#[cfg(test)]
+mod tests_export_small_source;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
@@ -3669,6 +3846,8 @@ mod tests_folders;
 #[cfg(test)]
 mod tests_forget_local;
 #[cfg(test)]
+mod tests_fp_writers;
+#[cfg(test)]
 mod tests_fuji;
 #[cfg(test)]
 mod tests_fuzz_lightroom;
@@ -3696,6 +3875,8 @@ mod tests_import_companions;
 mod tests_import_local;
 #[cfg(test)]
 mod tests_import_move;
+#[cfg(test)]
+mod tests_import_ops;
 #[cfg(test)]
 mod tests_import_tab;
 #[cfg(test)]
@@ -3750,11 +3931,18 @@ mod tests_merge;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_ml;
 #[cfg(test)]
+mod tests_model_keys;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_model_refused;
+#[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]
 mod tests_naming;
 #[cfg(test)]
 mod tests_organize;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 #[cfg(feature = "sam")]
 mod tests_people_corpus;
@@ -3795,6 +3983,8 @@ mod tests_preview_prep;
 mod tests_previews;
 #[cfg(test)]
 mod tests_process;
+#[cfg(test)]
+mod tests_process_golden;
 #[cfg(test)]
 mod tests_profile_manager;
 #[cfg(test)]
@@ -3840,10 +4030,14 @@ mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
 mod tests_sidecar_owner;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_source_colour_scan;
+#[cfg(test)]
+mod tests_source_key;
 #[cfg(test)]
 mod tests_source_report;
 #[cfg(test)]
@@ -3853,6 +4047,8 @@ mod tests_source_union;
 #[cfg(test)]
 mod tests_spots;
 #[cfg(test)]
+mod tests_stand_in_keys;
+#[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
 mod tests_sync_copies;
@@ -3861,6 +4057,8 @@ mod tests_target_params;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_timelapse;
+#[cfg(test)]
+mod tests_torn;
 #[cfg(test)]
 mod tests_turn_stores;
 #[cfg(test)]
@@ -3902,6 +4100,8 @@ pub(crate) fn orientation_change(from: lcc_geom::Orientation, to: lcc_geom::Orie
     })
 }
 
+#[cfg(test)]
+mod tests_read_originals_sidecars;
 #[cfg(test)]
 mod tests_view_filter;
 #[cfg(test)]

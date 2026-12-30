@@ -104,11 +104,13 @@ pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec
     ops
 }
 
-/// A record whose file was never read: no camera and no exposure information (a Lightroom catalog
-/// import lists an original that isn't there without reading anything).
+/// A record that takes what its file says when it is found again: one whose original was never read (a Lightroom
+/// catalog import lists an original that isn't there, with what the catalog knows of it), or one with no camera and no
+/// exposure information.
 fn never_read(p: &Photo) -> bool {
     let m = &p.meta;
-    m.camera.is_empty() && m.shutter.is_empty() && m.aperture.is_none() && m.iso.is_none() && m.focal_mm.is_none()
+    crate::cmd::read_originals::never_read(p)
+        || m.camera.is_empty() && m.shutter.is_empty() && m.aperture.is_none() && m.iso.is_none() && m.focal_mm.is_none()
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.
@@ -138,59 +140,6 @@ fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A reader that gives its bytes a few at a time, and an interruption in between.
-    struct Trickle<'a>(&'a [u8], bool);
-
-    impl std::io::Read for Trickle<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.1 = !self.1;
-            if self.1 {
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            let n = self.0.len().min(buf.len()).min(7);
-            buf[..n].copy_from_slice(&self.0[..n]);
-            self.0 = &self.0[n..];
-            Ok(n)
-        }
-    }
-
-    #[test]
-    fn a_hash_read_in_pieces_is_the_hash_of_the_whole_and_a_file_hash_is_the_import_hash() {
-        // a hash read in pieces is the hash of the whole
-        {
-            // longer than one piece, so the read loop runs more than once
-            let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-            let whole = lcc_preview::hash_bytes(&bytes).to_string();
-            assert_eq!(hash_reader(bytes.as_slice()).as_deref(), Some(whole.as_str()));
-            assert_eq!(hash_reader(Trickle(&bytes[..1000], false)).as_deref(), Some(lcc_preview::hash_bytes(&bytes[..1000]).to_string().as_str()));
-            assert_eq!(hash_reader(std::io::empty()).as_deref(), Some(lcc_preview::hash_bytes(&[]).to_string().as_str()));
-        }
-        // a file hash is the import hash and a missing file has none
-        {
-            let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
-            let f = dir.0.join("a.bin");
-            std::fs::write(&f, b"pixels").unwrap();
-            assert_eq!(file_hash(f.to_str().unwrap()), Some(lcc_preview::hash_bytes(b"pixels").to_string()));
-            assert_eq!(file_hash(dir.0.join("nope").to_str().unwrap()), None);
-        }
-    }
-
-    /// A scratch folder that goes away with the test, however it ends.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 }
@@ -553,4 +502,57 @@ pub fn specs() -> Vec<CommandSpec> {
             find_missing
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that gives its bytes a few at a time, and an interruption in between.
+    struct Trickle<'a>(&'a [u8], bool);
+
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = self.0.len().min(buf.len()).min(7);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_hash_read_in_pieces_is_the_hash_of_the_whole_and_a_file_hash_is_the_import_hash() {
+        // a hash read in pieces is the hash of the whole
+        {
+            // longer than one piece, so the read loop runs more than once
+            let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            let whole = lcc_preview::hash_bytes(&bytes).to_string();
+            assert_eq!(hash_reader(bytes.as_slice()).as_deref(), Some(whole.as_str()));
+            assert_eq!(hash_reader(Trickle(&bytes[..1000], false)).as_deref(), Some(lcc_preview::hash_bytes(&bytes[..1000]).to_string().as_str()));
+            assert_eq!(hash_reader(std::io::empty()).as_deref(), Some(lcc_preview::hash_bytes(&[]).to_string().as_str()));
+        }
+        // a file hash is the import hash and a missing file has none
+        {
+            let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let f = dir.0.join("a.bin");
+            std::fs::write(&f, b"pixels").unwrap();
+            assert_eq!(file_hash(f.to_str().unwrap()), Some(lcc_preview::hash_bytes(b"pixels").to_string()));
+            assert_eq!(file_hash(dir.0.join("nope").to_str().unwrap()), None);
+        }
+    }
+
+    /// A scratch folder that goes away with the test, however it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }

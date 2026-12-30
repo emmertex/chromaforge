@@ -396,7 +396,7 @@ fn retarget(field: &mut String, op: &mut String, value: &mut Value, id: &str, ki
 }
 
 /// Width of `ui.small_button(text)`: text plus padding.
-fn small_button_width(ui: &egui::Ui, text: &str) -> f32 {
+pub(crate) fn small_button_width(ui: &egui::Ui, text: &str) -> f32 {
     let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
     galley.size().x + 2.0 * ui.spacing().button_padding.x
 }

@@ -229,6 +229,16 @@ pub enum Value {
     ObjectArray(ObjectArray),
 }
 
+impl Value {
+    /// The object this value is: `Objc` or `GlbO`.
+    pub(crate) fn as_object(&self) -> Option<&Descriptor> {
+        match self {
+            Value::Descriptor(d) | Value::GlobalObject(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
 /// `ObAr` object array. Undocumented in the Adobe spec; the layout follows
 /// ag-psd (MIT): a u32 (observed as the element count / version 16) followed
 /// by a descriptor-shaped body whose values are usually `UnFl`.
@@ -286,7 +296,14 @@ impl Descriptor {
         Ok(d)
     }
 
-    /// Serializes the descriptor.
+    /// Whether what [`Self::to_bytes`] writes reads back: nested no deeper than [`MAX_DEPTH`],
+    /// with no empty [`Id::Str`] (a stored length of 0 means a four-character code follows).
+    /// `atn::write` and `abr::write` call this.
+    pub fn check(&self) -> Result<()> {
+        check_descriptor(self, 0)
+    }
+
+    /// Serializes the descriptor. It does not call [`Self::check`].
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = Vec::new();
         self.write(&mut v);
@@ -405,8 +422,9 @@ fn read_typed_value(r: &mut Reader<'_>, ty: &[u8; 4], depth: usize) -> Result<Va
             }
             Value::Reference(items)
         }
-        b"Objc" => Value::Descriptor(read_descriptor(r, depth + 1)?),
-        b"GlbO" => Value::GlobalObject(read_descriptor(r, depth + 1)?),
+        // the object is the value: one level, not two
+        b"Objc" => Value::Descriptor(read_descriptor(r, depth)?),
+        b"GlbO" => Value::GlobalObject(read_descriptor(r, depth)?),
         b"VlLs" => {
             let n = r.u32()?;
             r.check_count(u64::from(n), 4)?;
@@ -449,7 +467,7 @@ fn read_typed_value(r: &mut Reader<'_>, ty: &[u8; 4], depth: usize) -> Result<Va
         }
         b"ObAr" => {
             let prefix = r.u32()?;
-            Value::ObjectArray(ObjectArray { prefix, body: read_descriptor(r, depth + 1)? })
+            Value::ObjectArray(ObjectArray { prefix, body: read_descriptor(r, depth)? })
         }
         other => {
             return Err(PsdError::Unsupported(format!("descriptor OSType {:?}", String::from_utf8_lossy(other))));
@@ -471,6 +489,57 @@ fn read_reference_item(r: &mut Reader<'_>) -> Result<ReferenceItem> {
             return Err(PsdError::Unsupported(format!("reference item type {:?}", String::from_utf8_lossy(other))));
         }
     })
+}
+
+fn check_id(id: &Id) -> Result<()> {
+    match id {
+        Id::Str(s) if s.is_empty() => Err(PsdError::invalid("empty descriptor id")),
+        _ => Ok(()),
+    }
+}
+
+/// [`read_descriptor`]'s limits, on the model. The depth counts as the reader counts it.
+fn check_descriptor(d: &Descriptor, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
+    }
+    check_id(&d.class_id)?;
+    for (key, v) in &d.items {
+        check_id(key)?;
+        check_value(v, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn check_value(v: &Value, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
+    }
+    match v {
+        Value::Descriptor(d) | Value::GlobalObject(d) => check_descriptor(d, depth),
+        Value::ObjectArray(o) => check_descriptor(&o.body, depth),
+        Value::List(items) => items.iter().try_for_each(|it| check_value(it, depth + 1)),
+        Value::Enumerated { type_id, value } => check_id(type_id).and_then(|()| check_id(value)),
+        Value::Class(c) | Value::GlobalClass(c) => check_id(&c.class_id),
+        Value::Reference(items) => items.iter().try_for_each(check_reference_item),
+        _ => Ok(()),
+    }
+}
+
+fn check_reference_item(it: &ReferenceItem) -> Result<()> {
+    match it {
+        ReferenceItem::Property { class, key } => check_id(&class.class_id).and_then(|()| check_id(key)),
+        ReferenceItem::Enumerated { class, type_id, value } => {
+            check_id(&class.class_id)?;
+            check_id(type_id)?;
+            check_id(value)
+        }
+        ReferenceItem::Class(class)
+        | ReferenceItem::Offset { class, .. }
+        | ReferenceItem::Identifier { class, .. }
+        | ReferenceItem::Index { class, .. }
+        | ReferenceItem::Name { class, .. } => check_id(&class.class_id),
+    }
 }
 
 fn value_type(v: &Value) -> &'static [u8; 4] {

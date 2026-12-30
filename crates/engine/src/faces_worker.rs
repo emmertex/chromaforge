@@ -90,12 +90,17 @@ pub(crate) fn workers_for(cores: usize, pace: Pace, cap: Option<usize>) -> usize
     cap.map_or(n, |c| n.min(c.clamp(1, MAX_WORKERS)))
 }
 
+/// The processor's threads, asked once per process: `available_parallelism` reads the cgroup and /proc files on every
+/// call on Linux and Android, and [`target_workers`] runs every frame.
 fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
+/// The user's `{ENV_PREFIX}_FACE_THREADS` limit, read once per process (an environment lookup allocates and takes a lock).
 fn cap_from_env() -> Option<usize> {
-    lcc_brand::env("FACE_THREADS").and_then(|v| v.trim().parse::<usize>().ok())
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| lcc_brand::env("FACE_THREADS").and_then(|v| v.trim().parse::<usize>().ok()))
 }
 
 /// The most photos the memory budget can hold in progress at once: half of it (the rest is the window's, the caches',

@@ -30,6 +30,40 @@ pub fn plugins_dir() -> Option<PathBuf> {
     lcc_brand::env_os("PLUGINS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("plugins")))
 }
 
+/// A catalog was restored over the open one. Plug-ins keep their values outside it, by catalog and photo number, and the
+/// numbers from the restored catalog's counter on will be given to other photos: those values move aside under the
+/// restore's stamp. → what to tell the person, if there is anything to.
+pub(crate) fn set_aside_values(library: &str, from: u64, stamp: &str) -> Option<String> {
+    let (moved, failed) = manager().as_mut()?.set_aside_photo_data(library, from, stamp);
+    values_note(
+        (moved > 0).then(|| {
+            format!("Plug-in fields of {moved} photos that the restored catalog does not have were set aside, so that new photos don't get them.")
+        }),
+        failed,
+    )
+}
+
+/// The restore of `stamp` was undone: the plug-in values it moved aside are the catalog's again.
+pub(crate) fn bring_back_values(library: &str, stamp: &str) {
+    if let Some(m) = manager().as_mut() {
+        let (_, failed) = m.bring_back_photo_data(library, stamp);
+        for why in failed {
+            log::warn!("restore: plug-in values can't be brought back: {why}");
+        }
+    }
+}
+
+fn values_note(moved: Option<String>, failed: Vec<String>) -> Option<String> {
+    for why in &failed {
+        log::warn!("restore: plug-in values: {why}");
+    }
+    let failed = (!failed.is_empty()).then(|| {
+        format!("Some plug-in fields could not be set aside, so photos imported from now on may show another photo's: {}", failed.join("; "))
+    });
+    let said: Vec<String> = moved.into_iter().chain(failed).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// Process-wide manager; open failure leaves an in-memory manager with `failed` populated.
 pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager_slot();
@@ -53,6 +87,13 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
         });
     }
     g
+}
+
+/// Puts `m` in the place of the process-wide manager and hands back what was there.
+/// Hold [`tests::turn`] until it is back; a test that also holds [`TEST_PLUGINS`] takes that first.
+#[cfg(test)]
+pub(crate) fn swap_manager_for_test(m: Option<Manager>) -> Option<Manager> {
+    std::mem::replace(&mut *manager_slot(), m)
 }
 
 /// Forces in-memory plug-in manager for tests (if not yet opened).
@@ -85,6 +126,30 @@ fn with_library<R>(library: &str, f: impl FnOnce(&mut Manager) -> Result<R>) -> 
     let mut g = manager_for(library);
     let m = g.get_or_insert_with(Manager::in_memory);
     f(m)
+}
+
+/// Which plug-ins of `ids` are gone, when the installed ones may have changed since `seen`. One that is disabled or didn't
+/// load is installed, and while the plug-ins folder can't be read none is known to be gone. It never waits: nothing is said
+/// until the manager is open, or while it is in use, and `seen` stays, so that the next call looks.
+pub fn gone_since(seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    let g = match MANAGER.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    gone_from(g.as_ref(), lcc_plugins::background::generation(), seen, ids)
+}
+
+/// [`gone_since`] for the manager `m` (none: not open yet) at generation `now`.
+fn gone_from(m: Option<&Manager>, now: u64, seen: &mut Option<u64>, ids: &[String]) -> Vec<String> {
+    match m {
+        Some(m) if *seen != Some(now) => {
+            *seen = Some(now);
+            let unread = m.dir().is_none() && !m.failed.is_empty();
+            ids.iter().filter(|id| !unread && !m.knows(id)).cloned().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub struct SessionHost<'a>(pub &'a mut Session);
@@ -999,7 +1064,7 @@ fn commands(_: &mut Session, _: &Value) -> Result<Value> {
                 pm.commands.iter().map(move |c| {
                     let values = m.command_values(&pm.id, &c.id, &c.dialog);
                     json!({"plugin": pm.id, "pluginName": pm.name, "command": c.id, "label": c.label, "menu": c.menu, "dialog": c.dialog,
-                        "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
+                        "dialogKeeps": c.dialog_keeps, "prepare": c.prepare, "quickAction": c.quick_action, "values": values})
                 })
             })
             .collect();
@@ -2664,19 +2729,19 @@ pub(crate) fn sync_fields_with(s: &mut Session, write_sidecars: bool) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted, exists?: (fs) the folder is there, installed?: (programs) it is installed here, absent while the desktop is still looking}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
-        cmd!(query "plugin.setAutoUpdate", "Update Plug-in Automatically", [], None, "{id, on: bool}: turns automatic updates on or off for one installed plug-in (off by default; pixel filters have none). With it on for any plug-in, the app checks for updates when it starts and once a day while it runs (marketplace.autoUpdate), and installs one by itself only when it is the file its feed or the marketplace names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is; anything else waits for the user on the Installed tab (plugin.list → updates.waiting) → {id, autoUpdate}", always, set_auto_update),
+        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted, exists?: (fs) the folder is there, readHeld?: (fs) the write asked for isn't allowed but reading is still granted, installed?: (programs) it is installed here, absent while the desktop is still looking}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
+        cmd!(query "plugin.setAutoUpdate", "Update Plug-in Automatically", [], None, "{id, on: bool}: turns automatic updates on or off for one installed plug-in (off by default; pixel filters have none). With it on for any plug-in, the app checks for updates when it starts and once a day while it runs (marketplace.autoUpdate), and installs one by itself only when it is the file its feed or the marketplace names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is (an unsigned plug-in's update is installed with nothing allowed; a signed version of an unsigned plug-in waits); anything else waits for the user on the Installed tab (plugin.list → updates.waiting) → {id, autoUpdate}", always, set_auto_update),
         cmd!(query "plugin.inspectFile", "Inspect Plug-in File", [], None, "{path, verify?: false}: reads a .wasm without installing it. A plug-in stamped with its manifest (a photo-plugin.manifest section) is read from the section without running it: source: \"section\", verified: false (the file's claim; install checks it against lcc_manifest). One without a section, or any plug-in with verify: true, is loaded in the sandbox and read through lcc_manifest (a section that differs is an error naming the fields): source: \"export\", verified: true → {manifest, source, verified, installed: {version, granted, same: the installed version and code are this file's (installing it changes nothing), loaded?: false (it needs features this version lacks)} | null, missing: [features this version lacks], versionError: why `version` isn't semver | null, downgrade: older than the installed version (pixel filters too), conflict: why a module of the other kind (plug-in or pixel filter) with this id stops it | null, unknownFields: manifest fields this version doesn't know, by path (they're ignored; installing still goes ahead), dropped: manifest values this version can't use, each with why (`homepage: not an https:// link`; left out, installing still goes ahead)}; manifest.about: {homepage?, repository?, changelog?, license?, issues?}; plugin.install refuses each of these (a downgrade only without allowDowngrade); signature: \"none\" | \"valid\" | \"invalid\" (the author signature, a photo-plugin.signature section; read without running the module; invalid: install refuses it, signatureError says why), signer: the valid signature's key fingerprint | null, signerKey: that key in base64 (what acceptSigner says yes to exactly) | null, pinned: {signer: the fingerprint pinned for the installed plug-in | null (installed unsigned), readable: false when plugins.json's pin can't be read} | null (not installed), matchesPin: installing this file needs no acceptSigner/acceptUnsigned (true when the installed plug-in is unsigned) | null (not installed). A file over the install size limit is refused as install refuses it. The install dialog inspects with verify: true and lists the permissions it may ask for", always, inspect_file),
-        cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; an update keeps what the user allowed (cut back to what the new version asks for) and what they denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. A module whose code differs from the installed one keeps none of its programs (its log says so). Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
+        cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; what the user allowed was for the code they saw: a file whose module differs from the installed one (or replaces one that stopped loading) keeps none of it, and the folders and hosts chosen in its settings are cleared (its log says so); the same module again keeps it, cut back to what the version asks for. What the user denied stays denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
         cmd!(query "plugin.uninstall", "Remove Plug-in", [], None, "{id} | {file}, keepData?: bool = false: removes the module and its data (with keepData its data and settings stay, for a later install of the same id; a pixel filter keeps none); also a plug-in listed under plugin.list → failed (by its id there). With `file` (a plugin.list → failed row's): only that module file when another module has its id (the first by file name loads), else the plug-in as by its id", always, uninstall),
-        cmd!(query "plugin.rollback", "Go Back to Previous Plug-in Version", [], None, "{id, acceptSigner?, acceptUnsigned?}: goes back to the version the plug-in's last update replaced (plugin.list → previousVersion), with its settings as they were before that update; one level deep. That file must still be signed as it was when it was replaced (the signer recorded beside it): another key, unsigned or an invalid signature is refused naming both, unless acceptSigner (its signerKey or fingerprint) or acceptUnsigned says yes, as for plugin.install. Its grant is kept, cut back to what that version asks for, without programs (only the user keeps those, from the plug-in's page). An error when no version is kept; nothing changes when the old module can't be written → the plug-in, as plugin.list lists it", always, rollback),
+        cmd!(query "plugin.rollback", "Go Back to Previous Plug-in Version", [], None, "{id, acceptSigner?, acceptUnsigned?}: goes back to the version the plug-in's last update replaced (plugin.list → previousVersion), with its settings as they were before that update; one level deep. That file must still be signed as it was when it was replaced (the signer recorded beside it): another key, unsigned or an invalid signature is refused naming both, unless acceptSigner (its signerKey or fingerprint) or acceptUnsigned says yes, as for plugin.install. A grant is for the code the user saw: going back to different code from this command keeps nothing allowed and clears the folders and hosts chosen in its settings (only Go Back, clicked by the user, keeps them, cut back to what that version asks for). An error when no version is kept; nothing changes when the old module can't be written → the plug-in, as plugin.list lists it", always, rollback),
         cmd!(query "plugin.enable", "Enable Plug-in", [], None, "{id, enabled?: bool = true}", always, enable),
         cmd!(query "plugin.grant", "Set Plug-in Permissions", [], None, "{id, grant}: replaces the grant with one that may repeat or leave out what is granted (revoking what it leaves out), never add to it: a permission, host, folder (or its write), program or wider program entry the plug-in doesn't have is an error and changes nothing. Only the user allows, when the plug-in asks or in the Plug-in Manager → granted", always, set_grant),
         cmd!(query "plugin.revoke", "Revoke Plug-in Permission", [], None, "{id, group: catalog|metadataWrite|libraryAdd|libraryRemove|libraryImport|pixels|crop|virtualCopy|secrets|print|network|fs|programs|certificate|sftp|hostKey, value?: the host, folder or program id, a trusted certificate as \"<host> <SHA-256 fingerprint>\" or a trusted SSH host key as \"<host>:<port> SHA256:…\" (none: all of the group)}: takes back one permission (a certificate or host key: the trust in it); the plug-in may ask for it again. A folder or host chosen in one of its settings is cleared there → granted", always, revoke),
         cmd!(query "plugin.stopBackground", "Stop Plug-in Background Work", [], None, "{id, kind: watch|timer, name: the watch's or timer's id}: stops a folder the plug-in watches or a timer it runs (plugin.list → background: [{kind, id, path?, recursive?, patterns?, everySeconds?, state: active|disabled|noHook|notGranted}]), as Stop in the Plug-in Manager does; it doesn't resume at the next start. The plug-in starts it again only from one of its commands → {stopped: whether it was running}", always, stop_background),
         cmd!(query "plugin.picture", "Plug-in Picture", [], None, "{id, picture?: header|icon (header), theme?: dark|light (dark)}: a plug-in's or pixel filter's own picture: its header for that interface theme, or its icon (the manifest's `header` and `icon`) → {svg: SVG text | null}", always, picture),
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
-        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
+        cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, dialogKeeps: \"fixed\" | \"untilQuit\" | \"acrossRestarts\" | null, how long its window keeps its size and place, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
         cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`. A plug-in is given at most 10,000 of the selected photos; the reply says `selectionLeftOut` for the rest", always, run),
         cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set. A folder setting's value is its path, a host setting's the host (\"\": none chosen); a secret setting has no value, only stored: whether one is kept (null with storeError when the secret store can't say)", always, settings),
@@ -2701,6 +2766,33 @@ pub(crate) mod tests {
 
     pub(crate) fn turn() -> MutexGuard<'static, ()> {
         TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The caps `docs/plugins.md` tells plug-in authors for a watched folder are the ones the host
+    /// enforces: a constant changed without the text (or the text without the constant) fails here.
+    #[test]
+    fn the_docs_state_the_watch_caps_the_host_enforces() {
+        let docs = include_str!("../../../../docs/plugins.md");
+        // 1000 -> "1,000"
+        let n = |v: usize| {
+            let digits = v.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        assert_eq!(n(1000), "1,000");
+        assert_eq!(n(200_000), "200,000");
+        assert_eq!(n(999), "999");
+        let scan =
+            format!("{} matching files or {} entries", n(crate::plugin_background::MAX_SCAN_FILES), n(crate::plugin_background::MAX_SCAN_ENTRIES));
+        assert!(docs.contains(&scan), "docs/plugins.md should say: {scan}");
+        let batch = format!("Batch at {} files/call", n(lcc_plugins::background::MAX_WATCH_FILES));
+        assert!(docs.contains(&batch), "docs/plugins.md should say: {batch}");
     }
 
     /// A plug-in publish service whose upload answers `{remoteId: "r1"}` and whose export hook
@@ -4031,6 +4123,7 @@ pub(crate) mod tests {
 
     #[test]
     fn commands_never_grant_and_a_run_or_prepare_step_the_user_started_leaves_an_ask() {
+        let _turn = turn();
         // commands never grant, and a run the user started leaves an ask
         {
             let id = "test.asks";
@@ -4119,7 +4212,6 @@ pub(crate) mod tests {
         }
         // agents cannot grant programs
         {
-            let _turn = turn();
             let mut s = Session::with_demo();
             let grant = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
             let _ = manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog");
@@ -4358,5 +4450,21 @@ pub(crate) mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog").unwrap();
         assert_eq!(missing, json!(false), "a program this machine lacks is listed as not installed");
         assert_eq!(present, json!(true), "and one it has as installed");
+    }
+
+    /// What was saved for a plug-in is forgotten only when the manager can tell that the plug-in is gone.
+    #[test]
+    fn a_plug_in_counts_as_gone_only_when_the_installed_ones_are_known() {
+        let ids = ["org.example.one".to_string()];
+        let mut seen = None;
+        assert!(gone_from(None, 1, &mut seen, &ids).is_empty(), "nothing is known before the manager is open");
+        assert_eq!(seen, None, "so the next call looks again");
+        let mut unread = Manager::in_memory();
+        unread.failed.push(lcc_plugins::Failed::new("plugins".into(), "permission denied".into()));
+        assert!(gone_from(Some(&unread), 1, &mut seen, &ids).is_empty(), "a folder that can't be read says nothing about what is in it");
+        let open = Manager::in_memory();
+        assert_eq!(gone_from(Some(&open), 2, &mut seen, &ids), ids, "one that isn't installed is gone");
+        assert!(gone_from(Some(&open), 2, &mut seen, &ids).is_empty(), "and is looked for once per change");
+        assert_eq!(gone_from(Some(&open), 3, &mut seen, &ids), ids, "a change makes it look again");
     }
 }

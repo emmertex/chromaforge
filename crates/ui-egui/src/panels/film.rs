@@ -138,7 +138,11 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             app.film_scroll = Some(vp.left());
             let painter = ui.painter().clone();
             let d = Draw::new(&painter, s);
+            app.film_queue.strip(app.renderer.frame());
             for (i, id) in ids.iter().enumerate() {
+                if Some(*id) == active {
+                    app.film_queue.active(i);
+                }
                 let cr = Rect::from_min_size(pos2(area.left() + i as f32 * pitch, area.top()), size.cell);
                 let local = Rect::from_min_size(pos2(i as f32 * pitch, 0.0), cr.size());
                 // centred when it is (partly) off screen; a click on a visible thumbnail leaves the strip alone
@@ -148,13 +152,18 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if !local.intersects(vp.expand2(vec2(pitch * 4.0, 0.0))) {
                     continue;
                 }
+                app.film_queue.cell(i, *id, local.intersects(vp));
                 one(app, ui, &d, *id, cr, local.intersects(vp), &size, thumb_px);
             }
             // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
             // and below them have no click handler, so a stray click there keeps a culling selection
             let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(cells.right(), area.bottom()));
-            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
-                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+            if after.width() > 0.5 {
+                let resp = ui.interact(after, egui::Id::new("film-after-last"), Sense::click());
+                app.popup_shield.photo(&resp);
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+                }
             }
         },
     );
@@ -213,6 +222,7 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
         Sense::click()
     };
     let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
+    app.popup_shield.photo(&resp);
     // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
     super::grid::request_thumb(app, id, thumb_px, 8);
     if let Some(photo) = app.session.catalog.photo(id).cloned() {

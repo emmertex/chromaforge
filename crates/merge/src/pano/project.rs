@@ -35,6 +35,8 @@ impl Projection {
                 }
                 Some((f * d[0].atan2(d[2]), f * d[1] / r))
             }
+            // `Auto` is resolved before anything is projected ([`super::choose_projection`]); here it is the one
+            // that can hold any field of view
             Projection::Spherical | Projection::Auto => {
                 let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 if n < 1e-12 {

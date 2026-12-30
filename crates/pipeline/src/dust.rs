@@ -141,7 +141,7 @@ impl DustField {
         let dips: Vec<f32> = (0..3)
             .filter_map(|c| {
                 let (a, b) = (disc[c] / nd as f64, ring[c] / nr as f64);
-                (b > 1e-5 && b < 0.9).then(|| (1.0 - a / b) as f32)
+                (b > 1e-5 && b < 0.9).then_some((1.0 - a / b) as f32)
             })
             .collect();
         if dips.is_empty() {

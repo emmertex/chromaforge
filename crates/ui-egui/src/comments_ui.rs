@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use chrono::DateTime;
@@ -141,18 +142,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let all = choices(app);
     let id = egui::Id::new("review-comments");
+    let esc = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let mut chosen: Option<u64> = None;
     let (mut again, mut closed) = (false, false);
     let current = app.review_comments.collection;
     let shown = egui::Window::new(tr("Review Comments"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .default_width(560.0)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(crate::dialog_window::Kind::Content, id, 560.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Review Comments"), Some("review-comments:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
@@ -221,13 +219,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
             });
+            // (no keys under them)
+            layout.footer(ui, |_| {});
         });
     crate::dialog_frame::ModalLayout::finish(ctx, id, shown.as_ref().map(|w| w.response.rect));
 
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
-    if closed {
+    if closed || esc {
         app.review_comments.open = false;
     }
     if let Some(a) = chosen.filter(|a| Some(*a) != current)
