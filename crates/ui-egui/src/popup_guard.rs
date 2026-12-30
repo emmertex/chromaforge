@@ -24,8 +24,9 @@ struct Seen {
     over: Option<u64>,
 }
 
-fn slot() -> Id {
-    Id::new("popup-guard")
+/// One per window: each has its own menus.
+fn slot(ctx: &Context) -> Id {
+    Id::new(("popup-guard", ctx.viewport_id()))
 }
 
 /// The open context menu's id: the foreground layer whose id is the open popup's, with a pointer position.
@@ -48,14 +49,15 @@ fn key(app: &crate::LccApp) -> u64 {
 
 /// Call after the frame is drawn.
 pub fn end(app: &crate::LccApp, ctx: &Context) {
+    let id = slot(ctx);
     let Some((popup, at)) = open_context_menu(ctx) else {
-        ctx.data_mut(|d| d.remove::<Seen>(slot()));
+        ctx.data_mut(|d| d.remove::<Seen>(id));
         return;
     };
-    let seen = ctx.data(|d| d.get_temp::<Seen>(slot())).filter(|s| s.popup == popup && s.at == at);
+    let seen = ctx.data(|d| d.get_temp::<Seen>(id)).filter(|s| s.popup == popup && s.at == at);
     // opened (or moved to the pointer) by this frame
     let Some(seen) = seen else {
-        ctx.data_mut(|d| d.insert_temp(slot(), Seen { popup, at, over: None }));
+        ctx.data_mut(|d| d.insert_temp(id, Seen { popup, at, over: None }));
         return;
     };
     let now = key(app);
@@ -64,10 +66,10 @@ pub fn end(app: &crate::LccApp, ctx: &Context) {
     let outside = click.is_some_and(|p| !ctx.layer_id_at(p).is_some_and(|l| matches!(l.order, Order::Foreground | Order::Tooltip)));
     if outside || esc || seen.over.is_some_and(|over| over != now) {
         Popup::close_id(ctx, popup);
-        ctx.data_mut(|d| d.remove::<Seen>(slot()));
+        ctx.data_mut(|d| d.remove::<Seen>(id));
         ctx.request_repaint();
     } else if seen.over.is_none() {
-        ctx.data_mut(|d| d.insert_temp(slot(), Seen { over: Some(now), ..seen }));
+        ctx.data_mut(|d| d.insert_temp(id, Seen { over: Some(now), ..seen }));
     }
 }
 

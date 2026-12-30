@@ -96,6 +96,9 @@ pub struct PhotoEntry {
     pub have: Depth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ghost: Option<Box<Ghost>>,
+    /// The key the photo had before [`Replica::rekey`]: another device may still list it under that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +745,9 @@ impl Replica {
                         ng.info = og.info.clone();
                     }
                 }
+            }
+            if let Some(e) = self.photos.get_mut(new) {
+                e.was = Some(old.to_string());
             }
             self.touch_photo(new, None);
         }

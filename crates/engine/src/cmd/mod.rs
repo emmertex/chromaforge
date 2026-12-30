@@ -31,6 +31,7 @@ pub mod device_sync;
 pub mod duplicates;
 mod edit;
 pub mod edit_in;
+pub(crate) mod embedded;
 mod enhance;
 mod expand;
 mod export;
@@ -374,6 +375,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(facets::specs());
         v.extend(quick::specs());
         v.extend(xmp::specs());
+        v.extend(embedded::specs());
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(catalog::specs());
         #[cfg(not(target_arch = "wasm32"))]

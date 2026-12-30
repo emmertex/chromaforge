@@ -582,6 +582,11 @@ impl BookCell {
     pub fn is_photo(&self) -> bool {
         matches!(self.content, CellContent::Photo { .. })
     }
+    /// Where the cell's content goes on a `trim`-sized page: its rectangle less its padding, in points. The one rule
+    /// for the page renderer, its text and the layout copy.
+    pub fn content_rect(&self, trim: lcc_layout::Size) -> lcc_layout::Rect {
+        self.rect.to_points(trim).inset(&self.padding.insets())
+    }
     pub fn photo_id(&self) -> Option<&str> {
         match &self.content {
             CellContent::Photo { photo, .. } => photo.as_deref(),

@@ -278,8 +278,8 @@ impl eframe::App for App {
     }
 }
 
-/// How long quitting waits for renders that are running (issue #620). A GPU render takes well under
-/// a second; anything slower gives way to quitting.
+/// How long quitting waits for renders that are running (issue #620), and for the temporary file of a write that was
+/// given up to be taken away. A GPU render takes well under a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The window's renderer (egui-wgpu): eframe's defaults, with the app's backend choice — one backend

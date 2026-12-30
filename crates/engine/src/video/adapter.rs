@@ -38,7 +38,11 @@ pub fn meta(s: &mut Session, id: PhotoId) -> Result<VideoMeta> {
     let info = be.probe(&path).map_err(|e| EngineError::Other(format!("can't read the video: {e}")))?;
     info.check().map_err(|e| EngineError::Other(format!("can't read the video: {e}")))?;
     let m = info.to_meta();
-    s.apply_unrecorded(Op::SetVideoMeta { id, meta: Some(m.clone()) })?;
+    // (kept from the record while an import is not over, as everything that fills in by itself: a video looked at then would
+    // count as changed by the user when the import is taken back)
+    if !s.photos_wait_for_import() {
+        s.apply_unrecorded(Op::SetVideoMeta { id, meta: Some(m.clone()) })?;
+    }
     Ok(m)
 }
 

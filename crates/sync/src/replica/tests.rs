@@ -292,6 +292,7 @@ fn a_photo_rekeyed_to_its_sha1_keeps_its_record_and_collections() {
     let row = a.cat.remove("p").unwrap();
     a.cat.insert("sha1:x".into(), row);
     assert!(a.r.rekey("p", "sha1:x"));
+    assert_eq!(a.r.photos.get("sha1:x").and_then(|e| e.was.as_deref()), Some("p"), "what others may still call it");
     assert!(!a.r.photos.contains_key("p") && a.r.members_of("c").any(|k| k == "sha1:x"));
     assert_eq!(a.r.collections_of("sha1:x").count(), 1);
     b.edit("p", "develop", json!({"exposure": 1.0}));

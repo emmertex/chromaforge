@@ -73,6 +73,8 @@ pub struct ReceivedJob {
     pub user: String,
     pub format: String,
     pub copies: i32,
+    /// The paper the job asked for (`media-size`), in hundredths of mm.
+    pub media_size: Option<[i32; 2]>,
     /// The printer options the job asked for (`media-col` members, `print-quality`, `sides`).
     pub media_type: Option<String>,
     pub media_source: Option<String>,
@@ -173,7 +175,10 @@ fn serve(mut s: TcpStream, config: &TestPrinterConfig, uri: &str, jobs: &Mutex<V
     }
     let body = got.get(end.saturating_add(4)..want.min(got.len())).unwrap_or(&[]);
     let resp = answer(body, config, uri, jobs);
-    reply_http(&mut s, "200 OK", &resp.encode())
+    match resp.encode() {
+        Ok(bytes) => reply_http(&mut s, "200 OK", &bytes),
+        Err(_) => reply_http(&mut s, "500 Internal Server Error", &[]),
+    }
 }
 
 fn reply_http(s: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
@@ -273,6 +278,9 @@ fn answer(body: &[u8], config: &TestPrinterConfig, uri: &str, jobs: &Mutex<Vec<R
             let job_str = |n: &str| req.attr(TAG_JOB, n).and_then(|a| a.values.first()).and_then(Value::as_str).map(str::to_string);
             let col = req.attr(TAG_JOB, "media-col").and_then(|a| a.values.first());
             let col_str = |n: &str| col.and_then(|c| c.member(n)).and_then(Value::as_str).map(str::to_string);
+            let size = col.and_then(|c| c.member("media-size"));
+            let dimension = |n: &str| size.and_then(|c| c.member(n)).and_then(Value::as_int);
+            let media_size = dimension("x-dimension").zip(dimension("y-dimension")).map(|(x, y)| [x, y]);
             let mut list = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             let job_id = i32::try_from(list.len()).unwrap_or(i32::MAX - 1).saturating_add(1);
             list.push(ReceivedJob {
@@ -281,6 +289,7 @@ fn answer(body: &[u8], config: &TestPrinterConfig, uri: &str, jobs: &Mutex<Vec<R
                 user: op_str("requesting-user-name").unwrap_or_default(),
                 format,
                 copies,
+                media_size,
                 media_type: col_str("media-type"),
                 media_source: col_str("media-source"),
                 print_quality: req.attr(TAG_JOB, "print-quality").and_then(|a| a.values.first()).and_then(Value::as_int),

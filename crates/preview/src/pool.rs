@@ -1,6 +1,8 @@
 //! Prioritized job pool with per-slot deduplication (highest priority, newest first).
 //! Native: worker threads (with optional fast-lane and background cap); wasm32: [`JobPool::run_inline`].
 //! [`JobPool::shutdown`] / Drop discard queued jobs and wait bounded for running ones (#620).
+//! A job that panics is logged and sends no [`Done`]; its slot is freed and its worker carries on. A caller
+//! that waits for an answer per job catches the panic inside the job.
 
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -174,7 +176,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                         let t0 = std::time::Instant::now();
                         // the slot is free again when the job ends, also if it panics
                         let _free = Free(&shared, e.slot, e.overtakes, background);
-                        let result = (e.job)();
+                        let Some(result) = run(e.job) else { continue };
                         let done = Done { slot: e.slot, key: e.key, result, ms: t0.elapsed().as_secs_f64() * 1000.0 };
                         if tx.send(done).is_err() {
                             break;
@@ -319,11 +321,24 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         while ran < n {
             let Some((e, background)) = take(&self.shared, false, false) else { break };
             let _free = Free(&self.shared, e.slot, e.overtakes, background);
-            let result = (e.job)();
-            let _ = self.tx.send(Done { slot: e.slot, key: e.key, result, ms: 0.0 });
+            if let Some(result) = run(e.job) {
+                let _ = self.tx.send(Done { slot: e.slot, key: e.key, result, ms: 0.0 });
+            }
             ran += 1;
         }
         ran
+    }
+}
+
+/// Run `job`; `None` when it panics (logged), so the thread running it lives on.
+fn run<R>(job: Job<R>) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        Ok(result) => Some(result),
+        Err(panic) => {
+            let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+            log::error!("job pool: a job failed unexpectedly: {}", why.unwrap_or("no message"));
+            None
+        }
     }
 }
 
@@ -394,7 +409,7 @@ impl<S: PartialEq, R> Drop for Free<'_, S, R> {
     }
 }
 
-/// Takes a worker off the live list when its thread ends (also when a job panicked).
+/// Takes a worker off the live list when its thread ends (also when it unwinds).
 #[cfg(not(target_arch = "wasm32"))]
 struct Ended<'a, S, R>(&'a Shared<S, R>);
 

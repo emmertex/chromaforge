@@ -265,6 +265,27 @@ pub(crate) const PASSTHROUGH_TAGS: [u16; 8] = [
     t::DEFAULT_USER_CROP,
 ];
 
+/// Our private tag for [`ColorData::white_extension_ev`] (beside the `.dcp` ones, 65101 and 65102): ASCII, the
+/// prefix and the number, so another writer's use of the same number is not taken for it.
+pub(crate) const WHITE_EXTENSION_TAG: u16 = 65103;
+const WHITE_EXTENSION_PREFIX: &str = "white-extension-ev:";
+/// The largest white extension written or read, in stops; a real one is under 1.
+const MAX_WHITE_EXTENSION_EV: f64 = 8.0;
+
+fn plausible_extension(ev: &f64) -> bool {
+    *ev > 0.0 && *ev <= MAX_WHITE_EXTENSION_EV
+}
+
+/// The tag's value for a white extension of `ev` stops, if it is one.
+pub(crate) fn white_extension_value(ev: f64) -> Option<lcc_tiff::Value> {
+    plausible_extension(&ev).then(|| lcc_tiff::Value::Ascii(format!("{WHITE_EXTENSION_PREFIX}{ev}")))
+}
+
+fn white_extension(ifd0: &Ifd, raw: &Ifd) -> f64 {
+    let text = raw.string(WHITE_EXTENSION_TAG).or_else(|| ifd0.string(WHITE_EXTENSION_TAG));
+    text.and_then(|t| t.strip_prefix(WHITE_EXTENSION_PREFIX)?.parse::<f64>().ok()).filter(plausible_extension).unwrap_or(0.0)
+}
+
 /// Colour tags: DNG puts them in IFD0, but some writers use the raw IFD; prefer the raw IFD.
 /// `order` is the file's byte order (for the binary gain-table-map tags).
 pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
@@ -280,7 +301,7 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
         as_shot_white_xy: get(t::AS_SHOT_WHITE_XY).filter(|v| v.len() == 2 && v[0] > 0.0 && v[1] > 0.0).map(|v| Xy::new(v[0], v[1])),
         baseline_exposure: get(t::BASELINE_EXPOSURE).and_then(first_finite).unwrap_or(0.0)
             + get(t::BASELINE_EXPOSURE_OFFSET).and_then(first_finite).unwrap_or(0.0),
-        white_extension_ev: 0.0,
+        white_extension_ev: white_extension(ifd0, raw),
         raw_baseline_exposure: 0.0,
         dng_baseline_exposure: None,
         passthrough: {

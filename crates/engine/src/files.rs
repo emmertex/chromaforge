@@ -34,6 +34,9 @@ fn finite_f32(v: f64) -> Option<f32> {
     f.is_finite().then_some(f)
 }
 
+/// What Lightroom writes for a lens the camera knew nothing of: one without electrical contacts, like a manual-focus
+/// Nikon AI or AI-S lens. Such a lens has no name here, as when its file is read (`lcc_meta::lens_spec_name`).
+const LIGHTROOM_UNKNOWN_LENS: &str = "0.0 mm f/0.0";
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -49,7 +52,7 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         maker_serial: serial_of(&m.maker_note_serial),
         lens_make: m.lens_make.clone().unwrap_or_default(),
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_name().unwrap_or_default(),
+        lens: m.lens_name().filter(|n| n.trim() != LIGHTROOM_UNKNOWN_LENS).unwrap_or_default(),
         maker_lens: maker_lens_of(m),
         focal_mm: m.focal_length.and_then(finite_f32),
         aperture: m.f_number.and_then(finite_f32),
@@ -91,6 +94,44 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
+}
+
+/// The longest camera, lens or maker name taken from a catalog's packet, in characters.
+const MAX_PACKET_NAME: usize = 256;
+
+/// Give a new record the camera, lens and exposure that the packet a Lightroom catalog keeps for its photo states, as a
+/// probe of the file would put them; what the packet doesn't state stays. The times and ISO in it can be rounded, and a lens
+/// can be named by its range alone: reading the original puts that right ([`crate::cmd::convert::fill_missing_meta`]).
+/// The serial number comes from the catalog's own table ([`crate::lightroom_catalog::EXIF_CAMERA_SERIAL`]).
+pub(crate) fn camera_from_packet(m: &mut Meta, packet: &lcc_meta::Metadata) {
+    let (read, _) = meta_of(packet);
+    let name = |s: &str| s.trim().chars().take(MAX_PACKET_NAME).collect::<String>();
+    let positive = |v: Option<f32>| v.filter(|v| v.is_finite() && *v > 0.0);
+    let (make, model) = (name(&read.camera_make), name(&read.camera_model));
+    if !make.is_empty() || !model.is_empty() {
+        if !make.is_empty() {
+            m.camera_make = make;
+        }
+        if !model.is_empty() {
+            m.camera_model = model;
+        }
+        m.camera = lcc_catalog::camera_label(&m.camera_make, &m.camera_model);
+    }
+    let lens = name(&read.lens);
+    if !lens.is_empty() {
+        m.lens = lens;
+    }
+    if !read.lens_make.trim().is_empty() {
+        m.lens_make = name(&read.lens_make);
+    }
+    if !read.shutter.is_empty() {
+        (m.shutter, m.exposure_time) = (read.shutter, read.exposure_time);
+    }
+    m.aperture = positive(read.aperture).or(m.aperture);
+    m.focal_mm = positive(read.focal_mm).or(m.focal_mm);
+    m.iso = read.iso.or(m.iso);
+    m.flash = read.flash.or(m.flash);
+    m.exposure_bias = read.exposure_bias.or(m.exposure_bias);
 }
 
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
@@ -2747,9 +2788,9 @@ impl PreviewRead {
 /// Why it exists: a 56 MB Fuji RAF keeps its JPEG in the first 5.6 MB (measured: `DSCF9492.RAF`),
 /// so reading the file whole to extract it costs ten times the bytes — and on a network share ten
 /// times the wait (measured on that file: 2.5 s local against 25.6 s over SMB). `embedded_preview`
-/// still needs the whole container, so the header comes back with the window; for a preview taken
-/// out of a container that carries no preview colour space of its own (Nikon's maker note) the
-/// whole-file fallback stays in charge.
+/// still needs the whole container, so the header comes back with the window. A preview whose colour
+/// space the container declares (Nikon's maker note) is answered by the plan route, which reads it
+/// ([`PreviewRead::adobe_rgb`]).
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2834,7 +2875,7 @@ const PLAN_PREFIX: u64 = 64 * 1024;
 /// this path's cost is the bytes read, not a promise about RSS.
 ///
 /// `None` — the caller's cue to read the file whole, exactly as when the header declines — when the
-/// planner says it cannot describe the file (NEF, ORF and PEF probe from samples; a structure it
+/// planner says it cannot describe the file (ORF and PEF probe from samples; a structure it
 /// does not trust), when the ranges it names do not fit the buffer or want most of the file, or when
 /// the quick path could not reproduce what the whole-file path shows (the two container facts
 /// below). The planner's contract is the one its corpus test asserts over real files (what it loaded
@@ -3667,6 +3708,10 @@ pub(crate) mod tests {
     struct Fixture {
         dng: bool,
         sony: bool,
+        /// A Nikon: with the two directories the writer makes, a NEF.
+        nikon: bool,
+        /// The Nikon maker note's `ColorSpace` (0x001e): 1 = sRGB, 2 = Adobe RGB.
+        nikon_space: Option<u16>,
         orientation: Option<u16>,
         /// EXIF `ColorSpace` (0xA001): 1 = sRGB, 0xFFFF with an "R03" InteropIndex = Adobe RGB.
         color_space: Option<u16>,
@@ -3690,6 +3735,18 @@ pub(crate) mod tests {
         }
         if what.sony {
             preview.set(t::MAKE, Value::Ascii("SONY".into()));
+        }
+        if what.nikon {
+            preview.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+        }
+        if let Some(space) = what.nikon_space {
+            // the note's own TIFF header, then a directory of one SHORT: ColorSpace
+            let mut note = b"Nikon\0\x02\x10\0\0II*\0\x08\0\0\0\x01\0\x1e\0\x03\0\x01\0\0\0".to_vec();
+            note.extend(space.to_le_bytes());
+            note.extend([0u8; 6]);
+            let mut exif = IfdBuilder::new();
+            exif.set(t::MAKER_NOTE, Value::Undefined(note));
+            preview.set_child(t::EXIF_IFD, exif);
         }
         if let Some(o) = what.orientation {
             preview.set(t::ORIENTATION, Value::Short(vec![o]));
@@ -3795,6 +3852,90 @@ pub(crate) mod tests {
                 (whole.width, whole.height, whole.data),
                 "{edge} px: the plan and the whole file agree"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A JPEG of `w` × `h` with strong colours, so an Adobe RGB declaration changes its pixels.
+    fn colourful_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 23 % 233) as u8).collect();
+        encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+    }
+
+    /// A portrait, Adobe RGB NEF with a full-size and a smaller preview, and a sensor strip.
+    fn portrait_adobe_nef(big: &[u8], small: &[u8]) -> Vec<u8> {
+        let what = Fixture { nikon: true, nikon_space: Some(2), orientation: Some(6), ..Default::default() };
+        tiff_with_preview_strips(big, &[small], 400_000, what)
+    }
+
+    /// A NEF's header probe reads sensor samples, but its preview needs none of them: the preview is
+    /// read in part, with the JPEG, colour space and orientation the whole file gives, while the
+    /// header plan still asks for everything.
+    #[test]
+    fn a_nef_preview_is_read_in_part() {
+        use lcc_raw::sparse::{HeaderPlan, Ranges, header_plan};
+        let (big, small) = (colourful_jpeg(96, 64), colourful_jpeg(48, 32));
+        let file = portrait_adobe_nef(&big, &small);
+        assert_eq!(lcc_raw::probe(&file), Some(lcc_raw::RawFormat::Nef), "the premise");
+        assert_eq!(lcc_raw::embedded_preview_color_space(&file), Some(lcc_raw::PreviewColorSpace::AdobeRgb), "the premise");
+        let mut loaded = Ranges::new();
+        loaded.insert(0, file.len() as u64);
+        assert_eq!(header_plan(&file, &loaded), HeaderPlan::Whole("its header probe reads samples"));
+
+        let dir = crate::tests_xmp::temp_dir("preview-plan-nef");
+        let path = dir.join("portrait.nef").to_string_lossy().into_owned();
+        std::fs::write(&path, &file).unwrap();
+        for (edge, jpeg) in [(48, &small), (49, &big), (usize::MAX, &big)] {
+            let (header, window, read) = preview_window(&path, edge).expect("the file reads").expect("a NEF's preview is planned");
+            assert!(read.planned && read.adobe_rgb, "{read:?}");
+            assert!(read.fraction() < 0.5, "the sensor strip is not read: {read:?}");
+            assert!(&window == jpeg, "the JPEG the whole file would pick for {edge}");
+            let quick = quick_image_srgb(&header, &window, read.adobe_rgb, edge).expect("the window decodes");
+            let whole = embedded_preview_srgb(&file, edge).expect("the whole file decodes too");
+            assert!(quick.height > quick.width, "portrait");
+            assert_eq!((quick.width, quick.height, quick.data), (whole.width, whole.height, whole.data), "{edge} px");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A NEF cut short, or with preview pointers that lead nowhere, shows what reading it whole
+    /// shows: the same picture or none, never another one.
+    #[test]
+    fn a_damaged_nef_shows_what_the_whole_file_shows() {
+        let (big, small) = (colourful_jpeg(96, 64), colourful_jpeg(48, 32));
+        let file = portrait_adobe_nef(&big, &small);
+        let at = |jpeg: &[u8]| file.windows(jpeg.len()).position(|w| w == jpeg).expect("the file holds the JPEG");
+        let mut damaged: Vec<(String, Vec<u8>)> = Vec::new();
+        for jpeg in [&big, &small] {
+            let start = at(jpeg);
+            for cut in [start, start + 2, start + jpeg.len() / 2, start + jpeg.len()] {
+                damaged.push((format!("cut at {cut}"), file[..cut].to_vec()));
+            }
+            // the pointer to this JPEG leads past the end of the file
+            let mut lying = file.clone();
+            let pointer = (start as u32).to_le_bytes();
+            let hits: Vec<usize> = (0..lying.len() - 4).filter(|&i| lying[i..i + 4] == pointer).collect();
+            assert!(!hits.is_empty(), "the premise: the file points at the JPEG");
+            for i in hits {
+                lying[i..i + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+            }
+            damaged.push((format!("pointer to {start} past the end"), lying));
+            // the pointer leads to bytes that are no JPEG
+            let mut blank = file.clone();
+            blank[start..start + 4].fill(0);
+            damaged.push((format!("no JPEG at {start}"), blank));
+        }
+        damaged.push(("half the sensor strip".into(), file[..file.len() - 200_000].to_vec()));
+
+        let dir = crate::tests_xmp::temp_dir("preview-plan-nef-damaged");
+        let path = dir.join("damaged.nef").to_string_lossy().into_owned();
+        let loader = fs_preview_loader();
+        for (what, bytes) in &damaged {
+            std::fs::write(&path, bytes).unwrap();
+            for edge in [48, 512, usize::MAX] {
+                let pixels = |p: Option<lcc_raster::Rgba8>| p.map(|p| (p.width, p.height, p.data));
+                assert_eq!(pixels(loader(&path, edge)), pixels(embedded_preview_srgb(bytes, edge)), "{what}, {edge} px");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6886,13 +7027,15 @@ pub(crate) mod tests {
         ] {
             assert_eq!(finite_wb(bad), None, "{bad:?}");
         }
-        // a sane white point probes with its balance, a hostile one probes without (and still probes)
+        // a sane white point probes with its balance; a hostile one still probes, and counts as not stated (the balance
+        // is daylight's, D65)
         let ok = probe_bytes("a.dng", &dng_with_white_point([0.3127, 0.3290])).expect("the DNG probes");
         let wb = ok.as_shot_wb.expect("a finite white point gives a balance");
         assert!(wb.0.is_finite() && wb.1.is_finite(), "{wb:?}");
         for hostile in [[f64::INFINITY, 0.3290], [0.3127, f64::INFINITY], [f64::INFINITY, f64::INFINITY]] {
             let info = probe_bytes("a.dng", &dng_with_white_point(hostile)).expect("a hostile white point still probes");
-            assert_eq!(info.as_shot_wb, None, "{hostile:?}");
+            let (kelvin, tint) = info.as_shot_wb.expect("a file that states no usable white has daylight's");
+            assert!((kelvin - 6500.0).abs() < 50.0 && tint.is_finite(), "{hostile:?}: {kelvin} {tint}");
             assert_eq!(info.kind, MediaKind::Raw);
         }
     }
@@ -7450,5 +7593,26 @@ pub(crate) mod tests {
         assert!(read_prefix_at(&mut file, &p, 15, 20).is_err(), "said to be 20 bytes, is 10");
         assert!(read_prefix_at(&mut file, &p, 10, 20).is_ok());
         assert!(read_prefix_at(&mut file, &p, 10, 10).is_ok(), "and again, the offset is rewound");
+    }
+
+    #[test]
+    fn a_file_that_names_its_lens_as_unknown_is_given_no_lens_name() {
+        let lens = |name: &str| meta_of(&lcc_meta::Metadata { lens_model: Some(name.into()), ..Default::default() }).0.lens;
+        assert_eq!(lens("0.0 mm f/0.0"), "");
+        assert_eq!(lens(" 0.0 mm f/0.0 "), "");
+        assert_eq!(lens("50.0 mm f/1.8"), "50.0 mm f/1.8");
+    }
+
+    #[test]
+    fn a_packet_that_states_only_make_or_model_leaves_the_other() {
+        let read = |make: Option<&str>, model: Option<&str>| {
+            let mut m = Meta { camera_make: "Canon".into(), camera_model: "EOS R5".into(), camera: "Canon EOS R5".into(), ..Default::default() };
+            let packet = lcc_meta::Metadata { make: make.map(Into::into), model: model.map(Into::into), ..Default::default() };
+            camera_from_packet(&mut m, &packet);
+            (m.camera_make, m.camera_model)
+        };
+        assert_eq!(read(None, Some("EOS R6")), ("Canon".into(), "EOS R6".into()));
+        assert_eq!(read(Some("Canon Inc."), None), ("Canon Inc.".into(), "EOS R5".into()));
+        assert_eq!(read(None, None), ("Canon".into(), "EOS R5".into()));
     }
 }

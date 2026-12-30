@@ -91,6 +91,14 @@ pub const WHATS_NEW_LOOK: Look = Look { h2: (14.0, 8.0), h3: (12.5, 6.0) };
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const UPDATE_LOOK: Look = Look { h2: (13.5, 6.0), h3: (12.5, 4.0) };
 
+/// A section's heading in the app's language. "Highlights" is a release's most important changes here, not the tone.
+fn section_name(heading: &str) -> &str {
+    match heading.trim() {
+        "Highlights" => crate::i18n::tr("release notes|Highlights"),
+        other => crate::i18n::tr(other),
+    }
+}
+
 struct Drawer<'a> {
     t: &'a Tokens,
     look: Look,
@@ -106,10 +114,10 @@ impl Drawer<'_> {
         let l = line.trim_end();
         if let Some(h) = l.strip_prefix("### ") {
             ui.add_space(self.look.h3.1);
-            ui.label(egui::RichText::new(tr(h)).font(t.semibold(self.look.h3.0)).color(t.text));
+            ui.label(egui::RichText::new(section_name(h)).font(t.semibold(self.look.h3.0)).color(t.text));
         } else if let Some(h) = l.strip_prefix("## ") {
             ui.add_space(self.look.h2.1);
-            ui.label(egui::RichText::new(tr(h)).font(t.semibold(self.look.h2.0)).color(t.text));
+            ui.label(egui::RichText::new(section_name(h)).font(t.semibold(self.look.h2.0)).color(t.text));
         } else if l.starts_with("# ") || l.is_empty() {
         } else if let Some(b) = l.strip_prefix("- ") {
             self.inline(ui, tr(b), true);
@@ -227,7 +235,6 @@ fn loaded_id(open: u64) -> egui::Id {
     egui::Id::new(("whats-new-loaded", open))
 }
 
-#[cfg(test)]
 pub fn loaded(ctx: &egui::Context, open: u64) -> usize {
     ctx.data(|d| d.get_temp::<usize>(loaded_id(open))).unwrap_or(0)
 }
@@ -238,7 +245,31 @@ pub fn total() -> usize {
 }
 
 pub fn whats_new(ui: &mut egui::Ui, t: &Tokens, open: u64) -> Option<String> {
-    sections_view(ui, t, open, parsed())
+    let clicked = sections_view(ui, t, open, parsed());
+    if loaded(ui.ctx(), open) < parsed().len() {
+        return clicked;
+    }
+    ui.add_space(8.0);
+    let url = older_releases();
+    let r = ui.link(crate::i18n::tr("Older releases")).on_hover_text(url.as_str());
+    crate::widgets::register(ui.ctx(), "link:whatsNewOlder", r.rect);
+    if r.clicked() { Some(url) } else { clicked }
+}
+
+/// The page that lists every release: What's New holds the newest only.
+pub fn older_releases() -> String {
+    format!("{}/releases", lcc_brand::REPOSITORY.trim_end_matches('/'))
+}
+
+/// A group's header: `26.52.0 (2026-12-21)` as "26.52.0 · 21 Dec 2026" in the app's language; anything else as written,
+/// translated when a catalog has it.
+pub fn header(heading: &str) -> String {
+    let dated = heading.strip_suffix(')').and_then(|h| h.rsplit_once(" (")).filter(|(_, date)| lcc_notes::valid_date(date));
+    match dated.and_then(|(version, date)| Some((version, crate::i18n::date_pill(date)?))) {
+        Some((version, date)) => format!("{version} · {date}"),
+        None if heading == lcc_notes::UNRELEASED => crate::i18n::tr("Not released yet").to_string(),
+        None => crate::i18n::tr(heading).to_string(),
+    }
 }
 
 pub(crate) fn sections_view(ui: &mut egui::Ui, t: &Tokens, open: u64, all: &[Section<'_>]) -> Option<String> {
@@ -253,7 +284,7 @@ pub(crate) fn sections_view(ui: &mut egui::Ui, t: &Tokens, open: u64, all: &[Sec
             }
             continue;
         }
-        let title = egui::RichText::new(crate::i18n::tr(section.heading)).font(t.semibold(WHATS_NEW_LOOK.h2.0)).color(t.text);
+        let title = egui::RichText::new(header(section.heading)).font(t.semibold(WHATS_NEW_LOOK.h2.0)).color(t.text);
 
         let open_id = id.with(("open", n));
         let is_open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(n == 0);
@@ -378,9 +409,9 @@ mod tests {
     }
 
     #[test]
-    fn the_joined_whats_new_is_cut_into_dated_sections_without_loss() {
+    fn the_joined_whats_new_is_cut_into_releases_without_loss() {
         let all = parsed();
-        assert!(all.len() > FIRST_BATCH + NEXT_BATCH, "more than a few batches: {}", all.len());
+        assert!(all.len() > FIRST_BATCH, "more than one batch: {}", all.len());
         let shown: usize = all.iter().map(|s| s.lines.len()).sum();
         let written = crate::panels::dialogs::WHATS_NEW.lines().filter(|l| !l.is_empty() && !l.starts_with("# ") && !l.starts_with("## ")).count();
         assert_eq!(shown, written, "every line is in some section");

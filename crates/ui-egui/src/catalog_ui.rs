@@ -53,6 +53,9 @@ pub enum CatalogDialog {
 
     #[cfg(not(target_arch = "wasm32"))]
     RestoreCatalog(crate::restore_ui::Chosen),
+
+    /// What a check, a preview or a transfer of the metadata inside image files came to (issue #2258).
+    EmbeddedSync(crate::embedded_ui::Shown),
 }
 
 #[derive(Default)]
@@ -65,6 +68,9 @@ pub struct CatalogUi {
 
     /// Why a new catalog didn't get the chosen backup schedule, to be said on the next frame.
     pub defaults_error: Option<String>,
+
+    /// Work on the metadata inside image files that its window waits for.
+    pub embedded: crate::embedded_ui::EmbeddedUi,
 }
 
 pub fn welcome(app: &mut LccApp, foreign: Vec<String>) {
@@ -269,6 +275,14 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "photo.readMetadataFromFile" | "photo.saveMetadataToFile" if !p.get("confirmed").and_then(Value::as_bool).unwrap_or(false) => {
             return xmp_conflict(app, id, p);
         }
+        _ if crate::menubar::is_image_file_job(id) => {
+            if p.get("show").and_then(Value::as_bool) != Some(true) {
+                // a script's call is the engine's own, unless a person waits for a job
+                return crate::embedded_ui::free(app).err().map(Err);
+            }
+            crate::embedded_ui::start(app, id, p)
+        }
+        "photo.embeddedMetadataPump" => return crate::embedded_ui::taken(app).map(Ok),
         "library.refine" if !p.get("confirmed").and_then(Value::as_bool).unwrap_or(false) => return refine_question(app),
         _ => return None,
     })
@@ -368,7 +382,8 @@ fn kind(dialog: &CatalogDialog) -> crate::dialog_window::Kind {
         | CatalogDialog::NewCatalog { .. }
         | CatalogDialog::Settings { .. }
         | CatalogDialog::ExportCatalog { .. }
-        | CatalogDialog::ImportCatalog { .. } => Kind::Form,
+        | CatalogDialog::ImportCatalog { .. }
+        | CatalogDialog::EmbeddedSync(_) => Kind::Form,
         CatalogDialog::RestoreCatalog(_) => Kind::Content,
     }
 }
@@ -400,6 +415,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         CatalogDialog::XmpConflict { .. } => "Save Metadata to File",
         CatalogDialog::Refine { .. } => "Refine Photos",
         CatalogDialog::RestoreCatalog(_) => "Restore Catalog from Backup",
+        CatalogDialog::EmbeddedSync(_) => "Metadata in Image Files",
     };
     let mut close = false;
     let mut action: Option<(String, Value)> = None;
@@ -455,6 +471,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
                 CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::body(app, ui, &t, chosen),
+                CatalogDialog::EmbeddedSync(shown) => crate::embedded_ui::body(app, ui, &t, shown, &mut action),
                 CatalogDialog::Refine { picks, unflagged } => {
                     ui.label(crate::i18n::tr("Refine Photos unflags the picked photos in view and rejects the unflagged ones. Rejected photos stay as they are."));
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("Picks to unflag: {n}", n = picks)).strong());
@@ -492,6 +509,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if let Some((cmd, params)) = action {
         let prev = app.catalog_ui.dialog.take();
+        if cmd == crate::embedded_ui::FILTER {
+            crate::embedded_ui::to_grid(app);
+        }
         let r = app.run(&cmd, params);
 
         // tasks are running: the window stays behind the question, so Cancel leaves it as it was (Switch Anyway closes it)
@@ -552,6 +572,7 @@ fn foot(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut CatalogDialog, close: 
             }
         }
         CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::foot(ui, chosen, close, action),
+        CatalogDialog::EmbeddedSync(shown) => crate::embedded_ui::foot(app, ui, shown, close, action),
         CatalogDialog::Refine { .. } => {
             if buttons(ui, "Refine", "button:refineConfirm", close) {
                 *action = Some(("library.refine".into(), json!({"confirmed": true})));
@@ -763,16 +784,6 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &
     });
 }
 
-/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
-fn size_text(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b >> 10),
-        b => format!("{b} B"),
-    }
-}
-
 /// Where backups go and what goes in them.
 fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
     let mut dir = s["backupDir"].as_str().unwrap_or("").to_string();
@@ -795,7 +806,7 @@ fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
         crate::widgets::register(ui.ctx(), "check:catalogBackupGenfill", r.rect);
         s["backupGenfill"] = json!(b);
         if let Some(bytes) = s["genfillBytes"].as_u64() {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = size_text(bytes))).weak());
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = crate::i18n::file_size(bytes))).weak());
         }
     }
 }

@@ -905,6 +905,25 @@ fn the_settings_checkbox_says_so_when_it_cannot_be_saved() {
     assert!(!h.app.session.updater.prefs().check_at_startup, "the box shows what is stored: off");
 }
 
+/// The update dialog shows a release the way What's New does: the short bullets, not the detail under them, the issue
+/// numbers or the sections for people who build the app.
+#[test]
+fn the_release_notes_show_only_the_short_bullets() {
+    let dir = Scratch::new("notes-short");
+    let mut h = app_with(services());
+    let notes = "# 9.9.9 (2026-12-21)\n\n## Library\n\n- **Faster grid.** (#123)\n  - Rows are kept (#123).\n\n## Development\n\n- A new lint.\n";
+    let _ = offer_with_notes(&mut h, &dir, "9.9.9", lcc_engine::update::Kind::Archive, notes);
+    ask(&mut h, "ui.menu.invoke", json!({"id": "app.checkForUpdates"}));
+    for _ in 0..10 {
+        h.step();
+    }
+    let text = h.painted_text().join("\n");
+    assert!(text.contains("Library") && text.contains("Faster grid."), "{text}");
+    for hidden in ["Rows are kept", "#123", "Development", "A new lint"] {
+        assert!(!text.contains(hidden), "{hidden:?} is on the release page only: {text}");
+    }
+}
+
 #[test]
 fn the_release_notes_show_inline_markup_and_open_their_links() {
     use std::sync::{Arc, Mutex};

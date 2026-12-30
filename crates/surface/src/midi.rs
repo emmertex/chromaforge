@@ -91,10 +91,12 @@ pub fn parse_id(id: &str) -> Option<(&str, u8, Option<u16>)> {
     let rest = id.strip_prefix("midi.")?;
     let mut parts = rest.split('.');
     let kind = parts.next()?;
-    let channel: u8 = parts.next()?.parse().ok().filter(|c| (1..=16).contains(c))?;
+    // one way to write each id: digits only, no leading zero
+    let plain = |s: &str| (s == "0" || s.starts_with(|c: char| ('1'..='9').contains(&c))).then(|| s.parse::<u16>().ok()).flatten();
+    let channel = u8::try_from(plain(parts.next()?)?).ok().filter(|c| (1..=16).contains(c))?;
     let number = match kind {
-        "cc" | "note" => Some(parts.next()?.parse::<u16>().ok().filter(|n| *n <= 127)?),
-        "nrpn" => Some(parts.next()?.parse::<u16>().ok().filter(|n| *n <= NRPN_MAX)?),
+        "cc" | "note" => Some(plain(parts.next()?).filter(|n| *n <= 127)?),
+        "nrpn" => Some(plain(parts.next()?).filter(|n| *n <= NRPN_MAX)?),
         "pb" => None,
         _ => return None,
     };
@@ -238,12 +240,18 @@ impl Default for MidiControl {
 /// The least part of the range a control may cover (1 %).
 pub const MIN_SPAN: f64 = 0.01;
 
+/// Whether a range from `from` to `to` is at least [`MIN_SPAN`] wide (0.20 to 0.21 comes out a hair under).
+pub fn wide_enough(from: f64, to: f64) -> bool {
+    (to - from).abs() >= MIN_SPAN - 1e-9
+}
+
 impl MidiControl {
     /// The range it covers, made safe (finite, within 0…1, at least [`MIN_SPAN`] wide; the whole
     /// range otherwise).
     pub fn range(&self) -> (f64, f64) {
         let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
-        if ok(self.from) && ok(self.to) && (self.to - self.from).abs() >= MIN_SPAN { (self.from, self.to) } else { (0.0, 1.0) }
+        // (the slack: 0.21 - 0.20 comes out a hair under 0.01)
+        if ok(self.from) && ok(self.to) && wide_enough(self.from, self.to) { (self.from, self.to) } else { (0.0, 1.0) }
     }
 
     /// Where in the value's range the control at `position` (0…1) puts it.
@@ -356,6 +364,8 @@ const DATA_LOW: u8 = 38;
 /// Data increment and decrement.
 const DATA_UP: u8 = 96;
 const DATA_DOWN: u8 = 97;
+/// Picks a registered parameter (RPN): the data entry that follows is no longer an NRPN's.
+const RPN_PICK: [u8; 2] = [100, 101];
 
 /// One channel's NRPN state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -397,27 +407,81 @@ pub fn nrpn_message(channel: u8, parameter: u16, position: f64) -> Option<Vec<u8
 }
 
 /// Raw MIDI in, surface input out. Keeps what it needs between messages: the recent values of
-/// controls whose mode isn't set (to guess it), and each channel's NRPN parameter.
+/// controls whose mode isn't set (to guess it), each port's and channel's NRPN parameter, and
+/// which pitch bend faders use their low 7 bits.
 #[derive(Debug, Default)]
 pub struct Decoder {
     history: BTreeMap<String, Vec<u8>>,
-    /// Channel (0–15) → its NRPN state.
-    nrpn: BTreeMap<u8, Nrpn>,
+    /// Controls seen to be a button or to have ends: the guess stays, also once the values that
+    /// showed it have left the history.
+    settled: BTreeMap<String, CcMode>,
+    /// (Port, channel 0–15) → its NRPN state.
+    nrpn: BTreeMap<(String, u8), Nrpn>,
+    /// (Port, channel) of the pitch bends that have sent low bits: 14 bits.
+    fine_bends: BTreeSet<(String, u8)>,
 }
+
+/// At most this many (port, channel) states are kept.
+const MAX_PORT_STATES: usize = MAX_PORTS * 16;
 
 impl Decoder {
     /// What a control change of a control with no mode set probably is, from what it sent.
     pub fn guessed(&self, id: &str) -> Option<CcMode> {
-        self.history.get(id).and_then(|h| guess_mode(h))
+        self.settled.get(id).copied().or_else(|| self.history.get(id).and_then(|h| guess_mode(h)))
+    }
+
+    /// Whether the guess for `id` has settled (it was seen to be a button or to have ends).
+    pub fn is_settled(&self, id: &str) -> bool {
+        self.settled.contains_key(id)
+    }
+
+    /// Forget what `port` picked and showed (it closed).
+    pub fn forget_port(&mut self, port: &str) {
+        self.nrpn.retain(|(p, _), _| p != port);
+        self.fine_bends.retain(|(p, _)| p != port);
+    }
+
+    /// Keep one more value of a control with no mode set, and its guess.
+    fn note_value(&mut self, control: &str, value: u8) {
+        // bounded: a device sweeping every CC can't grow this without end
+        if self.history.len() >= MAX_CONTROLS && !self.history.contains_key(control) {
+            self.history.clear();
+            self.settled.clear();
+        }
+        let h = self.history.entry(control.to_string()).or_default();
+        h.push(value);
+        if h.len() > HISTORY {
+            h.remove(0);
+        }
+        // an endless knob sends small steps: a button's 127 and 0, or several different values
+        // no step has, are not one, however the control moves later
+        let mut far: Vec<u8> = h.iter().copied().filter(|v| matches!(v, 16..=48 | 80..=112)).collect();
+        far.sort_unstable();
+        far.dedup();
+        match guess_mode(h) {
+            Some(m @ CcMode::Button) => _ = self.settled.insert(control.to_string(), m),
+            Some(m @ CcMode::Absolute) if far.len() >= 3 => _ = self.settled.insert(control.to_string(), m),
+            _ => {}
+        }
     }
 
     /// An NRPN message's input: `None` when the control change isn't NRPN (it is then an
     /// ordinary control), `Some(None)` when it is NRPN but moves nothing yet.
-    fn nrpn(&mut self, channel: u8, cc: u8, value: u8) -> Option<Option<(String, Input)>> {
-        let picked = self.nrpn.get(&channel).and_then(Nrpn::parameter);
+    fn nrpn(&mut self, port: &str, channel: u8, cc: u8, value: u8) -> Option<Option<(String, Input)>> {
+        let key = (port.to_string(), channel);
+        if RPN_PICK.contains(&cc) {
+            self.nrpn.remove(&key);
+            return None;
+        }
+        let picked = self.nrpn.get(&key).and_then(Nrpn::parameter);
         let state = match cc {
-            NRPN_PICK_HIGH | NRPN_PICK_LOW => self.nrpn.entry(channel).or_default(),
-            DATA_HIGH | DATA_LOW | DATA_UP | DATA_DOWN if picked.is_some() => self.nrpn.entry(channel).or_default(),
+            NRPN_PICK_HIGH | NRPN_PICK_LOW => {
+                if self.nrpn.len() >= MAX_PORT_STATES && !self.nrpn.contains_key(&key) {
+                    self.nrpn.clear();
+                }
+                self.nrpn.entry(key).or_default()
+            }
+            DATA_HIGH | DATA_LOW | DATA_UP | DATA_DOWN if picked.is_some() => self.nrpn.entry(key).or_default(),
             _ => return None,
         };
         let value = value.min(127);
@@ -431,6 +495,8 @@ impl Decoder {
                 // a new parameter starts from its own value
                 if state.parameter() != picked {
                     state.data_high = None;
+                    state.data_low = 0;
+                    state.fine = false;
                 }
                 return Some(None);
             }
@@ -459,13 +525,20 @@ impl Decoder {
         Some(Some((control, input)))
     }
 
-    /// The surface input `bytes` make, if any, with the control's id.
+    /// The surface input `bytes` make, if any, with the control's id (one port's messages; see
+    /// [`Decoder::decode_from`]).
     pub fn decode(&mut self, bytes: &[u8], settings: &MidiSettings) -> Option<(String, Input)> {
+        self.decode_from("", bytes, settings)
+    }
+
+    /// The surface input `bytes` from `port` make, if any, with the control's id.
+    pub fn decode_from(&mut self, port: &str, bytes: &[u8], settings: &MidiSettings) -> Option<(String, Input)> {
         let msg = parse(bytes)?;
         if let Message::ControlChange { channel, cc, value } = msg
-            && let Some(nrpn) = self.nrpn(channel, cc, value)
+            && let Some(nrpn) = self.nrpn(port, channel, cc, value)
         {
-            return nrpn;
+            let (control, input) = nrpn?;
+            return Some(ranged(control, input, settings));
         }
         let control = control_id(msg);
         let input = match msg {
@@ -476,20 +549,21 @@ impl Decoder {
                     Input::Release { control: control.clone() }
                 }
             }
-            Message::PitchBend { value, .. } => Input::Position { control: control.clone(), position: f64::from(value.min(16383)) / 16383.0 },
+            Message::PitchBend { channel, value } => {
+                let value = value.min(16383);
+                let key = (port.to_string(), channel);
+                if value & 0x7F != 0 && self.fine_bends.len() < MAX_PORT_STATES {
+                    self.fine_bends.insert(key.clone());
+                }
+                // a fader that only ever sends the high 7 bits (SMC-Mixer) reaches the top at 127
+                let position = if self.fine_bends.contains(&key) { f64::from(value) / 16383.0 } else { f64::from(value >> 7) / 127.0 };
+                Input::Position { control: control.clone(), position }
+            }
             Message::ControlChange { value, .. } => {
                 let mode = match settings.controls.get(&control) {
                     Some(c) => c.mode,
                     None => {
-                        let h = self.history.entry(control.clone()).or_default();
-                        h.push(value);
-                        if h.len() > HISTORY {
-                            h.remove(0);
-                        }
-                        // bounded: a device sweeping every CC can't grow this without end
-                        if self.history.len() > MAX_CONTROLS {
-                            self.history.clear();
-                        }
+                        self.note_value(&control, value);
                         self.guessed(&control).unwrap_or_default()
                     }
                 };
@@ -512,13 +586,17 @@ impl Decoder {
                 }
             }
         };
-        // a control covering part of the value's range
-        let input = match (input, settings.controls.get(&control)) {
-            (Input::Position { control: c, position }, Some(own)) => Input::Position { control: c, position: own.to_value(position) },
-            (input, _) => input,
-        };
-        Some((control, input))
+        Some(ranged(control, input, settings))
     }
+}
+
+/// A control covering part of the value's range: where its position puts the value.
+fn ranged(control: String, input: Input, settings: &MidiSettings) -> (String, Input) {
+    let input = match (input, settings.controls.get(&control)) {
+        (Input::Position { control: c, position }, Some(own)) => Input::Position { control: c, position: own.to_value(position) },
+        (input, _) => input,
+    };
+    (control, input)
 }
 
 #[cfg(test)]
@@ -712,5 +790,117 @@ mod tests {
         assert_eq!(s.controls.len(), 1);
         assert_eq!(s.controls["midi.cc.1.1"].name.chars().count(), 40);
         assert!(s.ports.is_empty());
+    }
+
+    #[test]
+    fn an_nrpn_control_covers_only_its_part_of_the_range() {
+        let mut s = MidiSettings::default();
+        s.controls.insert("midi.nrpn.1.5".into(), MidiControl { from: 1.0, to: 0.0, ..Default::default() });
+        let mut d = Decoder::default();
+        d.decode(&[0xB0, 99, 0], &s);
+        d.decode(&[0xB0, 98, 5], &s);
+        let (_, input) = d.decode(&[0xB0, 6, 0x7F], &s).unwrap();
+        assert_eq!(input, Input::Position { control: "midi.nrpn.1.5".into(), position: 0.0 }, "turned round: the top is the bottom");
+    }
+
+    #[test]
+    fn a_7_bit_pitch_bend_fader_reaches_the_top() {
+        let s = MidiSettings::default();
+        let at = |d: &mut Decoder, b: &[u8]| match d.decode(b, &s) {
+            Some((_, Input::Position { position, .. })) => position,
+            other => panic!("{other:?}"),
+        };
+        let mut d = Decoder::default();
+        assert_eq!(at(&mut d, &[0xE0, 0, 0]), 0.0);
+        assert_eq!(at(&mut d, &[0xE0, 0, 127]), 1.0, "a fader that only sends the high 7 bits");
+        // once the low bits are used, the fader is 14 bits, also where they happen to be 0
+        let mut d = Decoder::default();
+        at(&mut d, &[0xE0, 5, 10]);
+        assert!((at(&mut d, &[0xE0, 0, 64]) - 8192.0 / 16383.0).abs() < 1e-12);
+        assert!((at(&mut d, &[0xE0, 0, 127]) - 16256.0 / 16383.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_range_of_exactly_one_percent_counts() {
+        for (from, to) in [(0.20, 0.21), (0.21, 0.20), (0.99, 1.0), (0.57, 0.58)] {
+            assert_eq!(MidiControl { from, to, ..Default::default() }.range(), (from, to));
+        }
+        assert_eq!(MidiControl { from: 0.20, to: 0.2099, ..Default::default() }.range(), (0.0, 1.0));
+    }
+
+    #[test]
+    fn picking_an_rpn_lets_go_of_the_nrpn_parameter() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        d.decode(&[0xB0, 99, 0], &s);
+        d.decode(&[0xB0, 98, 5], &s);
+        for pick in [[0xB0, 101, 0], [0xB0, 100, 0]] {
+            d.decode(&pick, &s);
+        }
+        let id = d.decode(&[0xB0, 6, 2], &s).map(|(id, _)| id);
+        assert_eq!(id.as_deref(), Some("midi.cc.1.6"), "RPN data entry leaves the NRPN control alone");
+    }
+
+    #[test]
+    fn a_new_nrpn_parameter_takes_no_low_bits_from_the_last() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        for b in [[0xB0, 99, 0], [0xB0, 98, 1], [0xB0, 6, 100], [0xB0, 38, 127], [0xB0, 98, 2]] {
+            d.decode(&b, &s);
+        }
+        let (_, input) = d.decode(&[0xB0, 6, 127], &s).unwrap();
+        assert_eq!(input, Input::Position { control: "midi.nrpn.1.2".into(), position: 1.0 });
+    }
+
+    #[test]
+    fn two_ports_pick_their_own_nrpn_parameters() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        for b in [[0xB0, 99, 0], [0xB0, 98, 1]] {
+            d.decode_from("a", &b, &s);
+        }
+        assert_eq!(d.decode_from("b", &[0xB0, 6, 9], &s).map(|(id, _)| id).as_deref(), Some("midi.cc.1.6"));
+        assert_eq!(d.decode_from("a", &[0xB0, 6, 9], &s).map(|(id, _)| id).as_deref(), Some("midi.nrpn.1.1"));
+    }
+
+    #[test]
+    fn the_control_that_fills_the_history_is_still_read_as_it_sends() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        let mut sent = 0;
+        'fill: for ch in 0..16u8 {
+            for cc in 10..90u8 {
+                let _ = d.decode(&[0xB0 | ch, cc, 40], &s);
+                sent += 1;
+                if sent == MAX_CONTROLS {
+                    break 'fill;
+                }
+            }
+        }
+        let got = d.decode(&[0xB0 | 15, 100, 127], &s).map(|(_, i)| i);
+        assert!(matches!(got, Some(Input::Turn { ticks: -1, .. })), "read as its history says: {got:?}");
+        assert_eq!(d.guessed("midi.cc.16.100"), Some(CcMode::TwosComplement));
+    }
+
+    #[test]
+    fn a_fader_seen_to_have_ends_is_not_read_as_a_knob_again() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        for v in [40u8, 32, 24] {
+            d.decode(&[0xB0, 17, v], &s);
+        }
+        // moved through the bottom, where an endless knob's steps are
+        for v in 1..=12u8 {
+            let got = d.decode(&[0xB0, 17, v], &s).map(|(_, i)| i);
+            assert!(matches!(got, Some(Input::Position { .. })), "{v}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn ids_are_written_one_way() {
+        for bad in ["midi.cc.01.7", "midi.cc.1.007", "midi.cc.+1.7", "midi.cc.1.+7", "midi.pb.01", "midi.nrpn.1.0005"] {
+            assert_eq!(parse_id(bad), None, "{bad}");
+        }
+        assert_eq!(parse_id("midi.cc.1.0"), Some(("cc", 1, Some(0))));
     }
 }

@@ -3,21 +3,20 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod about;
 mod apply;
 pub mod manifest;
 mod registry;
 mod runtime;
 mod sniff;
 
-pub use about::About;
 pub use apply::{FrameInfo, ImageSource, MAX_MERGE, MAX_MERGE_BYTES};
+pub use lcc_pluginkit::about::{self, About};
 pub use manifest::{
-    Analyze, AnalyzeArea, Area, Bands, BaseTone, Header, Kind, MAX_STATUS_CHARS, Manifest, ParamSection, ParamSpec, STATUS_KEY, Stage,
-    analysis_status,
+    Analyze, AnalyzeArea, Area, Bands, BaseTone, ENCODING_PARAM, Header, Kind, MAX_OPTION_BYTES, MAX_PICTURE_BYTES, MAX_STATUS_CHARS, Manifest,
+    ParamSection, ParamSpec, STATUS_KEY, Stage, analysis_status, humanise, valid_id,
 };
-pub use registry::{FolderReport, Registry};
-pub use runtime::{ABI_VERSION, Filter, Limits};
+pub use registry::{FolderReport, MAX_FOLDER_ENTRIES, MAX_MODULES, Registry};
+pub use runtime::{ABI_VERSION, Filter, Limits, MAX_ANALYSIS_BYTES};
 pub use sniff::is_filter_module;
 
 /// A filter failure; every module misbehaviour ends here, never in a panic.

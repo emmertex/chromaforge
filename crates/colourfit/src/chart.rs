@@ -557,6 +557,9 @@ fn fit_lights(shots: &[(&Shot, Sampled)], edition: Edition) -> Result<Vec<LightF
         let neutral = [n[0] / k * corr[0], 1.0, n[2] / k * corr[1]];
         let fm_inv = fm.inverse().ok_or_else(|| Error("the fitted forward matrix is singular".into()))?;
         let cm = Mat3::diag(neutral[0], neutral[1], neutral[2]).mul(&fm_inv).mul(&lcc_color::bradford(light.white(), D50));
+        // fitted to samples, as the file has them
+        let balance = shots.iter().find(|(s, _)| s.light.code == code).and_then(|(_, d)| d.color.analog_balance);
+        let cm = lcc_raw::color::without_analog_balance(cm, balance);
         if !cm.0.iter().chain(fm.0.iter()).flatten().all(|v| v.is_finite() && v.abs() < 50.0) || cm.inverse().is_none() {
             return Err(Error("the fit gave unusable matrices: check the corners and the chart edition".into()));
         }
@@ -676,7 +679,8 @@ pub fn calibrate(shots: &[Shot], edition: Edition, contributor: Option<&str>) ->
             light: shot.light,
             clipped: d.clipped.iter().filter_map(|i| NAMES.get(*i).copied()).collect(),
             before: errors_through(before, d, &b, neutral, &reference),
-            after: errors_through(&entry.color_data(), d, &b, neutral, &reference),
+            // (the entry as it renders this file: its balance in front again)
+            after: errors_through(&lcc_raw::ColorData { analog_balance: d.color.analog_balance, ..entry.color_data() }, d, &b, neutral, &reference),
         });
     }
     Ok((entry, ChartReport { edition, lights, shots: reports, before_from }, sampled))
@@ -948,6 +952,36 @@ mod tests {
             let r = calibrate(&[a.clone(), b], Edition::After2014, None);
             assert_eq!(r.is_ok(), ok, "{other}: {:?}", r.err());
         }
+    }
+
+    /// A DNG's `ColorMatrix` is defined before its `AnalogBalance`, which the renderer applies again: the matrix
+    /// fitted to samples that hold it has it taken out, and reads the chart as well as one fitted without.
+    #[test]
+    fn analog_balance_is_taken_out_of_the_fitted_colour_matrix() {
+        let dir = lcc_testkit::TempDir::new("colourfit-chart-balance");
+        let ab = [2.0, 1.0, 1.5];
+        let fit = |name: &str, balance: Option<[f64; 3]>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, crate::testraw::chart_balanced(&chart_values(), Vec::new(), balance)).unwrap();
+            let shot = Shot { path, light: Light::parse("d65").unwrap(), corners: crate::testraw::CHART_CORNERS };
+            calibrate(&[shot], Edition::After2014, None).unwrap()
+        };
+        let (plain, plain_report, _) = fit("plain.dng", None);
+        let (balanced, report, _) = fit("balanced.dng", Some(ab));
+        let matrix = |e: &lcc_camdb::Entry| e.color_matrix[0].unwrap().0;
+        for (row, gain) in ab.iter().enumerate() {
+            for column in 0..3 {
+                let (got, want) = (matrix(&balanced)[row][column], matrix(&plain)[row][column] / gain);
+                assert!((got - want).abs() < 1e-3, "row {row} column {column}: {got} vs {want}");
+            }
+        }
+        assert_eq!(balanced.forward_matrix, plain.forward_matrix);
+        // the report reads the shot as the renderer will: with the file's balance in front again
+        let mean = |r: &ChartReport| {
+            let v: Vec<f64> = r.shots[0].after.iter().copied().filter(|v| v.is_finite()).collect();
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        assert!((mean(&report) - mean(&plain_report)).abs() < 0.05, "{} vs {}", mean(&report), mean(&plain_report));
     }
 
     #[test]

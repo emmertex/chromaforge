@@ -3,7 +3,7 @@
 //! `orientation` is always 1 (EXIF orientation mirrors container and must not be applied twice).
 
 #[cfg(feature = "heif")]
-use crate::convert::{Buf, Meta, Model, Raw, finish};
+use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
 const F: Format = Format::Heif;
@@ -33,15 +33,14 @@ fn err(e: lcc_heif::Error) -> Error {
 #[cfg(feature = "heif")]
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let info = lcc_heif::probe(bytes).map_err(err)?;
+    check_size(F, info.width.into(), info.height.into(), &DecodeOptions::default())?;
     Ok((info.width, info.height, 1))
 }
 
 #[cfg(feature = "heif")]
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let info = lcc_heif::probe(bytes).map_err(err)?;
-    if (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
-        return Err(Error::TooLarge(info.width as u64, info.height as u64));
-    }
+    check_size(F, info.width.into(), info.height.into(), opts)?;
     let options = lcc_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true };
     // Use embedded thumbnail (e.g. iPhone 320×240) when `max_size` is smaller than full image.
     let thumb = match opts.max_size {
@@ -109,6 +108,19 @@ mod tests {
         let r = crate::decode(&HEIC_RS_BOX_PANIC, crate::DecodeOptions::default());
         assert!(matches!(&r, Err(crate::Error::Malformed(Format::Heif, _))), "{r:?}");
         assert!(crate::read_header(&HEIC_RS_BOX_PANIC).is_err());
+    }
+
+    #[cfg(feature = "heif")]
+    #[test]
+    fn the_header_probe_holds_the_pixel_limit() {
+        let grey = |_: u32, _: u32| [128u16; 3];
+        let mut file = lcc_heif::testdata::build(&lcc_heif::testdata::Spec::new(64, 64, &grey));
+        // the grid's `ispe` (after the tile's) states the displayed size: version and flags, width, height
+        let at = file.windows(4).rposition(|w| w == b"ispe").unwrap() + 8;
+        file[at..at + 4].copy_from_slice(&30_000u32.to_be_bytes());
+        file[at + 4..at + 8].copy_from_slice(&20_000u32.to_be_bytes());
+        assert!(matches!(crate::decode(&file, crate::DecodeOptions::default()), Err(crate::Error::TooLarge(..))));
+        assert!(matches!(crate::read_header(&file), Err(crate::Error::TooLarge(..))));
     }
 
     #[cfg(feature = "heif")]

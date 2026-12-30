@@ -41,8 +41,9 @@ impl FujiRecipe {
     }
 }
 
-/// Recipe in a file. A RAF contributes only its embedded JPEG (the header's offset and length);
-/// a JPEG is read whole. `Ok(None)` when the file has no Fujifilm recipe.
+/// Recipe in a file. A RAF contributes only its embedded JPEG (the header's offset and length) and a
+/// JPEG only its first part; other files are read only when small. `Ok(None)` when no Fujifilm recipe
+/// was found.
 pub fn read_recipe_file(path: &Path) -> Result<Option<FujiRecipe>, String> {
     let bytes = read_for_recipe(path)?;
     Ok(recipe_from_bytes(&bytes))
@@ -70,32 +71,40 @@ pub fn recipe_from_exif(bytes: &[u8]) -> Option<FujiRecipe> {
     (!recipe.rows.is_empty()).then_some(recipe)
 }
 
+/// A RAF's embedded JPEG larger than this is refused; no file but a RAF or a JPEG past it is read.
+const MAX_RECIPE_BYTES: u64 = 64 << 20;
+
+/// A JPEG's Exif block comes before the image data, well within this much.
+const MAX_RECIPE_JPEG_HEAD: u64 = 16 << 20;
+
+/// The bytes of the file at `path` that can hold a recipe. The Info panel asks this for whatever file is selected, so
+/// it never reads more than a bounded part of one.
 fn read_for_recipe(path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.display().to_string();
-    let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
-    let mut head = [0u8; 92];
-    let n = file.read(&mut head).map_err(|e| format!("{shown}: {e}"))?;
-    if head.get(..n.min(15)).is_some_and(|h| h.starts_with(b"FUJIFILMCCD-RAW")) {
-        if n < 92 {
-            return Err(format!("{shown}: truncated RAF header"));
-        }
-        let off = u32::from_be_bytes([head[84], head[85], head[86], head[87]]) as u64;
-        let len = u32::from_be_bytes([head[88], head[89], head[90], head[91]]) as u64;
-        if off == 0 || len == 0 {
-            return Ok(Vec::new());
-        }
-        const MAX_JPEG: u64 = 64 * 1024 * 1024;
-        if len > MAX_JPEG {
+    let failed = |e: std::io::Error| format!("{shown}: {e}");
+    let mut file = File::open(path).map_err(failed)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(92).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.starts_with(b"FUJIFILMCCD-RAW") {
+        let Some((offset, length)) = crate::container::raf_jpeg_window(&bytes) else { return Ok(Vec::new()) };
+        if length > MAX_RECIPE_BYTES {
             return Err(format!("{shown}: embedded JPEG is too large"));
         }
-        let len = usize::try_from(len).map_err(|_| format!("{shown}: embedded JPEG is too large"))?;
-        file.seek(SeekFrom::Start(off)).map_err(|e| format!("{shown}: {e}"))?;
-        let mut jpeg = vec![0u8; len];
-        file.read_exact(&mut jpeg).map_err(|e| format!("{shown}: {e}"))?;
+        file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+        let mut jpeg = Vec::new();
+        file.take(length).read_to_end(&mut jpeg).map_err(failed)?;
         return Ok(jpeg);
     }
-    drop(file);
-    std::fs::read(path).map_err(|e| format!("{shown}: {e}"))
+    let limit = if bytes.starts_with(&[0xff, 0xd8]) {
+        MAX_RECIPE_JPEG_HEAD
+    } else if file.metadata().map_err(failed)?.len() <= MAX_RECIPE_BYTES {
+        MAX_RECIPE_BYTES
+    } else {
+        return Ok(Vec::new());
+    };
+    let rest = limit.saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    file.take(rest).read_to_end(&mut bytes).map_err(failed)?;
+    Ok(bytes)
 }
 
 fn decode(ifd: &Ifd) -> FujiRecipe {
@@ -548,6 +557,46 @@ mod tests {
         let from_jpeg = read_recipe_file(&jpeg).unwrap().unwrap();
         assert_eq!(from_raf, from_jpeg);
         assert_eq!(value(&from_raf, "Film simulation"), "Classic Chrome");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lc-fuji-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The panel reads this for whatever photo is selected: a video or a huge picture must not be read whole.
+    #[test]
+    fn large_files_are_not_read_whole() {
+        let dir = temp("large");
+        let (tiff, jpeg) = (dir.join("big.tif"), dir.join("big.jpg"));
+        std::fs::write(&tiff, b"II*\0\x08\0\0\0").unwrap();
+        std::fs::write(&jpeg, sample_jpeg()).unwrap();
+        for path in [&tiff, &jpeg] {
+            File::options().write(true).open(path).unwrap().set_len(200 << 20).unwrap();
+        }
+        assert_eq!(read_for_recipe(&tiff).unwrap().len(), 0);
+        assert!(read_for_recipe(&jpeg).unwrap().len() <= 16 << 20);
+        assert_eq!(value(&read_recipe_file(&jpeg).unwrap().unwrap(), "Film simulation"), "Classic Chrome");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A RAF whose header claims more than the file holds is read as far as it goes, as `embedded` reads it.
+    #[test]
+    fn a_raf_window_past_the_end_is_clamped() {
+        let dir = temp("short");
+        let path = dir.join("short.raf");
+        let mut raf = sample_raf(0);
+        raf[88..92].copy_from_slice(&1_000_000u32.to_be_bytes());
+        std::fs::write(&path, &raf).unwrap();
+        assert_eq!(read_recipe_file(&path).unwrap(), recipe_from_bytes(&raf));
+        assert!(recipe_from_bytes(&raf).is_some());
+        for n in 0..100 {
+            std::fs::write(&path, &raf[..n]).unwrap();
+            assert_eq!(read_recipe_file(&path), Ok(None), "{n}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
