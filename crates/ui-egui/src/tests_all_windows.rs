@@ -107,7 +107,7 @@ fn samples() -> Vec<Value> {
         json!({"kind": "presetsManager", "query": "", "confirm": null, "rename": null}),
         json!({"kind": "profileManager", "query": "", "confirm": null, "rename": null}),
         json!({"kind": "deleteEffects", "names": ["Soft skin", "Bright eyes"]}),
-        json!({"kind": "genfillConsent", "provider": "a provider", "index": 0, "prompt": "a rowing boat on the lake", "fill": true, "variations": 3}),
+        json!({"kind": "genfillSend", "plan": "no plan is waiting"}),
         json!({"kind": "stopWaiting", "id": 1, "task": "Moving photos", "warning": "The files already copied stay where they are."}),
         json!({"kind": "vignettingCreateAnyway", "photo": 1, "reasons": "The frame isn't evenly lit."}),
         json!({"kind": "vignettingReplace", "photo": 1, "question": "This lens has a calibration at 35 mm, f/2 already. Replace it?"}),
