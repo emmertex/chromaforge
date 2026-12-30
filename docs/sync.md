@@ -67,6 +67,23 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 2. Per-peer thread: handshake hello (app version, clock, group, invitation) → record batch exchange until quiescent → missing file transfers (thumbnails, smart previews or originals) in 1 MiB frames into resumable `.part` files.
 3. Threads never access the catalog directly; `sync.tick` (called 1/s by app while sync runs) services requests on the single catalog writer.
 4. Trigger cadence: ~2 s after local change, 20 s idle (the device with the lower id; the other too once it has had no exchange started for 40 s), or immediate via **Sync Now**. A gap of over 10 s between ticks (the app was in the background, the machine asleep) makes every saved address and every device due at once.
+   - What `sync.status` says of each device (`links.<id>`): `running`, `last`, `error`, `interrupted`, `unheard` (tries in a row without an answer), and `sent`,
+     `received`, `files`, which go up while an exchange runs and are kept until a later one moves something.
+   - Once both have said hello in the same group, a session that doesn't answer in time (30 s) or a connection that
+     drops (`lcc_peer::Error::Io`) is an interruption (`interrupted`, no `error`): the next exchange carries on. Three in
+     a row in which nothing moved become the `error`. Anything else is an `error`.
+   - A timeout or a lost or unanswered connection before both hellos is no `error` for a device that was interrupted or
+     has synced since the app started (a note of files that didn't come is no error in the way of this): it is
+     `interrupted`, and after ten such tries in a row no longer (it is away; `last` says when it synced). If it still
+     shows as online then and the last try got no connection at all, `sync.status` gives why as its `error`: it is there
+     and can't be reached. (Connected and nothing said is an app in the background.) They don't count towards the three, nor start their count again. With nothing before it, it is an `error`. This app being
+     too busy to say its own hello is nothing at all.
+   - `last` is set only by an exchange with something to exchange (both in the same group); a hello that finds otherwise
+     clears it. Changing or leaving the catalogue's sync clears `links`.
+   - The next exchange clears `interrupted` and the old `error` once it is past the hellos, not when it starts; `error`
+     then names the files that failed to come, if any.
+   - `catalogue.details` (and `details` on each collection) is `{have, want}`: of the photos this device takes from
+     other devices' collections, how many it has the record of. Memberships are sent before records.
 5. Peer input is hostile: a message is an error, never a panic, when cut short, naming a depth other than `none`/`thumb`/`preview`/`full`, asking for more than `MAX_GETS` (64) files, or declaring a file larger than `proto::max_blob(depth)` (`MAX_THUMB` 32 MiB for a thumbnail, else `MAX_BLOB`); checked before any byte is read, and by the sender before sending.
 6. Checking what arrives: a preview by its header; an original against its key, or against `Blob.sha1` when the sender states one.
    - The sender hashes a JPEG original before it sends it (`wire::look`). A file that is no longer the one its key names, but is the one the catalog describes (its content hash), had metadata written into it: it goes with the SHA-1 it has now. One that neither describes was changed by another program and not reloaded since, or is damaged: it is answered "not here". Other formats are sent unread, for the receiver to check.
@@ -78,7 +95,7 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 7. One file doesn't hold up the rest:
    - The `.part` file is opened before the file is asked for. One that can't be written here, or can't take its place once it came, is named and left for 10 minutes; the rest go on. Only a full drive ends the exchange.
    - The protocol has no message for a file that stops being readable halfway, so that ends the exchange, as a lost connection does. The next one carries on from the `.part` file. The sender reads the first MiB from there before it announces the file, and answers "not here" if it can't.
-   - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read).
+   - When an exchange ends in a file without a byte more of it than before, the asker leaves that file for 10 minutes too, and the next exchange starts with the others (an older sender announces a file it can't read). If it was the connection that dropped, the file is named as the device's error only when that happens to it a second time in a row (`Hub::broke_again`).
    - On Windows a photo's file in `Synced` gets a name Windows allows (`what?.jpg` becomes `what-.jpg`).
 
 ## Thumbnails and previews

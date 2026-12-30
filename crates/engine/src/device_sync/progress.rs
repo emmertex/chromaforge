@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use lcc_sync::Replica;
 use lcc_sync::pill::Depth;
+use lcc_sync::replica::PhotoEntry;
 use serde_json::{Value, json};
 
 use super::{Lib, lock, touched};
@@ -24,6 +25,8 @@ pub(crate) struct Counts {
     pub wants: [usize; Depth::LEVELS.len()],
     /// Of those, the photos held at least at level `i`.
     pub has: [usize; Depth::LEVELS.len()],
+    /// Of the photos wanted, those whose record has arrived.
+    pub records: usize,
 }
 
 impl Counts {
@@ -45,6 +48,17 @@ impl Counts {
                 self.has[i] += 1;
             }
         }
+    }
+
+    /// Counts a photo wanted at `wanted` (not [`Depth::None`]); `record`: what is held of it, once its record is here.
+    fn count(&mut self, wanted: Depth, record: Option<&PhotoEntry>) {
+        self.add(wanted, record.map_or(Depth::None, |p| p.have));
+        self.records += usize::from(record.is_some());
+    }
+
+    /// `{have, want}`: the records of the photos wanted (every one of them is wanted at the first level).
+    pub fn details(&self) -> Value {
+        json!({"have": self.records, "want": self.wants.first().copied().unwrap_or(0)})
     }
 
     /// `[{depth, have, want}]` for each level something is wanted at (shallowest first).
@@ -85,7 +99,8 @@ fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
         for key in r.members_of(id) {
             n.photos += 1;
             if d > Depth::None {
-                n.add(d, r.photos.get(key).map_or(Depth::None, |p| p.have));
+                // (a photo is listed by its membership before its record comes: only the record makes an entry)
+                n.count(d, r.photos.get(key));
                 let w = wanted.entry(key.as_str()).or_insert(Depth::None);
                 *w = (*w).max(d);
             }
@@ -95,7 +110,7 @@ fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
     let mut total = Counts::default();
     for (key, w) in wanted {
         total.photos += 1;
-        total.add(w, r.photos.get(key).map_or(Depth::None, |p| p.have));
+        total.count(w, r.photos.get(key));
     }
     (total, colls)
 }
@@ -147,7 +162,7 @@ mod tests {
 
     use lcc_sync::clock::{Lww, Stamp};
     use lcc_sync::model::{Collection, CollectionKind, Grant, Take};
-    use lcc_sync::replica::{CollEntry, MemberEntry, PhotoEntry};
+    use lcc_sync::replica::{CollEntry, MemberEntry};
 
     use super::*;
 
@@ -234,6 +249,30 @@ mod tests {
         // another kind of change counts afresh
         touched(&mut lib);
         assert_eq!(current(&lib).recounts, 2);
+    }
+
+    /// Which photos are in a collection comes before their records: they are wanted, and their details aren't here.
+    #[test]
+    fn details_count_the_records_that_arrived() {
+        let mut lib = lib();
+        let records = std::mem::take(&mut lib.replica.photos);
+        let details = |lib: &Lib| {
+            let p = current(lib);
+            (p.total.details(), p.colls["c1"].details(), p.colls["mine"].details(), p.colls["none"].details())
+        };
+        let n = |have: usize, want: usize| json!({"have": have, "want": want});
+        assert_eq!(details(&lib), (n(0, 4), n(0, 2), n(0, 0), n(0, 0)), "members known, no records yet");
+        // k2's record comes (as a merged one does), then the rest
+        lib.replica.photos.insert("k2".into(), PhotoEntry::default());
+        touched(&mut lib);
+        assert_eq!(details(&lib), (n(1, 4), n(1, 2), n(0, 0), n(0, 0)));
+        lib.replica.photos = records;
+        touched(&mut lib);
+        assert_eq!(details(&lib), (n(4, 4), n(2, 2), n(0, 0), n(0, 0)));
+        // a file arriving updates in place and leaves the records as they are
+        lib.replica.set_have("k2", Depth::Preview);
+        got(&mut lib, "k2", Depth::None, Depth::Preview);
+        assert_eq!(details(&lib), (n(4, 4), n(2, 2), n(0, 0), n(0, 0)));
     }
 
     #[test]
