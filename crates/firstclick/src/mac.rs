@@ -6,6 +6,8 @@
 //! `rightMouseDown:`, `rightMouseDragged:` and `rightMouseUp:` are wrapped as well. With background
 //! clicks off, a press in a window that isn't key raises it and is not passed on, and the drags
 //! and the release that follow it aren't either; everything else goes to winit's own method.
+//!
+//! A palette (a window above the normal level) takes every click, whatever the choice.
 
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -82,10 +84,10 @@ pub(crate) fn replace_on(class: &AnyClass) -> Result<()> {
     Ok(())
 }
 
-/// The replacement: yes (the click also acts) unless background clicks are turned off. It touches
-/// neither its receiver nor the event.
-extern "C-unwind" fn accepts_first_mouse(_this: *mut AnyObject, _sel: Sel, _event: *mut AnyObject) -> Bool {
-    Bool::new(ACCEPT.load(Ordering::Relaxed))
+/// The replacement: yes (the click also acts) unless background clicks are turned off; always yes in
+/// a palette. It doesn't touch the event.
+extern "C-unwind" fn accepts_first_mouse(this: *mut AnyObject, _sel: Sel, _event: *mut AnyObject) -> Bool {
+    Bool::new(ACCEPT.load(Ordering::Relaxed) || window_of(this).is_some_and(palette))
 }
 
 /// What a right-button event does.
@@ -195,7 +197,8 @@ fn right(kind: Right, original: &AtomicUsize, this: *mut AnyObject, sel: Sel, ev
     // never become key (a borderless or non-activating one): raising it would do nothing, and
     // dropping its context-clicks would leave it without any
     let key = window.is_none_or(|w| key_window(w) || !can_become_key(w));
-    match decide(kind, ACCEPT.load(Ordering::Relaxed), key, &SWALLOWING) {
+    let accept = ACCEPT.load(Ordering::Relaxed) || window.is_some_and(palette);
+    match decide(kind, accept, key, &SWALLOWING) {
         Action::Swallow => {}
         Action::Raise => {
             if let Some(w) = window {
@@ -228,6 +231,16 @@ fn key_window(window: *mut AnyObject) -> bool {
     // SAFETY: `window` is the live window a view just answered; `isKeyWindow` takes nothing.
     let key: Bool = unsafe { msg_send![window, isKeyWindow] };
     key.as_bool()
+}
+
+/// A window that floats above the app's plain ones. Such a palette leaves the keyboard with the window
+/// it belongs to, so every click in it is a background click: one that only brought it forward would
+/// make it useless.
+fn palette(window: *mut AnyObject) -> bool {
+    // SAFETY: `window` is the live window a view just answered; `level` takes nothing and answers an
+    // `NSInteger`.
+    let level: isize = unsafe { msg_send![window, level] };
+    level > 0
 }
 
 fn can_become_key(window: *mut AnyObject) -> bool {

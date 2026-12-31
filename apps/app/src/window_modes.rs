@@ -6,11 +6,14 @@
 //! the combinations [`options_for`] makes are ever set; each change is read back, and a window that is not where it was
 //! asked to be is put back as it was, with an error. `tools/windowing-demo` is where these rules were tried.
 
+use lcc_ui_egui::panels::second_palette::{Palette, Seen};
 use lcc_ui_egui::screen_modes::{Plan, WindowModes};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions as Options, NSScreen, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSApplication, NSApplicationPresentationOptions as Options, NSScreen, NSWindow, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use serde_json::{Value, json};
 
@@ -42,7 +45,28 @@ impl Window {
         if window.is_none() {
             log::warn!("screen modes: the app's window was not found; they use the system's full screen");
         }
-        Some(Window { window: window?, saved: None, options_due: false })
+        window.map(Window::of)
+    }
+
+    fn of(window: Retained<NSWindow>) -> Window {
+        Window { window, saved: None, options_due: false }
+    }
+
+    /// Changes the window to `plan`, with the app's presentation options too when `options`; false when there was nothing
+    /// to change (a plain window asked to be one).
+    fn put(&mut self, mtm: MainThreadMarker, plan: Plan, options: bool) -> Result<bool, String> {
+        let w = &self.window;
+        let saved = match self.saved {
+            Some(saved) => saved,
+            None if plan == Plan::Normal => return Ok(false),
+            None => {
+                let screen = w.screen().ok_or("the window is on no display")?;
+                Saved { style: w.styleMask(), frame: w.frame(), has_dock: dock_on(&screen), display: screen.frame() }
+            }
+        };
+        change(mtm, w, plan, &saved, options)?;
+        self.saved = (plan != Plan::Normal).then_some(saved);
+        Ok(true)
     }
 }
 
@@ -59,17 +83,9 @@ impl WindowModes for Window {
         if system && plan != Plan::Normal {
             return Ok(false);
         }
-        let saved = match self.saved {
-            Some(saved) => saved,
-            None if plan == Plan::Normal => return Ok(true),
-            None => {
-                let screen = w.screen().ok_or("the window is on no display")?;
-                Saved { style: w.styleMask(), frame: w.frame(), has_dock: dock_on(&screen), display: screen.frame() }
-            }
-        };
-        change(mtm, w, plan, &saved, !system)?;
-        self.saved = (plan != Plan::Normal).then_some(saved);
-        self.options_due = system;
+        if self.put(mtm, plan, !system)? {
+            self.options_due = system;
+        }
         Ok(true)
     }
 
@@ -85,24 +101,150 @@ impl WindowModes for Window {
     }
 
     fn state(&self) -> Value {
-        let Some(mtm) = MainThreadMarker::new() else { return Value::Null };
-        let w = &self.window;
-        let style = w.styleMask();
-        let screen = w.screen();
-        json!({
-            "frame": rect(w.frame()),
-            "content": w.contentView().map(|v| rect(v.frame())),
-            "display": screen.as_ref().and_then(|s| NSScreen::screens(mtm).iter().position(|o| o == *s)),
-            "displayFrame": screen.as_ref().map(|s| rect(s.frame())),
-            "cutout": screen.as_ref().map(|s| cutout(s)),
-            "nativeFullScreen": style.contains(NSWindowStyleMask::FullScreen),
-            "titled": style.contains(NSWindowStyleMask::Titled),
-            "onActiveSpace": w.isOnActiveSpace(),
-            "visible": w.isVisible() && !w.isMiniaturized(),
-            "key": w.isKeyWindow(),
-            "contentHasKeys": content_has_keys(w),
-            "presentation": NSApplication::sharedApplication(mtm).presentationOptions().0,
-        })
+        MainThreadMarker::new().map_or(Value::Null, |mtm| state_of(mtm, &self.window))
+    }
+}
+
+fn state_of(mtm: MainThreadMarker, w: &NSWindow) -> Value {
+    let style = w.styleMask();
+    let screen = w.screen();
+    json!({
+        "frame": rect(w.frame()),
+        "content": w.contentView().map(|v| rect(v.frame())),
+        "display": screen.as_ref().and_then(|s| NSScreen::screens(mtm).iter().position(|o| o == *s)),
+        "displayFrame": screen.as_ref().map(|s| rect(s.frame())),
+        "cutout": screen.as_ref().map(|s| cutout(s)),
+        "nativeFullScreen": style.contains(NSWindowStyleMask::FullScreen),
+        "titled": style.contains(NSWindowStyleMask::Titled),
+        "onActiveSpace": w.isOnActiveSpace(),
+        "visible": w.isVisible() && !w.isMiniaturized(),
+        "key": w.isKeyWindow(),
+        "contentHasKeys": content_has_keys(w),
+        "presentation": NSApplication::sharedApplication(mtm).presentationOptions().0,
+    })
+}
+
+/// NSFloatingWindowLevel: above every plain window of the app, whichever is in front.
+const FLOATING: isize = 3;
+
+/// The Secondary Display's window: the main window's palette.
+pub struct SecondWindow {
+    primary: Retained<NSWindow>,
+    second: Option<Window>,
+    /// It is off screen by us: the main window is minimized, or it was not to be shown.
+    hid: bool,
+    /// The frame it was last given to fill its display.
+    fitted: Option<NSRect>,
+}
+
+impl SecondWindow {
+    /// The palette of the app's main window ([`Window::main`]).
+    pub fn of_main() -> Option<SecondWindow> {
+        Some(SecondWindow { primary: Window::main()?.window, second: None, hid: false, fitted: None })
+    }
+
+    /// The Secondary Display's window: the one known, or the app's window called `title`.
+    fn find(&mut self, mtm: MainThreadMarker, title: &str) -> Option<()> {
+        let known = self.second.as_ref().map(|s| &s.window);
+        let named = |w: &NSWindow| w.title().to_string() == title;
+        let another = NSApplication::sharedApplication(mtm).windows().iter().find(|w| *w != self.primary && Some(w) != known && named(w));
+        if !known.is_some_and(|w| stays(w.isVisible(), self.hid, another.is_some())) {
+            self.forget();
+            self.second = another.map(Window::of);
+        }
+        self.second.is_some().then_some(())
+    }
+
+    fn forget(&mut self) {
+        self.second = None;
+        self.hid = false;
+        self.fitted = None;
+    }
+}
+
+/// Whether the window known is still the Secondary Display's. Its title doesn't say: it changes with the language, a frame
+/// after the interface's. Only one that is off screen, not by us, gives way to `another` window with the title.
+fn stays(visible: bool, hid: bool, another: bool) -> bool {
+    visible || hid || !another
+}
+
+impl Palette for SecondWindow {
+    fn follow(&mut self, title: &str, shown: bool) -> Option<Seen> {
+        let mtm = MainThreadMarker::new()?;
+        self.find(mtm, title)?;
+        let (p, second) = (self.primary.clone(), self.second.as_mut()?);
+        let s = second.window.clone();
+        // (each is set only when it isn't so already: this runs every frame)
+        if s.level() != FLOATING {
+            s.setLevel(FLOATING);
+        }
+        if !s.hidesOnDeactivate() {
+            s.setHidesOnDeactivate(true);
+        }
+        // no full screen of the system's own (its green button zooms), but it may join the main window's
+        let behavior = s.collectionBehavior();
+        let wanted = (behavior - Behavior::FullScreenPrimary) | Behavior::FullScreenAuxiliary;
+        if behavior != wanted {
+            s.setCollectionBehavior(wanted);
+        }
+        if p.isMiniaturized() || !shown {
+            if s.isVisible() {
+                s.orderOut(None);
+                self.hid = true;
+            }
+        } else if std::mem::take(&mut self.hid) {
+            s.orderFront(None);
+        }
+        // a click gives it the keyboard: the main window takes it back, so its title bar stays active and one set of
+        // keys applies
+        if s.isKeyWindow() && p.isVisible() && !p.isMiniaturized() {
+            p.makeKeyWindow();
+        }
+        let filled = second.saved.is_some();
+        if filled && let Some(screen) = s.screen() {
+            // its display changed, or the menu bar on it came or went
+            let frame = display_frame(mtm, &screen);
+            if !self.fitted.is_some_and(|f| same(f, frame)) {
+                self.fitted = Some(frame);
+                if let Err(e) = second.put(mtm, Plan::Display, false) {
+                    log::warn!("Secondary Display: {e}");
+                }
+            }
+        }
+        let same_display = match (p.screen(), s.screen()) {
+            (Some(p), Some(s)) => Some(p == s),
+            _ => None,
+        };
+        Some(Seen { same_display, filled })
+    }
+
+    fn fill(&mut self, on: bool) -> Result<(), String> {
+        let mtm = MainThreadMarker::new().ok_or("windows can only be changed on the main thread")?;
+        let second = self.second.as_mut().ok_or("the Secondary Display has no window yet")?;
+        self.fitted = second.window.screen().filter(|_| on).map(|screen| display_frame(mtm, &screen));
+        second.put(mtm, if on { Plan::Display } else { Plan::Normal }, false).map(|_| ())
+    }
+
+    fn closed(&mut self) {
+        // (a minimized main window draws no frame, so the window is still there, and is the one used when it opens again)
+        if !self.primary.isMiniaturized() {
+            self.forget();
+        }
+    }
+
+    fn state(&self) -> Value {
+        let (Some(mtm), Some(second)) = (MainThreadMarker::new(), &self.second) else { return Value::Null };
+        let w = &second.window;
+        let mut state = state_of(mtm, w);
+        let order = NSApplication::sharedApplication(mtm).orderedWindows();
+        let place = |w: &NSWindow| order.iter().position(|o| &*o == w);
+        if let Some(state) = state.as_object_mut() {
+            state.insert("level".into(), json!(w.level()));
+            state.insert("hidesOnDeactivate".into(), json!(w.hidesOnDeactivate()));
+            state.insert("filled".into(), json!(second.saved.is_some()));
+            state.insert("abovePrimary".into(), json!(place(w).zip(place(&self.primary)).map(|(s, p)| s < p)));
+        }
+        state
     }
 }
 
@@ -157,6 +299,14 @@ fn menubar(mtm: MainThreadMarker, screen: &NSScreen) -> f64 {
     let from_frame = plausible((full.origin.y + full.size.height) - (visible.origin.y + visible.size.height));
     let system = plausible(NSApplication::sharedApplication(mtm).mainMenu().map_or(0.0, |m| m.menuBarHeight()));
     from_frame.max(system + 1.0).max(cutout(screen)).max(24.0)
+}
+
+/// Where the Secondary Display fills `screen`: below the menu bar as it is there now (it would cover the window's top).
+fn display_frame(mtm: MainThreadMarker, screen: &NSScreen) -> NSRect {
+    let (full, visible) = (screen.frame(), screen.visibleFrame());
+    let bar = (full.origin.y + full.size.height) - (visible.origin.y + visible.size.height);
+    let bar = if has_menubar(mtm, screen) && (0.0..=100.0).contains(&bar) { bar } else { 0.0 };
+    below(full, bar.max(cutout(screen)))
 }
 
 /// The presentation options for `plan`. They are the app's, so they reach every display: Full Screen hides the menu bar
@@ -227,6 +377,7 @@ fn change(mtm: MainThreadMarker, w: &NSWindow, plan: Plan, saved: &Saved, option
             Plan::Normal => on_a_display(mtm, saved.frame, &screen),
             Plan::FullWithMenubar => below(screen.frame(), menubar(mtm, &screen)),
             Plan::Full | Plan::Preview | Plan::PreviewOverFull => below(screen.frame(), cutout(&screen)),
+            Plan::Display => display_frame(mtm, &screen),
         };
         set(if plan == Plan::Normal { saved.style } else { NSWindowStyleMask::Borderless }, frame);
         let got = w.frame();
@@ -268,6 +419,7 @@ mod tests {
             (Plan::Preview, false, true, Options::HideDock),
             (Plan::Preview, true, false, both),
             (Plan::Preview, true, true, both),
+            (Plan::Display, true, true, Options::empty()),
         ] {
             assert_eq!(options_for(plan, menubar, dock), want, "{plan:?}, menu bar here: {menubar}, Dock here: {dock}");
         }
@@ -275,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_hidden_menu_bar_always_takes_the_dock_with_it() {
-        for plan in [Plan::Normal, Plan::FullWithMenubar, Plan::Full, Plan::Preview, Plan::PreviewOverFull] {
+        for plan in [Plan::Normal, Plan::FullWithMenubar, Plan::Full, Plan::Preview, Plan::PreviewOverFull, Plan::Display] {
             for (menubar, dock) in [(false, false), (false, true), (true, false), (true, true)] {
                 let o = options_for(plan, menubar, dock);
                 assert!(!o.contains(Options::HideMenuBar) || o.contains(Options::HideDock), "AppKit raises an exception for {plan:?} otherwise");
@@ -290,6 +442,15 @@ mod tests {
         assert!(!overlap(gone, room));
         assert!(overlap(NSRect::new(NSPoint::new(900.0, 100.0), gone.size), room), "partly on it is on it");
         assert_eq!(rect(centred(gone.size, room)), [200.0, 50.0, 600.0, 700.0], "no larger than the display");
+    }
+
+    #[test]
+    fn a_window_known_gives_way_only_when_it_is_gone() {
+        assert!(stays(true, false, false), "its title is another for a frame when the language changes");
+        assert!(stays(true, false, true));
+        assert!(stays(false, true, true), "hidden with the main window");
+        assert!(stays(false, false, false), "the app is hidden");
+        assert!(!stays(false, false, true), "closed, and open again as a new window");
     }
 
     #[test]

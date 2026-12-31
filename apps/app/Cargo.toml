@@ -115,7 +115,7 @@ muda = { workspace = true }
 lcc-firstclick = { workspace = true }
 objc2 = { workspace = true }
 # (NSView, NSMenu, NSString: the window's screen modes, window_modes)
-objc2-app-kit = { workspace = true, features = ["NSMenu", "NSView"] }
+objc2-app-kit = { workspace = true, features = ["NSApplicationScripting", "NSMenu", "NSView"] }
 objc2-foundation = { workspace = true, features = ["NSString"] }
 dispatch2 = "0.3.1"
 

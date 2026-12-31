@@ -26,8 +26,11 @@ mod macos {
     fn view_classes() -> (&'static AnyClass, &'static AnyClass) {
         let object = AnyClass::get(c"NSObject").unwrap();
         let mut view = ClassBuilder::new(c"FirstClickTestView", object).unwrap();
-        // SAFETY: signature matches `acceptsFirstMouse:`.
-        unsafe { view.add_method(sel!(acceptsFirstMouse:), always_yes as extern "C-unwind" fn(_, _, _) -> _) };
+        // SAFETY: each function's signature matches its selector's.
+        unsafe {
+            view.add_method(sel!(acceptsFirstMouse:), always_yes as extern "C-unwind" fn(_, _, _) -> _);
+            view.add_method(sel!(window), the_window as extern "C-unwind" fn(_, _) -> _);
+        }
         let view = view.register();
         let child = ClassBuilder::new(c"FirstClickTestChild", view).unwrap().register();
         (view, child)
@@ -61,6 +64,15 @@ mod macos {
 
         mac::replace_on(view).unwrap();
         assert!(!answer(view), "turned off, the click only brings the window forward");
+        let window = window_class(c"FirstClickTestWindow");
+        // SAFETY: a plain instance of a registered NSObject subclass, kept alive while the view answers it.
+        let window: Retained<AnyObject> = unsafe { msg_send![window, new] };
+        WINDOW.store(Retained::as_ptr(&window) as usize, Ordering::Relaxed);
+        assert!(!answer(view), "the same in a plain window");
+        LEVEL.store(3, Ordering::Relaxed);
+        assert!(answer(view), "a palette takes the click whatever the choice");
+        LEVEL.store(0, Ordering::Relaxed);
+        WINDOW.store(0, Ordering::Relaxed);
         assert!(!answer(child), "a subclass follows its superclass");
         ACCEPT.store(true, Ordering::Relaxed);
         assert!(answer(view), "turned back on, the click acts again, with no relaunch");
@@ -106,6 +118,7 @@ mod macos {
     static WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static KEY: AtomicBool = AtomicBool::new(false);
     static CAN_BE_KEY: AtomicBool = AtomicBool::new(true);
+    static LEVEL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     /// Serialises the tests that change the process-wide choice or the view's window.
     static CHOICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -122,6 +135,22 @@ mod macos {
         CALLS.lock().unwrap().push("raise");
     }
 
+    extern "C-unwind" fn level(_this: &AnyObject, _sel: Sel) -> isize {
+        LEVEL.load(Ordering::Relaxed)
+    }
+
+    fn window_class(name: &std::ffi::CStr) -> &'static AnyClass {
+        let mut win = ClassBuilder::new(name, AnyClass::get(c"NSObject").unwrap()).unwrap();
+        // SAFETY: each function's signature matches its selector's.
+        unsafe {
+            win.add_method(sel!(isKeyWindow), is_key as extern "C-unwind" fn(_, _) -> _);
+            win.add_method(sel!(canBecomeKeyWindow), can_be_key as extern "C-unwind" fn(_, _) -> _);
+            win.add_method(sel!(makeKeyAndOrderFront:), raised as extern "C-unwind" fn(_, _, _));
+            win.add_method(sel!(level), level as extern "C-unwind" fn(_, _) -> _);
+        }
+        win.register()
+    }
+
     #[test]
     fn the_wrapped_right_button_methods_still_reach_the_views_own() {
         let _only = CHOICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -136,14 +165,7 @@ mod macos {
             view.add_method(sel!(window), the_window as extern "C-unwind" fn(_, _) -> _);
         }
         let view = view.register();
-        let mut win = ClassBuilder::new(c"FirstClickRightWindow", object).unwrap();
-        // SAFETY: each function's signature matches its selector's.
-        unsafe {
-            win.add_method(sel!(isKeyWindow), is_key as extern "C-unwind" fn(_, _) -> _);
-            win.add_method(sel!(canBecomeKeyWindow), can_be_key as extern "C-unwind" fn(_, _) -> _);
-            win.add_method(sel!(makeKeyAndOrderFront:), raised as extern "C-unwind" fn(_, _, _));
-        }
-        let win = win.register();
+        let win = window_class(c"FirstClickRightWindow");
         let bare = ClassBuilder::new(c"FirstClickBareView", object).unwrap().register();
         assert!(matches!(mac::wrap_context_clicks(bare), Err(Error::NoMethod(_))), "a view without them is an error");
 
@@ -179,6 +201,10 @@ mod macos {
         ACCEPT.store(false, Ordering::Relaxed);
         click();
         assert_eq!(calls(), ["raise"], "turned off, a background window is raised and the whole click is dropped");
+        LEVEL.store(3, Ordering::Relaxed);
+        click();
+        assert_eq!(calls(), ["down", "drag", "up"], "a palette gets its context-clicks without being raised");
+        LEVEL.store(0, Ordering::Relaxed);
         KEY.store(true, Ordering::Relaxed);
         click();
         assert_eq!(calls(), ["down", "drag", "up"], "the window now in front gets its context-clicks");

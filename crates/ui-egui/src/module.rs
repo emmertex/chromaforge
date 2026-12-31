@@ -1392,6 +1392,7 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
+    ("second.fullScreen", "Secondary Full Screen", None, ""),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     ("slideshow.get", "Slideshow Settings", None, ""),
     ("slideshow.set", "Set Slideshow Settings", None, ""),
@@ -1560,6 +1561,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.activity_list = open;
             Ok(json!({"open": open}))
         }
+        "second.fullScreen" => crate::panels::second_palette::full_screen(app, bool_param(p, "on")),
         "second.filmstrip" => {
             app.ui.second_filmstrip = bool_param(p, "show").unwrap_or(!app.ui.second_filmstrip);
             Ok(json!({"filmstrip": app.ui.second_filmstrip}))
