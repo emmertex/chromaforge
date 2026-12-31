@@ -39,6 +39,8 @@ mod tests_fp;
 mod tests_log;
 #[cfg(test)]
 mod tests_own_values;
+#[cfg(test)]
+mod tests_reimport;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -278,6 +280,9 @@ pub(crate) struct Lib {
     pub revision: Option<u64>,
     pub keys: HashMap<String, PhotoId>,
     pub ids: HashMap<PhotoId, String>,
+    /// The replica entries of photos removed in this session, with their keys: put back if the removal is undone
+    /// (`catalog::forget_removed`). Memory only.
+    pub removed: HashMap<PhotoId, (String, lcc_sync::replica::PhotoEntry)>,
     /// Content-hash keys of photos known here by SHA-1 (another device may not have hashed them yet).
     pub alias: HashMap<String, String>,
     /// SHA-1 keys another device uses for a photo here that isn't hashed yet (a hint until this
@@ -389,6 +394,7 @@ impl Lib {
             revision: None,
             keys: HashMap::new(),
             ids: HashMap::new(),
+            removed: HashMap::new(),
             alias: HashMap::new(),
             hints: HashMap::new(),
             immich_here: BTreeSet::new(),

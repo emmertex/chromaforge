@@ -70,6 +70,23 @@ After that the latest change wins, as everywhere. What this doesn't cover:
   reaches a copy that an earlier release entered, and a newer one whose "not deleted" a third device has already heard.
 - A device on an earlier release stamps what it holds as new when it enters a photo, and doesn't join.
 
+## A photo removed and imported again
+
+A photo that comes back by import is newly met, so its blank rating, flag and edits don't replace another device's.
+
+- When the catalogue's scan finds a photo gone (`catalog::forget_removed`), its replica entry is forgotten. Its
+  membership records stay.
+- A photo with a membership record and no entry was here before: it is entered as at a first meeting (*A photo both
+  devices had*). Where the other device holds something, that comes back to the photo; what only the imported file has
+  reaches the other; later edits win as usual.
+- An undo of the removal brings back the same photo id: the forgotten entry, kept in memory, is put back as it was. A
+  removal never seen by a session (the app was closed first) is found by its key having no photo.
+- The other device sends its record again when the photo goes back into a collection it had left, or when it receives
+  first-meeting values and holds later ones that differ (`Replica::answer_first_meeting`). A device on an earlier build
+  keeps its values but doesn't send them until it changes the photo.
+- A deletion follows the first-meeting rule too: a copy deleted on the other device while the photo was gone here is
+  listed again.
+
 ## Photo identity
 
 `device_sync::record::key_of` assigns keys:

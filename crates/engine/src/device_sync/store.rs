@@ -363,7 +363,7 @@ pub(super) fn receive(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, bat
     }
     let at = s.pending_log.len();
     let seq = s.live_seq().unwrap_or(0);
-    let base = lib.base.clone();
+    let (base, removed) = (lib.base.clone(), lib.removed.clone());
     s.sync_undo = Some(Vec::new());
     let applied = catalog::apply(s, lib, peer, batch);
     let undo = s.sync_undo.take().unwrap_or_default();
@@ -378,7 +378,7 @@ pub(super) fn receive(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, bat
     }
     lib.dirty = true;
     if let Err(why) = append(s, lib, true) {
-        take_back(s, lib, Before { at, seq, undo, base });
+        take_back(s, lib, Before { at, seq, undo, base, removed });
         return Err(Some(why));
     }
     let written = persist_now(s).map(drop);
@@ -394,6 +394,7 @@ struct Before {
     /// The inverses of the batch's catalogue changes.
     undo: Vec<Op>,
     base: HashMap<String, BTreeSet<String>>,
+    removed: HashMap<lcc_catalog::PhotoId, (String, lcc_sync::replica::PhotoEntry)>,
 }
 
 /// Undoes a batch whose line couldn't be written: the catalogue by the inverse changes, the replica as on disk.
@@ -412,6 +413,7 @@ fn take_back(s: &mut Session, lib: &mut Lib, before: Before) {
             lib.replica = replica;
             lib.saved = saved;
             lib.base = before.base;
+            lib.removed = before.removed;
             catalog::index(s, lib);
             (lib.revision, lib.reconciled, lib.dirty) = (None, None, false);
             lib.generation = lib.generation.wrapping_add(1);

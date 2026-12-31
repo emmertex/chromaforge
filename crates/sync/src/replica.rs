@@ -724,21 +724,23 @@ impl Replica {
             via: None,
         });
         let fresh = e.seq == 0;
+        let was_off = !fresh && !e.on.v;
         if !e.on.merge(on) && !fresh {
             return false;
         }
         self.touch_member(coll, key, Some(from));
         if on.v {
-            self.answer(key, from);
+            self.answer(key, from, was_off);
         }
         true
     }
 
     /// `from` has put `key` into a collection: what this device stamped on that photo before is sent to it too (it may
-    /// not have been one `from` was told of then).
-    fn answer(&mut self, key: &str, from: &str) {
+    /// not have been one `from` was told of then). `back`: the photo had been taken out of that collection, so `from`
+    /// may have removed it and imported it again: then whatever is set on it here is sent, whoever set it.
+    fn answer(&mut self, key: &str, from: &str, back: bool) {
         let me = device_tag(&self.device);
-        let says = self.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.fields.values().any(|f| f.s.d == me));
+        let says = self.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.fields.values().any(|f| f.s.d == me || (back && f.s.t > 0)));
         if says {
             self.cursors.entry(from.to_string()).or_default().resend.insert(Ref::Photo(key.to_string()));
         }
@@ -786,6 +788,48 @@ impl Replica {
             self.touch_photo(key, None);
         }
         wrote
+    }
+
+    /// Forgets the entry of a photo that is no longer in this catalogue. Its membership records stay: they say that
+    /// the photo was here ([`Replica::was_listed`]).
+    pub fn forget_photo(&mut self, key: &str) -> Option<PhotoEntry> {
+        let e = self.photos.remove(key)?;
+        self.by_seq.remove(&e.seq);
+        self.changed.insert(Ref::Photo(key.to_string()));
+        Some(e)
+    }
+
+    /// Puts a forgotten entry back as it was (the removal of the photo was undone).
+    pub fn restore_photo(&mut self, key: &str, mut entry: PhotoEntry) {
+        self.forget_photo(key);
+        entry.seq = 0;
+        entry.via = None;
+        self.photos.insert(key.to_string(), entry);
+        self.touch_photo(key, None);
+    }
+
+    /// Whether `key` has ever been in a collection.
+    pub fn was_listed(&self, key: &str) -> bool {
+        self.members.values().any(|m| m.contains_key(key))
+    }
+
+    /// `from` sent `fields` of `key`. If some are its values from a first meeting (it may have removed the photo and
+    /// imported it again) and this device holds later ones, its record is sent to `from`, which may not have them.
+    pub fn answer_first_meeting(&mut self, key: &str, fields: &BTreeMap<String, Lww<Value>>, from: &str) {
+        let them = device_tag(from);
+        if !fields.values().any(|f| f.s.t == MEETING && f.s.d == them) {
+            return;
+        }
+        let Some(e) = self.photos.get(key).filter(|e| e.ghost.is_none()) else { return };
+        let more = fields.iter().any(|(name, theirs)| {
+            e.fields.get(name).is_some_and(|mine| {
+                let d = crate::digest(&theirs.v);
+                mine.s.t > 0 && mine.d != d && later(mine.s, mine.d, theirs.s, d)
+            })
+        });
+        if more {
+            self.cursors.entry(from.to_string()).or_default().resend.insert(Ref::Photo(key.to_string()));
+        }
     }
 
     /// A photo held here meets another device's record of it for the first time: every value set here is entered

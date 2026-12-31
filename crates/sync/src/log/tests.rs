@@ -76,6 +76,10 @@ fn every_kind_of_change_is_in_its_line() {
     d.save();
     assert!(d.r.rekey("h1", "h2"));
     d.save();
+    let gone = d.r.forget_photo("h2").unwrap();
+    d.save();
+    d.r.restore_photo("h2", gone);
+    d.save();
     d.r.merge_ghost("h3", &json!({"file_name": "x.jpg"}), &Default::default(), "b", 90);
     d.save();
     // (nothing new the second time, but the entry is looked at)
