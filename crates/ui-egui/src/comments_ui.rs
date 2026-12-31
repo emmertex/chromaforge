@@ -16,7 +16,7 @@ pub const OPEN: &str = "dialog.reviewComments";
 
 pub const COMMANDS: &[UiCommand] = &[(OPEN, "Review Comments", None, "")];
 
-const TASK: &str = "Loading comments";
+const TASK: &str = lcc_brand::msgid("Loading comments");
 
 const KIND: &str = "comments";
 

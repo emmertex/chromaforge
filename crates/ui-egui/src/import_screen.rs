@@ -717,9 +717,9 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
     let r = note(
         ui,
         egui::RichText::new(crate::i18n::tr(match (d.copy, d.move_files) {
-            (true, false) => "The files are copied; the originals are left as they are.",
-            (true, true) => "Each original is removed from the source only after its copy is verified.",
-            _ => "The catalog uses the files where they are; nothing is copied or moved.",
+            (true, false) => lcc_brand::msgid("The files are copied; the originals are left as they are."),
+            (true, true) => lcc_brand::msgid("Each original is removed from the source only after its copy is verified."),
+            _ => lcc_brand::msgid("The catalog uses the files where they are; nothing is copied or moved."),
         }))
         .color(if d.copy && d.move_files { t.caution } else { t.text_dim })
         .small(),
@@ -776,7 +776,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                 register(ui.ctx(), "field:importSubfolder", r.rect);
             });
             if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
-                note(ui, egui::RichText::new(e).color(t.caution));
+                note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
             }
         }
         form_row(ui, "Folders", |ui| {
@@ -818,7 +818,7 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             }
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
-                    note(ui, egui::RichText::new(e).color(t.caution));
+                    note(ui, egui::RichText::new(crate::command_error::in_language(&e)).color(t.caution));
                 }
                 None => crate::import::unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }

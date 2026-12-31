@@ -45,8 +45,8 @@ impl Group {
             Group::Crop => "Crop",
             Group::Masks => "Masks",
             Group::Heal => "Heal",
-            Group::Dodge => "Dodge",
-            Group::Burn => "Burn",
+            Group::Dodge => lcc_brand::msgid("Dodge"),
+            Group::Burn => lcc_brand::msgid("Burn"),
         }
     }
 
@@ -225,8 +225,8 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
         }
         Group::Dodge | Group::Burn => {
             app.ui.right = RightPanel::Masking;
-            let (name, exposure) = if g == Group::Dodge { ("Dodge", 0.35) } else { ("Burn", -0.35) };
-            app.run("mask.add", json!({"kind": "brush", "name": crate::i18n::tr(name).to_string()}))?;
+            let (name, exposure) = if g == Group::Dodge { (lcc_brand::msgid("Dodge"), 0.35) } else { (lcc_brand::msgid("Burn"), -0.35) };
+            app.run("mask.add", json!({"kind": "brush", "name": name}))?;
             app.run("mask.adjust", json!({"values": {"exposure": exposure}}))?;
         }
         _ => {
@@ -318,7 +318,11 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
                         }
                     }
                     Slot::Switch => {
-                        let (icon, label) = if side { (Icon::PanelBottom, "Dock at Bottom") } else { (Icon::Sidebar, "Dock at Side") };
+                        let (icon, label) = if side {
+                            (Icon::PanelBottom, lcc_brand::msgid("Dock at Bottom"))
+                        } else {
+                            (Icon::Sidebar, lcc_brand::msgid("Dock at Side"))
+                        };
                         let short = if side { "Bottom" } else { "Side" };
                         let resp = segment(ui, item, "modern:dockSwitch", icon, short, false, false, !side);
                         let resp = resp.on_hover_text(crate::i18n::tr(label));

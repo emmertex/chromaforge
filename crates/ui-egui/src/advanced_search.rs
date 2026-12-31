@@ -189,12 +189,12 @@ fn group_body(
             "Color label",
             &mut p.label,
             &[
-                (None, "Any label"),
-                (Some("red"), "Red"),
-                (Some("yellow"), "Yellow"),
-                (Some("green"), "Green"),
-                (Some("blue"), "Blue"),
-                (Some("purple"), "Purple"),
+                (None, lcc_brand::msgid("Any label")),
+                (Some("red"), lcc_brand::msgid("Red")),
+                (Some("yellow"), lcc_brand::msgid("Yellow")),
+                (Some("green"), lcc_brand::msgid("Green")),
+                (Some("blue"), lcc_brand::msgid("Blue")),
+                (Some("purple"), lcc_brand::msgid("Purple")),
                 (Some("none"), "No Label"),
             ],
         );

@@ -223,7 +223,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             crate::i18n::tr(name).to_string()
         };
         ui.painter().text(pos2(b.right() + 12.0, header.center().y), Align2::LEFT_CENTER, title, t.semibold(17.0), t.text);
-        let hint = if wide { "Back closes Settings" } else { "Back shows all sections" };
+        let hint = if wide { lcc_brand::msgid("Back closes Settings") } else { lcc_brand::msgid("Back shows all sections") };
         if header.width() > 520.0 {
             ui.painter().text(pos2(header.right() - 16.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(hint), t.font(12.0), t.text_dim);
         }

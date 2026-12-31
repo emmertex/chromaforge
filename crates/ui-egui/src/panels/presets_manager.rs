@@ -649,7 +649,7 @@ fn preset_row(
         info.push(tr("Hidden").to_string());
     }
     table::info_in(ui, t, rr.info, &info.join(" · "));
-    let tip = if row.at_import { "Take out of At Import" } else { "At Import: shown first when importing" };
+    let tip = if row.at_import { lcc_brand::msgid("Take out of At Import") } else { lcc_brand::msgid("At Import: shown first when importing") };
     if rr
         .in_col(ui, Col::ForImport, |ui| icon_button(ui, &format!("presetsManagerAtImport:{id}"), Icon::Check, sz, row.at_import, true, tip))
         .clicked()

@@ -8,7 +8,7 @@ use crate::module::PanelId;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-const TASK: &str = "Publish";
+const TASK: &str = lcc_brand::msgid("Publish");
 
 /// A publish service's own settings as the Publish Service dialog edits them (and, in the panel, the name of a
 /// collection being made).
@@ -305,7 +305,7 @@ fn status_line(app: &mut LccApp, ui: &mut egui::Ui, album: u64) {
     ui.horizontal(|ui| {
         let r = ui.add_enabled(
             !busy && st.field("pending").as_u64().unwrap_or(0) > 0,
-            egui::Button::new(crate::i18n::tr(if busy { "Publishing…" } else { "Publish" })),
+            egui::Button::new(crate::i18n::tr(if busy { "Publishing…" } else { lcc_brand::msgid("Publish") })),
         );
         register(ui.ctx(), "publishNow", r.rect);
         if r.clicked() {

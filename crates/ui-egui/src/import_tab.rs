@@ -444,7 +444,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         },
         "import.saveSettings" => match p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => save_preset(app, n),
-            None => Err("give the preset a name".into()),
+            None => Err(lcc_brand::msgid("give the preset a name").into()),
         },
         "import.settings" => serde_json::to_value(&app.ui.settings.import_tab).map_err(|e| e.to_string()),
         _ => return None,

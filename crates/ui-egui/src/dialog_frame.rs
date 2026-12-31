@@ -516,7 +516,7 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
                 }
                 let r = ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.5)).color(t.text));
                 if let Some(topic) = help {
-                    crate::help_link::beside(ui, r.rect, topic);
+                    crate::help_link::beside(ui, r.rect, title, topic);
                 }
                 let y = ui.cursor().top() - ui.spacing().item_spacing.y / 2.0;
                 ui.painter().hline(ui.available_rect_before_wrap().x_range(), y, egui::Stroke::new(1.0, t.divider));
@@ -531,7 +531,7 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
         if let Some(title) = title.filter(|s| !s.is_empty()) {
             let r = ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
             if let Some(topic) = help {
-                crate::help_link::beside(ui, r.rect, topic);
+                crate::help_link::beside(ui, r.rect, title, topic);
             }
         }
         return;
@@ -547,7 +547,7 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
         if let Some(title) = title.filter(|s| !s.is_empty()) {
             let r = ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(s.text.body)).color(s.ink));
             if let Some(topic) = help {
-                crate::help_link::beside(ui, r.rect, topic);
+                crate::help_link::beside(ui, r.rect, title, topic);
             }
             crate::widgets::register(
                 ui.ctx(),
@@ -563,7 +563,7 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
         if let Some(title) = title.filter(|s| !s.is_empty()) {
             let r = heading(ui, title);
             if let Some(topic) = help {
-                crate::help_link::beside(ui, r, topic);
+                crate::help_link::beside(ui, r, title, topic);
             }
         }
     }

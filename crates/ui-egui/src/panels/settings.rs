@@ -496,7 +496,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
             ui.add_space(indent.min(ui.available_width() * 0.5));
             let r = ui.label(name);
             if let Some(topic) = topic {
-                crate::help_link::beside(ui, r.rect, topic);
+                crate::help_link::beside(ui, r.rect, text, topic);
             }
         });
         if first {
@@ -511,7 +511,7 @@ fn heading_topic(ui: &mut egui::Ui, t: &Tokens, text: &str, topic: Option<&str>)
     ui.add_space(4.0);
     let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
     if let Some(topic) = topic {
-        crate::help_link::beside(ui, r.rect, topic);
+        crate::help_link::beside(ui, r.rect, text, topic);
     }
 }
 
@@ -709,7 +709,7 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut set = app.ui.settings.keymap_set;
     row(ui, t, "Keymap", |ui| {
         let picked = leave_room_for_help(ui, |ui| {
-            choices(ui, "keymapSet", &[(KeymapSet::Classic, "Classic"), (KeymapSet::Alternative, "Alternative")], &mut set)
+            choices(ui, "keymapSet", &[(KeymapSet::Classic, "Classic"), (KeymapSet::Alternative, lcc_brand::msgid("Alternative"))], &mut set)
         });
         if picked {
             let key = if set == KeymapSet::Classic { "classic" } else { "alternative" };
@@ -1217,7 +1217,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         row(ui, t, crate::i18n::tr("Every"), |ui| {
             let mut m = w.interval_minutes;
-            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
+            if choices(ui, "settingsFolderPollInterval", &[(1, lcc_brand::msgid("1 min")), (5, lcc_brand::msgid("5 min")), (15, lcc_brand::msgid("15 min")), (60, lcc_brand::msgid("1 hour"))], &mut m) {
                 let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
             }
         });
@@ -1661,7 +1661,7 @@ pub fn lens_db_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 /// Keep recent zoomed HDR views: offered only where the GPU has room for them on this screen;
 /// elsewhere greyed out, with why (an HDR display only: SDR windows keep no HDR textures).
 fn hdr_zoom_cache(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    const LABEL: &str = "Keep recent zoomed HDR views in graphics memory";
+    const LABEL: &str = lcc_brand::msgid("Keep recent zoomed HDR views in graphics memory");
     let Some(fit) = app.hdr_cache_fit(ui.ctx()) else { return };
     let mb = |b: u64| b.div_ceil(1 << 20);
     if fit.fits() {
@@ -2090,8 +2090,14 @@ fn background_prep(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let cur = app.session.prep_settings();
     let mut patch: Option<Value> = None;
-    let scopes = [(Scope::All, "Every photo"), (Scope::Marked, "Picks, rated and labelled"), (Scope::OnScreen, "Only the photo on screen")];
-    for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
+    let scopes = [
+        (Scope::All, lcc_brand::msgid("Every photo")),
+        (Scope::Marked, lcc_brand::msgid("Picks, rated and labelled")),
+        (Scope::OnScreen, lcc_brand::msgid("Only the photo on screen")),
+    ];
+    for (mode, key, title) in
+        [(Mode::Culling, "culling", lcc_brand::msgid("Culling (a folder before import)")), (Mode::Library, "library", "Library")]
+    {
         let m = cur.mode(mode);
         heading(ui, t, crate::i18n::tr(title));
         let mut previews = m.previews;

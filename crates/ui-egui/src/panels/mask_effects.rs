@@ -457,7 +457,7 @@ pub fn save_body(
         }
     });
     ui.horizontal(|ui| {
-        for (id, text) in [("all", "All"), ("none", "None"), ("changed", "Changed Only")] {
+        for (id, text) in [("all", "All"), ("none", "None"), ("changed", lcc_brand::msgid("Changed Only"))] {
             let b = ui.small_button(crate::i18n::tr(text));
             register(ui.ctx(), format!("effectInclude:{id}"), b.rect);
             if b.clicked() {
@@ -660,7 +660,7 @@ pub fn manage_body(
         {
             apply(app, ui.ctx(), name, json!({"id": mid}));
         }
-        if button(ui, "Update", "Update with Mask", one.is_some() && mask.is_some())
+        if button(ui, "Update", lcc_brand::msgid("Update with Mask"), one.is_some() && mask.is_some())
             && let (Some(name), Some(mid)) = (&one, mask)
         {
             let _ = app.run("mask.updateEffect", json!({"name": name, "id": mid}));
@@ -677,7 +677,7 @@ pub fn manage_body(
         {
             *selected = vec![copy.to_string()];
         }
-        if button(ui, "Favorite", "★ Favorite", n > 0) {
+        if button(ui, "Favorite", lcc_brand::msgid("★ Favorite"), n > 0) {
             let all_fav = selected.iter().all(|s| effects.iter().any(|e| &e.name == s && e.favorite));
             let _ = app.run("mask.favoriteEffect", json!({"names": selected.clone(), "favorite": !all_fav}));
         }

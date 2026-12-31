@@ -8062,7 +8062,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let thumb_px = film_thumb_px(cell_w, ppp);
     if ids.is_empty() {
         let why = if map_filter.is_some() {
-            "No photos match the Location Filter"
+            lcc_brand::msgid("No photos match the Location Filter")
         } else if app.session.filter != Default::default() {
             "No photos match the filters (View → Clear Filters)"
         } else {

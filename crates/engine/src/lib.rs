@@ -181,6 +181,7 @@ pub mod restore_session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_task;
 pub mod run_presets;
+pub mod said;
 pub mod scene_disk;
 pub mod sched;
 pub mod segment;

@@ -74,10 +74,10 @@ pub const MAX_NAMING_PRESETS: usize = 500;
 pub fn builtin_naming_presets() -> Vec<NamingPreset> {
     let p = |name: &str, template: &str| NamingPreset { name: name.into(), template: template.into() };
     vec![
-        p("Original name", "{name}"),
-        p("Date - Name", "{date}_{name}"),
-        p("Title - Number", "{title}-{seq:3}"),
-        p("Custom Text - Number", "{text:Name}-{seq:3}"),
+        p(lcc_brand::msgid("Original name"), "{name}"),
+        p(lcc_brand::msgid("Date - Name"), "{date}_{name}"),
+        p(lcc_brand::msgid("Title - Number"), "{title}-{seq:3}"),
+        p(lcc_brand::msgid("Custom Text - Number"), "{text:Name}-{seq:3}"),
     ]
 }
 

@@ -741,8 +741,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if let Some(QuitPrompt::Backup(text)) = app.quit_prompt.clone() {
         let buttons = [
-            ("quitBackUp", "Back Up and Quit", Choice::Retry),
-            ("quitSkipBackup", "Skip This Time", Choice::QuitAnyway),
+            ("quitBackUp", lcc_brand::msgid("Back Up and Quit"), Choice::Retry),
+            ("quitSkipBackup", lcc_brand::msgid("Skip This Time"), Choice::QuitAnyway),
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
         let Some((_, _, choice)) =
@@ -853,11 +853,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let title = if app.model_notices.contains(&text) {
             "AI model problem"
         } else if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) {
-            "Catalog upgraded"
+            lcc_brand::msgid("Catalog upgraded")
         } else {
             "Settings file problem"
         };
-        if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
+        let shown = crate::command_error::in_language(&text);
+        if plain_window(ctx, "settings-notice", title, &shown, None, &buttons).is_some() {
             app.notices.remove(0);
             app.model_notices.retain(|t| *t != text);
         }

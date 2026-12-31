@@ -288,7 +288,36 @@ pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
             };
             State { dialog: Some(d), ..State::default() }
         }
-        _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
+        // an install that asks for every permission
+        "approveAll" => {
+            let permissions = json!({"catalog": true, "metadataWrite": true, "libraryAdd": true, "libraryRemove": true, "libraryImport": true,
+                "pixels": true, "crop": true, "virtualCopy": true, "secrets": true, "print": true, "network": ["example.org", "example.net"],
+                "sftp": ["files.example.org"], "fs": [{"path": "~/Pictures", "write": true}, {"path": "~/Documents"}],
+                "programs": [{"id": "a", "name": "Converter", "hooks": true}, {"id": "b", "name": "Uploader"}]});
+            let manifest = json!({"id": "p", "name": "P", "version": "2.0.0", "permissions": permissions});
+            State { pending: Some(Pending { path: "p.wasm".into(), info: json!({"manifest": manifest, "signature": "none"}) }), ..State::default() }
+        }
+        // a plug-in's own window with two fields of every kind
+        "dialogFields" => {
+            let fields = ["number", "bool", "choice", "text"]
+                .iter()
+                .flat_map(|kind| [1, 2].map(|n| json!({"key": format!("{kind}{n}"), "label": kind, "type": kind, "options": ["a", "b"]})))
+                .collect();
+            let d = Dialog {
+                plugin: "p".into(),
+                command: "c".into(),
+                label: "C".into(),
+                keeps: crate::window_memory::Keeps::UntilQuit,
+                fields,
+                values: json!({}),
+                error: None,
+            };
+            State { dialog: Some(d), ..State::default() }
+        }
+        _ => {
+            let requests = if which == "updateAll" { vec!["Connect to example.org".into(), "Connect to example.net".into()] } else { Vec::new() };
+            State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests }), ..State::default() }
+        }
     };
     set_state(ctx, s);
 }
@@ -1085,6 +1114,7 @@ pub fn metadata_section(app: &mut LccApp, ui: &mut egui::Ui, photo: u64, photos:
             if let Some(new) = metadata_field_ui(ui, &plugin, photo, &f, mixed) {
                 let ids: Vec<u64> = if ids.is_empty() { vec![photo] } else { ids.to_vec() };
                 if let Err(e) = app.session.execute("plugin.setField", &json!({"plugin": plugin, "field": key, "value": new, "ids": ids})) {
+                    app.command_failed("plugin.setField", e.to_string());
                     app.toast_error(ui.ctx(), e.to_string());
                 }
             }
@@ -1104,7 +1134,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
         ui.label(label);
         if read_only {
             let text = match value {
-                _ if mixed => super::metadata::MIXED.to_string(),
+                _ if mixed => super::metadata::mixed_text().to_string(),
                 Value::Null => crate::i18n::tr("None").to_string(),
                 Value::Bool(b) => crate::i18n::tr(if *b { "On" } else { "Off" }).to_string(),
                 Value::String(s) => s.clone(),
@@ -1118,7 +1148,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
                 let mut x = value.as_f64().unwrap_or(min);
                 if mixed {
-                    ui.weak(super::metadata::MIXED);
+                    ui.weak(super::metadata::mixed_text());
                 }
                 let r = ui.add(egui::DragValue::new(&mut x).range(min..=max));
                 crate::access::label(&r, label);
@@ -1142,7 +1172,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
             Some("choice") => {
                 let cur = value.as_str().unwrap_or("").to_string();
                 let shown = if mixed {
-                    super::metadata::MIXED
+                    super::metadata::mixed_text()
                 } else if cur.is_empty() {
                     crate::i18n::tr("None")
                 } else {
@@ -1166,7 +1196,7 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                 let mut text: String = ui.data(|d| d.get_temp(temp)).unwrap_or_else(|| shown.clone());
                 let widget = format!("pluginField:{plugin}:{key}");
                 let field = crate::text_field::TextField::singleline(&widget, &mut text);
-                let field = if mixed { field.hint(super::metadata::MIXED) } else { field };
+                let field = if mixed { field.hint(super::metadata::mixed_text()) } else { field };
                 let r = field.width(ui.available_width()).show(ui);
                 crate::access::label(&r.response, label);
                 if r.editing {

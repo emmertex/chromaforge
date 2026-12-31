@@ -291,7 +291,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
         }
     }
     let trains = policy.get("trainsByDefault") == Some(&Value::Bool(true));
-    let caveat = text(&p, "caveat");
+    let caveat = crate::i18n::tr(&text(&p, "caveat")).to_string();
     if trains && !caveat.is_empty() {
         caution(ui, caveat.clone());
     }
@@ -303,10 +303,10 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
                     .to_string(),
             );
         }
-        line(ui, text(&policy, "summary"));
+        line(ui, crate::i18n::tr(&text(&policy, "summary")).to_string());
         let provenance = text(&policy, "provenance");
         if !provenance.is_empty() {
-            line(ui, provenance);
+            line(ui, crate::i18n::tr(&provenance).to_string());
         }
         line(
             ui,

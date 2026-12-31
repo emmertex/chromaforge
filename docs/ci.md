@@ -9,6 +9,28 @@
 - **Urgent fixes on `main`**: branch `fix/...` from `main`, PR to `main`, then sync back via throwaway branch (`git switch -c sync/main-to-staging-<date> origin/main` → PR to `staging`).
 - **`release` branch**: `release-source.yml` rejects PRs whose tree differs from `main` tip. Dispatch CI on commit (all 3 OSes green), verify green Nightly ancestor, then merge a PR into `release`, which needs one approval from someone other than the author and the last pusher ([`release-process.md`](release-process.md); `release.yml` skips re-running CI).
 
+## Pull request description check (advisory)
+
+`.github/workflows/pr-check.yml` reads the title and description of each pull request to `staging` and lists what [`CONTRIBUTING.md`](../CONTRIBUTING.md) asks for that is missing; missing release notes and manual pages are warnings. The report is in the job summary (the pull request's Checks tab); it posts no comment. It is not a required check, so a red run blocks no merge.
+
+It runs on a GitHub-hosted runner on `pull_request`, so a fork's run waits for approval like `ci`, again after each push or edit. The job uses the base branch's script and template and reads the pull request from the API. Do not move it to `pull_request_target`: that event runs in this repository without approval. Its tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
+
+## Repository rules check (advisory)
+
+`cargo xtask rules` checks the contributor rules that the committed files alone decide, without building the app:
+
+- every crate root under `crates/` and `apps/` has `#![forbid(unsafe_code)]`, or is a listed `unsafe` helper
+- each crate's `license` field is the one [`AGENTS.md`](../AGENTS.md) and [`license-status.md`](license-status.md) give it
+- workflow actions and reusable workflows are pinned by commit
+- relative links in Markdown (`href` and `src` too), the manual's page links included, reach a file or a page
+- fonts, media files and files over 1,000,000 bytes are listed
+- workflows, scripts, container images and toolchain files name the Rust version `rust-toolchain.toml` pins
+- corpus pins are unique and hashed, and raw files named `<type>-<camera>…` in `crates/` and `apps/` are pinned (other corpus names are not checked)
+
+Exceptions are in [`ci/rules.toml`](../ci/rules.toml), each with its reason; an entry that excuses nothing fails too.
+
+`.github/workflows/rules.yml` runs it on each pull request to `staging`, on the self-hosted Linux runner, and fails when it takes over 2 minutes. It is not a required check. Like `ci`, a fork's run waits for approval.
+
 ## Gate matrix
 
 | Trigger | Linux (`Linux (cargo xtask ci)`) | macOS / Windows |

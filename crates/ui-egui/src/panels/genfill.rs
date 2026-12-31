@@ -153,8 +153,9 @@ fn earlier_fills(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 pub(super) fn short_name(p: &Value) -> String {
-    let name = p["name"].as_str().unwrap_or_default();
-    name.split(" (").next().unwrap_or(name).to_string()
+    let name = crate::i18n::tr(p["name"].as_str().unwrap_or_default());
+    // (Chinese and Japanese open the aside with a full-width bracket)
+    name.split(['(', '（']).next().unwrap_or(name).trim_end().to_string()
 }
 
 /// The service to use: the chosen one, or the first set up where none was chosen yet. A chosen one that is not set up
@@ -702,7 +703,7 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
         .to_string(),
     );
     if let Some(pv) = p.field("policy").field("provenance").as_str().filter(|v| !v.is_empty()) {
-        row(ui, "Marks added:", pv.to_string());
+        row(ui, "Marks added:", crate::i18n::tr(pv).to_string());
     }
 }
 
@@ -843,7 +844,7 @@ fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) 
         }
     });
     if p.field("policy").field("trainsByDefault") == true {
-        super::settings::hint(ui, t, p.field("policy").field("summary").as_str().unwrap_or_default());
+        super::settings::hint(ui, t, crate::i18n::tr(p.field("policy").field("summary").as_str().unwrap_or_default()));
     }
 }
 

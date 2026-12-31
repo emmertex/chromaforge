@@ -211,11 +211,12 @@ fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let task = s.activity.start(
         "immich",
-        &format!("Uploading {} to Immich", ph.file_name),
+        "Uploading {file} to Immich",
         // upload, stack, albums, trash the old version, then link it here: cut off, Immich and the
         // catalog disagree
         crate::activity::Cancel::MustFinish("an upload and the stacking, albums and catalog link that follow it"),
     );
+    task.name("file", &ph.file_name);
     let tx = s.remote.sender();
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(true);
     let library = std::sync::Arc::clone(&s.library_identity);
