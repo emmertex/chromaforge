@@ -263,6 +263,8 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
 /// added to the engine's levels (an unknown one is shown by its own name).
 fn progress_text(progress: &Value) -> String {
     let levels = progress.as_array().map(Vec::as_slice).unwrap_or_default();
+    // (nothing more is to come: what can't be had is said by itself, not as a count still to reach)
+    let finished = levels.iter().all(|l| number(l, "have").saturating_add(number(l, "gone")) >= number(l, "want"));
     let parts: Vec<String> = levels
         .iter()
         .map(|l| {
@@ -272,8 +274,12 @@ fn progress_text(progress: &Value) -> String {
                 "full" => tr("Originals").to_string(),
                 other => other.to_string(),
             };
-            let n = |k: &str| super::grid::group_digits(l.field(k).as_u64().unwrap_or(0) as usize);
-            format!("{name} {} / {}", n("have"), n("want"))
+            let n = |k: &str| group_of(number(l, k));
+            if finished && number(l, "gone") > 0 {
+                tr_format!("{what} {have} · {n} not available", what = name, have = n("have"), n = n("gone"))
+            } else {
+                format!("{name} {} / {}", n("have"), n("want"))
+            }
         })
         .collect();
     parts.join(" · ")
@@ -282,7 +288,7 @@ fn progress_text(progress: &Value) -> String {
 /// [`progress_text`], and "Syncing…" after it while an exchange runs and something is still missing.
 fn progress_line(progress: &Value, busy: bool) -> String {
     let text = progress_text(progress);
-    let behind = progress.as_array().is_some_and(|a| a.iter().any(|l| l.field("have").as_u64() < l.field("want").as_u64()));
+    let behind = progress.as_array().is_some_and(|a| a.iter().any(|l| number(l, "have").saturating_add(number(l, "gone")) < number(l, "want")));
     if busy && behind { format!("{text} · {}", tr("Syncing…")) } else { text }
 }
 
@@ -391,14 +397,15 @@ fn depth_name(depth: &str) -> &str {
     }
 }
 
-/// Levels held and wanted, by depth.
-type Levels = BTreeMap<String, (u64, u64)>;
+/// Levels held, wanted, and missing for good (the other device can't supply them), by depth.
+type Levels = BTreeMap<String, (u64, u64, u64)>;
 
 fn add_levels(into: &mut Levels, progress: &Value) {
     for l in progress.as_array().into_iter().flatten() {
         let at = into.entry(s(l, "depth").to_string()).or_default();
         at.0 = at.0.saturating_add(number(l, "have"));
         at.1 = at.1.saturating_add(number(l, "want"));
+        at.2 = at.2.saturating_add(number(l, "gone"));
     }
 }
 
@@ -425,10 +432,39 @@ fn taken_from(status: &Value, id: &str) -> ((u64, u64), Levels) {
     (details, levels)
 }
 
+/// "Live · 37 have no thumbnail on Computer", when device `id` answered it can't supply some of what is taken from it.
+fn lacking_line(status: &Value, id: &str, name: &str) -> Option<String> {
+    let depths = status.field("catalogue").field("lacks").field(id);
+    let (thumbs, previews, originals) = (number(depths, "thumb"), number(depths, "preview"), number(depths, "full"));
+    let all = thumbs.saturating_add(previews).saturating_add(originals);
+    if all == 0 {
+        return None;
+    }
+    let n = group_of(all);
+    let what = if all == thumbs {
+        if all == 1 {
+            tr_format!("1 has no thumbnail on {name}", name = name)
+        } else {
+            tr_format!("{n} have no thumbnail on {name}", n = n, name = name)
+        }
+    } else if all == previews {
+        if all == 1 { tr_format!("1 has no preview on {name}", name = name) } else { tr_format!("{n} have no preview on {name}", n = n, name = name) }
+    } else if all == originals {
+        if all == 1 {
+            tr_format!("1 has no original on {name}", name = name)
+        } else {
+            tr_format!("{n} have no original on {name}", n = n, name = name)
+        }
+    } else {
+        tr_format!("{n} can't be had from {name}", n = n, name = name)
+    };
+    Some(format!("{} · {what}", tr("Live")))
+}
+
 /// The one status line of the device `id`, from `sync.status` (the first that applies): not paired there or an
 /// error; while an exchange runs, the list of photos, their details, the deepest level of files still missing, or
 /// "Syncing…"; after a cut-off, "Reconnecting…" while the device is being tried, or paused when the last try got no
-/// answer; else live or offline with the last exchange.
+/// answer; live, and how many it can't supply once only those are missing; else live or offline with the last exchange.
 fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
     fn find<'a>(list: Option<&'a Value>, id: &str) -> Option<&'a Value> {
         list.and_then(Value::as_array).and_then(|a| a.iter().find(|d| s(d, "deviceId") == id))
@@ -449,11 +485,16 @@ fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
     // (the engine clears `interrupted` once both sides have said hello: running and interrupted is a try under way)
     let interrupted = flag(link, "interrupted");
     let reconnecting = || (tr("Reconnecting…").to_string(), Tone::Quiet);
+    if flag(link, "running") && interrupted {
+        return reconnecting();
+    }
+    let ((have, want), levels) = taken_from(status, id);
+    let online = paired.or(member).is_some_and(|d| flag(d, "online"));
+    let name = paired.or(member).map_or("", |d| s(d, "name"));
+    // (once nothing more can come: said the same whether an exchange runs or not, or the line would flip)
+    let finished = have >= want && levels.values().all(|(h, w, g)| h.saturating_add(*g) >= *w);
+    let lacking = if online && finished && !interrupted { lacking_line(status, id, name) } else { None };
     if flag(link, "running") {
-        if interrupted {
-            return reconnecting();
-        }
-        let ((have, want), levels) = taken_from(status, id);
         if have < want {
             let line = if have == 0 {
                 tr_format!("Getting the list of photos: {n} so far", n = group_of(want))
@@ -469,21 +510,22 @@ fn device_status(status: &Value, id: &str, now: i64) -> (String, Tone) {
             "full" => 2,
             _ => 3,
         };
-        let missing = levels.iter().filter(|(_, (h, w))| h < w).max_by_key(|(d, _)| rank(d));
+        let missing = levels.iter().filter(|(_, (h, w, g))| h.saturating_add(*g) < *w).max_by_key(|(d, _)| rank(d));
         let line = match missing {
-            Some((depth, (h, w))) => tr_format!("{what} {have} of {want}", what = depth_name(depth), have = group_of(*h), want = group_of(*w)),
-            None => tr("Syncing…").to_string(),
+            Some((depth, (h, w, _))) => tr_format!("{what} {have} of {want}", what = depth_name(depth), have = group_of(*h), want = group_of(*w)),
+            None => lacking.unwrap_or_else(|| tr("Syncing…").to_string()),
         };
         return (line, Tone::Quiet);
     }
-    let online = paired.or(member).is_some_and(|d| flag(d, "online"));
     // (one that is away is offline: there is nothing for it to carry on with just now)
     if online && interrupted {
         if number(link, "unheard") == 0 {
             return reconnecting();
         }
-        let name = paired.or(member).map_or("", |d| s(d, "name"));
         return (tr_format!("Paused: {name} can't be reached. Carries on by itself.", name = name), Tone::Paused);
+    }
+    if let Some(line) = lacking {
+        return (line, Tone::Quiet);
     }
     (idle_text(online, link.get("last").and_then(Value::as_i64).unwrap_or(0), now), Tone::Quiet)
 }
@@ -2317,6 +2359,29 @@ mod tests {
         assert_eq!(st(json!({"details": {"have": 7, "want": 3}, "progress": [{"depth": "thumb", "have": 7, "want": 3}]})), "Syncing…");
         assert_eq!(st(json!({"details": {"have": 0, "want": 0}, "progress": [{"depth": "thumb", "have": 0, "want": 0}]})), "Syncing…");
         assert_eq!(st(json!({})), "Syncing…");
+    }
+
+    #[test]
+    fn what_cant_be_had_is_said_once_nothing_more_can_come() {
+        let thumbs = |have: u64, gone: u64| json!({"details": {"have": 9, "want": 9}, "progress": [{"depth": "thumb", "have": have, "want": 87_489, "gone": gone}]});
+        let st = |running: bool, c: Value, lacks: Value| {
+            let mut st = with_link(json!({"running": running, "last": NOW - 10, "error": null}), c);
+            st["catalogue"]["lacks"] = json!({"d": lacks});
+            line(&st).0
+        };
+        let only = "Live · 37 have no thumbnail on Desktop PC";
+        assert_eq!(st(true, thumbs(87_452, 37), json!({"thumb": 37})), only);
+        assert_eq!(st(false, thumbs(87_452, 37), json!({"thumb": 37})), only);
+        assert_eq!(st(true, thumbs(87_000, 37), json!({"thumb": 37})), "Thumbnails 87,000 of 87,489", "more is to come");
+        assert_eq!(st(false, thumbs(87_000, 37), json!({"thumb": 37})), "Live · synced just now");
+        assert_eq!(st(false, thumbs(87_488, 1), json!({"thumb": 1})), "Live · 1 has no thumbnail on Desktop PC");
+        assert_eq!(st(false, thumbs(87_452, 37), json!({"preview": 37})), "Live · 37 have no preview on Desktop PC");
+        assert_eq!(st(false, thumbs(87_452, 37), json!({"full": 37})), "Live · 37 have no original on Desktop PC");
+        assert_eq!(st(false, thumbs(87_452, 37), json!({"thumb": 30, "full": 7})), "Live · 37 can't be had from Desktop PC");
+        let p = json!([{"depth": "thumb", "have": 87_452, "want": 87_489, "gone": 37}]);
+        assert_eq!(progress_line(&p, true), "Thumbnails 87,452 · 37 not available");
+        let p = json!([{"depth": "thumb", "have": 87_000, "want": 87_489, "gone": 37}]);
+        assert_eq!(progress_line(&p, true), "Thumbnails 87,000 / 87,489 · Syncing…");
     }
 
     #[test]

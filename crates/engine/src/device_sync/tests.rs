@@ -1921,7 +1921,7 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
 
     // offline: a device that doesn't have it is not asked again until the person opens the photo again
     let h = std::sync::Arc::new(hub(None));
-    super::answer_job(&mut b, &h, super::Job::Missing { peer: a_id.clone(), key: others[0].clone() });
+    super::answer_job(&mut b, &h, super::Job::Missing { peer: a_id.clone(), key: others[0].clone(), lacks: None });
     assert!(wants_of(&mut b, &a_id).iter().all(|w| w.key != others[0]));
     assert_eq!(b.sync_preview_state(bulk), Some(super::PreviewFetch::Offline), "the only device lacks it");
     assert!(!b.device_sync.lib.as_ref().unwrap().open_pending(&a_id));
@@ -2344,4 +2344,80 @@ fn after_a_gap_in_the_ticks_the_address_is_tried_and_the_exchange_made_at_once()
     tick_until(&mut [&mut small, &mut p.large], "the rating", |all| all[1].catalog.photo(there).unwrap().rating == 5);
     // (the next check by the clock is a minute after the last)
     assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+}
+
+// ── files the other device can't supply ──────────────────────────────────────────────────────
+
+/// An exchange in which `a` answers for each file `b` asks for as `answer` says (`None`: as it really is; `Some(later)`:
+/// not here).
+fn exchange_lacking(
+    hubs: &Hubs,
+    a: &mut Session,
+    ap: &lcc_peer::Peer,
+    b: &mut Session,
+    bp: &lcc_peer::Peer,
+    answer: impl Fn(&str) -> Option<bool>,
+) -> Vec<String> {
+    let mut asked = Vec::new();
+    exchange_on(hubs, a, ap, b, bp, |side, job| match job {
+        super::Job::Locate { wants, reply, peer } if side == 0 => {
+            asked.extend(wants.iter().map(|w| w.0.clone()));
+            let answers: Vec<_> = wants.iter().map(|w| answer(&w.0)).collect();
+            if answers.iter().any(Option::is_none) {
+                return Some(super::Job::Locate { wants, reply, peer });
+            }
+            reply.send(answers.into_iter().map(|a| Err(a == Some(true))).collect()).unwrap();
+            None
+        }
+        job => Some(job),
+    });
+    asked
+}
+
+/// The thumbnails' progress at `b`, and what `ap` is said to lack.
+fn thumbs_and_lacks(b: &mut Session, ap: &lcc_peer::Peer) -> (u64, u64, u64, u64) {
+    let c = status(b)["catalogue"].clone();
+    let t = &c["progress"][0];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    (n(&t["have"]), n(&t["want"]), n(&t["gone"]), n(&c["lacks"][ap.device_id.as_str()]["thumb"]))
+}
+
+/// A thumbnail the other device says it can't supply is counted as such; one it hasn't answered for isn't; and one
+/// it has after all is asked for again and counted as here.
+#[test]
+fn what_a_device_cannot_supply_is_counted_until_it_can() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-lacking");
+    let (mut a, ap, mut b, bp, ..) = shared_n(&dir, "thumbnails", 2);
+    let hubs = two_hubs();
+    let mut keys: Vec<String> = b.device_sync.lib.as_ref().unwrap().keys.keys().cloned().collect();
+    keys.sort();
+    let (first, second) = (keys[0].clone(), keys[1].clone());
+
+    // only the second is asked for, and can't be had: the first is still to come
+    b.device_sync.lib.as_mut().unwrap().missing.insert((ap.device_id.clone(), first.clone()), Instant::now());
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| Some(false));
+    assert_eq!(asked, std::slice::from_ref(&second));
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 1, 1));
+
+    // the first can't be had either: only those are left
+    b.device_sync.lib.as_mut().unwrap().missing.retain(|(_, k), _| *k != first);
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| Some(false));
+    assert_eq!(asked, std::slice::from_ref(&first));
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 2, 2));
+
+    // later the first is asked for again, the count holding meanwhile; it is made first, then sent
+    b.device_sync.lib.as_mut().unwrap().missing.retain(|(_, k), _| *k != first);
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (0, 2, 2, 2));
+    let id = a.device_sync.lib.as_ref().unwrap().keys[&first];
+    let photo = a.catalog.photo(id).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &photo);
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, proxy_bytes(64, 40, true)).unwrap();
+    let answered = std::cell::Cell::new(0);
+    let asked = exchange_lacking(&hubs, &mut a, &ap, &mut b, &bp, |_| {
+        answered.set(answered.get() + 1);
+        (answered.get() == 1).then_some(true)
+    });
+    assert_eq!(asked, [first.clone(), first]);
+    assert_eq!(thumbs_and_lacks(&mut b, &ap), (1, 2, 1, 1));
 }

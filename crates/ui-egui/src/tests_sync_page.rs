@@ -234,6 +234,42 @@ fn waiting_for_an_answer_shows_only_while_an_invitation_is_unanswered() {
     }
 }
 
+/// The phone's status when `have` of the archive's 18,400 thumbnails are here and the desktop PC can't supply `gone`.
+fn archive_lacking(have: u64, gone: u64, link: Value) -> Value {
+    let mut st = status(link);
+    let total = |have: u64| json!([{"depth": "thumb", "have": have + 4_150, "want": 22_550, "gone": gone}]);
+    st["catalogue"]["collections"][2]["progress"] = json!([{"depth": "thumb", "have": have, "want": 18_400, "gone": gone}]);
+    st["catalogue"]["progress"] = total(have);
+    st["catalogue"]["lacks"] = json!({"pc": {"thumb": gone}});
+    st
+}
+
+#[test]
+fn once_only_what_cant_be_had_is_left_the_line_says_so_and_stays() {
+    const LINE: &str = "Live · 37 have no thumbnail on Desktop PC";
+    let idle = || json!({"running": false, "last": 0, "error": null});
+    for size in [PHONE, WIDE] {
+        let mut h = open(size, true, archive_lacking(18_363, 37, running()));
+        for link in [running(), idle()] {
+            set(&mut h, archive_lacking(18_363, 37, link));
+            assert!(text(&h).contains(LINE), "{size:?}: {}", text(&h));
+            assert!(text(&h).contains("Thumbnails 22,513 · 37 not available"), "{size:?}: {}", text(&h));
+        }
+        // some still to come
+        set(&mut h, archive_lacking(18_000, 37, running()));
+        assert!(!text(&h).contains(LINE) && text(&h).contains("Thumbnails 22,150 of 22,550"), "{size:?}: {}", text(&h));
+        assert!(text(&h).contains("Thumbnails 22,150 / 22,550"), "{size:?}: {}", text(&h));
+        // one of them can be had after all
+        set(&mut h, archive_lacking(18_364, 36, idle()));
+        assert!(text(&h).contains("Live · 36 have no thumbnail on Desktop PC"), "{size:?}: {}", text(&h));
+        click(&mut h, "button:syncDevice-pc");
+        assert!(text(&h).contains("Live · 36 have no thumbnail on Desktop PC"), "{size:?}: {}", text(&h));
+        for (id, r) in h.app.widgets.iter().filter(|(w, _)| w.contains("sync")) {
+            assert!(r.left() >= -0.5 && r.right() <= size[0] + 0.5, "{size:?}: {id} {r:?}");
+        }
+    }
+}
+
 #[test]
 fn an_exchange_shows_how_far_it_got() {
     let mut st = status(running());

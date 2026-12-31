@@ -141,8 +141,8 @@ pub(crate) enum Job {
     /// A file arrived whole and checked (`original`: what an original's bytes are).
     Got { key: String, depth: Depth, original: Option<Arrived> },
     /// `peer` isn't asked for the file for a while: it doesn't have it, what it sent was damaged, or the file can't be
-    /// taken in here.
-    Missing { peer: String, key: String },
+    /// taken in here. `lacks`: the depth asked for, when `peer` answered that it can't supply it.
+    Missing { peer: String, key: String, lacks: Option<Depth> },
 }
 
 /// How the exchanges with one device go.
@@ -359,6 +359,10 @@ pub(crate) struct Lib {
     pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
     pub missing: HashMap<(String, String), Instant>,
+    /// What each device answered it can't supply, by (device, key): the depth it was asked for. It stays when the file
+    /// is asked again, until the file comes: "being made" doesn't end it, as a device that couldn't make a file tries
+    /// once more after a while and says so first. Memory only: the first exchanges after a start learn it again.
+    pub lacking: HashMap<(String, String), Depth>,
     pub dirty: bool,
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
@@ -448,6 +452,7 @@ impl Lib {
             opened: Vec::new(),
             online: Vec::new(),
             missing: HashMap::new(),
+            lacking: HashMap::new(),
             dirty: false,
             saved_at: Instant::now(),
             generation: 1,
@@ -892,6 +897,7 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
         }
     }
     let (total, details) = (progress.total.json(), progress.total.details());
+    let lacks = progress.lacks_json();
     drop(progress);
     let (photos, unkeyed) = catalogue_counts(s, lib);
     json!({
@@ -906,6 +912,8 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
         "progress": total,
         // of those photos, the ones whose record has arrived / all of them
         "details": details,
+        // by device, the photos it answered it can't supply, by the depth asked for
+        "lacks": lacks,
     })
 }
 
@@ -1660,6 +1668,12 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
         Job::Got { key, depth, original } => {
             let mut on_open = false;
             if let Some(mut lib) = s.device_sync.lib.take() {
+                // (it can be had after all: what was counted as not to be had is counted afresh)
+                let lacked = lib.lacking.len();
+                lib.lacking.retain(|(_, k), _| *k != key);
+                if lib.lacking.len() != lacked {
+                    lib.generation = lib.generation.wrapping_add(1);
+                }
                 let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
                 let have = old.max(depth);
                 lib.replica.set_have(&key, have);
@@ -1694,11 +1708,25 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 kept::evict(s);
             }
         }
-        Job::Missing { peer, key } => {
+        Job::Missing { peer, key, lacks } => {
             if let Some(lib) = &mut s.device_sync.lib {
-                lib.missing.insert((peer, key), Instant::now());
+                lib.missing.insert((peer.clone(), key.clone()), Instant::now());
+                set_lacking(lib, peer, key, lacks);
             }
         }
+    }
+}
+
+/// `peer` can't supply `key` at depth `lacks` (`None`: nothing says so any more).
+fn set_lacking(lib: &mut Lib, peer: String, key: String, lacks: Option<Depth>) {
+    let at = (peer, key);
+    let was = match lacks {
+        Some(d) => lib.lacking.insert(at, d),
+        None => lib.lacking.remove(&at),
+    };
+    // (the counts the Sync screen shows)
+    if was != lacks {
+        lib.generation = lib.generation.wrapping_add(1);
     }
 }
 

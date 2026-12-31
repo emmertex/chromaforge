@@ -7,7 +7,7 @@
 //! file during an exchange) only moves one photo's counts, so it updates them in place instead of
 //! counting again ([`got`]). Counting is generic over [`Depth::LEVELS`]: a new depth adds a level.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lcc_sync::Replica;
 use lcc_sync::pill::Depth;
@@ -25,17 +25,21 @@ pub(crate) struct Counts {
     pub wants: [usize; Depth::LEVELS.len()],
     /// Of those, the photos held at least at level `i`.
     pub has: [usize; Depth::LEVELS.len()],
+    /// Of the photos wanted at least at level `i` and not held at it, those whose owner can't supply them.
+    pub gone: [usize; Depth::LEVELS.len()],
     /// Of the photos wanted, those whose record has arrived.
     pub records: usize,
 }
 
 impl Counts {
-    fn add(&mut self, wanted: Depth, have: Depth) {
+    fn add(&mut self, wanted: Depth, have: Depth, gone: bool) {
         for (i, d) in Depth::LEVELS.iter().enumerate() {
             if wanted >= *d {
                 self.wants[i] += 1;
                 if have >= *d {
                     self.has[i] += 1;
+                } else if gone {
+                    self.gone[i] += 1;
                 }
             }
         }
@@ -51,8 +55,8 @@ impl Counts {
     }
 
     /// Counts a photo wanted at `wanted` (not [`Depth::None`]); `record`: what is held of it, once its record is here.
-    fn count(&mut self, wanted: Depth, record: Option<&PhotoEntry>) {
-        self.add(wanted, record.map_or(Depth::None, |p| p.have));
+    fn count(&mut self, wanted: Depth, record: Option<&PhotoEntry>, gone: bool) {
+        self.add(wanted, record.map_or(Depth::None, |p| p.have), gone);
         self.records += usize::from(record.is_some());
     }
 
@@ -61,13 +65,22 @@ impl Counts {
         json!({"have": self.records, "want": self.wants.first().copied().unwrap_or(0)})
     }
 
-    /// `[{depth, have, want}]` for each level something is wanted at (shallowest first).
+    /// `[{depth, have, want}]` for each level something is wanted at (shallowest first), with `gone` where some of
+    /// what is missing can't be had.
     pub fn json(&self) -> Value {
         let levels: Vec<Value> = Depth::LEVELS
             .iter()
             .enumerate()
             .filter(|(i, _)| self.wants[*i] > 0)
-            .map(|(i, d)| json!({"depth": d, "have": self.has[i], "want": self.wants[i]}))
+            .map(|(i, d)| {
+                let mut level = json!({"depth": d, "have": self.has[i], "want": self.wants[i]});
+                if self.gone[i] > 0
+                    && let Some(o) = level.as_object_mut()
+                {
+                    o.insert("gone".into(), json!(self.gone[i]));
+                }
+                level
+            })
             .collect();
         Value::Array(levels)
     }
@@ -82,13 +95,46 @@ pub(crate) struct Progress {
     pub total: Counts,
     /// By collection id.
     pub colls: HashMap<String, Counts>,
+    /// By device id, the photos it can't supply, by the depth they are wanted at.
+    pub lacks: BTreeMap<String, BTreeMap<Depth, usize>>,
     /// How many times the library was counted (tests: the cache holds).
     pub recounts: u64,
 }
 
+impl Progress {
+    /// `{<device>: {<depth>: n}}`.
+    pub fn lacks_json(&self) -> Value {
+        let of = |depths: &BTreeMap<Depth, usize>| {
+            Value::Object(depths.iter().filter_map(|(d, n)| Some((json!(d).as_str()?.to_string(), json!(n)))).collect())
+        };
+        Value::Object(self.lacks.iter().map(|(id, depths)| (id.clone(), of(depths))).collect())
+    }
+}
+
+/// The owners of the collections this device takes `key` from (devices, not Immich servers).
+fn owners<'a>(r: &'a Replica, key: &'a str) -> BTreeSet<&'a str> {
+    let me = r.device.as_str();
+    r.collections_of(key).filter(|c| c.owner != me && !c.is_immich() && c.depth_for(me) > Depth::None).map(|c| c.owner.as_str()).collect()
+}
+
+/// The photos that can't be had as things stand: every owner it is taken from answered that it can't supply it at the
+/// depth it is wanted at now.
+fn unavailable<'a>(r: &'a Replica, lacking: &'a HashMap<(String, String), Depth>) -> HashSet<&'a str> {
+    lacking
+        .keys()
+        .map(|(_, key)| key.as_str())
+        .filter(|key| {
+            let wanted = r.depth_from_peers(key);
+            let owners = owners(r, key);
+            !owners.is_empty() && owners.iter().all(|o| lacking.get(&(o.to_string(), key.to_string())) == Some(&wanted))
+        })
+        .collect()
+}
+
 /// A collection this device owns holds nothing it lacks, so it is left out of what is wanted (its
 /// row shows its size only), as are the collections it takes nothing of.
-fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
+fn count(r: &Replica, lacking: &HashMap<(String, String), Depth>) -> Progress {
+    let gone = unavailable(r, lacking);
     let me = r.device.as_str();
     let mut wanted: HashMap<&str, Depth> = HashMap::new();
     let mut colls = HashMap::with_capacity(r.collections.len());
@@ -100,7 +146,7 @@ fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
             n.photos += 1;
             if d > Depth::None {
                 // (a photo is listed by its membership before its record comes: only the record makes an entry)
-                n.count(d, r.photos.get(key));
+                n.count(d, r.photos.get(key), gone.contains(key.as_str()));
                 let w = wanted.entry(key.as_str()).or_insert(Depth::None);
                 *w = (*w).max(d);
             }
@@ -108,20 +154,27 @@ fn count(r: &Replica) -> (Counts, HashMap<String, Counts>) {
         colls.insert(id.clone(), n);
     }
     let mut total = Counts::default();
+    let mut lacks: BTreeMap<String, BTreeMap<Depth, usize>> = BTreeMap::new();
     for (key, w) in wanted {
         total.photos += 1;
-        total.count(w, r.photos.get(key));
+        let record = r.photos.get(key);
+        let lacked = gone.contains(key);
+        total.count(w, record, lacked);
+        if lacked && record.map_or(Depth::None, |p| p.have) < w {
+            for owner in owners(r, key) {
+                *lacks.entry(owner.to_string()).or_default().entry(w).or_default() += 1;
+            }
+        }
     }
-    (total, colls)
+    Progress { total, colls, lacks, ..Progress::default() }
 }
 
 /// The counts for the replica as it is now, counted again only if it changed since they were last read.
 pub(crate) fn current(lib: &Lib) -> std::sync::MutexGuard<'_, Progress> {
     let mut p = lock(&lib.progress);
     if p.generation != lib.generation {
-        let (total, colls) = count(&lib.replica);
-        p.total = total;
-        p.colls = colls;
+        let counted = count(&lib.replica, &lib.lacking);
+        (p.total, p.colls, p.lacks) = (counted.total, counted.colls, counted.lacks);
         p.generation = lib.generation;
         p.recounts += 1;
     }
@@ -225,6 +278,28 @@ mod tests {
         assert_eq!(p.colls["mine"].json(), json!([]));
     }
 
+    /// Collections that take different depths: each counts what can't be had at its own, the total each photo once, and
+    /// an answer about another depth than the one wanted now says nothing.
+    #[test]
+    fn what_cant_be_had_is_counted_at_each_collections_depth() {
+        let mut lib = lib();
+        let lack = |lib: &mut Lib, key: &str, d: Depth| {
+            lib.lacking.insert(("other".into(), key.into()), d);
+            lib.generation += 1;
+        };
+        lack(&mut lib, "k2", Depth::Full);
+        lack(&mut lib, "k3", Depth::Preview);
+        // (asked at a thumbnail once; the original is wanted now)
+        lack(&mut lib, "k1", Depth::Thumb);
+        let p = current(&lib);
+        assert_eq!((p.total.wants, p.total.has, p.total.gone), ([4, 3, 2], [2, 1, 0], [2, 2, 1]));
+        assert_eq!(p.colls["c1"].gone, [1, 1, 1]);
+        assert_eq!(p.colls["c2"].gone, [2, 2, 0]);
+        assert_eq!(p.colls["c3"].gone, [1, 0, 0]);
+        assert_eq!(p.lacks_json(), json!({"other": {"preview": 1, "full": 1}}));
+        assert_eq!(p.colls["c3"].json(), json!([{"depth": "thumb", "have": 1, "want": 2, "gone": 1}]));
+    }
+
     #[test]
     fn a_file_arriving_updates_the_counts_in_place_and_anything_else_recounts() {
         let mut lib = lib();
@@ -244,8 +319,8 @@ mod tests {
         at(&incremental.1["c2"], 2, [2, 2, 0], [2, 1, 0]);
         at(&incremental.1["c3"], 2, [2, 0, 0], [2, 0, 0]);
         // exactly what counting the changed replica afresh says
-        let (total, colls) = count(&lib.replica);
-        assert_eq!((incremental.0, incremental.1), (total, colls));
+        let fresh = count(&lib.replica, &lib.lacking);
+        assert_eq!((incremental.0, incremental.1), (fresh.total, fresh.colls));
         // another kind of change counts afresh
         touched(&mut lib);
         assert_eq!(current(&lib).recounts, 2);

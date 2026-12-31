@@ -84,6 +84,11 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
      then names the files that failed to come, if any.
    - `catalogue.details` (and `details` on each collection) is `{have, want}`: of the photos this device takes from
      other devices' collections, how many it has the record of. Memberships are sent before records.
+   - A device that answers `NotHere` with `later: false` lacks the file. That is kept in memory (`Lib::lacking`, by
+     device, photo and depth) until the file comes ("later" doesn't end it); the file is still asked for again every
+     10 minutes. A photo every one of whose owners lacks it at the depth wanted now is counted as `gone` in that level
+     of `catalogue.progress` (and of each collection's), and in `catalogue.lacks.<device>.<depth>`. After a start the
+     first exchanges learn it again.
 5. Peer input is hostile: a message is an error, never a panic, when cut short, naming a depth other than `none`/`thumb`/`preview`/`full`, asking for more than `MAX_GETS` (64) files, or declaring a file larger than `proto::max_blob(depth)` (`MAX_THUMB` 32 MiB for a thumbnail, else `MAX_BLOB`); checked before any byte is read, and by the sender before sending.
 6. Checking what arrives: a preview by its header; an original against its key, or against `Blob.sha1` when the sender states one.
    - The sender hashes a JPEG original before it sends it (`wire::look`). A file that is no longer the one its key names, but is the one the catalog describes (its content hash), had metadata written into it: it goes with the SHA-1 it has now. One that neither describes was changed by another program and not reloaded since, or is damaged: it is answered "not here". Other formats are sent unread, for the receiver to check.

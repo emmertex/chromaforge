@@ -69,6 +69,7 @@ Each device has one line, on its row and on its page. The first of these that ap
 | *Syncing…* | An exchange is running with nothing left to fetch. |
 | *Reconnecting…* | An exchange was cut off and the device is being tried again. |
 | *Paused: ‹device› can't be reached. Carries on by itself.* | The last try got no answer (a phone app in the background, say). There is nothing to do. One that is away reads *Offline · last synced …*, without an error. One that shows as online but takes no connection shows why in red after ten tries (a firewall in the way, say). |
+| *Live · ‹n› have no thumbnail on ‹device›* (or *preview*, *original*) | Everything else is here. The other device answered that it can't supply these, usually because the files were moved away or are damaged there. They are asked for again every ten minutes or so while the two devices sync. The main page then reads *Thumbnails ‹n› · ‹m› not available*. |
 | *Live · synced …* or *Offline · last synced …* | Whether the device is reachable now, and the last exchange. |
 
 A device's page also shows how many changes and files the running or last exchange sent and received, and has a **Sync Now** button after a cut-off.

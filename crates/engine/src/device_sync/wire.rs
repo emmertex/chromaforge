@@ -651,7 +651,7 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
             let (size, offset, stated) = match msg {
                 Msg::NotHere { later, .. } => {
                     if !later {
-                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone(), lacks: Some(w.depth) });
                     }
                     task.progress(asked as u64, total as u64);
                     continue;
@@ -691,7 +691,7 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
                     } else if matches!(why, Ended::Interrupted(_)) && !hub.broke_again(&peer.device_id, &w.key) {
                         // (it steps aside like any other, but is not named: the connection may be all that failed)
                         log::info!("sync: `{}` ({}) from {} was broken off ({why})", name_of(&w.dest), w.key, peer.name);
-                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone(), lacks: None });
                     } else {
                         leave_out(hub, peer, w, Fault::BrokenOff(why.to_string()), true);
                     }
@@ -718,7 +718,7 @@ fn leave_out(hub: &Hub, peer: &lcc_peer::Peer, w: &Want, why: Fault, later: bool
     let name = name_of(&w.dest);
     log::warn!("sync: `{name}` ({}) from {} {why}", w.key, peer.name);
     if later {
-        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone(), lacks: None });
     }
     hub.came_not(&peer.device_id, &w.key, name, why);
 }
