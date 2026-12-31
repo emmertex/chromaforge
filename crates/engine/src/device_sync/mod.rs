@@ -34,6 +34,8 @@ pub mod testing;
 mod tests;
 #[cfg(test)]
 mod tests_fp;
+#[cfg(test)]
+mod tests_original;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -304,6 +306,9 @@ pub(crate) struct Lib {
     /// fetched ahead of the rest ([`Session::sync_open`]). Memory only; a photo leaves it once the
     /// preview (or better) is held.
     pub opened: Vec<String>,
+    /// Photos sync listed here that an import gave their original → what was held before, for an undo of the import.
+    /// Memory only, as the undo steps are.
+    pub imported: HashMap<PhotoId, Depth>,
     /// The devices of the group that were reachable at the last tick.
     pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
@@ -395,6 +400,7 @@ impl Lib {
             base: HashMap::new(),
             wanting: BTreeSet::new(),
             opened: Vec::new(),
+            imported: HashMap::new(),
             online: Vec::new(),
             missing: HashMap::new(),
             dirty: false,

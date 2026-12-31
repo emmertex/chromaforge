@@ -369,6 +369,10 @@ pub struct ImportReport {
     /// [`OnDeleted::Restore`]: photos brought back from Recently Deleted instead of imported.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<u64>,
+    /// Photos that waited for their original (device sync brought a thumbnail or preview) and took an imported file
+    /// as it, instead of a second photo being added ([`awaits_original`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub originals: Vec<u64>,
     /// Move: the originals that were moved (and removed from the source).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moved: Vec<Moved>,
@@ -1431,7 +1435,8 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
     for p in library.photos().filter(|p| !p.local) {
         let earlier = p.earlier_content_hash();
         let (now, earlier) = (p.content_hash.as_deref().filter(asked), earlier.as_deref().filter(asked));
-        if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) {
+        // (one in Recently Deleted stays listed: the review says so, and the import's choice for those applies)
+        if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) || (!p.deleted && awaits_original(p, lib_dir)) {
             continue;
         }
         if let Some(h) = now {
@@ -1442,6 +1447,50 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
         }
     }
     by_hash.into_iter().map(|(h, (_, id))| (h, id)).collect()
+}
+
+/// Whether `p` is listed without its original: device sync put it under `<library>/Synced/` with a thumbnail or preview
+/// and no file is there. Such a photo doesn't count as holding its content, so importing the original gives it that
+/// file (`docs/sync.md` ▸ Importing the original). A file held elsewhere that is out of reach (an unplugged drive) is
+/// not under `Synced/`.
+#[cfg(not(target_arch = "wasm32"))]
+fn awaits_original(p: &Photo, lib_dir: Option<&Path>) -> bool {
+    !p.local
+        && p.copy_of.is_none()
+        && !crate::remote::is_link_only(p)
+        && matches!((&p.source, lib_dir), (Source::File { path }, Some(dir))
+            if Path::new(path).starts_with(dir.join("Synced")) && !Path::new(path).exists())
+}
+
+/// (The web app has no device sync.)
+#[cfg(target_arch = "wasm32")]
+fn awaits_original(_: &Photo, _: Option<&Path>) -> bool {
+    false
+}
+
+/// The names a file's bytes can match a waiting photo by.
+fn original_keys(content: Option<&str>, sha1: Option<&str>) -> impl Iterator<Item = String> {
+    content.map(|h| crate::sync::base_hash(h).to_string()).into_iter().chain(sha1.map(|h| format!("sha1:{h}")))
+}
+
+/// The photos waiting for their original, by [`original_keys`]. `deleted`: those in Recently Deleted too. `asked`:
+/// only those one of these keys names (their files alone are looked for).
+fn waiting_originals(
+    library: &lcc_catalog::Catalog,
+    lib_dir: Option<&Path>,
+    deleted: bool,
+    asked: Option<&std::collections::HashSet<String>>,
+) -> HashMap<String, PhotoId> {
+    let mut out = HashMap::new();
+    for p in library.photos().filter(|p| deleted || !p.deleted) {
+        let earlier = p.earlier_content_hash();
+        let keys = || original_keys(p.content_hash.as_deref(), p.sha1.as_deref()).chain(original_keys(earlier.as_deref(), None));
+        if asked.is_some_and(|asked| !keys().any(|k| asked.contains(&k))) || !awaits_original(p, lib_dir) {
+            continue;
+        }
+        out.extend(keys().map(|k| (k, p.id)));
+    }
+    out
 }
 
 /// A photo in Recently Deleted whose file is still where the library had it, outside the
@@ -1828,6 +1877,8 @@ pub struct ImportJob {
     /// content hash → a photo in Recently Deleted that has it, and its file: a match only for a
     /// file of its own that is gone ([`ImportJob::content_holder`], issue #2016)
     trashed_hash: HashMap<String, (PhotoId, String)>,
+    /// Photos waiting for their original ([`waiting_originals`]): they don't hold their content.
+    waiting: HashMap<String, PhotoId>,
     probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
@@ -2087,9 +2138,20 @@ impl Prepared {
         let mut hashes: HashMap<String, (bool, PhotoId)> = HashMap::new();
         // photos in Recently Deleted, by content: one whose file is still there is not a copy of it
         let mut trashed: HashMap<String, (bool, (PhotoId, &str))> = HashMap::new();
+        // (only a photo with the content of a file of this batch is looked at for its own file)
+        let asked: std::collections::HashSet<&str> = self
+            .items
+            .iter()
+            .filter_map(|it| if let PreparedItem::Ready(r) = it { r.info.content_hash.as_deref() } else { None })
+            .map(crate::sync::base_hash)
+            .collect();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
+            }
+            if photo.content_hash.as_deref().is_some_and(|h| asked.contains(crate::sync::base_hash(h))) && awaits_original(photo, lib_dir.as_deref())
+            {
+                continue;
             }
             match (&photo.content_hash, &photo.source) {
                 (Some(hash), Source::File { path }) if photo.deleted => note_content(&mut trashed, hash, (photo.id, path.as_str())),
@@ -2231,6 +2293,7 @@ impl ImportJob {
             by_path: HashMap::new(),
             by_hash: HashMap::new(),
             trashed_hash: HashMap::new(),
+            waiting: HashMap::new(),
             probe,
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
@@ -2385,6 +2448,11 @@ impl ImportJob {
         let (library, fresh) = self.library.take()?;
         let mut by_hash = HashMap::new();
         let mut trashed = HashMap::new();
+        // (in Recently Deleted only where the import restores: skipping and importing as new go as they did)
+        if !self.opts.local {
+            self.waiting = waiting_originals(&library, self.lib_dir.as_deref(), self.opts.on_deleted == OnDeleted::Restore, None);
+        }
+        let waits: std::collections::HashSet<PhotoId> = self.waiting.values().copied().collect();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
@@ -2402,6 +2470,7 @@ impl ImportJob {
             // (and a copy that was only browsed in Local isn't in the library)
             if let Some(h) = &p.content_hash
                 && !p.local
+                && !waits.contains(&p.id)
                 && (p.deleted || !self.opts.import_duplicates)
             {
                 match &p.source {
@@ -2610,6 +2679,10 @@ impl ImportJob {
     fn known(&self, f: &str) -> Known<&str> {
         match self.by_path.get(f) {
             None => Known::New,
+            // a browsed record whose file may be a waiting photo's original is read, not joined as it is
+            Some((id, true, Some(hash))) if !self.opts.local && self.waiting.contains_key(crate::sync::base_hash(hash)) => {
+                Known::Follows { id: *id, hash: Some(hash.as_str()) }
+            }
             Some((id, true, hash)) if !self.opts.local && self.transfers(f) => Known::Follows { id: *id, hash: hash.as_deref() },
             // browsed without hashes (issue #2522): read like a file that is copied, the record
             // following it where it is, so the duplicate check and the record get its hashes
@@ -2725,6 +2798,10 @@ impl ImportJob {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Planned {
         use std::sync::atomic::Ordering::Relaxed;
+        // the original of a waiting photo: planned as a new file (copied or moved as the import says), and the commit
+        // gives it to that photo, so a browsed record of the file doesn't join
+        let original = original_keys(info.content_hash.as_deref(), info.sha1.as_deref()).any(|k| self.waiting.contains_key(&k));
+        let promote = promote.filter(|_| !original);
         if let Some(h) = &info.content_hash
             && !self.opts.local
             && let Some(existing) = self.content_holder(h, &path)
@@ -3711,8 +3788,80 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             browsed.entry(p.copy_of.unwrap_or(p.id)).or_default().push(p.id);
         }
     }
+    // photos waiting for their original: a new file with such a photo's content becomes its file
+    let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+    let asked: std::collections::HashSet<String> = prepared
+        .items
+        .iter()
+        .filter_map(|it| if let PreparedItem::Ready(r) = it { Some(&r.info) } else { None })
+        .flat_map(|info| original_keys(info.content_hash.as_deref(), info.sha1.as_deref()))
+        .collect();
+    let mut waiting = if opts.local || asked.is_empty() {
+        HashMap::new()
+    } else {
+        waiting_originals(&s.catalog, lib_dir.as_deref(), opts.on_deleted == OnDeleted::Restore, Some(&asked))
+    };
+    // Local records of those files, forgotten when the file becomes the photo's (where nothing was done to them)
+    let mut looked_at: HashMap<String, Vec<PhotoId>> = HashMap::new();
+    if !waiting.is_empty() {
+        for p in s.catalog.photos().filter(|p| p.untouched_local()) {
+            if let Source::File { path } = &p.source {
+                looked_at.entry(path.clone()).or_default().push(p.id);
+            }
+        }
+    }
+    let waiting_for = |waiting: &HashMap<String, PhotoId>, info: &ProbeInfo| {
+        original_keys(info.content_hash.as_deref(), info.sha1.as_deref()).find_map(|k| waiting.get(&k).copied())
+    };
+    let mut relinked: Vec<PhotoId> = Vec::new();
+    let mut hashed: Vec<PhotoId> = Vec::new();
     for it in prepared.items {
         match it {
+            PreparedItem::Ready(r) if r.promote.is_none() && waiting_for(&waiting, &r.info).is_some() => {
+                let Some(id) = waiting_for(&waiting, &r.info) else { continue };
+                waiting.retain(|_, v| *v != id);
+                let ReadyFile { path, stored, info, placed: pl, companion, companion_failed, companion_from, .. } = *r;
+                placed.extend(pl);
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                if stored == path {
+                    in_place.insert(path.clone());
+                }
+                if let Some((src, why)) = companion_failed {
+                    report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
+                }
+                if let Some(h) = &info.content_hash {
+                    new_hash.insert(h.clone(), id);
+                }
+                for local in [&path, &stored].into_iter().flat_map(|p| looked_at.remove(p)).flatten() {
+                    ops.push(Op::RemovePhoto { id: local });
+                }
+                // (its virtual copies share the file, and follow it)
+                let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                let held = s.catalog.photo(id).map(|p| p.source.clone());
+                for p in std::iter::once(id).chain(s.catalog.copies_of(id)).filter_map(|i| s.catalog.photo(i)) {
+                    if Some(&p.source) != held.as_ref() {
+                        continue;
+                    }
+                    let format = (p.format != info.format).then(|| info.format.clone());
+                    ops.push(Op::Relink { id: p.id, file_name: name.clone(), source: Source::File { path: stored.clone() }, format });
+                }
+                // its size, content hash and preview state are this file's; fields it lacks are filled in
+                let reach = crate::cmd::convert::Reach::Family;
+                crate::cmd::convert::reload_ops(&s.catalog, id, &info, reach, &mut ops, &mut Vec::new(), &mut hashed);
+                if companion.is_some() {
+                    ops.push(Op::SetCompanion { id, companion });
+                }
+                s.lens_from_file.insert(id, info.lens_from_file);
+                if s.catalog.photo(id).is_some_and(|p| p.deleted) {
+                    ops.push(Op::SetDeleted { id, deleted: false });
+                    report.restored.push(id.0);
+                }
+                report.originals.push(id.0);
+                relinked.push(id);
+                stored_of.insert(path, id);
+            }
             PreparedItem::Promote(id, read) => {
                 for id in joining(&s.catalog, &browsed, id) {
                     if s.catalog.photo(id).is_some_and(|p| p.local) {
@@ -4029,13 +4178,15 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
     }
     let log0 = s.pending_log.len();
-    let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
-        ("Restore", report.restored.len())
+    let (verb, n, what) = if report.imported.is_empty() && !report.originals.is_empty() {
+        ("Add", report.originals.len(), "Original")
+    } else if report.imported.is_empty() && !report.restored.is_empty() {
+        ("Restore", report.restored.len(), "Photo")
     } else {
-        ("Add", report.imported.len().max(1))
+        ("Add", report.imported.len().max(1), "Photo")
     };
     if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        && let Err(e) = s.commit(&format!("{verb} {n} {what}{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback_logged);
@@ -4043,6 +4194,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         return Err(e);
     }
     report.temporaries = temporaries;
+    // (pictures made from the thumbnail or preview are made again from the file)
+    for id in relinked {
+        s.media.forget(id);
+    }
+    crate::cmd::convert::queue_link_check(s, &hashed);
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }

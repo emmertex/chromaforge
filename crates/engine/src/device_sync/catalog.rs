@@ -7,7 +7,7 @@
 //! never mistaken for one that was taken out here.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lcc_catalog::{Album, AlbumId, Op, Photo, PhotoId, Source};
@@ -244,16 +244,40 @@ pub(super) fn register_all(s: &Session, lib: &mut Lib) {
     }
 }
 
+/// What this device holds of a photo the replica says it holds `have` of, going by where its file is: a photo device
+/// sync listed under `<library>/Synced/` gets its original by an import too, which points it at a file elsewhere. An
+/// undo of that import points it back at no file, and what was held before ([`Lib::imported`]) is held again. Any other
+/// original gone from `Synced/` is one that was here and is lost: it stays [`Depth::Full`], and is marked as missing.
+fn original_here(lib: &mut Lib, id: PhotoId, p: &Photo, have: Depth) -> Depth {
+    let Source::File { path } = &p.source else { return have };
+    let synced = Path::new(path).starts_with(lib.dir.join("Synced"));
+    // (the file is looked at only where the answer can change: a phone's thumbnails are all under `Synced/`)
+    match (synced, have == Depth::Full) {
+        (false, false) if Path::new(path).is_file() => {
+            lib.imported.insert(id, have);
+            Depth::Full
+        }
+        (true, true) if !Path::new(path).exists() => lib.imported.remove(&id).unwrap_or(have),
+        _ => have,
+    }
+}
+
 fn scan_photo(s: &Session, lib: &mut Lib, key: &str, now: u64) -> bool {
-    let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { return false };
-    let known = lib.replica.photos.get(key);
-    if known.is_some_and(|e| e.ghost.is_some()) {
+    let Some(&id) = lib.keys.get(key) else { return false };
+    let Some(p) = s.catalog.photo(id) else { return false };
+    if lib.replica.photos.get(key).is_some_and(|e| e.ghost.is_some()) {
         // told of before it was imported here: `reconcile` joins the two
         return false;
     }
     // a photo imported here holds its original (a link-only one, Immich's preview)
+    let known = lib.replica.photos.get(key).map(|e| e.have);
     let link_only = crate::remote::is_link_only(p);
-    let have = if link_only { Depth::Preview } else { known.map_or(Depth::Full, |e| e.have) };
+    let have = if link_only { Depth::Preview } else { known.map_or(Depth::Full, |have| original_here(lib, id, p, have)) };
+    if have == Depth::Full && known.is_some_and(|have| have < Depth::Full) {
+        // (an import may just have given a waiting photo its original: it isn't asked for any more)
+        lib.wanting.remove(key);
+        lib.dirty = true;
+    }
     lib.replica.local_photo(key, &record::digests(p, &s.catalog), have, now)
 }
 

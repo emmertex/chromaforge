@@ -288,6 +288,12 @@ pub fn import_batch_done(
             report["mergedIntoImmich"] = json!(merged.iter().map(|(_, k)| k.0).collect::<Vec<_>>());
         }
     }
+    // a photo that got its original takes part too (the album named for the import, the selection, previews)
+    for id in report["originals"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+        if !imported.contains(&id) {
+            imported.push(id);
+        }
+    }
     if album.is_none()
         && let Some(name) = album_name
         && !imported.is_empty()

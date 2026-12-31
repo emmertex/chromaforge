@@ -25,6 +25,20 @@ Peer-to-peer LAN sync of catalogs or selected collections without a central serv
 - **Undecided collections**: collections created in Catalogue mode stay *undecided* until answered via `sync.allow` or `sync.skip`.
 - **Per-photo merge**: develop settings, rating, flag, label, and metadata merge field-by-field via hybrid logical clock (HLC, latest wins).
 
+## Importing the original
+
+A photo listed with only a thumbnail or preview carries its original's content hash. It *waits for its original* while
+its file under `<library>/Synced/` isn't there (`import::awaits_original`; not link-only photos, virtual copies or Local
+records), and then doesn't count as holding that content:
+
+- Add, Copy and Move read, copy or move the file as any new one. At commit the waiting photo is relinked to it
+  (`Op::Relink`, then the reload ops), keeping its rating, edits, metadata and collections; its virtual copies follow.
+  The report lists it under `originals`. An XMP sidecar or rating in the file is not put over the photo's values.
+- In Recently Deleted it is restored as well; with `onDeleted` `skip` or `fresh` the import does what it did.
+- The replica's `have` becomes `full`, so the original isn't asked for and can be served; undoing the import takes that
+  back.
+- A file held elsewhere that is out of reach (an unplugged drive) is not under `Synced/`: its copy is a duplicate.
+
 ## Photo identity
 
 `device_sync::record::key_of` assigns keys:
