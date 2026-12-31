@@ -1907,3 +1907,174 @@ fn a_torn_catalogs_replica_is_neither_saved_nor_kept() {
     super::ensure_lib(&mut a);
     assert_eq!(saved(), before, "nor when another library is opened after it");
 }
+
+// ── devices that reach each other only by address ────────────────────────────────────────────
+
+/// Two devices that don't hear each other (each has its own discovery port), paired by address. `small`, the one
+/// with the lower id, owns the collection Trip of one photo, which `large` takes.
+struct ByAddress {
+    small: Session,
+    large: Session,
+    small_id: String,
+    large_id: String,
+    /// `small`'s session name and discovery port, to start it again.
+    small_at: (&'static str, u16),
+    /// The photo at `small`, and at `large`.
+    photo: lcc_catalog::PhotoId,
+    there: lcc_catalog::PhotoId,
+    collection: String,
+}
+
+fn by_address(dir: &std::path::Path, slot: u16, take: &str) -> ByAddress {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let src = dir.join("src/one.png");
+    write_png(&src, 1);
+    let port = 38000 + (std::process::id() % 1000) as u16 * 8 + slot * 2;
+    let (mut small, mut large) = (session(dir, "a", port), session(dir, "b", port + 1));
+    for s in [&mut small, &mut large] {
+        s.execute("sync.find", &json!({"on": true})).unwrap();
+    }
+    let (mut small_id, mut large_id) = (device_id(&mut small), device_id(&mut large));
+    let mut small_at = ("a", port);
+    if small_id > large_id {
+        std::mem::swap(&mut small, &mut large);
+        std::mem::swap(&mut small_id, &mut large_id);
+        small_at = ("b", port + 1);
+    }
+    small.execute("sync.rename", &json!({"name": "Studio"})).unwrap();
+    large.execute("sync.rename", &json!({"name": "Tablet"})).unwrap();
+    let small_port = status(&mut small)["port"].as_u64().unwrap();
+    large.execute("sync.pairAddress", &json!({"address": format!("127.0.0.1:{small_port}")})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the codes", |all| all.iter_mut().all(|s| status(s)["pairing"]["stage"] == "confirm"));
+    for s in [&mut small, &mut large] {
+        s.execute("sync.confirm", &json!({"accept": true})).unwrap();
+    }
+    tick_until(&mut [&mut small, &mut large], "both paired", |all| {
+        all.iter_mut().all(|s| status(s)["paired"].as_array().is_some_and(|p| p.len() == 1))
+    });
+    for s in [&mut small, &mut large] {
+        s.execute("sync.clearPairing", &json!({})).unwrap();
+    }
+
+    let photo = small.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    let photo = lcc_catalog::PhotoId(photo);
+    let trip = small.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    small.selection = crate::Selection::single(photo);
+    small.execute("album.addPhotos", &json!({"id": trip, "ids": [photo.0]})).unwrap();
+    small.execute("sync.setup", &json!({"device": large_id, "mode": "collections"})).unwrap();
+    small.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    large.execute("sync.answer", &json!({"device": small_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let collection = collection(&status(&mut large), "Trip").unwrap()["id"].as_str().unwrap().to_string();
+    large.execute("sync.take", &json!({"collection": collection, "take": take})).unwrap();
+    tick_until(&mut [&mut small, &mut large], "the photo and its file", |all| {
+        let there = all[1].catalog.photos().next().map(|p| p.id);
+        there.is_some_and(|id| all[1].sync_holds(id) >= Some(lcc_sync::pill::Depth::Preview))
+    });
+    let there = large.catalog.photos().next().unwrap().id;
+    ByAddress { small, large, small_id, large_id, small_at, photo, there, collection }
+}
+
+/// Both are idle, and more than a minute has passed since the last change on either (what was still owed by the
+/// clock is owed no more).
+fn a_minute_later(a: &mut Session, b: &mut Session) {
+    tick_until(&mut [&mut *a, &mut *b], "both idle", |all| {
+        all.iter_mut().all(|s| status(s)["links"].as_object().is_some_and(|l| l.values().all(|d| d["running"] == false)))
+    });
+    for s in [a, b] {
+        s.device_sync.lib.as_mut().unwrap().changed_at = None;
+    }
+}
+
+impl ByAddress {
+    /// `small` loses its way to `large`: only `large` can start an exchange now.
+    fn only_large_reaches(&mut self) {
+        self.small.execute("sync.setAddress", &json!({"device": self.large_id, "address": ""})).unwrap();
+        a_minute_later(&mut self.small, &mut self.large);
+    }
+}
+
+/// The device with the lower id can't reach the other: its changes still arrive, the other looks in.
+#[test]
+fn a_change_on_a_device_that_cannot_reach_the_other_arrives() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-one-way-change");
+    let mut p = by_address(&dir, 0, "previews");
+    p.only_large_reaches();
+    p.small.execute("photo.rate", &json!({"ids": [p.photo.0], "rating": 5})).unwrap();
+    let there = p.there;
+    tick_until(&mut [&mut p.small, &mut p.large], "the rating", |all| all[1].catalog.photo(there).unwrap().rating == 5);
+}
+
+/// An exchange was cut off with a file still wanted, long ago: the device that alone can reach the other carries
+/// on by itself.
+#[test]
+fn a_cut_off_exchange_carries_on_when_only_the_higher_id_can_reach_the_other() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-one-way-cut");
+    let mut p = by_address(&dir, 1, "previews");
+    p.only_large_reaches();
+    let original = match &p.large.catalog.photo(p.there).unwrap().source {
+        lcc_catalog::Source::File { path } => std::path::PathBuf::from(path),
+        other => panic!("a file: {other:?}"),
+    };
+    assert!(!original.is_file());
+    p.large.execute("sync.take", &json!({"collection": p.collection, "take": "fullQuality"})).unwrap();
+    // as after an exchange that was tried and broke off, more than a minute ago
+    let hub = p.large.device_sync.hub.clone().unwrap();
+    super::lock(&hub.tried).insert(p.small_id.clone(), Instant::now());
+    p.large.device_sync.lib.as_mut().unwrap().changed_at = None;
+    tick_until(&mut [&mut p.small, &mut p.large], "the original", |_| original.is_file());
+}
+
+/// Both reach each other by address and start at once: both changes arrive and neither shows an error.
+#[test]
+fn two_devices_reaching_each_other_by_address_start_at_once_without_an_error() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-both-ways");
+    let mut p = by_address(&dir, 2, "previews");
+    a_minute_later(&mut p.small, &mut p.large);
+    let (photo, there) = (p.photo, p.there);
+    p.small.execute("photo.rate", &json!({"ids": [photo.0], "rating": 5})).unwrap();
+    let mut d = (*p.large.catalog.photo(there).unwrap().develop).clone();
+    d.light.exposure = 0.5;
+    p.large.set_develop(there, d, "test").unwrap();
+    for s in [&mut p.small, &mut p.large] {
+        super::sync_now(s);
+    }
+    tick_until(&mut [&mut p.small, &mut p.large], "both changes", |all| {
+        all[1].catalog.photo(there).unwrap().rating == 5 && all[0].catalog.photo(photo).unwrap().develop.light.exposure == 0.5
+    });
+    a_minute_later(&mut p.small, &mut p.large);
+    for s in [&mut p.small, &mut p.large] {
+        let v = status(s);
+        assert!(v["links"].as_object().unwrap().values().all(|l| l["error"].is_null()), "{v}");
+    }
+}
+
+/// Back after a gap in the ticks, a saved address is tried and the exchange made at once, not when next due.
+#[test]
+fn after_a_gap_in_the_ticks_the_address_is_tried_and_the_exchange_made_at_once() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-gap");
+    let mut p = by_address(&dir, 3, "previews");
+    p.only_large_reaches();
+    // nothing is due for hours by the clock
+    p.large.device_sync.exchange_every = Some(Duration::from_secs(3600));
+    let hub = p.large.device_sync.hub.clone().unwrap();
+    super::lock(&hub.tried).insert(p.small_id.clone(), Instant::now());
+
+    // the other device goes away, and a check finds that out
+    let (name, port) = p.small_at;
+    drop(p.small);
+    p.large.device_sync.service.as_ref().unwrap().check_addresses_now();
+    tick_until(&mut [&mut p.large], "it to be offline", |all| status(all[0])["paired"][0]["online"] == false);
+    // it comes back, with a change
+    let mut small = session(&dir, name, port);
+    small.execute("sync.start", &json!({})).unwrap();
+    small.execute("sync.tick", &json!({})).unwrap();
+    small.execute("photo.rate", &json!({"ids": [p.photo.0], "rating": 5})).unwrap();
+
+    p.large.device_sync.ticked = Some((Instant::now(), std::time::SystemTime::now() - Duration::from_secs(30)));
+    let (t, there) = (Instant::now(), p.there);
+    tick_until(&mut [&mut small, &mut p.large], "the rating", |all| all[1].catalog.photo(there).unwrap().rating == 5);
+    // (the next check by the clock is a minute after the last)
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+}

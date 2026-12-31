@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lcc_catalog::PhotoId;
 use lcc_sync::model::{CollectionKind, Grant, Mode, Take};
@@ -65,6 +65,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const OPENED_KEEP: usize = 16;
 /// How soon a device is tried again for opened photos it hasn't sent yet.
 const OPEN_RETRY: Duration = Duration::from_secs(5);
+/// A gap between two ticks this long means the app was away (in the background, or the machine asleep).
+const AWAY_AFTER: Duration = Duration::from_secs(10);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -200,6 +202,10 @@ pub(crate) struct Hub {
     failed: Mutex<HashMap<(String, String), (String, Fault, Instant)>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
+    /// When each device's last exchange started by it here began or ended.
+    heard: Mutex<HashMap<String, Instant>>,
+    /// The devices whose own exchange is being answered now.
+    answering: Mutex<HashSet<String>>,
     /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
     /// `None` (headless, CLI): jobs wait for the next tick.
     waker: Mutex<Option<Waker>>,
@@ -226,6 +232,8 @@ impl Hub {
             failed: Mutex::new(HashMap::new()),
             offers: Mutex::new(Vec::new()),
             tried: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
+            answering: Mutex::new(HashSet::new()),
             waker: Mutex::new(waker),
             pending: AtomicBool::new(false),
             replan: AtomicBool::new(false),
@@ -429,6 +437,8 @@ pub struct State {
     pub port: Option<u16>,
     /// How often exchanges start; `None` = [`EXCHANGE_EVERY`] (tests go faster).
     pub exchange_every: Option<Duration>,
+    /// When the last tick ran, on both clocks (the monotonic one stands still while the machine sleeps).
+    ticked: Option<(Instant, SystemTime)>,
     service: Option<Arc<lcc_peer::Service>>,
     /// The activity row while looking for devices, and its cancel flag.
     finding: Option<(TaskGuard, Arc<AtomicBool>)>,
@@ -1304,11 +1314,23 @@ pub(crate) fn skip(s: &mut Session, album: u64) -> Result<Value> {
 /// Exchange with every device now, not when it is next due.
 pub(crate) fn sync_now(s: &mut Session) {
     if let Some(h) = &s.device_sync.hub {
-        lock(&h.tried).clear();
+        all_due(h);
     }
     if let Some(lib) = &mut s.device_sync.lib {
         lib.changed_at = Some(Instant::now() - SOON);
     }
+}
+
+/// Every device is due for an exchange.
+fn all_due(hub: &Hub) {
+    lock(&hub.tried).clear();
+    lock(&hub.heard).clear();
+}
+
+/// Whether the app was away since the tick at `last` ([`AWAY_AFTER`]).
+fn was_away(last: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
+    let asleep = now.1.duration_since(last.1).unwrap_or_default();
+    now.0.saturating_duration_since(last.0).max(asleep) > AWAY_AFTER
 }
 
 /// The pills of some photos (`null` for a photo that isn't shared).
@@ -1328,6 +1350,12 @@ pub(crate) fn pills(s: &mut Session, ids: &[u64]) -> Value {
 pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     let (Some(svc), Some(hub)) = (s.device_sync.service.clone(), s.device_sync.hub.clone()) else { return Ok(json!({"running": false})) };
     ensure_lib(s);
+    // back after a while: an exchange may have been cut off, and what was known of who is reachable is old
+    let now = (Instant::now(), SystemTime::now());
+    if s.device_sync.ticked.replace(now).is_some_and(|last| was_away(last, now)) {
+        svc.check_addresses_now();
+        all_due(&hub);
+    }
     if let Some(mut lib) = s.device_sync.lib.take() {
         if catalog::scan(s, &mut lib) {
             touched(&mut lib);
@@ -1372,17 +1400,21 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
             continue;
         }
         // one side looks in regularly (also when its catalogue shares nothing: the other may invite it);
-        // either side starts at once when it has something for the other
+        // either side starts at once when it has something for the other; the other side looks in too once
+        // two rounds pass without the first calling (it may have no way to reach this one)
         let owes = relevant
             && lib.changed_at.is_some_and(|t| t.elapsed() >= soon)
             && (r.has_outgoing(&peer.device_id) || r.invited.contains(&peer.device_id) || (member && !lib.wanting.is_empty()));
         // photos opened in the editor wait for their preview: asked at once, and again whenever a device is reachable
         let opened = member && lib.open_pending(&peer.device_id);
         let since = lock(&hub.tried).get(&peer.device_id).map(Instant::elapsed);
-        let due = match since {
-            None => me < peer.device_id || owes || opened,
-            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
-        };
+        let heard = lock(&hub.heard).get(&peer.device_id).map(Instant::elapsed);
+        let silent = me > peer.device_id && since.into_iter().chain(heard).min().is_none_or(|t| t >= every.saturating_mul(2));
+        let due = silent
+            || match since {
+                None => me < peer.device_id || owes || opened,
+                Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
+            };
         if !due {
             continue;
         }

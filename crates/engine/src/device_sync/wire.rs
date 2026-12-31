@@ -95,6 +95,10 @@ fn refusal(r: &Refusal, name: &str) -> String {
 
 /// Records how an exchange ended, and frees the device for the next one.
 fn finish(hub: &Hub, device: &str, out: Outcome) {
+    // (both devices started at once and the other's exchange is being answered: the device stays busy with that one)
+    if matches!(&out, Err(e) if e == BUSY) && lock(&hub.answering).contains(device) {
+        return;
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // (also what an earlier exchange got: such a file isn't asked for again for a while, and is still not here)
     let failed = hub.failed_from(device, FAILED_SHOWN);
@@ -231,8 +235,15 @@ pub(super) fn answer(hub: &Arc<Hub>, peer: lcc_peer::Peer, mut ch: Channel) {
         }
         running.insert(peer.device_id.clone());
     }
+    lock(&hub.answering).insert(peer.device_id.clone());
+    lock(&hub.heard).insert(peer.device_id.clone(), Instant::now());
     lock(&hub.links).entry(peer.device_id.clone()).or_default().running = true;
     let out = follow(hub, &peer, &mut ch, first);
+    lock(&hub.answering).remove(&peer.device_id);
+    // (not put back if Sync Now or a return to the app cleared it meanwhile)
+    if let Some(t) = lock(&hub.heard).get_mut(&peer.device_id) {
+        *t = Instant::now();
+    }
     finish(hub, &peer.device_id, out);
 }
 
@@ -734,6 +745,20 @@ pub(super) mod tests {
     pub(crate) fn lead_over(hub: &Hub, peer: &lcc_peer::Peer, mut ch: Channel) {
         let out = lead(hub, peer, &mut ch);
         finish(hub, &peer.device_id, out);
+    }
+
+    /// Turned away because both started at once, while the other's exchange is being answered: the device is still
+    /// busy with that one.
+    #[test]
+    fn being_turned_away_leaves_the_exchange_being_answered_running() {
+        let hub = crate::device_sync::testing::hub(None);
+        crate::device_sync::lock(&hub.running).insert("you".into());
+        crate::device_sync::lock(&hub.answering).insert("you".into());
+        finish(&hub, "you", Err(BUSY.into()));
+        assert!(crate::device_sync::lock(&hub.running).contains("you"));
+        crate::device_sync::lock(&hub.answering).clear();
+        finish(&hub, "you", Err(BUSY.into()));
+        assert!(!crate::device_sync::lock(&hub.running).contains("you"));
     }
 
     fn want(depth: Depth) -> Want {

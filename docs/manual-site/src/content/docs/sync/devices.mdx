@@ -39,7 +39,7 @@ Devices find each other by announcing themselves on the local network, which doe
 
 The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Only a device you paired is accepted.
 
-If the other device runs an older version of the app, it doesn't get this device's address by itself: type it into the **Address** field there. With an address on one side only, changes still travel both ways, but those made on the side without one can wait until the other side has something to send.
+If the other device runs an older version of the app, it doesn't get this device's address by itself: type it into the **Address** field there. With an address on one side only, changes still travel both ways: that side looks in by itself, within a minute or so. After the app was in the background it tries the address again at once.
 
 ## Sync a catalog
 Under *This Catalog*, click **Sync with ‹device›…** and choose:
