@@ -49,7 +49,8 @@ fn connection_tick() -> bool {
     }
     let n = lcc_tether::link::status().get("downloaded").and_then(Value::as_u64).unwrap_or(0);
     if let Some(c) = connection().as_ref() {
-        c.guard.detail(&format!("{n} downloaded"));
+        c.guard.name("n", &n.to_string());
+        c.guard.detail("{n} downloaded");
     }
     false
 }
@@ -398,7 +399,8 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = cam.get("name").and_then(Value::as_str).unwrap_or("camera");
     let cancel = Arc::new(AtomicBool::new(false));
-    let guard = s.activity.start("tether", &format!("Tethered: {name}"), Cancel::Flag(cancel.clone()));
+    let guard = s.activity.start("tether", "Tethered: {camera}", Cancel::Flag(cancel.clone()));
+    guard.name("camera", name);
     *connection() = Some(Connection { guard, cancel });
     Ok(cam)
 }

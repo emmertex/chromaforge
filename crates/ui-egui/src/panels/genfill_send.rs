@@ -16,7 +16,7 @@ use web_time::Instant;
 use crate::LccApp;
 use crate::state::Dialog;
 use crate::theme::Tokens;
-use crate::widgets::{register, text_button};
+use crate::widgets::{FollowFocus as _, register, text_button};
 
 /// How long after the dialog opens, or after anything that was not the person, nothing can be sent.
 pub(crate) const ARM: Duration = Duration::from_millis(500);
@@ -189,7 +189,7 @@ fn pictures(app: &mut LccApp, ui: &mut egui::Ui, view: &PlanView) {
     }
     let Some((_, list)) = &app.send_ui.pictures else { return };
     let max = if list.len() > 1 { egui::vec2(160.0, 120.0) } else { egui::vec2(ui.available_width().min(340.0), 200.0) };
-    egui::ScrollArea::vertical().id_salt("genfill-send-pictures").max_height(250.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("genfill-send-pictures").max_height(250.0).show_following(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, (tex, [w, h])) in list.iter().enumerate() {
                 let k = (max.x / (*w).max(1) as f32).min(max.y / (*h).max(1) as f32).min(1.0);
@@ -291,7 +291,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
         }
     }
     let trains = policy.get("trainsByDefault") == Some(&Value::Bool(true));
-    let caveat = text(&p, "caveat");
+    let caveat = crate::i18n::tr(&text(&p, "caveat")).to_string();
     if trains && !caveat.is_empty() {
         caution(ui, caveat.clone());
     }
@@ -303,10 +303,10 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
                     .to_string(),
             );
         }
-        line(ui, text(&policy, "summary"));
+        line(ui, crate::i18n::tr(&text(&policy, "summary")).to_string());
         let provenance = text(&policy, "provenance");
         if !provenance.is_empty() {
-            line(ui, provenance);
+            line(ui, crate::i18n::tr(&provenance).to_string());
         }
         line(
             ui,

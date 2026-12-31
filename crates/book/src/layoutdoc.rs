@@ -131,6 +131,7 @@ fn build_layout(book: &Book, grow: f32, empty_slots: bool) -> Document {
     page.background = [book.background.color[0], book.background.color[1], book.background.color[2], 255];
     let mut doc = Document::new(CreationKind::Book, page);
     doc.settings = serde_json::to_value(book).ok().map(|b| json!({ SETTINGS_KEY: b }));
+    doc.text_codes = book.text_codes;
     for r in book.all_pages() {
         let Some(p) = book.page(r) else { continue };
         let mut cells = background_cells(book, r, grow);
@@ -187,6 +188,11 @@ fn carried(doc: &Document) -> Option<Result<Book, BookError>> {
     Some(serde_json::from_value::<Book>(v.clone()).map_err(|e| BookError::Json(e.to_string())).and_then(|b| b.validate().map(|()| b)))
 }
 
+/// The rules the text codes of the book a layout carries follow; `None` when it carries no book this build reads.
+pub fn carried_text_codes(doc: &Document) -> Option<lcc_layout::tokens::TextCodes> {
+    carried(doc)?.ok().map(|b| b.text_codes)
+}
+
 /// Layout doc → book. See the module docs: [`Fidelity::Exact`] when the carried book and the
 /// cells agree, else the book is rebuilt from the cells (size, bleed, pages, photo and text cells,
 /// a page's background photo).
@@ -195,9 +201,11 @@ fn carried(doc: &Document) -> Option<Result<Book, BookError>> {
 /// and saving would replace the richer document.
 pub fn restore(doc: &Document, name: &str) -> crate::Result<Restored> {
     doc.validate()?;
+    let mut codes = None;
     let hint = match carried(doc) {
         Some(Ok(mut b)) => {
             b.name = name.to_string();
+            codes = Some(b.text_codes);
             let again = to_layout(&b);
             if again.page == doc.page && again.pages == doc.pages {
                 return Ok(Restored { book: b, fidelity: Fidelity::Exact });
@@ -207,7 +215,9 @@ pub fn restore(doc: &Document, name: &str) -> crate::Result<Restored> {
         Some(Err(e)) if doc.settings.as_ref().and_then(|s| s.get(SETTINGS_KEY)).is_some_and(is_newer_book) => return Err(e),
         Some(Err(_)) | None => None,
     };
-    let book = rebuild(doc, name, hint)?;
+    let mut book = rebuild(doc, name, hint)?;
+    // cells rebuilt into a book say what they said: the carried book's rules, else the earlier ones
+    book.text_codes = codes.unwrap_or(lcc_layout::tokens::TextCodes::EARLIER);
     Ok(Restored { book, fidelity: if hint.is_some() { Fidelity::Rebuilt } else { Fidelity::Guessed } })
 }
 
@@ -638,7 +648,7 @@ mod tests {
         let mut e = lcc_text::TextEngine::new();
         let opt = crate::render::Options { dpi: 36.0, bleed: true, text: false, ..crate::render::Options::default() };
         let direct = crate::render::render_page(book, r, &Solid, &mut e, &opt).unwrap().image;
-        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: true, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         let layer = lcc_layout::render::render_page(&doc.page, &doc.pages[index], &Solid, &PlaceholderText, &ro).unwrap().image;
         (direct, layer)
     }
@@ -698,7 +708,7 @@ mod tests {
         }
         let doc = to_layout(&b);
         let seen = Seen::default();
-        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1 };
+        let ro = RenderOptions { dpi: 36.0, include_bleed: false, show_guides: false, page: 1, pages: 1, text_codes: doc.text_codes };
         lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Solid, &seen, &ro).unwrap();
         assert_eq!(*seen.0.borrow(), ["main"]);
     }

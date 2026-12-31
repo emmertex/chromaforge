@@ -429,7 +429,8 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
         return Ok(0);
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let task = hub.activity.start("sync", &format!("Syncing photos with {}", peer.name), Cancel::Flag(cancel.clone()));
+    let task = hub.activity.start("sync", "Syncing photos with {peer}", Cancel::Flag(cancel.clone()));
+    task.name("peer", &peer.name);
     let mut total = wants.len();
     task.progress(0, total as u64);
     let (mut done, mut asked) = (0usize, 0usize);
@@ -593,7 +594,7 @@ fn receive(ch: &mut Channel, w: &Want, mut part: Part, size: u64, offset: u64, s
             Err(e) => return broken(unwritten(&w.dest, &e), at),
         }
     }
-    let synced = f.sync_all();
+    let synced = lcc_sysmem::sync_file(&f, false);
     drop(f);
     let placed = synced.and_then(|()| {
         let (good, original) = match w.depth {
@@ -737,6 +738,22 @@ pub(super) mod tests {
 
     fn want(depth: Depth) -> Want {
         Want { key: "k".into(), depth, dest: PathBuf::from("x") }
+    }
+
+    /// An original synced into a library on an SMB share (issue #1407), where the full flush is refused.
+    #[test]
+    fn a_received_file_is_put_in_place_where_the_full_flush_is_refused() {
+        let dir = lcc_testkit::TempDir::new("lcc-engine-sync-smb");
+        let (mut ch, mut sender) = channels();
+        sender.send_bytes(b"original").unwrap();
+        let want = Want { key: key(b"original"), depth: Depth::Full, dest: dir.join("one.raw") };
+        let part = Part::open(&want.dest).unwrap();
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        let received = receive(&mut ch, &want, part, 8, 0, None, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(received, Came::Whole(Some(_))));
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1);
+        assert_eq!(std::fs::read(&want.dest).unwrap(), b"original");
     }
 
     /// Files are asked for a few at a time, so a photo opened meanwhile waits behind no more than 24

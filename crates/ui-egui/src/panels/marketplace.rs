@@ -8,6 +8,7 @@
 //! here, where the session is.
 
 use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -492,7 +493,7 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     let body = ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_size(egui::vec2(LIST_W, body_h));
-            egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(body_h).show_following(ui, |ui| {
                 list_ui(ui, list, &entries, s.selected.as_deref(), busy, actions);
             });
         });
@@ -503,7 +504,7 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
             ui.set_min_height(body_h);
             ui.set_max_width(w);
             if let Some(e) = selected {
-                egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(body_h).show_following(ui, |ui| {
                     page_ui(ui, e, at(list, "platform").as_str().unwrap_or(""), busy, actions);
                 });
             }

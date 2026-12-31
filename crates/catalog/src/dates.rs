@@ -7,8 +7,7 @@ pub use crate::stacks::iso_seconds;
 use crate::{Catalog, PhotoId, SortKey};
 
 pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-pub const MONTHS: [&str; 12] =
-    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub use lcc_meta::MONTHS;
 
 /// Unix seconds -> `YYYY-MM-DDTHH:MM:SS` (UTC, proleptic Gregorian; shifts by 400y cycles outside chrono's range).
 pub fn civil(secs: i64) -> String {

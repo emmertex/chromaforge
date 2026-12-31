@@ -100,33 +100,24 @@ fn one_to_one_pixels_equal_full_resolution_export_pixels() {
 // cleanly without them
 #[test]
 fn one_to_one_pixels_equal_export_pixels_on_corpus_raws() {
-    let dir = std::env::var_os("LCC_CORPUS_RAW")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw"));
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        lcc_testkit::skip!(Corpus, "no raw corpus at {}", dir.display());
-        return;
-    };
-    // (LCC_CORPUS_RAW_COUNT files, sorted by name; default 3: each is a full-size render)
-    let count = std::env::var("LCC_CORPUS_RAW_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
-    let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    files.sort();
+    // (the export and the 1:1 windows develop with the same installed profiles)
+    let _lock = crate::camera_profiles::test_library_lock();
+    // (LCC_ONE_TO_ONE_COUNT files, spread over the names; default 3: each is a full-size render)
+    let count = std::env::var("LCC_ONE_TO_ONE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    let files = lcc_testkit::corpus::files("raw");
     let step = (files.len() / count.max(1)).max(1);
-    let files: Vec<_> = files.into_iter().step_by(step).take(count).collect();
-    if files.is_empty() {
-        lcc_testkit::skip!(Corpus, "empty raw corpus at {}", dir.display());
-        return;
-    }
-    // (the filesystem loader: without it no file decodes)
-    let mut s = Session::new().with_fs();
-    let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().to_string()).collect();
-    s.execute("library.import", &json!({"paths": paths})).unwrap();
-    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
-    assert_eq!(ids.len(), files.len(), "every corpus raw imported");
-    for id in &ids {
-        check_one_to_one(&mut s, *id);
-    }
-    eprintln!("1:1 equals export on {} corpus raws", ids.len());
+    let checked = lcc_testkit::corpus::each(
+        files.into_iter().step_by(step).take(count),
+        |p| p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        |path| {
+            // (the filesystem loader: without it no file decodes)
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            let id = s.catalog.photos().next().expect("imported").id;
+            check_one_to_one(&mut s, id);
+        },
+    );
+    eprintln!("1:1 equals export on {checked} corpus raws");
 }
 
 #[test]

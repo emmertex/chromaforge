@@ -113,7 +113,9 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 return;
             }
-            Err(e) => app.toast_error(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e)),
+            Err(e) => {
+                app.toast_error(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = crate::command_error::in_language(&e)))
+            }
         }
     }
 }
@@ -207,7 +209,7 @@ fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Valu
 
 pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
@@ -342,7 +344,9 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                 task.guard.progress(files.len() as u64, total as u64);
                 for f in files.iter().filter(|f| f.get("error").is_some()) {
                     let name = f.get("file").and_then(Value::as_str).unwrap_or("");
-                    task.guard.count_failed(&format!("{name}: {}", f["error"].as_str().unwrap_or("error")));
+                    let why = f["error"].as_str().unwrap_or("error");
+                    // (kept as template and values, so that the activity list can show the reason translated)
+                    task.guard.count_failed(&lcc_engine::said::message("{name}: {why}", &[("name", &name), ("why", &why)]));
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -381,7 +385,11 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
                     }
                     if let Some(first) = failed.first() {
-                        m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
+                        m += &crate::i18n::tr_format!(
+                            " · {} failed: {}",
+                            failed.len(),
+                            crate::command_error::in_language(first["error"].as_str().unwrap_or("error"))
+                        );
                     }
 
                     m += &warnings_note(&lcc_engine::export_warnings::warnings_of_all(&files));
@@ -389,7 +397,11 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
                         if let Some(first) = failed.first() {
-                            m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
+                            m += &crate::i18n::tr_format!(
+                                " · {} failed: {}",
+                                failed.len(),
+                                crate::command_error::in_language(first["error"].as_str().unwrap_or("error"))
+                            );
                         }
                         photos_failed |= e.get("folder").is_some();
                     }

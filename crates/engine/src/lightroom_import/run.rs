@@ -38,8 +38,8 @@ use crate::{EngineError, Result, Session};
 
 /// The activity rows' kind (as every Lightroom catalog task) and names.
 const KIND: &str = crate::lightroom_publish::KIND;
-const IMPORTING: &str = "Importing Lightroom catalog";
-const TAKING_BACK: &str = "Taking back a Lightroom import";
+const IMPORTING: &str = lcc_brand::msgid("Importing Lightroom catalog");
+const TAKING_BACK: &str = lcc_brand::msgid("Taking back a Lightroom import");
 
 fn other(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())

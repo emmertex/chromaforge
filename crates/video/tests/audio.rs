@@ -6,7 +6,7 @@
 
 use std::f32::consts::TAU;
 use std::io::{BufWriter, Cursor};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{AudioReader, VideoError, resample};
@@ -422,11 +422,7 @@ fn damaged_clips_never_panic() {
 
 #[test]
 fn corpus_clip_audio() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/video/h264-aac-720p-nps-elk.mp4");
-    if !p.exists() {
-        lcc_testkit::skip!(Corpus, "{} not present (cargo xtask corpus --download)", p.display());
-        return;
-    }
+    let Some(p) = lcc_testkit::corpus::file("video", "h264-aac-720p-nps-elk.mp4") else { return };
     let mut r = AudioReader::open(&p).unwrap();
     assert_eq!(r.info().codec, "aac");
     let (rate, ch) = (r.info().sample_rate, r.info().channels);

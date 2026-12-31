@@ -2,6 +2,7 @@
 //! is on; Classic and Modern keep drawing their own. Cells are painted by `look::film`; selection, scrolling,
 //! resizing, stacks and dragging behave as they do in the other layouts.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Rect, Sense, pos2, vec2};
 use lcc_catalog::{Flag, MediaKind};
 use serde_json::json;
@@ -75,7 +76,7 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let body = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max);
     if ids.is_empty() {
         let why = if map_filter.is_some() {
-            "No photos match the Location Filter"
+            lcc_brand::msgid("No photos match the Location Filter")
         } else if app.session.filter != Default::default() {
             "No photos match the filters (View → Clear Filters)"
         } else {
@@ -128,9 +129,10 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if let Some(off) = set_offset {
         area = area.horizontal_scroll_offset(off);
     }
-    area.id_salt("filmstrip").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show_viewport(
-        &mut child,
-        |ui, vp| {
+    area.id_salt("filmstrip")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show_viewport_following(&mut child, |ui, vp| {
             if wheel != egui::Vec2::ZERO {
                 ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
             }
@@ -165,8 +167,7 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
                 }
             }
-        },
-    );
+        });
 }
 
 /// The line under the strip's top edge: the source, how many photos, how many are selected, the open file.

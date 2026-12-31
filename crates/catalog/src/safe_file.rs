@@ -6,16 +6,14 @@
 //!   for recreatable outputs (exports, renders, screenshots).
 //! - **No-follow** (`open_existing`, `open_or_create`, `read_no_follow_max`, `open_regular`, `open_or_create_regular`):
 //!   refuses symlinks, FIFOs, and devices (issues #2122, #2552).
-//! - `sync_file`: falls back to plain `fsync` when `F_FULLFSYNC` returns `ENOTSUP` (macOS SMB, issue #1407).
+//! - `sync_file` (from [`lcc_sysmem`]): falls back to plain `fsync` when `F_FULLFSYNC` returns `ENOTSUP` (macOS SMB,
+//!   issue #1407).
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-static NO_FULL_SYNC: AtomicUsize = AtomicUsize::new(0);
-static PLAIN_FSYNCS_ALL: AtomicU64 = AtomicU64::new(0);
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// (tests) Which durability steps a write took, and in what order, per path: the only way to tell "synced the temp file
 /// before the rename" from "after" (the sync counters can't), shared by every writer here and in [`crate::store`].
@@ -51,7 +49,6 @@ pub(crate) mod trace {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
-    static PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
     static SPOIL: Cell<bool> = const { Cell::new(false) };
     static FAIL_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
     static FOREIGN_OWNER: Cell<bool> = const { Cell::new(false) };
@@ -76,58 +73,9 @@ pub(crate) fn sync_staged(f: &File, tmp: &Path) -> io::Result<()> {
     counted_sync(f, tmp, false)
 }
 
-/// Flush file (`sync_all` or `sync_data`); falls back to plain `fsync` on `ENOTSUP`/`Unsupported` (macOS SMB, issue #1407).
-pub fn sync_file(f: &File, data_only: bool) -> io::Result<()> {
-    let r = if NO_FULL_SYNC.load(Ordering::Relaxed) > 0 {
-        Err(enotsup())
-    } else if data_only {
-        f.sync_data()
-    } else {
-        f.sync_all()
-    };
-    match r {
-        Err(e) if flush_unsupported(&e) => {
-            PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
-            PLAIN_FSYNCS_ALL.fetch_add(1, Ordering::Relaxed);
-            lcc_sysmem::fsync(f)
-        }
-        r => r,
-    }
-}
-
-fn flush_unsupported(e: &io::Error) -> bool {
-    const ENOTSUP: i32 = 45;
-    e.kind() == io::ErrorKind::Unsupported || (cfg!(target_vendor = "apple") && e.raw_os_error() == Some(ENOTSUP))
-}
-
-fn enotsup() -> io::Error {
-    if cfg!(target_vendor = "apple") { io::Error::from_raw_os_error(45) } else { io::Error::from(io::ErrorKind::Unsupported) }
-}
-
-#[doc(hidden)]
-pub fn plain_fsyncs_on_this_thread() -> u64 {
-    PLAIN_FSYNCS.with(Cell::get)
-}
-
-#[doc(hidden)]
-pub fn plain_fsyncs_in_process() -> u64 {
-    PLAIN_FSYNCS_ALL.load(Ordering::Relaxed)
-}
-
-#[doc(hidden)]
-pub fn full_sync_unsupported() -> NoFullSync {
-    NO_FULL_SYNC.fetch_add(1, Ordering::Relaxed);
-    NoFullSync(())
-}
-
-#[doc(hidden)]
-pub struct NoFullSync(());
-
-impl Drop for NoFullSync {
-    fn drop(&mut self) {
-        NO_FULL_SYNC.fetch_sub(1, Ordering::Relaxed);
-    }
-}
+/// The one flush with the macOS SMB fallback, and its test hooks: they live in `lcc-sysmem`, below every crate that
+/// writes a user's files.
+pub use lcc_sysmem::{NoFullSync, full_sync_unsupported, plain_fsyncs_in_process, plain_fsyncs_on_this_thread, sync_file};
 
 #[doc(hidden)]
 pub fn fail_writes_after(bytes: u64) -> FaultGuard {
@@ -253,49 +201,19 @@ pub fn sync_dir(dir: &Path) {
     let _ = try_sync_dir(dir);
 }
 
-/// The two folder-durability steps; which one failed decides what failure means ([`dir_sync_outcome`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirSyncStep {
-    /// Opening the folder.
-    Open,
-    /// The flush (`fsync`, with [`sync_file`]'s plain-`fsync` fallback).
-    Flush,
-}
-
-/// The single rule for which folder-sync failures are errors ([`try_sync_dir`], [`sync_dir`]):
-/// - `Open` fails `PermissionDenied` (folder writable/enterable but unreadable, mode `0o300`): can't be flushed or
-///   verified, as on Windows. Not an error.
-/// - `Flush` fails `Unsupported`/`InvalidInput` (ENOTSUP/EINVAL: volume can't flush folders; [`sync_file`]'s fallback
-///   couldn't either): nothing to verify. Not an error.
-/// - Anything else (folder gone, EIO, dropped share, ...) is an error: the rename may not survive a power cut and a
-///   caller reporting durability must not claim it.
-///
-/// Untested against a real SMB share/external volume (only the kinds above injected, and a removed folder).
-fn dir_sync_outcome(step: DirSyncStep, r: io::Result<()>) -> io::Result<()> {
-    match r {
-        Err(e) if step == DirSyncStep::Open && e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        Err(e) if step == DirSyncStep::Flush && matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
-        r => r,
-    }
-}
-
 /// [`sync_dir`] that reports failure, for writes that report their own durability ([`crate::Store::write_atomic`]): a
-/// rename that may be lost in a power cut is not a success. "Failure" per [`dir_sync_outcome`]; Windows opens no
-/// directory (NTFS journals the rename), so nothing is checked there.
+/// rename that may be lost in a power cut is not a success. "Failure" per [`lcc_sysmem::sync_folder_with`]; Windows
+/// opens no directory (NTFS journals the rename), so nothing is checked there.
 pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
     if FAIL_DIR_SYNC.with(Cell::get) {
         return Err(io::Error::other("the folder could not be flushed (injected fault)"));
     }
+    // (on Windows the step is still the one taken, in order, as far as the trace goes)
+    #[cfg(test)]
     if cfg!(windows) {
-        // (the step is still the one taken, in order, as far as the trace goes)
-        #[cfg(test)]
         trace::record(dir, trace::Step::SyncDir);
-        return Ok(());
     }
-    match File::open(dir) {
-        Ok(d) => dir_sync_outcome(DirSyncStep::Flush, counted_sync(&d, dir, true)),
-        Err(e) => dir_sync_outcome(DirSyncStep::Open, Err(e)),
-    }
+    lcc_sysmem::sync_folder_with(dir, |d| counted_sync(d, dir, true))
 }
 
 fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
@@ -1010,31 +928,6 @@ mod tests {
         v
     }
 
-    /// Exemptions (open refused by permission, volume can't flush folders) are Ok; everything else, and the same
-    /// kinds at the other step, is an error passed through untouched. Covers both sides of each match arm.
-    #[test]
-    fn a_folder_sync_failure_is_an_error_except_for_the_documented_exemptions() {
-        use io::ErrorKind::*;
-        let fail = |k: io::ErrorKind| Err(io::Error::new(k, "x"));
-        for step in [DirSyncStep::Open, DirSyncStep::Flush] {
-            assert!(dir_sync_outcome(step, Ok(())).is_ok());
-        }
-        // exempt: open refused by permission; flush unsupported / invalid
-        assert!(dir_sync_outcome(DirSyncStep::Open, fail(PermissionDenied)).is_ok());
-        assert!(dir_sync_outcome(DirSyncStep::Flush, fail(Unsupported)).is_ok());
-        assert!(dir_sync_outcome(DirSyncStep::Flush, fail(InvalidInput)).is_ok());
-        // not exempt: same kinds at the other step, every other kind at either
-        assert_eq!(dir_sync_outcome(DirSyncStep::Flush, fail(PermissionDenied)).unwrap_err().kind(), PermissionDenied);
-        assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(Unsupported)).unwrap_err().kind(), Unsupported);
-        assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(InvalidInput)).unwrap_err().kind(), InvalidInput);
-        for step in [DirSyncStep::Open, DirSyncStep::Flush] {
-            for k in [NotFound, Other, TimedOut, BrokenPipe, UnexpectedEof, WriteZero] {
-                let e = dir_sync_outcome(step, fail(k)).unwrap_err();
-                assert_eq!((e.kind(), e.to_string().as_str()), (k, "x"), "{step:?}");
-            }
-        }
-    }
-
     /// The rule on real folders: gone = error (not found), present = synced; void [`sync_dir`] is the same with the
     /// answer dropped, so an injected failure fails [`try_sync_dir`] only.
     #[test]
@@ -1101,9 +994,6 @@ mod tests {
         let expected = if cfg!(windows) { 1 } else { 2 };
         assert_eq!(plain_fsyncs_on_this_thread() - before, expected, "the file and its folder");
         assert_eq!(names(&d), vec!["DSC_0001.xmp"]);
-        assert!(flush_unsupported(&enotsup()));
-        assert!(!flush_unsupported(&io::Error::from(io::ErrorKind::StorageFull)));
-        assert!(!flush_unsupported(&io::Error::from_raw_os_error(5)), "an I/O error is still one");
         let _ = fs::remove_dir_all(&d);
     }
 

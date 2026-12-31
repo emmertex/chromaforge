@@ -301,6 +301,16 @@ fn every_way_into_the_slideshow_brings_the_earlier_settings_over() {
     assert_eq!(h.app.ui.slides.playing.as_ref().map(|p| p.plan.hold), Some(6.0));
 }
 
+/// Module settings saved before text codes were numbered, and never changed, still take the earlier ones.
+#[test]
+fn untouched_settings_from_before_still_take_the_earlier_ones() {
+    let mut h = demo();
+    h.app.ui.slides.settings.text_codes = lcc_layout::tokens::TextCodes::EARLIER;
+    h.app.session.legacy_slideshow.playback = Some(json!({"slideDuration": 7.0}));
+    ok(&mut h, "slideshow.get", json!({}));
+    assert_eq!(h.app.ui.slides.settings.playback.slide_secs, 6.0);
+}
+
 #[test]
 fn settings_already_changed_are_kept_and_empty_sections_make_no_template() {
     let mut h = demo();

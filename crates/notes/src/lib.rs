@@ -365,7 +365,9 @@ fn shortened(bullet: &str) -> String {
         return bullet.to_string();
     }
     // never inside code, bold or parentheses, whose other half would be lost
-    let whole = |s: &str| s.matches('`').count() % 2 == 0 && s.matches("**").count() % 2 == 0 && s.matches('(').count() == s.matches(')').count();
+    let whole = |s: &str| {
+        s.matches('`').count().is_multiple_of(2) && s.matches("**").count().is_multiple_of(2) && s.matches('(').count() == s.matches(')').count()
+    };
     let starts_a_sentence = |rest: &str| rest.starts_with(|c: char| c.is_uppercase() || matches!(c, '`' | '*' | '['));
     let cut = bullet
         .match_indices(". ")

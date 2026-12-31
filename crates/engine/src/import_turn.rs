@@ -133,9 +133,9 @@ pub enum Refused {
 impl Refused {
     fn text(self) -> &'static str {
         match self {
-            Refused::Restore => "a catalog can't be restored",
-            Refused::LibrarySwitch => "another catalog can't be opened",
-            Refused::SecondImport => "another import can't be started",
+            Refused::Restore => lcc_brand::msgid("a catalog can't be restored"),
+            Refused::LibrarySwitch => lcc_brand::msgid("another catalog can't be opened"),
+            Refused::SecondImport => lcc_brand::msgid("another import can't be started"),
         }
     }
 }
@@ -237,7 +237,11 @@ impl Session {
     /// `catalog.import`). A window asks it before it closes anything: [`Session::library_change_refusal`].
     pub(crate) fn refuse_while_importing(&self, what: Refused) -> Result<()> {
         if self.import_active() {
-            return Err(EngineError::Other(format!("an import is running, so {}; wait for it to end or stop it", what.text())));
+            let what = crate::said::message(what.text(), &[]);
+            return Err(EngineError::Other(crate::said::message(
+                lcc_brand::msgid("an import is running, so {what}; wait for it to end or stop it"),
+                &[("what", &what)],
+            )));
         }
         Ok(())
     }

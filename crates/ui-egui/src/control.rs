@@ -878,7 +878,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
 }
 
 /// Shown when an export has nowhere to go (no folder typed or chosen, and no home folder to default to).
-pub const NO_EXPORT_FOLDER: &str = "Choose an export folder first.";
+pub const NO_EXPORT_FOLDER: &str = lcc_brand::msgid("Choose an export folder first.");
 
 /// Default export folder: `~/Pictures/<app> Exports` (`%USERPROFILE%\Pictures\<app> Exports`
 /// on Windows, where `HOME` usually isn't set). Empty when no home folder is known.
@@ -921,7 +921,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => app.session.active().into_iter().collect(),
     };
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(lcc_brand::msgid("no photo selected").into());
     }
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder
     // field cleared) is an error, like Lightroom refusing to export to an unspecified folder, rather
@@ -1011,7 +1011,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if let Some(first) = failed.first()
             && let Some(ctx) = app.tasks.repaint.clone()
         {
-            let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
+            let first = crate::command_error::in_language(first);
+            let e = if failed.len() == 1 { first } else { crate::i18n::tr_format!("{first} (and {n} more)", first = first, n = failed.len() - 1) };
             app.toast_error(&ctx, e.clone());
         }
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);

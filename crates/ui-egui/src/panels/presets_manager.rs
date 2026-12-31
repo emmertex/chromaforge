@@ -21,6 +21,7 @@
 //! the user drags it to (see [`window_size`]).
 
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -648,7 +649,7 @@ fn preset_row(
         info.push(tr("Hidden").to_string());
     }
     table::info_in(ui, t, rr.info, &info.join(" · "));
-    let tip = if row.at_import { "Take out of At Import" } else { "At Import: shown first when importing" };
+    let tip = if row.at_import { lcc_brand::msgid("Take out of At Import") } else { lcc_brand::msgid("At Import: shown first when importing") };
     if rr
         .in_col(ui, Col::ForImport, |ui| icon_button(ui, &format!("presetsManagerAtImport:{id}"), Icon::Check, sz, row.at_import, true, tip))
         .clicked()
@@ -661,7 +662,7 @@ fn preset_row(
     let r = rr.in_col(ui, Col::Group, |ui| {
         crate::widgets::menu_button(ui, tr("Group"), |ui| {
             ui.set_min_width(200.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
                 for g in groups {
                     if ui.pick_label(*g == p.group, g.as_str()).clicked() {
                         actions.push(("preset.move", json!({"id": id, "group": g})));

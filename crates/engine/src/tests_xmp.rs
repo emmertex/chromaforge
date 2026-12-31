@@ -1,7 +1,7 @@
 //! XMP sidecars end to end: save → delete library → re-import restores edits; auto-write; foreign
 //! `crs:` sidecars; DNG-embedded XMP; read metadata from file (undoable).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lcc_catalog::{ColorLabel, Flag, PhotoId};
 use serde_json::json;
@@ -1436,26 +1436,26 @@ fn convert_to_dng_skips_a_raw_whose_opcode_list_was_not_read_whole() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Convert to DNG: a corpus raw (skipped without the corpus) becomes a DNG next to it with the
-/// photo relinked and its edits kept; undo goes back to the original; non-raws are skipped.
+/// Convert to DNG leaves a photo that isn't a raw alone.
 #[test]
-fn convert_raw_to_dng() {
-    let corpus = lcc_brand::env_os("CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-        .join("raw/nef-nikon-d5100-uncompressed.nef");
+fn convert_to_dng_skips_a_photo_that_is_not_a_raw() {
     let mut s = Session::new().with_fs();
-    // a non-raw is skipped
-    let dir = temp_dir("todng");
+    let dir = temp_dir("todng-png");
     let png = dir.join("a.png");
     write_png(&png, 3);
     s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!((r["converted"].as_array().unwrap().len(), r["skipped"].as_array().unwrap().len()), (0, 1));
-    if !corpus.exists() {
-        lcc_testkit::skip!(Corpus, "{} absent", corpus.display());
-        return;
-    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Convert to DNG: a corpus raw (skipped without the corpus) becomes a DNG next to it with the
+/// photo relinked and its edits kept; undo goes back to the original.
+#[test]
+fn corpus_convert_raw_to_dng() {
+    let Some(corpus) = lcc_testkit::corpus::file("raw", "nef-nikon-d5100-uncompressed.nef") else { return };
+    let mut s = Session::new().with_fs();
+    let dir = temp_dir("todng");
     let nef = dir.join("shot.nef");
     std::fs::copy(&corpus, &nef).unwrap();
     s.execute("library.import", &json!({"paths": [nef.to_string_lossy()]})).unwrap();
@@ -2273,15 +2273,8 @@ fn a_file_date_guess_is_never_saved_as_the_capture_time() {
 
 /// DNG export compression: lossless, zip and none all decode; none is the biggest.
 #[test]
-fn dng_export_compression_choices() {
-    let corpus = lcc_brand::env_os("CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-        .join("raw/nef-nikon-d5100-uncompressed.nef");
-    if !corpus.exists() {
-        lcc_testkit::skip!(Corpus, "{} absent", corpus.display());
-        return;
-    }
+fn corpus_raw_dng_export_compression_choices() {
+    let Some(corpus) = lcc_testkit::corpus::file("raw", "nef-nikon-d5100-uncompressed.nef") else { return };
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [corpus.to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();

@@ -34,7 +34,7 @@ pub(crate) const PROMPTS_KEY: &str = "aesthetic:prompts";
 pub(crate) const FIT_KEY: &str = "aesthetic:fit";
 /// The fit's activity row.
 pub(crate) const ROW_KIND: &str = "mlAesthetic";
-const FIT_ROW_LABEL: &str = "Fitting the aesthetic score";
+const FIT_ROW_LABEL: &str = lcc_brand::msgid("Fitting the aesthetic score");
 /// Photos scored per `ml.pump` at most (a dot product each, plus the op).
 const TICK_PHOTOS: usize = 20_000;
 /// How long the commands wait by default, and at most.

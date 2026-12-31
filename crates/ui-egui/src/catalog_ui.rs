@@ -1,6 +1,7 @@
 use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::library::RecentCatalogs;
@@ -398,6 +399,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut dlg) = app.catalog_ui.dialog.clone() else { return };
     let welcoming = matches!(dlg, CatalogDialog::Welcome { .. });
     let top_before = crate::widgets::top_modal(ctx);
+    // Esc with a dropdown open in the window closes the list only: claimed before the window is drawn,
+    // since the popup is gone once it has handled the key
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && egui::Popup::is_any_open(ctx) {
+        crate::widgets::take_escape(ctx);
+    }
 
     if welcoming && app.ui.dialog.is_some() {
         return;
@@ -501,7 +507,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 
     // a question in front (tasks still running) takes the keys: the window stays behind it until it's answered
-    if !welcoming && app.quit_prompt.is_none() && crate::widgets::esc_for(own_layer, top_before) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !welcoming
+        && app.quit_prompt.is_none()
+        && !crate::widgets::escape_taken(ctx)
+        && crate::widgets::esc_for(own_layer, top_before)
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         close = true;
     }
     if close {
@@ -765,7 +776,7 @@ pub(crate) const SCHEDULES: &[(&str, &str)] = &[
     ("monthly", "Once a month, when exiting"),
 ];
 const DISCARD: &[(&str, &str)] = &[("never", "Never"), ("day", "After one day"), ("week", "After one week"), ("month", "After 30 days")];
-const AT_IMPORT: &[(&str, &str)] = &[("minimal", "Minimal"), ("standard", "Standard"), ("full", "1:1")];
+const AT_IMPORT: &[(&str, &str)] = &[("minimal", lcc_brand::msgid("Minimal")), ("standard", "Standard"), ("full", "1:1")];
 const EDGES: &[u64] = &[1024, 1440, 1680, 2048, 2560, 3840, 5120];
 
 fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &[(&str, &str)]) {
@@ -915,12 +926,12 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         }
     });
     if let Some(changed) = v["changed"].as_array().filter(|c| !c.is_empty()) {
-        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show_following(ui, |ui| {
             for c in changed.iter().take(200) {
                 let what = match (c["settingsDiffer"] == true, c["metadataDiffer"] == true) {
-                    (true, true) => "settings, metadata",
-                    (true, false) => "settings",
-                    _ => "metadata",
+                    (true, true) => lcc_brand::msgid("settings, metadata"),
+                    (true, false) => lcc_brand::msgid("settings"),
+                    _ => lcc_brand::msgid("metadata"),
                 };
                 ui.label(egui::RichText::new(format!("{} · {}", c["fileName"].as_str().unwrap_or(""), crate::i18n::tr(what))).weak());
             }

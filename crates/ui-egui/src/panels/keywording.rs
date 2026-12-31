@@ -109,12 +109,6 @@ fn chip(ui: &mut egui::Ui, path: &str, name: &str, partial: bool, cross: bool, r
         let stroke = Stroke::new(1.5, if x.hovered() || x.has_focus() { t.text } else { t.text_dim });
         p.line_segment([c + vec2(-arm, -arm), c + vec2(arm, arm)], stroke);
         p.line_segment([c + vec2(-arm, arm), c + vec2(arm, -arm)], stroke);
-        if x.has_focus() {
-            p.rect_stroke(x.rect, CornerRadius { nw: 4, sw: 4, ne: 10, se: 10 }, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-        }
-    }
-    if resp.has_focus() {
-        p.rect_stroke(rect, 10.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     }
     (resp, x)
 }

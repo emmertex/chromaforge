@@ -260,7 +260,7 @@ fn prepare_unclaimed(
     let mut source_px = 0u64;
     for (seq, id) in ids.iter().enumerate() {
         let p = session.catalog.photo(*id).ok_or("no such photo")?;
-        let info = SlideInfo::from_photo(p, seq + 1, ids.len());
+        let info = SlideInfo::from_photo(&session.catalog, p, settings.text_codes, seq + 1, ids.len());
         let (bw, bh) = render_box(width, height, p.width, p.height, &settings);
         box_side = box_side.max(bw.max(bh));
         // (a photo of no known size is counted as large as its render)

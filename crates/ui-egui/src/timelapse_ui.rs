@@ -49,7 +49,7 @@ pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Resul
         return None;
     }
     if app.export.is_some() {
-        return Some(Err("an export is already running".into()));
+        return Some(Err(lcc_brand::msgid("an export is already running").into()));
     }
     let mut params = p.clone();
     if p.get("path").is_none() {
@@ -78,7 +78,7 @@ pub fn dialog_params(d: &Dialog) -> Option<Value> {
 
 pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let prepared = lcc_engine::timelapse::prepare(&mut app.session, params)
         .map_err(|e| CommandError::from(e.into_engine("this timelapse", lcc_engine::timelapse::TIMELAPSE_SHRINK)))?;

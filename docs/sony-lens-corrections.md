@@ -46,7 +46,7 @@ source_radius(rho) = S(rho / zoom)              // final segment extended; fill 
 - **A7CR (131 owner ARWs + 11 public CC0 ARWs vs camera JPEG):**
   - Direct table max bin residual 0.590 px @ 1200 px (0.708 @ 1440); polynomial 0.638 bin / 0.692 edge @ 1200 px; raster matches median/p95 0.173/0.605 px, bin max 0.763 px, edge max 0.969 px @ 1200 px (1.162 px @ 1440 px — exceeds 0.75 px budget at one edge region); unit test vs curve max 0.895 px @ 1440 px.
 - **Local inventory test (`crates/raw/tests/it/sony_lens_inventory.rs`, opt-in):** Uses `CHROMAFORGE_SONY_LENS_DIR`, `CHROMAFORGE_SONY_LENS_FULL=1`, `CHROMAFORGE_SONY_LENS_INVENTORY`, `CHROMAFORGE_SONY_LENS_UNSUPPORTED`. Passed 131/131 A7CR files and 133 public Sony ARWs (110 with record, 14 without, 9 unsupported).
-- **Corpus regression (`crates/raw/tests/it/corpus.rs`):** 25 Sony CC0 samples (`SONY_SAMPLES`; `CHROMAFORGE_CORPUS_REQUIRED=1` fails on missing files). `sony_embedded_distortion_is_limited_to_validated_models` and `sony_lens_records_of_the_public_samples` verify exact model boundary (rejects `ILCE-7RM4`, `ILCE-7M4`, etc.), byte-order, orientation invariance, hostile byte-mutation/truncation, and DNG export preservation.
+- **Corpus regression (`crates/raw/tests/it/corpus.rs`):** 25 Sony CC0 samples (`SONY_SAMPLES`; run them with `cargo xtask corpus test`, [ci.md](ci.md#corpus-tests)). `sony_embedded_distortion_is_limited_to_validated_models` and `sony_lens_records_of_the_public_samples` verify exact model boundary (rejects `ILCE-7RM4`, `ILCE-7M4`, etc.), byte-order, orientation invariance, hostile byte-mutation/truncation, and DNG export preservation.
 
 ## Clean-Room Sources
 

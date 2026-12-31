@@ -382,7 +382,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     ui.end_row();
                     ui.label(crate::i18n::tr("Keywords"));
                     let r = crate::text_field::at_width(ui, 260.0, |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut form.keywords).desired_width(260.0).hint_text("studio, client"))
+                        ui.add(egui::TextEdit::singleline(&mut form.keywords).desired_width(260.0).hint_text(crate::i18n::tr("studio, client")))
                     });
                     crate::access::label(&r, "Keywords");
                     ui.end_row();

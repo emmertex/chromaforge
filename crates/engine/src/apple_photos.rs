@@ -636,7 +636,7 @@ impl crate::Session {
 /// The activity stack's kind for an Apple Photos import of its own (`activity.list`).
 pub const ACTIVITY_KIND: &str = "applePhotos";
 /// ...and its label (translated by the frontend).
-pub const ACTIVITY_LABEL: &str = "Adding to Apple Photos";
+pub const ACTIVITY_LABEL: &str = lcc_brand::msgid("Adding to Apple Photos");
 
 /// A row in the activity stack for an import that runs on its own (not as the last step of an
 /// export, whose row covers it): no ✕ (Photos can't be stopped once asked), no count (Photos
