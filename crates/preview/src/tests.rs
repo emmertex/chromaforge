@@ -1920,3 +1920,23 @@ fn a_job_at_the_background_priority_is_not_background() {
     assert!(p.is_queued(2), "one below it waits");
     let _ = end.send(());
 }
+
+/// A queued write of a photo's latest picture does not come after a later one written at once (a
+/// preview build) and put the earlier picture back (#2295).
+#[test]
+fn a_queued_latest_write_never_undoes_a_later_one() {
+    let dir = temp_dir("latest-late");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 27, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, early, late) = (hash_bytes(b"alias"), hash_bytes(b"early"), hash_bytes(b"late"));
+    // (the writer is busy with these while the two writes of the alias are made)
+    for i in 0..8u8 {
+        cache.put_deferred_at(g, hash_bytes(&[b'f', i]), Arc::new(gradient(1500, 1000, i)));
+    }
+    cache.put_latest_with(g, alias, early, Arc::new(gradient(40, 30, 1)), false, Some(b"early"));
+    cache.put_latest_with(g, alias, late, Arc::new(gradient(60, 30, 1)), true, Some(b"late"));
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+    let (got, record) = PreviewCache::with_disk(1 << 24, &dir, 1 << 30).get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"late"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
