@@ -7,12 +7,12 @@ use crate::headless::Headless;
 use crate::i18n::Locale;
 use crate::{LccApp, Services};
 
-const T: Duration = Duration::from_secs(20);
-const SETTLE: Duration = Duration::from_secs(120);
+pub(crate) const T: Duration = Duration::from_secs(20);
+pub(crate) const SETTLE: Duration = Duration::from_secs(120);
 
-const FRAMES: usize = 20;
+pub(crate) const FRAMES: usize = 20;
 
-fn screens() -> Vec<(String, Vec<(&'static str, serde_json::Value)>)> {
+pub(crate) fn screens() -> Vec<(String, Vec<(&'static str, serde_json::Value)>)> {
     let mut out: Vec<(String, Vec<(&'static str, serde_json::Value)>)> = vec![
         ("Library grid".into(), vec![("module.library", json!({})), ("view.photoGrid", json!({}))]),
         ("Library loupe".into(), vec![("module.library", json!({})), ("view.detail", json!({}))]),
@@ -72,23 +72,26 @@ fn screens() -> Vec<(String, Vec<(&'static str, serde_json::Value)>)> {
     out
 }
 
-const RIGHT_CLICK: &str = "rightClick";
+pub(crate) const RIGHT_CLICK: &str = "rightClick";
 
-const SHOW_PRESETS: &str = "showPresets";
+pub(crate) const SHOW_PRESETS: &str = "showPresets";
 
 const NOT_UI_TEXT: &[(&str, &str)] = &[
     ("Mountains", "an album name in the demo library"),
     ("Default", "the name of the control-surface profile the settings created"),
     ("User Presets", "the default user preset group, shown by its stored name"),
+    ("1 min", "the auto-stack gap, typed back in the field in this form; Settings has a choice of the same words"),
 ];
 
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-fn demo() -> Headless {
+pub(crate) fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut session = lcc_engine::Session::with_demo();
+    // no actions or editor presets that another test saved in the settings folder
+    session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
     session.selection = lcc_engine::Selection::single(session.visible_cloned()[0]);
     let mut h = Headless::new(LccApp::new(session, services), [1600.0, 1000.0], 1.0);
     h.settle(SETTLE);
@@ -100,6 +103,28 @@ fn untranslated(h: &mut Headless, language: Locale) -> BTreeMap<String, Vec<Stri
     let translations = crate::i18n::translations(language);
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     h.app.ui.language = language;
+    walk(h, |screen, h| {
+        for text in h.painted_text() {
+            let text = text.trim();
+            // The shortcut reference also lists fixed keys (Home, End) absent from the editable keymap.
+            if matches!(screen, "Settings shortcuts" | "app.shortcuts") && crate::shortcuts::parse(text).is_some() {
+                continue;
+            }
+            let shown = language.tr(text) != text && !translations.contains(text);
+            if shown && !NOT_UI_TEXT.iter().any(|(t, _)| *t == text) {
+                let screens = found.entry(text.to_string()).or_default();
+                if !screens.iter().any(|s| s == screen) {
+                    screens.push(screen.to_string());
+                }
+            }
+        }
+    });
+    crate::i18n::set_language(Locale::En);
+    found
+}
+
+/// Opens each screen of [`screens`] in turn and hands it to `look` once it has settled.
+pub(crate) fn walk(h: &mut Headless, mut look: impl FnMut(&str, &mut Headless)) {
     for (screen, steps) in screens() {
         h.app.ui.dialog = None;
         h.request("ui.key", json!({"key": "Escape"}), T);
@@ -123,27 +148,11 @@ fn untranslated(h: &mut Headless, language: Locale) -> BTreeMap<String, Vec<Stri
             assert_eq!(r["ok"], true, "{screen}: {id} should open the screen: {r}");
             h.step();
         }
-
         for _ in 0..FRAMES {
             h.step();
         }
-        for text in h.painted_text() {
-            let text = text.trim();
-            // The shortcut reference also lists fixed keys (Home, End) absent from the editable keymap.
-            if matches!(screen.as_str(), "Settings shortcuts" | "app.shortcuts") && crate::shortcuts::parse(text).is_some() {
-                continue;
-            }
-            let shown = language.tr(text) != text && !translations.contains(text);
-            if shown && !NOT_UI_TEXT.iter().any(|(t, _)| *t == text) {
-                let screens = found.entry(text.to_string()).or_default();
-                if !screens.contains(&screen) {
-                    screens.push(screen.clone());
-                }
-            }
-        }
+        look(&screen, h);
     }
-    crate::i18n::set_language(Locale::En);
-    found
 }
 
 #[test]

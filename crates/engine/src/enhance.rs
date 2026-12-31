@@ -47,10 +47,10 @@ pub enum EnhanceKind {
 impl EnhanceKind {
     pub fn label(self) -> &'static str {
         match self {
-            EnhanceKind::RawDetails => "Raw Details",
-            EnhanceKind::SuperResolution => "Super Resolution",
-            EnhanceKind::AiSuperResolution(_) => "AI Super Resolution",
-            EnhanceKind::AiSharpen => "AI Sharpen",
+            EnhanceKind::RawDetails => lcc_brand::msgid("Raw Details"),
+            EnhanceKind::SuperResolution => lcc_brand::msgid("Super Resolution"),
+            EnhanceKind::AiSuperResolution(_) => lcc_brand::msgid("AI Super Resolution"),
+            EnhanceKind::AiSharpen => lcc_brand::msgid("AI Sharpen"),
         }
     }
     fn suffix(self) -> &'static str {
@@ -454,7 +454,7 @@ impl Session {
         };
         let read: ByteReader = match &self.media.file_bytes {
             Some(r) => r.clone(),
-            None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
+            None => Arc::new(|path: &str| crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))),
         };
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();

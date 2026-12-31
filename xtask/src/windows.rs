@@ -15,6 +15,16 @@ const SIZES: &str = "crates/ui-egui/src/dialog_window.rs";
 const DRAWN_ELSEWHERE: [&str; 2] = ["Import", "Settings"];
 /// `dialog_window::Kind`, as the list writes it.
 const KINDS: [&str; 4] = ["question", "form", "content", "palette"];
+/// `window_memory::Keeps`, as the list writes it: how long a window keeps the size and the place the user gives it.
+const FIXED: &str = "fixed";
+const UNTIL_QUIT: &str = "until quit";
+const ACROSS_RESTARTS: &str = "across restarts";
+/// The behaviour a plug-in's manifest names, and the function its saved name is made with.
+const PLUG_INS: &str = "as its plug-in names";
+const PLUG_INS_NAME: &str = "plugin_window(";
+/// The settings the UI saves, and the sizes in them that an earlier version saved, which are only read once.
+const STATE: &str = "src/state.rs";
+const FROM_BEFORE: [&str; 3] = ["settings_size", "presets_manager_size", "profile_manager_size"];
 
 #[derive(Debug, PartialEq, Default)]
 pub struct Site {
@@ -28,10 +38,34 @@ pub struct Site {
     pub sides: Option<String>,
     /// The first call that places it, or keeps it from being moved.
     pub placed: Option<&'static str>,
+    /// The calls that hand egui a size of its own.
+    pub sized: Vec<&'static str>,
+    /// What its `.keeps(…)` says: the behaviour, as the list writes it (`None`: worked out while the app runs), and the name
+    /// it is saved under, as the code writes it.
+    pub keeps: Option<(Option<&'static str>, String)>,
+    /// The lines of its `.keeps(…)` calls.
+    pub keeps_at: Vec<usize>,
 }
 
 /// The calls that say where a window is.
 const PLACES: [&str; 9] = ["drag_area", "anchor", "default_pos", "fixed_pos", "current_pos", "pivot", "movable", "default_rect", "fixed_rect"];
+
+/// The calls that give egui a window's size, of which a palette may make the first ones: it opens as large as its tool needs.
+const SIZED: [&str; 12] = [
+    "default_size",
+    "default_width",
+    "default_height",
+    "default_rect",
+    "fixed_size",
+    "fixed_rect",
+    "min_size",
+    "max_size",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+];
+const PALETTES_OWN: usize = 3;
 
 /// What a window's `.held(…)` says it holds.
 #[derive(Debug, PartialEq, Default)]
@@ -66,7 +100,10 @@ pub struct Size {
     pub compact_width: Option<f64>,
     pub opens: Option<String>,
     pub least: Option<String>,
+    /// Its behaviour, when that isn't the usual one for what it holds.
     pub kept: Option<String>,
+    /// The name it is saved under, when it is kept across restarts.
+    pub saved_as: Option<String>,
     pub scrolls: bool,
     /// A palette's sides: `both`, `width` or `no`.
     pub resizable: Option<String>,
@@ -121,7 +158,7 @@ fn min_size(text: &str) -> Result<String, String> {
 /// `least`: the smallest size of a window that names none.
 fn table(entries: &[Entry], least: &str) -> String {
     let mut out = String::from(
-        "| Window | Holds | Resizes | Opens at | Smallest | Size kept | Opens where | Place kept | Body scrolls |\n|---|---|---|---|---|---|---|---|---|\n",
+        "| Window | Holds | Resizes | Opens at | Smallest | Opens where | Behaviour | Body scrolls |\n|---|---|---|---|---|---|---|---|\n",
     );
     for e in entries {
         for s in &e.shows {
@@ -136,9 +173,20 @@ impl Size {
     fn sides(&self) -> &str {
         match (self.content.as_str(), &self.resizable) {
             ("palette", Some(r)) => r,
+            _ if self.behaviour() == FIXED => "no",
             ("form" | "content", _) => "both",
             _ => "no",
         }
+    }
+
+    /// The enum variant of a dialog: the one it names, or its name with a capital.
+    fn variant(&self) -> String {
+        let named = || self.name.get(..1).unwrap_or_default().to_uppercase() + self.name.get(1..).unwrap_or_default();
+        self.variant.clone().unwrap_or_else(named)
+    }
+
+    fn behaviour(&self) -> &str {
+        self.kept.as_deref().unwrap_or(usual(&self.content))
     }
 
     fn row(&self, name: &str, usual: &str) -> String {
@@ -154,16 +202,16 @@ impl Size {
             None if moves && self.content != "palette" => usual,
             None => "–",
         };
-        let kept = match &self.kept {
-            Some(k) => k.as_str(),
-            None if moves => "until quit",
-            None => "–",
-        };
         let scrolls = if self.scrolls { "yes" } else { "no" };
         let at = self.at.as_deref().unwrap_or("the middle");
-        let place = if self.content == "question" { "while open" } else { "until quit" };
-        format!("| {} | {} | {} | {opens} | {least} | {kept} | {at} | {place} | {scrolls} |\n", name.replace('|', "\\|"), self.content, self.sides())
+        let name = name.replace('|', "\\|");
+        format!("| {name} | {} | {} | {opens} | {least} | {at} | {} | {scrolls} |\n", self.content, self.sides(), self.behaviour())
     }
+}
+
+/// The behaviour of a window that names none: `Kind::usual` of `dialog_window.rs`.
+fn usual(content: &str) -> &'static str {
+    if content == "question" { FIXED } else { UNTIL_QUIT }
 }
 
 pub fn check(root: &Path) -> Result<(), String> {
@@ -177,6 +225,9 @@ pub fn check(root: &Path) -> Result<(), String> {
         texts.insert(rel, text);
     }
     let mut problems = problems(&sites, &entries, &texts);
+    if !texts.contains_key(STATE) {
+        problems.push(format!("{CRATE}/{STATE}: not there: name the file with the saved settings in `STATE` of xtask/src/windows.rs"));
+    }
     let doc = read(root, DOC)?;
     if with_table(&doc, &table(&entries, &min_size(&read(root, SIZES)?)?))? != doc.replace("\r\n", "\n") {
         problems.push(format!("{DOC}: its table isn't the one {LIST} makes: run `cargo xtask windows --write`"));
@@ -201,6 +252,7 @@ pub fn parse_list(text: &str) -> Result<Vec<Entry>, String> {
     let list = v.get("windows").and_then(serde_json::Value::as_array).ok_or_else(|| format!("windows: {LIST} has no \"windows\" array"))?;
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut saved = BTreeSet::new();
     for (i, w) in list.iter().enumerate() {
         let s = |k: &str| w.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let at = format!("{LIST}: entry {}", i + 1);
@@ -238,6 +290,17 @@ pub fn parse_list(text: &str) -> Result<Vec<Entry>, String> {
         if by_dialog && w.get("content").is_some() {
             return Err(format!("{at}: \"content\" is said by each dialog in \"shows\", not by the window as well"));
         }
+        if by_dialog && (w.get("kept").is_some() || w.get("savedAs").is_some()) {
+            return Err(format!("{at}: \"kept\" and \"savedAs\" are said by the dialogs in \"shows\", not by the window"));
+        }
+        if count > 1 && shows.iter().any(|s| s.saved_as.is_some()) {
+            return Err(format!("{at}: \"savedAs\" is one window's name, and this entry counts {count}: draw that one in a function of its own"));
+        }
+        for name in shows.iter().filter_map(|s| s.saved_as.as_ref()) {
+            if !saved.insert(name.clone()) {
+                return Err(format!("{at}: another window is saved as \"{name}\" too: each has a name of its own, or they share a size and a place"));
+            }
+        }
         if !seen.insert((file.to_string(), function.to_string())) {
             return Err(format!("{at}: {file} `{function}` is listed twice"));
         }
@@ -273,6 +336,20 @@ fn size(w: &serde_json::Value, at: &str) -> Result<Size, String> {
         ("palette", _) | (_, None) => {}
         (_, Some(_)) => return Err(format!("{at}: only a palette says \"at\": any other window opens in the middle, or where it was left")),
     }
+    let (kept, saved_as) = (text("kept")?, text("savedAs")?);
+    match (content.as_str(), kept.as_deref()) {
+        ("question", Some(_)) => return Err(format!("{at}: a question is always {FIXED}: it has no \"kept\"")),
+        ("palette", Some(FIXED)) => return Err(format!("{at}: a palette can't be {FIXED}: it always keeps its place, at least {UNTIL_QUIT}")),
+        (_, None | Some(FIXED | ACROSS_RESTARTS | PLUG_INS)) => {}
+        (_, Some(_)) => {
+            return Err(format!("{at}: \"kept\" is \"{FIXED}\", \"{ACROSS_RESTARTS}\" or \"{PLUG_INS}\"; left out, it is {UNTIL_QUIT}"));
+        }
+    }
+    match (kept.as_deref() == Some(ACROSS_RESTARTS), saved_as.as_deref().map(str::trim)) {
+        (true, None | Some("")) => return Err(format!("{at}: kept {ACROSS_RESTARTS}, it says the name it is saved under, in \"savedAs\"")),
+        (false, Some(_)) => return Err(format!("{at}: only a window kept {ACROSS_RESTARTS} has a \"savedAs\"")),
+        _ => {}
+    }
     let scrolls = match w.get("scrolls") {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| format!("{at}: \"scrolls\" is true or false"))?,
@@ -288,7 +365,8 @@ fn size(w: &serde_json::Value, at: &str) -> Result<Size, String> {
         compact_width: number("compactWidth")?,
         opens,
         least: text("least")?,
-        kept: text("kept")?,
+        kept,
+        saved_as,
         scrolls,
         resizable,
         at: place,
@@ -300,7 +378,7 @@ pub fn scan(file: &str, text: &str) -> Vec<Site> {
     let mut function = None;
     let mut out: Vec<Site> = Vec::new();
     // the last window found is still in its function, so the calls that follow are its own
-    let mut open = false;
+    let (mut open, mut drawn) = (false, false);
     for (i, line) in text.lines().enumerate() {
         let code = line.split("//").next().unwrap_or_default();
         if let Some(name) = fn_name(code) {
@@ -309,7 +387,7 @@ pub fn scan(file: &str, text: &str) -> Vec<Site> {
         }
         if code.contains("Window::new(") {
             out.push(Site { file: file.to_string(), line: i + 1, function: function.clone(), ..Site::default() });
-            open = true;
+            (open, drawn) = (true, false);
         }
         let Some(site) = out.last_mut().filter(|_| open) else { continue };
         if let Some((_, call)) = code.split_once(".held(")
@@ -319,6 +397,18 @@ pub fn scan(file: &str, text: &str) -> Vec<Site> {
         }
         if site.placed.is_none() {
             site.placed = PLACES.into_iter().find(|p| code.contains(&format!(".{p}(")));
+        }
+        // (up to its `.show(…)`: what is drawn in it has sizes too)
+        if !drawn {
+            let before = code.split(".show(").next().unwrap_or_default();
+            site.sized.extend(SIZED.into_iter().filter(|p| before.contains(&format!(".{p}("))));
+            drawn = code.contains(".show(");
+        }
+        if let Some((_, args)) = code.split_once(".keeps(") {
+            site.keeps_at.extend(code.matches(".keeps(").map(|_| i + 1));
+            if site.keeps.is_none() {
+                site.keeps = Some(keeps(args, text.lines().skip(i + 1)));
+            }
         }
         if let Some((_, arg)) = code.split_once(".resizable(") {
             site.sides = Some(match arg.split(".held(").next().unwrap_or_default().trim_end().trim_end_matches([';', ')']) {
@@ -342,6 +432,51 @@ fn held(call: &str) -> (Holds, Option<f64>) {
     let args = call.split(".page(").next().unwrap_or_default();
     let width = args.rsplit_once(", ").and_then(|(_, w)| w.split(')').next()?.trim().parse().ok());
     (holds, width)
+}
+
+/// What the arguments of a `.keeps(…)` say, which start in `first` and may go on in the lines after it.
+fn keeps<'a>(first: &'a str, after: impl Iterator<Item = &'a str>) -> (Option<&'static str>, String) {
+    let (mut args, mut depth) = (String::new(), 0_usize);
+    'args: for line in std::iter::once(first).chain(after) {
+        for c in line.split("//").next().unwrap_or_default().chars() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => break 'args,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            args.push(c);
+        }
+    }
+    let (behaviour, name) = args.split_once(',').unwrap_or((&args, ""));
+    let behaviour = match behaviour.trim().rsplit_once("Keeps::").map(|(_, k)| k) {
+        Some("Fixed") => Some(FIXED),
+        Some("UntilQuit") => Some(UNTIL_QUIT),
+        Some("AcrossRestarts") => Some(ACROSS_RESTARTS),
+        _ => None,
+    };
+    (behaviour, name.trim().trim_end_matches(',').to_string())
+}
+
+/// The text a saved name stands for: a literal, or a `const` of this file or of the module its path names.
+fn saved_name(code: &str, file: &str, texts: &BTreeMap<String, String>) -> Option<String> {
+    let literal = |s: &str| s.trim().strip_prefix('"')?.split_once('"').map(|(name, _)| name.to_string());
+    if let Some(name) = literal(code) {
+        return Some(name);
+    }
+    let mut path = code.rsplit("::");
+    let constant = path.next()?;
+    let text = match path.next() {
+        None | Some("self") => texts.get(file)?,
+        Some(module) => {
+            let ends = [format!("/{module}.rs"), format!("/{module}/mod.rs")];
+            let mut files = texts.iter().filter(|(f, _)| ends.iter().any(|e| f.ends_with(e)));
+            // (two modules of that name: it can't be told which)
+            let (first, second) = (files.next()?, files.next());
+            second.is_none().then_some(first.1)?
+        }
+    };
+    literal(text.split_once(&format!("const {constant}: &str ="))?.1)
 }
 
 fn fn_name(code: &str) -> Option<String> {
@@ -380,6 +515,14 @@ pub fn problems(sites: &[Site], entries: &[Entry], texts: &BTreeMap<String, Stri
             ));
         }
     }
+    for (file, text) in texts {
+        let read: BTreeSet<usize> = sites.iter().filter(|s| s.file == *file).flat_map(|s| s.keeps_at.iter().copied()).collect();
+        let calls = text.lines().enumerate().filter(|(_, l)| l.split("//").next().unwrap_or_default().contains(".keeps("));
+        out.extend(calls.map(|(i, _)| i + 1).filter(|line| !read.contains(line)).map(|line| {
+            format!("{CRATE}/{file}:{line}: a `.keeps(…)` away from its window: call it in the function that has the `Window::new`, after it")
+        }));
+    }
+    out.extend(sizes_in_settings(texts.get(STATE).map(String::as_str).unwrap_or_default()));
     for e in entries {
         let Some(lines) = found.get(&(e.file.as_str(), e.function.as_str())) else {
             out.push(format!(
@@ -400,7 +543,8 @@ pub fn problems(sites: &[Site], entries: &[Entry], texts: &BTreeMap<String, Stri
             ));
         }
         for s in sites.iter().filter(|s| s.file == e.file && s.function.as_deref() == Some(e.function.as_str())) {
-            out.extend(disagreement(s, e).map(|why| format!("{CRATE}/{}:{}: \"{}\": {why}", s.file, s.line, e.name)));
+            let why = disagreement(s, e).into_iter().chain(misbehaviour(s, e, texts));
+            out.extend(why.map(|why| format!("{CRATE}/{}:{}: \"{}\": {why}", s.file, s.line, e.name)));
         }
         let text = texts.get(&e.file).map(String::as_str).unwrap_or_default();
         if e.by_dialog {
@@ -445,6 +589,140 @@ fn disagreement(site: &Site, entry: &Entry) -> Option<String> {
     (code != listed).then(|| format!("the code asks for a width of {code}, {LIST} says {listed}"))
 }
 
+/// How a window's behaviour in the code, and the name it is saved under, differ from its entry.
+fn misbehaviour(site: &Site, entry: &Entry, texts: &BTreeMap<String, String>) -> Option<String> {
+    let palette = site.holds == Holds::Always("palette".into());
+    if let Some(call) = site.sized.iter().find(|c| !palette || !SIZED[..PALETTES_OWN].contains(c)) {
+        return Some(format!(
+            "it calls `.{call}(…)`: the size a window opens at is in `.held(…)` or `.sized(…)`, and what the user gave it is remembered in `window_memory.rs` ({DOC})"
+        ));
+    }
+    if site.keeps_at.len() > 1 {
+        return Some("it calls `.keeps(…)` more than once: a window has one behaviour, named in one place".into());
+    }
+    if entry.by_dialog {
+        let text = texts.get(&entry.file).map(String::as_str).unwrap_or_default();
+        return dialogs_behaviour(site, entry, text, texts);
+    }
+    let first = entry.shows.first()?;
+    let listed = first.behaviour();
+    let Some((code, name)) = &site.keeps else {
+        let code = usual(&first.content);
+        return (listed != code).then(|| format!("the code names no behaviour, so it is {code}; {LIST} says {listed}"));
+    };
+    if first.content == "question" {
+        return Some(format!("a question is always {FIXED}: its `.keeps(…)` does nothing"));
+    }
+    let code = match code {
+        Some(code) => code,
+        None if name.contains(PLUG_INS_NAME) => PLUG_INS,
+        None => return Some("its `.keeps(…)` names one of the three behaviours, `Keeps::…`: only a plug-in's window works it out".into()),
+    };
+    if code != listed {
+        return Some(format!("the code says {code}, {LIST} says {listed}"));
+    }
+    let saved = first.saved_as.as_ref()?;
+    let found = saved_name(name, &entry.file, texts);
+    (found.as_ref() != Some(saved)).then(|| match found {
+        Some(found) => format!("the code saves it as \"{found}\", {LIST} as \"{saved}\" (a changed name loses what users gave the window)"),
+        None => format!("the name it is saved under, `{name}`, can't be read: write it as text, or as a `const` of type `&str` in this file or in a module it names"),
+    })
+}
+
+/// The same for a window that shows several dialogs: its `fn kept(…)` has the names of those kept across restarts.
+fn dialogs_behaviour(site: &Site, entry: &Entry, text: &str, texts: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(s) = entry.shows.iter().find(|s| s.kept.as_deref().is_some_and(|k| k != ACROSS_RESTARTS)) {
+        return Some(format!("{LIST} says {} of \"{}\": `fn kept(…)` only names dialogs kept {ACROSS_RESTARTS}", s.behaviour(), s.name));
+    }
+    let mut code = BTreeMap::new();
+    if let Some((behaviour, _)) = &site.keeps {
+        if *behaviour != Some(ACROSS_RESTARTS) {
+            return Some(format!("its `.keeps(…)` is `Keeps::AcrossRestarts`, for the dialogs that `fn kept(…)` names ({DOC})"));
+        }
+        for (variant, name) in match kept_by_variant(text) {
+            Ok(kept) => kept,
+            Err(why) => return Some(why),
+        } {
+            let Some(name) = saved_name(&name, &entry.file, texts) else {
+                return Some(format!(
+                    "the name `{variant}` is saved under, `{name}`, can't be read: write it as text, or as a `const` of type `&str` in this file or in a module it names"
+                ));
+            };
+            code.insert(variant, name);
+        }
+    }
+    let listed: BTreeMap<_, _> = entry.shows.iter().filter_map(|s| Some((s.variant(), s.saved_as.clone()?))).collect();
+    let mut names = BTreeSet::new();
+    if let Some(twice) = code.values().find(|n| !names.insert(n.as_str())) {
+        return Some(format!("two of its dialogs are saved as \"{twice}\": they would share a size and a place"));
+    }
+    let differs = code.keys().chain(listed.keys()).find(|v| code.get(*v) != listed.get(*v))?;
+    let says = |m: &BTreeMap<String, String>| m.get(differs).map_or("doesn't save it".to_string(), |n| format!("saves it as \"{n}\""));
+    Some(format!("`{differs}`: the code {}, {LIST} {}", says(&code), says(&listed)))
+}
+
+/// Each enum variant and the code of the name it is saved under, from the match in a file's `fn kept(`.
+fn kept_by_variant(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let text = text.replace("\r\n", "\n");
+    let (_, rest) = text.split_once("fn kept(").ok_or("no `fn kept(…)` with a match from each dialog kept across restarts to its name")?;
+    let mut out = BTreeMap::new();
+    let mut variants: Vec<String> = Vec::new();
+    let plain =
+        || "`fn kept(…)` isn't one match with plain arms, `Dialog::… => Some(name)` and `_ => None`: that is what this check reads".to_string();
+    for line in rest.split("\n}").next().unwrap_or_default().lines().skip(1) {
+        let code = line.split("//").next().unwrap_or_default();
+        if code.split(|c: char| !c.is_alphanumeric()).any(|w| ["if", "let", "return", "matches"].contains(&w)) {
+            return Err(plain());
+        }
+        let (pattern, name) = code.split_once("=>").map_or((code, None), |(p, n)| (p, Some(n.trim().trim_end_matches(','))));
+        variants.extend(pattern.split("Dialog::").skip(1).map(|v| v.chars().take_while(|c| c.is_alphanumeric()).collect()));
+        let Some(name) = name else { continue };
+        match name.strip_prefix("Some(").and_then(|n| n.strip_suffix(')')) {
+            Some(name) if !variants.is_empty() => out.extend(variants.drain(..).map(|v| (v, name.to_string()))),
+            None if name == "None" => variants.clear(),
+            _ => return Err(plain()),
+        }
+    }
+    if variants.is_empty() && !out.is_empty() { Ok(out) } else { Err(plain()) }
+}
+
+/// The fields of the saved settings that look like a window's size or place kept by hand.
+fn sizes_in_settings(text: &str) -> Vec<String> {
+    const WORDS: [&str; 13] =
+        ["size", "sizes", "pos", "position", "positions", "place", "places", "rect", "rects", "bounds", "window", "windows", "frame"];
+    let field = |line: &str| -> Option<String> {
+        let line = line.split("//").next()?.trim();
+        let (name, kind) = line.strip_prefix("pub ").or_else(|| line.strip_prefix("pub(crate) ")).unwrap_or(line).split_once(": ")?;
+        let named = name.split('_').any(|w| WORDS.contains(&w));
+        let shaped = ["[f32; 2]", "[f32; 4]", "(f32, f32)", "Vec2", "Pos2", "Rect"].iter().any(|t| kind.contains(t));
+        (named && shaped && !FROM_BEFORE.contains(&name)).then(|| name.to_string())
+    };
+    // (a field that isn't saved may be what it likes, and so may a parameter or a value, outside a `struct`)
+    let (mut skipped, mut within) = (false, false);
+    let at = text.lines().enumerate().filter_map(|(i, line)| {
+        let code = line.trim();
+        if line.trim_end().ends_with('{') && code.split(' ').any(|w| w == "struct") {
+            within = true;
+        } else if line.starts_with('}') {
+            within = false;
+        }
+        if code.starts_with("#[") {
+            skipped |= code.contains("serde(") && code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "skip");
+            return None;
+        }
+        if code.starts_with("//") {
+            return None;
+        }
+        let found = field(code).filter(|_| within && !skipped);
+        skipped = false;
+        Some((i + 1, found?))
+    });
+    at.map(|(line, name)| {
+        format!("{CRATE}/{STATE}:{line}: `{name}` looks like a window's size or place saved by hand: give the window `.keeps(Keeps::AcrossRestarts, name)` instead ({DOC})")
+    })
+    .collect()
+}
+
 /// How the `kind(…)` of a window that shows several dialogs differs from its entry.
 fn by_dialog(entry: &Entry, text: &str) -> Vec<String> {
     let at = |what: String| format!("{CRATE}/{}: {what}", entry.file);
@@ -452,19 +730,17 @@ fn by_dialog(entry: &Entry, text: &str) -> Vec<String> {
         Ok(kinds) => kinds,
         Err(why) => return vec![at(why)],
     };
-    let variant =
-        |s: &Size| s.variant.clone().unwrap_or_else(|| s.name.get(..1).unwrap_or_default().to_uppercase() + s.name.get(1..).unwrap_or_default());
     let mut out = Vec::new();
     for (v, kind) in &kinds {
-        match entry.shows.iter().find(|s| variant(s) == *v) {
+        match entry.shows.iter().find(|s| s.variant() == *v) {
             None if DRAWN_ELSEWHERE.contains(&v.as_str()) && entry.file.ends_with("panels/dialogs.rs") => {}
             None => out.push(at(format!("`{v}` isn't in the \"shows\" of \"{}\" ({LIST})", entry.name))),
             Some(s) if s.content != *kind => out.push(at(format!("`{v}` holds a {kind}, {LIST} says {}", s.content))),
             Some(_) => {}
         }
     }
-    for s in entry.shows.iter().filter(|s| !kinds.contains_key(&variant(s))) {
-        out.push(format!("{LIST}: \"{}\": no dialog `{}` in `kind(…)` of {}", s.name, variant(s), entry.file));
+    for s in entry.shows.iter().filter(|s| !kinds.contains_key(&s.variant())) {
+        out.push(format!("{LIST}: \"{}\": no dialog `{}` in `kind(…)` of {}", s.name, s.variant(), entry.file));
     }
     out
 }
@@ -603,6 +879,38 @@ mod tests {
                 "where it opens",
             ),
             (r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "at": "x"}]}"#, "\"at\""),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "question", "width": 1, "kept": "fixed"}]}"#,
+                "always fixed",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "kept": "for ever"}]}"#,
+                "left out",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "kept": "across restarts"}]}"#,
+                "in \"savedAs\"",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "savedAs": "w"}]}"#,
+                "has a \"savedAs\"",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "kept": "across restarts", "savedAs": "w"}, {"name": "V", "file": "f", "function": "h", "kind": "modal", "shows": [{"name": "v", "content": "form", "width": 1, "kept": "across restarts", "savedAs": "w"}]}]}"#,
+                "saved as \"w\" too",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "content": "form", "width": 1, "count": 2, "kept": "across restarts", "savedAs": "w"}]}"#,
+                "one window's name",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "savedAs": "w", "shows": [{"name": "v", "content": "form", "width": 1}]}]}"#,
+                "not by the window",
+            ),
+            (
+                r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "exception", "reason": "r", "content": "palette", "resizable": "no", "at": "x", "width": 1, "kept": "fixed"}]}"#,
+                "can't be fixed",
+            ),
             (r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "shows": []}]}"#, "list of dialogs"),
             (r#"{"windows": [{"name": "W", "file": "f", "function": "g", "kind": "modal", "shows": [{"content": "form"}]}]}"#, "has no name"),
         ] {
@@ -653,6 +961,134 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_behaviour_and_saved_name_are_the_lists() {
+        let texts = BTreeMap::from([
+            ("src/a.rs".to_string(), "pub const KEPT: &str = \"here\";".to_string()),
+            ("src/panels/other.rs".to_string(), "pub const KEPT: &str = \"there\";".to_string()),
+            ("src/one/same.rs".to_string(), "pub const KEPT: &str = \"here\";".to_string()),
+            ("src/two/same.rs".to_string(), "pub const KEPT: &str = \"there\";".to_string()),
+        ]);
+        let say = |content: &str, kept: Option<&str>, saved: Option<&str>, calls: &str| {
+            let mut e = entry("src/a.rs", "show", &[]);
+            let resizable = (content == "palette").then(|| "both".to_string());
+            e.shows[0] =
+                Size { content: content.into(), kept: kept.map(str::to_string), saved_as: saved.map(str::to_string), resizable, ..Size::default() };
+            let kind = content[..1].to_uppercase() + &content[1..];
+            let sites = scan(
+                "src/a.rs",
+                &format!("fn show() {{\n    egui::Window::new(\"a\")\n        .held(Kind::{kind}, id, None)\n        {calls}\n}}\n"),
+            );
+            problems(&sites, &[e], &texts).join("\n")
+        };
+        let across = Some(ACROSS_RESTARTS);
+        assert_eq!(say("form", None, None, ""), "", "the usual one");
+        assert_eq!(say("form", None, None, ".keeps(Keeps::UntilQuit, \"\")"), "", "the usual one, named");
+        assert_eq!(say("form", Some(FIXED), None, ".keeps(Keeps::Fixed, \"\")"), "");
+        for name in ["\"here\"", "KEPT", "self::KEPT", "crate::a::KEPT"] {
+            assert_eq!(say("content", across, Some("here"), &format!(".keeps(crate::window_memory::Keeps::AcrossRestarts, {name})")), "", "{name}");
+        }
+        assert_eq!(
+            say("palette", across, Some("there"), ".keeps(\n            Keeps::AcrossRestarts,\n            crate::panels::other::KEPT,\n        )"),
+            ""
+        );
+        assert!(say("form", across, Some("here"), "").contains("names no behaviour, so it is until quit"), "only the list has it");
+        assert!(say("form", None, None, ".keeps(Keeps::AcrossRestarts, KEPT)").contains("the code says across restarts"), "only the code has it");
+        assert!(say("form", Some(FIXED), None, ".keeps(Keeps::AcrossRestarts, KEPT)").contains("says fixed"), "another");
+        assert!(say("form", across, Some("here"), ".keeps(Keeps::AcrossRestarts, \"hear\")").contains("saves it as \"hear\""), "another name");
+        assert!(say("form", across, Some("here"), ".keeps(Keeps::AcrossRestarts, name)").contains("can't be read"), "a name worked out");
+        let same = say("form", across, Some("here"), ".keeps(Keeps::AcrossRestarts, crate::two::same::KEPT)");
+        assert!(same.contains("can't be read"), "two modules of that name: never a guess: {same}");
+        assert!(say("question", None, None, ".keeps(Keeps::AcrossRestarts, KEPT)").contains("always fixed"), "a question");
+        assert_eq!(say("form", Some(PLUG_INS), None, ".keeps(d.keeps, plugin_window(&d.plugin, &d.command))"), "", "a plug-in's");
+        assert!(say("form", None, None, ".keeps(d.keeps, KEPT)").contains("one of the three"), "one worked out");
+        assert!(say("form", None, None, ".default_size(saved)").contains("`.default_size(…)`"), "a size of its own");
+        for call in ["fixed_size", "fixed_rect", "default_rect", "min_size", "max_height"] {
+            for before in ["", ".default_width(300.0)", ".default_width(300.0)\n        "] {
+                let said = say("palette", None, None, &format!("{before}.{call}(saved)"));
+                assert!(said.contains(&format!("`.{call}(…)`")), "a palette's as well: {before}{call}: {said}");
+            }
+        }
+        assert!(say("form", None, None, ".fixed_size(s).show(ctx, |ui| {").contains("`.fixed_size(…)`"), "all on one line");
+        assert_eq!(say("form", None, None, ".show(ctx, |ui| ui.add(Button::new(a).min_size(b)))"), "", "a size of what is in it");
+        let two = "; let w = if phone { w.keeps(Keeps::Fixed, \"\") } else { w.keeps(Keeps::AcrossRestarts, KEPT) };";
+        assert!(say("form", Some(FIXED), None, two).contains("more than once"), "two on one line");
+        assert!(say("form", Some(FIXED), None, &two.replace("else", "\nelse")).contains("more than once"), "and on two");
+        assert_eq!(say("palette", None, None, ".default_width(300.0)"), "", "a palette opens as wide as its tool needs");
+    }
+
+    #[test]
+    fn the_dialogs_kept_across_restarts_are_the_lists() {
+        let row = |name: &str, saved: Option<&str>| Size {
+            name: name.into(),
+            content: "form".into(),
+            kept: saved.map(|_| ACROSS_RESTARTS.into()),
+            saved_as: saved.map(str::to_string),
+            ..Size::default()
+        };
+        let texts = BTreeMap::from([("src/b.rs".to_string(), "const KEPT: &str = \"bee\";".to_string())]);
+        let say = |keeps: &str, arms: &str, shows: Vec<Size>| {
+            let site = scan("src/a.rs", &format!("fn show() {{ Window::new(t).held(kind(&d), id, w){keeps}; }}")).remove(0);
+            let text = format!("fn kept(d: &Dialog) -> Option<&'static str> {{\n    match d {{\n{arms}\n    }}\n}}\n");
+            dialogs_behaviour(&site, &Entry { shows, by_dialog: true, ..entry("src/a.rs", "show", &[]) }, &text, &texts).unwrap_or_default()
+        };
+        let keeps = ".keeps(Keeps::AcrossRestarts, name)";
+        let arms = "        Dialog::Ask { .. }\n        | Dialog::Tell => Some(crate::b::KEPT),\n        _ => None,";
+        let one = "        Dialog::Ask { .. } => Some(crate::b::KEPT),\n        _ => None,";
+        assert_eq!(say(keeps, one, vec![row("ask", Some("bee")), row("tell", None)]), "");
+        assert_eq!(say("", one, vec![row("ask", None)]), "", "a window that keeps none");
+        assert!(say(keeps, arms, vec![row("ask", Some("bee")), row("tell", None)]).contains("two of its dialogs"));
+        assert!(say(keeps, one, vec![row("ask", None)]).contains("saves it as \"bee\""), "only the code has it");
+        assert!(say("", one, vec![row("ask", Some("bee"))]).contains("the code doesn't save it"), "only the list has it");
+        assert!(say(keeps, one, vec![row("ask", Some("wasp"))]).contains("as \"wasp\""), "another name");
+        assert!(say(".keeps(Keeps::UntilQuit, name)", one, vec![row("ask", Some("bee"))]).contains("`Keeps::AcrossRestarts`"));
+        assert!(say(keeps, "        Dialog::Ask => other(d),", vec![row("ask", Some("bee"))]).contains("isn't one match"));
+        for arms in [
+            "matches!(dialog, Dialog::Ask { .. }).then_some(KEPT)",
+            "        Dialog::Ask { .. } if wide => Some(crate::b::KEPT),\n        _ => None,",
+            "        if let Dialog::Tell = d { return Some(KEPT) }\n        Dialog::Ask => Some(crate::b::KEPT),",
+            "        Dialog::Ask { .. }",
+            "        other_kept(dialog)",
+        ] {
+            assert!(say(keeps, arms, vec![row("ask", Some("bee"))]).contains("isn't one match"), "{arms}");
+        }
+        let fixed = Size { kept: Some(FIXED.into()), ..row("ask", None) };
+        assert!(say(keeps, one, vec![fixed]).contains("only names dialogs kept across restarts"));
+    }
+
+    #[test]
+    fn a_window_size_saved_by_hand_is_a_problem() {
+        let text = "pub struct UiState {\n    pub settings_size: Option<[f32; 2]>,\n    pub scope_size: Option<[f32; 2]>,\n    pub tool_pos: egui::Pos2, // where\n    pub thumb_size: f32,\n    pub places: Vec<String>,\n}\n";
+        let found = |text: &str| problems(&[], &[], &BTreeMap::from([(STATE.to_string(), text.to_string())]));
+        let two = found(text);
+        assert!(two.len() == 2 && two[0].contains(":3: `scope_size`") && two[1].contains(":4: `tool_pos`"), "{two:?}");
+        for field in ["pub window_sizes: BTreeMap<String, [f32; 2]>,", "pub(crate) scope_bounds: Option<[f32; 4]>,", "mask_window: [f32; 4],"] {
+            assert_eq!(found(&format!("struct S {{\n    {field}\n}}")).len(), 1, "{field}");
+        }
+        let skipped = "pub struct S {\n    #[serde(skip)]\n    /// Where it is.\n    pub drag_pos: Option<Pos2>,\n    #[serde(default, skip)]\n    pub last_pos: Pos2,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub next_pos: Option<Pos2>,\n}\nimpl Default for S {\n    fn default() -> Self {\n        Self {\n            drag_pos: Pos2::ZERO,\n        }\n    }\n}\nfn at(\n    pos: Pos2,\n) {}\n";
+        let one = found(skipped);
+        assert!(one.len() == 1 && one[0].contains("`next_pos`"), "one that isn't saved is left alone: {one:?}");
+    }
+
+    #[test]
+    fn a_behaviour_named_away_from_its_window_is_a_problem() {
+        let text = "fn show() {\n    egui::Window::new(a).held(Kind::Form, id, None).keeps(Keeps::Fixed, \"\");\n}\nfn helper(w: W) -> W {\n    w.keeps(Keeps::AcrossRestarts, \"x\")\n}\n";
+        let mut e = entry("src/a.rs", "show", &[]);
+        e.shows[0] = Size { content: "form".into(), kept: Some(FIXED.into()), ..Size::default() };
+        let texts = BTreeMap::from([("src/a.rs".to_string(), text.to_string())]);
+        let p = problems(&scan("src/a.rs", text), &[e], &texts);
+        assert!(p.len() == 1 && p[0].contains("src/a.rs:5: a `.keeps(…)` away"), "{p:?}");
+    }
+
+    #[test]
+    fn a_window_of_several_dialogs_is_checked_with_the_rest() {
+        let text = "fn kind(d: &Dialog) -> Kind {\n    match d {\n        Dialog::Ask => Kind::Form,\n    }\n}\nfn kept(d: &Dialog) -> N {\n    match d {\n        Dialog::Ask => Some(\"bee\"),\n        _ => None,\n    }\n}\nfn show() {\n    Window::new(t).held(kind(&d), id, w).keeps(Keeps::AcrossRestarts, name);\n}\n";
+        let shows = vec![Size { name: "ask".into(), content: "form".into(), ..Size::default() }];
+        let e = Entry { shows, by_dialog: true, ..entry("src/a.rs", "show", &[]) };
+        let p = problems(&scan("src/a.rs", text), &[e], &BTreeMap::from([("src/a.rs".to_string(), text.to_string())]));
+        assert!(p.len() == 1 && p[0].contains("saves it as \"bee\""), "{p:?}");
+    }
+
+    #[test]
     fn each_dialog_of_a_window_is_the_lists() {
         let code = "fn kind(d: &Dialog) -> Kind {\n    use a::Kind;\n    match d {\n        Dialog::Ask { .. }\n        | Dialog::Tell => Kind::Question,\n        #[cfg(x)]\n        Dialog::Fill(_) => Kind::Form,\n    }\n}\nfn other() { Dialog::Else; Kind::Content }\n";
         let row = |name: &str, content: &str| Size { name: name.into(), content: content.into(), ..Size::default() };
@@ -682,16 +1118,18 @@ mod tests {
             {"name": "Scope", "file": "f", "function": "b", "kind": "modal", "content": "palette", "resizable": "width", "opens": "320", "least": "220", "at": "the top right"},
             {"name": "All", "file": "src/d.rs", "function": "c", "kind": "modal", "shows": [
                 {"name": "view", "content": "form", "width": 380, "compactWidth": 700},
-                {"name": "manager", "content": "content", "width": 920, "least": "560 × 360", "kept": "across starts"}]}]}"#;
+                {"name": "manager", "content": "content", "width": 920, "least": "560 × 360", "kept": "across restarts", "savedAs": "m"},
+                {"name": "asked", "content": "form", "width": 420, "kept": "fixed"}]}]}"#;
         let table = table(&parse_list(list).unwrap(), "280 × 160");
         let rows: Vec<_> = table.lines().skip(2).collect();
         assert_eq!(
             rows,
             [
-                "| Ask | question | no | 380 | – | – | the middle | while open | no |",
-                "| Scope | palette | width | 320 | 220 | until quit | the top right | until quit | yes |",
-                "| `d.rs`: view | form | both | 380, 700 in Compact | 280 × 160 | until quit | the middle | until quit | yes |",
-                "| `d.rs`: manager | content | both | 920 | 560 × 360 | across starts | the middle | until quit | yes |",
+                "| Ask | question | no | 380 | – | the middle | fixed | no |",
+                "| Scope | palette | width | 320 | 220 | the top right | until quit | yes |",
+                "| `d.rs`: view | form | both | 380, 700 in Compact | 280 × 160 | the middle | until quit | yes |",
+                "| `d.rs`: manager | content | both | 920 | 560 × 360 | the middle | across restarts | yes |",
+                "| `d.rs`: asked | form | no | 420 | – | the middle | fixed | yes |",
             ]
         );
         let doc = format!("a\r\n{TABLE_START}\nan old row\n{TABLE_END}\nb\n");

@@ -695,50 +695,31 @@ mod tests {
     /// the first rows, [`NIKON_HEAD_ROWS`]) and the other raws of the corpus read sparsely give the same facts.
     #[test]
     fn corpus_raws_probe_the_same_from_their_sparse_reads() {
-        let root = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        let Ok(dir) = std::fs::read_dir(&root) else {
-            lcc_testkit::skip!(Corpus, "{} absent", root.display());
-            return;
-        };
         // raws the walk finds no image blocks worth leaving out of (Panasonic's and Leica's RW2 and RWL, whose raw data
         // is not a strip; Sony's SRF, whose raw is in its own blocks), read nearly whole as before; and the Nikon D2H,
         // a small file whose 512 kept rows (`NIKON_HEAD_ROWS`) are 31% of its 1648, 35% with its headers and preview
         const READ_MOST: [&str; 4] = [".rw2", ".rwl", ".srf", "nef-nikon-d2h.nef"];
-        let mut checked = 0;
-        // every failing raw, so one run names them all
-        let mut failures = Vec::new();
-        let mut whole = 0;
-        let mut paths: Vec<_> = dir.filter_map(Result::ok).map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            let Ok(Some(s)) = read(&path, u64::MAX) else {
-                // not TIFF-based, or a raw read whole by design (`lcc_raw::sparse::header_probe_decodes_image`)
-                whole += 1;
-                continue;
-            };
-            let file = std::fs::read(&path).unwrap();
+        let mut sparsely = 0;
+        let walked = lcc_testkit::corpus::each_file("raw", |file_name, path| {
+            // not TIFF-based, or a raw read whole by design (`lcc_raw::sparse::header_probe_decodes_image`)
+            let Ok(Some(s)) = read(path, u64::MAX) else { return };
+            let file = std::fs::read(path).unwrap();
             let name = path.to_string_lossy();
+            sparsely += 1;
             let sparse = crate::files::probe_bytes_hashed(&name, &s.bytes, false);
-            let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            checked += 1;
-            if let Err(e) = &sparse {
-                failures.push(format!("{file_name}: the sparse read was refused: {e}"));
-                continue;
-            }
-            let probe = |r: &Result<crate::media::ProbeInfo, String>| format!("{r:?}");
+            assert!(sparse.is_ok(), "the sparse read was refused: {sparse:?}");
             let full = crate::files::probe_bytes_hashed(&name, &file, false);
-            if probe(&sparse) != probe(&full) {
-                failures.push(format!("{file_name}: the sparse read probes differently: {} vs {}", probe(&sparse), probe(&full)));
-            } else if s.read >= file.len() as u64 / 3 && !READ_MOST.iter().any(|suffix| file_name.ends_with(suffix)) {
-                failures.push(format!("{file_name}: {} of {} bytes read", s.read, file.len()));
-            }
+            assert_eq!(format!("{sparse:?}"), format!("{full:?}"), "the sparse read probes differently");
+            assert!(
+                s.read < file.len() as u64 / 3 || READ_MOST.iter().any(|suffix| file_name.ends_with(suffix)),
+                "{} of {} bytes read",
+                s.read,
+                file.len()
+            );
+        });
+        if walked > 0 && sparsely == 0 {
+            lcc_testkit::skip!(Corpus, "none of the {walked} corpus raws reads sparsely");
         }
-        assert!(failures.is_empty(), "{} of {checked} raws failed ({whole} more read whole):\n{}", failures.len(), failures.join("\n"));
-        if checked == 0 {
-            lcc_testkit::skip!(Corpus, "no TIFF-based raw in {}", root.display());
-        }
+        eprintln!("{sparsely} of {walked} corpus raws read sparsely");
     }
 }

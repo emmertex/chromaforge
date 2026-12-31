@@ -920,7 +920,7 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
             let src = editable_path(s, id, C)?;
             let ext = Path::new(&src).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
             let dir = out_dir(&ph.source, p, C)?;
-            let bytes = std::fs::read(&src).map_err(|e| bad(C, format!("can't read {src}: {e}")))?;
+            let bytes = crate::bounded_read::read_media(&src).map_err(|e| bad(C, format!("can't read {src}: {e}")))?;
             let dest = write_new_copy(&dir, &stem, &[&ext], &bytes, C)?;
             let n = add_copy(s, &ph, &dest, pr.stack)?;
             (dest, Some(n))
@@ -1111,9 +1111,10 @@ fn hand_over(s: &mut Session, pr: &EditorPreset, path: &Path, edited: u64, p: &V
         let who = if pr.name.is_empty() { pr.app.clone() } else { pr.name.clone() };
         let task = s.activity.start(
             "editIn",
-            &format!("Editing in {who}…"),
+            "Editing in {who}…",
             crate::activity::Cancel::MustFinish("the editor has the photo; cut off, its saved edits are not reloaded"),
         );
+        task.name("who", &who);
         let saved = s.desktop.run_and_wait(&line).map_err(|e| bad(cmd, format!("couldn't start the editor: {e}")));
         drop(task);
         let saved = saved?;

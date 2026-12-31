@@ -1,5 +1,6 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -590,7 +591,7 @@ fn item_row(
         let r = rr.in_col(ui, Col::Group, |ui| {
             crate::widgets::menu_button(ui, tr("Group"), |ui| {
                 ui.set_min_width(200.0);
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
                     for other in look_groups {
                         if ui.pick_label(*other == g.name, other.as_str()).clicked() {
                             actions.push(("profile.setGroup", json!({"id": id, "group": other})));

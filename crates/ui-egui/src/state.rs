@@ -1479,8 +1479,8 @@ impl SpaceZoom {
     /// The menu's words.
     pub fn label(self) -> &'static str {
         match self {
-            SpaceZoom::FocusPoint => "Camera Focus Point, Else the Eyes",
-            SpaceZoom::Eye => "Main Subject's Eyes, Else the Focus Point",
+            SpaceZoom::FocusPoint => lcc_brand::msgid("Camera Focus Point, Else the Eyes"),
+            SpaceZoom::Eye => lcc_brand::msgid("Main Subject's Eyes, Else the Focus Point"),
         }
     }
 }
@@ -1574,16 +1574,17 @@ pub use crate::toast::{Toast, ToastKind};
 /// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
 /// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
 pub fn plain_toast_text(text: String) -> String {
-    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
-        if let Some(rest) = text.strip_prefix(head)
-            && let Some((_, reason)) = rest.split_once(tail)
-            && !reason.trim().is_empty()
-        {
-            let mut chars = reason.trim().chars();
-            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-        }
-    }
-    text
+    let Some(reason) = refusal_reason(&text) else { return text };
+    let mut chars = reason.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The reason in a refusal that names a command, as the engine wrote it; `None` for any other text.
+pub(crate) fn refusal_reason(text: &str) -> Option<&str> {
+    [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")].into_iter().find_map(|(head, tail)| {
+        let (_, reason) = text.strip_prefix(head)?.split_once(tail)?;
+        Some(reason.trim()).filter(|reason| !reason.is_empty())
+    })
 }
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
@@ -3192,15 +3193,11 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
-    /// Before a generative fill provider is used for the first time: what is uploaded (the crop,
-    /// shown), the provider's data policy and the cost; OK agrees and generates spot `index`.
-    GenfillConsent {
-        provider: String,
-        index: usize,
-        prompt: String,
-        /// Generative Fill (invent what the prompt says) rather than Remove.
-        fill: bool,
-        variations: u32,
+    /// A planned send to a generative fill service: what is uploaded (shown), where, the price and
+    /// the service's data policy. Only its own Send button, pressed by the person, sends
+    /// ([`crate::panels::genfill_send`]); OK and `ui.dialog.confirm` do not.
+    GenfillSend {
+        plan: String,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
     /// `task` and `warning` are shown as given (translated, names in); confirming runs `activity.cancel` for `id`.

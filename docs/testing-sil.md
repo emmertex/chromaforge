@@ -10,7 +10,7 @@ Drives the real app end-to-end through photographer workflows and checks state i
 |---|---|
 | `sil_workflow` | import → cull (rate, flag, reject, label, filter) → develop (Auto, sliders, WB picker, crop, radial mask, preset) → copy/paste & Synchronize → Match Total Exposures & Match Look (1 undo) → virtual copy, history → albums & smart collection → keywords/metadata → export JPEG/TIFF/Original+Settings → XMP read/write → print render → slideshow export (foreground PDF, background JPEG, bad format rejected) → reopen |
 | `sil_video` | synthetic H.264 (`lcc_video::test_util`): import, grade, lens vignetting, Rotate, Upright Level, poster frame, undo/redo, decodable movie export, reopen |
-| `sil_raw_workflow` | corpus raws (skipped if absent): import, Auto, sliders, WB, export JPEG/DNG, XMP, reopen |
+| `sil_raw_corpus_workflow` | corpus raws (skipped if absent): import, Auto, sliders, WB, export JPEG/DNG, XMP, reopen |
 | `sil_adaptive_presets` | built-in adaptive preset on 3 photos (look + 2 scene masks each), re-apply replaces masks, user preset transfer, invalid preset/ids refused, undo/redo, reopen |
 | `sil_monkey` | seeded random actions (~8% hostile: bogus ids, huge/out-of-range numbers, control chars); reopens every 100 steps and at end; caps virtual copies at `MONKEY_MAX_PHOTOS` (64) |
 
@@ -39,12 +39,12 @@ SIL_CORPUS=/path/to/raws cargo xtask sil raw     # raw workflow
 ```
 
 - Env vars: `SIL_SEED`, `SIL_STEPS` (default 200), `SIL_CORPUS`, `SIL_OUT` (default temp dir), `SIL_KEEP=1` (preserve passing dir).
-- Nightly corpus CI ([`ci.md`](ci.md#nightly)) runs `sil_raw_workflow` against pinned raw corpus; skips count against `ci/skip-allowlist.toml`.
+- Nightly corpus CI ([`ci.md`](ci.md#corpus-tests)) runs `sil_raw_corpus_workflow` against pinned raw corpus; skips count against `ci/skip-allowlist.toml`.
 
 ## Render fidelity suite
 
 Numeric regression suite (`crates/pipeline/tests/it/fidelity.rs`, `crates/fidelity`):
-- **Inputs**: 4 procedural `lcc-scenes` + up to 4 CC0 JPEGs from `corpus/images/` at 128 px long edge.
+- **Inputs**: 4 procedural `lcc-scenes` at 128 px long edge.
 - **Tools**: unedited + Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation, Temp, Texture, Clarity, Dehaze, Sharpening, Luminance NR across all process versions.
 - **References**: local gitignored `fidelity-refs/` (`--refs DIR` or `CHROMAFORGE_FIDELITY_REFS`). Never committed.
 - **Metrics**: per-render mean & p95 CIEDE2000 (sRGB → L\*a\*b\* D50) and luma SSIM; aggregated to `fidelity-refs/report.json` and checked against `crates/pipeline/tests/fidelity/tolerances.json` (`"*"` default). Missing refs record an `Input` skip.

@@ -41,6 +41,8 @@ jobs:
           echo "MODELS_DIR=$HOME/.cache/lcc-ci-models" >> "$GITHUB_ENV"
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: "1.100.1"
       - name: Fetch the models (pinned, sha256-checked)
         run: cargo run -p lcc-segment --release --example fetch_reference_models -- "$MODELS_DIR"
       - name: Model reference tests

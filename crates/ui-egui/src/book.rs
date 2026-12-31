@@ -1,4 +1,5 @@
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 #[cfg(not(target_arch = "wasm32"))]
 use lcc_engine::creations::JobOutput;
 #[cfg(not(target_arch = "wasm32"))]
@@ -661,8 +662,9 @@ fn saved_in(dir: &std::path::Path, app: &mut LccApp, id: &str, p: &Value) -> Res
     }
 }
 
-pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+pub fn photo_info(app: &LccApp, id: &str, codes: lcc_layout::tokens::TextCodes) -> lcc_layout::tokens::PhotoInfo {
+    let catalog = &app.session.catalog;
+    id.parse::<u64>().ok().and_then(|n| catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(catalog, p, codes)).unwrap_or_default()
 }
 
 /// `book.export`. Not through [`run`], so that a book too large for this computer keeps its figures.
@@ -1118,6 +1120,7 @@ fn text_problem() -> Option<String> {
 struct CatalogInfo<'a> {
     app: &'a LccApp,
     numbers: Option<std::collections::HashMap<String, usize>>,
+    codes: lcc_layout::tokens::TextCodes,
 }
 
 impl<'a> CatalogInfo<'a> {
@@ -1129,7 +1132,7 @@ impl<'a> CatalogInfo<'a> {
             let doc = lcc_book::layoutdoc::to_layout(book);
             lcc_engine::creations::photo_numbers(&doc).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
         });
-        Self { app, numbers }
+        Self { app, numbers, codes: book.text_codes }
     }
 }
 
@@ -1138,7 +1141,7 @@ impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
         Err("not used on screen".into())
     }
     fn info(&self, photo: &str) -> lcc_layout::tokens::PhotoInfo {
-        let mut info = photo_info(self.app, photo);
+        let mut info = photo_info(self.app, photo, self.codes);
         if let Some(n) = self.numbers.as_ref().and_then(|n| n.get(photo)) {
             info.seq = *n;
         }
@@ -1394,7 +1397,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
             let list = spreads(&book);
             let rows = list.len().div_ceil(per_row);
             ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                egui::ScrollArea::vertical().id_salt("book-multi").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("book-multi").auto_shrink([false, false]).show_following(ui, |ui| {
                     let total = vec2(area.width(), rows as f32 * (ph + gap.y) + gap.y);
                     let (r, _) = ui.allocate_exact_size(total, Sense::hover());
                     let row_w = per_row as f32 * (2.0 * pw + gap.x) - gap.x;
@@ -1424,7 +1427,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         BookView::Zoomed => {
             let cur = app.ui.book.current;
             ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-                egui::ScrollArea::vertical().id_salt("book-zoomed").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("book-zoomed").auto_shrink([false, false]).show_following(ui, |ui| {
                     let pw = (area.width() - 40.0).max(50.0);
                     let ph = pw * aspect;
                     let (r, _) = ui.allocate_exact_size(vec2(area.width(), ph + 40.0), Sense::hover());
@@ -1472,7 +1475,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = match app.ui.book.book.settings.kind {
                     lcc_book::BookKind::Pdf => "Export Book to PDF…",
-                    lcc_book::BookKind::Jpeg => "Export Book to JPEG…",
+                    lcc_book::BookKind::Jpeg => lcc_brand::msgid("Export Book to JPEG…"),
                 };
                 let resp = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), "book:export", resp.rect);
@@ -1519,7 +1522,7 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     });
     let h = (r.height() - 12.0).max(20.0);
     ui.scope_builder(UiBuilder::new().max_rect(r.shrink(4.0)), |ui| {
-        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_following(ui, |ui| {
             ui.horizontal(|ui| {
                 for id in ids.iter().take(5000) {
                     let (cell, resp) = ui.allocate_exact_size(vec2(h, h), Sense::click_and_drag());
@@ -1570,7 +1573,7 @@ fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static cra
     let marks = app.ui.settings.film_badges;
     let body = r.shrink2(egui::vec2(0.0, 2.0));
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport_following(ui, |ui, vp| {
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * pitch, size.cell.y.min(body.height())), Sense::hover());
             let painter = ui.painter().clone();
             let d = Draw::new(&painter, s);
@@ -1988,7 +1991,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp) {
             match c {
                 lcc_book::CoverType::Hardcover => "Hardcover",
                 lcc_book::CoverType::Softcover => "Softcover",
-                lcc_book::CoverType::None => "No Cover",
+                lcc_book::CoverType::None => lcc_brand::msgid("No Cover"),
             }
             .into()
         })
@@ -2029,6 +2032,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     let mut bleed = s.bleed;
     if ui.add(egui::Slider::new(&mut bleed, 0.0..=36.0).suffix(" pt").text(crate::i18n::tr("Bleed"))).changed() {
         op(app, &ctx, "book.settings", json!({"bleed": bleed}));
+    }
+    let mut codes = app.ui.book.book.text_codes;
+    if crate::widgets::text_codes_checkbox(ui, "bookTextCodes", &mut codes) {
+        op(app, &ctx, "book.settings", json!({"textCodes": codes.0}));
     }
 }
 
@@ -2104,9 +2111,9 @@ fn guides_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     for (key, label, v) in [
         ("show", "Show Guides", g.show),
         ("bleed", "Page Bleed", g.bleed),
-        ("textSafe", "Text Safe Area", g.text_safe),
-        ("photoCells", "Photo Cells", g.photo_cells),
-        ("fillerText", "Filler Text", g.filler_text),
+        ("textSafe", lcc_brand::msgid("Text Safe Area"), g.text_safe),
+        ("photoCells", lcc_brand::msgid("Photo Cells"), g.photo_cells),
+        ("fillerText", lcc_brand::msgid("Filler Text"), g.filler_text),
     ] {
         let mut on = v;
         if ui.checkbox(&mut on, crate::i18n::tr(label)).changed() {
@@ -2435,7 +2442,7 @@ fn background_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         ui.label(crate::i18n::tr("Photo"));
         match &bg.photo {
             Some(id) => {
-                ui.label(photo_info(app, id).filename);
+                ui.label(photo_info(app, id, app.ui.book.book.text_codes).filename);
                 if ui.small_button("✕").clicked() {
                     set(app, json!({"photo": null}));
                 }
@@ -2597,7 +2604,8 @@ mod tests {
         assert_eq!(h.app.run("book.export", json!({})).unwrap()["dialog"], "jobRefusal");
         assert_eq!(names.load(std::sync::atomic::Ordering::SeqCst), 0);
         h.app.ui.dialog = None;
-        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+        // the 600 dpi export below is estimated at more than the 8 GiB a 16 GB computer grants a render
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 16})).unwrap();
         // the warning of an export started from the save window is said
         let largest = h.app.ui.book.book.clone();
         run(&mut h, "book.select", json!({"page": 1, "cell": 0}));

@@ -381,10 +381,10 @@ impl Drop for Building {
 /// The build's row in the activity stack (`what` as in [`PreviewBuild::what`]).
 fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = match state.what {
-        "" if state.background => ("previews", "Building previews in the background"),
-        "" => ("previews", "Building previews"),
-        "smart previews" => ("smartPreviews", "Building smart previews"),
-        _ => ("smartPreviews", "Discarding smart previews"),
+        "" if state.background => ("previews", lcc_brand::msgid("Building previews in the background")),
+        "" => ("previews", lcc_brand::msgid("Building previews")),
+        "smart previews" => ("smartPreviews", lcc_brand::msgid("Building smart previews")),
+        _ => ("smartPreviews", lcc_brand::msgid("Discarding smart previews")),
     };
     let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
     task.progress(0, state.total as u64);

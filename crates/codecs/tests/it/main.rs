@@ -17,4 +17,5 @@ mod psd_resources;
 mod psd_transparency;
 mod rgbi;
 mod roundtrip;
+mod system_profiles;
 mod tiff_zip;

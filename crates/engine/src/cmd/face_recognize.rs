@@ -2122,7 +2122,11 @@ mod imp {
                 }
             }
             let total = queue.len() as u64;
-            let label = if mode == FaceScanMode::TrainPrototypes { "Train Face Prototypes" } else { "Face Maintenance Scan" };
+            let label = if mode == FaceScanMode::TrainPrototypes {
+                lcc_brand::msgid("Train Face Prototypes")
+            } else {
+                lcc_brand::msgid("Face Maintenance Scan")
+            };
             let task = s.activity.start_batch("faces", label, crate::activity::Cancel::Yes);
             task.progress(0, total);
             task.set_controls(Some(crate::activity::Controls {

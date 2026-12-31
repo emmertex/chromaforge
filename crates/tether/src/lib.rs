@@ -51,7 +51,7 @@ pub(crate) fn write_atomic(path: &Path, body: &[u8], write: &mut dyn FnMut(&mut 
     let r = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         write(&mut f, body)?;
-        f.sync_all()?;
+        lcc_sysmem::sync_file(&f, false)?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();

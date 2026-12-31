@@ -9,11 +9,7 @@
 //! Missing files are reported as skipped.
 
 use lcc_raw::{RawData, decode, embedded_preview, probe_info};
-use std::path::{Path, PathBuf};
-
-fn corpus() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
+use lcc_testkit::corpus;
 
 /// Green of the decoded mosaic against the camera's embedded JPEG on a `gw × gh` grid of the active area.
 fn green_vs_camera_jpeg(raw: &lcc_raw::RawImage, jpeg: &[u8], gw: usize, gh: usize) -> f64 {
@@ -81,13 +77,7 @@ fn sony_and_leica_bodies_decode_like_the_camera_jpeg() {
         ("dng-leica-x2.dng", (4944, 3272), true),
         ("rwl-leica-c-lux.rwl", (5488, 3664), true),
     ];
-    let mut seen = 0;
-    for &(name, sensor, jpeg_check) in cases {
-        let path = corpus().join("raw").join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        };
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, sensor, jpeg_check)| {
         let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         raw.validate().unwrap();
         assert_eq!((raw.width, raw.height, raw.cpp), (sensor.0, sensor.1, 1), "{name}: sensor size");
@@ -95,14 +85,12 @@ fn sony_and_leica_bodies_decode_like_the_camera_jpeg() {
         assert!(matches!(raw.data, RawData::U16(_)), "{name}: integer sensor data expected");
         assert!(raw.white_at(0) > raw.black.mean(), "{name}: invalid black/white levels");
         if !jpeg_check {
-            seen += 1;
-            continue;
+            return;
         }
         let jpeg = embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no camera JPEG"));
         let r = green_vs_camera_jpeg(&raw, &jpeg, 24, 16);
         eprintln!("{name:40} {}x{}: green follows the camera JPEG, r = {r:.3}", raw.width, raw.height);
         assert!(r > 0.6, "{name}: decoded mosaic does not follow the camera JPEG (r = {r:.3})");
-        seen += 1;
-    }
+    });
     eprintln!("Sony / Leica bodies checked on {seen} files");
 }

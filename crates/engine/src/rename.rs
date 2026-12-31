@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use lcc_catalog::dates::MONTHS;
 use lcc_catalog::{Op, Photo, PhotoId, Source};
+use lcc_layout::tokens::Code;
 use serde::Serialize;
 
 use crate::sidecar::SidecarNaming;
@@ -484,14 +485,14 @@ pub fn token_example(tag: &str) -> String {
 pub fn folder_template_error(template: &str) -> Option<String> {
     let t = template.trim();
     if t.is_empty() {
-        return Some("the folder template is empty".into());
+        return Some(lcc_brand::msgid("the folder template is empty").into());
     }
     let b = t.as_bytes();
     if t.starts_with(['/', '\\', '~']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
-        return Some("the folder template must be relative to the destination (no leading /, \\, ~ or drive)".into());
+        return Some(lcc_brand::msgid("the folder template must be relative to the destination (no leading /, \\, ~ or drive)").into());
     }
     if t.split(['/', '\\']).any(|s| matches!(s.trim(), "." | "..")) {
-        return Some("the folder template may not contain . or .. folders".into());
+        return Some(lcc_brand::msgid("the folder template may not contain . or .. folders").into());
     }
     None
 }
@@ -592,7 +593,7 @@ pub fn expand_tokens(template: &str, p: &Photo, seq: usize, seq_width: usize) ->
 
 /// [`expand_tokens`] with more tokens: `extra(name, arg, tag)` (the name lower-cased, the text
 /// after `:`, the whole tag without braces) answers a token first; `None` leaves it to the rename
-/// tokens (and an unknown one stays as typed). Slideshow text overlays add their tokens this way.
+/// tokens (and an unknown one stays as typed). Export adds `{custom}` this way.
 pub fn expand_tokens_with(
     template: &str,
     p: &Photo,
@@ -615,47 +616,52 @@ pub fn expand_tokens_with(
         let lower = name.trim().to_ascii_lowercase();
         let v = match extra(&lower, arg, tok) {
             Some(v) => v,
-            None => match lower.as_str() {
-                "name" | "filename" => stem.to_string(),
-                "num" => {
+            // the codes and what they mean are `lcc_layout::tokens`'; here they are written so a file system takes them
+            None => match Code::of(&lower) {
+                Some(Code::Name | Code::Filename) => stem.to_string(),
+                Some(Code::Number) => {
                     let digits = stem.chars().rev().take_while(char::is_ascii_digit).count();
                     stem[stem.len() - digits..].to_string()
                 }
-                "seq" | "n" => {
+                Some(Code::Seq | Code::ShortSeq) => {
                     let w: usize = arg.and_then(|a| a.parse().ok()).unwrap_or(seq_width).min(9);
                     format!("{seq:0w$}")
                 }
                 // a year or a month alone (`1983`) names the start of its period
-                "date" => format_date(&lcc_catalog::dates::capture_start(p.date()), arg.unwrap_or("%Y%m%d")),
-                "folder" => folder_name(p),
-                "camera" => p.meta.camera.clone(),
-                "lens" => p.meta.lens.clone(),
-                "iso" => p.meta.iso.map(|v| v.to_string()).unwrap_or_default(),
-                "rating" => p.rating.to_string(),
-                "title" => p.meta.title.clone(),
-                "creator" => p.meta.creator.clone(),
-                "caption" => p.meta.caption.clone(),
-                "headline" => p.meta.headline.clone(),
-                "category" => p.meta.category.clone(),
-                "keywords" => p.meta.keywords.join(" "),
-                "copyright" => p.meta.copyright.clone(),
-                "job_title" => p.meta.contact.job_title.clone(),
-                "location" => p.meta.location.clone(),
-                "city" => p.meta.city.clone(),
-                "state" => p.meta.state.clone(),
-                "country" => p.meta.country.clone(),
-                "serial" => p.meta.camera_serial.clone(),
-                "alt_text" => p.meta.alt_text.clone(),
-                "extended_description" => p.meta.extended_description.clone(),
-                "description_writer" => p.meta.description_writer.clone(),
-                "shutter" => p.meta.shutter.trim().to_string(),
+                Some(Code::Date) => format_date(&lcc_catalog::dates::capture_start(p.date()), arg.unwrap_or("%Y%m%d")),
+                Some(Code::Folder) => folder_name(p),
+                Some(Code::Camera) => p.meta.camera.clone(),
+                Some(Code::Lens) => p.meta.lens.clone(),
+                Some(Code::Iso) => p.meta.iso.map(|v| v.to_string()).unwrap_or_default(),
+                Some(Code::Rating) => p.rating.to_string(),
+                Some(Code::Title) => p.meta.title.clone(),
+                Some(Code::Creator) => p.meta.creator.clone(),
+                Some(Code::Caption) => p.meta.caption.clone(),
+                Some(Code::Headline) => p.meta.headline.clone(),
+                Some(Code::Category) => p.meta.category.clone(),
+                Some(Code::Keywords) => p.meta.keywords.join(" "),
+                Some(Code::Copyright) => p.meta.copyright.clone(),
+                Some(Code::JobTitle) => p.meta.contact.job_title.clone(),
+                Some(Code::Location) => p.meta.location.clone(),
+                Some(Code::City) => p.meta.city.clone(),
+                Some(Code::State) => p.meta.state.clone(),
+                Some(Code::Country) => p.meta.country.clone(),
+                Some(Code::Serial) => p.meta.camera_serial.clone(),
+                Some(Code::AltText) => p.meta.alt_text.clone(),
+                Some(Code::ExtendedDescription) => p.meta.extended_description.clone(),
+                Some(Code::DescriptionWriter) => p.meta.description_writer.clone(),
+                Some(Code::Shutter) => p.meta.shutter.trim().to_string(),
                 // the number only: "f/2.8" would lose its slash in a file name
-                "aperture" => p.meta.aperture.filter(|a| a.is_finite() && *a > 0.0).map(|a| format!("{a:.1}").replace(".0", "")).unwrap_or_default(),
-                "focal" => p.meta.focal_mm.filter(|f| f.is_finite() && *f > 0.0).map(|f| format!("{f:.0}mm")).unwrap_or_default(),
-                "ext" => ext.to_string(),
+                Some(Code::Aperture) => {
+                    p.meta.aperture.filter(|a| a.is_finite() && *a > 0.0).map(|a| format!("{a:.1}").replace(".0", "")).unwrap_or_default()
+                }
+                Some(Code::Focal) => p.meta.focal_mm.filter(|f| f.is_finite() && *f > 0.0).map(|f| format!("{f:.0}mm")).unwrap_or_default(),
+                Some(Code::Ext) => ext.to_string(),
                 // (a text not filled in by `fill_texts`: nothing)
-                "text" if arg.is_some() => String::new(),
-                _ => format!("{{{tok}}}"),
+                Some(Code::Text) if arg.is_some() => String::new(),
+                // no code, or one that file names don't have (`{custom}` is export's, answered by `extra`)
+                Some(Code::Exposure | Code::Dimensions | Code::Page | Code::Pages | Code::Sequence | Code::Total | Code::Custom | Code::Text)
+                | None => format!("{{{tok}}}"),
             },
         };
         push_capped(&mut out, &v);
@@ -715,6 +721,15 @@ pub(crate) trait MoveFs {
     /// Another photo file beside the stem-named sidecar `sidecar` that shares its stem (e.g.
     /// `IMG_1.JPG` for `IMG_1.xmp`), which still uses that sidecar.
     fn stem_sibling(&self, sidecar: &Path) -> Option<String>;
+    /// Whether the stem sidecar beside the photo file `photo` is a raw's there and not its own
+    /// ([`crate::sidecar_owner::raw_owns_instead`]). A folder that can't be listed: no.
+    fn stem_is_a_raws(&self, photo: &Path) -> bool {
+        let (Some(dir), Some(name)) = (photo.parent(), photo.file_name()) else { return false };
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let Some(names) = self.list_dir(dir, MAX_STEM_LISTING) else { return false };
+        let names: Vec<String> = names.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+        crate::sidecar_owner::raw_owns_instead(&name.to_string_lossy(), &names)
+    }
     /// The folder lists an entry spelled exactly like `p` (letter case included). On a
     /// case-insensitive volume `a.XMP` "exists" when only `a.xmp` is there; this tells the two
     /// apart. When the folder can't be listed: `true`, so nothing is skipped.
@@ -1235,6 +1250,9 @@ impl std::fmt::Display for MoveError {
     }
 }
 
+/// The most names of a folder looked through for the raw a stem sidecar may belong to.
+const MAX_STEM_LISTING: usize = 1_000_000;
+
 /// Move `from` to `to` (never over an existing file) together with its sidecars. On error the
 /// moves are undone; whatever can't be undone is named in the error (see [`MoveError`]).
 pub fn move_file(from: &str, to: &str) -> std::result::Result<(), MoveError> {
@@ -1261,12 +1279,17 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     // what was done, and whether it only dropped a source its destination already held
     let mut done: Vec<(SidecarMove, bool)> = Vec::new();
-    let mut remaining = sidecars(from).into_iter().filter(present).map(|(sc, naming, upper)| {
+    let mut remaining = sidecars(from).into_iter().filter(present).filter_map(|(sc, naming, upper)| {
         let dst = sidecar_name(to, naming, upper);
         // A stem sidecar another photo still uses is copied, not taken away (issue #92); so is one the history says
         // the step being reversed dropped a source beside ([`MoveFs::keeps`]).
-        let copied = (naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some()) || fs.keeps(&sc);
-        SidecarMove { from: sc, to: dst, copied, companions: Vec::new() }
+        let shared = naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some();
+        // ... except a raw's, which is not this file's to carry: the copy would be read as its own under the new name
+        if shared && fs.stem_is_a_raws(Path::new(from)) {
+            return None;
+        }
+        let copied = shared || fs.keeps(&sc);
+        Some(SidecarMove { from: sc, to: dst, copied, companions: Vec::new() })
     });
     while let Some(m) = remaining.next() {
         if !m.needed(fs) {
@@ -1523,7 +1546,7 @@ pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep
     let listed = ListedSources::new(fs, moves).keeping(keep);
     let fs: &dyn MoveFs = &listed;
     let mut done: Vec<&(String, String)> = Vec::new();
-    for m in moves {
+    for m in beside_raws_first(moves) {
         let Err(e) = move_file_with(fs, &m.0, &m.1) else {
             done.push(m);
             continue;
@@ -1548,6 +1571,22 @@ pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep
         return Err(BatchMoveError { message, stuck, pending_sidecars });
     }
     Ok(listed.retired.take())
+}
+
+/// `moves` in the order they run: a file that is no raw goes ahead of the raw of its stem leaving the same folder, so
+/// that raw's `<stem>.xmp` is still seen to be the raw's ([`MoveFs::stem_is_a_raws`]) and leaves with it. Moves that
+/// take a name another frees keep their order.
+fn beside_raws_first(moves: &[(String, String)]) -> Vec<&(String, String)> {
+    let stem = |path: &str| folded_path(&Path::new(path).with_extension("").to_string_lossy());
+    let sources: HashSet<String> = moves.iter().map(|m| folded_path(&m.0)).collect();
+    let chained = moves.iter().any(|(from, to)| folded_path(to) != folded_path(from) && sources.contains(&folded_path(to)));
+    let raws: HashSet<String> = moves.iter().filter(|m| crate::import::is_raw_pair_name(&m.0)).map(|m| stem(&m.0)).collect();
+    let mut order: Vec<&(String, String)> = moves.iter().collect();
+    if !chained {
+        // (stable: everything else runs as it was asked)
+        order.sort_by_key(|m| crate::import::is_raw_pair_name(&m.0) || !raws.contains(&stem(&m.0)));
+    }
+    order
 }
 
 /// Final `SetFile` and `SetCompanion` per photo (nested batches included), filtered by destination
@@ -2290,47 +2329,63 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// Page text (`lcc-layout`), file names (here) and web gallery captions fill the same token names, each in its
-    /// own way. The differences are listed in `lcc_layout::tokens`; this holds each one.
+    /// Text people read (pages, books, web captions, slideshows: `lcc_layout::tokens`) and file names (here) share
+    /// one list of codes. Where they still differ is in that module's table; this holds each difference.
     #[test]
     fn the_token_expanders_differ_only_where_written() {
+        use lcc_layout::tokens::{Place, TextCodes, expand_in};
         let mut p = sample_photo();
         p.meta.focal_mm = Some(24.0);
-        let info = lcc_layout::tokens::PhotoInfo {
-            filename: p.file_name.clone(),
-            date: "2026-01-14".into(),
-            camera: p.meta.camera.clone(),
-            iso: p.meta.iso,
-            aperture: p.meta.aperture.map(f64::from),
-            focal: p.meta.focal_mm.map(f64::from),
-            rating: Some(p.rating),
-            title: p.meta.title.clone(),
-            keywords: p.meta.keywords.clone(),
-            seq: 7,
-            ..Default::default()
-        };
-        let captions: std::collections::BTreeMap<String, String> = [("title".to_string(), p.meta.title.clone())].into();
-        // (template, page text, file name, web gallery caption)
-        for (template, page, name, web) in [
-            ("{title}", "Harbour", "Harbour", "Harbour"),
-            ("{Title}", "Harbour", "Harbour", "Harbour"),
-            ("{camera}", "Canon EOS R5", "Canon EOS R5", ""),
-            ("{name}", "IMG_0042", "IMG_0042", ""),
-            ("{filename}", "IMG_0042.CR3", "IMG_0042", ""),
-            ("{date}", "2026-01-14", "20260114", ""),
-            ("{date:%d.%m.%Y}", "14.01.2026", "14.01.2026", ""),
-            ("{iso}", "ISO 400", "400", ""),
-            ("{aperture}", "f/8", "8", ""),
-            ("{focal}", "24 mm", "24mm", ""),
-            ("{rating}", "★★★★", "4", ""),
-            ("{keywords}", "harbour, dawn", "harbour dawn", ""),
-            ("{seq}", "007", "7", ""),
-            ("{seq:5}", "00007", "00007", ""),
-            ("{nope}", "{nope}", "{nope}", ""),
+        let mut info = crate::creations::photo_info_at(&lcc_catalog::Catalog::new(), &p, TextCodes::CURRENT, 7);
+        (info.page, info.pages, info.total) = (2, 3, 9);
+        // (template, text people read, file name)
+        for (template, read, name) in [
+            // the same in both
+            ("{title}", "Harbour", "Harbour"),
+            ("{Title}", "Harbour", "Harbour"),
+            ("{ title }", "Harbour", "Harbour"),
+            ("{camera}", "Canon EOS R5", "Canon EOS R5"),
+            ("{name}", "IMG_0042", "IMG_0042"),
+            ("{ext}", "CR3", "CR3"),
+            ("{folder}", "DCIM", "DCIM"),
+            ("{headline}", "First light on the pier", "First light on the pier"),
+            ("{location}", "South Pier", "South Pier"),
+            ("{city}", "Fleetwood", "Fleetwood"),
+            ("{date:%d.%m.%Y}", "14.01.2026", "14.01.2026"),
+            ("{date:%d %B %b %Y}", "14 January Jan 2026", "14 January Jan 2026"),
+            ("{seq:5}", "00007", "00007"),
+            ("{nope}", "{nope}", "{nope}"),
+            // written for reading, or so that a file system takes it
+            ("{filename}", "IMG_0042.CR3", "IMG_0042"),
+            ("{date}", "2026-01-14", "20260114"),
+            ("{iso}", "ISO 400", "400"),
+            ("{shutter}", "1/250 s", "1/250"),
+            ("{aperture}", "f/8", "8"),
+            ("{focal}", "24 mm", "24mm"),
+            ("{rating}", "★★★★", "4"),
+            ("{keywords}", "harbour, dawn", "harbour dawn"),
+            ("{seq}", "007", "7"),
+            ("{{title}}", "{title}", "{{title}}"),
+            // one side's alone
+            ("{exposure}", "1/250 s at f/8", "{exposure}"),
+            ("{dimensions}", "6000 × 4000", "{dimensions}"),
+            ("{num}", "{num}", "0042"),
+            ("{n}", "{n}", "7"),
+            ("{custom}", "{custom}", "{custom}"),
+            ("{text:Trip}", "{text:Trip}", ""),
         ] {
-            assert_eq!(lcc_layout::tokens::expand(template, &info), page, "page text {template}");
+            for place in [Place::Page(TextCodes::CURRENT), Place::Web, Place::Slide] {
+                assert_eq!(expand_in(place, template, &info), read, "{place:?} {template}");
+            }
             assert_eq!(expand_tokens_with(template, &p, 7, 1, &|_, _, _| None), name, "name {template}");
-            assert_eq!(lcc_webgallery::tokens::expand(template, &captions), web, "caption {template}");
+        }
+        // one place's alone
+        for (template, page, web, slide) in
+            [("{page}/{pages}", "2/3", "{page}/{pages}", "{page}/{pages}"), ("{sequence}/{total}", "{sequence}/{total}", "{sequence}/{total}", "7/9")]
+        {
+            for (place, want) in [(Place::Page(TextCodes::CURRENT), page), (Place::Web, web), (Place::Slide, slide)] {
+                assert_eq!(expand_in(place, template, &info), want, "{place:?} {template}");
+            }
         }
     }
 

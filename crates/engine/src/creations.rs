@@ -13,9 +13,9 @@
 
 use std::collections::HashMap;
 
-use lcc_catalog::{Album, AlbumId, Creation, Op, Photo, PhotoId};
+use lcc_catalog::{Album, AlbumId, Catalog, Creation, Op, Photo, PhotoId};
 use lcc_layout::render::{PhotoSource, RenderOptions, Rendered, render_page};
-use lcc_layout::tokens::PhotoInfo;
+use lcc_layout::tokens::{PhotoInfo, TextCodes};
 use lcc_layout::{CellKind, CreationKind, Document, Page, Size, Template, builtin_templates};
 use lcc_pipeline::{OutputDepth, OutputSpace};
 use lcc_raster::Rgba8;
@@ -40,10 +40,14 @@ fn one_line(name: &str) -> String {
     name.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
 }
 
-/// `PhotoInfo` (token text) from a catalog photo: the one place a print, a contact sheet and the print preview learn
+/// `PhotoInfo` (token text) from a catalog photo: the one place a print, a book, a web gallery and a slideshow learn
 /// what a token says. `{Seq}` is the photo's number in the job, which only the job knows ([`photo_info_at`]).
-pub fn photo_info(p: &Photo) -> PhotoInfo {
+/// `codes` are the rules of the setting being filled: they say which keywords `{Keywords}` lists.
+pub fn photo_info(catalog: &Catalog, p: &Photo, codes: TextCodes) -> PhotoInfo {
     let m = &p.meta;
+    // a photo inside a private saved location (Map module) says nothing of where it was taken, as in an export
+    let private = m.gps.is_some_and(|g| catalog.is_private_location(g));
+    let place = |s: &str| if private { String::new() } else { one_line(s) };
     PhotoInfo {
         // a file or folder name is one line of caption text, whatever characters it holds (controls and the
         // Unicode line and paragraph separators)
@@ -58,20 +62,32 @@ pub fn photo_info(p: &Photo) -> PhotoInfo {
         copyright: m.copyright.clone(),
         camera: m.camera.clone(),
         lens: m.lens.clone(),
+        serial: m.camera_serial.clone(),
+        job_title: m.contact.job_title.clone(),
+        category: m.category.clone(),
+        location: place(&m.location),
+        city: place(&m.city),
+        state: place(&m.state),
+        country: place(&m.country),
+        alt_text: m.alt_text.clone(),
+        extended_description: m.extended_description.clone(),
+        description_writer: m.description_writer.clone(),
         iso: m.iso,
         shutter: m.shutter_seconds(),
         aperture: m.aperture.map(f64::from),
         focal: m.focal_mm.map(f64::from),
         rating: Some(p.rating).filter(|r| *r > 0),
-        keywords: m.keywords.clone(),
+        // what an exported file lists, so a keyword marked "don't include on export" stays off the page; text saved
+        // before kept the photo's own list
+        keywords: if codes.is_current() { catalog.export_keywords(&m.keywords).flat } else { m.keywords.clone() },
         dimensions: Some((p.width, p.height)).filter(|(w, h)| *w > 0 && *h > 0),
         ..PhotoInfo::default()
     }
 }
 
 /// [`photo_info`] for the photo that is number `seq` (from 1) of a job.
-pub fn photo_info_at(p: &Photo, seq: usize) -> PhotoInfo {
-    PhotoInfo { seq, ..photo_info(p) }
+pub fn photo_info_at(catalog: &Catalog, p: &Photo, codes: TextCodes, seq: usize) -> PhotoInfo {
+    PhotoInfo { seq, ..photo_info(catalog, p, codes) }
 }
 
 /// Each photo of `doc` and its number in the job (`{Seq}`): 1 for the first photo to appear, and so on; one that appears
@@ -849,7 +865,7 @@ fn prepare(
     for (key, size) in sizes {
         let id = PhotoId(key.parse::<u64>().map_err(|_| PrepareError::Failed(format!("{key:?} is not a photo id")))?);
         let photo = s.catalog.photo(id).ok_or_else(|| PrepareError::Failed(format!("no photo {key}")))?;
-        infos.insert(key.clone(), photo_info_at(photo, numbers.get(key.as_str()).copied().unwrap_or(0)));
+        infos.insert(key.clone(), photo_info_at(&s.catalog, photo, doc.text_codes, numbers.get(key.as_str()).copied().unwrap_or(0)));
         let job =
             s.export_job(id, size.side, size.side, OutputSpace::Srgb, depth).map_err(|why| PrepareError::Failed(format!("photo {key}: {why}")))?;
         jobs.push((key, job));
@@ -982,7 +998,8 @@ fn render_counted(
         .iter()
         .zip(counts)
         .map(|(p, &(page, pages))| {
-            render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, ..*opt }).map_err(|e| failed(e.to_string()))
+            render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, text_codes: doc.text_codes, ..*opt })
+                .map_err(|e| failed(e.to_string()))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     // (the claim goes with the page bitmaps, which the caller still holds)
@@ -1063,7 +1080,17 @@ fn all_templates() -> Vec<Template> {
 fn document_from(s: &Session, c: &str, p: &Value, kind: Option<CreationKind>) -> Result<Document> {
     let doc = if let Some(d) = p.get("document") {
         let text = serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?;
-        Document::from_json(&text).map_err(|e| bad(c, e.to_string()))?
+        let mut doc = Document::from_json(&text).map_err(|e| bad(c, e.to_string()))?;
+        // a book's layout carries the book, whose rules its codes follow; a print's settings say theirs, also when
+        // the script gives its own pages beside them
+        let of_print = || {
+            let settings = doc.settings.as_ref().filter(|_| doc.kind == CreationKind::Print)?;
+            serde_json::from_value::<TextCodes>(settings.get("textCodes")?.clone()).ok()
+        };
+        if let Some(codes) = lcc_book::layoutdoc::carried_text_codes(&doc).or_else(of_print) {
+            doc.text_codes = codes;
+        }
+        doc
     } else {
         let name = p.get("template").and_then(Value::as_str).ok_or_else(|| bad(c, "give a `template` name or a `document`"))?;
         let repeat = flag_param(c, p, "repeatOne")?;
@@ -1316,7 +1343,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = creation_kind(c, p)?;
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?;
     if settings_kind(kind) && p.get("document").is_none() && p.get("template").is_none() {
-        let settings = p.get("settings").cloned().unwrap_or_else(|| json!({}));
+        let settings = with_text_codes(p.get("settings").cloned().unwrap_or_else(|| json!({})), None);
         let (photos, missing) = in_library(s, s.targets(p)?);
         let id = save_settings(s, kind, name, settings, photos)?;
         return Ok(with_missing(json!({"id": id.0, "kind": kind_name(kind), "pages": 0}), missing));
@@ -1325,7 +1352,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         // a saved print from the module's settings, as `creation.save` of a slideshow is from its own
         Some(settings) if kind == CreationKind::Print && p.get("document").is_none() && p.get("template").is_none() => {
             let (ids, missing) = in_library(s, s.targets(p)?);
-            (print_document(c, settings, &ids)?, missing)
+            (print_document(c, &with_text_codes(settings.clone(), None), &ids)?, missing)
         }
         _ => {
             refuse_both_copies(c, p, kind)?;
@@ -1343,6 +1370,27 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let album = Album { photos, creation: Some(Creation { kind: kind_name(kind).into(), document }), ..Album::new(id, name) };
     s.commit(&format!("Save {}", kind.label()), Op::AddAlbum { album })?;
     Ok(with_missing(json!({"id": id.0, "kind": kind_name(kind), "pages": pages}), missing))
+}
+
+/// The settings stored with creation `id` (`null` for none).
+fn held_settings(s: &Session, id: AlbumId) -> Value {
+    creations_of(s, None).into_iter().find(|c| c.id == id).map(|c| c.settings).unwrap_or_default()
+}
+
+/// Settings a caller gave without the number of their text-code rules: a new creation's take the current rules; what
+/// replaces a saved one's (`held`) keeps the rules that one had, the earlier ones if it recorded none.
+fn with_text_codes(mut settings: Value, held: Option<&Value>) -> Value {
+    const KEY: &str = "textCodes";
+    if let Value::Object(o) = &mut settings
+        && !o.contains_key(KEY)
+    {
+        let codes = match held {
+            Some(h) => h.get(KEY).cloned().unwrap_or_else(|| json!(TextCodes::EARLIER)),
+            None => json!(TextCodes::CURRENT),
+        };
+        o.insert(KEY.into(), codes);
+    }
+    settings
 }
 
 /// The pages the Print module's `settings` make of `ids`, with those settings.
@@ -1436,6 +1484,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if p.get("document").is_none() && settings_kind(kind) {
         let settings = p.get("settings").cloned().ok_or_else(|| bad(c, "missing document or settings"))?;
+        let settings = with_text_codes(settings, Some(&held_settings(s, id)));
         let (photos, missing) = ids_param(s, c, p)?;
         update_settings(s, id, kind, settings, photos)?;
         return Ok(with_missing(json!({"id": id.0, "pages": 0}), missing));
@@ -1469,13 +1518,17 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let d = p.get("document").ok_or_else(|| bad(c, "missing document"))?;
-    let doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
+    let mut doc = Document::from_json(&serde_json::to_string(d).map_err(|e| bad(c, e.to_string()))?).map_err(|e| bad(c, e.to_string()))?;
     if doc.kind != kind {
         return Err(bad(c, "the document's kind differs from the creation's"));
     }
     // a settings creation given as a whole document must bring its settings: none would erase the stored ones
     if settings_kind(kind) && doc.settings.is_none() {
         return Err(bad(c, "the document has no settings; give `settings`, or a document that has them"));
+    }
+    if settings_kind(kind) {
+        let held = held_settings(s, id);
+        doc.settings = doc.settings.take().map(|v| with_text_codes(v, Some(&held)));
     }
     if doc.pages.is_empty() && settings_kind(kind) {
         // the photos stay unless `ids` are given
@@ -1497,7 +1550,8 @@ fn update_print(s: &mut Session, c: &str, id: AlbumId, settings: &Value, p: &Val
     let (given, missing) = ids_param(s, c, p)?;
     let held = s.catalog.album_photo_order(id);
     let asked = given.is_some();
-    let mut doc = print_document(c, settings, &given.unwrap_or_else(|| held.clone()))?;
+    let settings = with_text_codes(settings.clone(), Some(&held_settings(s, id)));
+    let mut doc = print_document(c, &settings, &given.unwrap_or_else(|| held.clone()))?;
     let photos = placed_photos(s, c, &doc)?;
     let pages = doc.pages.len();
     keep_one_copy(&mut doc);
@@ -1940,6 +1994,10 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info_from(p: &Photo) -> PhotoInfo {
+        photo_info(&Catalog::default(), p, TextCodes::CURRENT)
+    }
     use crate::job_memory::{MachineMemory, MemoryLedger};
 
     /// `{Folder}`, `{Headline}` and `{Date}` say what the catalog knows, and a capture time that is only the file-date
@@ -1950,14 +2008,84 @@ mod tests {
         let mut p = photo(lcc_catalog::Source::File { path: "/Photos/Trip 2026/IMG_1.jpg".into() });
         p.meta.headline = "A morning".into();
         p.captured = Some("2024-05-01T10:00:00".into());
-        let info = photo_info(&p);
+        let info = info_from(&p);
         assert_eq!((info.folder.as_str(), info.headline.as_str(), info.date.as_str()), ("Trip 2026", "A morning", "2024-05-01T10:00:00"));
         // the file-date guess is no capture time
         p.captured_fallback = p.captured.clone();
-        assert_eq!(photo_info(&p).date, "");
+        assert_eq!(info_from(&p).date, "");
         // a file with no folder, and a demo photo, have no folder name
-        assert_eq!(photo_info(&photo(lcc_catalog::Source::File { path: "IMG_1.jpg".into() })).folder, "");
-        assert_eq!(photo_info(&photo(lcc_catalog::Source::Demo { scene: 0 })).folder, "");
+        assert_eq!(info_from(&photo(lcc_catalog::Source::File { path: "IMG_1.jpg".into() })).folder, "");
+        assert_eq!(info_from(&photo(lcc_catalog::Source::Demo { scene: 0 })).folder, "");
+    }
+
+    /// A script's settings for a new creation take the current text codes; replacing a saved creation's keeps its own.
+    #[test]
+    fn settings_given_without_a_text_code_number_take_the_right_one() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible().iter().take(2).map(|i| i.0).collect();
+        for (kind, settings) in [("slideshow", json!({})), ("web", json!({})), ("print", json!({}))] {
+            let id =
+                s.execute("creation.save", &json!({"kind": kind, "name": kind, "settings": settings, "ids": ids})).unwrap()["id"].as_u64().unwrap();
+            let codes = |s: &Session| held_settings(s, AlbumId(id))["textCodes"].clone();
+            assert_eq!(codes(&s), 2, "{kind}: new");
+            // the settings as a script has them that knows nothing of the number (a print's are given whole)
+            let without = |s: &Session| {
+                let mut held = held_settings(s, AlbumId(id));
+                held.as_object_mut().unwrap().remove("textCodes");
+                held
+            };
+            let settings = without(&s);
+            s.execute("creation.update", &json!({"id": id, "settings": settings, "ids": ids})).unwrap();
+            assert_eq!(codes(&s), 2, "{kind}: replaced");
+            // one saved before the number was recorded
+            let mut earlier = without(&s);
+            earlier["textCodes"] = json!(1);
+            s.execute("creation.update", &json!({"id": id, "settings": earlier, "ids": ids})).unwrap();
+            let settings = without(&s);
+            s.execute("creation.update", &json!({"id": id, "settings": settings, "ids": ids})).unwrap();
+            assert_eq!(codes(&s), 1, "{kind}: an earlier one stays earlier");
+            // the same through a document that carries settings
+            if kind != "print" {
+                let mut earlier = without(&s);
+                earlier["textCodes"] = json!(2);
+                s.execute("creation.update", &json!({"id": id, "settings": earlier, "ids": ids})).unwrap();
+                let mut doc = Document::new(creation_kind("t", &json!({"kind": kind})).unwrap(), Page::new(Size { w: 960.0, h: 540.0 }));
+                doc.settings = Some(json!({}));
+                let doc: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+                s.execute("creation.update", &json!({"id": id, "document": doc, "ids": ids})).unwrap();
+                assert_eq!(codes(&s), 2, "{kind}: replaced by a document");
+            }
+        }
+    }
+
+    /// A photo inside a private place says nothing of where it was taken, and `{Keywords}` lists what an export would;
+    /// text saved before keeps the photo's own keywords.
+    #[test]
+    fn photo_info_keeps_private_places_and_unexported_keywords_off_the_page() {
+        let mut s = Session::with_demo();
+        let id = s.visible().first().copied().unwrap();
+        s.execute(
+            "photo.setMeta",
+            &json!({"ids": [id.0], "gps": [48.8566, 2.3522], "location": "Attic", "city": "Paris", "state": "IdF", "country": "France"}),
+        )
+        .unwrap();
+        s.catalog
+            .apply(Op::SetKeyword {
+                path: "draft".into(),
+                info: Some(lcc_catalog::keywords::KeywordInfo { include_on_export: false, ..Default::default() }),
+            })
+            .unwrap();
+        let mut p = Photo::clone(s.catalog.photo(id).unwrap());
+        p.meta.keywords = vec!["travel|Italy".into(), "draft".into()];
+        let places = |s: &Session, codes| {
+            let i = photo_info(&s.catalog, &p, codes);
+            [i.location, i.city, i.state, i.country]
+        };
+        assert_eq!(places(&s, TextCodes::CURRENT), ["Attic", "Paris", "IdF", "France"]);
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        assert_eq!(places(&s, TextCodes::CURRENT), ["", "", "", ""]);
+        assert_eq!(photo_info(&s.catalog, &p, TextCodes::CURRENT).keywords, ["Italy", "travel"]);
+        assert_eq!(photo_info(&s.catalog, &p, TextCodes::EARLIER).keywords, ["travel|Italy", "draft"]);
     }
 
     /// A library keeps the paths as the computer that imported them wrote them: the folder is the last one before the
@@ -1966,7 +2094,7 @@ mod tests {
     fn the_folder_name_reads_both_separators_and_is_one_line() {
         let folder = |path: &str| {
             let p = Photo::new(PhotoId(1), lcc_catalog::Source::File { path: path.into() }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00");
-            photo_info(&p).folder
+            info_from(&p).folder
         };
         assert_eq!(folder("C:\\Photos\\Trip\\a.jpg"), "Trip", "a Windows path read on any computer");
         assert_eq!(folder("/Photos/Trip/a.jpg"), "Trip");
@@ -2013,7 +2141,12 @@ mod tests {
         // the preview numbers the job's photo list by the same rule: a photo listed twice keeps its first number
         let listed: HashMap<u64, usize> = first_appearance([7u64, 7, 3, 9, 3]);
         assert_eq!((listed[&7], listed[&3], listed[&9], listed.len()), (1, 2, 3, 3));
-        let info = photo_info_at(&Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00"), 5);
+        let info = photo_info_at(
+            &Catalog::default(),
+            &Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00"),
+            TextCodes::CURRENT,
+            5,
+        );
         assert_eq!(info.seq, 5);
     }
 
@@ -2050,7 +2183,7 @@ mod tests {
             let mut p = Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, name, "JPG", 10, 10, "2026-10-01T00:00:00");
             p.meta.shutter = shutter.into();
             p.meta.exposure_time = exposure;
-            photo_info(&p)
+            info_from(&p)
         };
         for (text, want) in [
             ("1/250", Some(0.004)),
@@ -2429,6 +2562,76 @@ mod tests {
     /// A machine with plenty of memory and a ledger of its own.
     fn roomy() -> JobBudget {
         JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory { total: Some(64 << 30), ..Default::default() }, override_bytes: None }
+    }
+
+    /// A print or a book saved before text codes were numbered draws the codes it showed as typed as before, until its
+    /// switch is on. Compared as pictures with the same text written out in escaped braces.
+    #[test]
+    fn a_print_or_book_saved_before_draws_its_codes_as_typed_until_switched() {
+        const WRITTEN: &str = "{city}|{serial}|{date:%B}|{ title }|{Title}";
+        const AS_TYPED: &str = "{{city}}|{{serial}}|%B|{{ title }}|{Title}";
+        let mut s = Session::with_demo();
+        let id = s.visible().first().copied().unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "city": "Paris", "title": "Dawn"})).unwrap();
+        fn draw(s: &mut Session, doc: Value, ids: &[u64]) -> Vec<[u8; 4]> {
+            let doc = document_from(s, "print.render", &json!({"document": doc, "ids": ids}), None).unwrap();
+            let opt = RenderOptions { dpi: 100.0, ..RenderOptions::default() };
+            render_document(s, &doc, &opt, &roomy()).unwrap().0.remove(0).image.data
+        }
+        // a saved print: its settings, with or without the rules number
+        let print = |info: &str, codes: Option<u32>| {
+            let mut settings = serde_json::to_value(lcc_print::PrintSettings::default()).unwrap();
+            settings["options"]["photoInfo"] = json!(info);
+            settings.as_object_mut().unwrap().remove("textCodes");
+            if let Some(n) = codes {
+                settings["textCodes"] = json!(n);
+            }
+            let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 612.0, h: 792.0 }));
+            doc.settings = Some(settings);
+            serde_json::to_value(&doc).unwrap()
+        };
+        let typed = draw(&mut s, print(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, print(WRITTEN, None), &[id.0]) == typed, "a print saved before");
+        assert!(draw(&mut s, print(WRITTEN, Some(2)), &[id.0]) != typed, "switched on");
+
+        // a print's own pages given beside its settings are filled under the settings' rules
+        let pages = |text: &str, codes: Option<u32>| {
+            let mut doc = print(text, codes);
+            let mut own = Document::new(CreationKind::Print, Page::new(Size { w: 612.0, h: 792.0 }));
+            let rect = lcc_layout::Rect::new(36.0, 36.0, 540.0, 72.0);
+            let cell = lcc_layout::Cell::text(rect, text, lcc_layout::TextStyle { size: 18.0, ..Default::default() });
+            own.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+            doc["pages"] = serde_json::to_value(&own.pages).unwrap();
+            doc
+        };
+        let typed = draw(&mut s, pages(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, pages(WRITTEN, None), &[id.0]) == typed, "own pages, settings saved before");
+        assert!(draw(&mut s, pages(WRITTEN, Some(2)), &[id.0]) != typed, "own pages, switched on");
+
+        // a saved book: the layout it is kept as, which carries the book
+        let book = |text: &str, codes: Option<u32>| {
+            let mut book = lcc_book::Book::default();
+            book.settings.cover = lcc_book::CoverType::None;
+            book.settings.size = lcc_book::BookSize::SmallSquare;
+            let mut page = lcc_book::templates::page("1-caption").unwrap();
+            for cell in &mut page.cells {
+                match &mut cell.content {
+                    lcc_book::CellContent::Photo { photo, .. } => *photo = Some(id.0.to_string()),
+                    lcc_book::CellContent::Text { text: t, .. } => *t = text.into(),
+                }
+            }
+            book.pages.push(page);
+            let mut value = serde_json::to_value(&book).unwrap();
+            value.as_object_mut().unwrap().remove("textCodes");
+            if let Some(n) = codes {
+                value["textCodes"] = json!(n);
+            }
+            let book = lcc_book::Book::from_json(&value.to_string()).unwrap();
+            serde_json::to_value(lcc_book::layoutdoc::to_layout(&book)).unwrap()
+        };
+        let typed = draw(&mut s, book(AS_TYPED, Some(2)), &[id.0]);
+        assert!(draw(&mut s, book(WRITTEN, None), &[id.0]) == typed, "a book saved before");
+        assert!(draw(&mut s, book(WRITTEN, Some(2)), &[id.0]) != typed, "switched on");
     }
 
     /// A one-inch-square page at 100 dpi (10,000 page pixels) with one photo filling it.
@@ -3668,7 +3871,7 @@ mod tests {
             }
         }
         assert_eq!(creations_of(&s, None).len(), 1);
-        assert_eq!(creations_of(&s, None)[0].settings, json!({"seconds": 3}));
+        assert_eq!(creations_of(&s, None)[0].settings, json!({"seconds": 3, "textCodes": 2}));
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub(crate) type Output = Box<dyn Any + Send>;
 
 /// The activity row's kind and label.
 pub(crate) const ROW_KIND: &str = "mlIndex";
-pub(crate) const ROW_LABEL: &str = "Indexing photos";
+pub(crate) const ROW_LABEL: &str = lcc_brand::msgid("Indexing photos");
 
 /// The command that pauses search indexing, the one that resumes it, and where its options are (Settings ▸ AI Models ▸
 /// Semantic search): the indexing row's pause button and gear.

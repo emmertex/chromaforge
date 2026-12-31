@@ -12,8 +12,9 @@
 //!   photo from the photo itself, on this computer, at up to [`WORK_PIXELS`] (a larger area is filled at a lower
 //!   resolution: the fill is softer than the photo, and the render adds the photo's grain to it).
 //! * **Generative** ([`EdgeFillKind::Generative`]): the same area sent in one request, with the photo around it, to a
-//!   generative fill service the user set up with their own key and whose terms they accepted, as a generative fill
-//!   spot is (`docs/generative-fill.md`). Never sent without the user asking.
+//!   generative fill service the user set up with their own key, or filled by the model on this computer. A service is
+//!   sent to only after the person has seen the upload and pressed Send ([`crate::genfill_send`],
+//!   `docs/generative-fill.md`).
 //!
 //! Either runs off the UI thread with an activity row and ✕ ([`Session::edge_fill_start`]); the result lands on the
 //! photo in one undo step ([`Session::edge_fill_poll`]).
@@ -28,6 +29,9 @@ use lcc_genfill::patch::PatchInfo;
 use lcc_geom::Point;
 use lcc_pipeline::geometry::Frame;
 use lcc_raster::Rgb32f;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::genfill_send::EdgeSend;
 
 /// The folder (in the photo's generative fill folder) edge fills are kept in.
 pub const EDGE_DIR: &str = "edge";
@@ -71,7 +75,7 @@ pub fn fill_area(s: &DevelopSettings, lens: Option<&EmbeddedLens>, src_w: usize,
 const FEATHER: usize = 6;
 
 /// The area past the photo and the photo around it, at `k` × the source's resolution.
-struct Canvas {
+pub(crate) struct Canvas {
     img: Rgb32f,
     /// Pixels past the photo.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -184,63 +188,88 @@ pub struct Work {
     pub header: lcc_pipeline::SourceInfo,
     pub dir: std::path::PathBuf,
     pub id: String,
+    /// A generative fill's send.
     #[cfg(not(target_arch = "wasm32"))]
-    pub cloud: Option<Cloud>,
+    pub(crate) send: Option<Box<EdgeSend>>,
 }
 
-/// A generative edge fill's service and prompt.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct Cloud {
-    pub provider: lcc_genfill::cloud::Provider,
-    pub key: String,
-    pub endpoint: lcc_genfill::cloud::Endpoint,
-    pub prompt: String,
+/// Write `layer` as the edge fill `fill` and say where it lies.
+fn keep(
+    kind: EdgeFillKind,
+    fill: GenFill,
+    layer: &PatchLayer,
+    dir: &std::path::Path,
+    cache: &crate::genfill::PatchCache,
+) -> Result<EdgeFill, String> {
+    let path = dir.join(fill.file_name(0));
+    crate::genfill::write_patch(&path, layer)?;
+    cache.forget(&path);
+    Ok(EdgeFill { kind, fill, rect: layer.info.rect })
 }
 
-/// Run a Fill Edges job (on any thread): load the full-size source, fill the area past the photo, write the patch.
-pub fn run(w: &Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> Result<EdgeFill, String> {
-    let source = w.source.load_source()?;
-    let src = &source.image;
-    let info = source.info_or(w.header.clone());
-    let rect = fill_area(&w.settings, info.lens.as_ref(), src.width, src.height).ok_or(NOTHING_TO_FILL)?;
-    let seed = u64::from_str_radix(&w.id, 16).unwrap_or(1);
-    let area = (rect[2] - rect[0]) * (rect[3] - rect[1]);
-    let (layer, provider, prompt) = match w.kind {
+/// Run a Fill Edges job (on any thread): content-aware from the full-size source, or the planned generative send.
+pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> Result<EdgeFill, String> {
+    match w.kind {
         EdgeFillKind::ContentAware => {
+            let source = w.source.load_source()?;
+            let src = &source.image;
+            let info = source.info_or(w.header.clone());
+            let rect = fill_area(&w.settings, info.lens.as_ref(), src.width, src.height).ok_or(NOTHING_TO_FILL)?;
+            let seed = u64::from_str_radix(&w.id, 16).unwrap_or(1);
+            let area = (rect[2] - rect[0]) * (rect[3] - rect[1]);
             let k = (WORK_PIXELS / area.max(1.0)).sqrt().min(1.0);
             let c = canvas(src, rect, k)?;
             let filled = complete(&c, seed, cancel)?;
-            (patch(&c, filled, rect, src.width, src.height, k, "contentAware", Default::default())?, "contentAware".to_string(), String::new())
+            let layer = patch(&c, filled, rect, src.width, src.height, k, "contentAware", Default::default())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let fill = GenFill { id: w.id, variants: 1, provider: "contentAware".into(), scale: layer.info.scale, ..Default::default() };
+            keep(w.kind, fill, &layer, &w.dir, cache)
         }
         EdgeFillKind::Generative => {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let cl = w.cloud.as_ref().ok_or("no generative fill service chosen")?;
-                (generate(cl, src, rect, seed, cancel)?, cl.provider.info().id.to_string(), cl.prompt.clone())
+                // (a reply to what was already sent is kept, whatever was cancelled meanwhile)
+                let made = crate::genfill_send::post_edges(*w.send.ok_or("no generative fill service chosen")?, cancel)?;
+                let fill = GenFill {
+                    id: made.id,
+                    variants: 1,
+                    provider: made.provider,
+                    prompt: made.prompt,
+                    scale: made.layer.info.scale,
+                    ..Default::default()
+                };
+                keep(w.kind, fill, &made.layer, &w.dir, cache)
             }
             #[cfg(target_arch = "wasm32")]
-            return Err("generative fill is not available in the web version".into());
+            Err("generative fill is not available in the web version".into())
         }
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
     }
-    let fill = GenFill { id: w.id.clone(), variants: 1, variant: 0, provider, prompt, scale: layer.info.scale, ..Default::default() };
-    let path = w.dir.join(fill.file_name(0));
-    crate::genfill::write_patch(&path, &layer)?;
-    cache.forget(&path);
-    let (sw, sh) = (src.width.max(1) as f64, src.height.max(1) as f64);
-    Ok(EdgeFill { kind: w.kind, fill, rect: [rect[0] / sw, rect[1] / sh, rect[2] / sw, rect[3] / sh] })
 }
 
-/// A generative fill of the area past the photo: one request to `cl`'s service with the photo around it.
+/// What a generative edge fill uploads and needs to use the reply.
 #[cfg(not(target_arch = "wasm32"))]
-fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &AtomicBool) -> Result<PatchLayer, String> {
-    use lcc_genfill::cloud::{Control, Request, generate};
-    use lcc_raster::resample::{Filter, resize};
-    let info = cl.provider.info();
+pub(crate) struct EdgePrepared {
+    canvas: Canvas,
+    rect: [f64; 4],
+    /// Sent size ÷ native size.
+    pub(crate) k: f64,
+    src_w: usize,
+    src_h: usize,
+    neutral: lcc_genfill::Neutral,
+    pub(crate) send: (usize, usize),
+    /// The picture and mask as sent.
+    pub(crate) rgb: Vec<u8>,
+    pub(crate) mask: Vec<u8>,
+}
+
+/// The size `rect` (source px) is sent at to `provider`, and the resolution that is (≤ 1).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn edge_send_size(provider: lcc_genfill::cloud::Provider, rect: [f64; 4]) -> ((usize, usize), f64) {
+    let info = provider.info();
     let (aw, ah) = (rect[2] - rect[0], rect[3] - rect[1]);
-    // what is sent: one of the service's sizes nearest the area's shape, or the area up to its longest side
+    // one of the service's sizes nearest the area's shape, or the area up to its longest side
     let send = match info.sizes.iter().min_by(|a, b| {
         let ar = aw / ah.max(1e-9);
         let da = (f64::from(a.0) / f64::from(a.1) / ar).ln().abs();
@@ -255,6 +284,14 @@ fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &Atomic
     };
     // the canvas at the resolution sent (a fixed size's slightly different shape is undone on the way back)
     let k = (send.0 as f64 / aw.max(1.0)).max(send.1 as f64 / ah.max(1.0)).min(1.0);
+    (send, k)
+}
+
+/// The upload of a generative fill of `rect` of `src`: the area past the photo with the photo around it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f, rect: [f64; 4]) -> Result<EdgePrepared, String> {
+    use lcc_raster::resample::{Filter, resize};
+    let (send, k) = edge_send_size(provider, rect);
     let c = canvas(src, rect, k)?;
     // the hole sent as the photo's average colour (the encoding is measured on the photo)
     let known: Vec<[f32; 3]> = c.img.data.iter().zip(&c.hole).filter(|(_, h)| !**h).map(|(p, _)| *p).collect();
@@ -279,32 +316,31 @@ fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &Atomic
             *m = 255;
         }
     }
-    let req = Request {
-        width: send.0,
-        height: send.1,
-        rgb: neutral.encode(&crop),
-        mask,
-        prompt: cl.prompt.clone(),
-        intent: lcc_genfill::cloud::Intent::of(!cl.prompt.trim().is_empty(), &cl.prompt),
-        variations: 1,
-        seed,
-    };
-    let ctl = Control { cancel, stall: std::time::Duration::from_secs(180), deadline: std::time::Duration::from_secs(600), accepted: None };
-    let out = generate(cl.provider, &cl.key, &cl.endpoint, &req, &ctl).map_err(|e| e.to_string())?;
-    let img = out.first().ok_or("the provider sent no image")?;
-    let lin = neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?;
+    let rgb = neutral.encode(&crop);
+    Ok(EdgePrepared { canvas: c, rect, k, src_w: src.width, src_h: src.height, neutral, send, rgb, mask })
+}
+
+/// The patch of a reply to [`edge_prepare`]'s upload, matched to the photo along the edge.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn edge_finish(p: &EdgePrepared, img: &lcc_genfill::cloud::Image, provider: &str) -> Result<PatchLayer, String> {
+    use lcc_raster::resample::{Filter, resize};
+    let c = &p.canvas;
+    let lin = p.neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?;
     let mut lin =
         if (lin.width, lin.height) == (c.img.width, c.img.height) { lin } else { resize(&lin, c.img.width, c.img.height, Filter::Mitchell) };
-    // matched to the photo along the edge
     let near = lcc_inpaint::mask::dilate(c.img.width, c.img.height, &c.fill, 16);
     let ring: Vec<bool> = near.iter().zip(&c.fill).map(|(n, f)| *n && !*f).collect();
     let _ = lcc_genfill::matching::match_to_surroundings(&mut lin, &c.img, &c.fill, &ring);
-    patch(&c, lin, rect, src.width, src.height, k, info.id, neutral)
+    patch(c, lin, p.rect, p.src_w, p.src_h, p.k, provider, p.neutral)
 }
 
 pub struct Job {
     pub photo: PhotoId,
     pub kind: EdgeFillKind,
+    /// Which opening of which library it is for.
+    library: u64,
+    /// The service it sends to; `None` when it is made on this computer.
+    to: Option<String>,
     outcome: Mutex<Option<Result<EdgeFill, String>>>,
     cancel: Arc<AtomicBool>,
 }
@@ -336,49 +372,61 @@ impl crate::Session {
         self.genfill_dir(id).join(EDGE_DIR)
     }
 
-    /// Fill the area of photo `id`'s crop past the photo ([`EdgeFillKind`]; a generative fill with `generative`'s
-    /// service (its id, empty for the default) and prompt, whose terms the user accepted, with their own key). In the app it runs in the background
+    /// Fill the area of photo `id`'s crop past the photo ([`EdgeFillKind`]). `generative` is the service's id (empty
+    /// for the default) and prompt; only the model on this computer is started this way, a service needs the person's
+    /// press ([`crate::genfill_send`]). In the app it runs in the background
     /// ([`crate::genfill::GenfillState::background`]) and returns `None`; [`Session::edge_fill_poll`] puts the result on
     /// the photo. Elsewhere it waits and returns the fill, on the photo already.
     pub fn edge_fill_start(&mut self, id: PhotoId, kind: EdgeFillKind, generative: Option<(&str, &str)>) -> Result<Option<EdgeFill>, String> {
-        use crate::activity::Cancel;
         if self.edge_fill.running() {
             return Err("an edge fill is already running; wait for it or cancel it".into());
         }
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let p = self.catalog.photo(id).ok_or("no such photo")?;
         if !p.develop.crop.extend {
             return Err(NOTHING_TO_FILL.into());
         }
-        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, crate::media::render_lens(&p), p.width as usize, p.height as usize).is_none() {
+        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize).is_none() {
             return Err(NOTHING_TO_FILL.into());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let cloud = match (kind, generative) {
-            (EdgeFillKind::ContentAware, _) => None,
-            (EdgeFillKind::Generative, g) => {
-                let (pid, prompt) = g.unwrap_or_default();
-                let pid = if pid.is_empty() { lcc_genfill::cloud::DEFAULT.info().id } else { pid };
-                let provider = lcc_genfill::cloud::Provider::parse(pid)?;
-                if !provider.is_local() && !self.genfill.consented(provider.info().id) {
-                    return Err(format!("accept {}'s terms first (Settings ▸ Generative Fill)", provider.info().name));
-                }
-                if prompt.chars().count() > 1000 {
-                    return Err("the prompt is too long (at most 1000 characters)".into());
-                }
-                let key = self.genfill.credentials(provider)?;
-                let endpoint = match &self.genfill.mock {
-                    Some(m) => lcc_genfill::cloud::Endpoint::mock(m)?,
-                    None => lcc_genfill::cloud::Endpoint::for_provider(provider),
-                };
-                Some(Cloud { provider, key, endpoint, prompt: prompt.trim().to_string() })
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
         if kind == EdgeFillKind::Generative {
-            let _ = generative;
-            return Err("generative fill is not available in the web version".into());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (pid, prompt) = generative.unwrap_or_default();
+                return self.genfill_edges_local(id, pid, prompt);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = generative;
+                return Err("generative fill is not available in the web version".into());
+            }
         }
-        let work = Work {
+        let work = self.edge_fill_work(
+            id,
+            kind,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )?;
+        self.edge_fill_run(id, work, None)
+    }
+
+    /// Start a planned generative edge fill (`to`: the service it goes to, which bills it; `None` for this computer).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn edge_fill_send(&mut self, id: PhotoId, send: EdgeSend, to: Option<String>) -> Result<Option<EdgeFill>, String> {
+        if self.edge_fill.running() {
+            return Err("an edge fill is already running; wait for it or cancel it".into());
+        }
+        let work = self.edge_fill_work(id, EdgeFillKind::Generative, Some(Box::new(send)))?;
+        self.edge_fill_run(id, work, to)
+    }
+
+    fn edge_fill_work(
+        &mut self,
+        id: PhotoId,
+        kind: EdgeFillKind,
+        #[cfg(not(target_arch = "wasm32"))] send: Option<Box<EdgeSend>>,
+    ) -> Result<Work, String> {
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        Ok(Work {
             kind,
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
@@ -386,17 +434,26 @@ impl crate::Session {
             dir: self.edge_fill_dir(id),
             id: crate::genfill::new_id(id.0),
             #[cfg(not(target_arch = "wasm32"))]
-            cloud,
-        };
+            send,
+        })
+    }
+
+    fn edge_fill_run(&mut self, id: PhotoId, work: Work, to: Option<String>) -> Result<Option<EdgeFill>, String> {
+        use crate::activity::Cancel;
+        let service = to.is_some();
+        let kind = work.kind;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Arc::new(Job { photo: id, kind, outcome: Mutex::new(None), cancel: cancel.clone() });
-        let guard = self.activity.start("edgeFill", "Filling edges", Cancel::Flag(cancel.clone()));
+        let job = Arc::new(Job { photo: id, kind, library: self.library_generation, to, outcome: Mutex::new(None), cancel: cancel.clone() });
+        let activity = if service { "genfillEdges" } else { "edgeFill" };
+        let guard = self.activity.start(activity, "Filling edges", Cancel::Flag(cancel.clone()));
         let cache = self.genfill.cache.clone();
         let j = job.clone();
         let body = move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&work, &cancel, &cache)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work, &cancel, &cache)))
                 .unwrap_or_else(|_| Err("the edge fill stopped unexpectedly".into()));
-            let r = if cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { r };
+            // (a fill that was sent to a service is paid for and kept; the run says itself when it was stopped before
+            // that. What was made on this computer is dropped)
+            let r = if cancel.load(Ordering::Relaxed) && !service { Err("cancelled".to_string()) } else { r };
             *j.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
         };
         self.edge_fill.job = Some(job);
@@ -429,6 +486,9 @@ impl crate::Session {
         let outcome = job.outcome.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         self.edge_fill.job = None;
         Some(outcome.and_then(|fill| {
+            if job.library != self.library_generation {
+                return Err("another catalog was opened, so the fill was not put on the photo; its file is in that catalog's folder".into());
+            }
             let mut d = (*self.develop_of(job.photo).ok_or("the photo is gone")?).clone();
             // (it lands whatever happened meanwhile: the fill is kept with the crop's reach)
             d.crop.extend = true;
@@ -436,6 +496,13 @@ impl crate::Session {
             self.set_develop(job.photo, d, "Fill Edges").map_err(|e| e.to_string())?;
             Ok(fill)
         }))
+    }
+
+    /// Stop a running Fill Edges that `provider` makes: the yes it was sent on is gone (consent, the key).
+    pub(crate) fn edge_fill_stop_sending(&mut self, provider: &str) {
+        if self.edge_fill.job.as_ref().is_some_and(|j| j.to.as_deref() == Some(provider)) {
+            self.edge_fill_cancel();
+        }
     }
 
     /// Cancel a running Fill Edges job; `false` when none is running.
@@ -448,6 +515,16 @@ impl crate::Session {
             _ => false,
         }
     }
+}
+
+/// A Fill Edges going to `to` still running on `photo`: its cancel flag.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn running_for_test(s: &mut crate::Session, photo: PhotoId, to: Option<&str>) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let to = to.map(str::to_string);
+    let kind = EdgeFillKind::Generative;
+    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, to, outcome: Mutex::new(None), cancel: cancel.clone() }));
+    cancel
 }
 
 #[cfg(test)]

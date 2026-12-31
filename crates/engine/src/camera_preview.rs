@@ -4033,40 +4033,31 @@ mod tests {
     /// corpus file the colour fit uses that carries such a warp, and better on those whose JPEG is corrected.
     #[test]
     fn corpus_lens_corrected_jpegs_pair_with_the_warped_sensor() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            lcc_testkit::skip!(Corpus, "no corpus at {}", dir.display());
-            return;
-        };
-        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        let (mut checked, mut gain) = (0, 0.0);
-        for path in paths {
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            let Ok(mut raw) = lcc_raw::decode(&bytes) else { continue };
-            let Some(lens) = lens_geometry(&raw.opcodes.list3) else { continue };
+        let (mut warped, mut gain) = (0, 0.0);
+        lcc_testkit::corpus::each_file("raw", |name, path| {
+            let bytes = std::fs::read(path).unwrap();
+            let Ok(mut raw) = lcc_raw::decode(&bytes) else { return };
+            let Some(lens) = lens_geometry(&raw.opcodes.list3) else { return };
             if !file_local_look(raw.format) || lcc_raw::color::has_matrix(&raw.color) {
-                continue;
+                return;
             }
             raw.opcodes.list3.retain(|op| !op.is_lens_correction());
             let t = lcc_raw::color::camera_transform(&raw, lcc_raw::color::as_shot_white_xy(&raw));
             let (Some((plain, reference, _)), Some((chosen, chosen_reference, _))) =
                 (proxies(&raw, &bytes, &t, PROXY, 0.0, None, None), proxies(&raw, &bytes, &t, PROXY, 0.0, Some(&lens), None))
             else {
-                continue;
+                return;
             };
             let (before, after) = (alignment(&plain, &reference), alignment(&chosen, &chosen_reference));
-            eprintln!("{}: alignment {before:.3} -> {after:.3}", path.display());
+            eprintln!("{}: alignment {before:.3} -> {after:.3}", name);
             // (chosen on camera RGB, measured after the colour transform: a near tie may flip by a little)
-            assert!(after >= before - 0.01, "{}: {before:.3} -> {after:.3}", path.display());
+            assert!(after >= before - 0.01, "{}: {before:.3} -> {after:.3}", name);
             gain += after - before;
-            checked += 1;
-        }
-        eprintln!("{checked} corpus raws with an in-file lens warp, mean gain {:.3}", gain / checked.max(1) as f64);
-        assert!(checked == 0 || gain > 0.0);
+            warped += 1;
+        });
+        eprintln!("{warped} corpus raws with an in-file lens warp, mean gain {:.3}", gain / warped.max(1) as f64);
+        // (a scoped run may hold only files whose JPEG is not corrected)
+        assert!(warped == 0 || gain > 0.0 || lcc_testkit::corpus::scoped(), "no better on any");
     }
 
     /// Step 1: a file's own colour matrices win over everything, including a spectral row for its model; no JPEG fit
@@ -4403,15 +4394,8 @@ mod tests {
     /// matrices of its own.
     #[test]
     fn corpus_colour_precedence() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        for name in ["arw-sony-a7m4-14bit.arw", "cr2-canon-5d3.cr2", "nef-nikon-d5100-lossless.nef", "cr2-canon-7d.cr2", "dng-canon-5d3-16bit.dng"] {
-            let Ok(bytes) = std::fs::read(dir.join(name)) else {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            };
+        let files = ["arw-sony-a7m4-14bit.arw", "cr2-canon-5d3.cr2", "nef-nikon-d5100-lossless.nef", "cr2-canon-7d.cr2", "dng-canon-5d3-16bit.dng"];
+        lcc_testkit::corpus::each_case("raw", &files, |name, bytes, _| {
             let mut raw = lcc_raw::decode(&bytes).unwrap();
             let lens = lens_geometry(&raw.opcodes.list3);
             raw.opcodes.list3.retain(|op| !op.is_lens_correction());
@@ -4447,7 +4431,7 @@ mod tests {
             p.meta = probe.meta.clone();
             assert_eq!(p.relative_wb(), info.relative_wb, "{name}");
             assert_eq!(probe.as_shot_wb, Some((info.as_shot_temp, info.as_shot_tint)), "{name}");
-        }
+        });
     }
 
     #[test]
@@ -4507,35 +4491,22 @@ mod tests {
         assert!(estimate_cr3_framing(&sensor, &reference).is_none(), "unrelated edges cannot change the framing");
     }
 
-    /// A public sample of `model` (skipped without the corpus) takes its colour from the bundled profile for `model`
+    /// A public sample of `model` takes its colour from the bundled profile for `model`
     /// and passes the acceptance gates with it: the fitted look keeps the profile's matrix and table, which the
     /// photo's own fit (the fallback when a profile is rejected) would not.
-    fn corpus_uses_the_bundled_profile(file: &str, model: &str) {
-        let path = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw")
-            .join(file);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lcc_testkit::skip!(Corpus, "{} absent", path.display());
-                return;
-            }
-            Err(e) => panic!("{}: {e}", path.display()),
-        };
+    fn uses_the_bundled_profile(bytes: &[u8], model: &str) {
         let (_, json) = crate::camera_profiles::BUNDLED.iter().find(|(m, _)| *m == model).expect("the model is built in");
         let bundled: crate::camera_profiles::CameraProfile = serde_json::from_str(json).unwrap();
         let used = crate::camera_profiles::get(model).expect("a profile for the model");
         assert_eq!(*used, bundled, "a local {model} profile overrides the built-in one; remove it to run this test");
-        let mut raw = lcc_raw::decode(&bytes).unwrap();
+        let mut raw = lcc_raw::decode(bytes).unwrap();
         assert_eq!(raw.metadata.model.as_deref(), Some(model));
         // as the app does (`files.rs`): the camera's own lens warp pairs the sensor with its JPEG (Nikon's in-file
         // distortion for the Z 6II and Z 8), and the lens corrections leave the opcodes before the proxy is binned
         let lens = lens_geometry(&raw.opcodes.list3);
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let transform = lcc_raw::color::camera_transform(&raw, lcc_raw::color::as_shot_white_xy(&raw));
-        let look = fit_preview(&raw, &bytes, &transform, lens.as_ref(), None).0.expect("fit accepted");
+        let look = fit_preview(&raw, bytes, &transform, lens.as_ref(), None).0.expect("fit accepted");
         let expected = bundled.matrix().mul(&transform.matrix.inverse().unwrap());
         for (row, want) in look.matrix.0.iter().zip(expected.0) {
             for (got, want) in row.iter().zip(want) {
@@ -4547,27 +4518,20 @@ mod tests {
 
     #[test]
     fn corpus_raws_use_their_bundled_profiles() {
-        for (file, model) in [
+        let files = [
             ("arw-sony-a7cr-lossless-l.arw", "ILCE-7CR"),
             ("nef-nikon-d780.nef", "NIKON D780"),
             ("nef-nikon-d750.nef", "NIKON D750"),
             ("nef-nikon-d90.nef", "NIKON D90"),
-        ] {
-            corpus_uses_the_bundled_profile(file, model);
-        }
+        ];
+        lcc_testkit::corpus::each_case("raw", &files, |_, bytes, (_, model)| uses_the_bundled_profile(&bytes, model));
     }
+
     /// A public DC-FZ1000 II RW2 shot at 4:3 on its 3:2 sensor (skipped without the corpus): the default crop is 4:3
     /// while the embedded JPEG shows the whole sensor; the look is still fitted, against the matching part of it.
     #[test]
     fn corpus_rw2_with_an_in_camera_crop_gets_a_camera_look() {
-        let path = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw/rw2-panasonic-fz1000m2-4x3.rw2");
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            return;
-        };
+        let Some(bytes) = lcc_testkit::corpus::bytes("raw", "rw2-panasonic-fz1000m2-4x3.rw2") else { return };
         let (img, info) = crate::files::load_bytes(&bytes, 400).unwrap();
         assert_eq!((img.width, img.height), (400, 300), "framed in the in-camera aspect ratio");
         assert!(info.camera_tone.is_some(), "no camera look fitted");
@@ -4582,14 +4546,7 @@ mod tests {
     /// (held-out RMS 0.113): it used to open grey with the neutral fallback.
     #[test]
     fn corpus_arw_with_a_lens_corrected_preview_gets_a_camera_look() {
-        let path = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw/arw-sony-a7rm2-12bit-uncompressed.arw");
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            return;
-        };
+        let Some(bytes) = lcc_testkit::corpus::bytes("raw", "arw-sony-a7rm2-12bit-uncompressed.arw") else { return };
         let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
         assert!(info.camera_tone.is_some(), "no camera look fitted");
     }
@@ -5050,25 +5007,15 @@ mod tests {
     /// the JPEG's lifted shadows, which they were measured against.
     #[test]
     fn corpus_arw_with_dro_is_lowered_to_the_dro_off_tone() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
+        // (with the bundled calibrations installed, as any test that opens a session does, the ILCE-7M3 loads with its
+        // calibrated profile, not the look fitted here)
+        let _none = crate::camera_profiles::NoInstalledProfiles::hold();
         let samples = [
             ("arw-sony-a7rm2-12bit-uncompressed.arw", true, [0.01, 0.05, 0.1]),
             ("arw-sony-a7m4-14bit.arw", true, [0.3, 0.4, 0.5]),
             ("arw-sony-a7m3-compressed.arw", false, [0.0; 3]),
         ];
-        for (name, dro, lowered) in samples {
-            let path = dir.join(name);
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    lcc_testkit::skip!(Corpus, "{} absent", path.display());
-                    continue;
-                }
-                Err(e) => panic!("{}: {e}", path.display()),
-            };
+        lcc_testkit::corpus::each_case("raw", &samples, |name, bytes, &(_, dro, lowered)| {
             assert_eq!(lcc_raw::embedded_preview_dynamic_range_optimized(&bytes), Some(dro), "{name}");
             let mut raw = lcc_raw::decode(&bytes).unwrap();
             raw.opcodes.list3.retain(|op| !op.is_lens_correction());
@@ -5109,7 +5056,7 @@ mod tests {
             let knots_near = loaded.knots().iter().zip(look.tone.knots()).all(|(a, b)| near(a[0], b[0], 2e-3) && near(a[1], b[1], 2e-3));
             let chroma_near = loaded.chroma().iter().zip(look.tone.chroma()).all(|(a, b)| near(*a, *b, 1e-2));
             assert!(knots_near && chroma_near, "{name}: {loaded:?} vs {:?}", look.tone);
-        }
+        });
     }
 
     /// Issue #232: an ILCE-7RM2 camera JPEG is lens-corrected ("Distortion Comp.: Auto"), so on a
@@ -5163,16 +5110,10 @@ mod tests {
     /// corpus files.
     #[test]
     fn corpus_raf_colour_and_white_balance() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
         // (the GFX100S shares the GFX 100's measured sensor, so its white balance is in Kelvin through those
         // matrices; the X-T2 and X-T20 have none, and since G7 read Kelvin through the camera database's matrices)
-        for (name, accepted, kelvin) in
-            [("raf-fuji-xt2-865.raf", true, true), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, true)]
-        {
-            let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let files = [("raf-fuji-xt2-865.raf", true, true), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, true)];
+        lcc_testkit::corpus::each_case("raw", &files, |name, bytes, &(_, accepted, kelvin)| {
             let header = crate::files::probe_bytes(name, &bytes).unwrap();
             let (_, small) = crate::files::load_bytes(&bytes, 400).unwrap();
             let (_, large) = crate::files::load_bytes(&bytes, 1200).unwrap();
@@ -5185,7 +5126,7 @@ mod tests {
             } else {
                 assert!(small.as_shot_temp == 6500.0 && small.as_shot_tint == 0.0, "{name}");
             }
-        }
+        });
     }
 
     /// Sony ARWs without measured matrices read Kelvin from their white-balance presets
@@ -5194,15 +5135,8 @@ mod tests {
     /// Daylight preset. Header and decode agree. Skips cleanly without these CC0 corpus files.
     #[test]
     fn corpus_arw_white_balance_in_kelvin_through_the_presets() {
-        let dir = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw");
-        for (name, kelvin) in [("arw-sony-a3500-5600k.arw", 5600.0), ("arw-sony-a7s-shade.arw", 7500.0), ("arw-sony-a33.arw", 5311.0)] {
-            let Ok(bytes) = std::fs::read(dir.join(name)) else {
-                lcc_testkit::skip!(Corpus, "{name} absent");
-                continue;
-            };
+        let files = [("arw-sony-a3500-5600k.arw", 5600.0), ("arw-sony-a7s-shade.arw", 7500.0), ("arw-sony-a33.arw", 5311.0)];
+        lcc_testkit::corpus::each_case("raw", &files, |name, bytes, &(_, kelvin)| {
             let header = crate::files::probe_bytes(name, &bytes).unwrap();
             let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
             assert_eq!(header.as_shot_wb, Some((info.as_shot_temp, info.as_shot_tint)), "{name}");
@@ -5215,7 +5149,7 @@ mod tests {
             );
             let camera = format!("SONY {}", lcc_meta::extract(&bytes).model.unwrap_or_default());
             assert!(!lcc_catalog::relative_wb_camera("ARW", &camera), "{camera}");
-        }
+        });
     }
 
     #[test]
@@ -6036,14 +5970,7 @@ mod tests {
     #[test]
     fn corpus_arw6_full_frame_gets_a_camera_look() {
         const { assert!(FIT_PREVIEW_MAX_PIXELS >= 100_000_000) };
-        let path = lcc_brand::env_os("CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-            .join("raw/arw6-sony-ilce7rm6-ff-land-c.arw");
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            return;
-        };
+        let Some(bytes) = lcc_testkit::corpus::bytes("raw", "arw6-sony-ilce7rm6-ff-land-c.arw") else { return };
         let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
         assert!(info.camera_tone.is_some(), "no camera look fitted");
     }

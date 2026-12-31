@@ -1,0 +1,135 @@
+# Exceptions to `cargo xtask rules` (docs/ci.md, Repository rules check). Each needs its reason; an entry that
+# excuses nothing fails the check. `key` is what the rule found: a crate root, a crate folder, an action, a file
+# and its link target, a path (a folder ending in `/` covers media and large files, not fonts) or a corpus name.
+
+[[unsafe]]
+key = "apps/android/src/lib.rs"
+reason = "exports the NativeActivity entry point with `#[unsafe(no_mangle)]`"
+
+[[unsafe]]
+key = "crates/android-host/src/lib.rs"
+reason = "adopts the Android activity's JVM handles"
+
+[[unsafe]]
+key = "crates/firstclick/src/lib.rs"
+reason = "replaces Objective-C methods of winit's view (macOS)"
+
+[[unsafe]]
+key = "crates/gpumem/src/lib.rs"
+reason = "wgpu-hal calls for the GPU memory budget"
+
+[[unsafe]]
+key = "crates/hdrmeta/src/lib.rs"
+reason = "wgpu-hal calls for Vulkan HDR metadata"
+
+[[unsafe]]
+key = "crates/libraw/src/lib.rs"
+reason = "FFI calls into LibRaw"
+
+[[unsafe]]
+key = "crates/opendocs/src/lib.rs"
+reason = "adds an Objective-C method for opened files (macOS)"
+
+[[unsafe]]
+key = "crates/quitrequest/src/lib.rs"
+reason = "adds an Objective-C method for quit requests (macOS)"
+
+[[unsafe]]
+key = "crates/sysmem/src/lib.rs"
+reason = "allocator, flush, cgroup and thread priority FFI"
+
+[[unsafe]]
+key = "crates/winjob/src/lib.rs"
+reason = "Win32 job object calls"
+
+[[unsafe]]
+key = "crates/winmonitor/src/lib.rs"
+reason = "user32 monitor calls"
+
+[[unsafe]]
+key = "crates/winmsi/src/lib.rs"
+reason = "one msi.dll call"
+
+[[unsafe]]
+key = "crates/winspool/src/lib.rs"
+reason = "Win32 print spooler calls"
+
+[[action]]
+key = "taiki-e/install-action@v2"
+reason = "predates this check: pin it in its own change"
+
+[[action]]
+key = "actions/setup-dotnet@v4"
+reason = "predates this check: pin it in its own change (one use is in the release)"
+
+[[action]]
+key = "storytold/craft-common-actions/.github/workflows/freebsd.yml@main"
+reason = "shared workflow that is meant to be followed at its tip"
+
+[[link]]
+key = "docs/changelog/0.9.4.md ../peer-sync.md"
+reason = "a released changelog, which is never edited"
+
+[[file]]
+key = "assets/app-icon/"
+reason = "the app's own icons"
+
+[[file]]
+key = "assets/fonts/Inter-Medium.ttf"
+reason = "Inter, the one in-tree font (AGENTS.md)"
+
+[[file]]
+key = "assets/fonts/Inter-Regular.ttf"
+reason = "Inter, the one in-tree font (AGENTS.md)"
+
+[[file]]
+key = "assets/fonts/Inter-SemiBold.ttf"
+reason = "Inter, the one in-tree font (AGENTS.md)"
+
+[[file]]
+key = "crates/camdb/data/calibrations/"
+reason = "fitted camera calibration tables, over the size limit"
+
+[[file]]
+key = "docs/images/"
+reason = "screenshots of the app in the docs"
+
+[[file]]
+key = "docs/manual-site/src/assets/"
+reason = "screenshots of the app in the manual"
+
+[[file]]
+key = "docs/manual-site/scripts/fixtures/capture-one/Originals/"
+reason = "small synthetic originals for the manual's screenshot script"
+
+[[file]]
+key = "packaging/macos/dmg/background.tiff"
+reason = "the disk image's background"
+
+[[corpus]]
+key = "cr3-canon-r6-1.cr3"
+reason = "a private Canon R6 file; the test skips without it"
+
+[[corpus]]
+key = "cr3-canon-r6-2.cr3"
+reason = "a private Canon R6 file; the test skips without it"
+
+[[corpus]]
+key = "cr3-canon-r6-3.cr3"
+reason = "a private Canon R6 file; the test skips without it"
+
+[[corpus]]
+key = "cr3-canon-r6-4.cr3"
+reason = "a private Canon R6 file; the test skips without it"
+
+[[corpus]]
+key = "cr3-canon-r6-5.cr3"
+reason = "a private Canon R6 file; the test skips without it"
+
+[[corpus]]
+key = "arw-sony-ilce7rm6-ff-land-lossless.arw"
+reason = "left unpinned on purpose; the test skips without it"
+
+[[corpus]]
+key = "arw6-12bit.arw"
+reason = "a synthetic file the test writes itself"

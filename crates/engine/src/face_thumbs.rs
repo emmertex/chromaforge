@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::{Result, Session};
 
 const C: &str = "faces.buildThumbnails";
-pub const LABEL: &str = "Building face thumbnails";
+pub const LABEL: &str = lcc_brand::msgid("Building face thumbnails");
 /// The tile edge built when the caller does not name one (`face_edge` keeps it on the 16 px step
 /// the People view's tiles ask for). A frontend passes what its tiles are now, so the run fills the
 /// cache keys it will ask for.

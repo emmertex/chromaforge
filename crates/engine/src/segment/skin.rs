@@ -439,8 +439,8 @@ impl Session {
                 return Ok(());
             }
             let label = match purpose {
-                SkinPurpose::Smooth => "Finding skin",
-                SkinPurpose::Blemishes(_) => "Finding blemishes",
+                SkinPurpose::Smooth => lcc_brand::msgid("Finding skin"),
+                SkinPurpose::Blemishes(_) => lcc_brand::msgid("Finding blemishes"),
             };
             let urgent = self.active() == Some(key.photo);
             let ask = crate::analysis_pool::Ask { kind: "retouch", label, key: Some(key.photo.0), urgent };

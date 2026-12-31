@@ -1,0 +1,7 @@
+# The Rust version CI, releases and local builds use. The workflows name it too: to upgrade, change every
+# place listed in docs/ci.md → Rust version.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+# The plug-in tests build the SDK examples for it, and skip without it. Targets belong to one version of Rust.
+targets = ["wasm32-unknown-unknown"]

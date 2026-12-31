@@ -36,7 +36,7 @@ use crate::{AiModel, EngineError, Session};
 
 /// The activity row's kind and label.
 pub(crate) const ROW_KIND: &str = "mlKeywords";
-const ROW_LABEL: &str = "Finding keywords";
+const ROW_LABEL: &str = lcc_brand::msgid("Finding keywords");
 /// The job that embeds the vocabulary.
 pub(crate) const WORDS_KEY: &str = "aikw:words";
 /// The settings file beside the models.
