@@ -284,7 +284,8 @@ pub struct Meta {
     pub contact: lcc_meta::CreatorContact,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
-    /// Removing or resizing one edits the catalog only; the app never writes regions to XMP.
+    /// Removing or resizing one edits the catalog; a sidecar written afterwards carries them as `mwg-rs:Regions`
+    /// (all but the unnamed faces Detect Faces found).
     /// Left out of the catalog JSON when empty (most photos), so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<lcc_meta::Region>,

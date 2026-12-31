@@ -105,18 +105,19 @@ pub const SIZE: f32 = 15.0;
 
 pub fn icon(ui: &mut Ui, topic: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(SIZE, SIZE), Sense::hover());
-    draw(ui, rect, topic)
+    draw(ui, rect, topic, "")
 }
 
-pub fn beside(ui: &mut Ui, title: Rect, topic: &str) -> egui::Response {
-    let rect = Rect::from_center_size(pos2(title.right() + 6.0 + SIZE / 2.0, title.center().y), vec2(SIZE, SIZE));
-    draw(ui, rect, topic)
+/// The icon after a heading. `title` is the heading's text: a page may have several about one topic.
+pub fn beside(ui: &mut Ui, at: Rect, title: &str, topic: &str) -> egui::Response {
+    let rect = Rect::from_center_size(pos2(at.right() + 6.0 + SIZE / 2.0, at.center().y), vec2(SIZE, SIZE));
+    draw(ui, rect, topic, title)
 }
 
-fn draw(ui: &mut Ui, rect: Rect, topic: &str) -> egui::Response {
+fn draw(ui: &mut Ui, rect: Rect, topic: &str, title: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let tip = crate::i18n::tr("Open the manual at this topic").to_string();
-    let r = ui.interact(rect, ui.id().with(("help-link", topic)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let r = ui.interact(rect, ui.id().with(("help-link", topic, title)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &tip));
     crate::widgets::register(ui.ctx(), format!("help:{topic}"), rect);
     if ui.is_rect_visible(rect) {
@@ -130,9 +131,6 @@ fn draw(ui: &mut Ui, rect: Rect, topic: &str) -> egui::Response {
         }
         p.circle_stroke(c, radius, Stroke::new(1.0, ink));
         p.text(c + vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "?", t.semibold(10.0), ink);
-        if r.has_focus() {
-            p.circle_stroke(c, radius + 1.5, Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
-        }
     }
     if r.clicked() {
         let topic = topic.to_string();

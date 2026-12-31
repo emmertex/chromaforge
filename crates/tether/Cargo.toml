@@ -7,6 +7,8 @@ description = "Tethered capture (L3): studio capture (a watched folder imported 
 
 [dependencies]
 lcc-watch = { workspace = true }
+# the file and folder flushes, with the fallback for shares that refuse the full one
+lcc-sysmem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

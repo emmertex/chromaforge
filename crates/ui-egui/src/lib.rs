@@ -89,6 +89,7 @@ pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
 mod film_queue;
+mod focus_ring;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -352,6 +353,8 @@ mod tests_enter_in_dialog_fields;
 #[cfg(test)]
 mod tests_error_kinds;
 #[cfg(test)]
+mod tests_error_messages;
+#[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_example_machine;
@@ -380,6 +383,8 @@ mod tests_filter_search;
 #[cfg(test)]
 mod tests_focus_point;
 #[cfg(test)]
+mod tests_focus_ring;
+#[cfg(test)]
 mod tests_folder_add;
 #[cfg(test)]
 mod tests_folder_drop;
@@ -393,6 +398,8 @@ mod tests_footer_switches;
 mod tests_footer_tooltips;
 #[cfg(test)]
 mod tests_genfill_retired;
+#[cfg(test)]
+mod tests_genfill_send;
 #[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
@@ -422,7 +429,11 @@ mod tests_hover_pointer;
 #[cfg(test)]
 mod tests_i18n_coverage;
 #[cfg(test)]
+mod tests_i18n_english;
+#[cfg(test)]
 mod tests_i18n_sweep;
+#[cfg(test)]
+mod tests_id_clash;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_immich_ui;
 #[cfg(test)]
@@ -639,6 +650,8 @@ mod tests_rules_editor;
 mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
+#[cfg(test)]
+mod tests_second_menu;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
@@ -1376,6 +1389,8 @@ pub struct LccApp {
     /// This frame's input carries synthetic events (an agent's or a script's, [`Self::synthetic`]):
     /// what only the user may do (allow a plug-in's permission) ignores a click in it.
     pub(crate) synthetic_frame: bool,
+    /// Where a send to a paid service stands: the person's press, and when something else last acted.
+    pub(crate) send_ui: panels::genfill_send::SendUi,
     /// Input the test harness gives as the user's ([`headless::Headless::click_as_user`]): one
     /// event per frame, never marked synthetic. Nothing outside the harness fills it.
     pub(crate) user_events: Vec<egui::Event>,
@@ -1426,6 +1441,9 @@ pub struct LccApp {
     /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
     /// drag that runs several commands is one interaction, and tells of its first failure once.
     reported_pass: Option<u64>,
+    /// The last command that failed, with its message, so that the message can be shown with what failed
+    /// ([`LccApp::as_shown`]).
+    failed_command: Option<(String, String)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1446,6 +1464,8 @@ pub struct LccApp {
     /// Takes a click away from an open popup, or from a text field onto a photo, out of the events, so it only
     /// dismisses what was open (`popup_guard`).
     pub(crate) popup_shield: popup_guard::Shield,
+    /// The key that closed a dropdown and is still held: its repeats are dropped (`popup_typeahead`).
+    popup_held: Option<egui::Key>,
     /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
     touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
@@ -1996,6 +2016,7 @@ impl LccApp {
             plugins_seen: None,
             synthetic: vec![],
             synthetic_frame: false,
+            send_ui: Default::default(),
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
@@ -2015,6 +2036,7 @@ impl LccApp {
             pending_picks: vec![],
             pending_job: None,
             reported_pass: None,
+            failed_command: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -2024,6 +2046,7 @@ impl LccApp {
             pointer_repair: pointer_repair::PointerRepair::default(),
             touch_cancel: pointer_repair::TouchCancel::default(),
             popup_shield: popup_guard::Shield::default(),
+            popup_held: None,
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -2249,7 +2272,9 @@ impl LccApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
-        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e)).inspect_err(|message| {
+            self.failed_command = Some((id.to_string(), message.clone()));
+        })
     }
 
     /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
@@ -2283,7 +2308,10 @@ impl LccApp {
             Err(e) if e.kind == ErrorKind::Cancelled => None,
             Err(e) => match self.ask_about(id, again, e) {
                 Ok(reply) => Some(reply),
-                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+                Err(message) => {
+                    self.failed_command = Some((id.to_string(), message.clone()));
+                    self.report_once(ctx, Err::<Value, String>(message))
+                }
             },
         }
     }
@@ -2362,6 +2390,9 @@ impl LccApp {
         let result = self.run_typed_inner(id, params);
         // Grid is in one place: a command that put it on both displays hands it to whoever asked
         second_swap::reconcile(self, before);
+        if let Err(e) = &result {
+            self.failed_command = Some((id.to_string(), e.message.clone()));
+        }
         result
     }
 
@@ -2623,7 +2654,9 @@ impl LccApp {
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
                     let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
+                    let copied = serde_json::from_value::<Vec<String>>(v["linkedCopied"].clone()).unwrap_or_default();
+                    let said = left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter();
+                    for message in said.chain(backup_ui::linked_message(&linked)).chain(backup_ui::read_through_message(&copied)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
@@ -2632,6 +2665,8 @@ impl LccApp {
         match &r {
             Err(e) => {
                 log::warn!("{id}: {e}");
+                // recorded here too: the toasts below come before this command returns
+                self.failed_command = Some((id.to_string(), e.message.clone()));
                 self.ui.status = e.message.clone();
                 self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
@@ -2657,7 +2692,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.aiKeywords" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2676,7 +2712,8 @@ impl LccApp {
                             ctx.request_repaint();
                         }
                     } else {
-                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                        let text = self.as_shown(e.message.clone());
+                        self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                     }
                 } else if id == "photo.autoOrient" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
@@ -2715,7 +2752,8 @@ impl LccApp {
                             }
                         }
                         _ => {
-                            self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                            let text = self.as_shown(e.message.clone());
+                            self.ui.show_toast(Toast::new(ToastKind::Error, text, now));
                         }
                     }
                 }
@@ -3093,7 +3131,27 @@ impl LccApp {
 
     /// A toast for an error the user has to read and act on. For a `Result`, use [`LccApp::report`].
     pub fn toast_error(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        let text = self.as_shown(text.into());
         self.toast_as(ctx, ToastKind::Error, text);
+    }
+
+    /// Note that engine command `id`, run on the session directly (so [`LccApp::run`] didn't see it), failed with
+    /// `message`: a toast or status line of that message then says first what failed. Call it before the toast.
+    pub(crate) fn command_failed(&mut self, id: &str, message: impl Into<String>) {
+        self.failed_command = Some((id.to_string(), message.into()));
+    }
+
+    /// `text` as a person reads it on a toast or the status line: translated when it can be
+    /// ([`command_error::translated`]), else the message of the command that failed last says first what failed
+    /// ([`command_error::with_lead_in`]), and anything else stays as it is.
+    pub(crate) fn as_shown(&self, text: String) -> String {
+        if let Some(translated) = command_error::translated(&text) {
+            return translated;
+        }
+        match &self.failed_command {
+            Some((id, message)) if *message == text => command_error::with_lead_in(id, text),
+            _ => text,
+        }
     }
 
     /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
@@ -3476,6 +3534,7 @@ impl LccApp {
 
     fn logic_frame(&mut self, ctx: &egui::Context) {
         popup_typeahead::navigate(ctx);
+        self.popup_held = popup_typeahead::held_key(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
@@ -3680,6 +3739,11 @@ impl LccApp {
         read_originals::tick(self);
         self.lap(&mut lap, "logic.readOriginals");
         tasks::poll(self, ctx);
+        // a paid fill asks before each request: answered here, so a hidden window doesn't hold it up
+        self.session.genfill_answer_waiting();
+        if self.session.genfill.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.lap(&mut lap, "logic.tasks");
         #[cfg(not(target_arch = "wasm32"))]
         panels::update::poll(self, ctx);
@@ -3733,7 +3797,7 @@ impl LccApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
-            const LABEL: &str = "Auto Import";
+            const LABEL: &str = lcc_brand::msgid("Auto Import");
             let now = ctx.input(|i| i.time);
             if ready
                 && now - self.ui.auto_import_at >= 3.0
@@ -4287,6 +4351,7 @@ impl LccApp {
         self.pointer_repair.repair(raw, synthetic_pointer);
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
+        popup_typeahead::drop_held(raw, &mut self.popup_held);
         modern::after_input(self, raw);
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
@@ -4331,6 +4396,9 @@ impl LccApp {
             raw.hovered_files = self.drop_hover.iter().map(|p| egui::HoveredFile { path: file(p), ..Default::default() }).collect();
         }
         self.synthetic_frame = !self.synthetic.is_empty();
+        if self.synthetic_frame {
+            panels::genfill_send::outside(self);
+        }
         if self.synthetic.is_empty() {
             if !self.user_events.is_empty() {
                 let e = self.user_events.remove(0);
@@ -4564,7 +4632,8 @@ impl LccApp {
         self.layout(ui);
         popup_guard::end(self, &ctx);
         self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
-        popup_typeahead::settle(ui.ctx());
+        popup_typeahead::settle(ui.ctx(), keyboard::modal_open(self));
+        focus_ring::paint(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
 
@@ -4611,6 +4680,7 @@ impl LccApp {
         self.lap(&mut lap, "prep.tick");
         if !held {
             crate::panels::genfill::frame(self, &ctx);
+            crate::panels::genfill_send::frame(self, &ctx);
         }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {

@@ -5,6 +5,7 @@
 //! dragged onto a group move into it. The same commands and widget ids as the list of the Classic
 //! layout, where the groups fold and the presets hang under them.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Align, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -389,14 +390,14 @@ fn group_row(
                 *renaming = Some((h.name.to_string(), h.name.to_string()));
             }
             let (icon, tip) = if h.all_hidden {
-                (Icon::EyeOff, "Show the group in the Presets panel")
+                (Icon::EyeOff, lcc_brand::msgid("Show the group in the Presets panel"))
             } else {
-                (Icon::Eye, "Hide the group from the Presets panel")
+                (Icon::Eye, lcc_brand::msgid("Hide the group from the Presets panel"))
             };
             if plain_icon(ui, k(1), &format!("{}GroupHide:{}", h.key, h.name), icon, h.all_hidden, h.count > 0, tip).clicked() {
                 out = Some(GroupAction::Hide(!h.all_hidden));
             }
-            let tip = if h.deletable { "Delete Group" } else { "Groups with built-in presets can be hidden, not deleted" };
+            let tip = if h.deletable { "Delete Group" } else { lcc_brand::msgid("Groups with built-in presets can be hidden, not deleted") };
             if plain_icon(ui, k(2), &format!("{}GroupDelete:{}", h.key, h.name), Icon::Trash, false, h.deletable, tip).clicked() {
                 out = Some(GroupAction::Delete);
             }
@@ -507,7 +508,7 @@ fn preset_row(
     // At Import: a tick box
     let square = Rect::from_center_size(pos2(at_x, cy), vec2(s.grid.tick, s.grid.tick));
     let hit = Rect::from_center_size(square.center(), vec2(KEY_W, h));
-    let tip = if at_import { "Take out of At Import" } else { "At Import: shown first when importing" };
+    let tip = if at_import { lcc_brand::msgid("Take out of At Import") } else { lcc_brand::msgid("At Import: shown first when importing") };
     let r = ui.interact(hit, ui.id().with(("atImport", &id)), Sense::click());
     register(ui.ctx(), format!("icon:presetsManagerAtImport:{id}"), hit);
     let state = look::parts::state_of(&r, Is { selected: at_import, enabled: true });
@@ -538,7 +539,7 @@ fn preset_row(
         let g = g.on_hover_text(tr("Group"));
         egui::Popup::menu(&g).show(|ui| {
             ui.set_min_width(200.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
                 for gr in groups {
                     if ui.selectable_label(*gr == p.group, gr.as_str()).clicked() {
                         actions.push(("preset.move", json!({"id": id, "group": gr})));

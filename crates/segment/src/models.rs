@@ -102,8 +102,8 @@ pub const DESCRIBE_FILES: &[FileSpec<'static>] = &[
 pub const DESCRIBE: ModelInfo = ModelInfo {
     key: "describe",
     dir_name: "owlv2-base-patch16-ensemble",
-    title: "OWLv2 object finder",
-    purpose: "Describe: select what you type (with SAM 2.1)",
+    title: lcc_brand::msgid("OWLv2 object finder"),
+    purpose: lcc_brand::msgid("Describe: select what you type (with SAM 2.1)"),
     files: DESCRIBE_FILES,
     license_name: "Apache-2.0",
     license_url: "https://huggingface.co/google/owlv2-base-patch16-ensemble",
@@ -129,7 +129,7 @@ pub const SAM2: ModelInfo = ModelInfo {
     key: "sam2",
     dir_name: "sam2.1-hiera-tiny",
     title: "SAM 2.1",
-    purpose: "Object masks: click what to select (an open alternative to SAM 3)",
+    purpose: lcc_brand::msgid("Object masks: click what to select (an open alternative to SAM 3)"),
     files: SAM2_FILES,
     license_name: "Apache-2.0",
     license_url: "https://github.com/facebookresearch/sam2/blob/main/LICENSE",
@@ -145,7 +145,7 @@ pub const DEPTH: ModelInfo = ModelInfo {
     key: "depth",
     dir_name: "depth-anything-v2-small",
     title: "Depth Anything V2 Small",
-    purpose: "Depth Range masks: how near or far each part of a photo is",
+    purpose: lcc_brand::msgid("Depth Range masks: how near or far each part of a photo is"),
     files: DEPTH_FILES,
     license_name: "Apache-2.0",
     license_url: "https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf",
@@ -172,8 +172,8 @@ pub const SCENE_FILES: &[FileSpec<'static>] = &[
 pub const SCENE: ModelInfo = ModelInfo {
     key: "scene",
     dir_name: "eomt-s-coco",
-    title: "EoMT scene",
-    purpose: "Sky, Landscape and People masks: what is sky, water, plants or a person",
+    title: lcc_brand::msgid("EoMT scene"),
+    purpose: lcc_brand::msgid("Sky, Landscape and People masks: what is sky, water, plants or a person"),
     files: SCENE_FILES,
     license_name: "MIT",
     license_url: "https://github.com/tue-mps/eomt/blob/master/LICENSE",
@@ -182,7 +182,7 @@ pub const SCENE: ModelInfo = ModelInfo {
     mirrors_env: "SCENE_MIRRORS",
     offered: true,
     companions: &[],
-    credit: "Trained on COCO (cocodataset.org); COCO annotations © the COCO Consortium, CC BY 4.0",
+    credit: lcc_brand::msgid("Trained on COCO (cocodataset.org); COCO annotations © the COCO Consortium, CC BY 4.0"),
 };
 
 const fn spec(f: &lcc_tflite::models::ModelFile) -> FileSpec<'static> {
@@ -200,8 +200,8 @@ pub const FACE_FILES: &[FileSpec<'static>] = &[spec(TF_FACE)];
 pub const PEOPLE: ModelInfo = ModelInfo {
     key: lcc_tflite::models::PEOPLE.key,
     dir_name: lcc_tflite::models::PEOPLE.dir_name,
-    title: "MediaPipe people",
-    purpose: "Retouch: face and body skin (Smooth Skin, Find Blemishes)",
+    title: lcc_brand::msgid("MediaPipe people"),
+    purpose: lcc_brand::msgid("Retouch: face and body skin (Smooth Skin, Find Blemishes)"),
     files: PEOPLE_FILES,
     license_name: lcc_tflite::models::PEOPLE.license_name,
     license_url: lcc_tflite::models::PEOPLE.license_url,
@@ -216,8 +216,8 @@ pub const PEOPLE: ModelInfo = ModelInfo {
 pub const FACE: ModelInfo = ModelInfo {
     key: lcc_tflite::models::FACE.key,
     dir_name: lcc_tflite::models::FACE.dir_name,
-    title: "MediaPipe faces",
-    purpose: "Faces: Detect Faces, eyes, lips and teeth for Retouch",
+    title: lcc_brand::msgid("MediaPipe faces"),
+    purpose: lcc_brand::msgid("Faces: Detect Faces, eyes, lips and teeth for Retouch"),
     files: FACE_FILES,
     license_name: lcc_tflite::models::FACE.license_name,
     license_url: lcc_tflite::models::FACE.license_url,
@@ -253,16 +253,16 @@ pub const MIGAN: ModelInfo = ModelInfo {
     key: "migan",
     dir_name: "migan-512",
     title: "MI-GAN",
-    purpose: "Content-Aware fill for Remove (small and fast; the default)",
+    purpose: lcc_brand::msgid("Content-Aware fill for Remove (small and fast; the default)"),
     files: MIGAN_FILES,
     license_name: "MIT",
     license_url: "https://github.com/Picsart-AI-Research/MI-GAN/blob/main/LICENSE-WEIGHTS",
     page_url: "https://github.com/Picsart-AI-Research/MI-GAN",
-    default_mirrors: &["https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64"],
+    default_mirrors: &["https://huggingface.co/andraniksargsyan/migan/resolve/1538c135034b8cfe7a8472f34d09c8a5a45b17a7"],
     mirrors_env: "MIGAN_MIRRORS",
     offered: true,
     companions: &[],
-    credit: "Trained on Places2 (MIT CSAIL).",
+    credit: lcc_brand::msgid("Trained on Places2 (MIT CSAIL)."),
 };
 
 /// LaMa: Apache-2.0 (Samsung Research; the `LICENSE` file of the repository and the Hugging Face model card, checked
@@ -271,7 +271,7 @@ pub const LAMA: ModelInfo = ModelInfo {
     key: "lama",
     dir_name: "lama-512",
     title: "LaMa",
-    purpose: "Content-Aware fill for Remove (large and slower; may fill big areas better)",
+    purpose: lcc_brand::msgid("Content-Aware fill for Remove (large and slower; may fill big areas better)"),
     files: LAMA_FILES,
     license_name: "Apache-2.0",
     license_url: "https://github.com/advimman/lama/blob/main/LICENSE",
@@ -280,7 +280,7 @@ pub const LAMA: ModelInfo = ModelInfo {
     mirrors_env: "LAMA_MIRRORS",
     offered: true,
     companions: &[],
-    credit: "Trained on Places2 (MIT CSAIL).",
+    credit: lcc_brand::msgid("Trained on Places2 (MIT CSAIL)."),
 };
 
 /// FLUX.2 [klein] 4B for generative fill on this computer (issue #1865): the ONNX export
@@ -373,7 +373,9 @@ pub const FLUX2_KLEIN: ModelInfo = ModelInfo {
     key: "flux2-klein",
     dir_name: "flux2-klein-4b",
     title: "FLUX.2 klein 4B",
-    purpose: "Generative Fill on this computer: Remove and Generate with a prompt, nothing sent anywhere (about 6.7 GB; best with a graphics card with 8 GB of memory)",
+    purpose: lcc_brand::msgid(
+        "Generative Fill on this computer: Remove and Generate with a prompt, nothing sent anywhere (about 6.7 GB; best with a graphics card with 8 GB of memory)",
+    ),
     files: FLUX2_KLEIN_FILES,
     license_name: "Apache-2.0",
     license_url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
@@ -385,7 +387,7 @@ pub const FLUX2_KLEIN: ModelInfo = ModelInfo {
         file: FLUX2_KLEIN_TOKENIZER,
         base: "https://huggingface.co/cgb/flux2-klein-4b-onnx-webgpu/resolve/3bffc0efef1d9f84727036cdbc44df3b6ab51131/tokenizer",
     }],
-    credit: "FLUX.2 [klein] by Black Forest Labs; text encoder Qwen3-4B by Alibaba Cloud (Apache-2.0); ONNX export by cgb.",
+    credit: lcc_brand::msgid("FLUX.2 [klein] by Black Forest Labs; text encoder Qwen3-4B by Alibaba Cloud (Apache-2.0); ONNX export by cgb."),
 };
 
 /// Every model of this registry, in display order.

@@ -101,6 +101,8 @@ impl Photos {
             }
         }
         let cell = 150.0_f32;
+        // The demo is its own workspace without the app's UI crate, so it has no focus-following list.
+        #[allow(clippy::disallowed_methods)]
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);

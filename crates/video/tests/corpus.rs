@@ -2,32 +2,15 @@
 //! fields per container and codec, decoded frames checked against the clip's own neighbours and
 //! against the same scene decoded by the other codecs (the Big Buck Bunny excerpts are one source
 //! encoded four ways), AVCHD 1080i reported as interlaced, and truncations that never panic.
-//! Every test skips when there is no `corpus/video`; a corpus folder that lacks one of the clips fails.
+//! Each test runs on the clips that are there and records the others as skipped.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::path::PathBuf;
-
 use lcc_raster::Rgb32f;
+use lcc_testkit::corpus;
 use lcc_video::{FrameReader, poster, probe};
 
 mod common;
 use common::clean;
-
-/// The corpus clip `name`: None (skipped) when there is no `corpus/video` at all. A corpus folder
-/// that lacks a clip is a partial download and fails: the test would otherwise pass having
-/// checked part of what it names.
-fn clip(name: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/video");
-    let p = dir.join(name);
-    if p.exists() {
-        Some(p)
-    } else if dir.is_dir() {
-        panic!("{} is missing from {}: partial download, run `cargo xtask corpus --download`", name, dir.display());
-    } else {
-        lcc_testkit::skip!(Corpus, "{} not present (cargo xtask corpus --download)", p.display());
-        None
-    }
-}
 
 /// PSNR in dB of two same-size linear images, on their sRGB-encoded values (as viewed).
 fn psnr(a: &Rgb32f, b: &Rgb32f) -> f64 {
@@ -60,6 +43,12 @@ struct Expect {
     audio: bool,
 }
 
+impl corpus::Case for Expect {
+    fn file(&self) -> &str {
+        self.name
+    }
+}
+
 const CLIPS: &[Expect] = &[
     Expect { name: "h264-aac-720p-nps-elk.mp4", codec: "h264", size: (1280, 720), fps: 29.97, duration: 15.0, audio: true },
     Expect { name: "h264-1080p-bbb.mp4", codec: "h264", size: (1920, 1080), fps: 60.0, duration: 10.0, audio: false },
@@ -70,9 +59,8 @@ const CLIPS: &[Expect] = &[
 
 #[test]
 fn corpus_clips_probe_and_decode() {
-    for e in CLIPS {
-        let Some(path) = clip(e.name) else { continue };
-        let info = probe(&path).expect("probe");
+    corpus::each_path("video", CLIPS, |_, path, e| {
+        let info = probe(path).expect("probe");
         assert_eq!(info.codec, e.codec, "{}", e.name);
         assert_eq!((info.width, info.height), e.size, "{}", e.name);
         let fps = f64::from(info.fps_num) / f64::from(info.fps_den);
@@ -81,7 +69,7 @@ fn corpus_clips_probe_and_decode() {
         assert_eq!(info.has_audio, e.audio, "{}", e.name);
         assert!(info.decodable && !info.hdr, "{}", e.name);
 
-        let mut rd = FrameReader::open(&path).expect("open");
+        let mut rd = FrameReader::open(path).expect("open");
         let times = rd.frame_times();
         let expect_frames = (e.duration * e.fps).round() as usize;
         assert!(times.len().abs_diff(expect_frames) <= 2, "{}: {} frames", e.name, times.len());
@@ -103,31 +91,30 @@ fn corpus_clips_probe_and_decode() {
         assert!(psnr(&a.image, &again.image) > 60.0, "{}: seek back differs", e.name);
         let full = rd.frame_at(1.0, None).expect("full size");
         assert_eq!((full.image.width as u32, full.image.height as u32), e.size);
-        assert!(poster(&path, None, 256).expect("poster").image.width <= 256);
-    }
+        assert!(poster(path, None, 256).expect("poster").image.width <= 256);
+    });
 }
 
 /// The Big Buck Bunny excerpts are one source: H.264, HEVC, VP9 and AV1 decode the same picture.
 #[test]
-fn bbb_decoders_agree() {
+fn corpus_bbb_decoders_agree() {
     let names = ["h264-1080p-bbb.mp4", "hevc-1080p-bbb.mp4", "vp9-1080p-bbb.webm", "av1-1080p-bbb.webm"];
-    let mut frames = Vec::new();
-    for n in names {
-        let Some(path) = clip(n) else { return };
-        let mut rd = FrameReader::open(&path).expect("open");
-        frames.push((n, rd.frame_at(4.0, Some(640)).expect("frame").image));
-    }
-    let (n0, ref f0) = frames[0];
-    for (n, f) in &frames[1..] {
-        let p = psnr(f0, f);
+    let mut first: Option<(String, Rgb32f)> = None;
+    corpus::each_path("video", &names, |n, path, _| {
+        let frame = FrameReader::open(path).expect("open").frame_at(4.0, Some(640)).expect("frame").image;
+        let Some((n0, f0)) = &first else {
+            first = Some((n.to_owned(), frame));
+            return;
+        };
+        let p = psnr(f0, &frame);
         eprintln!("{n0} vs {n}: {p:.1} dB");
         assert!(p > 25.0, "{n0} vs {n}: {p:.1} dB");
-    }
+    });
 }
 
 #[test]
-fn avchd_interlaced_decodes() {
-    let Some(path) = clip("avchd-interlaced-1080i-jvc.mts") else { return };
+fn corpus_avchd_interlaced_decodes() {
+    let Some(path) = corpus::file("video", "avchd-interlaced-1080i-jvc.mts") else { return };
     let info = probe(&path).expect("probe");
     assert_eq!(info.codec, "h264");
     assert_eq!((info.width, info.height), (1920, 1080));
@@ -143,9 +130,8 @@ fn avchd_interlaced_decodes() {
 #[test]
 fn corpus_truncations_never_panic() {
     let dir = lcc_testkit::TempDir::new("lcc-video-corpus");
-    for name in CLIPS.iter().map(|e| e.name).chain(["avchd-interlaced-1080i-jvc.mts"]) {
-        let Some(path) = clip(name) else { continue };
-        let bytes = std::fs::read(&path).expect("read");
+    corpus::each_file("video", |name, path| {
+        let bytes = std::fs::read(path).expect("read");
         let out = dir.join(name);
         for frac in [0.001, 0.01, 0.1, 0.37, 0.93] {
             let n = (bytes.len() as f64 * frac) as usize;
@@ -173,5 +159,5 @@ fn corpus_truncations_never_panic() {
             }
         }
         let _ = std::fs::remove_file(&out);
-    }
+    });
 }

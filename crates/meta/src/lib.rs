@@ -18,6 +18,8 @@ pub mod colour_source;
 mod container;
 pub mod cr3;
 mod datetime;
+mod text_codes;
+pub use text_codes::{MONTHS, TextCodes};
 mod exif;
 pub mod fits;
 pub mod focus;

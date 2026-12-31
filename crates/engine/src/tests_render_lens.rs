@@ -144,7 +144,9 @@ fn the_generative_fill_plan_of_a_preview_only_raw_has_no_lens_warp() {
             let mut d = (*s.develop_of(id).unwrap()).clone();
             d.spots = vec![spot.clone()];
             s.set_develop(id, d, "test").unwrap();
-            crate::cmd::genfill::plan_json(s, id, 0, lcc_genfill::cloud::DEFAULT, 1, false).expect("the spot is on the photo").0
+            crate::cmd::genfill::plan_json(s, id, 0, lcc_genfill::cloud::DEFAULT, 1, lcc_genfill::cloud::Intent::Edit)
+                .expect("the spot is on the photo")
+                .0
         };
         let (preview_plan, bare_plan) = (plan(&mut s, preview), plan(&mut s, bare));
         assert_eq!(preview_plan, bare_plan, "k {k}: a render with no lens warp is planned as one with no lens");

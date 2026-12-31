@@ -1,0 +1,39 @@
+# Advisory: `cargo xtask rules` (docs/ci.md, "Repository rules check"). Not a required check.
+# It builds and runs `xtask` from the pull request, so it is an ordinary `pull_request` run that waits
+# for approval like `ci` (never make it `pull_request_target`).
+name: rules
+
+on:
+  pull_request:
+    branches: [staging]
+
+concurrency:
+  group: rules-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  rules:
+    name: Repository rules (advisory)
+    runs-on: [self-hosted, Linux, X64, lcc]
+    # the whole job: the rules are cheap, and it runs on every push to a pull request
+    timeout-minutes: 2
+    defaults:
+      run:
+        shell: nice -n 19 bash -e {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Keep the build cache between runs
+        run: echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/lcc-ci-target-$RUNNER_NAME}" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/sccache
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: "1.100.1"
+      - run: cargo xtask rules

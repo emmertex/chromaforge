@@ -14,6 +14,8 @@ workspace = true
 lcc-readcap = { workspace = true }
 # the sandbox and manifest checks shared with the pixel-filter host
 lcc-pluginkit = { workspace = true }
+# `fs.freeSpace`, and flushing writes with the fallback for shares that refuse the full flush.
+lcc-sysmem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -29,8 +31,6 @@ wasmi = { version = "2.0.0", default-features = false, features = ["std", "valid
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-net = { workspace = true }
-# `fs.freeSpace`: the free space on a drive.
-lcc-sysmem = { workspace = true }
 
 [dev-dependencies]
 # WebAssembly text -> binary for the hostile-module fixtures (Apache-2.0 WITH LLVM-exception).

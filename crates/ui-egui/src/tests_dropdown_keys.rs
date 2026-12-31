@@ -301,7 +301,7 @@ fn a_focus_on_a_widget_nothing_drew_is_dropped_before_the_pass_ends() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         ui.ctx().memory_mut(|m| m.request_focus(ghost));
         kept = ui.ctx().memory(|m| m.focused());
-        crate::popup_typeahead::settle(ui.ctx());
+        crate::popup_typeahead::settle(ui.ctx(), false);
         left = ui.ctx().memory(|m| m.focused());
     });
     out.textures_delta.clear();
@@ -768,4 +768,320 @@ fn a_dropdown_opened_with_enter_chooses_with_the_arrows_and_enter() {
     h.settle(SETTLE);
     key_down_then_up(&mut h, "Enter");
     assert_eq!(edge(&h), Some(5120), "typing 5 moved to 5120 px, and Enter chose it");
+}
+
+fn focused(h: &Headless) -> Option<egui::Id> {
+    h.view.ctx.memory(|m| m.focused())
+}
+
+/// The field Tab reaches from the focused one, which keeps the focus afterwards.
+fn field_after(h: &mut Headless) -> Option<egui::Id> {
+    let here = focused(h);
+    key_down_then_up(h, "Tab");
+    let next = focused(h);
+    ask(h, "ui.key", json!({"key": "Tab", "shift": true}));
+    h.settle(SETTLE);
+    assert_eq!(focused(h), here, "Shift+Tab comes back");
+    next
+}
+
+fn open_dialogs(h: &Headless) -> (bool, bool) {
+    (h.app.ui.dialog.is_some(), h.app.catalog_ui.dialog.is_some())
+}
+
+#[test]
+fn esc_on_a_dropdown_opened_from_the_keyboard_gives_the_focus_back_to_its_button() {
+    for o in OPENERS {
+        let mut h = filter_bar_at(268.0, 270.0);
+        (o.show)(&mut h);
+        let dialog = open_dialogs(&h);
+        tab_to(&mut h, o.widget);
+        let button = focused(&h);
+        for _ in 0..2 {
+            key_down_then_up(&mut h, "Enter");
+            assert!(egui::Popup::is_any_open(&h.view.ctx), "{}: Enter opens the list", o.what);
+            key_down_then_up(&mut h, "Escape");
+            assert!(!egui::Popup::is_any_open(&h.view.ctx), "{}: Esc closes it", o.what);
+            assert_eq!(focused(&h), button, "{}: the focus is back on the button", o.what);
+            assert_eq!(open_dialogs(&h), dialog, "{}: the dialog stays open", o.what);
+        }
+        // the next Esc does what it does on a button whose list was never opened
+        let mut plain = filter_bar_at(268.0, 270.0);
+        (o.show)(&mut plain);
+        tab_to(&mut plain, o.widget);
+        for press in ["one", "two"] {
+            key_down_then_up(&mut h, "Escape");
+            key_down_then_up(&mut plain, "Escape");
+            assert_eq!(open_dialogs(&h), open_dialogs(&plain), "{}: Esc {press} after the list", o.what);
+        }
+    }
+}
+
+#[test]
+fn a_choice_made_with_enter_or_space_moves_the_focus_to_the_next_field() {
+    for o in OPENERS.iter().filter(|o| o.widget.starts_with("combo:")) {
+        for key in ["Enter", "Space"] {
+            let mut h = filter_bar_at(268.0, 270.0);
+            (o.show)(&mut h);
+            let dialog = open_dialogs(&h);
+            tab_to(&mut h, o.widget);
+            let next = field_after(&mut h);
+            let form = |h: &Headless| {
+                let catalog = match &h.app.catalog_ui.dialog {
+                    Some(crate::catalog_ui::CatalogDialog::Settings { settings }) => settings.to_string(),
+                    _ => String::new(),
+                };
+                format!("{:?} {catalog}", h.app.ui.dialog)
+            };
+            let before = form(&h);
+            key_down_then_up(&mut h, "Enter");
+            // (the list opens on its current choice, so this changes nothing in the form)
+            key_down_then_up(&mut h, key);
+            assert!(!egui::Popup::is_any_open(&h.view.ctx), "{}: {key} chooses and closes", o.what);
+            assert_eq!(focused(&h), next, "{}: {key} moves on as Tab would", o.what);
+            assert_eq!(open_dialogs(&h), dialog, "{}: {key} doesn't press the dialog's button", o.what);
+            assert_eq!(form(&h), before, "{}: {key} doesn't act on the field reached", o.what);
+            // Esc from there is the field's own, as on any field
+            let mut plain = filter_bar_at(268.0, 270.0);
+            (o.show)(&mut plain);
+            tab_to(&mut plain, o.widget);
+            key_down_then_up(&mut plain, "Tab");
+            for press in ["one", "two"] {
+                key_down_then_up(&mut h, "Escape");
+                key_down_then_up(&mut plain, "Escape");
+                assert_eq!(open_dialogs(&h), open_dialogs(&plain), "{}: Esc {press} after a choice", o.what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dropdown_closed_with_the_mouse_gives_no_focus_back() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    run_command(&mut h, "dialog.catalogSettings", json!({}));
+    tab_to(&mut h, "combo:catalogEdge");
+    let button = focused(&h);
+    key_down_then_up(&mut h, "Enter");
+    assert!(egui::Popup::is_any_open(&h.view.ctx), "Enter opens the list");
+    // a click in the corner of the screen, away from the list and the window
+    ask(&mut h, "ui.click", json!({"x": 5.0, "y": 5.0}));
+    h.settle(SETTLE);
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "the click closes the list");
+    assert_ne!(focused(&h), button, "the mouse moved on: the focus isn't pulled back to the button");
+}
+
+#[test]
+fn a_day_chosen_in_the_calendar_from_the_keyboard_moves_on() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    rule_editor_with_a_date_rule(&mut h);
+    tab_to(&mut h, "datePicker:rules-0");
+    let next = field_after(&mut h);
+    let button = focused(&h);
+    key_down_then_up(&mut h, "Enter");
+    key_down_then_up(&mut h, "Enter");
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "a chosen day closes the calendar");
+    assert_eq!(focused(&h), next, "and moves on");
+    // a key that works in place keeps the calendar and the focus in it; Esc then gives the button the focus
+    shift_tab(&mut h);
+    assert_eq!(focused(&h), button);
+    key_down_then_up(&mut h, "Enter");
+    for _ in 0..8 {
+        key_down_then_up(&mut h, "up");
+    }
+    key_down_then_up(&mut h, "Enter");
+    assert!(egui::Popup::is_any_open(&h.view.ctx), "the calendar's top row works in place");
+    assert!(focus_in_front_menu(&h), "and keeps the focus");
+    key_down_then_up(&mut h, "Escape");
+    assert_eq!(focused(&h), button, "Esc gives it back to the button");
+}
+
+/// A rule on a field at the top of the field list, so that Enter on the open list takes it again.
+fn rule_editor_with_a_rating_rule(h: &mut Headless) {
+    run_command(h, "dialog.smartAlbum", json!({"name": "Rated"}));
+    let Some(crate::state::Dialog::SmartRules { rules, .. }) = &mut h.app.ui.dialog else { panic!("the rule editor is open") };
+    *rules = serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": 3}]})).expect("rules");
+    h.settle(SETTLE);
+}
+
+/// The stops met going forward from the first until one comes round again. `choose` opens each
+/// dropdown on the way and takes its current item, which changes nothing in the form.
+fn walk(what: &str, show: &dyn Fn(&mut Headless), choose: bool) -> (Vec<egui::Id>, usize) {
+    let mut h = filter_bar_at(268.0, 270.0);
+    show(&mut h);
+    let dialog = open_dialogs(&h);
+    key_down_then_up(&mut h, "Tab");
+    let (mut stops, mut chosen) = (Vec::new(), 0);
+    for _ in 0..300 {
+        let Some(here) = focused(&h) else { panic!("{what}: the focus is never lost, after {} stops", stops.len()) };
+        if stops.contains(&here) {
+            return (stops, chosen);
+        }
+        stops.push(here);
+        let dropdown = |w: &str| ["combo:", "ruleField:", "datePicker:"].iter().any(|p| w.starts_with(p));
+        if choose && h.app.widgets.iter().any(|(w, r)| dropdown(w) && has_focus(&h, r.center())) {
+            key_down_then_up(&mut h, "Enter");
+            // (a rule's field in a group: the first Enter opens its submenu)
+            for _ in 0..3 {
+                if egui::Popup::is_any_open(&h.view.ctx) {
+                    key_down_then_up(&mut h, "Enter");
+                }
+            }
+            assert!(!egui::Popup::is_any_open(&h.view.ctx), "{what}: Enter chooses");
+            chosen += 1;
+        } else {
+            key_down_then_up(&mut h, "Tab");
+        }
+        assert_eq!(open_dialogs(&h), dialog, "{what}: the dialog stays open");
+    }
+    panic!("{what}: Tab never came round");
+}
+
+#[test]
+fn a_dialog_can_be_filled_in_from_the_keyboard_without_losing_the_focus() {
+    // (each with the dropdowns it has to choose in on the way, at least)
+    let dialogs: [(&str, fn(&mut Headless), usize); 4] = [
+        ("Export", |h| run_command(h, "dialog.export", json!({})), 2),
+        ("Settings", |h| run_command(h, "app.settings", json!({"tab": "general"})), 1),
+        ("Smart Collection", rule_editor_with_a_rating_rule, 1),
+        ("Catalog Settings", |h| run_command(h, "dialog.catalogSettings", json!({})), 4),
+    ];
+    for (what, show, dropdowns) in dialogs {
+        let (plain, _) = walk(what, &show, false);
+        let (filled, chosen) = walk(what, &show, true);
+        assert!(chosen >= dropdowns, "{what}: chose in {chosen} dropdowns of {dropdowns}");
+        let differs = plain.iter().zip(&filled).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "{what}: the order differs from Tab's alone ({:?})", differs.map(|n| (plain.get(n), filled.get(n))));
+        assert_eq!(filled.len(), plain.len(), "{what}: every stop is reached");
+    }
+}
+
+fn shift_tab(h: &mut Headless) -> Option<egui::Id> {
+    ask(h, "ui.key", json!({"key": "Tab", "shift": true}));
+    h.settle(SETTLE);
+    focused(h)
+}
+
+#[test]
+fn a_choice_that_changes_the_rule_moves_on_to_the_field_drawn_after_it() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    rule_editor_with_a_date_rule(&mut h);
+    let rule = |h: &Headless| match &h.app.ui.dialog {
+        Some(crate::state::Dialog::SmartRules { rules, .. }) => format!("{:?}", rules.rules.first()),
+        _ => String::new(),
+    };
+    tab_to(&mut h, "ruleField:rules-0");
+    let field = focused(&h);
+    let before = rule(&h);
+    key_down_then_up(&mut h, "Enter");
+    ask(&mut h, "ui.text", json!({"text": "rating"}));
+    h.settle(SETTLE);
+    key_down_then_up(&mut h, "Enter");
+    assert_ne!(rule(&h), before, "typing and Enter chose another field");
+    let operator = focused(&h);
+    assert_eq!(shift_tab(&mut h), field, "the choice moved to the field after the dropdown, as the rule is drawn now");
+    key_down_then_up(&mut h, "Tab");
+    assert_eq!(focused(&h), operator);
+    // the operator is a dropdown too
+    let value = field_after(&mut h);
+    key_down_then_up(&mut h, "Enter");
+    assert!(egui::Popup::is_any_open(&h.view.ctx), "Enter opens the operators");
+    key_down_then_up(&mut h, "Enter");
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "Enter chooses one");
+    assert_eq!(focused(&h), value, "and moves on to the value");
+    assert_eq!(open_dialogs(&h), (true, false), "the editor stays open");
+}
+
+/// The key that chose, held on: the window keeps sending it, unmarked, and a space with each Space.
+#[test]
+fn a_choosing_key_held_down_does_not_press_or_type_into_what_the_focus_moves_to() {
+    // the last dropdown of Catalog Settings has a button after it; Export's first has a text box
+    for (command, widget, key) in
+        [("dialog.catalogSettings", "combo:catalogAtImport", "Enter"), ("dialog.export", "combo:exportDestinationMode", "Space")]
+    {
+        let mut h = filter_bar_at(268.0, 270.0);
+        run_command(&mut h, command, json!({}));
+        let dialog = open_dialogs(&h);
+        tab_to(&mut h, widget);
+        key_down_then_up(&mut h, "Enter");
+        ask(&mut h, "ui.key", json!({"key": key, "action": "down"}));
+        let reached = focused(&h);
+        let form = format!("{:?}", h.app.ui.dialog);
+        for _ in 0..3 {
+            ask(&mut h, "ui.key", json!({"key": key, "action": "down"}));
+            if key == "Space" {
+                ask(&mut h, "ui.text", json!({"text": " "}));
+            }
+        }
+        h.settle(SETTLE);
+        assert_eq!(open_dialogs(&h), dialog, "{key} held: nothing is pressed");
+        assert_eq!(format!("{:?}", h.app.ui.dialog), form, "{key} held: nothing is typed");
+        assert_eq!(focused(&h), reached, "{key} held: the focus stays");
+        ask(&mut h, "ui.key", json!({"key": key, "action": "up"}));
+        h.settle(SETTLE);
+        if key == "Enter" {
+            key_down_then_up(&mut h, "Enter");
+            assert_eq!(open_dialogs(&h), (false, false), "a new press does act on the button");
+        }
+    }
+}
+
+#[test]
+fn esc_held_down_leaves_the_focus_on_the_dropdown() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    run_command(&mut h, "dialog.catalogSettings", json!({}));
+    tab_to(&mut h, "combo:catalogEdge");
+    let button = focused(&h);
+    key_down_then_up(&mut h, "Enter");
+    for _ in 0..4 {
+        ask(&mut h, "ui.key", json!({"key": "Escape", "action": "down"}));
+    }
+    h.settle(SETTLE);
+    assert_eq!(focused(&h), button, "the repeats don't take the focus away");
+    assert_eq!(open_dialogs(&h), (false, true), "nor close the dialog");
+    ask(&mut h, "ui.key", json!({"key": "Escape", "action": "up"}));
+}
+
+#[test]
+fn an_item_clicked_in_a_list_opened_from_the_keyboard_gives_no_focus_back() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    run_command(&mut h, "dialog.catalogSettings", json!({}));
+    tab_to(&mut h, "combo:catalogEdge");
+    let button = focused(&h);
+    key_down_then_up(&mut h, "Enter");
+    let row = focused(&h).and_then(|id| h.view.ctx.read_response(id)).map(|r| r.rect.center()).expect("the highlighted item");
+    ask(&mut h, "ui.click", json!({"x": row.x, "y": row.y}));
+    h.settle(SETTLE);
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "the click chooses and closes");
+    assert_ne!(focused(&h), button, "the mouse keeps what it did before");
+}
+
+#[test]
+fn a_dropdown_of_the_main_window_leaves_the_keys_to_its_shortcuts() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    h.app.ui.settings.keymap_set = crate::shortcuts::KeymapSet::Alternative;
+    h.settle(SETTLE);
+    for close in ["Enter", "Escape"] {
+        tab_to(&mut h, "dropdown:filter-faces");
+        key_down_then_up(&mut h, "Enter");
+        assert!(egui::Popup::is_any_open(&h.view.ctx), "Enter opens the list");
+        key_down_then_up(&mut h, close);
+        assert!(!egui::Popup::is_any_open(&h.view.ctx), "{close} closes it");
+        assert_eq!(focused(&h), None, "{close}: nothing is left holding the keys");
+        assert_eq!(owner(&h.app, &h.view.ctx), Owner::Window);
+    }
+}
+
+#[test]
+fn every_settings_page_can_be_filled_in_from_the_keyboard() {
+    let mut chosen_in_all = 0;
+    // (not Shortcuts: a stop for every command, and no dropdown among them; not Sync, where Tab alone
+    // loses the focus partway, dropdown or none)
+    for &(tab, what) in crate::panels::settings::TABS.iter().filter(|(tab, _)| !["shortcuts", "sync"].contains(tab)) {
+        let show = move |h: &mut Headless| run_command(h, "app.settings", json!({"tab": tab}));
+        let (plain, _) = walk(what, &show, false);
+        let (filled, chosen) = walk(what, &show, true);
+        assert_eq!(filled, plain, "{what}: choosing on the way keeps Tab's order and reaches every stop");
+        chosen_in_all += chosen;
+    }
+    assert!(chosen_in_all >= 3, "the pages' dropdowns were chosen in: {chosen_in_all}");
 }

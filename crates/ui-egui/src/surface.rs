@@ -848,6 +848,8 @@ enum Ev {
 }
 
 fn run_event(app: &mut LccApp, e: Ev, now_ms: f64) -> usize {
+    // a control surface is not the person's click on Send
+    crate::panels::genfill_send::outside(app);
     let effects = match e {
         Ev::Input(i) => app.surface.runtime.input(i, now_ms),
         Ev::Act(b, ticks) => app.surface.runtime.act(&b, ticks, now_ms),

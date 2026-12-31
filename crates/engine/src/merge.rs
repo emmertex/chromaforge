@@ -1295,7 +1295,7 @@ impl Session {
         let mut dimensions = MergeDimensions::default();
         let read: ByteReader = match &self.media.file_bytes {
             Some(r) => r.clone(),
-            None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
+            None => Arc::new(|path: &str| crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))),
         };
         let mut seen = std::collections::HashSet::new();
         for id in ids.iter().filter(|id| seen.insert(**id)) {
@@ -1509,11 +1509,10 @@ impl Session {
         let header = match &self.media.file_bytes {
             Some(read) => read(path).map_err(unreadable).map(|bytes| read_header(&bytes)),
             None => (|| -> std::io::Result<_> {
-                let mut file = std::fs::File::open(path)?;
-                let len = file.metadata()?.len();
+                let (mut file, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links)?;
                 let mut prefix = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(HEADER_PREFIX_BYTES)];
                 file.read_exact(&mut prefix)?;
-                Ok(read_header_with(&prefix, len, || std::fs::read(path)))
+                Ok(read_header_with(&prefix, len, || crate::bounded_read::read_media(path).map_err(std::io::Error::from)))
             })()
             .map_err(|e| unreadable(e.to_string())),
         }?;
@@ -1709,7 +1708,7 @@ impl Session {
             .collect();
         let live = |path: &str| match &self.media.file_bytes {
             Some(read) => read(path).ok(),
-            None => std::fs::read(path).ok(),
+            None => crate::bounded_read::read_media(path).ok(),
         };
         if let Some((id, path, _)) =
             candidates.iter().find(|(_, path, deleted)| !*deleted && live(path).is_some_and(|b| lcc_preview::hash_bytes(&b).to_string() == hash))

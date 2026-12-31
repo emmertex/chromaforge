@@ -62,7 +62,7 @@ impl DngReport {
 
 /// Check one file on disk. A file that cannot be read is damaged (it is in the library and should be there).
 pub fn check_file(path: &str) -> DngCheck {
-    match std::fs::read(path) {
+    match crate::bounded_read::read_media(path) {
         Ok(bytes) => check_dng(&bytes),
         Err(e) => DngCheck::Damaged(format!("cannot be read: {e}")),
     }

@@ -120,6 +120,31 @@ impl LibraryLock {
     }
 }
 
+/// A shared hold on a library's lock while it is read without being opened (an import from it): refused while a program
+/// has the library open, and keeping one from opening it until dropped. Writes nothing. A library with no lock file, or
+/// on a file system that cannot lock, is read unprotected, as it is opened.
+pub fn hold_for_reading(dir: &Path) -> Result<Option<File>, LockError> {
+    let unprotected = |why: io::Error| {
+        log::warn!("library {}: can't lock {LOCK} ({why}); reading it without protection against a second program", dir.display());
+        None
+    };
+    let file = match crate::safe_file::open_regular(&dir.join(LOCK), OpenOptions::new().read(true)) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Ok(None),
+        Err(e) => return Ok(unprotected(e)),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => {
+            let owner = crate::safe_file::read_no_follow_max(&dir.join(OWNER), MAX_OWNER_BYTES)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok());
+            Err(LockError::InUse(owner))
+        }
+        Err(TryLockError::Error(e)) => Ok(unprotected(e)),
+    }
+}
+
 impl Drop for LibraryLock {
     /// Remove owner file only if it still matches ours (#3240), then explicitly `unlock()` (#680).
     fn drop(&mut self) {

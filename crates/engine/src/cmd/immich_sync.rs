@@ -35,8 +35,9 @@ use crate::{Result, Session};
 const LIST_PAGES: u32 = 1000;
 /// Most changes a dry run reports.
 const DRY_CAP: usize = 1000;
-/// Most photos one `immich.importPeople` call reads faces for.
-const PEOPLE_CAP: usize = 5000;
+/// Most photos an `immich.importPeople` call that waits for the server reads faces for. One with `background` reads
+/// them all, and hands them over in parts of this many. (Lower in tests, which ask a server for each photo.)
+pub(crate) const PEOPLE_CAP: usize = if cfg!(test) { 100 } else { 5000 };
 
 /// How far past this machine's clock an asset's `updatedAt` may be and still move the sync cursor
 /// (a server clock that runs ahead by minutes is normal).
@@ -264,7 +265,8 @@ fn linked(s: &Session, account: &str) -> Vec<(PhotoId, String)> {
 /// beat anything done in Immich in between.
 fn edit_time(s: &Session, id: PhotoId, last_run: Option<&str>) -> Option<String> {
     let p = s.catalog.photo(id)?;
-    let stamp = p.xmp.filter(|x| x.fingerprint == p.xmp_fingerprint())?;
+    // (by the rule the stamp was made with: one from before the rule changed is not an edit)
+    let stamp = p.xmp.filter(|x| !p.xmp_changed_since(x))?;
     let t = lcc_catalog::dates::local(stamp.file?.mtime)?;
     let at = merge::instant(&t)?;
     if last_run.and_then(merge::instant).is_some_and(|run| at <= run) {
@@ -1252,19 +1254,36 @@ fn linked_targets(s: &Session, p: &Value, account: &str) -> Vec<(PhotoId, String
     linked(s, account).into_iter().filter(|(ph, _)| only.as_ref().is_none_or(|o| o.contains(&ph.0))).collect()
 }
 
-/// What the server side of `immich.importPeople` brings back.
+/// What the server side of `immich.importPeople` brings back: all of it, or one part of a background import.
+#[derive(Default)]
 pub(crate) struct PeopleDone {
     pub(crate) account: String,
     hidden: bool,
+    /// Linked photos were left out (over the cap, or the import was stopped).
     more: bool,
     people: Vec<lcc_immich::types::Person>,
     faces: Vec<(PhotoId, Vec<lcc_immich::types::Face>)>,
     errors: Vec<String>,
-    /// A failure that ends the run (offline, key, permissions): nothing is written.
+    /// A failure that ends the run (offline, key, permissions). The faces read before it are written.
     fatal: Option<ImmichError>,
+    /// Another part follows this one.
+    pub(crate) part: bool,
+    /// Stops the worker that sent this.
+    pub(crate) stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
-/// The server side: the people, then each linked asset's faces (`task`: progress and cancel).
+/// What the parts of a background import taken in so far add up to.
+#[derive(Default)]
+pub(crate) struct PeopleSoFar {
+    pub(crate) photos: usize,
+    added: usize,
+    removed: usize,
+    skipped: usize,
+    errors: Vec<String>,
+}
+
+/// The server side: the people, then each linked asset's faces (`task`: progress and cancel). Every [`PEOPLE_CAP`]
+/// photos go to `send` while there are more to read; the rest is returned.
 fn people_work(
     client: &lcc_immich::Client,
     account: String,
@@ -1272,8 +1291,9 @@ fn people_work(
     hidden: bool,
     more: bool,
     task: Option<&crate::activity::TaskGuard>,
+    send: impl Fn(PeopleDone),
 ) -> PeopleDone {
-    let mut d = PeopleDone { account, hidden, more, people: Vec::new(), faces: Vec::new(), errors: Vec::new(), fatal: None };
+    let mut d = PeopleDone { account, hidden, more, ..Default::default() };
     match client.people_all() {
         Ok(x) => d.people = x,
         Err(e) => {
@@ -1283,8 +1303,20 @@ fn people_work(
     }
     let total = targets.len() as u64;
     for (n, (ph, asset)) in targets.into_iter().enumerate() {
+        if n > 0 && n % PEOPLE_CAP == 0 {
+            send(PeopleDone {
+                account: d.account.clone(),
+                hidden,
+                faces: std::mem::take(&mut d.faces),
+                errors: std::mem::take(&mut d.errors),
+                part: true,
+                stop: task.and_then(|t| t.cancel_flag()),
+                ..Default::default()
+            });
+        }
         if let Some(t) = task {
             if t.is_cancelled() {
+                d.more = true;
                 break;
             }
             t.progress(n as u64, total);
@@ -1301,17 +1333,39 @@ fn people_work(
     d
 }
 
-/// Take the faces in: the photos' regions, as one undo step.
-pub(crate) fn finish_people(s: &mut Session, d: PeopleDone) -> Value {
-    if let Some(e) = &d.fatal {
-        return failure(e);
+/// Take in one part of a background import. The answer comes with the last part, for the whole import.
+pub(crate) fn take_people(s: &mut Session, d: PeopleDone) -> Option<Value> {
+    let mut sum = s.remote.people.remove(&d.account).unwrap_or_default();
+    if !d.part {
+        return Some(finish_people(s, d, sum));
     }
-    let (mut added, mut removed, mut skipped, mut photos) = (0, 0, 0, 0);
+    write_faces(s, &d, &mut sum);
+    s.remote.people.insert(d.account, sum);
+    None
+}
+
+/// Write the last (or only) faces and answer with what the import came to, `sum` being its earlier parts.
+fn finish_people(s: &mut Session, d: PeopleDone, mut sum: PeopleSoFar) -> Value {
+    write_faces(s, &d, &mut sum);
+    let mut v = d.fatal.as_ref().map_or_else(|| json!({"ok": true}), failure);
+    v["photos"] = json!(sum.photos);
+    v["added"] = json!(sum.added);
+    v["removed"] = json!(sum.removed);
+    v["skipped"] = json!(sum.skipped);
+    v["more"] = json!(d.more || d.fatal.is_some());
+    v["errors"] = json!(sum.errors);
+    v["people"] = d.people.iter().map(|x| json!({"id": x.id, "name": x.name, "birthDate": x.birth_date, "hidden": x.is_hidden})).collect();
+    v
+}
+
+/// Take the faces in: the photos' regions, as one undo step.
+fn write_faces(s: &mut Session, d: &PeopleDone, sum: &mut PeopleSoFar) {
+    let (mut added, mut removed, mut photos) = (0, 0, 0);
     let mut ops = Vec::new();
     for (ph, faces) in &d.faces {
         let Some(photo) = s.catalog.photo(*ph) else { continue };
         let (regions, m) = people::regions_with_faces(photo, faces, d.hidden);
-        skipped += m.skipped;
+        sum.skipped += m.skipped;
         if m.added + m.removed > 0 && regions != photo.meta.regions {
             let mut meta = photo.meta.clone();
             meta.regions = regions;
@@ -1321,34 +1375,26 @@ pub(crate) fn finish_people(s: &mut Session, d: PeopleDone) -> Value {
             photos += 1;
         }
     }
-    let mut errors = d.errors;
+    sum.errors.extend(d.errors.iter().cloned());
     if !ops.is_empty()
         && let Err(e) = s.commit("Import People from Immich", Op::Batch { ops })
     {
-        errors.push(format!("catalog: {e}"));
+        sum.errors.push(format!("catalog: {e}"));
         (added, removed, photos) = (0, 0, 0);
     }
-    json!({
-        "ok": true,
-        "photos": photos,
-        "added": added,
-        "removed": removed,
-        "skipped": skipped,
-        "more": d.more,
-        "errors": errors,
-        "people": d.people.iter().map(|x| json!({"id": x.id, "name": x.name, "birthDate": x.birth_date, "hidden": x.is_hidden})).collect::<Vec<_>>(),
-    })
+    sum.photos += photos;
+    sum.added += added;
+    sum.removed += removed;
 }
 
 /// Read Immich's faces for linked photos into their face regions (marked "from Immich"). With
 /// `background` the server is read on a worker (one request per photo: minutes on a large
-/// library) and the result arrives through `immich.answer`.
+/// library) and the result arrives through `immich.answer`. Without it the caller waits, so it
+/// reads [`PEOPLE_CAP`] photos at most and says when there are `more`.
 fn import_people(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "immich.importPeople";
     let id = account_param(s, p, C)?;
     let mut targets = linked_targets(s, p, &id);
-    let more = targets.len() > PEOPLE_CAP;
-    targets.truncate(PEOPLE_CAP);
     let (_, client) = match s.immich_client(&id) {
         Ok(x) => x,
         Err(e) => return Ok(failure(&e)),
@@ -1364,14 +1410,19 @@ fn import_people(s: &mut Session, p: &Value) -> Result<Value> {
         let tx = s.remote.sender();
         let library = std::sync::Arc::clone(&s.library_identity);
         std::thread::spawn(move || {
-            let d = people_work(&client, id, targets, hidden, more, Some(&task));
+            let send = |d| {
+                let _ = tx.send(crate::remote::State::tag(&library, Msg::People(Box::new(d))));
+            };
+            let d = people_work(&client, id, targets, hidden, false, Some(&task), send);
             drop(task);
-            let _ = tx.send(crate::remote::State::tag(&library, Msg::People(Box::new(d))));
+            send(d);
         });
         return Ok(json!({"started": true, "key": key}));
     }
-    let d = people_work(&client, id, targets, hidden, more, None);
-    Ok(finish_people(s, d))
+    let more = targets.len() > PEOPLE_CAP;
+    targets.truncate(PEOPLE_CAP);
+    let d = people_work(&client, id, targets, hidden, more, None, |_| {});
+    Ok(finish_people(s, d, PeopleSoFar::default()))
 }
 
 /// Confirm the Immich face regions of the photos (default: selection).
@@ -1523,7 +1574,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "immich.resolveConflict", "Resolve Immich Sync Conflict", [], None, "{account?, keep: catalog|immich, ids?: photos, assetId?, field?, sync?: bool, background?: bool}: decide conflicts (default: all); the next sync applies them (sync: run it now) → {decided, sync?}", always, resolve),
         cmd!(query "immich.setSync", "Immich Sync Settings", [], None, "{account?, config: {rules?: {rating|favorite|archived|description|keywords|location|captured: {direction: twoWay|toImmich|fromImmich|off, policy: catalog|immich|newest|ask}}, favorite?: pick|fiveStars, description?: caption|title, intervalMinutes?, onPublish?, pushPeople?}} → {config}", always, set_config),
         cmd!(query "immich.resolveDeletion", "Resolve Immich Deletion", [], None, "{account?, assets?: [asset ids] (omitted = all queued; [] = none), action: apply|keep}: apply: a photo whose asset is in Immich's trash goes to Recently Deleted, an asset whose photo was deleted goes to Immich's trash (never a hard delete); each is checked first, and a deletion that was undone meanwhile (the asset restored from the trash, the photo restored) is dropped, not applied; keep: dismiss → {resolved, restored, failed}", always, resolve_deletion),
-        cmd!(query "immich.importPeople", "Import People from Immich", [], None, "{account?, ids?: photos (default all linked), includeHidden?: bool, background?: bool (on a worker, with an activity row that can be cancelled: {started, key}, the result through immich.answer)}: read Immich's faces and people into the photos' face regions, marked from Immich (unconfirmed ones are replaced on the next import; regions the photo had are kept) → {photos, added, removed, skipped, more, people: [{id, name, birthDate, hidden}]}", always, import_people),
+        cmd!(query "immich.importPeople", "Import People from Immich", [], None, "{account?, ids?: photos (default all linked), includeHidden?: bool, background?: bool (on a worker, with an activity row that can be cancelled: {started, key}, the result through immich.answer)}: read Immich's faces and people into the photos' face regions, marked from Immich (unconfirmed ones are replaced on the next import; regions the photo had are kept). With background it reads every photo and writes every 5,000 as one undo step; without, it reads the first 5,000, and more: true says others are left (pass their ids) → {photos, added, removed, skipped, more, people: [{id, name, birthDate, hidden}]}", always, import_people),
         cmd!(
             "immich.confirmFaces",
             "Confirm Faces from Immich",

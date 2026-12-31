@@ -42,7 +42,7 @@ fn run_on(app: &mut LccApp, id: &str, p: &Value, web: bool) -> Option<Result<Val
         }
         "app.runPresets" => {
             if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
+                return Some(Err(lcc_brand::msgid("an export is already running").into()));
             }
             let mut params = p.clone();
 
@@ -77,7 +77,7 @@ pub fn dialog_params(d: &Dialog) -> Option<Value> {
 
 pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let mut prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
     // the privacy choices as the library has them as the run starts (FX-243)

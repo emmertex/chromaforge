@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::ci_report;
+
 pub const FILE: &str = "ci/quarantine.toml";
 const PLATFORMS: [&str; 3] = ["linux", "macos", "windows"];
 
@@ -216,57 +218,91 @@ pub fn nextest_installed() -> bool {
     crate::cargo().args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success())
 }
 
+/// One command of the CI `test` step.
+struct TestRun {
+    command: std::process::Command,
+    what: String,
+    /// The quarantined test this runs: its failure is a warning.
+    quarantined: Option<Entry>,
+}
+
+/// The commands of the CI `test` step. Without nextest the doctests are the only one here: the test programs run
+/// through [`crate::test_workspace`]. Every one is given the skip log, so a test that skips is in
+/// `target/ci/report.json` whichever of them ran it.
+fn ci_test_runs(root: &Path, active: &[&Entry], alone: &[String], nextest: bool) -> Vec<TestRun> {
+    let mut runs = Vec::new();
+    let mut add = |args: &[&str], what: String, quarantined: Option<Entry>| {
+        let mut command = crate::cargo();
+        command.args(args).env(ci_report::skip_log_env(), ci_report::skip_log(root, "test"));
+        runs.push(TestRun { command, what, quarantined });
+    };
+    let doc = ["test", "--workspace", "--doc"];
+    if !nextest {
+        add(&doc, "cargo test --workspace --doc".into(), None);
+        return runs;
+    }
+    let all = ["nextest", "run", "--workspace", "--profile", "ci"];
+    let (together, one_at_a_time) = lanes(active, alone);
+    match together {
+        Some(f) => add(&[&all[..], &["-E", &f]].concat(), format!("cargo nextest run --workspace --profile ci -E '{f}'"), None),
+        None => add(&all, "cargo nextest run --workspace --profile ci".into(), None),
+    }
+    // the run-alone list (ci/run-alone.toml): one test at a time, and still gating
+    if let Some(f) = one_at_a_time {
+        let args = [&all[..], &["--test-threads", "1", "--no-tests", "warn", "-E", &f]].concat();
+        add(&args, format!("cargo nextest run --workspace --profile ci --test-threads 1 -E '{f}'"), None);
+    }
+    add(&doc, "cargo test --workspace --doc".into(), None);
+    for e in active {
+        let filter = e.filter();
+        let args = [&all[..], &["--no-tests", "warn", "-E", &filter]].concat();
+        add(&args, format!("quarantined: {}", e.name), Some((*e).clone()));
+    }
+    runs
+}
+
 pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
     let entries = load(root)?;
-    if !nextest_installed() {
-        eprintln!("quarantine: cargo-nextest is not installed; running the test programs and doctests (no retries, nothing excluded)");
-        crate::test_workspace(root, &crate::ci_report::skip_log(root, "test"))?;
-        let mut c = crate::cargo();
-        c.args(["test", "--workspace", "--doc"]);
-        return crate::run(c, "cargo test --workspace --doc");
-    }
-    let today = today();
-    let (active, expired) = split(&entries, platform, &today);
-    for e in &expired {
-        warn(
-            "Quarantine entry expired",
-            &format!("{} expired on {} and gates CI again; fix it or renew the entry ({})", e.name, e.until, e.issue_link()),
-        );
-    }
-    let listed: Vec<String> = crate::run_alone::load(root)?.iter().map(crate::run_alone::Entry::filter).collect();
-    let (together, alone) = lanes(&active, &listed);
-    let mut c = crate::cargo();
-    c.args(["nextest", "run", "--workspace", "--profile", "ci"]);
-    if let Some(f) = &together {
-        c.args(["-E", f]);
-    }
-    let what = match &together {
-        Some(f) => format!("cargo nextest run --workspace --profile ci -E '{f}'"),
-        None => "cargo nextest run --workspace --profile ci".to_string(),
-    };
-    let gating = crate::run(c, &what);
-    // the run-alone list (ci/run-alone.toml): one test at a time, and still gating
-    let gating_alone = alone.map_or(Ok(()), |f| {
-        let mut c = crate::cargo();
-        c.args(["nextest", "run", "--workspace", "--profile", "ci", "--test-threads", "1", "--no-tests", "warn", "-E", &f]);
-        crate::run(c, &format!("cargo nextest run --workspace --profile ci --test-threads 1 -E '{f}'"))
-    });
-    let mut c = crate::cargo();
-    c.args(["test", "--workspace", "--doc"]);
-    let doc = crate::run(c, "cargo test --workspace --doc");
-    for e in &active {
-        let mut c = crate::cargo();
-        c.args(["nextest", "run", "--workspace", "--profile", "ci", "--no-tests", "warn", "-E", &e.filter()]);
-        if crate::run(c, &format!("quarantined: {}", e.name)).is_err() {
+    let nextest = nextest_installed();
+    let (active, expired) = split(&entries, platform, &today());
+    if nextest {
+        for e in &expired {
             warn(
-                "Quarantined test failed",
-                &format!("{} failed on {platform} (quarantined until {}, {}): {}", e.name, e.until, e.issue_link(), e.reason),
+                "Quarantine entry expired",
+                &format!("{} expired on {} and gates CI again; fix it or renew the entry ({})", e.name, e.until, e.issue_link()),
             );
         }
+    } else {
+        eprintln!("quarantine: cargo-nextest is not installed; running the test programs and doctests (no retries, nothing excluded)");
+        crate::test_workspace(root, &ci_report::skip_log(root, "test"))?;
     }
-    gating?;
-    gating_alone?;
-    doc
+    let listed: Vec<String> = crate::run_alone::load(root)?.iter().map(crate::run_alone::Entry::filter).collect();
+    let mut runs = ci_test_runs(root, &active, &listed, nextest);
+    if nextest && let Some(TestRun { command, what, .. }) = runs.first_mut() {
+        // the big tests (ci/big-tests.toml) are held back where memory is short
+        let (available_mb, _) = crate::ci_memory_and_jobs();
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let inherited = std::env::var_os(crate::big_tests::THREADS_VAR);
+        let threads = crate::big_tests::test_threads(command, inherited.as_deref(), cpus);
+        let dir = crate::dist::target_dir(root).join("tmp");
+        if let Some(config) = crate::big_tests::tool_config(root, &dir, threads, available_mb)? {
+            command.args(["--tool-config-file", &config]);
+            *what = format!("{what} --tool-config-file '{config}'");
+        }
+    }
+    let mut result = Ok(());
+    for TestRun { command, what, quarantined } in runs {
+        let ran = crate::run(command, &what);
+        match quarantined {
+            None => result = result.and(ran),
+            Some(e) if ran.is_err() => warn(
+                "Quarantined test failed",
+                &format!("{} failed on {platform} (quarantined until {}, {}): {}", e.name, e.until, e.issue_link(), e.reason),
+            ),
+            Some(_) => {}
+        }
+    }
+    result
 }
 
 pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
@@ -282,7 +318,12 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
             println!("{}", gating_filter(&active).unwrap_or_else(|| "all()".into()));
             Ok(())
         }
-        Some("test") => ci_test(root, &platform_arg(rest)?),
+        Some("test") => {
+            let platform = platform_arg(rest)?;
+            // (on its own this is the whole CI run: `target/ci` has to be there for the skip log)
+            ci_report::prepare(root)?;
+            ci_test(root, &platform)
+        }
         _ => Err("usage: cargo xtask quarantine check | filter [--platform P] | test [--platform P]".into()),
     }
 }
@@ -332,6 +373,33 @@ reason = "timing"
         assert_eq!(active.len(), 1);
         let (active, expired) = split(&e, "macos", "2026-10-28");
         assert_eq!((active.len(), expired.len()), (0, 1));
+    }
+
+    /// Without the variable a skip is only a line on stderr: the report counts none and the nightly's skip gate has
+    /// nothing to check.
+    #[test]
+    fn every_ci_test_command_records_the_tests_that_skip() {
+        let root = Path::new("/workspace");
+        let entries = parse(GOOD).unwrap();
+        let active: Vec<&Entry> = entries.iter().collect();
+        let listed = ["(binary_id(=a) & test(=b))".to_string()];
+        for (nextest, active, alone, commands) in [
+            (true, &active[..], &listed[..], 5),
+            (true, &active[..], &[], 4),
+            (true, &[], &listed[..], 3),
+            (true, &[], &[], 2),
+            (false, &active[..], &listed[..], 1),
+        ] {
+            let runs = ci_test_runs(root, active, alone, nextest);
+            assert_eq!(runs.len(), commands, "nextest: {nextest}");
+            for r in &runs {
+                let log = r.command.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(&ci_report::skip_log_env())).and_then(|(_, v)| v);
+                assert_eq!(log, Some(ci_report::skip_log(root, "test").as_os_str()), "`{}` records no skips", r.what);
+            }
+            assert_eq!(runs.iter().filter(|r| r.quarantined.is_some()).count(), if nextest { active.len() } else { 0 });
+            let one_at_a_time = runs.iter().filter(|r| r.quarantined.is_none() && r.command.get_args().any(|a| a == "--test-threads")).count();
+            assert_eq!(one_at_a_time, usize::from(nextest && !alone.is_empty()), "the listed tests run alone, and gate");
+        }
     }
 
     #[test]

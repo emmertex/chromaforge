@@ -97,6 +97,7 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+pub mod genfill_send;
 pub mod guard;
 pub mod hdr_texture;
 pub mod history_groups;
@@ -180,6 +181,7 @@ pub mod restore_session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_task;
 pub mod run_presets;
+pub mod said;
 pub mod scene_disk;
 pub mod sched;
 pub mod segment;
@@ -3831,6 +3833,8 @@ mod tests_face_tiles;
 mod tests_facet_multi;
 #[cfg(test)]
 mod tests_facets;
+#[cfg(all(test, unix))]
+mod tests_fifo_reads;
 #[cfg(test)]
 mod tests_filesystem_history;
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! on-canvas tools (crop, brush/gradient masks, remove spots, white-balance picker).
 
 use crate::json_ext::JsonExt as _;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_develop::{DevelopSettings, MaskShape};
@@ -8015,6 +8016,9 @@ pub(crate) fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) -> egui:
             app.ui.film_height = crate::state::FILM_HEIGHT.clamp(app.ui.film_height() - dy);
         }
     }
+    if let Some((step, _)) = crate::widgets::resize_keys(ui, &resp, egui::Key::ArrowUp) {
+        app.ui.film_height = crate::state::FILM_HEIGHT.clamp(app.ui.film_height() + step);
+    }
     if resp.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT.default;
     }
@@ -8058,7 +8062,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let thumb_px = film_thumb_px(cell_w, ppp);
     if ids.is_empty() {
         let why = if map_filter.is_some() {
-            "No photos match the Location Filter"
+            lcc_brand::msgid("No photos match the Location Filter")
         } else if app.session.filter != Default::default() {
             "No photos match the filters (View → Clear Filters)"
         } else {
@@ -8099,9 +8103,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if let Some(off) = rescroll {
         area = area.horizontal_scroll_offset(off);
     }
-    area.id_salt("filmstrip").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show_viewport(
-        &mut child,
-        |ui, vp| {
+    area.id_salt("filmstrip")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show_viewport_following(&mut child, |ui, vp| {
             if wheel != egui::Vec2::ZERO {
                 ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
             }
@@ -8303,8 +8308,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
                 }
             }
-        },
-    );
+        });
 }
 
 /// What a screen reader says for a filmstrip thumbnail: the file, and why there is no picture

@@ -5,10 +5,11 @@
 //!
 //! The photos are greyscale or sepia prints, so the checks are counts and overlaps, not pixels.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use lcc_catalog::PhotoId;
 use lcc_develop::MaskShape;
+use lcc_testkit::corpus;
 use serde_json::json;
 
 use crate::Session;
@@ -21,19 +22,10 @@ fn models() -> Option<PathBuf> {
     root
 }
 
-fn people_corpus(name: &str) -> Option<PathBuf> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/people").join(name);
-    if !p.is_file() {
-        lcc_testkit::skip!(Corpus, "{name} absent (cargo xtask corpus --download)");
-        return None;
-    }
-    Some(p)
-}
-
 /// A library holding `name` (and the models), with it active.
 fn open(name: &str) -> Option<(Session, PhotoId)> {
     let root = models()?;
-    let path = people_corpus(name)?;
+    let path = corpus::file("people", name)?;
     let mut s = Session::new().with_fs();
     s.segmenter.models_root = Some(root);
     if s.segmenter.people_models().is_none() {
@@ -87,62 +79,82 @@ fn shared(a: &[bool], b: &[bool]) -> f64 {
 /// Teeth on a profile, closed eyes or glasses are answers, not errors.
 #[test]
 fn people_masks_on_single_portraits() {
-    for name in ["pd-one-lincoln-1863.jpg", "pd-glasses-gandhi-1931.jpg", "pd-eyes-closed-fitz-1839.jpg", "pd-profile-edison.jpg"] {
-        let Some((mut s, id)) = open(name) else { return };
-        let n = faces(&mut s, id);
-        eprintln!("{name}: {n} face(s)");
-        let everyone = person_cells(&mut s, id, 0, &[]);
-        eprintln!("{name}: everyone covers {} of 4096 cells", everyone.iter().filter(|c| **c).count());
-        let _ = person_cells(&mut s, id, 0, &["Lips", "Teeth"]);
-        if name != "pd-profile-edison.jpg" {
-            assert!(n >= 1, "{name}: a face");
-            assert!(!everyone.is_empty(), "{name}: the person is selected");
-        }
-    }
+    let names = ["pd-one-lincoln-1863.jpg", "pd-glasses-gandhi-1931.jpg", "pd-eyes-closed-fitz-1839.jpg", "pd-profile-edison.jpg"];
+    corpus::each(
+        names,
+        |n| (*n).to_owned(),
+        |name| {
+            let Some((mut s, id)) = open(name) else { return };
+            let n = faces(&mut s, id);
+            eprintln!("{name}: {n} face(s)");
+            let everyone = person_cells(&mut s, id, 0, &[]);
+            eprintln!("{name}: everyone covers {} of 4096 cells", everyone.iter().filter(|c| **c).count());
+            let _ = person_cells(&mut s, id, 0, &["Lips", "Teeth"]);
+            if name != "pd-profile-edison.jpg" {
+                assert!(n >= 1, "{name}: a face");
+                assert!(!everyone.is_empty(), "{name}: the person is selected");
+            }
+        },
+    );
 }
 
 /// SMART-5 on Curie (two people side by side) and Solvay (29 in rows): a face per person, and
 /// one person's mask is mostly their own pixels, not their neighbour's.
 #[test]
 fn one_person_of_several_is_their_own_silhouette() {
-    for (name, min, max, check) in [("pd-two-curie-1895.jpg", 2, 2, 2u32), ("pd-group-solvay-1927.jpg", 10, 40, 6)] {
-        let Some((mut s, id)) = open(name) else { return };
-        let n = faces(&mut s, id);
-        eprintln!("{name}: {n} faces");
-        assert!((min..=max).contains(&n), "{name}: {n} faces, expected {min}..={max}");
-        let people: Vec<Vec<bool>> = (1..=check).map(|k| person_cells(&mut s, id, k, &[])).collect();
-        for (k, p) in people.iter().enumerate() {
-            eprintln!("{name}: person {} covers {} of 4096 cells", k + 1, p.iter().filter(|c| **c).count());
-        }
-        // everyone checked is selected, as a figure of their own size: Curie's two fill much of
-        // the frame; on Solvay's three rows of 29 each is a small figure, at least a face and
-        // shoulders (the group's people are segmented on their own crops)
-        let least = if name.contains("solvay") { 15 } else { 600 };
-        for (k, p) in people.iter().enumerate() {
-            let n = p.iter().filter(|c| **c).count();
-            assert!(n >= least, "{name}: person {} covers {n} cells, expected at least {least}", k + 1);
-        }
-        for a in 0..people.len() {
-            for b in a + 1..people.len() {
-                let o = shared(&people[a], &people[b]);
-                eprintln!("{name}: persons {} and {} share {:.0} %", a + 1, b + 1, o * 100.0);
-                assert!(o < 0.5, "{name}: persons {} and {} are mostly the same pixels ({o:.2})", a + 1, b + 1);
+    let groups = [("pd-two-curie-1895.jpg", 2, 2, 2u32), ("pd-group-solvay-1927.jpg", 10, 40, 6)];
+    corpus::each(
+        groups,
+        |g| g.0.to_owned(),
+        |(name, min, max, check)| {
+            let Some((mut s, id)) = open(name) else { return };
+            let n = faces(&mut s, id);
+            eprintln!("{name}: {n} faces");
+            assert!((min..=max).contains(&n), "{name}: {n} faces, expected {min}..={max}");
+            let people: Vec<Vec<bool>> = (1..=check).map(|k| person_cells(&mut s, id, k, &[])).collect();
+            for (k, p) in people.iter().enumerate() {
+                eprintln!("{name}: person {} covers {} of 4096 cells", k + 1, p.iter().filter(|c| **c).count());
             }
-        }
-    }
+            // everyone checked is selected, as a figure of their own size: Curie's two fill much of
+            // the frame; on Solvay's three rows of 29 each is a small figure, at least a face and
+            // shoulders (the group's people are segmented on their own crops)
+            let least = if name.contains("solvay") { 15 } else { 600 };
+            for (k, p) in people.iter().enumerate() {
+                let n = p.iter().filter(|c| **c).count();
+                assert!(n >= least, "{name}: person {} covers {n} cells, expected at least {least}", k + 1);
+            }
+            for a in 0..people.len() {
+                for b in a + 1..people.len() {
+                    let o = shared(&people[a], &people[b]);
+                    eprintln!("{name}: persons {} and {} share {:.0} %", a + 1, b + 1, o * 100.0);
+                    assert!(o < 0.5, "{name}: persons {} and {} are mostly the same pixels ({o:.2})", a + 1, b + 1);
+                }
+            }
+        },
+    );
 }
 
-/// Telling people apart: the faces on the portraits get signatures; a person named on one Solvay
+/// Telling people apart: the faces on the portraits get signatures.
+#[test]
+fn faces_on_portraits_have_a_look() {
+    let names = ["pd-one-lincoln-1863.jpg", "pd-glasses-gandhi-1931.jpg", "pd-two-curie-1895.jpg"];
+    corpus::each(
+        names,
+        |n| (*n).to_owned(),
+        |name| {
+            let Some((mut s, id)) = open(name) else { return };
+            assert!(s.photo_appearance(id, false).unwrap().is_some_and(|f| !f.is_empty()), "{name}: faces with their looks");
+        },
+    );
+}
+
+/// Telling people apart: a person named on one Solvay
 /// photo is found again by their look on a second import of the same picture, where nobody is
 /// named.
 #[test]
 fn a_named_face_is_found_again_by_its_look() {
-    for name in ["pd-one-lincoln-1863.jpg", "pd-glasses-gandhi-1931.jpg", "pd-two-curie-1895.jpg"] {
-        let Some((mut s, id)) = open(name) else { return };
-        assert!(s.photo_appearance(id, false).unwrap().is_some_and(|f| !f.is_empty()), "{name}: faces with their looks");
-    }
     let Some((mut s, id)) = open("pd-group-solvay-1927.jpg") else { return };
-    let Some(src) = people_corpus("pd-group-solvay-1927.jpg") else { return };
+    let Some(src) = corpus::file("people", "pd-group-solvay-1927.jpg") else { return };
     s.execute("faces.detect", &json!({"ids": [id.0]})).unwrap();
     let regions = s.catalog.photo(id).unwrap().meta.regions.clone();
     let faces = s.photo_appearance(id, false).unwrap().expect("faces");

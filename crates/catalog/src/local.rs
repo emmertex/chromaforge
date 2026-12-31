@@ -164,7 +164,6 @@ impl Photo {
             flash: _,
             exposure_bias: _,
             lens_range: _,
-            country_code: _,
             focus: _,
             source_colour: _,
             image_number: _,
@@ -177,6 +176,7 @@ impl Photo {
             city,
             state,
             country,
+            country_code,
             gps,
             gps_removed,
             title,
@@ -248,6 +248,7 @@ impl Photo {
             && city.is_empty()
             && state.is_empty()
             && country.is_empty()
+            && country_code.is_empty()
             && gps.is_none()
             && gps_removed.is_none()
             && regions.is_empty()

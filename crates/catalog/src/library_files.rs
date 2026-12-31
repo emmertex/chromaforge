@@ -421,6 +421,7 @@ pub const APP_FILES: &[LibraryFile] = &[
         "the generative-fill terms accepted (machine-local); what a restore does with it is not decided",
     ),
     left("genfill-keys.json", Class::Secret, false, "the API keys of the generative-fill services"),
+    left("genfill-keys.lock", Class::Transient, false, "the lock a change to the generative-fill keys is made under"),
     left("credentials.enc", Class::Secret, false, "the credentials of the connected services"),
     left("credentials.json", Class::Secret, false, "which credentials are stored"),
     left("instance.json", Class::Secret, false, "a token and the process id of the running copy"),

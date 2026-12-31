@@ -87,7 +87,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     use lcc_engine::email::{self, Os, Outcome};
     use lcc_engine::export::Destination;
     if app.export.is_some() {
-        return Err("an export is already running".into());
+        return Err(lcc_brand::msgid("an export is already running").into());
     }
     let edge = number(p, "longEdge", u64::from(DEFAULT_EDGE), (u64::from(EDGE_RANGE.0), u64::from(EDGE_RANGE.1)))?;
     let quality = number(p, "quality", u64::from(DEFAULT_QUALITY), (1, 100))?;

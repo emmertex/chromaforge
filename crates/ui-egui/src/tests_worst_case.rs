@@ -37,25 +37,30 @@ const MORE_KEYS: [&str; 13] = [
 
 /// A window under test: a `Dialog` by its kind, or one the surveys open.
 #[derive(Clone)]
-enum Opens {
+pub(crate) enum Opens {
     Dialog(Box<Dialog>),
     Step(fn(&mut Headless)),
 }
 
 fn windows(dense: bool) -> Vec<(String, Opens)> {
+    surfaces().into_iter().filter(|(name, _)| !no_window(name, dense)).collect()
+}
+
+/// Every dialog, Settings tab and window, whether or not a layout draws it as one.
+pub(crate) fn surfaces() -> Vec<(String, Opens)> {
     let dialogs = dialogs().into_iter().map(|(kind, d)| (kind, Opens::Dialog(Box::new(d))));
     // (the survey opens the first of its tabs)
     let tab = |key: &str| (format!("Settings {key}"), Opens::Dialog(Box::new(Dialog::Settings { tab: key.into() })));
     let tabs = crate::panels::settings::TABS.iter().skip(1).map(|(key, ..)| tab(key));
     let dialogs = dialogs.chain(tabs);
     let rest = crate::tests_dialogs::window_rows().into_iter().map(|(name, open, _)| (name, open)).chain(more_windows());
-    dialogs.chain(rest.map(|(name, open)| (name.to_string(), Opens::Step(open)))).filter(|(name, _)| !no_window(name, dense)).collect()
+    dialogs.chain(rest.map(|(name, open)| (name.to_string(), Opens::Step(open)))).collect()
 }
 
 /// A text the last frame painted in a window, where, and what of it may show.
 #[derive(Clone, PartialEq, Debug)]
-struct Painted {
-    text: String,
+pub(crate) struct Painted {
+    pub(crate) text: String,
     rect: Rect,
     clip: Rect,
     /// Its lines (one that starts beside a key is indented).
@@ -122,7 +127,7 @@ fn painted(h: &Headless) -> Vec<Painted> {
 }
 
 /// Opens `window` in an app of `size`, and the texts in it.
-fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &str, window: &Opens) -> (Headless, Vec<Painted>) {
+pub(crate) fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &str, window: &Opens) -> (Headless, Vec<Painted>) {
     crate::i18n::set_language(language);
     // (the key that opens the custom metadata window is scrolled out of the smallest window)
     let opens_at = if name == "the custom metadata window" { [size[0], size[1].max(1400.0)] } else { size };
@@ -135,6 +140,15 @@ fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &
         h.app.ui.settings.settings_size = Some(TALL);
     }
     (0..4).for_each(|_| h.step());
+    put_up(&mut h, window);
+    h.size = size.into();
+    (0..16).for_each(|_| h.step());
+    let texts = painted(&h);
+    (h, texts)
+}
+
+/// Puts `window` up in the app.
+pub(crate) fn put_up(h: &mut Headless, window: &Opens) {
     match window {
         Opens::Dialog(d) => {
             let mut d = (**d).clone();
@@ -146,12 +160,8 @@ fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &
             }
             h.app.ui.dialog = Some(d);
         }
-        Opens::Step(open) => open(&mut h),
+        Opens::Step(open) => open(h),
     }
-    h.size = size.into();
-    (0..16).for_each(|_| h.step());
-    let texts = painted(&h);
-    (h, texts)
 }
 
 /// The languages this build has the letters of: without craft-fonts (`CRAFT_FONTS_DIR`) Georgian and the CJK languages are
@@ -283,11 +293,11 @@ fn whole_texts(h: &Headless) -> Vec<String> {
 }
 
 /// A window with a report of what is wrong with it.
-type Check = fn(&str, &Opens, bool, &mut Vec<String>);
+pub(crate) type Check = fn(&str, &Opens, bool, &mut Vec<String>);
 
 /// `check` for every window in both layouts, a few at a time and one test at a time: the tests beside these wait for
 /// workers of their own.
-fn every_window(check: Check) -> Vec<String> {
+pub(crate) fn every_window(check: Check) -> Vec<String> {
     use std::sync::{Mutex, PoisonError};
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);

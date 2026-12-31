@@ -351,15 +351,9 @@ fn process_v9_hands_the_profile_tables_to_the_white_balance() {
 #[test]
 fn corpus_v9_at_the_as_shot_white_develops_a_calibrated_raw_as_v7() {
     use lcc_develop::{DevelopSettings, Process, WbMode, WbScale};
-    let path = lcc_brand::env_os("CORPUS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-        .join("raw/cr3-canon-r6-craw.cr3");
-    let Ok(bytes) = std::fs::read(&path) else {
-        lcc_testkit::skip!(Corpus, "{} absent", path.display());
-        return;
-    };
-    crate::camera_profiles::install_dcps();
+    let Some(bytes) = lcc_testkit::corpus::bytes("raw", "cr3-canon-r6-craw.cr3") else { return };
+    // (installs the bundled calibrations, and no other test empties them meanwhile)
+    let _lock = crate::camera_profiles::test_library_lock();
     let decode = |defer: bool| crate::files::load_bytes_with(&bytes, 684, LoadOptions { defer_tables: defer, ..Default::default() }).unwrap();
     let ((img7, info7), (img9, info9)) = (decode(false), decode(true));
     assert_eq!(img7.width.max(img7.height), 684, "binned to the size asked for, not resampled");

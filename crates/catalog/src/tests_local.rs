@@ -362,6 +362,7 @@ fn every_kind_of_user_edit_keeps_a_record_that_has_no_baseline() {
         ("alt text", |p| p.meta.alt_text = "A".into()),
         ("long description", |p| p.meta.extended_description = "D".into()),
         ("usage terms", |p| p.meta.usage_terms = "U".into()),
+        ("country code", |p| p.meta.country_code = "NO".into()),
         ("before view", |p| p.before = Some(Arc::new(DevelopSettings::default()))),
         ("export status", |p| p.exported = Some(NOW.into())),
         ("merge sources", |p| p.merge_sources = Some(Default::default())),
@@ -384,7 +385,6 @@ fn every_kind_of_user_edit_keeps_a_record_that_has_no_baseline() {
     p.meta.camera = "Cam".into();
     p.meta.lens = "Lens".into();
     p.meta.iso = Some(100);
-    p.meta.country_code = "NO".into();
     p.companion_jpeg = Some("/pics/a/L.JPG".into());
     assert!(p.untouched_local(), "import-read fields don't count");
 }

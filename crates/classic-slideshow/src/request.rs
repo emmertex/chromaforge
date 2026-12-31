@@ -607,7 +607,7 @@ pub fn render_slide(session: &mut Session, what: Result<PhotoId, bool>, settings
         Ok(id) => id,
     };
     let p = session.catalog.photo(id).ok_or_else(|| format!("no photo {}", id.0))?;
-    let info = SlideInfo::from_photo(p, 1, 1);
+    let info = SlideInfo::from_photo(&session.catalog, p, settings.text_codes, 1, 1);
     let (bw, bh) = render_box(w, h, p.width, p.height, settings);
     let job = session.export_job(id, bw, bh, lcc_pipeline::OutputSpace::Srgb, lcc_pipeline::OutputDepth::U8)?;
     let photo = job.run().rendered?.image;

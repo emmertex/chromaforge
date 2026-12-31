@@ -148,7 +148,7 @@ pub fn photo_body(s: &Session, id: PhotoId) -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let serial = std::fs::read(path).ok().and_then(|b| lcc_raw::probe_info(&b).ok()).and_then(|i| i.metadata.serial_number);
+        let serial = crate::bounded_read::read_media(path).ok().and_then(|b| lcc_raw::probe_info(&b).ok()).and_then(|i| i.metadata.serial_number);
         let b = sensor_maps::body_key(serial.as_deref(), Some(&p.file_name));
         if let Some(b) = &b {
             sensor_maps::remember_path(path, b);
@@ -378,7 +378,7 @@ fn read_candidates(path: &str, only: Option<&str>) -> std::result::Result<Option
     use lcc_raw::defects::{Thresholds, detect};
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).map_err(|e| format!("{path}: {e}"))?;
     let _permit = crate::memory::work_gate().acquire(len.saturating_mul(3));
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))?;
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| e.to_string())?;
     let photo = PhotoSensor::of_file(&raw, &bytes);
     drop(bytes);
@@ -616,7 +616,7 @@ fn calibrate(_s: &mut Session, p: &Value) -> Result<Value> {
     let mut skipped: BTreeMap<Refusal, usize> = BTreeMap::new();
     for path in paths.iter().take(200) {
         let r = (|| -> std::result::Result<Value, CalibrateStop> {
-            let bytes = std::fs::read(path).map_err(|e| CalibrateStop::Failed(format!("{path}: {e}")))?;
+            let bytes = crate::bounded_read::read_media(path).map_err(|e| CalibrateStop::Failed(format!("{path}: {e}")))?;
             let raw = crate::raw_decoder::decode(&bytes).map_err(|e| CalibrateStop::Failed(e.to_string()))?;
             let photo = PhotoSensor::of_file(&raw, &bytes);
             drop(bytes);
@@ -675,7 +675,7 @@ fn pixel_defects(s: &mut Session, p: &Value) -> Result<Value> {
     let ph = s.catalog.photo(id).ok_or_else(|| bad(c, "no such photo"))?;
     let Source::File { path } = &ph.source else { return Err(bad(c, "not a file")) };
     let on = ph.develop.sensor.fixes_pixels();
-    let bytes = std::fs::read(path).map_err(|e| bad(c, format!("{path}: {e}")))?;
+    let bytes = crate::bounded_read::read_media(path).map_err(|e| bad(c, format!("{path}: {e}")))?;
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| bad(c, e.to_string()))?;
     let body = sensor_maps::body_key(raw.metadata.serial_number.as_deref(), Some(&ph.file_name));
     let found = detect(&raw, &Thresholds::LEARN);
