@@ -550,8 +550,8 @@ fn a_surveys_hdr_photo_at_100_percent_has_the_loupes_pixels() {
 fn photo_pixels(h: &Headless, img: Rect, area: Rect) -> std::collections::HashMap<(i64, i64), egui::Color32> {
     let screen = h.paint();
     let area = area.intersect(img);
-    // (with room for its shadow)
-    let toasts: Vec<Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("toast:")).map(|(_, r)| r.expand(16.0)).collect();
+    // (and the pixel its edge is softened into)
+    let toasts: Vec<Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("toast:")).map(|(_, r)| r.expand(1.0)).collect();
     let mut out = std::collections::HashMap::new();
     for y in area.top().ceil() as usize..area.bottom().floor() as usize {
         for x in area.left().ceil() as usize..area.right().floor() as usize {
@@ -634,8 +634,9 @@ fn survey_at_100_percent_shows_the_loupes_pixels() {
     }
 }
 
-/// Four demo photos selected, `free` as the system's free memory; `budget` for the caches, in originals' worth.
-/// The system reports no memory pressure, whatever the computer running the test says.
+/// Four demo photos selected, `free` as the system's free memory; `room` for the caches, in originals' worth
+/// (all four when `None`). The system reports no memory pressure. Neither that nor the cache size is taken
+/// from the computer running the test.
 fn selected(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<PhotoId>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
@@ -645,12 +646,10 @@ fn selected(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<Ph
     h.settle(T);
     h.app.survey_zoom.free_memory = Some(free);
     h.app.survey_zoom.under_pressure = Some(|| false);
-    if let Some(n) = room {
-        let p = h.app.session.catalog.photo(ids[0]).unwrap();
-        let one = p.width as usize * p.height as usize * 12;
-        // (originals get four fifths of the caches)
-        h.app.session.media.set_budget(one * n * 5 / 4 + one / 2);
-    }
+    let p = h.app.session.catalog.photo(ids[0]).unwrap();
+    let one = p.width as usize * p.height as usize * 12;
+    // (originals get four fifths of the caches)
+    h.app.session.media.set_budget(one * room.unwrap_or(4) * 5 / 4 + one / 2);
     (h, ids)
 }
 
