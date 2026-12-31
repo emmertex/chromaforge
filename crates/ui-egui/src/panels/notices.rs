@@ -59,7 +59,7 @@ pub fn notice_text(n: &lcc_engine::notice::Notice) -> String {
         Notice::ModelRefused { model, why, folder } => model_refused(*model, why, folder),
         Notice::SpotTooLarge { photos } => {
             let text = crate::i18n::tr(
-                "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.",
+                "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.",
             );
             match photos {
                 Some(names) => format!("{names}: {text}"),

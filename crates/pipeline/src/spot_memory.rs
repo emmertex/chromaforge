@@ -1,7 +1,8 @@
 //! Whether a healing or fill spot's working buffers fit in this computer's memory. One that doesn't is left out of the
 //! render, which goes on with every other edit, and the user is told ([`take_notice`], [`skipped_here`]): an
 //! allocation that fails ends the app. A render that left a spot out is not the picture of the edit, so callers that
-//! keep renders compare [`skipped_here`] before and after and keep nothing when it moved.
+//! keep renders compare [`skipped_here`] before and after and keep nothing when it moved, and a render whose picture
+//! is written out (the engine's export jobs) fails.
 //!
 //! Two checks, both renderers' ([`crate::spots::apply_skipping`] and the GPU's spot stage):
 //!
@@ -10,7 +11,7 @@
 //!   an export leave out the same spots. The size is that of the rectangle around the stroke, so a thin stroke from
 //!   corner to corner counts as the whole photo.
 //! - The bytes this render may take, asked of the allocator before the work starts. An export larger than the photo
-//!   takes more than the preview does, and may leave out a spot the preview shows.
+//!   takes more than the preview does, and may fail on a spot the preview shows.
 //!
 //! Neither check holds the memory for the work: with memory the system promises but doesn't have (macOS, Linux), or
 //! when something else takes it meanwhile, the app can still run out.

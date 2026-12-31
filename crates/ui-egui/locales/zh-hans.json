@@ -110,7 +110,7 @@
   "A folder is already being synchronized": "已有文件夹正在同步",
   "A folder is being synchronized": "正在同步文件夹",
   "A generated fill stays where it was made. Paint a new area to fill somewhere else.": "生成的填充会保留在创建的位置。要填充其他位置，请绘制新的区域。",
-  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.": "某个修复或填充区域对本机内存来说过大，因此图片中略过了该区域。其他编辑仍然生效。请缩小该区域，或将其分成几个较小的区域。",
+  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.": "某个修复或填充区域对本机内存来说过大，因此屏幕上的图片略过了该区域，并且无法导出或打印这张照片。请缩小该区域，或将其分成几个较小的区域。",
   "A keyword set needs a name": "关键字集需要名称",
   "A library is open in one program at a time (issue #99): opening a library that {app} or `{cli}` already": "同一时间只能由一个程序打开一个图库（issue #99）：打开 {app} 或 `{cli}` 已",
   "A light grey wall with a white mat and a soft shadow; the caption and the rating under the photo.": "浅灰色墙面、白色卡纸和柔和阴影；照片下方显示说明和星级。",

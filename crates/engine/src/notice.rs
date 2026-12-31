@@ -85,8 +85,8 @@ pub enum Notice {
     SyncHeldFuture { device: String, minutes: u64 },
     /// The files of an installed AI model in `folder` were refused or couldn't be loaded (`why`).
     ModelRefused { model: RefusedModel, why: String, folder: String },
-    /// A healing or fill spot is too large for this computer's memory, so renders leave it out. `photos`: the file names of
-    /// the photos concerned, as far as they are known.
+    /// A healing or fill spot is too large for this computer's memory: renders on screen leave it out, and a picture to be
+    /// written fails. `photos`: the file names of the photos concerned, as far as they are known.
     SpotTooLarge { photos: Option<String> },
 }
 
@@ -106,7 +106,7 @@ impl Notice {
             Notice::SpotTooLarge { photos } => {
                 let on = photos.as_ref().map(|p| format!(" on {p}")).unwrap_or_default();
                 format!(
-                    "A healing or fill spot{on} is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones."
+                    "A healing or fill spot{on} is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones."
                 )
             }
             Notice::ModelRefused { model, why, folder } => match model {

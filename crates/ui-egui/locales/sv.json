@@ -110,7 +110,7 @@
   "A folder is already being synchronized": "En mapp synkroniseras redan",
   "A folder is being synchronized": "En mapp synkroniseras",
   "A generated fill stays where it was made. Paint a new area to fill somewhere else.": "En genererad fyllning stannar där den skapades. Måla ett nytt område för att fylla någon annanstans.",
-  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.": "Ett lagnings- eller fyllningsområde är för stort för den här datorns minne, så det utelämnas i bilden. Dina andra redigeringar gäller fortfarande. Gör området mindre eller dela upp det i flera mindre.",
+  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.": "Ett lagnings- eller fyllningsområde är för stort för den här datorns minne, så det utelämnas i bilden på skärmen och fotot kan inte exporteras eller skrivas ut. Gör området mindre eller dela upp det i flera mindre.",
   "A keyword set needs a name": "En nyckelordsuppsättning behöver ett namn",
   "A library is open in one program at a time (issue #99): opening a library that {app} or `{cli}` already": "Ett bibliotek är öppet i ett program åt gången (ärende #99): att öppna ett bibliotek som {app} eller `{cli}` redan",
   "A light grey wall with a white mat and a soft shadow; the caption and the rating under the photo.": "En ljusgrå vägg med vit passepartout och en mjuk skugga; bildtexten och betyget under fotot.",

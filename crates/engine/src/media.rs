@@ -2063,6 +2063,10 @@ const _: () = assert!(lcc_preview::disk::fits_cache(MAX_VIEW_EDGE, MAX_VIEW_EDGE
 /// The error of a render skipped because a newer request replaced it ([`RenderJob::superseded`]).
 pub const SUPERSEDED: &str = "replaced by a newer render";
 
+/// The error of a render for a written picture ([`RenderJob::every_spot`]) that had to leave out a healing or fill spot.
+const SPOT_MISSING: &str =
+    "a healing or fill spot is too large for this computer's memory, so the picture would be missing it: make the spot smaller, or split it";
+
 /// Everything needed to render one photo, detached from the session.
 #[derive(Clone)]
 pub struct RenderJob {
@@ -2114,6 +2118,9 @@ pub struct RenderJob {
     pub discard_source: bool,
     /// Only decode the source and hand it back for the session's cache; nothing is rendered ([`RenderJob::load_only`]).
     pub load_only: bool,
+    /// A render whose picture is written out (an export, a print, a slideshow's frames): it fails rather than be made
+    /// without one of the photo's healing or fill spots. Set by [`crate::Session::export_job`].
+    pub every_spot: bool,
     /// Shrink a full-quality result to fit this size (physical pixels) with a Lanczos filter once
     /// it is rendered. The loupe renders a little larger than it is drawn (its edge is rounded up
     /// to a 64 px step) and the window would otherwise shrink the texture with 2-tap bilinear sampling, which blurs fine detail at
@@ -2561,6 +2568,7 @@ impl RenderJob {
         let failed = self.failed(String::new());
         // (a spot left out of this render is reported as this photo's)
         let photo = self.photo.0;
+        let every_spot = self.every_spot;
         // thumbnails go to the second graphics card when there is one: the editing card keeps the views
         let thumb = self.cache.is_some();
         // a render a newer request replaced stops its plug-in filters; what it made then isn't the
@@ -2575,7 +2583,11 @@ impl RenderJob {
             });
             if cut { RenderResult { rendered: Err(SUPERSEDED.into()), ..r } } else { r }
         };
+        let left_out = lcc_pipeline::spot_memory::skipped_here();
         let mut result = lcc_pipeline::spot_memory::about(photo, || if thumb { lcc_gpu::prefer_helper(run) } else { run() });
+        if every_spot && result.rendered.is_ok() && lcc_pipeline::spot_memory::skipped_here() != left_out {
+            result.rendered = Err(SPOT_MISSING.into());
+        }
         if let (Some(why), Ok(r)) = (base_curve, &mut result.rendered) {
             r.warnings.push(why);
         }
@@ -4496,6 +4508,7 @@ impl crate::Session {
             superseded: None,
             discard_source,
             load_only: false,
+            every_spot: false,
             larger_face_keys: Vec::new(),
             latest_max_edge: None,
         })
@@ -4609,6 +4622,7 @@ impl crate::Session {
             superseded: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,
@@ -4689,6 +4703,7 @@ impl crate::Session {
             superseded: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,
@@ -5347,6 +5362,7 @@ impl crate::Session {
         job.request.space = space;
         job.request.depth = depth;
         job.request.alpha = alpha;
+        job.every_spot = true;
         // an export shrinks with a sharp filter: a preview's soft one leaves a small export blurred (#2970)
         job.request.downscale = lcc_pipeline::Downscale::Sharp;
         job.key ^=

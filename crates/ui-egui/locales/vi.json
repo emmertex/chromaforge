@@ -110,7 +110,7 @@
   "A folder is already being synchronized": "Một thư mục đang được đồng bộ",
   "A folder is being synchronized": "Một thư mục đang được đồng bộ",
   "A generated fill stays where it was made. Paint a new area to fill somewhere else.": "Vùng lấp đã tạo ở đâu thì nằm ở đó. Tô một vùng mới để lấp chỗ khác.",
-  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.": "Một vùng sửa hoặc tô lấp quá lớn so với bộ nhớ của máy tính này, nên bị bỏ qua trong ảnh. Các chỉnh sửa khác vẫn được áp dụng. Hãy thu nhỏ vùng, hoặc chia nó thành nhiều vùng nhỏ hơn.",
+  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.": "Một vùng sửa hoặc tô lấp quá lớn so với bộ nhớ của máy tính này, nên bị bỏ qua trong ảnh trên màn hình, và không thể xuất hay in ảnh. Hãy thu nhỏ vùng, hoặc chia nó thành nhiều vùng nhỏ hơn.",
   "A keyword set needs a name": "Bộ từ khóa cần một tên",
   "A library is open in one program at a time (issue #99): opening a library that {app} or `{cli}` already": "Mỗi lúc thư viện chỉ mở trong một chương trình (issue #99): mở một thư viện mà {app} hoặc `{cli}` đã",
   "A light grey wall with a white mat and a soft shadow; the caption and the rating under the photo.": "Bức tường xám nhạt với viền passe-partout trắng và bóng đổ mềm; chú thích và xếp hạng dưới ảnh.",

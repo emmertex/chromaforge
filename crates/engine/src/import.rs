@@ -4310,6 +4310,7 @@ impl Session {
             superseded: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,

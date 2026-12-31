@@ -110,7 +110,7 @@
   "A folder is already being synchronized": "Již probíhá synchronizace složky",
   "A folder is being synchronized": "Probíhá synchronizace složky",
   "A generated fill stays where it was made. Paint a new area to fill somewhere else.": "Generovaná výplň zůstává tam, kde vznikla. Chcete-li vyplnit jiné místo, namalujte novou oblast.",
-  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.": "Opravná nebo výplňová oblast je na paměť tohoto počítače příliš velká, a proto se v obrázku vynechává. Ostatní úpravy platí dál. Oblast zmenšete nebo ji rozdělte na několik menších.",
+  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.": "Opravná nebo výplňová oblast je na paměť tohoto počítače příliš velká, a proto se v obrázku na obrazovce vynechává a fotografii nelze exportovat ani vytisknout. Oblast zmenšete nebo ji rozdělte na několik menších.",
   "A keyword set needs a name": "Sada klíčových slov musí mít název",
   "A library is open in one program at a time (issue #99): opening a library that {app} or `{cli}` already": "Knihovna může být otevřená vždy jen v jednom programu (issue #99): otevření knihovny, kterou {app} nebo `{cli}` už",
   "A light grey wall with a white mat and a soft shadow; the caption and the rating under the photo.": "Světle šedá stěna s bílou paspartou a jemným stínem; popisek a hodnocení pod fotografií.",

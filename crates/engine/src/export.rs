@@ -4983,9 +4983,7 @@ impl PreparedExport {
                 let RenderWork { job, hdr_job, meta, opts, src_px, sdr_job: _, preview_scale: _ } = *w;
                 let mut t = lap_clock();
                 check()?;
-                let skipped = lcc_pipeline::spot_memory::skipped_here();
                 let (r, hdr, gpu_fallback) = render_pair(job, hdr_job, src_px, mix, gpu, &check, &mut t)?;
-                let spot_left_out = lcc_pipeline::spot_memory::skipped_here() != skipped;
                 // 3. The encode, on this lane's thread after its turn (the next photo renders meanwhile)
                 check()?;
                 // a JPEG holds one Exif and one XMP segment: text too long for them is left out and named, not a
@@ -5002,9 +5000,6 @@ impl PreparedExport {
                 lap("encode", &mut t);
                 warnings.extend(too_long);
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
-                if spot_left_out {
-                    warnings.push(format!("{file_name}: a healing or fill spot is too large for this computer's memory and was left out"));
-                }
                 Ok(Exported {
                     file_name,
                     body: ExportedBody::Bytes(bytes),
@@ -9112,9 +9107,11 @@ mod tests {
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
     }
 
-    /// A spot with no room for its buffers is left out of the file, and the export says so.
+    /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
+    /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
+    /// renders without the spot.
     #[test]
-    fn an_export_says_that_a_spot_too_large_for_memory_was_left_out() {
+    fn a_saved_spot_too_large_for_memory_fails_the_export_and_writes_nothing() {
         let mut s = crate::Session::with_demo();
         let id = s.visible_cloned()[0];
         let mut d = (*s.develop_of(id).expect("develop")).clone();
@@ -9125,17 +9122,40 @@ mod tests {
             ..Default::default()
         }];
         s.set_develop(id, d, "Heal").expect("set");
-        let export = |s: &mut crate::Session| {
-            let o = ExportOptions { resize: Some(Resize::long_edge(200)), ..Default::default() };
-            prepare_export(s, id, &o, 1).unwrap().run_until(&|| false).unwrap()
+        let dir = lcc_testkit::TempDir::new("spot-too-large");
+        let to = Destination::on_disk(dir.path().to_str().expect("a UTF-8 path").to_string(), None);
+        let export = |s: &mut crate::Session, conflict: Conflict| {
+            let o = ExportOptions { resize: Some(Resize::long_edge(200)), conflict, ..Default::default() };
+            export_batch(s, &[id], &o, &to, &mut |path, bytes| write_file(path, bytes), &|path| std::path::Path::new(path).exists())
         };
-        let says = |e: &Exported| e.warnings.iter().any(|w| w.contains("healing or fill spot"));
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path()).expect("list").map(|e| e.expect("entry").path()).collect();
+            files.sort();
+            files
+        };
         lcc_pipeline::spot_memory::hold_notices_for_test();
-        assert!(!says(&export(&mut s)));
         lcc_pipeline::spot_memory::limit_for_test(Some(1));
-        let done = export(&mut s);
+        let refused = export(&mut s, Conflict::Unique);
         lcc_pipeline::spot_memory::limit_for_test(None);
-        assert!(says(&done), "{:?}", done.warnings);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert!(files().is_empty(), "nothing is written: {:?}", files());
+
+        export(&mut s, Conflict::Unique).expect("with room for the spot the photo exports");
+        let written = files();
+        assert_eq!(written.len(), 1, "{written:?}");
+        std::fs::write(&written[0], b"the file already there").expect("replace");
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = export(&mut s, Conflict::Overwrite);
+        // the render on screen goes on without the spot
+        let screen = s.render_now(id, 200, 200);
+        // a print, a contact sheet or a book renders its photos the same way
+        let printed = s.render_export(id, 200, 200, lcc_pipeline::OutputSpace::Srgb, OutputDepth::U8);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert_eq!(files(), written, "no other file appears");
+        assert_eq!(std::fs::read(&written[0]).expect("read"), b"the file already there", "the file there is left as it was");
+        assert!(screen.is_ok(), "{:?}", screen.err());
+        assert!(printed.err().is_some_and(|e| e.contains("healing or fill spot")));
         let name = s.catalog.photo(id).map(|p| p.file_name.clone());
         assert!(s.take_notices().contains(&crate::notice::Notice::SpotTooLarge { photos: name }));
     }

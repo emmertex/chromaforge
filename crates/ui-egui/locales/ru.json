@@ -110,7 +110,7 @@
   "A folder is already being synchronized": "Папка уже синхронизируется",
   "A folder is being synchronized": "Папка синхронизируется",
   "A generated fill stays where it was made. Paint a new area to fill somewhere else.": "Сгенерированная заливка остаётся там, где создана. Чтобы залить другое место, закрасьте новую область.",
-  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture. Your other edits still apply. Make the spot smaller, or split it into several smaller ones.": "Область ретуши или заливки слишком велика для памяти этого компьютера, поэтому на изображении она пропущена. Остальные правки применяются. Уменьшите область или разделите её на несколько меньших.",
+  "A healing or fill spot is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones.": "Область ретуши или заливки слишком велика для памяти этого компьютера, поэтому на изображении на экране она пропущена, а фотографию нельзя экспортировать или напечатать. Уменьшите область или разделите её на несколько меньших.",
   "A keyword set needs a name": "Набору ключевых слов нужно название",
   "A library is open in one program at a time (issue #99): opening a library that {app} or `{cli}` already": "Библиотека открыта только в одной программе одновременно (issue #99): открытие библиотеки, которую {app} или `{cli}` уже",
   "A light grey wall with a white mat and a soft shadow; the caption and the rating under the photo.": "Светло-серая стена с белым паспарту и мягкой тенью; подпись и рейтинг под фото.",
