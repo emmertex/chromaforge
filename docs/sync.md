@@ -87,6 +87,31 @@ A photo that comes back by import is newly met, so its blank rating, flag and ed
 - A deletion follows the first-meeting rule too: a copy deleted on the other device while the photo was gone here is
   listed again.
 
+## A photo removed on the sharer
+
+A device that only has a photo's thumbnail or preview takes it out of its catalogue, with those files, once the photo
+was removed where it came from (`device_sync/cleanup.rs`). Removing it from the catalogue and taking it out of the last
+shared collection look the same here: a membership record switched off. All of these must hold, else the photo stays:
+
+- Every membership record of it is off and the latest was made by another device, one of them in a collection still
+  shared with and taken by this device (not deleted, its grant not withdrawn, its owner still in the group). Records
+  of this device's own "not in a collection" group don't count as made elsewhere.
+- It is listed under `<library>/Synced/` with no file there, its original was never held here (`have` below `full`: such
+  a file is lost or on a drive that is away), and it is not an Immich photo.
+- It is in no album, Quick Collection or stack, has no virtual copy, named version or companion file, wasn't put into
+  Recently Deleted here, isn't being edited or transferred, and no undo or redo step names it.
+- Nothing set here is waiting: not to be looked at by the scan, and not to be confirmed by the device that removed it
+  or a collection's owner.
+
+The look runs after the catalogue scan of `sync.tick`, so it also takes what an older build left behind, with the
+sharer away. It takes up to 5,000 photos a tick. The replica's line is written first, then the catalogue, as for a
+received batch; it is no undo step.
+
+The replica's entry is kept, as that of a photo told of but not listed (`Replica::shelve`), with every value and stamp.
+When the photo goes into a collection again (an undo, a re-add, an import and share) it is listed from those, its
+thumbnail is fetched again, and the values are sent to the device that put it back. "Not in a collection" leaves such a
+photo out, so it isn't offered back as this device's own. Not kept: what doesn't sync (history, automatic versions).
+
 ## Photo identity
 
 `device_sync::record::key_of` assigns keys:

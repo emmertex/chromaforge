@@ -23,6 +23,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod build;
 pub(crate) mod catalog;
+mod cleanup;
 pub(crate) mod kept;
 pub(crate) mod progress;
 pub(crate) mod record;
@@ -33,6 +34,8 @@ pub(crate) mod store;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cleanup;
 #[cfg(test)]
 mod tests_fp;
 #[cfg(test)]
@@ -332,6 +335,8 @@ pub(crate) struct Lib {
     /// Each collection's size and a sum of its photo ids when last compared (a cheap "did it change").
     pub album_sig: HashMap<u64, (usize, u64)>,
     pub unfiled_at: Option<Instant>,
+    /// What [`cleanup::run`] last looked at: it looks again only when this changed.
+    cleaned: Option<cleanup::Mark>,
     pills: Mutex<(u64, HashMap<PhotoId, Option<Pill>>, HashMap<u64, Option<Pill>>)>,
     /// What this device holds against what it wants (see [`progress`]), for the Sync screen.
     progress: Mutex<progress::Progress>,
@@ -418,6 +423,7 @@ impl Lib {
             changed_at: None,
             album_sig: HashMap::new(),
             unfiled_at: None,
+            cleaned: None,
             pills: Mutex::new((0, HashMap::new(), HashMap::new())),
             progress: Mutex::new(progress::Progress::default()),
             catalogue_counts: Mutex::new(None),
@@ -1353,7 +1359,11 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         if catalog::scan(s, &mut lib) {
             touched(&mut lib);
         }
-        s.device_sync.lib = Some(lib);
+        let moving = lock(&hub.moving).clone();
+        cleanup::run(s, &mut lib, &moving);
+        if !lib.saved.off {
+            s.device_sync.lib = Some(lib);
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     roll::tick(s);

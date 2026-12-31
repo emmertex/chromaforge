@@ -466,6 +466,11 @@ fn scan_members(s: &Session, lib: &mut Lib, id: &str, cur: BTreeSet<String>, now
                 lib.immich_out.push((id.to_string(), k, true));
             }
         }
+        // (a photo that left a collection may now be in none: looked at in this same look, so that a move is not told
+        // as a removal)
+        if !removes.is_empty() {
+            lib.unfiled_at = None;
+        }
         for k in removes {
             changed |= lib.replica.set_member(id, &k, false, now);
             if immich {
@@ -539,11 +544,16 @@ fn scan_albums(s: &Session, lib: &mut Lib, mode: Mode, now: u64) -> bool {
         && lib.unfiled_at.is_none_or(|t| t.elapsed() >= UNFILED_EVERY)
     {
         lib.unfiled_at = Some(Instant::now());
+        // (one the sharer removed is not this device's to share: `cleanup`)
+        let gone = super::cleanup::removed_elsewhere(lib);
         let cur: BTreeSet<String> = s
             .catalog
             .photos()
             .filter(|p| !p.deleted && !p.local && s.catalog.albums_of(p.id).is_empty())
-            .filter_map(|p| lib.ids.get(&p.id).cloned())
+            .filter_map(|p| {
+                let key = lib.ids.get(&p.id)?;
+                (!gone.contains_key(key) || !super::cleanup::without_original(lib, p)).then(|| key.clone())
+            })
             .collect();
         changed |= scan_members(s, lib, &unfiled, cur, now);
     }
@@ -577,6 +587,10 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
             let gone: Vec<(PhotoId, String)> =
                 lib.ids.iter().filter(|(id, _)| s.catalog.photo(**id).is_none()).map(|(id, k)| (*id, k.clone())).collect();
             index(s, lib);
+            // (one of them may have been in no collection: that is looked at now, so that its removal is told)
+            if !gone.is_empty() {
+                lib.unfiled_at = None;
+            }
             forget_removed(s, lib, gone);
         }
     }
@@ -607,7 +621,7 @@ pub(super) fn scan(s: &Session, lib: &mut Lib) -> bool {
 }
 
 /// What another device is told of photo `p`, known here as `key`: its facts and its fields.
-fn photo_record(s: &Session, lib: &Lib, key: &str, p: &Photo) -> (Value, BTreeMap<String, Value>) {
+pub(super) fn photo_record(s: &Session, lib: &Lib, key: &str, p: &Photo) -> (Value, BTreeMap<String, Value>) {
     let mut info = record::info(p);
     let was = lib.replica.photos.get(key).and_then(|e| e.was.as_deref()).filter(|was| p.content_hash.as_deref() != Some(*was));
     if let (Some(was), Some(facts)) = (was, info.as_object_mut()) {

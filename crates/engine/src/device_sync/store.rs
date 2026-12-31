@@ -386,6 +386,31 @@ pub(super) fn receive(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, bat
     written.map_err(Some)
 }
 
+/// A change of the catalogue and the replica together that no batch brought ([`super::cleanup`]): on disk in the same
+/// order as a received batch, and taken back the same way. `change` changes nothing when it fails.
+pub(super) fn change(s: &mut Session, lib: &mut Lib, change: impl FnOnce(&mut Session, &mut Lib) -> Result<(), String>) -> Result<(), String> {
+    ready(s, lib)?;
+    if lib.dirty || lib.replica.has_changes() {
+        append(s, lib, false)?;
+    }
+    let at = s.pending_log.len();
+    let seq = s.live_seq().unwrap_or(0);
+    let (base, removed) = (lib.base.clone(), lib.removed.clone());
+    s.sync_undo = Some(Vec::new());
+    let changed = change(s, lib);
+    let undo = s.sync_undo.take().unwrap_or_default();
+    changed?;
+    one_record(s, at);
+    lib.dirty = true;
+    if let Err(why) = append(s, lib, true) {
+        take_back(s, lib, Before { at, seq, undo, base, removed });
+        return Err(why);
+    }
+    let written = persist_now(s).map(drop);
+    lib.saved.failed = written.is_err();
+    written
+}
+
 /// What was there before a batch was applied.
 struct Before {
     /// How many catalogue changes were queued, and the number of the last.

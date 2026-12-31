@@ -740,7 +740,8 @@ impl Replica {
     /// may have removed it and imported it again: then whatever is set on it here is sent, whoever set it.
     fn answer(&mut self, key: &str, from: &str, back: bool) {
         let me = device_tag(&self.device);
-        let says = self.photos.get(key).is_some_and(|e| e.ghost.is_none() && e.fields.values().any(|f| f.s.d == me || (back && f.s.t > 0)));
+        // (a photo put back may be held here only as a record: taken out of the catalogue, [`Replica::shelve`])
+        let says = self.photos.get(key).is_some_and(|e| (back || e.ghost.is_none()) && e.fields.values().any(|f| f.s.d == me || (back && f.s.t > 0)));
         if says {
             self.cursors.entry(from.to_string()).or_default().resend.insert(Ref::Photo(key.to_string()));
         }
@@ -797,6 +798,16 @@ impl Replica {
         self.by_seq.remove(&e.seq);
         self.changed.insert(Ref::Photo(key.to_string()));
         Some(e)
+    }
+
+    /// The photo leaves this catalogue because another device removed it. Its entry stays, as that of a photo told of
+    /// but not listed: the facts, every value and its stamp. Put into a collection again, it is listed from them.
+    pub fn shelve(&mut self, key: &str, info: Value, values: BTreeMap<String, Value>) {
+        if let Some(e) = self.photos.get_mut(key).filter(|e| e.ghost.is_none()) {
+            e.ghost = Some(Box::new(Ghost { info, values }));
+            e.have = Depth::None;
+            self.changed.insert(Ref::Photo(key.to_string()));
+        }
     }
 
     /// Puts a forgotten entry back as it was (the removal of the photo was undone).

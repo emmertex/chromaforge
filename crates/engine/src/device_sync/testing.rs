@@ -171,6 +171,17 @@ pub fn thumbnail_only(dir: &std::path::Path, n: usize, size: [usize; 2]) -> (Ses
     (b, photos)
 }
 
+/// The original of photo `id` arrives: `from`'s bytes, at the photo's own path.
+pub fn original_arrives(b: &mut Session, id: lcc_catalog::PhotoId, from: &std::path::Path) {
+    let lib = b.device_sync.lib.as_ref().expect("b's replica");
+    let key = lib.ids.get(&id).expect("a synced photo").clone();
+    let Some(lcc_catalog::Source::File { path }) = b.catalog.photo(id).map(|p| p.source.clone()) else { panic!("a file") };
+    std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::copy(from, path).unwrap();
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(b, &h, super::Job::Got { key, depth: lcc_sync::pill::Depth::Full, original: None });
+}
+
 /// The photos waiting for their preview because they were opened, latest first (`Lib::opened`).
 pub fn opened(s: &Session) -> Vec<String> {
     s.device_sync.lib.as_ref().map(|l| l.opened.clone()).unwrap_or_default()
