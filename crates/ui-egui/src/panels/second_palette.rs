@@ -66,6 +66,27 @@ pub(crate) fn full_screen(app: &mut LccApp, on: Option<bool>) -> Result<Value, S
     Ok(json!({"fullScreen": on}))
 }
 
+/// What Window ▸ Secondary Display calls its command `id` on such a host: Lightroom Classic's names, which leave out what
+/// the submenu's own name says. `None`: the command's label.
+pub(crate) fn menu_label(app: &LccApp, id: &str) -> Option<&'static str> {
+    if !on(app) {
+        return None;
+    }
+    Some(match id {
+        "view.secondWindow" => "Show",
+        "second.fullScreen" => "Full Screen",
+        "second.grid" => "Grid",
+        "second.loupe" => lcc_brand::msgid("Loupe – Normal"),
+        "second.live" => lcc_brand::msgid("Loupe – Live"),
+        "second.locked" => lcc_brand::msgid("Loupe – Locked"),
+        "second.compare" => "Compare",
+        "second.survey" => "Survey",
+        "second.slideshow" => "Slideshow",
+        "second.filmstrip" => "Filmstrip",
+        _ => return None,
+    })
+}
+
 /// It stays on screen with `problem` up. Not beside Open Catalog (what closing the main window leads to) or a library that
 /// couldn't be opened: it has nothing to show, and would lie over the list. Beside a library on its way (it would blink at
 /// each launch), and after Continue Without Saving.
