@@ -106,7 +106,7 @@ impl Notice {
             Notice::SpotTooLarge { photos } => {
                 let on = photos.as_ref().map(|p| format!(" on {p}")).unwrap_or_default();
                 format!(
-                    "A healing or fill spot{on} is too large for this computer's memory, so it is left out of the picture on screen, and the photo can't be exported or printed. Make the spot smaller, or split it into several smaller ones."
+                    "A healing or fill spot{on} is too large for this computer's memory, so it is left out of the picture on screen, and the picture can't be exported or printed with your edits. Make the spot smaller, or split it into several smaller ones."
                 )
             }
             Notice::ModelRefused { model, why, folder } => match model {

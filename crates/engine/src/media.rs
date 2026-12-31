@@ -2064,8 +2064,9 @@ const _: () = assert!(lcc_preview::disk::fits_cache(MAX_VIEW_EDGE, MAX_VIEW_EDGE
 pub const SUPERSEDED: &str = "replaced by a newer render";
 
 /// The error of a render for a written picture ([`RenderJob::every_spot`]) that had to leave out a healing or fill spot.
-const SPOT_MISSING: &str =
-    "a healing or fill spot is too large for this computer's memory, so the picture would be missing it: make the spot smaller, or split it";
+const SPOT_MISSING: &str = lcc_brand::msgid(
+    "a healing or fill spot is too large for this computer's memory, so the picture would be missing it: make the spot smaller, or split it",
+);
 
 /// Everything needed to render one photo, detached from the session.
 #[derive(Clone)]
@@ -5287,9 +5288,20 @@ impl crate::Session {
 
     /// Synchronous render (CLI, MCP, tests).
     pub fn render_now(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        self.render_now_for(id, max_w, max_h, false)
+    }
+
+    /// [`Self::render_now`] for a picture to be written out: it fails rather than be made without one of the photo's
+    /// healing or fill spots ([`RenderJob::every_spot`]).
+    pub fn render_to_write(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        self.render_now_for(id, max_w, max_h, true)
+    }
+
+    fn render_now_for(&mut self, id: PhotoId, max_w: usize, max_h: usize, every_spot: bool) -> Result<Rendered, String> {
         lcc_pipeline::check_output_size(max_w, max_h)?;
         let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         self.full_resolution_source(id, &mut job)?;
+        job.every_spot = every_spot;
         let r = job.run();
         self.accept(&r);
         r.rendered
