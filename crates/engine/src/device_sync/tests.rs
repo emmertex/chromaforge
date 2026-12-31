@@ -2063,6 +2063,8 @@ fn after_a_gap_in_the_ticks_the_address_is_tried_and_the_exchange_made_at_once()
 
     // the other device goes away, and a check finds that out
     let (name, port) = p.small_at;
+    // (as the app does when it is closed)
+    super::flush(&mut p.small);
     drop(p.small);
     p.large.device_sync.service.as_ref().unwrap().check_addresses_now();
     tick_until(&mut [&mut p.large], "it to be offline", |all| status(all[0])["paired"][0]["online"] == false);
