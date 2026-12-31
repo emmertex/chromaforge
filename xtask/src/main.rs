@@ -968,7 +968,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("quarantine", Box::new(|| quarantine::run(&root, &["check"]))),
         ("docs", Box::new(|| docs::run(&root, true))),
         ("notes", Box::new(|| notes::check(&root))),
-        ("i18n", Box::new(|| i18n::check(&root))),
+        ("i18n", Box::new(|| i18n::check_all(&root))),
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),

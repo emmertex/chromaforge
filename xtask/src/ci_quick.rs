@@ -63,6 +63,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
     ("xtask/src/main.rs", &["lcc-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
+    // `i18n_gaps.rs` compiles the UI's source scan in by path
+    ("crates/ui-egui/src/i18n_scan_core.rs", &["xtask"]),
     ("crates/gpu/src/wgsl/finish.wgsl", &["lcc-pipeline"]),
     ("crates/engine/data/base-curves/", &["lcc-gpu"]),
 ];

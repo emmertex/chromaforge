@@ -1944,46 +1944,16 @@ mod tests {
             .flat_map(|language| formats_catalog(language.code()).into_keys())
             .collect();
         for source in crate::i18n_scan::sources() {
-            all.extend(tr_format_messages(&source.code));
+            all.extend(crate::i18n_scan::tr_format_messages(&source.code));
         }
         all
-    }
-
-    /// The first argument of each `tr_format!` call in `source`, when it is a string literal.
-    fn tr_format_messages(source: &str) -> Vec<String> {
-        // built from parts, so this file's own source holds no call to find
-        let call = concat!("tr_format", "!(");
-        let mut messages = Vec::new();
-        for (at, _) in source.match_indices(call) {
-            let Some(body) = source[at + call.len()..].trim_start().strip_prefix('"') else { continue };
-            let mut message = String::new();
-            let mut chars = body.chars();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '"' => break,
-                    '\\' => match chars.next() {
-                        Some('n') => message.push('\n'),
-                        Some('t') => message.push('\t'),
-                        Some('u') => {
-                            let hex: String = chars.by_ref().skip(1).take_while(|ch| *ch != '}').collect();
-                            message.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
-                        }
-                        Some(other) => message.push(other),
-                        None => break,
-                    },
-                    _ => message.push(ch),
-                }
-            }
-            messages.push(message);
-        }
-        messages
     }
 
     #[test]
     fn tr_format_messages_are_read_from_source() {
         let call = concat!("tr_format", "!(");
         let source = format!("{call}\"Imported {{}} photo{{}}\", n, s); crate::i18n::{call}\n    \"Say \\\"hi\\\" \\u{{2192}}\", x); {call}name)");
-        assert_eq!(tr_format_messages(&source), ["Imported {} photo{}", "Say \"hi\" →"]);
+        assert_eq!(crate::i18n_scan::tr_format_messages(&source), ["Imported {} photo{}", "Say \"hi\" →"]);
     }
 
     /// A drop's notice comes from what `library.import` reported: a photo added, one brought back from Recently
