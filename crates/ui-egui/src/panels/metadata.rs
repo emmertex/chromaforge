@@ -863,6 +863,10 @@ struct RecipeCache {
 
 fn load_recipe(app: &mut LccApp, id: PhotoId) -> RecipeCache {
     let empty = RecipeCache { id: id.0, text: String::new(), lines: Vec::new() };
+    // a clip that is elsewhere has nothing to read: asking would leave its missing path in the status line
+    if app.session.video_not_here(id) {
+        return empty;
+    }
     let Ok(v) = app.run("photo.fujiRecipe", json!({"id": id.0})) else { return empty };
     if v.get("present").and_then(|p| p.as_bool()) != Some(true) {
         return empty;

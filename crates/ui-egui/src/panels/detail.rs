@@ -2301,6 +2301,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Waiting for the other device…"), t.font(13.0), t.text_dim);
         } else if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
+                // a video elsewhere with no poster yet: no error, its file was never expected here
+                Some(_) if app.session.video_not_here(id) => {
+                    let text = crate::i18n::tr(lcc_engine::video::NOT_ON_DEVICE);
+                    p.text(canvas.center(), Align2::CENTER_CENTER, text, t.font(13.0), t.text_dim);
+                }
                 Some(e) => {
                     p.text(
                         canvas.center() - vec2(0.0, 10.0),
@@ -2599,7 +2604,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         && !matches!(shown, "render" | "none" | "hover")
         && (!app.renderer.is_pending(Slot::Main) || app.renderer.retrying(Slot::Main)))
     .then(|| app.renderer.failure_of(Slot::Main, id))
-    .flatten();
+    .flatten()
+    .filter(|_| !app.session.video_not_here(id));
     if rendering || failed.is_some() {
         // over the photo (the After in two views); in the crop tool's wide margin, under it
         let over = if crop_tool { canvas } else { img_rect.intersect(if split { main_area } else { canvas }) };

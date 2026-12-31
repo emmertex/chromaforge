@@ -6676,6 +6676,7 @@
   "This version has no AI features to download.": "Esta versão não tem recursos de IA para baixar.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Esta versão já está no Immich. O Immich não consegue substituir um arquivo, então o novo salvamento é enviado como um novo recurso no topo da pilha.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Esta versão grava só WebP sem perdas: o WebP com perdas está no aplicativo para computador",
+  "This video isn't on this device": "Este vídeo não está neste dispositivo",
   "This window can't clear a scope like this one": "Esta janela não consegue limpar um escopo como este",
   "This {app} can't install it: open {app}.lplug4 from the {app} download to install it in Logi Options+.": "Este {app} não consegue instalá-lo: abra o {app}.lplug4 do download do {app} para instalá-lo no Logi Options+.",
   "Three with Caption": "Três com legenda",

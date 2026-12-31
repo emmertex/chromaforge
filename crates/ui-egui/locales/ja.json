@@ -6676,6 +6676,7 @@
   "This version has no AI features to download.": "このバージョンにはダウンロードできる AI 機能はありません。",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "このバージョンはすでに Immich にあります。Immich はファイルを置き換えられないため、新しい保存はスタックの一番上に新しいアセットとしてアップロードされます。",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "このバージョンはロスレス WebP のみ書き出します。非可逆 WebP はデスクトップアプリにあります",
+  "This video isn't on this device": "この動画はこのデバイスにありません",
   "This window can't clear a scope like this one": "このウィンドウでは、この種の適用範囲は解除できません",
   "This {app} can't install it: open {app}.lplug4 from the {app} download to install it in Logi Options+.": "この {app} ではインストールできません。{app} のダウンロードに含まれる {app}.lplug4 を開いて Logi Options+ にインストールしてください。",
   "Three with Caption": "3 枚とキャプション",

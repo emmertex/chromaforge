@@ -505,3 +505,46 @@ fn video_focus_is_a_command() {
     let r = run(&mut k, json!({"on": true}));
     assert_eq!(r["ok"], false, "no clip in the loupe: {r}");
 }
+
+/// A video device sync lists at Thumbnails: its cell waits without a "!" for the thumbnail, shows it when it comes,
+/// opens with no error, and shows the video itself once the file is here.
+#[test]
+fn a_synced_video_shows_its_thumbnail_until_its_file_arrives() {
+    let dir = lcc_testkit::TempDir::new("lcc-video-synced");
+    let clip = dir.join("clip.mp4");
+    write_clip(&clip, 128, 72, 30);
+    let (session, photos, peer) = lcc_engine::device_sync::testing::listed_at_thumbnails(&dir, vec![clip.to_string_lossy().into_owned()]);
+    let id = photos[0];
+    let app = LccApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1000.0, 700.0], 1.0);
+    let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.renderer.thumb_failure(id).is_some()), "nothing to render yet");
+    h.step();
+    let shows = |h: &Headless, w: String| h.app.widgets.iter().any(|(k, _)| *k == w);
+    assert!(shows(&h, format!("badge:loading:{}", id.0)), "the cell waits like any loading one");
+
+    let img = lcc_raster::Rgb32f::filled(64, 36, [0.6; 3]);
+    let thumb = lcc_engine::smart::encode_as(&img, None, &lcc_engine::smart::THUMB).unwrap();
+    lcc_engine::device_sync::testing::thumbnails_arrive(&mut h.app.session, &peer, &thumb);
+    assert!(h.step_until(T, |h| h.app.renderer.thumb(id).is_some()), "the thumbnail is the poster: {:?}", h.app.renderer.thumb_failure(id));
+    let standing_in = h.app.renderer.thumb(id).unwrap().key;
+
+    exec(&mut h, "library.select", json!({"ids": [id.0], "active": id.0}));
+    h.app.ui.view = ViewMode::Detail;
+    assert!(h.step_until(T, |h| h.app.loupe_shown == Some((id, "render"))), "{:?}", h.app.loupe_shown);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.status, "", "nothing about the missing file in the status line");
+    assert!(h.app.ui.toast().is_none(), "no error notice: {:?}", h.app.ui.toasts);
+    let e = h.request("engine.execute", json!({"command": "video.play", "params": {}}), T);
+    assert_eq!(e["ok"], false, "{e}");
+    assert!(e.to_string().contains("This video isn't on this device"), "{e}");
+
+    lcc_engine::device_sync::testing::original_arrives(&mut h.app.session, id, &clip);
+    assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| i.full)), "the video's own frame");
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.renderer.thumb(id).is_some_and(|t| t.key != standing_in)), "the cell's poster is the video's");
+}

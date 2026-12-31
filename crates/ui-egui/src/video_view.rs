@@ -123,6 +123,11 @@ pub fn update(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, state: &VideoU
         stop(app);
         return None;
     };
+    // a clip that is not on this device keeps its poster: there is nothing to decode, and nothing to report
+    if app.session.video_not_here(id) {
+        stop(app);
+        return None;
+    }
     let fps = if state.fps > 0.0 { state.fps } else { 30.0 };
     let slack = 0.5 / fps;
     if state.playing {
@@ -203,7 +208,10 @@ pub fn update(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, state: &VideoU
                 Ok(Err(e)) => {
                     app.video_view.still = None;
                     app.video_view.failed = Some(k);
-                    app.toast_error(ctx, e);
+                    // (a file not known to be missing when the still was asked for: the poster stays, without a notice)
+                    if lcc_engine::video::adapter::clip_path(&app.session, id).is_ok_and(|p| !matches!(p.try_exists(), Ok(false))) {
+                        app.toast_error(ctx, e);
+                    }
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(15)),
                 Err(TryRecvError::Disconnected) => app.video_view.still = None,

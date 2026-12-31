@@ -458,8 +458,8 @@ fn task(s: &mut Session, b: &Builder, id: PhotoId, want: (bool, bool), urgent: b
     let p = p.clone();
     let level = crate::media::SourceLevel::Preview;
     let source = if p.kind == lcc_catalog::MediaKind::Video {
-        // (a video's proxy is made from its poster frame)
-        s.media.source_ref_uncached(&p, level)
+        // (a video's proxy is made from its poster frame, read from the file: never from a proxy standing in for it)
+        crate::media::MediaCache::video_ref(&p, path, level)
     } else {
         let mut r = s.media.origin_ref(&p, level.max_edge());
         if let SourceRef::File { options, .. } = &mut r {

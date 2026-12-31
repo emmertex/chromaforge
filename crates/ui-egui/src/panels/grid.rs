@@ -1500,6 +1500,10 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
 /// once the original is back: a drive mounted while the app runs ([`crate::render::Renderer::retry_found_original`]).
 /// Other cells ask nothing.
 fn retry_found_original(app: &mut LccApp, id: PhotoId) {
+    // a video's poster changes hands when its file arrives (from the synced thumbnail's to its own): asked for again
+    if app.session.catalog.photo(id).is_some_and(|p| crate::video_ui::is_video(p)) {
+        app.renderer.retry_arrived(id, app.session.media.arrival(id));
+    }
     let kept = app.renderer.thumb(id).is_some_and(|t| t.quick == Some(lcc_engine::media::QuickSource::Kept));
     if !kept && app.renderer.thumb_failure(id).is_none() {
         return;

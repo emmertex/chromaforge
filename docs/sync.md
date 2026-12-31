@@ -111,6 +111,16 @@ thumbnail can still come (`sync_picture_coming`) its cell is loading, not unread
 The rule needs the sync state loaded (the app loads it; a plain command-line `library.missing` still lists such
 photos), and after leaving the group they count as missing again.
 
+## Videos without their file
+
+A video's thumbnail and smart preview are made from its poster frame, read from the file (`MediaCache::video_ref`,
+never from a stand-in). Where the file is not there, `MediaCache::source_ref_plain` uses them as a still's: the smart
+preview, else the synced thumbnail, is the poster. Only a missing file is stood in for; a damaged one is not. A clip's
+keys keep the stand-in terms at the thumbnail level too (a still's grid thumbnail drops them), so the stand-in's picture
+is never kept as the clip's own and the cell asks again when the file arrives. Video commands that need the file answer
+`video::NOT_ON_DEVICE`, and a synced video with nothing arrived yet (`Session::video_awaiting_thumbnail`) shows the
+loading cue, not "!".
+
 ## Opening a thumbnail-only photo
 
 - The loupe and Develop call `Session::sync_view(id, zoomed, after, now)` for the photo on screen every frame (map

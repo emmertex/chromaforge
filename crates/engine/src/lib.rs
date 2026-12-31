@@ -4090,6 +4090,9 @@ mod tests_video_outputs;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_video_posters;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_video_stand_in;
+#[cfg(test)]
 mod tests_view_undo;
 #[cfg(test)]
 mod tests_vignetting_calibration_commands;

@@ -56,6 +56,9 @@ const VFR_TIMES: [f64; 6] = [0.0, 0.5, 0.6, 2.0, 2.04, 7.0];
 fn session(dir: &Path) -> (Session, Arc<AtomicU64>) {
     let mut s = Session::with_demo();
     let clip = dir.join("clip.mp4").to_string_lossy().to_string();
+    // the mock never reads it, but the video commands refuse a clip that isn't on this device
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(&clip, []).unwrap();
     let mut p = Photo::new(PhotoId(900), Source::File { path: clip }, "clip.mp4", "MP4", 8, 6, "");
     p.kind = MediaKind::Video;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -449,6 +452,7 @@ fn a_variable_rate_clip_steps_and_snaps_by_its_own_frames() {
     let dir = tmp("variable-rate");
     let (mut s, _) = session(&dir);
     let clip = dir.join("vfr.mp4").to_string_lossy().to_string();
+    std::fs::write(&clip, []).unwrap();
     let mut p = Photo::new(PhotoId(902), Source::File { path: clip }, "vfr.mp4", "MP4", 8, 6, "");
     p.kind = MediaKind::Video;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();

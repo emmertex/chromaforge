@@ -115,6 +115,16 @@ fn shared_n_sized(
             src.to_string_lossy().to_string()
         })
         .collect();
+    shared_files(dir, take, paths)
+}
+
+/// [`shared_n`] of the files at `paths`.
+#[allow(clippy::type_complexity)]
+fn shared_files(
+    dir: &std::path::Path,
+    take: &str,
+    paths: Vec<String>,
+) -> (Session, lcc_peer::Peer, Session, lcc_peer::Peer, u64, String, lcc_catalog::PhotoId) {
     let (mut a, ap) = offline(dir, "a");
     let (mut b, bp) = offline(dir, "b");
     let imported = a.execute("library.import", &json!({"paths": paths})).unwrap();
@@ -254,6 +264,33 @@ fn photos_of(s: &Session) -> Vec<(String, lcc_catalog::PhotoId)> {
     let mut photos: Vec<(String, lcc_catalog::PhotoId)> = lib.keys.iter().map(|(k, id)| (k.clone(), *id)).collect();
     photos.sort();
     photos
+}
+
+/// A catalogue that takes the files at `paths` from another device at Thumbnails and lists them, with nothing arrived
+/// yet. Returns its session (its library in `dir`), its photos and the other device's id.
+pub fn listed_at_thumbnails(dir: &std::path::Path, paths: Vec<String>) -> (Session, Vec<lcc_catalog::PhotoId>, String) {
+    let (a, _ap, b, _bp, _ia, _key, _ib) = shared_files(dir, "thumbnails", paths);
+    let a_id = a.device_sync.lib.as_ref().expect("a's replica").replica.device.clone();
+    let photos = b.device_sync.lib.as_ref().expect("b's replica").keys.values().copied().collect();
+    (b, photos, a_id)
+}
+
+/// Every thumbnail `b` waits for from `peer` arrives, holding `bytes`.
+pub fn thumbnails_arrive(b: &mut Session, peer: &str, bytes: &[u8]) {
+    for w in wants_of(b, peer) {
+        deliver(b, &w, bytes);
+    }
+}
+
+/// The original of photo `id` arrives: `from`'s bytes, at the photo's own path.
+pub fn original_arrives(b: &mut Session, id: lcc_catalog::PhotoId, from: &std::path::Path) {
+    let lib = b.device_sync.lib.as_ref().expect("b's replica");
+    let key = lib.ids.get(&id).expect("a synced photo").clone();
+    let Some(lcc_catalog::Source::File { path }) = b.catalog.photo(id).map(|p| p.source.clone()) else { panic!("a file") };
+    std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::copy(from, path).unwrap();
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(b, &h, super::Job::Got { key, depth: lcc_sync::pill::Depth::Full, original: None });
 }
 
 /// The photos waiting for their preview because they were opened, latest first (`Lib::opened`).
