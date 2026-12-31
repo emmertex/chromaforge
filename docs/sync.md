@@ -301,6 +301,16 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 - A version of the app from before the log reads `replica.json` only. After a kill it can see a replica much older
   than the catalog: everything since the last close or compaction, which can be days, not the 5 s it was before.
 
+## Opening a large library
+
+Reading the replica and comparing it with the catalogue takes seconds with tens of thousands of photos. From
+`OPEN_APART` photos on, the tick does both on a thread (`device_sync::opening`), with a copy of the catalogue taken as it
+starts, and the library is shown and used meanwhile.
+
+- Until it is done nothing is sent or taken in: what other devices ask waits in the job queue.
+- What is changed here meanwhile is found by the tick's next look, which compares only what changed since the copy.
+- A command that needs the replica (sharing, pairing) waits for it.
+
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local IPv4 addresses as `addresses` (`ip:port`), shown under This Device. The listener is IPv4 only on purpose (a global IPv6 address has no NAT in front of it), so IPv6 addresses aren't listed; a typed one is still dialled. An optional per-peer `address`, set by a pairing by address or in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again from the found list keeps it; connections still go through the paired handshake).
