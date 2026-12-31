@@ -1458,7 +1458,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
     app.film_queue.loupe(app.renderer.frame());
+    // the full-screen preview is the photo's pixels on black and nothing else: one view, no labels, badges or boxes
     let fullscreen = app.ui.fullscreen;
+    let before_after = match app.ui.before_after {
+        BeforeAfter::Original => BeforeAfter::Original,
+        _ if fullscreen => BeforeAfter::Off,
+        two_views => two_views,
+    };
     let show_film = crate::module::edge_visible(app, crate::module::Edge::Bottom) && !fullscreen;
     let film_h = if show_film { app.ui.film_height() } else { 0.0 };
     let mut canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
@@ -1527,9 +1533,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let native = output_px(&frame);
     let texture_side = texture_side(ui.ctx());
     // two views (before, after): side by side or stacked
-    let split = matches!(app.ui.before_after, BeforeAfter::SideBySide | BeforeAfter::TopBottom);
-    let split_view = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
-    let areas: Vec<Rect> = match app.ui.before_after {
+    let split = matches!(before_after, BeforeAfter::SideBySide | BeforeAfter::TopBottom);
+    let split_view = matches!(before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
+    let areas: Vec<Rect> = match before_after {
         BeforeAfter::SideBySide => {
             let half = area.width() / 2.0 - 6.0;
             vec![
@@ -2009,7 +2015,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // disturbs the focus egui is tracking)
     let typing = ui.ctx().text_edit_focused() || app.recording_shortcut.is_some();
     let peek = !crate::keyboard::modal_open(app) && !typing && ui.input(|i| i.key_down(egui::Key::Backslash));
-    let show_before = app.ui.before_after == BeforeAfter::Original || peek;
+    let show_before = before_after == BeforeAfter::Original || peek;
     let mut hdr_before_key = None;
     if (split || show_before || split_view)
         && let Some(job) = app.session.render_job(id, sw.max(8), sh.max(8), true, !crop_tool)
@@ -2277,16 +2283,18 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
-        before_badge = Some((label_badge_rect(img_rect, canvas, g.size(), badge_top_inset), g));
+        before_badge = (!fullscreen).then(|| (label_badge_rect(img_rect, canvas, g.size(), badge_top_inset), g));
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
         let hover_rect = fit_texture_rect(img_rect, tex.size);
         p.image(tex.id(), hover_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        let g = p.layout_no_wrap(label.clone(), t.font(12.0), Color32::WHITE);
-        let bg = label_badge_rect(hover_rect, canvas, g.size(), badge_top_inset);
-        p.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
-        p.galley(bg.min + vec2(8.0, 4.0), g, Color32::WHITE);
+        if !fullscreen {
+            let g = p.layout_no_wrap(label.clone(), t.font(12.0), Color32::WHITE);
+            let bg = label_badge_rect(hover_rect, canvas, g.size(), badge_top_inset);
+            p.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
+            p.galley(bg.min + vec2(8.0, 4.0), g, Color32::WHITE);
+        }
         shown = "hover";
     } else if let Some((tex, _, playing)) = video_tex {
         // a clip: its current frame (playing or paused) over the poster render
@@ -2309,7 +2317,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     );
                     p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
                 }
-                None if app.ui.settings.loupe_messages => {
+                None if app.ui.settings.loupe_messages && !fullscreen => {
                     p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), t.font(13.0), t.text_dim);
                 }
                 None => {}
@@ -2321,7 +2329,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     app.loupe_timing.observe(id, shown, now);
     // the camera's own JPEG is on screen, not the app's rendering of the raw: say so, so colour and
     // tone are not judged on it
-    if shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(&photo)) {
+    if !fullscreen && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(&photo))) {
         camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
     }
     // no picture of this photo yet, its first one on its way: background work waits (the photo on
@@ -2349,7 +2357,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // (the Before's HDR render when it is an HDR edit, else its 8-bit one)
     let before_tex =
         hdr_before.map(|v| (v.tex, v.size)).or_else(|| app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id).map(|t| (t.id(), t.size)));
-    if app.ui.before_after == BeforeAfter::Split
+    if before_after == BeforeAfter::Split
         && let Some((tex, size)) = before_tex
     {
         let before_rect = render_texture_rect(img_rect, size);
@@ -2357,7 +2365,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let left = Rect::from_min_max(before_rect.min, pos2(before_rect.left() + u * before_rect.width(), before_rect.bottom()));
         p.image(tex, left, Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
     }
-    if app.ui.before_after == BeforeAfter::SplitTopBottom
+    if before_after == BeforeAfter::SplitTopBottom
         && let Some((tex, size)) = before_tex
     {
         let before_rect = render_texture_rect(img_rect, size);
@@ -2380,16 +2388,18 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         || app.renderer.window_texture(crate::render::PANE_AFTER).is_some_and(|(_, g)| g.photo == id);
     if camera_full_drawn && !window_drawn {
         app.loupe_shown = Some((id, "embedded"));
-        camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
+        if !fullscreen {
+            camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
+        }
     }
     for (v, view) in &windows {
         // (holding `\` in a wipe shows the Before everywhere: it is the Before view alone then)
-        let mode = if show_before { BeforeAfter::Original } else { app.ui.before_after };
+        let mode = if show_before { BeforeAfter::Original } else { before_after };
         let clip = crate::region::window_clip(mode, v.before, v.visible, canvas, img_rect);
         draw_window(&p.with_clip_rect(clip), app, &window_ctx, v, view);
     }
     // each person's sharper eye at 100 %, found for this photo and the next ones (never waited for)
-    if app.eye_focus_on() {
+    if app.eye_focus_on() && !fullscreen {
         // the photos ahead in the direction of travel, as many as Settings ▸ Performance says
         let ids = app.session.visible_cloned();
         let eye_ahead = app.session.prep_settings().eye_ahead(prep_mode(app));
@@ -2399,7 +2409,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             upcoming.retain(|t| lcc_engine::prep::marked(&app.session, *t));
         }
         crate::eye_strip::show(app, ui, canvas, id, &upcoming);
-    } else if wants_eyes(app, id) {
+    } else if app.eye_focus_on() || wants_eyes(app, id) {
         // Space zooms to the eyes without the strip: they are found quietly for this photo
         crate::eye_strip::find_quietly(app, id);
     }
@@ -2409,14 +2419,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         register(ui.ctx(), "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    if app.ui.before_after == BeforeAfter::Split {
+    if before_after == BeforeAfter::Split {
         p.line_segment([pos2(line.x, img_rect.top()), pos2(line.x, img_rect.bottom())], Stroke::new(1.5, Color32::WHITE));
     }
-    if app.ui.before_after == BeforeAfter::SplitTopBottom {
+    if before_after == BeforeAfter::SplitTopBottom {
         p.line_segment([pos2(img_rect.left(), line.y), pos2(img_rect.right(), line.y)], Stroke::new(1.5, Color32::WHITE));
     }
     // View ▸ Loupe Overlay ▸ Layout Image, over the photo (the After view in a before/after)
-    super::layout_overlay::draw(app, &p, img_rect);
+    if !fullscreen {
+        super::layout_overlay::draw(app, &p, img_rect);
+    }
     register(ui.ctx(), "canvas:image", img_rect);
     let map = crop_view.map_or_else(|| CanvasMap::new(&frame, img_rect), |v| v.map);
     let hide_filter = app.ui.settings.hide_filter_in_develop && app.ui.module == crate::module::ModuleId::Develop;
@@ -2426,9 +2438,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         cull_loupe_pill(app, ui, canvas, &photo);
     }
     info_overlay(app, &p, canvas, &photo, pill);
-    // In the full-screen preview the shot-info strip follows the info overlay: with I set to Off
-    // the photo carries no text at all, and it stays that way from photo to photo.
-    if app.ui.shot_info && (!fullscreen || app.ui.info_overlay != crate::state::InfoOverlay::Off) {
+    if app.ui.shot_info && !fullscreen {
         // zoomed in, it sits over the photo's bottom edge: not while a tool works on the pixels
         let busy = super::surface_osd::on_photo_tool(app, ui.ctx());
         // the Modern layout's floating dock covers the photo's bottom edge, and an open group's
@@ -2439,7 +2449,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             shot_info_strip(ui, canvas, img_rect, &shot_info(&photo.meta, native), busy, clear);
         }
     }
-    if super::faces::face_boxes_shown(app) {
+    if !fullscreen && super::faces::face_boxes_shown(app) {
         // a name box left open on another photo is dropped
         if app.ui.name_edit.as_ref().is_some_and(|e| e.photo != id.0) {
             app.ui.name_edit = None;
@@ -2468,16 +2478,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             }
             None => {}
         }
-        if app.ui.module == crate::module::ModuleId::Library && !fullscreen && !browsing {
+        if app.ui.module == crate::module::ModuleId::Library && !browsing {
             let below = if photo.preview_only.is_some() { 34.0 } else { 0.0 };
             add_face_pill(app, ui, canvas, img_rect, below);
         }
     }
-    if app.ui.settings.focus_point && !crop_tool {
+    if app.ui.settings.focus_point && !crop_tool && !fullscreen {
         draw_focus_point(&p.with_clip_rect(img_rect.intersect(canvas)), img_rect, &photo, "canvas:focusPoint");
     }
     // a fine grid while a transform (geometry) slider is dragged, to judge verticals
-    if app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
+    if !fullscreen && app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
         let n = 12;
         let stroke = Stroke::new(1.0, Color32::from_white_alpha(70));
         for i in 1..n {
@@ -2528,10 +2538,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(&frame, before_img), before_img, *before),
                     _ => (map, img_rect, main_area),
                 };
-                if app.ui.draw_faces && !browsing {
+                if app.ui.draw_faces && !browsing && !fullscreen {
                     draw_face_overlay(app, ui, &p, &resp, &map, d.orientation, id);
-                } else if browsing {
-                    // no Develop picker works on a browsed photo: a click only zooms, as in Library
+                } else if browsing || fullscreen {
+                    // no Develop picker works on a browsed photo, nor in the full-screen preview: a click only zooms
                     frame_click(app, &resp, img, pane);
                 } else {
                     general_interaction(app, ui, &resp, &map, img, pane, native, aspect)
@@ -2605,6 +2615,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         match failed {
             Some(e) => failed_pill(ui, app, &photo, canvas, over, nav, "loupe:renderFailed", e),
             // (View Options' Show message when loading or rendering photos sets how long the wait is)
+            None if fullscreen => {}
             None => {
                 loupe_pill(ui, canvas, over, nav, "loupe:rendering", crate::i18n::tr("Rendering…"), false);
             }
@@ -2694,9 +2705,9 @@ fn overlay_on_hint(ui: &egui::Ui, canvas: Rect, color: [u8; 3]) {
 fn info_overlay(app: &LccApp, p: &egui::Painter, canvas: Rect, photo: &lcc_catalog::Photo, pill: Option<Rect>) {
     let Some(lines) = info_overlay_lines(app, photo) else { return };
     let t = Tokens::get(p.ctx());
-    let mut y = pill.map_or(canvas.top() + info_overlay_top(app, &t), |r| r.bottom() + INFO_OVERLAY_BELOW_PILL);
+    let mut y = pill.map_or(canvas.top() + info_overlay_top(app), |r| r.bottom() + INFO_OVERLAY_BELOW_PILL);
     // (the registered box starts at the canvas' top, or below what floats there)
-    let start_y = pill.map_or(canvas.top() + info_overlay_top(app, &t) - INFO_OVERLAY_TOP, |r| r.bottom() + 2.0);
+    let start_y = pill.map_or(canvas.top() + info_overlay_top(app) - INFO_OVERLAY_TOP, |r| r.bottom() + 2.0);
     for (i, l) in lines.iter().enumerate() {
         // laid out uncoloured: `galley` only fills placeholder text with its colour, so a white
         // layout made the shadow a second white copy (#1690)
@@ -2728,20 +2739,15 @@ fn info_overlay_font(t: &Tokens, i: usize) -> egui::FontId {
 fn info_overlay_extent(app: &LccApp, p: &egui::Painter, photo: &lcc_catalog::Photo) -> f32 {
     let Some(lines) = info_overlay_lines(app, photo) else { return 0.0 };
     let t = Tokens::get(p.ctx());
-    let text = lines.iter().enumerate().fold(info_overlay_top(app, &t), |y, (i, l)| {
+    let text = lines.iter().enumerate().fold(info_overlay_top(app), |y, (i, l)| {
         y + p.layout_no_wrap(l.clone(), info_overlay_font(&t, i), Color32::PLACEHOLDER).size().y + INFO_OVERLAY_GAP
     });
     text + if has_overlay_badges(photo) { OVERLAY_BADGES_H } else { 0.0 }
 }
 
-/// Where the info overlay's text starts below the canvas' top: the full-screen preview has no top
-/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460); in the Modern
-/// layout, below its floating buttons.
-fn info_overlay_top(app: &LccApp, t: &Tokens) -> f32 {
-    let controls = app.ui.fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
-    if controls {
-        t.top_bar_h
-    } else if crate::modern::on(app) && !app.ui.fullscreen {
+/// Where the info overlay's text starts below the canvas' top: in the Modern layout, below its floating buttons.
+fn info_overlay_top(app: &LccApp) -> f32 {
+    if crate::modern::on(app) {
         // the Modern layout's menu button and Library/Develop switch float over the canvas' top (as the
         // pills below them are placed)
         crate::modern::chrome_top(app)
@@ -2750,9 +2756,12 @@ fn info_overlay_top(app: &LccApp, t: &Tokens) -> f32 {
     }
 }
 
-/// The info overlay's lines for `photo`, or `None` when it is off.
+/// The info overlay's lines for `photo`, or `None` when it is off (as it always is in the full-screen preview).
 fn info_overlay_lines(app: &LccApp, photo: &lcc_catalog::Photo) -> Option<Vec<String>> {
     use crate::state::InfoOverlay;
+    if app.ui.fullscreen {
+        return None;
+    }
     // with the overlay off, Show Briefly When Photo Changes shows its Info for a moment
     let brief = app.ui.info_overlay == InfoOverlay::Off && app.ui.brief_info.shown;
     let mode = if brief { app.ui.settings.loupe_info.briefly } else { app.ui.info_overlay };
@@ -4163,7 +4172,7 @@ fn general_cursor(app: &LccApp, ui: &egui::Ui, resp: &egui::Response, img: Rect,
     if !resp.dragged() && !resp.hovered() {
         return;
     }
-    let cursor = match app.ui.tool.as_str() {
+    let cursor = match if app.ui.fullscreen { "" } else { app.ui.tool.as_str() } {
         // the colour pickers: an eyedropper, its tip on the pixel picked
         "wbPicker" | "fringe" | "colorRange" | "pointColor" | "hslPick" | "levelsBlack" | "levelsWhite" => {
             if let Some(q) = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
@@ -9276,21 +9285,14 @@ mod info_overlay_tests {
         texts.iter().filter(|t| t.galley.job.text == photo.file_name).map(|t| t.pos.y).fold(f32::INFINITY, f32::min)
     }
 
-    /// #2460: in the full-screen preview on macOS the window controls stay at the top-left, so the
-    /// file name starts below them; in macOS full screen they are gone and it keeps the corner.
+    /// The full-screen preview is the photo alone: the info overlay draws nothing there.
     #[test]
-    fn the_file_name_clears_the_macos_window_controls_in_the_full_screen_preview() {
+    fn the_info_overlay_stays_out_of_the_full_screen_preview() {
         let (mut app, photo) = demo_app();
+        assert_eq!(name_top(&app, &photo), 12.0, "in the loupe, at the canvas' top");
         app.ui.fullscreen = true;
-        assert_eq!(name_top(&app, &photo), 12.0, "no window controls over the photo");
-        app.integrated_titlebar = true;
-        let bar = Tokens::get(&egui::Context::default()).top_bar_h;
-        assert!(name_top(&app, &photo) >= bar, "below the window controls");
-        app.window_is_fullscreen = true;
-        assert_eq!(name_top(&app, &photo), 12.0, "macOS full screen hides the window controls");
-        app.window_is_fullscreen = false;
-        app.ui.fullscreen = false;
-        assert_eq!(name_top(&app, &photo), 12.0, "the loupe's canvas starts below the top bar");
+        let (texts, widgets) = paint_overlay(&app, &photo);
+        assert!(texts.is_empty() && widgets.is_empty(), "nothing over the photo");
     }
 
     /// #2460: a rated or flagged photo shows its stars and flag under the date and size.

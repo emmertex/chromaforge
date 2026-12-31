@@ -249,6 +249,12 @@ impl CatalogWindows {
         self.displays = Some(displays);
     }
 
+    /// The connected displays' frames once they have settled; `None` while they change, sleep, or are not listed.
+    pub(crate) fn settled_display_frames(&self) -> Option<Vec<[f64; 4]>> {
+        let displays = self.displays.as_ref().filter(|d| !d.is_empty() && !self.sets.unsettled())?;
+        Some(displays.iter().map(|d| d.frame).collect())
+    }
+
     /// The machine has just woken from sleep: the system may have moved windows, whatever the display list says.
     pub fn woke(&mut self, now: f64) {
         if self.displays.is_some() {
@@ -261,6 +267,11 @@ impl CatalogWindows {
     /// nothing of them is saved.
     pub fn displays_unsettled(&self) -> bool {
         self.displays.is_some() && self.sets.unsettled()
+    }
+
+    /// The host has yet to be told of a new place for the main window.
+    pub(crate) fn moves_primary(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.primary.is_some())
     }
 
     /// What the host must tell its windows since it last asked: a catalog opened with records of

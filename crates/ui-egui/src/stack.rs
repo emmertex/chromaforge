@@ -117,7 +117,7 @@ pub fn layout(app: &LccApp, ctx: &egui::Context) -> Stack {
     let gap = m.edge_gap();
 
     let mut entries: Vec<(Entry, Slot, f64)> = Vec::new();
-    for toast in app.ui.toasts_shown().into_iter().filter(|t| t.until >= now) {
+    for toast in crate::screen_modes::messages(app, now) {
         let look = crate::toast::look(&t, toast.kind, 1.0, &m);
         let button = if toast.key.is_some() { crate::toast::DISMISS_WIDTH * m.size.clamp(0.5, 2.0) as f32 } else { 0.0 };
         let galley = painter.layout(toast.text.clone(), t.font(look.font), look.text, wrap - button);

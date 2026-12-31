@@ -39,7 +39,24 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Full-screen preview
 
-Press `F` for the photo alone on a black screen. Arrows step through the photos; `I` cycles the info overlay (file name, capture date, exposure) and at **Off** clears the photo of all text — the shot-info strip with the pixel size goes with it, and it stays that way from photo to photo. `G` returns to the grid; `Esc` (or `F` again) goes back to where you were.
+Press `F` for the photo alone, as large as it fits, on a black screen. Nothing is drawn over it: no info overlay, badges, Before/After labels, running tasks or passing messages. Only an error, a dialog and a video's control bar still come up. Arrows step through the photos; `\` shows the original, and the edited photo again. `G` returns to the grid; `Esc` (or `F` again) goes back to where you were.
+
+On macOS the preview covers the display the window is on, below the camera housing where there is one, and stays in the same Space.
+
+## Screen modes
+
+**Window ▸ Screen Mode** changes how much of the display the window takes. `Shift+F` goes to the next mode (with the Classic shortcuts).
+
+On macOS the window changes where it is, without a Space of its own, and leaving a mode puts it back at its size and place:
+
+- **Normal** (`Cmd+Option+F`): a window with its title bar.
+- **Full Screen with Menubar**: fills the display below the menu bar; the Dock is hidden.
+- **Full Screen**: fills the display, below the camera housing where there is one; the menu bar and the Dock are hidden.
+- **Next Screen Mode** and **Previous Screen Mode** go through the three.
+
+**Enter Full Screen** (`F11`, `Cmd+Ctrl+F` or the green button) is macOS's own full screen, in a Space of its own. Choosing a screen mode leaves it.
+
+On Windows and Linux the screen modes other than **Normal** use the system's full screen.
 
 ## Compare
 

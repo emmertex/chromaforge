@@ -2659,6 +2659,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/screen_modes.rs::follow::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>",
    "class": "failure"
   },

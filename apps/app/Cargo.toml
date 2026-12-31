@@ -114,8 +114,9 @@ muda = { workspace = true }
 # Settings ▸ Interface ▸ Click through (the window view's first-click answer)
 lcc-firstclick = { workspace = true }
 objc2 = { workspace = true }
-objc2-app-kit = { workspace = true }
-objc2-foundation = { workspace = true }
+# (NSView, NSMenu, NSString: the window's screen modes, window_modes)
+objc2-app-kit = { workspace = true, features = ["NSMenu", "NSView"] }
+objc2-foundation = { workspace = true, features = ["NSString"] }
 dispatch2 = "0.3.1"
 
 [dev-dependencies]
