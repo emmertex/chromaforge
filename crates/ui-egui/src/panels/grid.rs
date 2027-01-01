@@ -1443,10 +1443,43 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     {
         return;
     }
-    let Some(job) = app.session.thumb_job(id, size) else { return };
+    // (Auto Sync asks once for each selected photo, also off screen: nothing would ask again, so its render neither
+    // answers that nothing is stored nor waits for a zoom)
+    let once = priority == SYNC_THUMB_PRIORITY;
+    let zooming = !once && app.grid_zoom.zooming();
+    if zooming && app.grid_zoom.deferred.contains(&(id, bucket)) {
+        return;
+    }
+    let Some(mut job) = app.session.thumb_job(id, size) else { return };
     #[cfg(test)]
     {
         app.renderer.thumb_jobs_built += 1;
+    }
+    // A computer makes a thumbnail from a picture it already has stored (not for an unedited raw whose camera JPEG
+    // is the thumbnail). The render looks for one, off this thread, and does not wait behind raw decodes.
+    let embedded = app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p));
+    if !embedded {
+        app.session.use_stored_sources(&mut job);
+    }
+    if !once && job.may_use_stored() && !app.renderer.needs_original(id, job.key) {
+        if let Some(photo) = app.session.catalog.photo(id) {
+            app.renderer.remember_thumb(photo, bucket, job.key, false);
+        }
+        app.renderer.request(Slot::Thumb(id), job.stored_only(), priority);
+        return;
+    }
+    if zooming && (!embedded || app.renderer.quick_unavailable(id, job.key)) {
+        // the original would have to be read: that waits for the zoom to rest. What the cell shows stays; one with
+        // nothing gets a stand-in that reads no raw, if there is one
+        app.grid_zoom.deferred.insert((id, bucket));
+        if app.renderer.thumb(id).is_none()
+            && !app.renderer.quick_unavailable(id, job.key)
+            && let Some(mut quick) = app.session.quick_thumb_job(&job)
+        {
+            quick.small = None;
+            app.renderer.request_quick(Slot::ThumbQuick(id), quick, stand_in_priority(priority));
+        }
+        return;
     }
     // An edited raw's camera JPEG is only a stand-in: for a cell with no picture at all. One that
     // shows a picture already (the look before this edit) keeps it until the real render arrives.

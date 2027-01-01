@@ -8864,6 +8864,7 @@ mod tests {
             hdr_texels: None,
             superseded: None,
             latest_max_edge: None,
+            stored: None,
             discard_source: false,
             load_only: false,
             latest: None,

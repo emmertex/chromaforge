@@ -207,6 +207,8 @@ pub mod sync;
 mod sync_same;
 pub mod template_folders;
 pub mod text;
+mod thumb_source;
+pub use thumb_source::NOT_STORED;
 pub mod timelapse;
 pub mod torn;
 pub mod ui_languages;
