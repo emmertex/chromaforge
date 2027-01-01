@@ -12,6 +12,10 @@ workspace = true
 [dependencies]
 # reading the saved plug-in data as a plain file, up to a cap
 lcc-readcap = { workspace = true }
+# the sandbox and manifest checks shared with the pixel-filter host
+lcc-pluginkit = { workspace = true }
+# `fs.freeSpace`, and flushing writes with the fallback for shares that refuse the full flush.
+lcc-sysmem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -27,8 +31,6 @@ wasmi = { version = "2.0.0", default-features = false, features = ["std", "valid
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-net = { workspace = true }
-# `fs.freeSpace`: the free space on a drive.
-lcc-sysmem = { workspace = true }
 
 [dev-dependencies]
 # WebAssembly text -> binary for the hostile-module fixtures (Apache-2.0 WITH LLVM-exception).
@@ -36,6 +38,8 @@ wat = "1.228"
 lcc-fuzzkit = { workspace = true }
 # The SDK's manifest stamp tool (sdk/stamp, outside the workspace): stamped plug-ins load as before.
 plugin-stamp = { path = "../../sdk/stamp" }
+# The guest SDK (sdk/plugin, outside the workspace): its base64 codec is checked against the host's.
+lcc-plugin-sdk = { path = "../../sdk/plugin" }
 lcc-testkit = { workspace = true }
 # Hand-made signature sections for the hostile-input tests (MIT OR Apache-2.0).
 base64 = { workspace = true }

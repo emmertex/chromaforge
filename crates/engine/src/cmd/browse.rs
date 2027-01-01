@@ -582,11 +582,12 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"moved": 0, "folder": folder}));
     }
     let plural = |k: usize| if k == 1 { "" } else { "s" };
-    let _task = s.activity.start(
+    let task = s.activity.start(
         "move",
-        &format!("Moving {n} photo{}", plural(n)),
+        if n == 1 { "Moving {n} photo" } else { "Moving {n} photos" },
         crate::activity::Cancel::MustFinish("moves the files and the catalog's records together"),
     );
+    task.name("n", &n.to_string());
     let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
     s.apply_file_plans(&crate::rename::RealFs, &plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
     Ok(json!({"moved": n, "folder": folder}))
@@ -709,6 +710,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Repairs retain their exact old paths, including those on surviving history entries.
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
+    s.settle_embedded_folders().map_err(|e| e.to_string())?;
     rename_folder_on_disk(from, to)?;
     let mut ops: Vec<Op> = s
         .catalog

@@ -21,7 +21,8 @@ pub trait Store: Send {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Create a file that doesn't exist yet: `AlreadyExists` when `name` is taken; an existing file is never replaced,
     /// even when another writer creates it at the same moment (unlike reading first then [`Store::write_atomic`]).
-    /// Same durability as [`Store::write_atomic`]: the file appears whole or not at all; an `Err` with
+    /// Same durability as [`Store::write_atomic`]: the file appears whole or not at all (not on a volume without hard
+    /// links, see [`crate::safe_file::publish_new`]); an `Err` with
     /// [`published_not_durable`] `true` means it appeared but its folder could not be synced.
     ///
     /// The default checks then writes, only as safe as the store is unshared: a store other writers can reach

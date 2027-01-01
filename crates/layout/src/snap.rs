@@ -242,4 +242,57 @@ mod tests {
             assert!(g.xs.iter().chain(&g.ys).all(|v| v.is_finite()), "{step}: {g:?}");
         }
     }
+
+    /// Of two lines, or two edges, equally near, the first stays: the lines in their order, the edges as
+    /// left (top), centre, right (bottom).
+    #[test]
+    fn the_nearest_line_wins_and_a_tie_goes_to_the_first() {
+        let x = |xs: Vec<f32>| snap_move(Rect::new(100.0, 0.0, 20.0, 1.0), &SnapTargets { xs, ys: Vec::new() }, 5.0).0.x;
+        assert_eq!(x(vec![97.0, 103.0]), 97.0);
+        assert_eq!(x(vec![103.0, 97.0]), 103.0);
+        assert_eq!(x(vec![96.0, 102.0]), 102.0, "the nearer of the two");
+        // left edge 2 past 98, right edge 2 short of 122: the left edge's
+        assert_eq!(x(vec![122.0, 98.0]), 98.0);
+        // centre (110) and right edge (120) equally near: the centre's
+        assert_eq!(x(vec![122.0, 108.0]), 98.0);
+    }
+
+    #[test]
+    fn a_tolerance_that_is_not_a_number_snaps_nothing() {
+        let t = SnapTargets { xs: vec![500.0], ys: vec![600.0] };
+        let r = Rect::new(10.0, 20.0, 5.0, 5.0);
+        for tol in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(snap_move(r, &t, tol), (r, [None, None]), "{tol}");
+            assert_eq!(snap_resize(r, &t, tol), r, "{tol}");
+        }
+    }
+
+    #[test]
+    fn page_targets_are_trim_margins_centres_guides_and_the_other_cells() {
+        let page = Page::new(Size::new(600.0, 800.0)).with_margins(Insets { top: 10.0, right: 20.0, bottom: 30.0, left: 40.0 });
+        let layout = PageLayout {
+            cells: vec![Cell::photo(Rect::new(100.0, 110.0, 10.0, 12.0)), Cell::photo(Rect::new(200.0, 210.0, 20.0, 22.0))],
+            guides: vec![Guide::Vertical(77.0), Guide::Horizontal(88.0)],
+        };
+        let t = SnapTargets::for_page(&page, &layout, None);
+        // trim (edges and centre), margins, both cells, then the guide
+        assert_eq!(t.xs, [0.0, 300.0, 600.0, 40.0, 310.0, 580.0, 100.0, 105.0, 110.0, 200.0, 210.0, 220.0, 77.0]);
+        assert_eq!(t.ys, [0.0, 400.0, 800.0, 10.0, 390.0, 770.0, 110.0, 116.0, 122.0, 210.0, 221.0, 232.0, 88.0]);
+        let moving = SnapTargets::for_page(&page, &layout, Some(0));
+        assert!(!moving.xs.contains(&105.0) && moving.xs.contains(&210.0), "not the cell being moved");
+        assert_eq!(SnapTargets::for_page(&page, &layout, Some(2)), t, "no such cell: every cell");
+        let damaged = PageLayout {
+            cells: vec![Cell::photo(Rect::new(f32::NAN, f32::INFINITY, 1.0, 1.0))],
+            guides: vec![Guide::Vertical(f32::NAN), Guide::Horizontal(f32::INFINITY)],
+        };
+        let t = SnapTargets::for_page(&page, &damaged, None);
+        assert!(t.xs.iter().chain(&t.ys).all(|v| v.is_finite()), "{t:?}");
+    }
+
+    #[test]
+    fn a_grid_on_a_page_that_is_all_margin_is_the_one_line_each_way() {
+        let page = Page::new(Size::new(100.0, 100.0)).with_margins(Insets::all(50.0));
+        let t = SnapTargets::grid(&page, 10.0);
+        assert_eq!((t.xs, t.ys), (vec![50.0], vec![50.0]));
+    }
 }

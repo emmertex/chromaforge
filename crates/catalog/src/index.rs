@@ -89,7 +89,13 @@ impl Indexes {
                 | Op::SetSha1 { .. }
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
+                | Op::SetEmbeddedStamp { .. }
+                | Op::SetRewritten { .. }
                 | Op::Batch { .. }
+                | Op::ImportChunk { .. }
+                | Op::ImportUnchunk { .. }
+                | Op::ImportStatus { .. }
+                | Op::ImportDrop { .. }
         );
         if !keeps_keywords {
             self.keywords = OnceLock::new();
@@ -115,7 +121,13 @@ impl Indexes {
                 | Op::SetMeta { .. }
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
+                | Op::SetEmbeddedStamp { .. }
+                | Op::SetRewritten { .. }
                 | Op::Batch { .. }
+                | Op::ImportChunk { .. }
+                | Op::ImportUnchunk { .. }
+                | Op::ImportStatus { .. }
+                | Op::ImportDrop { .. }
         );
         if !keeps_references {
             self.vignetting_references = OnceLock::new();

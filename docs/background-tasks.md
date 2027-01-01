@@ -5,7 +5,7 @@ Off-UI-thread work >a moment registers in **one** place: `lcc_engine::activity` 
 ## Behavior & UI layouts
 
 - Task appears after 0.5 s: name, progress bar (sweeps if `total == 0`), count/item, `✕` if cancellable.
-- **Quit behavior**: prompts if cancellable or `Cancel::MustFinish` tasks exist. *Quit Anyway* cancels cancellable tasks (`StopReason::Shutdown` vs `StopReason::User`) and waits up to `lcc_engine::activity::QUIT_DRAIN` (5 s) via `Activity::quit_waits_for`; after 0.5 s shows spinner, blocks clicks/keys/control/CLI/MCP ("the app is shutting down"). Plugin tasks (`TaskGuard::wind_down`) get `PLUGIN_QUIT_WINDOW` (2 s) before `Activity::abandon_lapsed`. Remaining tasks at close/timeout are logged (`quit: <label> was still running …`).
+- **Quit behavior**: prompts if cancellable or `Cancel::MustFinish` tasks exist. *Quit Anyway* cancels cancellable tasks (`StopReason::Shutdown` vs `StopReason::User`) and waits up to `lcc_engine::activity::QUIT_DRAIN` (5 s) via `Activity::quit_waits_for`; after 0.5 s shows spinner, blocks clicks/keys/control/CLI/MCP ("the app is shutting down"). Plugin tasks (`TaskGuard::wind_down`) get `PLUGIN_QUIT_WINDOW` (2 s) before `Activity::abandon_lapsed`. Remaining tasks at close/timeout are logged (`quit: <label> was still running …`). A write of pending image-file metadata that the quit itself started (Write and Quit, `embedded_ui::quit_card`) is waited for by its own prompt, not asked about.
 - **Agent API**: `activity.list`, `activity.cancel`, `activity.pause {id, paused?}`, `ui.inspect` → `activity`, `activityList`.
 - **Layouts**:
   - **Classic**: replaces module-bar identity plate (`activity:plate`). 1 task: name, bar, `activity:cancel:<id>`; multiple: `"N operations in progress…"` + thin `activity:bar:<id>` (no `✕`, batches = 1 row). Click or `view.activityList {open?}` opens `activity:list` (`activity:row:<id>`). Hidden if module bar or Identity Plate Status/Activity is off.
@@ -24,7 +24,7 @@ guard.detail(&file_name);
 ```
 
 - **Guard lifetime**: hold in UI-polled struct or worker thread; drop removes row (even on panic). Workers needing progress-only use `guard.handle()` (`TaskHandle: Clone + Send`).
-- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `mlIndex`, `immich`, `credentials`, `denoiseInstall`…).
+- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `embeddedCheck`, `embeddedRead`, `embeddedWrite`, `embeddedSync`, `mlIndex`, `immich`, `credentials`, `denoiseInstall`…).
 - **`label` & i18n**: sentence-case English, present in all `crates/ui-egui/locales/` catalogs. Never `format!` un-translatable names into `label`; use `{key}` placeholders + `guard.name(key, value)` (`TaskInfo::templates`, `activity::fill`). Once names are set, detail is translated too (use `{key}` templates, not raw filenames).
 - **`progress(done, total)` & units**: `total == 0` sweeps. `set_unit`: `Unit::Count` (default, `"3 of 25"`), `Unit::Bytes` (`"12 of 340 MB"`), `Unit::Percent` (`"40 %"`).
 - **Cancellation**:
@@ -82,8 +82,9 @@ rows (previews', AI masks', skin queue's).
 | Background prep | `crates/engine/src/prep.rs`, `cmd/previews.rs` | Yields to screen/user work (`Activity::user_work`) |
 | Presets / contact sheet cmd | `run_presets.rs`, `creations.rs` (`contact_sheet_cmd`) | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
 | Slideshow export | `crates/ui-egui/src/slideshow_show.rs`, `crates/classic-slideshow/src/request.rs` | `tasks::spawn_tracked_id` + `Cancel::Flag`; `ExportRun` for `slideshow.exportStatus` |
+| Metadata in image files | `crates/engine/src/embedded_sync.rs`, `crates/ui-egui/src/embedded_ui.rs` | Per-frame pump that hands one file at a time to the job's thread and records what comes back; stopping or dropping the job never waits for the thread |
 | Folder metadata / missing / reload / recheck | `cmd/folder_metadata.rs`, `cmd/missing.rs`, `cmd/reload.rs`, `cmd/recheck.rs` | Per-frame pump or `tasks::spawn_tracked` + `Cancel::Flag` |
-| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |
+| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls`. A Lightroom catalog into a library in a folder (`lightroom_streamed.rs`) runs in steps between frames, 8 ms a frame, and can be cancelled at any time |
 | Fills / AI Denoise / sidecars / scans / ML / dust | `render.rs`, `denoise.rs`, `sidecar_writer.rs`, `focus_scan.rs`, `source_colour_scan.rs`, `ml/src/queue.rs`, `cmd/sensor.rs` | `Cancel::Drop`; continuous batch+child; 0.5 s delay; `spare_pace` pumps |
 
 ## The library under a task

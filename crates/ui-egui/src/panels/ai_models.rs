@@ -127,7 +127,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
             .color(t.text_label),
         );
         if let Some(credit) = &m.credit {
-            ui.label(egui::RichText::new(credit).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(credit)).color(t.text_dim));
         }
         let r = ui.link(crate::i18n::tr("Read the licence")).on_hover_text(&m.license_url);
         crate::widgets::register(ui.ctx(), format!("link:aiModelLicense-{}", m.id), r.rect);

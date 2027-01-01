@@ -280,8 +280,8 @@ impl eframe::App for App {
     }
 }
 
-/// How long quitting waits for renders that are running (issue #620). A GPU render takes well under
-/// a second; anything slower gives way to quitting.
+/// How long quitting waits for renders that are running (issue #620), and for the temporary file of a write that was
+/// given up to be taken away. A GPU render takes well under a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The window's renderer (egui-wgpu): eframe's defaults, with the app's backend choice — one backend
@@ -1077,14 +1077,10 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         }),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
-        // Windows: which monitor the window is on and whether Windows converts its colours, so a move to another one, or
-        // a switch of HDR, is followed once the window rests
+        // Windows: which monitor the window is on, so a move to another one is followed once the window rests. Asked on
+        // every frame: a switch of HDR is `screen_managed`'s, which is asked once a second
         #[cfg(windows)]
-        screen_monitor: window_handle(cc).map(|window| {
-            Box::new(move || {
-                lcc_winmonitor::monitor_of_window(window).map(|m| screen_profile_windows::screen_id(m, lcc_winmonitor::advanced_color(m)))
-            }) as lcc_ui_egui::ScreenMonitorFn
-        }),
+        screen_monitor: window_handle(cc).map(|window| Box::new(move || lcc_winmonitor::monitor_of_window(window)) as lcc_ui_egui::ScreenMonitorFn),
         #[cfg(not(windows))]
         screen_monitor: None,
         #[cfg(windows)]
@@ -1515,14 +1511,18 @@ fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, home: Optio
             Some(LaunchPath::Library(dir)) if library.is_none() => library = Some(std::path::PathBuf::from(dir)),
             Some(LaunchPath::Library(dir)) => {
                 log::warn!("one library at a time: not opening {dir} given at launch");
-                notices
-                    .push(lcc_brand::fill(&format!("{dir} was not opened: {{app}} opens one catalog at a time. Open it with File ▸ Open Catalog…")));
+                notices.push(lcc_engine::said::message(
+                    lcc_brand::msgid("{dir} was not opened: {app} opens one catalog at a time. Open it with File ▸ Open Catalog…"),
+                    &[("dir", &dir)],
+                ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
             Some(LaunchPath::Refused { path, why }) => {
                 log::warn!("not importing {path} given at launch: {why}");
-                notices
-                    .push(format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File ▸ Import Photos…"));
+                notices.push(lcc_engine::said::message(
+                    lcc_brand::msgid("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File ▸ Import Photos…"),
+                    &[("path", &path), ("why", &why)],
+                ));
             }
             None => {}
         }

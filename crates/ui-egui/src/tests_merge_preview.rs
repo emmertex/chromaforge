@@ -69,3 +69,34 @@ fn a_click_on_the_merge_preview_zooms_in_and_a_drag_pans() {
     assert_eq!(h.app.merge.zoom, None, "a second click fits the preview again");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A merge (and the batch after it) of a library that is no longer the open one ends: nothing of it is imported here.
+#[test]
+fn a_merge_of_another_library_is_dropped_with_its_batch() {
+    let dir = lcc_testkit::TempDir::new("lc-merge-other-library");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut paths = Vec::new();
+    for (i, bytes) in lcc_merge::synth::bracket_dngs(400, 300, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, bytes).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.open_library(dir.join("a"), false).unwrap();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    session.execute("library.select", &json!({"ids": ids})).unwrap();
+    let mut h = Headless::new(LccApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    let ids = h.app.session.selected_with_stacks();
+    h.app.merge.ids = ids.clone();
+    crate::merge::start_final(&mut h.app, &crate::merge::MergeDialog { command: "merge.hdr".into(), ..Default::default() }).unwrap();
+    h.app.merge.batch.push_back(ids);
+    h.app.session.open_library(dir.join("b"), false).unwrap();
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none()), "the merge ends");
+    h.settle(T);
+    assert!(h.app.merge.batch.is_empty(), "the batch after it is not run");
+    assert_eq!(h.app.session.catalog.len(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}

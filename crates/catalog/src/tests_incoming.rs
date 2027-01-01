@@ -288,3 +288,51 @@ fn an_unreadable_modification_time_is_not_recent() {
     assert!(!recently_modified(&dir.join("missing.nef")), "no metadata: not recent");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Little-endian BigTIFF with one IFD: a single strip of `len` bytes at offset 128, its offset a LONG8 and its length a
+/// LONG.
+fn big_tiff(len: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 128];
+    b[0..2].copy_from_slice(b"II");
+    b[2..4].copy_from_slice(&43u16.to_le_bytes());
+    b[4..6].copy_from_slice(&8u16.to_le_bytes());
+    b[8..16].copy_from_slice(&16u64.to_le_bytes());
+    b[16..24].copy_from_slice(&2u64.to_le_bytes());
+    let mut entry = |at: usize, tag: u16, ty: u16, v: u64| {
+        b[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+        b[at + 2..at + 4].copy_from_slice(&ty.to_le_bytes());
+        b[at + 4..at + 12].copy_from_slice(&1u64.to_le_bytes());
+        b[at + 12..at + 20].copy_from_slice(&v.to_le_bytes());
+    };
+    entry(24, 0x0111, 16, 128);
+    entry(44, 0x0117, 4, u64::from(len));
+    b.extend(std::iter::repeat_n(7u8, len as usize));
+    b
+}
+
+#[test]
+fn a_truncated_bigtiff_is_still_being_written() {
+    let b = big_tiff(1000);
+    assert_eq!(declared_end(&b), Some(1128));
+    assert!(!declared_end_past(&b, b.len() as u64));
+    assert!(declared_end_past(&b[..500], 500));
+}
+
+#[test]
+fn a_hostile_bigtiff_is_neither_a_panic_nor_being_written() {
+    let b = big_tiff(100);
+    // cut anywhere
+    for cut in 0..b.len() {
+        let _ = declared_end(&b[..cut]);
+    }
+    // an offset size that is not 8
+    let mut wrong = b.clone();
+    wrong[4] = 4;
+    assert_eq!(declared_end(&wrong), None);
+    // offsets and counts at the top of the range: the first IFD, the entry count, a value count and a strip offset
+    for at in [8, 16, 28, 36] {
+        let mut hostile = b.clone();
+        hostile[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(!declared_end_past(&hostile, hostile.len() as u64), "bytes at {at}");
+    }
+}

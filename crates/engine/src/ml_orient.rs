@@ -31,8 +31,8 @@ use crate::{AiModel, EngineError, Session};
 
 /// The activity row's kind and labels.
 pub(crate) const ROW_KIND: &str = "mlOrient";
-const ROW_LABEL: &str = "Detecting orientation";
-const FIT_ROW_LABEL: &str = "Fitting the orientation classifier";
+const ROW_LABEL: &str = lcc_brand::msgid("Detecting orientation");
+const FIT_ROW_LABEL: &str = lcc_brand::msgid("Fitting the orientation classifier");
 pub(crate) const KEY: &str = "orient:";
 /// The job key for the gradient-descent fit step that runs once all photo views are embedded.
 pub(crate) const FIT_TRAIN_KEY: &str = "orient-fit:train";

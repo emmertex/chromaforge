@@ -245,3 +245,41 @@ fn the_library_tab_brings_back_several_sources_after_browsing() {
     assert_eq!(h.app.session.union().map(<[_]>::len), Some(2), "both collections again");
     assert_eq!(shown(&mut h), vec![p[0], p[2]]);
 }
+
+/// Shift-click takes the folders from the last one clicked even when that one has been scrolled out of the sidebar
+/// (its row is then not drawn), in both directions.
+#[test]
+fn shift_click_takes_the_folders_from_one_scrolled_out_of_view() {
+    let mut session = lcc_engine::Session::new();
+    for n in 0..60 {
+        let id = session.catalog.alloc_photo_id();
+        let path = format!("/pics/f{n:02}/x.jpg");
+        let p = Photo::new(id, Source::File { path }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let app = LccApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 600.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "moduleBar": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    crate::tests_panels::sources_only(&mut h);
+    if !has(&h, "source:libfolder:/pics/f00") {
+        click(&mut h, "libraryFolderToggle:/pics", false, false);
+    }
+    let (first, last) = ("source:libfolder:/pics/f00", "source:libfolder:/pics/f59");
+    let on_screen = |h: &Headless, id: &str| {
+        let r = h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+        r.is_some_and(|r| r.top() >= 0.0 && r.bottom() <= 600.0)
+    };
+    for (from, to, scroll) in [(first, last, -600.0 * 40.0), (last, first, 600.0 * 40.0)] {
+        // bring the start into view, click it, then scroll it away
+        crate::tests_panels::scroll_sidebar(&mut h, -scroll);
+        assert!(on_screen(&h, from), "{from} is on screen to be clicked");
+        click(&mut h, from, false, false);
+        crate::tests_panels::scroll_sidebar(&mut h, scroll);
+        assert!(!on_screen(&h, from) && on_screen(&h, to), "{from} is scrolled away and {to} is on screen");
+        click(&mut h, to, false, true);
+        assert_eq!(h.app.session.union().map(<[_]>::len), Some(60), "every folder from {from} to {to}");
+        assert_eq!(shown(&mut h).len(), 60);
+    }
+}

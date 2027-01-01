@@ -24,7 +24,7 @@ use crate::activity::{Activity, Cancel, Unit};
 /// The `kind` of the download's activity row.
 pub const ACTIVITY_KIND: &str = "update";
 /// The row's label (English; the frontend translates it).
-pub const ACTIVITY_LABEL: &str = "Downloading update";
+pub const ACTIVITY_LABEL: &str = lcc_brand::msgid("Downloading update");
 
 /// The variable (after the brand's env prefix) that turns every update check and prompt off.
 pub const DISABLE_ENV: &str = "DISABLE_UPDATES";

@@ -225,6 +225,7 @@ jobs:
           path: libraw-src
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Apply version override
         if: inputs.version != ''
@@ -334,6 +335,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$dir"
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
       - name: Apply version override
         if: inputs.version != ''
@@ -492,10 +494,10 @@ jobs:
       - name: Install Rust (kept in a volume)
         run: |
           if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
           fi
-          "$CARGO_HOME/bin/rustup" update stable --no-self-update
-          "$CARGO_HOME/bin/rustup" default stable
+          "$CARGO_HOME/bin/rustup" toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
+          "$CARGO_HOME/bin/rustup" default 1.100.1
           echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
       - name: Apply version override
         if: inputs.version != ''
@@ -645,7 +647,7 @@ jobs:
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev
           export CARGO_HOME=/tmp/flatpak-cargo RUSTUP_HOME=/tmp/flatpak-rustup
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
           "$CARGO_HOME/bin/cargo" xtask package-size dist/release/*.flatpak
       # SHA-256 of what this job built: a few bytes the release job turns into SHA256SUMS.txt and latest.json.
       - name: Checksums
@@ -702,6 +704,7 @@ jobs:
           path: craft-fonts
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: riscv64gc-unknown-linux-gnu
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -809,6 +812,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: aarch64-linux-android, x86_64-linux-android
       - name: Android NDK
         run: .github/scripts/install-android-ndk.sh
@@ -903,7 +907,7 @@ jobs:
           # The FreeBSD CI packages, plus bash for the packaging script.
           prepare: |
             pkg install -y bash git curl pkgconf cmake python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 fontconfig freetype2 alsa-lib
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
           run: |
             set -e
             . "$HOME/.cargo/env"
@@ -970,6 +974,7 @@ jobs:
           path: craft-fonts
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
       - name: Release build cache
         run: echo "CARGO_TARGET_DIR=$HOME/.cache/lcc-release-target-$RUNNER_NAME" >>"$GITHUB_ENV"
@@ -1091,6 +1096,8 @@ jobs:
       # the checkout (~/.cargo/config.toml too when the work folder is under $HOME) and through the
       # shared ~/.rustup toolchain and ~/.cargo/bin/cargo. See docs/release-process.md → Runner trust.
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: "1.100.1"
       - name: Build the signing tool (no secrets)
         env:
           GH_TOKEN: ""

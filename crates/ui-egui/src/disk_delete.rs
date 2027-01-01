@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::LccApp;
 
 /// The activity row's label, as the engine's in-place run shows it.
-const LABEL: &str = "Deleting from disk";
+const LABEL: &str = lcc_brand::msgid("Deleting from disk");
 
 /// Said when the library changed while its files were going to the trash. Opening another catalog waits for the
 /// row to end (Switch Anyway), and the row ends only once the photos have left, so this is a last guard.

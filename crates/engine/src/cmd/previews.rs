@@ -293,7 +293,13 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
     {
         *max_edge = needed.min(*max_edge);
     }
-    // a 1:1 preview is kept under its own key, to be discarded on its own
+    // a 1:1 preview is kept under its own key, to be discarded on its own: the copy kept as the photo's latest
+    // view is a standard-sized one, not a second 1:1 picture that the discard would leave
+    if edge.is_none()
+        && let Some(j) = view.as_mut()
+    {
+        j.latest_max_edge = Some(standard_edge(s));
+    }
     if edge.is_none()
         && let Some(j) = view.as_mut()
         && let Some(view) = j.view_cache.as_ref()
@@ -313,9 +319,10 @@ pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
         && jobs.iter().all(|j| {
             if let Some(view) = &j.view_cache {
                 let want = j.request.max_w.max(j.request.max_h) as f64;
-                view.cache().dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
+                // (on disk, when there is one: a preview only memory holds is built again)
+                view.cache().saved_dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
             } else if let Some(thumb) = &j.cache {
-                thumb.cache().dims(thumb.asked()).is_some()
+                thumb.cache().saved_dims(thumb.asked()).is_some()
             } else {
                 false
             }
@@ -374,10 +381,10 @@ impl Drop for Building {
 /// The build's row in the activity stack (`what` as in [`PreviewBuild::what`]).
 fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = match state.what {
-        "" if state.background => ("previews", "Building previews in the background"),
-        "" => ("previews", "Building previews"),
-        "smart previews" => ("smartPreviews", "Building smart previews"),
-        _ => ("smartPreviews", "Discarding smart previews"),
+        "" if state.background => ("previews", lcc_brand::msgid("Building previews in the background")),
+        "" => ("previews", lcc_brand::msgid("Building previews")),
+        "smart previews" => ("smartPreviews", lcc_brand::msgid("Building smart previews")),
+        _ => ("smartPreviews", lcc_brand::msgid("Discarding smart previews")),
     };
     let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
     task.progress(0, state.total as u64);
@@ -434,7 +441,10 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
+        let latest_max_edge = j.latest_max_edge;
         let thumb = j.cache_key_for(made);
+        // (the grid thumbnail's cache: the render puts its picture there itself)
+        let thumbs = j.cache.as_ref().map(|c| c.cache().clone());
         let generation = j.cache_generation;
         let r = j.run();
         // (a render during which the AI models changed is not kept: either key would name the other model's picture)
@@ -442,18 +452,27 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
             let img = Arc::new(img.image.clone());
             let real = match keep {
                 Some(((cache, key), generation)) => {
-                    cache.put_at(generation, key, img.clone());
+                    ok &= cache.put_at(generation, key, img.clone());
                     Some(key)
                 }
-                None => thumb,
+                None => {
+                    if let (Some(cache), Some(key)) = (&thumbs, thumb) {
+                        ok &= cache.persist(generation, key);
+                    }
+                    thumb
+                }
             };
             if let (Some((cache, alias)), Some(real)) = (latest, real)
                 && r.quick != Some(crate::media::QuickSource::Cached)
             {
+                let img = match latest_max_edge {
+                    Some(edge) if img.width.max(img.height) > edge => Arc::new(crate::media::fit_for_display(&img, edge, edge)),
+                    _ => img,
+                };
                 // (a thumbnail was kept under its key by the render itself: the alias takes that
                 // very picture, so the two are stored once, issue #2295)
                 let img = cache.get_in_memory(real).filter(|k| (k.width, k.height) == (img.width, img.height) && k.data == img.data).unwrap_or(img);
-                cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
+                ok &= cache.put_latest_with(generation, alias, real, img, true, crate::media::placement_bytes(r.placement.as_ref()).as_deref());
             }
         }
         ok &= r.rendered.is_ok();
@@ -636,7 +655,7 @@ fn give_way_to_screen(cancel: &AtomicBool) -> bool {
 /// size, or what the loupe asks for on this screen when that is more ([`Session::loupe_edge`]), so
 /// the loupe finds what was built.
 pub fn standard_edge(s: &Session) -> usize {
-    s.preview_prefs.standard_edge().max(s.loupe_edge.min(8192))
+    s.preview_prefs.standard_edge().max(s.loupe_edge.min(crate::media::MAX_VIEW_EDGE))
 }
 
 fn build(s: &mut Session, p: &Value) -> Result<Value> {
@@ -647,7 +666,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
     let standard = if background { standard_edge(s) } else { s.preview_prefs.standard_edge() };
     let edge = match str_param(p, "size").unwrap_or("standard") {
-        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or(standard, |e| e.clamp(256, 8192) as usize)),
+        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or(standard, |e| e.clamp(256, crate::media::MAX_VIEW_EDGE as u64) as usize)),
         "full" | "1:1" => None,
         other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
     };
@@ -877,7 +896,10 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.previewSettings";
     let mut next = s.preview_prefs;
     if let Some(v) = p.get("standardEdge") {
-        let e = v.as_u64().filter(|e| (256..=8192).contains(e)).ok_or_else(|| bad(C, "standardEdge must be 256–8192 px"))?;
+        let e = v
+            .as_u64()
+            .filter(|e| (256..=crate::media::MAX_VIEW_EDGE as u64).contains(e))
+            .ok_or_else(|| bad(C, "standardEdge must be 256–8192 px"))?;
         next.standard_edge = e as u32;
     }
     if let Some(v) = p.get("discardFull") {

@@ -59,14 +59,13 @@ fn widgets(h: &Headless, prefix: &str) -> Vec<String> {
     v
 }
 
-/// The catalog (the English words as keys) of one language, the fork's messages over the base ones.
+/// The catalog (the English words as keys) of one language, plain and format messages.
 fn catalog(code: &str) -> BTreeMap<String, String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap_or_default()
     };
     let mut messages = read(dir.join(format!("{code}.json")));
-    messages.extend(read(dir.join("fork").join(format!("{code}.json"))));
     messages.extend(read(dir.join(format!("{code}-formats.json"))));
     messages
 }

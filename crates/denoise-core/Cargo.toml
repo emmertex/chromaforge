@@ -21,6 +21,8 @@ lcc-raster = { workspace = true }
 # opens a model file only if it is a plain file
 lcc-readcap = { workspace = true }
 lcc-zipread = { workspace = true }
+# flushing a staged file, with the fallback for shares that refuse the full flush
+lcc-sysmem = { workspace = true }
 miniz_oxide = { workspace = true }
 crc32fast = { workspace = true }
 serde = { workspace = true }

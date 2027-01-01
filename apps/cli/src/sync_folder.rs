@@ -6,29 +6,21 @@
 
 use serde_json::Value;
 
+use crate::run_opts::PassThrough;
+
 /// Split `args` into the `run` options and the rest.
-fn split(args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut opts = Vec::new();
+fn split(args: &[String]) -> Result<(PassThrough, Vec<String>), String> {
+    let mut run = PassThrough::default();
     let mut rest = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i) {
-        if a.starts_with("--") {
-            opts.push(a.clone());
-            let takes = matches!(a.as_str(), "--library" | "--import")
-                || (a == "--connect"
-                    && args
-                        .get(i + 1)
-                        .is_some_and(|n| !n.is_empty() && !n.contains('=') && (n.contains(':') || n.chars().all(|c| c.is_ascii_digit()))));
-            if takes {
-                i += 1;
-                opts.push(args.get(i).cloned().ok_or_else(|| format!("{a} needs a value"))?);
-            }
-        } else {
-            rest.push(a.clone());
+        if !run.take(args, &mut i)? {
+            // (another option goes to `run`, which says if it does not know it)
+            if a.starts_with("--") { run.words.push(a.clone()) } else { rest.push(a.clone()) }
         }
         i += 1;
     }
-    Ok((opts, rest))
+    Ok((run, rest))
 }
 
 fn run_line(mut opts: Vec<String>, command: &str, params: &Value) -> Vec<String> {
@@ -39,22 +31,24 @@ fn run_line(mut opts: Vec<String>, command: &str, params: &Value) -> Vec<String>
 
 /// `sync-folder [OPTIONS] FOLDER`: the `run` arguments.
 pub fn sync_folder_args(args: &[String]) -> Result<Vec<String>, String> {
-    let (opts, rest) = split(args)?;
+    let (run, rest) = split(args)?;
     let [folder] = rest.as_slice() else {
         return Err("sync-folder: give one folder of the library".into());
     };
-    let folder = std::path::absolute(folder).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| folder.clone());
-    Ok(run_line(opts, "folder.synchronize", &serde_json::json!({"path": folder})))
+    let folder = crate::targets::absolute_folder(folder).map_err(|e| format!("sync-folder: {e}"))?;
+    run.need_somewhere_to_keep("sync-folder")?;
+    Ok(run_line(run.words, "folder.synchronize", &serde_json::json!({"path": folder})))
 }
 
 /// `open-url [OPTIONS] URL`: the `run` arguments.
 pub fn open_url_args(args: &[String]) -> Result<Vec<String>, String> {
-    let (opts, rest) = split(args)?;
+    let (run, rest) = split(args)?;
     let [url] = rest.as_slice() else {
         return Err("open-url: give one link".into());
     };
     let link = lcc_engine::link::parse(url).map_err(|e| format!("open-url: {e}"))?;
-    Ok(run_line(opts, link.command, &link.params))
+    run.need_somewhere_to_keep("open-url")?;
+    Ok(run_line(run.words, link.command, &link.params))
 }
 
 #[cfg(test)]

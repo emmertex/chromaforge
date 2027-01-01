@@ -34,14 +34,20 @@ const BUTTONS: &[(&str, &str, &str, &str)] = &[
 fn app() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
-    h.settle(SETTLE);
+    settle(&mut h, "start");
     h
+}
+
+/// A view that never goes quiet is a failure, not a long wait that the test then passes (Survey and the filmstrip
+/// once replaced each other's thumbnail request every frame, and this file sat out two timeouts in silence).
+fn settle(h: &mut Headless, what: &str) {
+    assert!(h.settle(SETTLE), "{what}: never went quiet: {:?}", h.app.renderer.pending_slots());
 }
 
 fn show(h: &mut Headless, view: &str) {
     let r = h.request("ui.set", json!({"view": if view == "library" { "photoGrid" } else { view }}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    settle(h, view);
     h.step();
 }
 

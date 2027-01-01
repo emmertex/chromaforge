@@ -23,7 +23,8 @@
 //!   data, not where it clips, and are not used. A file states no white balance and no colour matrix.
 //! - Refused, saying why ([`RawError::Unsupported`]): 64-bit integers, any other axis count (a row, a data cube, two
 //!   or four and more planes), colour filter patterns with colours other than red, green and blue, random-groups
-//!   records, tile-compressed images (`ZIMAGE`). The checksum cards are not verified.
+//!   records, tile-compressed images (`ZIMAGE`). The checksum cards are not verified, and the `BLANK` card (the
+//!   stored integer that marks a pixel without a value) is not read: such a pixel is read as its number.
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_meta::fits::Problem;
@@ -113,15 +114,16 @@ impl Kind {
             Kind::U32 => 4294967296.0,
             Kind::F32 | Kind::F64 => 1.0,
             Kind::Scaled { bitpix, bzero, bscale } => {
-                // the largest value a stored sample can hold (1.0 for a floating-point one, whose white is 1.0)
-                let top = match bitpix {
-                    8 => 255.0,
-                    16 => 32767.0,
-                    32 => 2147483647.0,
-                    -32 | -64 => 1.0,
+                // the ends of what a stored sample can hold (white is 1.0 before scaling for a floating-point one);
+                // a negative `BSCALE` puts the largest value at the low end
+                let (low, high) = match bitpix {
+                    8 => (0.0, 255.0),
+                    16 => (-32768.0, 32767.0),
+                    32 => (-2147483648.0, 2147483647.0),
+                    -32 | -64 => (0.0, 1.0),
                     _ => return None,
                 };
-                let top = bscale.mul_add(top, bzero);
+                let top = bscale.mul_add(high, bzero).max(bscale.mul_add(low, bzero));
                 return (top.is_finite() && top > 0.0).then_some(top as f32);
             }
         };
@@ -506,6 +508,14 @@ mod tests {
         assert_eq!(img.bits, 16);
         assert_eq!(crate::probe_info(&f).unwrap(), img.info());
 
+        // a negative `BSCALE` turns the range over: white is what the lowest stored sample means
+        let mut cards = image(3, 1, 16);
+        cards.extend([kw("BZERO", 32768), kw("BSCALE", -1)]);
+        let f = with_data(unit(&cards), &[32767i16, 0, -32768].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        let img = crate::decode(&f).unwrap();
+        assert_eq!(samples_of(&img), vec![1.0, 32768.0, 65536.0]);
+        assert_eq!(img.white, vec![65536.0]);
+
         // floating-point data with a scale
         let mut cards = image(2, 1, -32);
         cards.extend([kw("BZERO", 1), kw("BSCALE", 2)]);
@@ -733,9 +743,11 @@ mod tests {
         refused(&[card("SIMPLE  =                    F"), kw("BITPIX", 8), kw("NAXIS", 0)], &[], "SIMPLE = F");
         refused(&plus(image(2, 2, 16), &[kw("GROUPS", "T")]), &[0; 8], "random-groups");
         // scaling that leaves nothing above black
-        for scale in [kw("BZERO", -32768), kw("BSCALE", 0), kw("BSCALE", -1)] {
+        for scale in [kw("BZERO", -32768), kw("BSCALE", 0)] {
             refused(&plus(image(2, 2, 16), &[scale]), &[0; 8], "no positive sample");
         }
+        // (bytes are unsigned, so turning their range over leaves nothing above black either)
+        refused(&plus(image(2, 2, 8), &[kw("BSCALE", -1)]), &[0; 4], "no positive sample");
         // a NaN scaling card is one the file does not state: the default applies
         let scaled = plus(image(2, 2, 16), &[kw("BZERO", "NaN")]);
         assert!(crate::decode(&with_data(unit(&scaled), &u16s(&[0; 4]))).is_ok());

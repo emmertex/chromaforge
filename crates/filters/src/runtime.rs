@@ -6,19 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use wasmi::{
-    Config, EnforcedLimits, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, TypedResumableCall,
-    WasmParams, WasmResults,
-};
+use lcc_pluginkit::sandbox::{self, FUEL_SLICE, Fault, Stop, call_sliced, guarded};
+use wasmi::{Engine, Instance, Linker, Memory, Module, Store, StoreLimits, TypedFunc, WasmParams, WasmResults};
 
 use crate::manifest::Manifest;
+use crate::sniff::{EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_FILTER, EXPORT_MANIFEST};
 use crate::{Error, Result};
 
 /// The filter ABI version this host implements (`pc_abi_version` must return it).
 pub const ABI_VERSION: i32 = 1;
-
-/// Fuel handed out per slice; between slices the host checks the deadline and the abort flag.
-const FUEL_SLICE: u64 = 20_000_000;
 
 /// Resource limits for running filters.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +48,11 @@ impl Default for Limits {
             wall_time_ms: 60_000,
         }
     }
+}
+
+/// Runs `f`, which hands a module to the runtime: a panic there is an error like any other misbehaviour.
+pub(crate) fn guarded_run<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    guarded(f).unwrap_or_else(|_| Err(Error::Trap("the runtime panicked".into())))
 }
 
 /// A loaded, validated filter. Cheap to share (`Arc`) and safe to run concurrently: every run gets
@@ -138,24 +139,27 @@ pub(crate) struct Live {
 }
 
 fn wasm_err(e: wasmi::Error) -> Error {
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit("instruction budget".into()) } else { Error::Trap(e.to_string()) }
+    match sandbox::fault(&e) {
+        Fault::Fuel => Error::Limit("instruction budget".into()),
+        Fault::Memory => Error::Limit("memory cap".into()),
+        Fault::Trap(why) => Error::Trap(why),
+    }
 }
 
 impl Filter {
     /// Validates and loads a module: ABI version, manifest and required exports.
     pub fn load(bytes: &[u8], limits: Limits) -> Result<Filter> {
+        guarded_run(|| Filter::load_unguarded(bytes, limits))
+    }
+
+    fn load_unguarded(bytes: &[u8], limits: Limits) -> Result<Filter> {
         if bytes.len() > limits.max_module_bytes {
             return Err(Error::Module(format!("module is {} bytes (limit {})", bytes.len(), limits.max_module_bytes)));
         }
         if !bytes.starts_with(b"\0asm") {
             return Err(Error::Module("not a WebAssembly binary (missing \\0asm header)".into()));
         }
-        let mut config = Config::default();
-        config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(limits.max_recursion_depth.max(16));
-        // Translate every function now: lazy translation is charged to the first call that runs a
-        // function, and running out of fuel there cannot be resumed, so calls failed at a slice's end.
-        config.compilation_mode(wasmi::CompilationMode::Eager);
-        let engine = Engine::new(&config);
+        let engine = sandbox::engine(limits.max_recursion_depth);
         let module = Module::new(&engine, bytes).map_err(|e| Error::Module(e.to_string()))?;
         if let Some(imp) = module.imports().next() {
             return Err(Error::Abi(format!(
@@ -179,12 +183,14 @@ impl Filter {
         };
         let deadline = Deadline::new(&p.limits, &[]);
         let mut live = p.instantiate(&deadline)?;
-        let version: TypedFunc<(), i32> = live.func("pc_abi_version")?;
+        #[cfg(test)]
+        tests_load_panic::maybe_panic();
+        let version: TypedFunc<(), i32> = live.func(EXPORT_ABI_VERSION)?;
         let v = p.call(&mut live, &version, (), p.limits.fuel_base, &deadline)?;
         if v != ABI_VERSION {
             return Err(Error::Abi(format!("pc_abi_version returned {v}; this host implements version {ABI_VERSION}")));
         }
-        let manifest: TypedFunc<(), i64> = live.func("pc_manifest")?;
+        let manifest: TypedFunc<(), i64> = live.func(EXPORT_MANIFEST)?;
         let packed = p.call(&mut live, &manifest, (), p.limits.fuel_base, &deadline)? as u64;
         let (ptr, len) = ((packed & 0xffff_ffff) as usize, (packed >> 32) as usize);
         if len > crate::manifest::MAX_MANIFEST_BYTES {
@@ -195,8 +201,8 @@ impl Filter {
         p.manifest = Manifest::parse(text)?;
         p.manifest_json = String::from_utf8_lossy(text).into_owned();
         // the other exports must exist with the right types
-        live.func::<i32, i32>("pc_alloc")?;
-        live.func::<FilterArgs, i32>("pc_filter")?;
+        live.func::<i32, i32>(EXPORT_ALLOC)?;
+        live.func::<FilterArgs, i32>(EXPORT_FILTER)?;
         p.analyze = match live.instance.get_export(&live.store, "pc_analyze") {
             None => false,
             Some(_) => {
@@ -254,9 +260,7 @@ impl Filter {
 
     pub(crate) fn instantiate(&self, deadline: &Deadline<'_>) -> Result<Live> {
         deadline.check()?;
-        let limits =
-            StoreLimitsBuilder::new().memory_size(self.limits.max_memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build();
-        let mut store = Store::new(&self.engine, limits);
+        let mut store = Store::new(&self.engine, sandbox::store_limits(self.limits.max_memory_bytes));
         store.limiter(|l| l);
         // the start function (if any) runs on this fuel
         store.set_fuel(self.limits.fuel_base).map_err(wasm_err)?;
@@ -276,27 +280,12 @@ impl Filter {
         fuel: u64,
         deadline: &Deadline<'_>,
     ) -> Result<R> {
-        let mut left = fuel;
-        let give = left.min(FUEL_SLICE);
-        left -= give;
-        live.store.set_fuel(give).map_err(wasm_err)?;
-        let mut call = f.call_resumable(&mut live.store, params).map_err(wasm_err)?;
-        loop {
-            match call {
-                TypedResumableCall::Finished(r) => return Ok(r),
-                TypedResumableCall::HostTrap(_) => return Err(Error::Trap("unexpected host trap".into())),
-                TypedResumableCall::OutOfFuel(inv) => {
-                    let need = inv.required_fuel();
-                    if left == 0 || need > left {
-                        return Err(Error::Limit("instruction budget".into()));
-                    }
-                    deadline.check()?;
-                    let give = left.min(FUEL_SLICE.max(need));
-                    left -= give;
-                    live.store.set_fuel(give).map_err(wasm_err)?;
-                    call = inv.resume(&mut live.store).map_err(wasm_err)?;
-                }
-            }
+        let unexpected = |_: &mut Store<StoreLimits>, _| Err(Error::Trap("unexpected host trap".into()));
+        match call_sliced(&mut live.store, f, params, fuel, FUEL_SLICE, || deadline.check(), unexpected) {
+            Ok((r, _)) => Ok(r),
+            Err(Stop::Fuel) => Err(Error::Limit("instruction budget".into())),
+            Err(Stop::Wasm(e)) => Err(wasm_err(e)),
+            Err(Stop::Host(e)) => Err(e),
         }
     }
 
@@ -313,7 +302,7 @@ impl Filter {
         deadline: &Deadline<'_>,
     ) -> Result<()> {
         let (mut live, ptr, end, args) = self.stage_call(data, w, h, channels, format, params, deadline)?;
-        let filter: TypedFunc<FilterArgs, i32> = live.func("pc_filter")?;
+        let filter: TypedFunc<FilterArgs, i32> = live.func(EXPORT_FILTER)?;
         let fuel = self.limits.fuel_base.saturating_add((data.len() as u64).saturating_mul(self.limits.fuel_per_sample));
         let rc = self.call(&mut live, &filter, args, fuel, deadline)?;
         if rc != 0 {
@@ -421,7 +410,7 @@ impl Filter {
             return Err(Error::Limit("memory budget (band too large)".into()));
         }
         let mut live = self.instantiate(deadline)?;
-        let alloc: TypedFunc<i32, i32> = live.func("pc_alloc")?;
+        let alloc: TypedFunc<i32, i32> = live.func(EXPORT_ALLOC)?;
         let ptr = self.call(&mut live, &alloc, bytes.max(1) as i32, self.limits.fuel_base, deadline)? as u32 as usize;
         let pptr = self.call(&mut live, &alloc, params.len().max(1) as i32, self.limits.fuel_base, deadline)? as u32 as usize;
         if ptr == 0 || pptr == 0 {
@@ -482,5 +471,39 @@ fn placeholder_manifest() -> Manifest {
         shortcut: None,
         analyze: crate::Analyze::Manual,
         analyze_params: Vec::new(),
+    }
+}
+
+/// A stand-in for a bug in the runtime while a module loads.
+#[cfg(test)]
+mod tests_load_panic {
+    use super::*;
+
+    thread_local!(static PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    pub(super) fn maybe_panic() {
+        if PANIC.get() {
+            std::panic::panic_any("runtime bug");
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_runtime_while_loading_is_an_error() {
+        let manifest = r#"{"id":"a.b","name":"A","kind":"filter"}"#;
+        let module = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 16) "{}")
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const 16)))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+            manifest.replace('"', "\\\""),
+            manifest.len()
+        ))
+        .unwrap();
+        Filter::load(&module, Limits::default()).expect("loads");
+        PANIC.set(true);
+        let out = Filter::load(&module, Limits::default());
+        PANIC.set(false);
+        assert!(matches!(&out, Err(Error::Trap(m)) if m.contains("panicked")), "{out:?}");
     }
 }

@@ -650,7 +650,7 @@ fn found_list(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: 
         let compatible = d.get("compatible").and_then(Value::as_bool).unwrap_or(true);
         crate::dialog_frame::control_row(ui, |ui| {
             ui.label(RichText::new(s(d, "name")).color(t.text));
-            let label = if flag(d, "paired") { "Pair Again" } else { "Pair" };
+            let label = if flag(d, "paired") { lcc_brand::msgid("Pair Again") } else { "Pair" };
             let b = ui.add_enabled_ui(compatible, |ui| text_button(ui, &format!("syncPair-{id}"), label, false)).inner;
             if b.clicked() {
                 run(app, "pair", "sync.pair", json!({"device": id}));
@@ -1196,6 +1196,8 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                         match res {
                             Ok(v) => app.peer_sync.status = Arc::new(v),
                             Err(e) => {
+                                let id = if g == Grant::None { "sync.skip" } else { "sync.allow" };
+                                app.command_failed(id, e.to_string());
                                 app.toast_error(ui.ctx(), e.to_string());
                                 app.peer_sync.later.insert(album);
                             }

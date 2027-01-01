@@ -84,6 +84,8 @@ fn modified_recently(now: std::time::SystemTime, modified: std::time::SystemTime
 
 /// Classic TIFF 32-bit offset/count limit (4 GiB).
 const MAX_TIFF_END: u64 = 1 << 32;
+/// BigTIFF offsets are 64-bit: an end past this (16 TiB) is taken for garbage, not for a file still arriving.
+const MAX_BIGTIFF_END: u64 = 1 << 44;
 
 const MAX_IFDS: usize = 64;
 const MAX_ENTRIES: usize = 512;
@@ -111,15 +113,23 @@ fn walk(head: &[u8], peak: &mut usize) -> Option<u64> {
         b"MM" => false,
         _ => return None,
     };
-    let r = Reader { b: head, le };
-    // 42 = TIFF; 0x4f52/0x5352 = ORF; 0x55 = RW2.
+    let mut r = Reader { b: head, le, big: false };
+    // 42 = TIFF; 43 = BigTIFF; 0x4f52/0x5352 = ORF; 0x55 = RW2.
     let magic = r.u16(2)?;
-    if !matches!(magic, 42 | 0x4f52 | 0x5352 | 0x55) {
+    if !matches!(magic, 42 | 43 | 0x4f52 | 0x5352 | 0x55) {
         return None;
     }
+    // BigTIFF: the offset size (8) and a zero, then a 64-bit first IFD offset
+    r.big = magic == 43;
+    if r.big && (r.u16(4)? != 8 || r.u16(6)? != 0) {
+        return None;
+    }
+    let max_end = if r.big { MAX_BIGTIFF_END } else { MAX_TIFF_END };
+    // bytes of an IFD's entry count, and of one entry
+    let (count_len, entry_len) = if r.big { (8, 20) } else { (2, 12) };
     // RW2 (0x55) may set StripOffsets=0xFFFFFFFF and store real offset in tag 0x0118 (MinSampleValue in plain TIFF).
     let panasonic = magic == 0x55;
-    let mut queue = vec![u64::from(r.u32(4)?)];
+    let mut queue = vec![r.offset(if r.big { 8 } else { 4 })?];
     let mut seen = std::collections::HashSet::new();
     let mut end: Option<u64> = None;
     while let Some(ifd) = queue.pop() {
@@ -128,11 +138,12 @@ fn walk(head: &[u8], peak: &mut usize) -> Option<u64> {
             continue;
         }
         let Ok(at) = usize::try_from(ifd) else { continue };
-        let Some(n) = r.u16(at) else { continue };
+        let Some(n) = (if r.big { r.u64(at) } else { r.u16(at).map(u64::from) }) else { continue };
+        let Ok(n) = usize::try_from(n) else { continue };
         let mut tags: [(Vec<u64>, Vec<u64>); 3] = Default::default(); // strips, tiles, JPEG
         let mut raw_data_offset = None;
-        for i in 0..usize::from(n).min(MAX_ENTRIES) {
-            let Some(e) = i.checked_mul(12).and_then(|o| o.checked_add(at)).and_then(|o| o.checked_add(2)) else { break };
+        for i in 0..n.min(MAX_ENTRIES) {
+            let Some(e) = i.checked_mul(entry_len).and_then(|o| o.checked_add(at)).and_then(|o| o.checked_add(count_len)) else { break };
             let Some(tag) = r.u16(e) else { continue };
             // (only the tags used below are decoded; the queue itself never holds more than MAX_IFDS SubIFDs)
             let cap = match tag {
@@ -161,14 +172,14 @@ fn walk(head: &[u8], peak: &mut usize) -> Option<u64> {
                     (true, Some(raw)) => raw,
                     (true, None) => continue,
                 };
-                if let Some(e) = o.checked_add(*c).filter(|e| *e <= MAX_TIFF_END) {
+                if let Some(e) = o.checked_add(*c).filter(|e| *e <= max_end) {
                     end = Some(end.map_or(e, |m| m.max(e)));
                 }
             }
         }
-        let next = usize::from(n).checked_mul(12).and_then(|x| x.checked_add(at)).and_then(|x| x.checked_add(2));
-        if let Some(next) = next.and_then(|x| r.u32(x)) {
-            queue.push(u64::from(next));
+        let next = n.checked_mul(entry_len).and_then(|x| x.checked_add(at)).and_then(|x| x.checked_add(count_len));
+        if let Some(next) = next.and_then(|x| r.offset(x)) {
+            queue.push(next);
         }
     }
     end
@@ -177,6 +188,8 @@ fn walk(head: &[u8], peak: &mut usize) -> Option<u64> {
 struct Reader<'a> {
     b: &'a [u8],
     le: bool,
+    /// BigTIFF: 64-bit counts and offsets.
+    big: bool,
 }
 
 impl Reader<'_> {
@@ -190,23 +203,40 @@ impl Reader<'_> {
         Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
     }
 
-    /// SHORT / LONG / IFD values of entry `e`.
+    fn u64(&self, at: usize) -> Option<u64> {
+        let s: [u8; 8] = self.b.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        Some(if self.le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
+    }
+
+    /// A file offset (or, in an entry, a value count): 4 bytes, 8 in a BigTIFF.
+    fn offset(&self, at: usize) -> Option<u64> {
+        if self.big { self.u64(at) } else { self.u32(at).map(u64::from) }
+    }
+
+    /// SHORT / LONG / IFD (and BigTIFF LONG8 / IFD8) values of entry `e`.
     fn values(&self, e: usize, cap: usize) -> Option<Vec<u64>> {
         let ty = self.u16(e.checked_add(2)?)?;
-        let declared = usize::try_from(self.u32(e.checked_add(4)?)?).ok()?;
+        let declared = usize::try_from(self.offset(e.checked_add(4)?)?).ok()?;
         let count = declared.min(cap);
         let size = match ty {
             3 => 2,
             4 | 13 => 4,
+            16 | 18 if self.big => 8,
             _ => return None,
         };
         // (inline-or-offset follows the declared count, not the capped one)
-        let inline = declared.saturating_mul(size) <= 4;
-        let base = if inline { e.checked_add(8)? } else { usize::try_from(self.u32(e.checked_add(8)?)?).ok()? };
+        let (field, room) = if self.big { (12, 8) } else { (8, 4) };
+        let field = e.checked_add(field)?;
+        let inline = declared.saturating_mul(size) <= room;
+        let base = if inline { field } else { usize::try_from(self.offset(field)?).ok()? };
         (0..count)
             .map(|i| {
                 let at = i.checked_mul(size)?.checked_add(base)?;
-                if size == 2 { self.u16(at).map(u64::from) } else { self.u32(at).map(u64::from) }
+                match size {
+                    2 => self.u16(at).map(u64::from),
+                    4 => self.u32(at).map(u64::from),
+                    _ => self.u64(at),
+                }
             })
             .collect()
     }

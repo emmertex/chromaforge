@@ -3,7 +3,7 @@
 //! from raw shots of a ColorChecker Classic (`lcc_colourfit::chart`). Prints the camera database entry (TOML, for
 //! `crates/camdb/data/cameras/<maker>.toml`) and the per-patch colour error before and after.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lcc_colourfit::chart::{self, Edition, Light, Shot};
 
@@ -49,6 +49,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if let Some(s) = shots.iter().find(|s| s.corners.iter().flatten().any(|v| v.is_nan())) {
         return Err(format!("{}: give its --corners (the centres of the chart's four corner patches)", s.path.display()));
     }
+    let previews = preview.as_ref().map(|dir| chart::preview_paths(dir, &shots)).unwrap_or_default();
+    let mut written: Vec<(&str, &Path)> = previews.iter().map(|p| ("--preview", p.as_path())).collect();
+    written.extend(dcp.as_deref().map(|p| ("--dcp", p)));
+    written.extend(report.as_deref().map(|p| ("--report", p)));
+    let read: Vec<&Path> = shots.iter().map(|s| s.path.as_path()).collect();
+    crate::outputs::check(&written, &read)?;
     let (entry, rep, sampled) = chart::calibrate(&shots, edition, contributor.as_deref()).map_err(|e| e.to_string())?;
     if let Some(dir) = &preview {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

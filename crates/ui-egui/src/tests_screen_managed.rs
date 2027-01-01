@@ -148,3 +148,56 @@ fn without_an_answer_from_windows_nothing_changes() {
     }
     let _ = std::fs::remove_dir_all(&*dir);
 }
+
+/// The app on Windows, counting how often the mode is asked; the clock is the headless one (a frame is 1/60 s).
+#[test]
+fn the_mode_is_asked_at_most_once_a_second() {
+    let asked = Arc::new(Mutex::new(0u32));
+    let count = asked.clone();
+    let screen_managed: crate::ScreenManagedFn = Box::new(move || {
+        *count.lock().unwrap() += 1;
+        None
+    });
+    let monitor: crate::ScreenMonitorFn = Box::new(|| Some(1));
+    let services = Services { png: None, screen_managed: Some(screen_managed), screen_monitor: Some(monitor), ..Default::default() };
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new(), services), [1400.0, 900.0], 1.0);
+    h.step();
+    let before = *asked.lock().unwrap();
+    assert_eq!(before, 1, "asked on the first frame");
+    for _ in 0..50 {
+        h.step();
+    }
+    assert_eq!(*asked.lock().unwrap(), before, "not again within the second");
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(*asked.lock().unwrap(), before + 1, "once more after it");
+}
+
+/// A switch of HDR on the monitor the window stays on (its handle unchanged): the profile goes out of use and comes
+/// back, the screen's and a chosen one, and an unchanged mode outdates no picture.
+#[test]
+fn a_switch_of_mode_on_the_same_monitor_is_followed_both_ways() {
+    let dir = lcc_testkit::TempDir::new("app-screen-managed-switch");
+    let saved = chosen(&dir);
+    for (setting, used) in [(saved.as_str(), NamedSpace::ProPhoto), ("", NamedSpace::DisplayP3)] {
+        let answer: Answer = Arc::new(Mutex::new(None));
+        let mut h = open(Some(&answer), setting);
+        h.app.services.screen_monitor = Some(Box::new(|| Some(1)));
+        frames(&mut h);
+        for _ in 0..2 {
+            assert_eq!(h.app.renderer.display_id(), Some(id(used)), "{used:?}: in SDR");
+            let before = h.app.renderer.display().cloned().unwrap();
+            frames(&mut h);
+            frames(&mut h);
+            assert!(Arc::ptr_eq(&before, h.app.renderer.display().unwrap()), "{used:?}: same mode, nothing made again");
+            *answer.lock().unwrap() = Some(ScreenManaged::Hdr);
+            frames(&mut h);
+            assert_eq!(h.app.renderer.display_id(), None, "{used:?}: in HDR");
+            *answer.lock().unwrap() = None;
+            frames(&mut h);
+        }
+        assert_eq!(h.app.renderer.display_id(), Some(id(used)));
+    }
+    let _ = std::fs::remove_dir_all(&*dir);
+}

@@ -173,6 +173,26 @@ fn early_hints_are_followed_by_the_final_response() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A models folder can be pointed at an SMB share (issue #1407), where the full flush is refused: a download over HTTP
+/// and a copy from a local mirror are both kept.
+#[test]
+fn a_model_is_saved_where_the_full_flush_is_refused() {
+    let srv = server();
+    let source = tmp("smb-mirror");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("model.bin"), payload()).unwrap();
+    let _smb = lcc_sysmem::full_sync_unsupported();
+    for (name, mirror) in [("smb-http", format!("{}/good", srv.base)), ("smb-file", format!("file://{}", source.display()))] {
+        let dir = tmp(name);
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        run(&[pinned()], &[mirror], &dir, &AtomicBool::new(false)).0.unwrap();
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, 1, "{name}");
+        assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&source);
+}
+
 #[test]
 fn falls_back_to_the_next_mirror_and_verifies() {
     let srv = server();

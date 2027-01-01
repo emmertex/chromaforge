@@ -86,7 +86,7 @@ fn verify_cmd(args: &[String]) -> Result<(), String> {
     }
     let mut raws = Vec::new();
     for d in &raw_dirs {
-        raws_in(d, &mut raws, 0);
+        raws_in(d, &mut raws);
     }
     raws.sort();
     raws.dedup();
@@ -184,6 +184,15 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let (Some(probes), Some(exports)) = (probes, exports) else {
         return Err("probe-check needs --probes DIR (from `probe`) and --exports DIR (Lightroom's exports of them)".into());
     };
+    if let Some(path) = &out {
+        // the pictures and the manifest the check reads; an earlier report in either folder may be replaced
+        let read: Vec<PathBuf> = [&probes, &exports]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()))
+            .filter(|p| lcc_engine::import::is_supported(p) || p.file_name().is_some_and(|n| n == lcc_colourfit::probe::MANIFEST))
+            .collect();
+        crate::outputs::check(&[("-o", path.as_path())], &read.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
     // the app's side of the comparison is its default render, so the camera's calibration and the
     // installed profiles apply as they do in a render (they are installed by a session, and none is made here)
     lcc_engine::camera_profiles::install_dcps();
@@ -221,31 +230,18 @@ fn preset(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Files below `dir` that look like raws (by extension, else by content), skipping hidden folders.
-fn raws_in(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if path.is_file() {
-        let by_ext = lcc_colourfit::dataset::has_raw_extension(path);
+/// Files below `path` that look like raws (by extension, else by content), skipping hidden folders.
+pub(crate) fn raws_in(path: &Path, out: &mut Vec<PathBuf>) {
+    let is_raw = |p: &Path| {
         let by_content = || {
             use std::io::Read;
             let mut head = vec![0u8; 64 << 10];
-            let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+            let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
             head.get(..n).and_then(lcc_codecs::sniff).is_some_and(|f| f.is_raw())
         };
-        if by_ext || by_content() {
-            out.push(path.to_path_buf());
-        }
-        return;
-    }
-    if depth > 16 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(['.', '@']) {
-            continue;
-        }
-        raws_in(&entry.path(), out, depth + 1);
-    }
+        lcc_colourfit::dataset::has_raw_extension(p) || by_content()
+    };
+    crate::raws_under("calibrate-lightroom", path, is_raw, out);
 }
 
 fn fit_cmd(args: &[String]) -> Result<(), String> {
@@ -305,7 +301,7 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     }
     let mut raws = Vec::new();
     for d in &raw_dirs {
-        raws_in(d, &mut raws, 0);
+        raws_in(d, &mut raws);
     }
     raws.sort();
     raws.dedup();
@@ -528,6 +524,10 @@ fn add(args: &[String]) -> Result<(), String> {
                 cal.make,
                 cal.model
             ));
+        }
+        // a file that does not read as a calibration (a newer version's, an edited one) is still somebody's
+        if dest.symlink_metadata().is_ok() {
+            return Err(format!("{} is already there and does not read as a calibration; pass --replace to replace it", dest.display()));
         }
     }
     std::fs::write(&dest, cal.to_json().map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", dest.display()))?;

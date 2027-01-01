@@ -100,7 +100,7 @@ pub(super) fn send(t: &PrintTarget, job: &PrintJob) -> Result<Value, PrintFailur
         sides: o.sides.clone(),
     };
     let user = user();
-    let ticket = JobTicket { user: &user, name: &job.name, format: job.format, copies: job.copies, driver: &driver };
+    let ticket = JobTicket { user: &user, name: &job.name, format: job.format, copies: job.copies, driver: &driver, media: None };
     let sent = lcc_print::send::submit_document(&t.uri, &ticket, &job.document, &t.pins).map_err(failure)?;
     Ok(json!({"job": sent.job, "warnings": sent.warnings}))
 }

@@ -22,7 +22,16 @@ pub(crate) struct Frame<'a> {
     pub crop: Rect,
     pub cfa: &'a Cfa,
     pub black: &'a BlackLevel,
+    /// The stored-frame position `black` is anchored at: the active area's origin (see [`BlackLevel::at`]).
+    pub black_origin: (usize, usize),
     pub white: f32,
+}
+
+impl Frame<'_> {
+    /// The black level under stored-frame position `(x, y)`.
+    fn black_at(&self, x: usize, y: usize) -> f32 {
+        self.black.at(x.saturating_sub(self.black_origin.0), y.saturating_sub(self.black_origin.1), 0, 1)
+    }
 }
 
 /// Gains `[R/G, 1, B/G]`: from the neutral pixels of the embedded preview, else grey world. `None` for an empty or
@@ -49,7 +58,7 @@ fn cell_means(f: &Frame, pw: usize, ph: usize) -> Option<Vec<([f64; 3], bool)>> 
             if v >= f.white * 0.98 {
                 cell.2 = true;
             }
-            cell.0[col] += f64::from(v - f.black.at(x, y, 0, 1));
+            cell.0[col] += f64::from(v - f.black_at(x, y));
             cell.1[col] += 1;
         }
     }
@@ -66,7 +75,7 @@ fn median(v: &mut [f64]) -> Option<f64> {
 
 fn from_preview(bytes: &[u8], f: &Frame) -> Option<[f32; 3]> {
     let jpeg = crate::preview::embedded_preview(bytes)?;
-    let (px, pw, ph, ch) = crate::tiffraw::lossy_jpeg_limited(&jpeg, 3, 1 << 16, Some(crate::tiffraw::MAX_JPEG_SAMPLES)).ok()?;
+    let (px, pw, ph, ch) = crate::tiffraw::lossy_jpeg_limited(&jpeg, 3, 1 << 16, Some(MAX_PREVIEW_PIXELS * 3)).ok()?;
     if ch != 3 {
         return None;
     }
@@ -121,7 +130,7 @@ fn grey_world(f: &Frame) -> Option<[f32; 3]> {
                 continue;
             }
             let k = usize::from(f.cfa.color_at(x, y)).min(2);
-            s[k] += f64::from((v - f.black.at(x, y, 0, 1)).max(0.0));
+            s[k] += f64::from((v - f.black_at(x, y)).max(0.0));
             n[k] += 1;
         }
     }
@@ -146,7 +155,7 @@ mod tests {
         let d: Vec<u16> = (0..w * h).map(|i| [500, 900, 900, 300][(i / w % 2) * 2 + i % 2]).collect();
         let cfa = Cfa::bayer_static("RGGB");
         let black = BlackLevel::uniform(100.0);
-        let f = Frame { data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095.0 };
+        let f = Frame { data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, black_origin: (0, 0), white: 4095.0 };
         assert_eq!(as_shot(b"not a raw", &f), Some([2.0, 1.0, 4.0]));
         // degenerate: everything clipped
         let d = vec![4095u16; w * h];
@@ -155,5 +164,24 @@ mod tests {
         // a crop outside the data never panics
         let f = Frame { crop: Rect::new(4, 4, 100, 100), ..f };
         let _ = as_shot(b"", &f);
+    }
+
+    /// A patterned black level is anchored at the active area's origin, not the stored frame's: with the area
+    /// starting on an odd column, each site is read over its own level.
+    #[test]
+    fn a_patterned_black_level_is_read_from_its_anchor() {
+        // the area starts at column 1, so its first site is green: levels G1 100, R 200, B 300, G2 400
+        let black = BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] };
+        let (w, h) = (9, 8);
+        let cfa = Cfa::bayer_static("RGGB");
+        let d: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let signal = [400.0, 800.0, 200.0][usize::from(cfa.color_at(x, y))];
+                (black.at(x.saturating_sub(1), y, 0, 1) + signal) as u16
+            })
+            .collect();
+        let f = Frame { data: &d, width: w, crop: Rect::new(1, 0, 8, h), cfa: &cfa, black: &black, black_origin: (1, 0), white: 4095.0 };
+        assert_eq!(as_shot(b"not a raw", &f), Some([2.0, 1.0, 4.0]));
     }
 }

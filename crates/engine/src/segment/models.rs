@@ -483,7 +483,7 @@ impl Segmenter {
             ModelStatus {
                 id: "sam3".into(),
                 title: "SAM 3".into(),
-                purpose: "Object and Describe masks (Meta's gated model)".into(),
+                purpose: lcc_brand::msgid("Object and Describe masks (Meta's gated model)").into(),
                 installed: self.installed(),
                 dir: self.dir.as_ref().map(|d| d.display().to_string()),
                 size_bytes: super::MODEL_BYTES,
@@ -498,7 +498,7 @@ impl Segmenter {
             ModelStatus {
                 id: "subject".into(),
                 title: "BiRefNet_lite".into(),
-                purpose: "Subject and Background masks".into(),
+                purpose: lcc_brand::msgid("Subject and Background masks").into(),
                 installed: self.subject.installed(),
                 dir: self.subject.dir.as_ref().map(|d| d.display().to_string()),
                 size_bytes: super::subject::MODEL_BYTES,

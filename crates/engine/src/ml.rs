@@ -53,7 +53,7 @@ pub(crate) type Output = Box<dyn Any + Send>;
 
 /// The activity row's kind and label.
 pub(crate) const ROW_KIND: &str = "mlIndex";
-pub(crate) const ROW_LABEL: &str = "Indexing photos";
+pub(crate) const ROW_LABEL: &str = lcc_brand::msgid("Indexing photos");
 
 /// The command that pauses search indexing, the one that resumes it, and where its options are (Settings ▸ AI Models ▸
 /// Semantic search): the indexing row's pause button and gear.
@@ -1282,8 +1282,17 @@ impl Session {
         let load_error = probe.then(|| lcc_onnxrt::runtime().err()).flatten();
         let status = lcc_onnxrt::status();
         let runtime = lcc_onnxrt::peek().and_then(|runtime| runtime.ok());
+        // only a probe asks the drivers: the app sets the library while drawing its first frame, and a driver that never
+        // answers there leaves it with no window (issue #2503). Otherwise the cards as last listed, maybe none yet.
         #[cfg(not(target_arch = "wasm32"))]
-        let nvidia_gpu_detected = lcc_gpu::faces::available_devices().iter().any(|device| device.key.vendor == 0x10de);
+        let nvidia_gpu_detected = {
+            let cards = match probe {
+                true if self.draws_a_window => lcc_gpu::adapters_or_list_later().unwrap_or_default(),
+                true => lcc_gpu::faces::available_devices(),
+                false => lcc_gpu::adapters(),
+            };
+            cards.iter().any(|device| device.key.vendor == 0x10de)
+        };
         #[cfg(target_arch = "wasm32")]
         let nvidia_gpu_detected = false;
         let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));

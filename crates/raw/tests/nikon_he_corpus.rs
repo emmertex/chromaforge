@@ -4,20 +4,11 @@
 //! executable; no decoder source, camera matrices or binary fixtures are part of this change.
 
 use lcc_raw::{RawData, RawFormat};
+use lcc_testkit::corpus;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
 
 fn check(name: &str, input_sha: &str, sensor_sha: &str) {
-    let root = lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
-    let path = root.join("nikon-he").join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            lcc_testkit::skip!(Corpus, "{} absent (see docs/nikon-he.md)", path.display());
-            return;
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    };
+    let Some(bytes) = corpus::bytes("nikon-he", name) else { return };
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), input_sha, "wrong corpus input: {name}");
     let raw = lcc_raw::decode(&bytes).unwrap();
     raw.validate().unwrap();
@@ -35,7 +26,7 @@ fn check(name: &str, input_sha: &str, sensor_sha: &str) {
 }
 
 #[test]
-fn z50_ii_high_efficiency_matches_every_reference_sample() {
+fn corpus_z50_ii_high_efficiency_matches_every_reference_sample() {
     check(
         "Z50_2_3x2_HE_71c12d39.NEF",
         "71c12d398e6f5a01e0e32c2211c40cafdb29e85ba1e17c4f65e7a4e958754c54",
@@ -44,7 +35,7 @@ fn z50_ii_high_efficiency_matches_every_reference_sample() {
 }
 
 #[test]
-fn z50_ii_high_efficiency_star_matches_every_reference_sample() {
+fn corpus_z50_ii_high_efficiency_star_matches_every_reference_sample() {
     check(
         "Z50_2_3x2_HEstar_0add1dad.NEF",
         "0add1dad5776669a4896640de31b128032f893e13418f6569da7a4744a05ed42",

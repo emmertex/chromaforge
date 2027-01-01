@@ -120,10 +120,10 @@ pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: boo
     let first_photo = page.photos().next();
     let mut out = Vec::new();
     for c in &page.cells {
-        let rect = c.rect.to_points(trim).inset(&c.padding.insets());
+        let rect = c.content_rect(trim);
         match &c.content {
             CellContent::Text { text, style } => {
-                let (t, kerns) = expand_kerned(text, &info(photos, first_photo, num, pages), &style.kerns);
+                let (t, kerns) = expand_kerned(text, &info(photos, first_photo, num, pages), &style.kerns, book.text_codes);
                 if t.trim().is_empty() {
                     if editor && book.guides.show && book.guides.filler_text {
                         let style = TypeStyle { color: [150, 150, 150], kerns: Vec::new(), ..style.clone() };
@@ -134,7 +134,7 @@ pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: boo
                 }
             }
             CellContent::Photo { photo, text: Some(pt), .. } => {
-                let (t, kerns) = expand_kerned(&pt.text, &info(photos, photo.as_deref(), num, pages), &pt.style.kerns);
+                let (t, kerns) = expand_kerned(&pt.text, &info(photos, photo.as_deref(), num, pages), &pt.style.kerns, book.text_codes);
                 if t.trim().is_empty() {
                     continue;
                 }
@@ -152,7 +152,7 @@ pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: boo
         }
     }
     if let Some(pt) = &page.text {
-        let (t, kerns) = expand_kerned(&pt.text, &info(photos, first_photo, num, pages), &pt.style.kerns);
+        let (t, kerns) = expand_kerned(&pt.text, &info(photos, first_photo, num, pages), &pt.style.kerns, book.text_codes);
         if !t.trim().is_empty() {
             let h = pt.style.leading.unwrap_or(pt.style.size * 1.2) * 3.0;
             let y = match pt.position {
@@ -277,7 +277,7 @@ const EDGE_EPS: f32 = 0.01;
 /// `r` with every side that lies on the trim edge (of a `w`×`h` trim) pushed out by `bleed`, so
 /// art that reaches the trim also reaches the cut-off margin: trimmed slightly off register, no strip
 /// of page colour shows. A rectangle clear of the edge is unchanged.
-fn into_bleed(r: Rect, w: f32, h: f32, bleed: f32) -> Rect {
+pub(crate) fn into_bleed(r: Rect, w: f32, h: f32, bleed: f32) -> Rect {
     if bleed <= 0.0 {
         return r;
     }
@@ -390,7 +390,7 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
     let bg = book.background_of(r);
     let mut img = Rgba8::try_filled(w, h, rgba(bg.color)).map_err(|e| BookError::Render(e.to_string()))?;
     let lpage = Page { size: trim, margins: Default::default(), bleed, background: rgba(bg.color) };
-    let ro = RenderOptions { dpi: opt.dpi, include_bleed: opt.bleed, show_guides: false, page: 1, pages: 1 };
+    let ro = RenderOptions { dpi: opt.dpi, include_bleed: opt.bleed, show_guides: false, page: 1, pages: 1, text_codes: book.text_codes };
     let mut warnings = Vec::new();
     let px = |v: f32| (v + bleed) * k;
     if let Some(id) = &bg.photo {
@@ -412,7 +412,7 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
         .iter()
         .filter_map(|c| match &c.content {
             CellContent::Photo { photo, fill, zoom, pan, .. } if photo.is_some() || opt.editor => Some(Cell {
-                rect: into_bleed(c.rect.to_points(trim).inset(&c.padding.insets()), trim.w, trim.h, bleed),
+                rect: into_bleed(c.content_rect(trim), trim.w, trim.h, bleed),
                 kind: lcc_layout::CellKind::Photo(PhotoCell {
                     photo: photo.clone(),
                     fit: if *fill { Fit::Fill } else { Fit::Fit },
@@ -498,6 +498,37 @@ mod tests {
         }
         b.pages.push(p);
         b
+    }
+
+    /// A book saved before text codes were numbered shows the codes it showed as typed, in each of its three kinds of
+    /// text, until its switch is on.
+    #[test]
+    fn a_book_saved_before_shows_its_codes_as_typed_until_switched() {
+        struct Placed;
+        impl PhotoSource for Placed {
+            fn image(&self, _: &str, _: usize) -> std::result::Result<Rgba8, String> {
+                Ok(Rgba8::filled(30, 20, [9, 9, 9, 255]))
+            }
+            fn info(&self, _: &str) -> PhotoInfo {
+                PhotoInfo { title: "Dawn".into(), city: "Paris".into(), date: "2024-05-01".into(), ..PhotoInfo::default() }
+            }
+        }
+        const WRITTEN: &str = "{city}|{serial}|{date:%d %B %b}|{ title }|{Title}|{page}";
+        let mut b = book();
+        if let CellContent::Photo { text, .. } = &mut b.pages[0].cells[0].content {
+            *text = Some(crate::PhotoText { text: WRITTEN.into(), ..crate::PhotoText::default() });
+        }
+        let cell = b.pages[0].cells[0].clone();
+        b.pages[0].cells.push(BookCell { content: CellContent::Text { text: WRITTEN.into(), style: TypeStyle::default() }, ..cell });
+        b.pages[0].text = Some(crate::PageText { text: WRITTEN.into(), ..crate::PageText::default() });
+        let mut json = serde_json::to_value(&b).unwrap();
+        json.as_object_mut().unwrap().remove("textCodes");
+        let mut old = Book::from_json(&json.to_string()).unwrap();
+        let said = |b: &Book| text_items(b, PageRef::Page(0), &Placed, false).into_iter().map(|t| t.text).collect::<Vec<_>>();
+        assert_eq!(said(&old), ["{city}|{serial}|01 %B %b|{ title }|Dawn|1"; 3]);
+        crate::ops::apply(&mut old, "book.settings", &serde_json::json!({"textCodes": 2})).unwrap();
+        assert_eq!(said(&old), ["Paris||01 May May|Dawn|Dawn|1"; 3]);
+        assert_eq!(said(&b), said(&old), "a new book has the current rules");
     }
 
     #[test]

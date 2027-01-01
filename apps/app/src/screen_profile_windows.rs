@@ -129,13 +129,6 @@ fn profile_for(advanced: Option<bool>, entry: impl FnOnce() -> Option<String>, d
     Some(profile_of(&entry()?, device))
 }
 
-/// `monitor` as `Services::screen_monitor` answers it: another value while Windows converts its colours, so a
-/// switch of HDR or automatic colour management is followed like a move to another monitor.
-pub fn screen_id(monitor: u64, advanced: Option<bool>) -> u64 {
-    // a monitor handle is a sign-extended 32-bit value: flipping bit 62 gives one that no handle has
-    if advanced == Some(true) { monitor ^ (1 << 62) } else { monitor }
-}
-
 /// Where a profile named in the registry lives: a bare file name in the colour directory, or an
 /// absolute path as some calibration tools write. Names that would climb out of the directory are
 /// refused.
@@ -203,16 +196,6 @@ mod tests {
         assert_eq!(profile_for(None, entry, device), Some(Some("own.icm".to_owned())), "no answer: the profile");
         assert_eq!(profile_for(Some(true), || None, device), Some(None));
         assert_eq!(profile_for(Some(false), || None, device), None, "no entry: the answer before stands");
-    }
-
-    #[test]
-    fn a_change_of_mode_counts_as_another_screen() {
-        for monitor in [1, 0x0001_0001, 0xffff_ffff_8001_0001] {
-            assert_eq!(screen_id(monitor, Some(false)), monitor);
-            assert_eq!(screen_id(monitor, None), monitor);
-            assert_ne!(screen_id(monitor, Some(true)), monitor);
-        }
-        assert_ne!(screen_id(1, Some(true)), screen_id(2, Some(true)));
     }
 
     #[test]

@@ -108,7 +108,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((img.width(), img.height(), 1))
 }
 
-/// The container's Exif and XMP, read whole by `lcc-meta` (native builds; the web build has no `lcc-meta` and keeps
+/// The container's Exif and XMP, read whole by `lcc-meta` (native builds; the web build keeps
 /// jxl-oxide's boxes).
 #[cfg(not(target_arch = "wasm32"))]
 fn container_metadata(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {

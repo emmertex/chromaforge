@@ -246,7 +246,7 @@ pub(crate) fn short_name(id: &str) -> Option<&'static str> {
         "glow.ratio" => "H/V",
         "glow.recovery" => "Recovery",
         "grain.size" => "Size",
-        "grain.sizeVariation" => "Variation",
+        "grain.sizeVariation" => lcc_brand::msgid("Variation"),
         "grain.roughness" => "Roughness",
         "detail.nrLuminance" => "Luminance",
         "detail.nrColor" => "Color",
@@ -2753,7 +2753,7 @@ impl CurveTarget {
     fn label(self) -> &'static str {
         match self {
             CurveTarget::Photo => "Tone Curve",
-            CurveTarget::Mask(_) => "Mask Curve",
+            CurveTarget::Mask(_) => lcc_brand::msgid("Mask Curve"),
         }
     }
 }
@@ -3179,7 +3179,7 @@ pub(crate) fn curve_preset_state(app: &LccApp, d: &DevelopSettings, target: Curv
 pub(crate) fn curve_reset_tip(target: CurveTarget) -> &'static str {
     match target {
         CurveTarget::Photo => "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
-        CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
+        CurveTarget::Mask(_) => lcc_brand::msgid("Reset the mask's curve, all channels (double-click a channel to reset only that one)"),
     }
 }
 

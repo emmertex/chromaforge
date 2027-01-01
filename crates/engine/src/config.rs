@@ -215,14 +215,20 @@ impl Session {
         let probed = crate::import::probe_paths(self, &files.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
         let mut ops = Vec::new();
         let mut changed = Vec::new();
+        // files that couldn't be read keep the lens data they had: counted, and said in the log
+        let mut unread = 0usize;
         for ((id, path), info) in files.into_iter().zip(probed) {
-            let (Ok(mut info), Some(ph)) = (info, self.catalog.photo(id)) else { continue };
+            let (Ok(mut info), Some(ph)) = (info, self.catalog.photo(id)) else {
+                unread += 1;
+                continue;
+            };
             // a lens the user picked wins over the file's own correction and the match by name
             if let Some(picked) = ph.develop.optics.lens.as_ref() {
                 let given = crate::lens_profiles::GivenLens::from(picked);
                 let Ok((lens, from_file)) =
-                    std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| crate::files::lens_for_bytes(&b, Some(&given)))
+                    crate::bounded_read::read_media(&path).map_err(|e| e.to_string()).and_then(|b| crate::files::lens_for_bytes(&b, Some(&given)))
                 else {
+                    unread += 1;
                     continue;
                 };
                 (info.embedded_lens, info.lens_from_file) = (lens, from_file);
@@ -233,6 +239,9 @@ impl Session {
                 ops.extend(mine);
                 changed.push(id);
             }
+        }
+        if unread > 0 {
+            log::warn!("lens profiles: {unread} of the files could not be read; their lens data is unchanged");
         }
         for id in &changed {
             self.media.forget(*id);

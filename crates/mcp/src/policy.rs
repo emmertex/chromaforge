@@ -8,10 +8,12 @@
 //! - `<PREFIX>_MCP_SAFE=1`           enable [`SAFE_DENY`], [`SAFE_DENY_TOOLS`] and the argument checks
 //! - `<PREFIX>_MCP_DENY=a.b,c.*`     extra command ids (exact, or `prefix.*`) and/or tool names to refuse
 //! - `<PREFIX>_MCP_ALLOW_TOOLS=x,y`  when set, only these tool names are listed and callable
-//! - `<PREFIX>_MCP_EXPORT_ROOT=DIR`  every export `path` / `dir` must resolve inside DIR
+//! - `<PREFIX>_MCP_EXPORT_ROOT=DIR`  every export `path` / `dir` and `genfill.plan` `previewPath` must resolve inside DIR
 //!
 //! The policy is enforced in `tools/call` (not only in `tools/list`), so `run_command`,
 //! `command_run`, `command_batch` and the generated `cmd_*` tools cannot bypass it.
+//!
+//! [`ALWAYS_DENY`], and the import that takes an earlier one back, are refused whatever is configured.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +21,14 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::tools::COMMAND_TOOL_PREFIX;
+
+/// Command ids an agent never runs, also with nothing configured: they end an unfinished catalog import for good, by removing
+/// the photos it added (with whatever was done to them since) or by giving up that they can still be taken out. Whose decision
+/// that is, is not in doubt: a person's, in the app or on the command line.
+pub const ALWAYS_DENY: &[&str] = &[lcc_engine::lightroom_import::START_OVER, lcc_engine::lightroom_import::FORGET];
+
+/// Said of [`ALWAYS_DENY`] and of what does the same another way.
+const A_PERSONS: &str = "takes back or gives up an unfinished catalog import, which only a person decides: run it in the app or on the command line";
 
 /// Command ids refused under `<PREFIX>_MCP_SAFE=1`.
 pub const SAFE_DENY: &[&str] = &[
@@ -34,6 +44,10 @@ pub const SAFE_DENY: &[&str] = &[
     "app.jobMemoryOverride",
     // changes when the person is asked about a large print, and is kept
     "app.printConfirmArea",
+    // rewrite original image files
+    "photo.writeMetadataToImageFiles",
+    "photo.syncMetadataWithImageFiles",
+    "library.writePendingMetadata",
 ];
 
 /// Helper tool names refused under `<PREFIX>_MCP_SAFE=1`.
@@ -102,12 +116,13 @@ impl Policy {
         self.safe || !self.deny.is_empty() || !self.deny_tools.is_empty() || self.allow_tools.is_some() || self.export_root.is_some()
     }
 
-    /// True when `id` matches an entry of the deny list (`a.b` exactly, or `a.*` by prefix).
+    /// True when `id` is one of [`ALWAYS_DENY`] or matches an entry of the deny list (`a.b` exactly, or `a.*` by prefix).
     pub fn command_denied(&self, id: &str) -> bool {
-        self.deny.iter().any(|d| match d.strip_suffix(".*") {
-            Some(prefix) => id == prefix || id.starts_with(&format!("{prefix}.")),
-            None => d == id,
-        })
+        ALWAYS_DENY.contains(&id)
+            || self.deny.iter().any(|d| match d.strip_suffix(".*") {
+                Some(prefix) => id == prefix || id.starts_with(&format!("{prefix}.")),
+                None => d == id,
+            })
     }
 
     /// Whether a tool may appear in `tools/list` and be called.
@@ -128,23 +143,21 @@ impl Policy {
         // `tools.rs` maps `cmd_a_b` back to the command `a.b` (ids never contain `_`), so the match is exact.
         if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
             let id = rest.replace('_', ".");
-            if self.command_denied(&id) {
-                return Err(format!("tool `{name}` runs command `{id}`, which is denied by policy"));
-            }
+            self.deny_check(&id).map_err(|why| format!("tool `{name}`: {why}"))?;
         }
         Ok(())
     }
 
     /// Keep only the tools the policy allows.
     pub fn filter_tools(&self, tools: Vec<Value>) -> Vec<Value> {
-        if !self.is_active() {
-            return tools;
-        }
         tools.into_iter().filter(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| self.tool_allowed(n).is_ok())).collect()
     }
 
     /// Refuse `id` when the deny list names it.
     fn deny_check(&self, id: &str) -> Result<(), String> {
+        if ALWAYS_DENY.contains(&id) {
+            return Err(format!("command `{id}` {A_PERSONS}"));
+        }
         if self.command_denied(id) { Err(format!("command `{id}` is denied by policy")) } else { Ok(()) }
     }
 
@@ -152,9 +165,6 @@ impl Policy {
     /// rewrite `args` (safe mode pins `addToPhotos` to `false` on every export route, so a preset
     /// cannot switch it on); the caller must run the tool with the rewritten arguments.
     pub fn check_call(&self, name: &str, args: &mut Value) -> Result<(), String> {
-        if !self.is_active() {
-            return Ok(());
-        }
         self.tool_allowed(name)?;
         match name {
             "command_run" => self.check_slot(args, "id", "params"),
@@ -179,7 +189,7 @@ impl Policy {
     fn check_slot(&self, holder: &mut Value, id_key: &str, params_key: &str) -> Result<(), String> {
         let Some(id) = holder.get(id_key).and_then(Value::as_str).map(str::to_string) else { return Ok(()) };
         self.deny_check(&id)?;
-        if !matches!(id.as_str(), "library.import" | "app.export") {
+        if !matches!(id.as_str(), "library.import" | "app.export" | "genfill.plan" | lcc_engine::lightroom_import::IMPORT) {
             return Ok(());
         }
         let Some(obj) = holder.as_object_mut() else { return Ok(()) };
@@ -190,8 +200,12 @@ impl Policy {
     fn check_route(&self, id: &str, params: &mut Value) -> Result<(), String> {
         self.deny_check(id)?;
         match id {
+            lcc_engine::lightroom_import::IMPORT if lcc_engine::lightroom_import::decides_an_unfinished_import(id, params) => {
+                Err(format!("`onInterrupted: startOver` {A_PERSONS}"))
+            }
             "library.import" if self.safe => self.check_import(params),
             "app.export" if self.safe || self.export_root.is_some() => self.check_export(params),
+            "genfill.plan" if self.safe || self.export_root.is_some() => self.check_preview(params),
             _ => Ok(()),
         }
     }
@@ -205,6 +219,22 @@ impl Policy {
             ));
         }
         Ok(())
+    }
+
+    /// `genfill.plan`'s `previewPath` writes files: inside the export root, and refused in safe mode without one.
+    fn check_preview(&self, params: &mut Value) -> Result<(), String> {
+        let Some(Value::String(v)) = params.get_mut("previewPath") else { return Ok(()) };
+        // as `check_export`: what is checked is what the engine must receive
+        *v = v.trim().to_string();
+        let Some(root) = &self.export_root else {
+            return Err(format!(
+                "`previewPath` writes files and is refused under {} unless {} names a folder for them",
+                lcc_brand::env_var("MCP_SAFE"),
+                lcc_brand::env_var("MCP_EXPORT_ROOT")
+            ));
+        };
+        let parent = Path::new(v).parent().unwrap_or_else(|| Path::new(v));
+        within(root, parent).map_err(|e| format!("`previewPath` {v}: {e}"))
     }
 
     /// Export params: no Apple Photos hand-off in safe mode (pinned to `false`, which also overrides a
@@ -385,6 +415,75 @@ mod tests {
             assert_eq!(from_vars(&[("MCP_ALLOW_TOOLS", value)]).allow_tools, None, "{value:?}");
         }
         assert!(!from_vars(&[]).is_active(), "nothing set: the policy is inert");
+    }
+
+    #[test]
+    fn taking_an_import_back_is_refused_on_every_route_whatever_is_configured() {
+        let import = lcc_engine::lightroom_import::IMPORT;
+        for p in [Policy::permissive(), safe(), from_vars(&[("MCP_ALLOW_TOOLS", "command_run,run_command,command_batch")])] {
+            for (id, params, refused) in [
+                ("library.startOverImport", json!({"import": "x", "confirmDiscard": true}), true),
+                ("library.forgetImport", json!({}), true),
+                (import, json!({"path": "a", "onInterrupted": "startOver"}), true),
+                (import, json!({"path": "a", "onInterrupted": "continue"}), false),
+                (import, json!({"path": "a", "onInterrupted": "ask"}), false),
+                (import, json!({"path": "a", "onInterrupted": 1}), false),
+                (import, json!({"path": "a"}), false),
+                (import, Value::Null, false),
+            ] {
+                let steps = json!({"steps": [{"id": "library.state"}, {"id": id, "params": params}]});
+                for (tool, args) in [
+                    ("command_run", json!({"id": id, "params": params})),
+                    ("run_command", json!({"command": id, "params": params})),
+                    ("command_batch", steps),
+                    (&*format!("cmd_{}", id.replace('.', "_")), params.clone()),
+                ] {
+                    if tool.starts_with("cmd_") && p.allow_tools.is_some() {
+                        continue;
+                    }
+                    let r = call(&p, tool, args);
+                    assert_eq!(r.is_err(), refused, "{tool} {id} {params}: {r:?}");
+                    assert!(r.err().is_none_or(|e| e.contains("only a person decides")), "{tool} {id}");
+                }
+            }
+            assert!(p.command_denied("library.forgetImport") && !p.command_denied(import));
+        }
+        let named = |n: &str| json!({"name": n});
+        let listed =
+            Policy::permissive().filter_tools(vec![named("cmd_library_startOverImport"), named("cmd_library_forgetImport"), named("import")]);
+        assert_eq!(listed, [named("import")], "they are not listed either");
+    }
+
+    #[test]
+    fn a_fill_preview_is_written_only_inside_the_export_root() {
+        let root = temp_root("preview");
+        let outside = std::env::temp_dir().join("lc-policy-preview-outside.png");
+        let inside = root.join("sent.png");
+        let rooted = from_vars(&[("MCP_EXPORT_ROOT", root.to_str().unwrap())]);
+        for (tool, args) in [
+            ("command_run", json!({"id": "genfill.plan", "params": {"previewPath": outside}})),
+            ("run_command", json!({"command": "genfill.plan", "params": {"previewPath": outside}})),
+            ("command_batch", json!({"steps": [{"id": "genfill.plan", "params": {"previewPath": outside}}]})),
+            ("cmd_genfill_plan", json!({"previewPath": outside})),
+        ] {
+            for p in [&rooted, &safe()] {
+                assert!(call(p, tool, args.clone()).is_err(), "{tool} safe={}", p.safe);
+            }
+            assert!(call(&Policy::permissive(), tool, args).is_ok(), "{tool}: nothing configured");
+        }
+        let params = |path: Value| json!({"id": "genfill.plan", "params": {"previewPath": path}});
+        // the trimmed path is what the engine gets
+        let sent = call(&rooted, "command_run", params(json!(format!("  {}  ", inside.display())))).unwrap();
+        assert_eq!(sent["params"]["previewPath"], json!(inside));
+        for bad in [json!("sent.png"), json!(""), json!(root.join("..").join("out.png"))] {
+            assert!(call(&rooted, "command_run", params(bad.clone())).is_err(), "{bad}");
+        }
+        // no preview asked for: the estimate itself is allowed
+        for p in [&rooted, &safe()] {
+            assert!(call(p, "command_run", json!({"id": "genfill.plan", "params": {}})).is_ok());
+            assert!(call(p, "command_run", json!({"id": "genfill.plan"})).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

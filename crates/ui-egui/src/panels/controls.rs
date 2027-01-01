@@ -14,6 +14,7 @@
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_surface as ls;
 use ls::{Binding, PageGroup};
@@ -246,18 +247,18 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let max_h = (ui.ctx().content_rect().height() * 0.62).max(220.0);
     match section.as_str() {
         "pages" => {
-            egui::ScrollArea::vertical().id_salt("surfacePages").max_height(max_h).show(ui, |ui| pages_section(app, ui, t));
+            egui::ScrollArea::vertical().id_salt("surfacePages").max_height(max_h).show_following(ui, |ui| pages_section(app, ui, t));
         }
         "feel" => {
-            egui::ScrollArea::vertical().id_salt("surfaceFeel").max_height(max_h).show(ui, |ui| feel(app, ui, t));
+            egui::ScrollArea::vertical().id_salt("surfaceFeel").max_height(max_h).show_following(ui, |ui| feel(app, ui, t));
         }
         "readout" => {
-            egui::ScrollArea::vertical().id_salt("surfaceReadout").max_height(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("surfaceReadout").max_height(max_h).show_following(ui, |ui| {
                 timing_and_readout(app, ui, t);
             });
         }
         "setup" => {
-            egui::ScrollArea::vertical().id_salt("surfaceSetup").max_height(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("surfaceSetup").max_height(max_h).show_following(ui, |ui| {
                 plugin_section(app, ui, t);
                 profiles(app, ui, t);
                 connection(app, ui, t);
@@ -530,12 +531,8 @@ fn layout_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             let text = if is_tool { page_key.clone() } else { tr("Tool pages").to_string() };
             // each named with when it shows ("Masks · Masks panel"): never two near-identical names (note 24)
             let when = |name: &str| -> String {
-                let keys: Vec<String> = profile
-                    .contexts
-                    .iter()
-                    .filter(|(_, pages)| pages.iter().any(|n| n == name))
-                    .map(|(key, _)| tr(ls::context::label(key)).to_string())
-                    .collect();
+                let keys: Vec<String> =
+                    profile.contexts.iter().filter(|(_, pages)| pages.iter().any(|n| n == name)).map(|(key, _)| context_label(key)).collect();
                 if keys.is_empty() { name.to_string() } else { format!("{name} · {}", keys.join(", ")) }
             };
             // (a drop-down doesn't start a new line by itself when the room left is too narrow for it)
@@ -802,13 +799,13 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
             let w = (ui.available_width() - 310.0).max(300.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h).show(ui, |ui| grid(app, ui));
+                egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h).show_following(ui, |ui| grid(app, ui));
             });
             ui.add_space(10.0);
             ui.vertical(|ui| editor_panel(app, ui, t, BASE, max_h));
         });
     } else {
-        egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h * 0.6).show(ui, |ui| grid(app, ui));
+        egui::ScrollArea::vertical().id_salt("surfaceLoupedeck").max_height(max_h * 0.6).show_following(ui, |ui| grid(app, ui));
         ui.add_space(6.0);
         editor_panel(app, ui, t, BASE, max_h);
     }
@@ -972,7 +969,7 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             let w = (ui.available_width() - 310.0).max(300.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h).show(ui, |ui| grid(app, ui, &mut clicked));
+                egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h).show_following(ui, |ui| grid(app, ui, &mut clicked));
             });
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -981,7 +978,7 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             });
         });
     } else {
-        egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h * 0.6).show(ui, |ui| grid(app, ui, &mut clicked));
+        egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h * 0.6).show_following(ui, |ui| grid(app, ui, &mut clicked));
         ui.add_space(6.0);
         midi_control_editor(app, ui, t);
         editor_panel(app, ui, t, &page_key, max_h);
@@ -1612,7 +1609,7 @@ fn action_picker(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, control: &str,
     }
     let current_key = current.map(ls::catalog::key_of);
     let mut picked = None;
-    egui::ScrollArea::vertical().id_salt("surfaceActions").max_height(height.max(140.0)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("surfaceActions").max_height(height.max(140.0)).auto_shrink([false, true]).show_following(ui, |ui| {
         let mut shown = 0usize;
         for g in &groups {
             let rows: Vec<_> = items.iter().filter(|it| &it.0 == g && matches(&it.1, &it.3, &it.0)).collect();
@@ -1658,6 +1655,15 @@ fn action_picker(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, control: &str,
     picked
 }
 
+/// A context key's name; an Edit section's is made from the section's own title.
+fn context_label(key: &str) -> String {
+    let section = key.strip_prefix("develop.").and_then(crate::module::PanelId::parse).filter(|p| p.is_edit_section());
+    match section {
+        Some(p) => format!("{}: {}", tr("Edit"), tr(crate::panels::edit::section_title(p))),
+        None => tr(ls::context::label(key)).to_string(),
+    }
+}
+
 // ------------------------------------------------------------------------------------- pages
 
 fn pages_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -1688,16 +1694,7 @@ fn pages_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let new = app.surface.editor.new_name.trim().to_string();
                 let old = p.name.clone();
                 if !new.is_empty() && profile.page(&new).is_none() {
-                    edit_profile(app, |pr| {
-                        if let Some(q) = pr.pages.iter_mut().find(|q| q.name == old) {
-                            q.name = new.clone();
-                        }
-                        for list in pr.contexts.values_mut() {
-                            for n in list.iter_mut().filter(|n| **n == old) {
-                                *n = new.clone();
-                            }
-                        }
-                    });
+                    edit_profile(app, |pr| pr.rename_page(&old, &new));
                     app.surface.editor.new_name.clear();
                 }
             }
@@ -1734,13 +1731,11 @@ fn contexts(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let Some(profile) = app.surface.settings().active_profile().cloned() else { return };
     ui.label(
-        RichText::new(crate::i18n::tr_format!("Now: {context}", context = tr(ls::context::label(app.surface.runtime.context())).to_string()))
-            .size(11.0)
-            .color(t.text_dim),
+        RichText::new(crate::i18n::tr_format!("Now: {context}", context = context_label(app.surface.runtime.context()))).size(11.0).color(t.text_dim),
     );
-    for (key, label) in ls::context::KNOWN {
+    for (key, _) in ls::context::KNOWN {
         let current = profile.contexts.get(*key).and_then(|l| l.first()).cloned();
-        row(ui, t, label, |ui| {
+        row(ui, t, &context_label(key), |ui| {
             let r = egui::ComboBox::from_id_salt(format!("surfaceContext-{key}"))
                 .selected_text(current.clone().unwrap_or_else(|| tr("None").to_string()))
                 .show_ui(ui, |ui| {
@@ -1898,10 +1893,7 @@ fn profiles(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             if !name.is_empty() && !names.contains(&name) {
                 let s = app.surface.runtime.settings_mut();
                 let cur = s.profile.clone();
-                if let Some(p) = s.profiles.iter_mut().find(|p| p.name == cur) {
-                    p.name = name.clone();
-                }
-                s.profile = name;
+                s.rename_profile(&cur, &name);
                 app.surface.editor.new_name.clear();
                 app.surface.changed();
             }

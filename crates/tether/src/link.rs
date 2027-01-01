@@ -176,13 +176,12 @@ fn write_durable(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<(), PtpError> 
     {
         let mut f = std::fs::File::create(tmp).map_err(|e| io(tmp, e))?;
         f.write_all(bytes).map_err(|e| io(tmp, e))?;
-        f.sync_all().map_err(|e| io(tmp, e))?;
+        lcc_sysmem::sync_file(&f, false).map_err(|e| io(tmp, e))?;
     }
     std::fs::rename(tmp, path).map_err(|e| io(path, e))?;
-    #[cfg(unix)]
     if let Some(dir) = path.parent() {
         // the rename itself is only durable once the directory is synced
-        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| io(dir, e))?;
+        lcc_sysmem::sync_folder(dir).map_err(|e| io(dir, e))?;
     }
     Ok(())
 }
@@ -316,6 +315,25 @@ mod safe_delete_tests {
             // a size too big for the 32-bit field is reported as u32::MAX: rely on read-back
             assert!(copy_verified(&path, u32::MAX, &bytes));
         }
+    }
+}
+
+#[cfg(test)]
+mod smb_tests {
+    use super::*;
+
+    /// A session folder on an SMB share mounted by macOS (issues #1407, #1671) refuses the full flush: the shot and its
+    /// folder are flushed with a plain `fsync`, and the download goes through.
+    #[test]
+    fn a_download_is_saved_where_the_full_flush_is_refused() {
+        let d = lcc_testkit::TempDir::new("lcc-tether-smb");
+        let path = d.join("IMG_1.CR3");
+        let _smb = lcc_sysmem::full_sync_unsupported();
+        let before = lcc_sysmem::plain_fsyncs_on_this_thread();
+        write_durable(&d.join(".IMG_1.CR3.part"), &path, b"shot").unwrap();
+        let expected = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(lcc_sysmem::plain_fsyncs_on_this_thread() - before, expected, "the file and its folder");
+        assert_eq!(std::fs::read(&path).unwrap(), b"shot");
     }
 }
 

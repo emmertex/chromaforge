@@ -1,5 +1,6 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};
 use lcc_catalog::{ColorLabel, Flag, RatingOp};
 use serde_json::{Value, json};
@@ -124,7 +125,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
         }
         let needle = query.to_lowercase();
         let items = items(app);
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(320.0).show_following(ui, |ui| {
             for (n, (label, patch, sel)) in items.iter().enumerate() {
                 let pick_clears = patch.get("facetPick").is_some_and(|p| {
                     p.get("mode").is_some_and(|m| m == "replace") && p.get("values").and_then(Value::as_array).is_some_and(Vec::is_empty)
@@ -437,16 +438,16 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     });
     if f.immich.is_some() || !app.session.catalog.remote_links().is_empty() {
         let current = match f.immich.as_deref() {
-            Some("linked") => "In Immich",
+            Some("linked") => lcc_brand::msgid("In Immich"),
             Some("probable") => "Immich: probable",
-            Some(_) => "Not in Immich",
+            Some(_) => lcc_brand::msgid("Not in Immich"),
             None => "Immich: any",
         };
         picker(app, ui, "immich", current, f.immich.is_some(), |_| {
             [
                 ("Immich: any", Value::Null),
-                ("In Immich", json!("linked")),
-                ("Not in Immich", json!("notLinked")),
+                (lcc_brand::msgid("In Immich"), json!("linked")),
+                (lcc_brand::msgid("Not in Immich"), json!("notLinked")),
                 ("Immich: probable", json!("probable")),
             ]
             .into_iter()
@@ -1178,7 +1179,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     let mut retitle: Option<(usize, &'static str)> = None;
     let mut edit: Option<Value> = None;
     let mut host = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    egui::ScrollArea::horizontal().id_salt("filterColumnsScroll").auto_shrink([false, false]).show(&mut host, |ui| {
+    egui::ScrollArea::horizontal().id_salt("filterColumnsScroll").auto_shrink([false, false]).show_following(&mut host, |ui| {
         let height = if scrolls { area.height() - 12.0 } else { area.height() };
         let (strip, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
         for (i, field) in fields.iter().enumerate() {
@@ -1259,7 +1260,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                     op_pick = Some((format!("{field}Op"), json!("any")));
                 }
             }
-            egui::ScrollArea::vertical().id_salt(("filterColumnRows", i)).auto_shrink([false, false]).show(&mut c, |ui| {
+            egui::ScrollArea::vertical().id_salt(("filterColumnRows", i)).auto_shrink([false, false]).show_following(&mut c, |ui| {
                 let values = data["values"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 let (shown, unknown_slot) = if field == "year"
                     && let Some(tree) = data["tree"].as_array()

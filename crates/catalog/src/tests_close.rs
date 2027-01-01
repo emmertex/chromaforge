@@ -593,6 +593,48 @@ fn a_catalog_read_for_an_import_stops_at_a_gap_in_its_log() {
     assert_eq!(report.log_records_failed, 2, "the one that doesn't follow and the one after it: {report:?}");
 }
 
+/// A record a newer build wrote is an edit this version can't apply: the import is refused, as opening is, wherever the
+/// record stands, and the library is left as it was.
+#[test]
+fn an_import_is_refused_while_a_program_has_the_other_library_open() {
+    let s = Scratch::new("import-held");
+    {
+        let (mut j, mut c, _) = open(s.path());
+        crate::tests_v4::fill(&mut j, &mut c, 2);
+        j.snapshot(&c).unwrap();
+    }
+    // no lock file: read, and none made
+    assert_eq!(crate::transfer::load_readonly(s.path()).unwrap().photos().count(), 2);
+    assert!(!s.path().join(crate::lock::LOCK).exists(), "reading makes no lock file");
+    let held = crate::lock::LibraryLock::acquire(s.path(), "test").unwrap();
+    if !held.held() {
+        lcc_testkit::skip!(System, "this file system takes no lock");
+        return;
+    }
+    let e = crate::transfer::load_readonly(s.path()).expect_err("open elsewhere");
+    assert!(e.to_string().contains("already open"), "{e}");
+    drop(held);
+    assert_eq!(crate::transfer::load_readonly(s.path()).unwrap().photos().count(), 2);
+}
+
+#[test]
+fn a_catalog_with_a_newer_versions_records_is_refused_for_an_import() {
+    let s = base_library("close-import-newer", 8);
+    let (j, c, _) = open(s.path());
+    let id = c.photos().next().unwrap().id;
+    let seq = j.seq();
+    drop(j);
+    let newer = |seq: u64| {
+        let body = "{\"SetSomethingNew\":{\"id\":1}}";
+        format!("{{\"seq\":{seq},\"crc\":{},\"op\":{body}}}", crc32fast::hash(body.as_bytes()))
+    };
+    let log = [crate::journal::encode_record(seq + 1, &Op::SetRating { id, rating: 2 }), newer(seq + 2), newer(seq + 3)].map(|l| l + "\n").concat();
+    std::fs::write(s.path().join(LOG), &log).unwrap();
+    let e = transfer::load_readonly_with_report(s.path()).unwrap_err();
+    assert!(matches!(e, CatalogError::Newer(_)), "{e}");
+    assert_eq!(std::fs::read_to_string(s.path().join(LOG)).unwrap(), log, "left as it was");
+}
+
 // ---- the review's remaining cases
 
 /// The store file is not what the session loaded (replaced by an older copy, a restore or a sync tool): the close doesn't

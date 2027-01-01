@@ -130,6 +130,10 @@ impl Paint {
     }
 }
 
+fn at_least_zero(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
 /// One segment of a [`Path`] (points, origin top-left, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seg {
@@ -225,7 +229,7 @@ struct GlyphOp {
 enum Op {
     Image { id: ImageId, rect: Rect },
     Fill { path: Path, paint: Paint, even_odd: bool, alpha: u8 },
-    Stroke { path: Path, stroke: Stroke },
+    Stroke { path: Path, stroke: Stroke, alpha: u8 },
     Glyph(Box<GlyphOp>),
     Save,
     Restore,
@@ -288,7 +292,12 @@ impl Page {
     }
 
     pub fn stroke(&mut self, path: Path, stroke: Stroke) {
-        self.ops.push(Op::Stroke { path, stroke });
+        self.ops.push(Op::Stroke { path, stroke, alpha: 255 });
+    }
+
+    /// Strokes `path` at `opacity` (0 clear to 1 opaque; NaN counts as opaque).
+    pub fn stroke_alpha(&mut self, path: Path, stroke: Stroke, opacity: f32) {
+        self.ops.push(Op::Stroke { path, stroke, alpha: alpha_u8(opacity) });
     }
 
     /// Saves the graphics state (pair with [`Page::restore`]).
@@ -306,8 +315,13 @@ impl Page {
     }
 
     /// Crop (trim) marks at the corners of `trim`: lines of `length` points starting `offset`
-    /// points outside the trim edge, in registration colour.
+    /// points outside the trim edge, in registration colour. Nothing is drawn for a measure that
+    /// is not a number, a negative offset or width (width 0 is the thinnest line) or no length: it
+    /// would be a mark in the wrong place.
     pub fn crop_marks(&mut self, trim: Rect, offset: f64, length: f64, width: f64) {
+        if !(trim.is_finite() && at_least_zero(offset) && at_least_zero(length) && length > 0.0 && at_least_zero(width)) {
+            return;
+        }
         let (x0, y0, x1, y1) = (trim.x, trim.y, trim.x + trim.w, trim.y + trim.h);
         let s = Stroke::solid(Paint::REGISTRATION, width);
         for (x, dx) in [(x0, -1.0), (x1, 1.0)] {
@@ -318,8 +332,12 @@ impl Page {
         }
     }
 
-    /// A registration target (circle with cross hairs) of diameter `d` centred at `(cx, cy)`.
+    /// A registration target (circle with cross hairs) of diameter `d` centred at `(cx, cy)`;
+    /// nothing for a centre that is not a number or no diameter.
     pub fn registration_mark(&mut self, cx: f64, cy: f64, d: f64, width: f64) {
+        if !(cx.is_finite() && cy.is_finite() && at_least_zero(d) && d > 0.0 && at_least_zero(width)) {
+            return;
+        }
         let s = Stroke::solid(Paint::REGISTRATION, width);
         let r = d / 2.0;
         self.stroke(Path::ellipse(Rect::new(cx - r * 0.6, cy - r * 0.6, r * 1.2, r * 1.2)), s.clone());
@@ -434,20 +452,20 @@ fn alpha_u8(opacity: f32) -> u8 {
     if opacity.is_finite() { (opacity.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 255 }
 }
 
-/// The opacities (below opaque) a page's fills and glyphs use, for its `/ExtGState` resources.
+/// The opacities (below opaque) a page's fills, strokes and glyphs use, for its `/ExtGState` resources.
 fn page_alphas(p: &Page) -> Vec<u8> {
     let mut v: Vec<u8> = p
         .ops
         .iter()
         .filter_map(|op| match op {
-            Op::Fill { alpha, .. } => Some(*alpha),
+            Op::Fill { alpha, .. } | Op::Stroke { alpha, .. } => Some(*alpha),
             Op::Glyph(g) => Some(g.alpha),
             _ => None,
         })
         .filter(|&a| a < 255)
         .collect();
     if !v.is_empty() {
-        // Images and strokes go back to opaque.
+        // Images and other drawing go back to opaque.
         v.push(255);
     }
     v.sort_unstable();
@@ -594,10 +612,11 @@ impl Writer {
     }
 
     fn write(mut self, doc: &Document) -> Result<Vec<u8>, PdfError> {
-        if let Some(oi) = &doc.output_intent
-            && !matches!(oi.components, 1 | 3 | 4)
-        {
-            return Err(PdfError::Image(format!("an output intent profile with {} components (1, 3 or 4 supported)", oi.components)));
+        if let Some(oi) = &doc.output_intent {
+            if !matches!(oi.components, 1 | 3 | 4) {
+                return Err(PdfError::Image(format!("an output intent profile with {} components (1, 3 or 4 supported)", oi.components)));
+            }
+            image::check_icc(&oi.profile, usize::from(oi.components))?;
         }
         let mut pdf = Pdf::new();
         pdf.set_version(1, 7);
@@ -644,8 +663,8 @@ impl Writer {
             }
         }
 
-        // ICC profiles (by pointer) and images.
-        let mut icc: HashMap<usize, Ref> = HashMap::new();
+        // ICC profiles (by pointer and component count) and images.
+        let mut icc: HashMap<(usize, u8), Ref> = HashMap::new();
         let mut image_refs = Vec::with_capacity(doc.images.len());
         for img in &doc.images {
             let r = self.write_image(&mut pdf, img, &mut icc)?;
@@ -853,9 +872,9 @@ impl Writer {
         pdf.cmap(cmap_id, cmap.as_slice());
     }
 
-    fn color_space(&mut self, pdf: &mut Pdf, cs: &ColorSpace, icc: &mut HashMap<usize, Ref>) -> Option<Ref> {
+    fn color_space(&mut self, pdf: &mut Pdf, cs: &ColorSpace, icc: &mut HashMap<(usize, u8), Ref>) -> Option<Ref> {
         let ColorSpace::Icc { profile, components } = cs else { return None };
-        let key = Arc::as_ptr(profile) as usize;
+        let key = (Arc::as_ptr(profile) as usize, *components);
         if let Some(r) = icc.get(&key) {
             return Some(*r);
         }
@@ -874,7 +893,7 @@ impl Writer {
         Some(id)
     }
 
-    fn write_image(&mut self, pdf: &mut Pdf, img: &Image, icc: &mut HashMap<usize, Ref>) -> Result<Ref, PdfError> {
+    fn write_image(&mut self, pdf: &mut Pdf, img: &Image, icc: &mut HashMap<(usize, u8), Ref>) -> Result<Ref, PdfError> {
         let c = img.validate()?;
         let icc_ref = self.color_space(pdf, &img.color, icc);
         let id = self.alloc();
@@ -1043,11 +1062,14 @@ fn page_content(p: &Page, fonts: &HashMap<FaceKey, (Ref, font::Embedded)>, uses:
                     c.fill_nonzero();
                 }
             }
-            Op::Stroke { path, stroke } => {
-                set_alpha(&mut c, &mut alpha, 255);
+            Op::Stroke { path, stroke, alpha: a } => {
+                set_alpha(&mut c, &mut alpha, *a);
                 stroke.paint.set_stroke(&mut c);
                 c.set_line_width(finite(stroke.width.max(0.0)));
-                if let Some((dash, phase)) = &stroke.dash {
+                // dashes and gaps that are all nothing are not a dash pattern a reader may be given
+                if let Some((dash, phase)) = &stroke.dash
+                    && dash.iter().any(|&d| finite(d) > 0.0)
+                {
                     c.set_dash_pattern(dash.iter().map(|d| finite(d.max(0.0))), finite(*phase));
                 } else {
                     c.set_dash_pattern([], 0.0);
@@ -1065,11 +1087,17 @@ fn page_content(p: &Page, fonts: &HashMap<FaceKey, (Ref, font::Embedded)>, uses:
                 let font = fonts.get(&g.face).and_then(|(_, e)| Some((e.remap.get(&g.gid)?, p.faces.iter().position(|f| f.0 == g.face)?)));
                 match font {
                     Some((&cid, index)) => {
+                        // the rendering mode, stroke colour and width outlive the text object: faux bold is
+                        // drawn inside its own graphics state, or every glyph after it is bold too
+                        if g.bold.is_some() {
+                            c.save_state();
+                        }
                         c.begin_text();
                         c.set_font(Name(format!("F{index}").as_bytes()), g.size);
                         if let Some(w) = g.bold {
                             g.paint.set_stroke(&mut c);
                             c.set_line_width(finite(w));
+                            c.set_dash_pattern([], 0.0);
                             c.set_text_rendering_mode(TextRenderingMode::FillStroke);
                         }
                         // Tf scales normalized glyph units to the font size: the space the glyph
@@ -1077,6 +1105,9 @@ fn page_content(p: &Page, fonts: &HashMap<FaceKey, (Ref, font::Embedded)>, uses:
                         c.set_text_matrix(m.map(finite));
                         c.show(Str(&cid.to_be_bytes()));
                         c.end_text();
+                        if g.bold.is_some() {
+                            c.restore_state();
+                        }
                     }
                     None => {
                         // Outline fallback (variable instances, fonts we may not embed).
@@ -1090,6 +1121,7 @@ fn page_content(p: &Page, fonts: &HashMap<FaceKey, (Ref, font::Embedded)>, uses:
                             if let Some(w) = g.bold {
                                 g.paint.set_stroke(&mut c);
                                 c.set_line_width(finite(w));
+                                c.set_dash_pattern([], 0.0);
                                 c.fill_nonzero_and_stroke();
                             } else {
                                 c.fill_nonzero();
@@ -1116,7 +1148,9 @@ fn xml_escape(s: &str) -> String {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
+            // characters XML 1.0 has no way to write
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c => o.push(c),
         }
     }

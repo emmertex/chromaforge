@@ -19,11 +19,11 @@ impl Group {
     pub fn label(self) -> &'static str {
         match self {
             Group::Cover => "Cover",
-            Group::One => "1 Photo",
-            Group::Two => "2 Photos",
-            Group::Three => "3 Photos",
-            Group::Four => "4 Photos",
-            Group::More => "5+ Photos",
+            Group::One => lcc_brand::msgid("1 Photo"),
+            Group::Two => lcc_brand::msgid("2 Photos"),
+            Group::Three => lcc_brand::msgid("3 Photos"),
+            Group::Four => lcc_brand::msgid("4 Photos"),
+            Group::More => lcc_brand::msgid("5+ Photos"),
             Group::TextOnly => "Text",
             Group::Blank => "Blank",
         }

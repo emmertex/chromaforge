@@ -4,10 +4,12 @@ mod android;
 mod apk;
 mod assets;
 mod bench;
+mod big_tests;
 mod brand;
 mod ci_lock;
 mod ci_quick;
 mod ci_report;
+mod corpus;
 mod dist;
 mod docs;
 mod fuzz;
@@ -19,8 +21,13 @@ mod notes;
 mod onnxruntime;
 mod package_size;
 mod parity;
+mod process_versions;
 mod quarantine;
+mod ram_disk;
 mod rename;
+mod rules;
+mod run_alone;
+mod sdk;
 mod skip_gate;
 mod stats;
 mod threads;
@@ -53,7 +60,7 @@ commands:
                   software-in-the-loop: drive the real app headless through user workflows and a seeded
                   monkey, checking invariants (docs/testing-sil.md)
   fidelity [--regen] [--baseline] [--refs DIR]
-                  render-fidelity suite: tools × processes × scenes/corpus against local references
+                  render-fidelity suite: tools × processes × scenes against local references
                   (default fidelity-refs/); --regen writes them from the current renderer; --baseline
                   rewrites the committed process-retune gate (tests/fidelity/process-baseline.json)
                   (docs/testing-sil.md)
@@ -67,13 +74,12 @@ commands:
   bench-keywords [--listed N] [--photos N]
                   Keywording panel latency with a big nested keyword list: suggestions per selection
                   change, offers per keystroke, the first ask after an edit (default 2000 listed, 20000 photos)
-  notes --check | --upstream | --release <version> [--dry-run]
-                  release notes, one file per change: --check (in ci) checks docs/whats-new/ and
-                  docs/changelog/unreleased/ entries and that docs/whats-new.md is frozen; --upstream is
-                  historical (provenance only); --release gathers the changelog entries into
-                  docs/changelog/<version>.md and deletes them
+  notes --check | --release <version> [--date <YYYY-MM-DD>] [--dry-run]
+                  release notes, one file per change: --check (in ci) checks the entries in
+                  docs/changelog/unreleased/; --release gathers them into docs/changelog/<version>.md, dated today
+                  or --date, and deletes them
   i18n --check | --sort
-                  the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
+                  the message catalogs (crates/ui-egui/locales/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
                   once; --sort rewrites them in order (docs/localization.md)
   onnxruntime fetch --dest DIR [--platform P]
@@ -115,6 +121,12 @@ commands:
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
+  process-versions [--check]
+                  the process versions in crates/develop/src/settings.rs are V1 to Vn in order, `Process::ALL` and
+                  `LATEST` agree, and each has its row, in order, in docs/process-versions.md (in ci)
+  rules           the contributor rules that the committed files alone decide: forbid(unsafe_code), licence
+                  fields, actions pinned by commit, Markdown links, fonts, media and large files, the Rust
+                  version, corpus pins; exceptions and their reasons in ci/rules.toml (docs/ci.md)
   quarantine check|filter|test [--platform linux|macos|windows]
                   known-flaky tests (ci/quarantine.toml): validate, print the nextest filter, run the CI tests
   skips check|write [--report FILE] [--allow FILE]
@@ -131,7 +143,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, process-versions, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), sdk-test (cargo test in each workspace under sdk/), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -140,7 +152,7 @@ commands:
                   --hardware also runs the GPU tests on every backend with a hardware adapter; --summary-md prints
                   the Markdown summary.
                   --quick: only what the changes since the merge base with origin/staging (or REF) can
-                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp when they apply
+                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp / sdk-test when they apply
                   (stamp's fmt always, its clippy only when sdk/stamp or a root config file it reads changed).
                   One ci runs at a time per machine; others wait (<PREFIX>_CI_SLOTS=N for N at once,
                   <PREFIX>_CI_LOCK=off to skip the lock)
@@ -152,8 +164,15 @@ commands:
                   clippy -D warnings on the packages changed since the merge base with origin/staging (or REF)
                   and their dependents (all when a workspace-wide file changed; none for a docs-only
                   change); the macOS / Windows PR jobs (docs/ci.md)
-  corpus [--download]
-                  show where test corpora live; --download fetches PngSuite, CC0 raw samples (raw.pixls.us) and public-domain / CC-BY video clips into corpus/ and checks their sha256
+  corpus [--download | --check]
+                  show where the test corpus lives; --download fetches the CC0 raw samples (raw.pixls.us), the
+                  public-domain / CC-BY video clips and the public-domain portraits into corpus/ (or
+                  <PREFIX>_CORPUS) and checks their sha256; --check compares the folders with the pinned
+                  list: missing, extra, another hash, unreadable (docs/ci.md)
+  corpus test [--scope full|fast]
+                  run the tests that read the corpus, and no others, on the files that are there; fast: only
+                  the files ci/corpus-tests.toml lists
+  corpus lint     no test reads the corpus in a way `corpus test` can't see; ci/corpus-tests.toml is valid
   upstream-review [--ref REF] | --done [REF]
                   (retired 2026-11-30: upstream is reference-only; kept for provenance) list the upstream
                   commits since the last review, grouped by area
@@ -185,6 +204,8 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("process-versions") => process_versions::run(&root(), &rest),
+        Some("rules") => rules::run(&root(), &rest),
         Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
@@ -215,7 +236,7 @@ fn main() -> ExitCode {
         Some("affected-tests") => cmd_affected_tests(&rest),
         Some("affected-clippy") => cmd_affected_clippy(&rest),
         Some("skips") => skip_gate::run(&root(), &rest),
-        Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("corpus") => corpus::run(&root(), &rest),
         Some("upstream-merge") => upstream::merge(&root(), &rest),
         Some("upstream-pr") => upstream::pr(&root(), &rest),
         Some("upstream-review") => upstream::review(&root(), &rest),
@@ -268,41 +289,54 @@ pub fn cargo() -> Command {
     // tests run. Scope these overridable defaults to CI, including parity/WASM
     // subprocesses, without changing ordinary developer builds or GPU coverage.
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine")) {
-        static JOBS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
-        let (build, threads) = JOBS.get_or_init(|| {
-            let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            let jobs = ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get()));
-            // More test threads barely shorten CI (a few heavy tests dominate) but make the
-            // wall-clock frame-budget tests flaky on a loaded machine.
-            (jobs.to_string(), jobs.min(4).to_string())
-        });
+        let jobs = ci_memory_and_jobs().1.to_string();
+        // Tests get as many threads as the build gets jobs. A test that turns flaky under that load is fixed,
+        // or goes on ci/run-alone.toml: do not lower the number for it (docs/ci.md → Run alone).
+        // nextest is capped at 4: at one thread per core, full CI runs timed out tests and the Linux
+        // runners dropped offline.
+        let nextest = jobs.parse::<usize>().map_or(4, |n| n.min(4)).to_string();
         for (key, value) in [
             ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-            ("CARGO_BUILD_JOBS", build.as_str()),
-            ("RUST_TEST_THREADS", threads.as_str()),
-            ("NEXTEST_TEST_THREADS", threads.as_str()),
+            ("CARGO_BUILD_JOBS", jobs.as_str()),
+            ("RUST_TEST_THREADS", jobs.as_str()),
+            ("NEXTEST_TEST_THREADS", nextest.as_str()),
         ] {
             if std::env::var_os(key).is_none() {
                 c.env(key, value);
             }
         }
     }
-    // Test runs keep generated demo scenes on disk (crates/engine/src/scene_disk.rs), so
-    // integration tests and the CLI processes they start reuse them too, not only unit tests.
+    keep_demo_scenes(&mut c);
+    c
+}
+
+/// Test runs keep generated demo scenes on disk (crates/engine/src/scene_disk.rs), so
+/// integration tests and the CLI processes they start reuse them too, not only unit tests.
+fn keep_demo_scenes(c: &mut Command) {
     if matches!(std::env::args().nth(1).as_deref(), Some("ci" | "quarantine" | "sil")) {
         let key = env_name("DEMO_SCENE_CACHE");
         if std::env::var_os(&key).is_none() {
             c.env(key, dist::target_dir(&root()).join("tmp").join("demo-scenes"));
         }
     }
-    c
+}
+
+/// The memory free when CI starts, in MB (half of what is installed where free memory can't be read), and the build
+/// jobs and test threads it gets ([`ci_jobs`]). Measured once: the threads and what a big test claims of them
+/// ([`big_tests`]) come from the same figure.
+pub(crate) fn ci_memory_and_jobs() -> (Option<u64>, usize) {
+    static MEASURED: std::sync::OnceLock<(Option<u64>, usize)> = std::sync::OnceLock::new();
+    *MEASURED.get_or_init(|| {
+        let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
+        (ram_mb, ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get())))
+    })
 }
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
 /// about 1.5 GB, so this leaves about half the available RAM to spare. Counting available rather
 /// than installed RAM keeps a busy machine (browsers, VMs, editors) from being overcommitted.
-/// Test threads are this, capped at 4.
+/// Test threads are this too.
 fn ci_jobs(available_mb: Option<u64>, cpus: usize) -> usize {
     available_mb.map_or(4, |mb| usize::try_from(mb / 1536).unwrap_or(usize::MAX)).clamp(1, cpus.max(1))
 }
@@ -470,28 +504,94 @@ fn test_selected(
                 let package = Path::new(manifest).parent().unwrap_or(root).to_owned();
                 ids_binary = Some(parity::IdsBinary { exe: PathBuf::from(exe), package });
             }
-            binaries.push((name.clone(), manifest.to_owned(), exe.to_owned()));
+            let kind = msg["target"]["kind"].as_array();
+            let named = kind.is_some_and(|k| k.iter().any(|k| ["test", "bin", "example", "bench"].iter().any(|t| k == *t)));
+            let target = msg["target"]["name"].as_str().filter(|_| named).map(str::to_owned);
+            binaries.push((name.clone(), manifest.to_owned(), exe.to_owned(), target));
         }
     }
     if binaries.is_empty() {
         println!("no test binaries in {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
         return Ok(None);
     }
+    let listed = run_alone::load(root)?;
+    let today = quarantine::today();
+    for e in listed.iter().filter(|e| e.review < today) {
+        eprintln!("note: {}: {} was to be reviewed by {} ({}); it still runs alone", run_alone::FILE, e.name, e.review, e.reason);
+    }
+    // as many threads as cores, fewer on a machine short of memory; the tests that can't take that are listed
+    let threads = ci_jobs(available_ram_mb(), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // detached when this returns; only made when a program that gains from it is among these
+    let ram_disk = ram_disk::for_tests(binaries.iter().any(|(name, ..)| ram_disk::wanted(name)), available_ram_mb());
     let mut failed = Vec::new();
-    for (name, manifest, exe) in &binaries {
+    let mut flaky = Vec::new();
+    for (name, manifest, exe, target) in &binaries {
         let dir = Path::new(manifest).parent().unwrap_or(root);
-        let mut c = Command::new(exe);
-        c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
-        if std::env::var_os("RUST_TEST_THREADS").is_none() {
-            // as the cargo runs of ci (`cargo()`): more threads make the frame-budget tests flaky
-            c.env("RUST_TEST_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(4).to_string());
-        }
+        let command = || {
+            let mut c = Command::new(exe);
+            c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::skip_log_env(), skip_log);
+            keep_demo_scenes(&mut c);
+            if let Some(disk) = ram_disk.as_ref().filter(|_| ram_disk::wanted(name)) {
+                c.env("TMPDIR", disk.tmp());
+            }
+            c
+        };
         let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if run(c, &format!("{name}: {file}")).is_err() {
-            failed.push(format!("{name} ({file})"));
+        let id = run_alone::Id { package: name, binary: target.as_deref() };
+        let what = format!("{name}: {file}");
+        let mut program = run_alone::Exe {
+            command: &command,
+            log: skip_log.with_file_name(format!("libtest-{}-{file}.log", std::process::id())),
+            what: &what,
+            threads,
+        };
+        let why = match run_alone::run(&mut program, &id.listed(&listed)) {
+            Ok(outcome) => {
+                for test in &outcome.unknown {
+                    eprintln!("note: {} lists {}, which is not in this build (renamed, removed or not built here)", run_alone::FILE, id.label(test));
+                }
+                flaky.extend(outcome.flaky.into_iter().map(|test| (id, test)));
+                outcome.failure
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why {
+            failed.push(format!("{name} ({file}): {why}"));
         }
     }
+    report_flaky(root, skip_log, &today, &flaky);
     if failed.is_empty() { Ok(ids_binary) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+}
+
+/// Every test program of the workspace, through the run-alone lane (doctests are apart).
+pub(crate) fn test_workspace(root: &Path, skip_log: &Path) -> Result<(), String> {
+    let packages = ci_quick::workspace_deps(&metadata()?).into_iter().map(|(name, _)| name).collect();
+    test_selected(root, &packages, skip_log, false).map(drop)
+}
+
+/// Say which tests passed only when run alone, count a strike against each, and keep their names for the report.
+fn report_flaky(root: &Path, skip_log: &Path, today: &str, flaky: &[(run_alone::Id<'_>, String)]) {
+    if flaky.is_empty() {
+        return;
+    }
+    eprintln!("\n=== {} test(s) FAILED with the others and passed alone ===", flaky.len());
+    eprintln!("  A busy machine does that; so does a real race. Look before you push.");
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / 86_400;
+    let review = run_alone::review_date(i64::try_from(days).unwrap_or(0));
+    let strikes = run_alone::strike_file(root);
+    for (id, test) in flaky {
+        let label = id.label(test);
+        match strikes.as_ref().map_err(Clone::clone).and_then(|file| run_alone::strike(file, &label, today)) {
+            Ok(n) if n >= run_alone::STRIKES_TO_LIST => {
+                eprintln!("  {label}: strike {n}. Add this to {}:\n\n{}", run_alone::FILE, id.entry_text(test, &review));
+            }
+            Ok(n) => eprintln!("  {label}: strike {n}"),
+            Err(e) => eprintln!("  {label}: strike not counted: {e}"),
+        }
+        if let Err(e) = ci_report::note_flaky(skip_log, &label) {
+            eprintln!("  {label}: not added to the report: {e}");
+        }
+    }
 }
 
 /// The test that prints the messages each language lacks (shown in English); it always passes.
@@ -805,6 +905,12 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         if plan.workspace_wide {
             eprintln!("  a workspace-wide file changed: testing every package");
         }
+        if ci_quick::entry_missing(&files) {
+            eprintln!(
+                "warning: a manual page changed and docs/changelog/unreleased/ has no new entry; a change people see \
+                 needs one (docs/changelog/unreleased/README.md)"
+            );
+        }
         Some(plan)
     } else {
         None
@@ -843,6 +949,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         Some(p) => match step {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
+            "sdk-test" => p.sdk,
             "parity" => p.parity,
             "toasts" | "threads" => p.toasts,
             _ => true,
@@ -865,6 +972,8 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
         ("threads", Box::new(|| threads::check(&root))),
+        ("process-versions", Box::new(|| process_versions::check(&root))),
+        ("corpus", Box::new(|| corpus::lint(&root))),
         (
             "clippy",
             Box::new(|| {
@@ -915,6 +1024,8 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
                 run(c, "cargo clippy --all-targets --locked -- -D warnings (in sdk/stamp)")
             }),
         ),
+        // the workspaces under `sdk/` are excluded from the root one, so `test` never reaches them
+        ("sdk-test", Box::new(|| sdk::test(&root))),
         (
             "test",
             Box::new(|| {
@@ -923,16 +1034,16 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
                     return Ok(());
                 }
                 // on CI (`CI=true`): cargo-nextest with retries and the quarantine (ci/quarantine.toml);
-                // locally: strict `cargo test` unless `XTASK_NEXTEST=1` asks for the CI run
+                // locally: every test program, strict, unless `XTASK_NEXTEST=1` asks for the CI run
                 if std::env::var("CI").is_ok_and(|v| v == "true") || std::env::var_os("XTASK_NEXTEST").is_some() {
                     return quarantine::ci_test(&root, quarantine::host_platform());
                 }
-                test(tests(&with_test_targets(&["--workspace"])), "test")?;
+                test_workspace(&root, &ci_report::skip_log(&root, "test"))?;
                 test(doctests(), "test")
             }),
         ),
     ];
-    steps.retain(|(name, _)| wants(name) && !(fast && *name == "test"));
+    steps.retain(|(name, _)| wants(name) && !(fast && matches!(*name, "test" | "sdk-test")));
     if hardware {
         steps.push((
             "gpu-backends",
@@ -1021,6 +1132,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
     }
 
     let skips = ci_report::read_skips(&report_dir, &root);
+    let flaky = ci_report::read_flaky(&report_dir);
     let ram_mb = available_ram_mb();
     let report = serde_json::json!({
         "schema": ci_report::SCHEMA,
@@ -1037,6 +1149,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         "steps": results,
         "hardware": hardware_runs.take(),
         "skips": ci_report::skips_json(&skips),
+        "passed_only_alone": flaky,
     });
     print!("{}", ci_report::summary_text(&report));
     let md = ci_report::summary_md(&report);
@@ -3875,14 +3988,21 @@ const PEOPLE_SAMPLES: &[PeopleSample] = &[
     },
 ];
 
-fn cmd_corpus(download: bool) -> Result<(), String> {
-    let corpus = root().join("corpus");
+/// Every pinned file of the corpus: its folder, name and sha256.
+pub(crate) fn pinned_corpus() -> Vec<(&'static str, &'static str, &'static str)> {
+    let raw = RAW_SAMPLES.iter().map(|(name, _, sha256)| ("raw", *name, *sha256));
+    let video = VIDEO_SAMPLES.iter().map(|(name, _, sha256, _)| ("video", *name, *sha256));
+    let people = PEOPLE_SAMPLES.iter().map(|p| ("people", p.name, p.sha256));
+    raw.chain(video).chain(people).collect()
+}
+
+/// Says what the corpus holds and where its files come from.
+pub(crate) fn describe_corpus(corpus: &Path) {
     println!(
-        "Test corpora live under {} (git-ignored, never committed).
-Tests that use a corpus skip cleanly when it is absent.
+        "The test corpus lives under {} (git-ignored, never committed).
+Tests that use it skip cleanly when it is absent (docs/ci.md, Corpus tests).
 
   corpus/raw/        raw.pixls.us samples (CC0) — lcc-raw decodes every file.
-  corpus/images/     CC0 / public-domain JPEG/PNG/TIFF/HEIC samples (optional)
   corpus/video/      public-domain / CC-BY test clips (see VIDEO_SAMPLES in xtask for provenance)
   corpus/people/     public-domain / CC0 portraits from Wikimedia Commons (PEOPLE_SAMPLES) for People masks
 ",
@@ -3891,9 +4011,10 @@ Tests that use a corpus skip cleanly when it is absent.
     for p in PEOPLE_SAMPLES {
         println!("  people/{}: {}, {} ({}; {}) — {}", p.name, p.title, p.author, p.licence, p.page, p.covers);
     }
-    if !download {
-        return Ok(());
-    }
+}
+
+/// Downloads the pinned files that are missing and checks every hash.
+pub(crate) fn download_corpus(corpus: &Path) -> Result<(), String> {
     let mut bad = Vec::new();
     let raw: Vec<_> = RAW_SAMPLES.iter().map(|(n, u, h)| (*n, *u, *h)).collect();
     fetch_pinned(&corpus.join("raw"), &raw, &mut bad)?;
