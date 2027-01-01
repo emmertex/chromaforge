@@ -454,7 +454,7 @@ impl FolderChanges {
         let mut trashed: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !wanted.is_empty() {
             for p in library.photos().filter(|p| p.deleted) {
-                // (what the photo's file was before the app wrote metadata into it counts too, as in an import)
+                // (the file's other form, before or after a metadata write, counts too, as in an import)
                 trashed.extend(p.content_hashes().map(|h| base_hash(&h).to_string()).filter(|h| wanted.contains(h.as_str())));
             }
         }
@@ -487,7 +487,7 @@ fn match_moved(
             files.push((m.path.as_str(), labels.photo(PhotoId(m.id)).map(|p| &**p)));
         }
     }
-    // by the content each file had when it went, then by what it was before the app wrote metadata into it
+    // by the content each file had when it went, then by its other form: before or after the app wrote metadata into it
     let mut by_hash: HashMap<String, std::collections::VecDeque<&str>> = HashMap::new();
     let mut by_earlier: HashMap<String, std::collections::VecDeque<&str>> = HashMap::new();
     for (path, p) in &files {
@@ -495,7 +495,7 @@ fn match_moved(
         if let Some(h) = p.content_hash.as_deref() {
             by_hash.entry(base_hash(h).to_string()).or_default().push_back(path);
         }
-        if let Some(h) = p.earlier_content_hash() {
+        if let Some(h) = p.other_content_hash() {
             by_earlier.entry(base_hash(&h).to_string()).or_default().push_back(path);
         }
     }

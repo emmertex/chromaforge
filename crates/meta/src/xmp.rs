@@ -137,10 +137,7 @@ impl XmpData {
             || beyond(regions.field("mwg-rs:AppliedToDimensions"), DIMENSIONS)
             || regions.field("mwg-rs:RegionList").is_some_and(|list| {
                 list.items().iter().any(|item| {
-                    beyond(Some(item), ITEM)
-                        || beyond(item.field("mwg-rs:Area"), AREA)
-                        || several(item)
-                        || region_turn(item) == RegionTurn::Other
+                    beyond(Some(item), ITEM) || beyond(item.field("mwg-rs:Area"), AREA) || several(item) || region_turn(item) == RegionTurn::Other
                 })
             })
     }

@@ -2040,7 +2040,9 @@ fn the_original_of_a_written_file_brings_a_deleted_photo_back() {
         let bytes = std::fs::read(&original).unwrap();
         let p = s.catalog.photos().next().unwrap();
         assert_eq!((p.file_size, p.content_hash.clone()), (bytes.len() as u64, Some(lcc_preview::hash_bytes(&bytes).to_string())));
-        assert!(!p.deleted && p.embedded.is_none(), "{p:?}");
+        // (the record of a restored photo has nothing of the title the file had, which is gone)
+        let file_title = p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied());
+        assert_eq!((p.deleted, file_title), (false, (how == "restore").then_some(Some(0))), "{how}");
         if how == "restore" {
             assert_eq!((r["restored"][0].as_u64(), p.id, p.meta.title.as_str()), (Some(id.0), id, "After"), "{r}");
         } else {
@@ -3680,6 +3682,12 @@ fn title_after_a_sync(s: &mut Session, id: PhotoId) -> String {
     title(s, id)
 }
 
+/// The record of photo `id` still has the catalog's half it had `before`, and nothing of the title the file had then.
+fn assert_knows_nothing_of_the_files_title(s: &Session, id: PhotoId, before: &lcc_catalog::Photo) {
+    let (now, before) = (s.catalog.photo(id).unwrap().embedded.clone().unwrap(), before.embedded.clone().unwrap());
+    assert_eq!((now.catalog, now.file.get(TITLE).copied()), (before.catalog, Some(0)));
+}
+
 /// A photo pointed at another file keeps nothing of how it stood to the one it had: the other one's values are not the newer
 /// side, whether it is the file from before the write or some other one. Undo brings the record back.
 #[test]
@@ -3695,7 +3703,7 @@ fn a_photo_located_at_another_file_does_not_take_that_files_values_for_newer_one
         std::fs::remove_file(src.join("photo.jpg")).unwrap();
         let before = s.catalog.photo(id).unwrap().clone();
         s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
-        assert_eq!(s.catalog.photo(id).unwrap().embedded, None, "other_file {other_file}");
+        assert_knows_nothing_of_the_files_title(&s, id, &before);
         assert_ne!(state(&check(&mut s)), "fileNewer", "other_file {other_file}");
         if !other_file {
             // the photo has the content it had before the write again
@@ -3750,7 +3758,8 @@ fn a_missing_photo_is_found_by_its_file_from_before_the_write() {
         assert_eq!(path_of(&s, id), there.join(expected), "{name}, both {both}: {r}");
         if !both {
             let p = s.catalog.photo(id).unwrap();
-            assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None), "{name}");
+            assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)), "{name}");
+            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)), "{name}");
             assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was", "{name}");
         }
     }
@@ -3767,7 +3776,135 @@ fn synchronize_relinks_a_photo_to_its_file_from_before_the_write() {
     assert_eq!(path_of(&s, id), src.join("restored.jpg"));
     let p = s.catalog.photo(id).unwrap();
     assert!(!p.deleted);
-    assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None));
+    assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)));
+    assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)));
+}
+
+/// Changes the rating a file's XMP states from `from` to `to`, leaving its length as it was.
+fn rate_in_place(bytes: &[u8], from: u8, to: u8) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mut changed = 0;
+    for name in [format!("xmp:Rating=\"{from}\""), format!("xmp:Rating>{from}<")] {
+        let digit = name.len() - 2;
+        let found: Vec<usize> = out.windows(name.len()).enumerate().filter(|(_, w)| *w == name.as_bytes()).map(|(at, _)| at).collect();
+        for at in found {
+            out[at + digit] = b'0' + to;
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "the file states its rating");
+    out
+}
+
+/// Points photo `id`, whose file is in `src`, at `there/photo.jpg`, as the command `how` does it.
+fn point_at(s: &mut Session, how: &str, id: PhotoId, src: &Path, there: &Path) {
+    match how {
+        "locate" => s.execute("photo.relink", &json!({"id": id.0, "path": there.join("photo.jpg").to_string_lossy()})),
+        "relocate" => s.execute("folder.relocate", &json!({"path": src.to_string_lossy(), "to": there.to_string_lossy()})),
+        _ => panic!("{how}"),
+    }
+    .unwrap();
+    assert_eq!(path_of(s, id), there.join("photo.jpg"), "{how}");
+}
+
+/// A change that waits to be written goes on waiting when the photo is pointed at another file: one that says what the old
+/// one did takes it, and one that says something else is not taken for the newer side.
+#[test]
+fn a_waiting_change_still_waits_after_the_photo_is_pointed_at_another_file() {
+    for how in ["locate", "relocate"] {
+        for differs in [false, true] {
+            let tag = format!("repoint-waits-{how}-{differs}");
+            let (src, file, mut s, id) = imported(&tag, Some(&packet(2, "Before")), None);
+            assert_eq!(state(&check(&mut s)), "inSync");
+            edit(&mut s, id, |m| m.title = "After, and longer".into());
+            assert_eq!(status(&mut s, id), ("catalogNewer".to_string(), true));
+            let there = temp_dir(&format!("emb-{tag}-there"));
+            let other = there.join("photo.jpg");
+            if differs {
+                jpeg(&other, Some(&packet(2, "Something older")), None);
+            } else {
+                std::fs::write(&other, with_segment(&std::fs::read(&file).unwrap(), 0xfe, b"a copy")).unwrap();
+            }
+            std::fs::remove_file(&file).unwrap();
+            point_at(&mut s, how, id, &src, &there);
+            let (stands, pending) = status(&mut s, id);
+            assert!(pending, "{tag}: {stands}");
+            assert_ne!(stands, "fileNewer", "{tag}");
+            assert_eq!(title_after_a_sync(&mut s, id), "After, and longer", "{tag}");
+            if !differs {
+                assert_eq!(stated(&other).title.as_deref(), Some("After, and longer"), "{tag}");
+                assert_eq!(status(&mut s, id), ("inSync".to_string(), false), "{tag}");
+            } else {
+                assert_eq!(stated(&other).title.as_deref(), Some("Something older"), "{tag}");
+            }
+        }
+    }
+}
+
+/// The same for a photo that is found, or synchronized, as it was before the app wrote into it.
+#[test]
+fn a_waiting_change_still_waits_after_a_file_from_before_a_write_is_found() {
+    for how in ["find", "synchronize"] {
+        let tag = format!("repoint-earlier-{how}");
+        let (src, mut s, id, original) = written_once(&tag);
+        edit(&mut s, id, |m| m.caption = "Waiting".into());
+        std::fs::remove_file(src.join("photo.jpg")).unwrap();
+        std::fs::write(src.join("restored.jpg"), &original).unwrap();
+        if how == "find" {
+            s.execute("library.findMissing", &json!({"folder": src.to_string_lossy()})).unwrap();
+        } else {
+            s.execute("folder.synchronize", &json!({"path": src.to_string_lossy()})).unwrap();
+        }
+        assert_eq!(path_of(&s, id), src.join("restored.jpg"), "{how}");
+        let (stands, pending) = status(&mut s, id);
+        assert!(pending, "{how}: {stands}");
+        assert_ne!(stands, "fileNewer", "{how}");
+        assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{how}");
+        assert_eq!(stated(&src.join("restored.jpg")).caption.as_deref(), Some("Waiting"), "{how}");
+        assert_eq!(title(&s, id), "New, and longer than it was", "{how}");
+    }
+}
+
+/// A folder located at one that holds older files of the same length: their values are not the newer side.
+#[test]
+fn a_relocated_folder_takes_no_values_of_other_files_of_the_same_length_for_newer() {
+    let (src, file, mut s, id) = imported("repoint-same-length", Some(&packet(3, "Same")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    let there = temp_dir("emb-repoint-same-length-there");
+    let written = std::fs::read(&file).unwrap();
+    let older = rate_in_place(&written, 4, 3);
+    assert_eq!(older.len(), written.len());
+    std::fs::write(there.join("photo.jpg"), &older).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    point_at(&mut s, "relocate", id, &src, &there);
+    let (stands, _) = status(&mut s, id);
+    assert_ne!(stands, "fileNewer");
+    assert_ne!(state(&check(&mut s)), "fileNewer");
+    title_after_a_sync(&mut s, id);
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
+/// A photo pointed back at its file from before a write is still the photo of the written copy: importing that finds it.
+#[test]
+fn a_photo_pointed_at_its_file_from_before_a_write_still_knows_the_written_one() {
+    let (src, mut s, id, original) = written_once("repoint-both-forms");
+    let file = src.join("photo.jpg");
+    let written = std::fs::read(&file).unwrap();
+    let there = temp_dir("emb-repoint-both-forms-there");
+    std::fs::write(there.join("photo.jpg"), &original).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    point_at(&mut s, "locate", id, &src, &there);
+    let copy = there.join("card.jpg");
+    std::fs::write(&copy, &written).unwrap();
+    let r = s.execute("library.importPreview", &json!({"paths": [copy.to_string_lossy()]})).unwrap();
+    assert_eq!((r["candidates"][0]["duplicate"].as_str(), r["candidates"][0]["existing"].as_u64()), (Some("content"), Some(id.0)), "{r}");
+    // and it is found again, as the file it was written as
+    std::fs::remove_file(there.join("photo.jpg")).unwrap();
+    s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap();
+    assert_eq!(path_of(&s, id), copy);
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(bytes_hash(&written)));
 }
 
 /// Two records of one file: a write touches the file once, says why not for the other, and both records describe the new
@@ -3834,7 +3971,8 @@ fn a_relocated_folder_with_other_files_keeps_no_record_of_the_old_ones() {
         if same_file {
             assert_eq!(p.embedded, before);
         } else {
-            assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None));
+            assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)));
+            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)));
             assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was");
         }
     }

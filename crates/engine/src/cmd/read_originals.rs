@@ -403,12 +403,12 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
     let (mut ops, mut hashed) = (Vec::new(), Vec::new());
     let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut out = ReadOriginals::default();
-    // (what a file was before the app wrote metadata into it is the photo's too; one that has a content now goes first,
+    // (a file's other form, before or after a metadata write, is the photo's too; one that has a content now goes first,
     // as the later entry)
     let originals = || s.catalog.photos().filter(|p| p.copy_of.is_none());
     let key = |h: String, id: PhotoId| (crate::sync::base_hash(&h).to_string(), id);
     let mut hashes: std::collections::HashMap<String, PhotoId> = originals()
-        .filter_map(|p| p.earlier_content_hash().map(|h| key(h, p.id)))
+        .filter_map(|p| p.other_content_hash().map(|h| key(h, p.id)))
         .chain(originals().filter_map(|p| p.content_hash.clone().map(|h| key(h, p.id))))
         .collect();
     for (item, info) in results {

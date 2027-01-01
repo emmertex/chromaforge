@@ -1453,11 +1453,28 @@ impl Photo {
             _ => None,
         }
     }
+    /// The content hash, `:dup<id>` mark included, of the photo's file in its other form, once the app has written
+    /// metadata into it: that of the file before the write, or, where the photo was pointed back at such a file (a backup),
+    /// that of the file as the app wrote it.
+    pub fn other_content_hash(&self) -> Option<String> {
+        let hash = self.content_hash.as_deref()?;
+        let (base, mark) = hash.split_at(hash.find(':').unwrap_or(hash.len()));
+        let written = self.rewritten.as_deref()?;
+        let other = if written.to == base {
+            &written.from
+        } else if written.from == base {
+            &written.to
+        } else {
+            return None;
+        };
+        (!other.is_empty() && other != base).then(|| format!("{other}{mark}"))
+    }
     /// The content hashes a file of this photo can have (each with its `:dup<id>` mark): that of its file now, then that
-    /// of the file before the app wrote metadata into it. Whatever looks a photo up by a file's content asks for these,
-    /// so that a copy of the original made before that write (the card's, a backup's) is still the photo.
+    /// of its other form ([`Photo::other_content_hash`]). Whatever looks a photo up by a file's content asks for these,
+    /// so that a copy made before the app wrote metadata into the file (the card's, a backup's), or after, is still the
+    /// photo.
     pub fn content_hashes(&self) -> impl Iterator<Item = String> {
-        self.content_hash.clone().into_iter().chain(self.earlier_content_hash())
+        self.content_hash.clone().into_iter().chain(self.other_content_hash())
     }
     /// [`Photo::captured`], unless it is still the file-date guess import made
     /// ([`Photo::captured_fallback`]): a capture time the file, a sidecar or the user stated.

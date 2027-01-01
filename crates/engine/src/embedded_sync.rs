@@ -480,6 +480,31 @@ pub(crate) fn read_head(path: &str) -> std::result::Result<(Vec<u8>, bool), (Emb
     }
 }
 
+/// The label set's name for the colour whose own name `file` is labelled with, if it is one: a colour's own name and the
+/// set's name for it say the same ([`EmbeddedStamp::observed_named`]).
+fn colour_named(labels: &LabelNames, file: &EmbeddedSnapshot) -> Option<String> {
+    labels.label(&file.label).map(|colour| labels.name(colour))
+}
+
+/// The op that brings photo `p`'s record of how its metadata stood to its file's along when the photo is pointed at the
+/// file at `path`, which may be another one: an older copy, a backup ([`EmbeddedStamp::repointed`]). Only the header is
+/// read, and only where the record has a half of the file's to check. `None` when the record stays as it is.
+pub(crate) fn repoint_op(cat: &Catalog, p: &Photo, path: &str) -> Option<Op> {
+    let old = p.embedded.as_ref()?;
+    let labels = cat.label_names();
+    let file = old
+        .file
+        .iter()
+        .any(|print| *print != 0)
+        .then(|| read_head(path).ok())
+        .flatten()
+        .and_then(|(head, _)| file_side(&head, p, &labels).ok())
+        .map(|file| file.snapshot);
+    let named = file.as_ref().and_then(|file| colour_named(&labels, file));
+    let stamp = old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref());
+    (stamp != *old).then_some(Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) })
+}
+
 /// Whether `name` is the label text the photo's file held at its baseline, or where only the catalog's half of one is
 /// there (`stamp_some`), the text the catalog had then: the file still saying so is what makes that baseline real.
 fn is_baseline_label(p: &Photo, name: &str) -> bool {
@@ -1251,10 +1276,10 @@ fn describe_rewritten(cat: &Catalog, id: PhotoId, twins: &[PhotoId], file: &NewF
             .filter(move |p| crate::cmd::convert::shares_reload_source(p, record))
     });
     for p in members {
-        let base = p.content_hash.as_deref().map(crate::sync::base_hash);
-        if base.is_none_or(|base| base == file.was) {
+        // (the file replaced is the one the record describes, in either of its forms)
+        if p.content_hash.is_none() || p.content_hashes().any(|h| crate::sync::base_hash(&h) == file.was) {
             // (already one the app wrote: the original is the one before that)
-            let earlier = p.rewritten.as_deref().filter(|r| r.to == file.was && !r.from.is_empty());
+            let earlier = p.rewritten.as_deref().filter(|r| (r.to == file.was || r.from == file.was) && !r.from.is_empty());
             let from = earlier.map_or(&file.was, |r| &r.from).clone();
             let rewritten = lcc_catalog::Rewritten { from, to: file.hash.clone() };
             ops.push(Op::SetRewritten { id: p.id, rewritten: Some(Box::new(rewritten)) });
@@ -1551,8 +1576,7 @@ impl Work {
         };
         let catalog = self.catalog.clone();
         let prints = catalog.prints();
-        // (a colour's own name and the label set's name for it say the same)
-        let named = self.labels.label(&file.snapshot.label).map(|colour| self.labels.name(colour));
+        let named = colour_named(&self.labels, &file.snapshot);
         let stamp = EmbeddedStamp::observed_named(p.embedded.as_ref(), &catalog, &file.snapshot, named.as_deref());
         let state = stamp.state(&prints, how.mask);
         let differing = prints

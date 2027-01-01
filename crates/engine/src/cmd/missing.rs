@@ -56,28 +56,23 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
 }
 
-/// What goes along when photo `id` is pointed at the file at `path`, of content `hash` (`None`: not read). The record of
-/// how the photo's metadata stood to its file's (issue #2258) is of that one file. Pointed at another, it would call what
-/// that one says the newer side, and a read or a sync would copy it over the catalog's: it goes. A file that is the
-/// photo's as it was before the app wrote into it gets the content it had back as well.
+/// What goes along when photo `id` is pointed at the file at `path`, of content `hash` (`None`: not read). A file that is
+/// the photo's in its other form ([`Photo::other_content_hash`]) gets the content it has there. Unless the file has the
+/// content the photo has, the record of how its metadata stood to its file's (issue #2258) is brought along
+/// ([`crate::embedded_sync::repoint_op`]): what another file says is not taken for newer than the catalog's, and what waits
+/// to be written goes on waiting.
 pub(crate) fn repoint_ops(cat: &Catalog, id: PhotoId, path: &str, hash: Option<&str>) -> Vec<Op> {
     let Some(p) = cat.photo(id) else { return Vec::new() };
+    let mut ops = Vec::new();
     if let Some(hash) = hash.map(crate::sync::base_hash) {
         // (the same file in another place)
         if p.content_hash.as_deref().map(crate::sync::base_hash) == Some(hash) {
-            return Vec::new();
+            return ops;
         }
-        let earlier = crate::import::earlier_file_ops(cat, id, path, hash);
-        if !earlier.is_empty() {
-            return earlier;
-        }
+        ops.extend(crate::import::other_content_op(cat, id, path, hash));
     }
-    p.embedded.as_ref().map(|_| Op::SetEmbeddedStamp { id, stamp: None }).into_iter().collect()
-}
-
-/// Whether [`repoint_ops`] has anything to ask of the file a photo is pointed at.
-pub(crate) fn repoint_reads(p: &Photo) -> bool {
-    p.embedded.is_some() || p.earlier_content_hash().is_some()
+    ops.extend(crate::embedded_sync::repoint_op(cat, p, path));
+    ops
 }
 
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -94,8 +89,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let abs = abs.to_string_lossy().to_string();
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
     let mut ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
-    let reads = s.catalog.photo(id).is_some_and(|p| repoint_reads(p));
-    let hash = reads.then(|| file_hash(&abs)).flatten();
+    // (the whole file is read only to tell whether it is the photo's in its other form)
+    let two_forms = s.catalog.photo(id).is_some_and(|p| p.other_content_hash().is_some());
+    let hash = two_forms.then(|| file_hash(&abs)).flatten();
     // (after what the probe read: what the file was before is what the record keeps)
     ops.extend(repoint_ops(&s.catalog, id, &abs, hash.as_deref()));
     let op = match <[Op; 1]>::try_from(ops) {
@@ -181,7 +177,7 @@ pub struct FindCandidate {
     pub path: String,
     pub size: u64,
     pub hash: Option<String>,
-    /// The content hash of the file before the app wrote metadata into it ([`Photo::earlier_content_hash`]).
+    /// The content hash of the photo's file in its other form ([`Photo::other_content_hash`]).
     pub earlier: Option<String>,
 }
 
@@ -197,7 +193,7 @@ pub fn find_candidates(cat: &Catalog) -> Vec<FindCandidate> {
                 path: f.to_string(),
                 size: p.file_size,
                 hash: stored_hash(p).map(str::to_string),
-                earlier: p.earlier_content_hash().map(|h| crate::sync::base_hash(&h).to_string()),
+                earlier: p.other_content_hash().map(|h| crate::sync::base_hash(&h).to_string()),
             })
         })
         .collect()
@@ -338,8 +334,8 @@ fn name_key(path: &str) -> String {
 ///    content hash;
 /// 2. renamed: a file with the same content hash (and the same size, when one is on record; with
 ///    no size on record every file is read, but the hash alone confirms identity);
-/// 3. the file as it was before the app wrote metadata into it ([`FindCandidate::earlier`]): one of the same name, else
-///    one whose size is within what such a write changes;
+/// 3. the photo's file in its other form, as before or after the app wrote metadata into it
+///    ([`FindCandidate::earlier`]): one of the same name, else one whose size is within what such a write changes;
 /// 4. without a hash to confirm (or the file was edited in place): the one file with the same
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
@@ -426,7 +422,7 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
                     .map(|f| (f.clone(), MatchBy::Content));
             }
         }
-        // 3. the file from before the app wrote metadata into it, which is not of the size on record
+        // 3. the file in its other form, which is not of the size on record
         if hit.is_none()
             && let Some(h) = c.earlier.as_deref()
         {

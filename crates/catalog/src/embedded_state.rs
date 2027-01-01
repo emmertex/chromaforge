@@ -378,6 +378,40 @@ impl EmbeddedStamp {
         EmbeddedStamp { catalog: base_catalog, file: base_file, seen, problem: None, refused: old.map_or(0, |o| o.refused) }
     }
 
+    /// What this record becomes when the photo is pointed at another file, which says `file` (`None`: it was not read, or
+    /// could not be). The catalog's half stays, so that what waits to be written goes on waiting. A category's half of the
+    /// file stays only where the new file says what the old one did, at the baseline or at the last read: anywhere else
+    /// its value would pass for a change made since, and be newer than the catalog's. Then the new file is read as a check
+    /// reads it ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was the old one, and so was what
+    /// a write was refused for: either goes with the first half that does, and where there was none.
+    pub fn repointed(&self, catalog: &EmbeddedSnapshot, file: Option<&EmbeddedSnapshot>, label_name: Option<&str>) -> EmbeddedStamp {
+        let now = file.map(EmbeddedSnapshot::prints);
+        let mut kept = self.clone();
+        let (mut had, mut dropped) = (false, false);
+        for (c, was) in kept.file.iter_mut().enumerate() {
+            if *was == 0 {
+                continue;
+            }
+            had = true;
+            let says = now.as_ref().map_or(0, |now| at(now, c));
+            if says == 0 || (says != *was && says != at(&self.seen, c)) {
+                (*was, dropped) = (0, true);
+            }
+        }
+        if kept.file.iter().all(|print| *print == 0) {
+            kept.file.clear();
+            kept.seen.clear();
+        }
+        let problem = kept.problem.filter(|p| !matches!(p, EmbeddedProblem::Missing | EmbeddedProblem::Unreadable));
+        let mut stamp = match file {
+            Some(file) => EmbeddedStamp::observed_named(Some(&kept), catalog, file, label_name),
+            None => kept,
+        };
+        let keeps = had && !dropped;
+        (stamp.problem, stamp.refused) = if keeps { (problem, self.refused) } else { (None, 0) };
+        stamp
+    }
+
     /// `old` (or an empty stamp) with `problem` set; baselines untouched.
     pub fn failed(old: Option<&EmbeddedStamp>, problem: EmbeddedProblem) -> EmbeddedStamp {
         EmbeddedStamp { problem: Some(problem), ..old.cloned().unwrap_or_default() }

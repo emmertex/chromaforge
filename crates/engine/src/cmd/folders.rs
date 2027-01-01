@@ -133,12 +133,14 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         found = found.saturating_add(1);
-        // a file at the new place that is not the length on record is another file than the photo's was: only such a
-        // one is read, for the record of how its metadata stood (`repoint_ops`). One of the same length is taken for
-        // the same file, as reading every file of a folder would take too long.
-        if s.catalog.photo(*id).is_some_and(|p| super::missing::repoint_reads(p) && p.file_size != meta.len()) {
-            repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, super::missing::file_hash(path).as_deref()));
-        }
+        // The record of how a photo's metadata stood to its file's is checked against the header of the file at the new
+        // place, whatever its length: another file of that length can say something else. Reading every file whole would
+        // take too long, so that is done only where the file can be the photo's in its other form, which differs from it
+        // in length by what metadata takes.
+        let Some(p) = s.catalog.photo(*id) else { continue };
+        let other = p.file_size != meta.len() && p.file_size.abs_diff(meta.len()) <= lcc_meta::MAX_LENGTH_CHANGE && p.other_content_hash().is_some();
+        let hash = other.then(|| super::missing::file_hash(path)).flatten();
+        repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, hash.as_deref()));
     }
     ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
     ops.extend(repointed);

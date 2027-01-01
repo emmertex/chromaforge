@@ -176,6 +176,71 @@ fn observed_sets_a_baseline_only_on_equality_and_verifies_a_provisional_one() {
     assert_eq!((again.problem, again.refused), (None, 9));
 }
 
+/// A record brought along to another file keeps the catalog's half, and of the file's only what the new file says too.
+#[test]
+fn a_repointed_record_keeps_of_the_file_only_what_the_new_one_says_too() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let (catalog, prints) = side(&cat, id);
+    let with = |rating: u8, title: &str| EmbeddedSnapshot { rating, title: title.into(), ..catalog.clone() }.canonical();
+    let (agreed, edited) = (with(2, "Before"), with(2, "After"));
+    let old = EmbeddedStamp { problem: Some(EmbeddedProblem::ReadOnly), refused: 9, ..EmbeddedStamp::observed(None, &agreed, &agreed) };
+    // the same values: everything stays, the refusal included, and what waits goes on waiting
+    let same = old.repointed(&edited, Some(&agreed), None);
+    assert_eq!((&same.catalog, &same.file, same.problem, same.refused), (&old.catalog, &old.file, Some(EmbeddedProblem::ReadOnly), 9));
+    assert_eq!(same.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
+    // one value differs: that category has nothing of the file, and the problem and the refusal were of the old file
+    let other = old.repointed(&edited, Some(&with(4, "Before")), None);
+    assert_eq!((other.file[RATING], other.catalog[RATING]), (0, old.catalog[RATING]));
+    assert_eq!((other.file[TITLE], other.problem, other.refused), (old.file[TITLE], None, 0));
+    assert_eq!(other.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::Unknown);
+    // a file that says what the catalog does now is agreed with
+    let written = old.repointed(&edited, Some(&edited), None);
+    assert_eq!(written.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::Same);
+    // what the old file said at its last read stays newer in a file that says it too
+    let moved = EmbeddedStamp::observed(Some(&old), &agreed, &with(5, "Before"));
+    let copy = moved.repointed(&agreed, Some(&with(5, "Before")), None);
+    assert_eq!(copy.category(RATING, agreed.prints()[RATING]), EmbeddedCategoryState::FileNewer);
+    // a file that could not be read leaves the catalog's half alone
+    let unread = old.repointed(&edited, None, None);
+    assert_eq!((&unread.catalog, unread.file.len(), unread.seen.len(), unread.problem, unread.refused), (&old.catalog, 0, 0, None, 0));
+    assert!(unread.pending(&edited.prints(), EMBEDDED_ALL));
+    // a record of the catalog's half alone, refused for another file, waits again
+    let provisional = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&EmbeddedStamp::provisional(&prints)), EmbeddedProblem::Held) };
+    assert_eq!(provisional.repointed(&catalog, None, None), EmbeddedStamp::provisional(&prints));
+    // a file that is gone says so of the old place only
+    let gone = EmbeddedStamp::failed(Some(&old), EmbeddedProblem::Missing);
+    assert_eq!(gone.repointed(&agreed, Some(&agreed), None).problem, None);
+    // records too short or empty are no reason to fail
+    for odd in [EmbeddedStamp::default(), EmbeddedStamp { file: vec![1], seen: vec![0; 40], ..Default::default() }] {
+        let after = odd.repointed(&catalog, Some(&agreed), None);
+        assert!(after.file.len() <= EMBEDDED_CATEGORIES.len(), "{after:?}");
+    }
+}
+
+/// A photo's file has one other form once the app has written into it: the content before, or the content written.
+#[test]
+fn a_written_file_has_another_form_either_way() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let mut p = (**cat.photo(id).unwrap()).clone();
+    p.rewritten = Some(Box::new(Rewritten { from: "first".into(), to: "written".into() }));
+    for (hash, other) in [
+        (None, None),
+        (Some("written"), Some("first")),
+        (Some("first"), Some("written")),
+        (Some("first:dup7"), Some("written:dup7")),
+        (Some("another"), None),
+    ] {
+        p.content_hash = hash.map(str::to_string);
+        assert_eq!(p.other_content_hash().as_deref(), other, "{hash:?}");
+        assert_eq!(p.content_hashes().collect::<Vec<_>>(), hash.into_iter().chain(other).collect::<Vec<_>>(), "{hash:?}");
+    }
+    p.content_hash = Some("written".into());
+    p.rewritten = Some(Box::new(Rewritten { from: String::new(), to: "written".into() }));
+    assert_eq!(p.other_content_hash(), None);
+}
+
 #[test]
 fn pending_is_derived_and_leaves_when_undone_or_refused() {
     let mut cat = Catalog::new();
