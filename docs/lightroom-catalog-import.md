@@ -64,6 +64,7 @@ Written by the import in one step (so, in a library folder, for Capture One cata
 - **Archives (`Interop/lightroom-import-N.lca`):** best-effort write before mutating records (warnings on size/write failure, never blocks import; unchanged source reuses archive; legacy `.json` untouched). Header: 12-byte `LC-LRARCH\0\x01Z` + zlib JSON (reader decompression cap `32 MiB`).
 - **Decode budget (LrC 13+ compressed history/snapshots):** per table `max(32 MiB, min(32 * catalog_bytes, 0.25 * total_RAM, 0.5 * free_RAM))`. Excess allocates breadth-first from every photo's newest steps; omitted steps warn once (`_overDecodeBudget`). Corrupt entries warn per photo; opaque SQL BLOBs skipped.
 - **Archive retention:** per-archive limit `max(32 MiB, 0.25 * free_drive_bytes)` (JSON up to 64×); oversized archives retry dropping history/snapshot settings + warn, else skip. Retains max 8 archives and `128 MiB` total (newest kept even if larger); oldest retired. Cleanup failures warn without failing report; folder synced after save.
+- **Capture One:** the archive holds each variant's settings (`capture_one`) and the names of those not imported; their values are not read.
 - **Index (`Interop/lightroom-index.json`):** read/written up to `1 GiB` (~45 B/photo). Source catalogs/originals never modified.
 
 ## SQLite reader, memory budgets & streaming (#1361)

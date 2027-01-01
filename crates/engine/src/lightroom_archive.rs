@@ -5,7 +5,9 @@
 //! an unbounded archive buffer.  The catalog reader decodes Lightroom's compressed
 //! XMP and history-step and snapshot settings and omits other blob columns, so
 //! decoded XMP, settings, history, snapshots, identities, paths, collections &
-//! membership remain available for recovery.
+//! membership remain available for recovery. A Capture One catalog's archive also
+//! holds each variant's settings and the names of those that aren't imported
+//! (their values are not read).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -634,6 +636,10 @@ impl Serialize for PhotoRef<'_> {
         out.serialize_field("keywords", &p.keywords)?;
         out.serialize_field("history", &RowSeq(&p.history, skip))?;
         out.serialize_field("snapshots", &RowSeq(&p.snapshots, skip))?;
+        // (a Capture One variant's settings; a Lightroom photo's record has no such key)
+        if let Some(settings) = &p.capture_one {
+            out.serialize_field("capture_one", settings)?;
+        }
         out.end()
     }
 }
@@ -727,6 +733,13 @@ mod tests {
         fs::read_dir(path).unwrap().filter_map(Result::ok).filter(|entry| parse_managed_name(&entry.file_name()).is_some()).count()
     }
 
+    fn managed_indexes(path: &Path) -> Vec<u64> {
+        let names = fs::read_dir(path).unwrap().filter_map(Result::ok);
+        let mut indexes: Vec<u64> = names.filter_map(|entry| parse_managed_name(&entry.file_name())).collect();
+        indexes.sort_unstable();
+        indexes
+    }
+
     /// Cleanup after publishing tries every removal and reports each failure; it never fails the
     /// archive, which is already published.
     #[test]
@@ -770,7 +783,8 @@ mod tests {
         let reused = store(&path, &input).unwrap().path;
         assert_eq!(reused, first);
         assert!(reused.is_file());
-        assert!(managed_count(&path) <= MAX_MANAGED_ARCHIVES);
+        // 7 x 19 MiB is over the total by one filler: the oldest filler goes, the reused archive stays
+        assert_eq!(managed_indexes(&path), [0, 2, 3, 4, 5, 6, 7]);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -785,9 +799,59 @@ mod tests {
             let input = data(format!("catalog-{index}.lrcat"));
             store(&path, &input).unwrap();
         }
-        assert!(managed_count(&path) <= MAX_MANAGED_ARCHIVES);
+        assert_eq!(managed_indexes(&path), [3, 4, 5, 6, 7, 8, 9, 10], "the newest {MAX_MANAGED_ARCHIVES}, no fewer");
         assert_eq!(fs::read(&human).unwrap(), b"keep");
         assert_eq!(fs::read(&legacy).unwrap(), b"legacy");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Two imports whose archives are the same size are two archives: an archive is reused only when its bytes are the
+    /// same, never on its size, or the second import's settings would not be kept at all.
+    #[test]
+    fn archives_of_equal_size_and_different_content_are_both_kept() {
+        let path = tempdir();
+        let first = store(&path, &data("a.lrcat".into())).unwrap().path;
+        let second = store(&path, &data("b.lrcat".into())).unwrap().path;
+        assert_eq!(fs::metadata(&first).unwrap().len(), fs::metadata(&second).unwrap().len(), "the case under test");
+        assert_ne!(first, second);
+        assert_eq!(crate::lightroom_fixture::read_archive(&first)["source"], "a.lrcat");
+        assert_eq!(crate::lightroom_fixture::read_archive(&second)["source"], "b.lrcat");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The two limits of retention at their edges: as many archives, and as many bytes, as allowed all stay.
+    #[test]
+    fn retention_retires_nothing_at_its_limits_and_one_past_them() {
+        let entry = |index: u64, size: u64| Managed { index, path: PathBuf::from(format!("lightroom-import-{index}.lca")), size };
+        let retired = |entries: &[Managed]| retirement_set(entries).unwrap().iter().map(|e| e.index).collect::<Vec<_>>();
+        let most = MAX_MANAGED_ARCHIVES as u64;
+        let mut entries: Vec<Managed> = (0..most).map(|index| entry(index, MAX_TOTAL_ARCHIVE_BYTES / most)).collect();
+        assert_eq!(entries.iter().map(|e| e.size).sum::<u64>(), 128 * 1024 * 1024);
+        assert_eq!(retired(&entries), Vec::<u64>::new(), "exactly {MAX_MANAGED_ARCHIVES} archives of exactly the total");
+        entries[3].size += 1;
+        assert_eq!(retired(&entries), [0], "one byte over the total");
+        let entries: Vec<Managed> = (0..=most).map(|index| entry(index, 1)).collect();
+        assert_eq!(retired(&entries), [0], "one archive over the count");
+    }
+
+    /// A Capture One variant's settings are in the archive, with the names of those that aren't imported (#35).
+    #[test]
+    fn the_archive_holds_the_capture_one_settings() {
+        let path = tempdir();
+        let mut input = rich_data();
+        input.photos[0].capture_one = Some(Box::new(crate::capture_one_develop::CaptureOneDevelop {
+            exposure: Some(0.5),
+            rotation: 1.25,
+            not_imported: vec!["Clarity".into()],
+            ..Default::default()
+        }));
+        let archive = crate::lightroom_fixture::read_archive(&store(&path, &input).unwrap().path);
+        let settings = &archive["photos"][0]["capture_one"];
+        assert_eq!((settings["exposure"].as_f64(), settings["rotation"].as_f64()), (Some(0.5), Some(1.25)), "{archive}");
+        assert_eq!(settings["not_imported"], serde_json::json!(["Clarity"]));
+        // a Lightroom photo's record has no such key: its archive is the same as before
+        let plain = crate::lightroom_fixture::read_archive(&store(&path, &rich_data()).unwrap().path);
+        assert!(plain["photos"][0].get("capture_one").is_none(), "{plain}");
         fs::remove_dir_all(path).unwrap();
     }
 
