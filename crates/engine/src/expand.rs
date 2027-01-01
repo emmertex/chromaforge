@@ -19,6 +19,8 @@
 //! Either runs off the UI thread with an activity row and ✕ ([`Session::edge_fill_start`]); the result lands on the
 //! photo in one undo step ([`Session::edge_fill_poll`]).
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::genfill_upload::Scrub;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -252,6 +254,12 @@ pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct EdgePrepared {
     canvas: Canvas,
+    /// Canvas pixels that are not the photo's own.
+    altered: Vec<bool>,
+    /// Where the canvas lies in the picture sent, and that picture's size before the person's Rotate.
+    offset: (usize, usize),
+    canvas_in: (usize, usize),
+    turn: crate::genfill_upload::Turn,
     rect: [f64; 4],
     /// Sent size ÷ native size.
     pub(crate) k: f64,
@@ -259,7 +267,7 @@ pub(crate) struct EdgePrepared {
     src_h: usize,
     neutral: lcc_genfill::Neutral,
     pub(crate) send: (usize, usize),
-    /// The picture and mask as sent.
+    /// The picture and mask as sent (`send` is their size).
     pub(crate) rgb: Vec<u8>,
     pub(crate) mask: Vec<u8>,
 }
@@ -269,7 +277,7 @@ pub(crate) struct EdgePrepared {
 pub(crate) fn edge_send_size(provider: lcc_genfill::cloud::Provider, rect: [f64; 4]) -> ((usize, usize), f64) {
     let info = provider.info();
     let (aw, ah) = (rect[2] - rect[0], rect[3] - rect[1]);
-    // one of the service's sizes nearest the area's shape, or the area up to its longest side
+    // one of the service's sizes nearest the area's shape, or the area up to its longest side in the shapes it takes
     let send = match info.sizes.iter().min_by(|a, b| {
         let ar = aw / ah.max(1e-9);
         let da = (f64::from(a.0) / f64::from(a.1) / ar).ln().abs();
@@ -279,45 +287,67 @@ pub(crate) fn edge_send_size(provider: lcc_genfill::cloud::Provider, rect: [f64;
         Some(&(a, b)) => (a as usize, b as usize),
         None => {
             let k = (f64::from(info.max_side) / aw.max(ah).max(1.0)).min(1.0);
-            (((aw * k).round() as usize).max(16), ((ah * k).round() as usize).max(16))
+            crate::genfill::free_shape((aw * k).round() as usize, (ah * k).round() as usize, info.max_side as usize)
         }
     };
-    // the canvas at the resolution sent (a fixed size's slightly different shape is undone on the way back)
-    let k = (send.0 as f64 / aw.max(1.0)).max(send.1 as f64 / ah.max(1.0)).min(1.0);
+    // the canvas at a resolution it fits in what is sent; what it leaves over is blank (nothing is stretched)
+    let k = (send.0 as f64 / aw.max(1.0)).min(send.1 as f64 / ah.max(1.0)).min(1.0);
     (send, k)
 }
 
 /// The upload of a generative fill of `rect` of `src`: the area past the photo with the photo around it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f, rect: [f64; 4]) -> Result<EdgePrepared, String> {
-    use lcc_raster::resample::{Filter, resize};
+pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f, rect: [f64; 4], scrub: &Scrub) -> Result<EdgePrepared, String> {
     let (send, k) = edge_send_size(provider, rect);
-    let c = canvas(src, rect, k)?;
-    // the hole sent as the photo's average colour (the encoding is measured on the photo)
-    let known: Vec<[f32; 3]> = c.img.data.iter().zip(&c.hole).filter(|(_, h)| !**h).map(|(p, _)| *p).collect();
-    let n = known.len().max(1) as f32;
-    let mean = known.iter().fold([0.0f32; 3], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n]);
-    let mut flat = c.img.clone();
-    for (p, h) in flat.data.iter_mut().zip(&c.hole) {
-        if *h {
-            *p = mean;
+    let mut c = canvas(src, rect, k)?;
+    let (w, h) = (c.img.width, c.img.height);
+    let origin = (rect[0], rect[1]);
+    let painted = c.fill.clone();
+    let altered = scrub.apply(&mut c.img, origin, k, &|i| painted.get(i) == Some(&true));
+    // the patch weighs nothing on photo pixels that are not the photo's own, or in a Generate spot's hole
+    let holes = scrub.other_holes(None, origin, k, w, h);
+    for (i, a) in c.alpha.iter_mut().enumerate() {
+        if c.hole.get(i) == Some(&false) && (altered.get(i) == Some(&true) || holes.get(i) == Some(&true)) {
+            *a = 0.0;
         }
     }
-    let crop = if (flat.width, flat.height) == send { flat } else { resize(&flat, send.0, send.1, Filter::Mitchell) };
-    let neutral = lcc_genfill::Neutral::for_crop(&crop);
+    // the hole sent as the photo's average colour (the encoding is measured on the photo's own pixels)
+    let known: Vec<[f32; 3]> =
+        c.img.data.iter().enumerate().filter(|(i, _)| c.hole.get(*i) == Some(&false) && altered.get(*i) == Some(&false)).map(|(_, p)| *p).collect();
+    let known = Rgb32f { width: known.len(), height: 1, data: known };
+    let mean = crate::genfill_upload::mean_of(&known, |_| true);
+    let neutral = lcc_genfill::Neutral::for_crop(&known);
     // a send pixel is generated when any canvas pixel under it is filled (grown a little: no seam left)
-    let grown = lcc_inpaint::mask::dilate(c.img.width, c.img.height, &c.fill, 2);
-    let mut mask = vec![0u8; send.0 * send.1];
-    let (fx, fy) = (c.img.width as f64 / send.0 as f64, c.img.height as f64 / send.1 as f64);
-    for (i, m) in mask.iter_mut().enumerate() {
-        let (x, y) = (i % send.0, i / send.0);
-        let (cx, cy) = (((x as f64 + 0.5) * fx) as usize, ((y as f64 + 0.5) * fy) as usize);
-        if grown.get(cy.min(c.img.height - 1) * c.img.width + cx.min(c.img.width - 1)).copied().unwrap_or(false) {
-            *m = 255;
-        }
-    }
-    let rgb = neutral.encode(&crop);
-    Ok(EdgePrepared { canvas: c, rect, k, src_w: src.width, src_h: src.height, neutral, send, rgb, mask })
+    let grown = lcc_inpaint::mask::dilate(w, h, &c.fill, 2);
+    let offset = (send.0.saturating_sub(w) / 2, send.1.saturating_sub(h) / 2);
+    let on_canvas =
+        |x: usize, y: usize| (x >= offset.0 && y >= offset.1 && x - offset.0 < w && y - offset.1 < h).then(|| (y - offset.1) * w + (x - offset.0));
+    let flat = Rgb32f::from_fn(send.0, send.1, |x, y| match on_canvas(x, y) {
+        Some(i) if c.hole.get(i) == Some(&false) => c.img.data.get(i).copied().unwrap_or(mean),
+        _ => mean,
+    });
+    let mask =
+        lcc_raster::Image::from_fn(send.0, send.1, |x, y| if on_canvas(x, y).is_some_and(|i| grown.get(i) == Some(&true)) { 255u8 } else { 0 });
+    let turn = scrub.turn();
+    let picture = turn.turn(flat);
+    let rgb = neutral.encode(&picture);
+    let mask = turn.turn(mask).data;
+    let sent = (picture.width, picture.height);
+    Ok(EdgePrepared {
+        canvas: c,
+        altered,
+        offset,
+        canvas_in: send,
+        turn,
+        rect,
+        k,
+        src_w: src.width,
+        src_h: src.height,
+        neutral,
+        send: sent,
+        rgb,
+        mask,
+    })
 }
 
 /// The patch of a reply to [`edge_prepare`]'s upload, matched to the photo along the edge.
@@ -325,11 +355,13 @@ pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f,
 pub(crate) fn edge_finish(p: &EdgePrepared, img: &lcc_genfill::cloud::Image, provider: &str) -> Result<PatchLayer, String> {
     use lcc_raster::resample::{Filter, resize};
     let c = &p.canvas;
-    let lin = p.neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?;
-    let mut lin =
-        if (lin.width, lin.height) == (c.img.width, c.img.height) { lin } else { resize(&lin, c.img.width, c.img.height, Filter::Mitchell) };
-    let near = lcc_inpaint::mask::dilate(c.img.width, c.img.height, &c.fill, 16);
-    let ring: Vec<bool> = near.iter().zip(&c.fill).map(|(n, f)| *n && !*f).collect();
+    let lin = p.turn.back(p.neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?);
+    let (sw, sh) = p.canvas_in;
+    let full = if (lin.width, lin.height) == (sw, sh) { lin } else { resize(&lin, sw, sh, Filter::Mitchell) };
+    let (w, h) = (c.img.width, c.img.height);
+    let mut lin = Rgb32f::from_fn(w, h, |x, y| full.get_clamped((x + p.offset.0) as isize, (y + p.offset.1) as isize));
+    let near = lcc_inpaint::mask::dilate(w, h, &c.fill, 16);
+    let ring: Vec<bool> = near.iter().zip(&c.fill).enumerate().map(|(i, (n, f))| *n && !*f && p.altered.get(i) == Some(&false)).collect();
     let _ = lcc_genfill::matching::match_to_surroundings(&mut lin, &c.img, &c.fill, &ring);
     patch(c, lin, p.rect, p.src_w, p.src_h, p.k, provider, p.neutral)
 }

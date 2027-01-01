@@ -400,6 +400,18 @@ fn box_pad(spot: &Spot) -> f32 {
     }
 }
 
+/// How far `spot` hides what is under it, as a factor of its radius; `None` when it hides nothing of its own. What
+/// generative fill must not upload. A match with no wildcard: a new mode has to answer.
+pub fn hides(spot: &Spot) -> Option<f32> {
+    match spot.mode {
+        SpotMode::Remove | SpotMode::Heal | SpotMode::Clone | SpotMode::Fill | SpotMode::Cable => Some(if synthesises(spot) { GROW } else { 1.0 }),
+        // evens the tone: what is there stays there
+        SpotMode::Flat => None,
+        // what it shows is its generated patch, which the upload composites; without one it changes nothing
+        SpotMode::Generate => None,
+    }
+}
+
 /// Whether `spot` is rebuilt from its surroundings (content-aware synthesis) rather than copied from
 /// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
 /// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)

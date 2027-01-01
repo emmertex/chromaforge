@@ -4265,6 +4265,7 @@
   "Only one of the photo and the reference records its aperture": "Nur das Foto oder nur die Referenz hat eine Blende gespeichert",
   "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.": "Berechnet werden nur Fotos, deren KI-Entrauschen-Stärke über 0 liegt. Exporte berechnen ihr Bild immer, wenn es fehlt.",
   "Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.": "Gesendet werden nur die gezeigten Bereiche und der Umriss der Füllung: nicht das ganze Foto, nicht seine Metadaten.",
+  "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.": "Ihre Retuschen und der Zuschnitt werden auf das Gesendete angewendet. Tonwerte, Masken und lokale Unschärfe nicht: Was nur durch Abdunkeln oder Weichzeichnen verborgen ist, ist sichtbar.",
   "Only the files and folders you pick": "Nur ausgewählte Dateien und Ordner",
   "Only the first entries of the earlier templates folder were looked at": "Im Ordner der früheren Vorlagen wurden nur die ersten Einträge angesehen",
   "Only the first published photos were asked.": "Nur die ersten veröffentlichten Fotos wurden abgefragt.",

@@ -4265,6 +4265,7 @@
   "Only one of the photo and the reference records its aperture": "Діафрагму записує лише фото або лише еталон",
   "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.": "Обробляються лише фото зі значенням усунення шуму ШІ понад 0. Експорт завжди створює потрібне зображення, якщо його немає.",
   "Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.": "Надсилаються лише показані ділянки й контур того, що треба заповнити: не все фото і не його метадані.",
+  "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.": "До надісланого зображення застосовуються ваші ретуш і кадрування. Тон, маски та локальне розмиття не застосовуються: те, що приховано лише затемненням або розмиттям, буде видно.",
   "Only the files and folders you pick": "Лише вибрані файли й теки",
   "Only the first entries of the earlier templates folder were looked at": "У теці попередніх шаблонів переглянуто лише перші елементи",
   "Only the first published photos were asked.": "Запитано лише перші опубліковані фотографії.",

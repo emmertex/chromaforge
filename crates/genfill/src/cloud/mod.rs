@@ -1163,7 +1163,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
             let model = if r.intent == Intent::Fill { BFL.fill_model } else { BFL.edit_model };
             (
                 format!("/v1/{model}"),
-                json!({"prompt": marked_prompt(r.intent, r.prompt.trim()), "input_image": b64_encode(&marked), "seed": seed, "output_format": "png", "safety_tolerance": 2}),
+                json!({"prompt": marked_prompt(r.intent, r.prompt.trim()), "input_image": b64_encode(&marked), "width": r.width, "height": r.height, "seed": seed, "output_format": "png", "safety_tolerance": 2}),
             )
         }
     };

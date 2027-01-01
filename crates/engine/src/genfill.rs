@@ -21,6 +21,8 @@
 //!   accepted it is fetched, not paid for again, when it is tried again within a few minutes ([`Resume`]), Fill
 //!   Edges too.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::genfill_upload::{Scrub, Turn};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -168,11 +170,11 @@ pub enum JobState {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ResumeOf {
-    /// The area painted by this stroke, with the file it was cut from and where in it: a lens, geometry or file
-    /// change would put the result on other pixels.
-    Area { stroke: u64, file: u64, rect: [usize; 4], crop: [usize; 4], sent: (usize, usize) },
-    /// Fill Edges: the file the upload was cut from and the area filled, which another crop would change.
-    Edges { file: u64, rect: [u64; 4] },
+    /// The area painted by this stroke, with the file it was cut from, where in it and which way up: a lens,
+    /// geometry, Rotate or file change would put the result on other pixels.
+    Area { stroke: u64, file: u64, rect: [usize; 4], tile: Tile, turn: Turn },
+    /// Fill Edges: the file the upload was cut from, the area filled (which another crop would change) and which way up.
+    Edges { file: u64, rect: [u64; 4], turn: Turn },
 }
 
 /// What trying a failed generation again needs to fetch, rather than pay for again, what the service already
@@ -418,11 +420,31 @@ pub struct Plan {
     pub scale: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tile {
     /// `[x0, y0, x1, y1)` in source px.
     pub crop: [usize; 4],
+    /// Blank around the crop where the canvas sent reaches past the photo: left, top, right, bottom (source px).
+    pub pad: [usize; 4],
+    /// The size the canvas (crop and padding) is sent at, before the person's Rotate.
     pub send: (usize, usize),
+}
+
+impl Tile {
+    /// The size of the crop with its padding, in source px.
+    pub fn canvas(&self) -> (usize, usize) {
+        let [x0, y0, x1, y1] = self.crop;
+        let [l, t, r, b] = self.pad;
+        (x1.saturating_sub(x0) + l + r, y1.saturating_sub(y0) + t + b)
+    }
+}
+
+/// `w × h` as a service that takes any size is sent it: no more than 3:1 (the short side is widened), each side a
+/// multiple of 16 and at most `max`.
+pub(crate) fn free_shape(w: usize, h: usize, max: usize) -> (usize, usize) {
+    let (w, h) = (w.max(h.div_ceil(3)), h.max(w.div_ceil(3)));
+    let step = |v: usize| (v.div_ceil(16).max(1) * 16).min(max);
+    (step(w), step(h))
 }
 
 /// Provider limits for [`plan`].
@@ -520,24 +542,35 @@ pub fn plan(
     };
     let (cx, cy) = ((rect[0] + rect[2]) as f64 / 2.0, (rect[1] + rect[3]) as f64 / 2.0);
     let opacity = (spot.opacity / 100.0).clamp(0.0, 1.0) as f32;
+    // a canvas around the area: the photo's pixels, and blank where it reaches past the photo (never resampled here)
+    let tile = |canvas: (usize, usize), send: (usize, usize)| -> Tile {
+        let crop = crop_around(canvas.0, canvas.1, cx, cy);
+        let (dx, dy) = (canvas.0.saturating_sub(crop[2] - crop[0]), canvas.1.saturating_sub(crop[3] - crop[1]));
+        Tile { crop, send, pad: [dx / 2, dy / 2, dx - dx / 2, dy - dy / 2] }
+    };
+    let free = lim.sizes.is_empty();
     if fits(sw, sh) {
-        // native: the crop is the send size in source pixels (a small photo is sent whole, upscaled)
-        let crop = crop_around(sw, sh, cx, cy);
-        let send = if lim.sizes.is_empty() { (crop[2] - crop[0], crop[3] - crop[1]) } else { (sw, sh) };
-        let scale = (send.0 as f64 / (crop[2] - crop[0]) as f64).min(1.0);
-        return Ok(Plan { src_w, src_h, dabs, feather, ring, opacity, rect, tile: Tile { crop, send }, scale });
+        // native: a service with fixed sizes takes more or less context; one that takes any size, no more than the
+        // photo has
+        let canvas = if free { free_shape(sw.min(src_w), sh.min(src_h), lim.max_side) } else { (sw, sh) };
+        return Ok(Plan { src_w, src_h, dabs, feather, ring, opacity, rect, tile: tile(canvas, canvas), scale: 1.0 });
     }
     // too big for one native crop: one downscaled crop, the area with a little context, sent
     // smaller (a softer patch). Never several pieces: below MIN_SCALE nothing is sent at all.
-    let (sw, sh) = send_for(minimum.0, minimum.1);
-    let k = (sw as f64 / minimum.0 as f64).min(sh as f64 / minimum.1 as f64).min(1.0);
-    let (cw, ch) = (((sw as f64 / k).ceil() as usize).min(src_w), ((sh as f64 / k).ceil() as usize).min(src_h));
-    let crop = crop_around(cw, ch, cx, cy);
-    let scale = (sw as f64 / (crop[2] - crop[0]) as f64).min(sh as f64 / (crop[3] - crop[1]) as f64).min(1.0);
-    if scale < MIN_SCALE {
+    let (need, (sw, sh)) = if free {
+        let need = (minimum.0.max(minimum.1.div_ceil(3)), minimum.1.max(minimum.0.div_ceil(3)));
+        let k = (lim.max_side as f64 / need.0.max(need.1) as f64).min(1.0);
+        let at = |v: usize| (v as f64 * k).round() as usize;
+        (need, free_shape(at(need.0), at(need.1), lim.max_side))
+    } else {
+        (minimum, send_for(minimum.0, minimum.1))
+    };
+    let k = (sw as f64 / need.0 as f64).min(sh as f64 / need.1 as f64).min(1.0);
+    if k < MIN_SCALE {
         return Err(TOO_LARGE.into());
     }
-    Ok(Plan { src_w, src_h, dabs, feather, ring, opacity, rect, tile: Tile { crop, send: (sw, sh) }, scale })
+    let canvas = ((sw as f64 / k).round() as usize, (sh as f64 / k).round() as usize);
+    Ok(Plan { src_w, src_h, dabs, feather, ring, opacity, rect, tile: tile(canvas, (sw, sh)), scale: k })
 }
 
 impl Plan {
@@ -565,16 +598,94 @@ impl Plan {
     }
 }
 
-/// Crop `[x0,y0,x1,y1)` of `img` resized to `send`.
-pub(crate) fn cut(img: &Rgb32f, c: [usize; 4], send: (usize, usize)) -> Rgb32f {
-    let (w, h) = (c[2].saturating_sub(c[0]).max(1), c[3].saturating_sub(c[1]).max(1));
-    let crop = Rgb32f::from_fn(w, h, |x, y| img.data.get((c[1] + y) * img.width + c[0] + x).copied().unwrap_or_default());
-    if (w, h) == send { crop } else { lcc_raster::resample::resize(&crop, send.0, send.1, lcc_raster::resample::Filter::Mitchell) }
+/// One area as it is uploaded, and what matching the reply needs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AreaUpload {
+    /// The size of the picture and mask as sent.
+    pub size: (usize, usize),
+    pub rgb: Vec<u8>,
+    pub mask: Vec<u8>,
+    pub neutral: lcc_genfill::Neutral,
+    /// The area (the plan's rect) of what was uploaded, at the source's resolution.
+    pub base: Rgb32f,
+    /// Where the patch must weigh nothing: past its own hole, pixels that are not the photo's own or lie in another
+    /// area's hole.
+    pub keep_out: Vec<bool>,
+}
+
+/// `w × h` pixels of `img` from `(x0, y0)`, reserved fallibly.
+#[cfg(not(target_arch = "wasm32"))]
+fn piece(img: &Rgb32f, (x0, y0): (usize, usize), (w, h): (usize, usize)) -> Result<Rgb32f, String> {
+    let mut data = Vec::new();
+    w.checked_mul(h)
+        .filter(|n| data.try_reserve_exact(*n).is_ok())
+        .ok_or_else(|| format!("not enough memory to fill a {w}×{h} area; paint a smaller area"))?;
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            data.push(img.data.get(y * img.width + x).copied().unwrap_or_default());
+        }
+    }
+    Ok(Rgb32f { width: w, height: h, data })
+}
+
+/// What plan `p` uploads of `src`: the one builder of an area's picture, for the send and for its preview. `stroke` is
+/// the key of the spot it was planned for.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn area_upload(src: &Rgb32f, p: &Plan, scrub: &Scrub, stroke: u64) -> Result<AreaUpload, String> {
+    let t = &p.tile;
+    let [x0, y0, x1, y1] = t.crop;
+    let (w, h) = (x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+    let mut region = piece(src, (x0, y0), (w, h))?;
+    let field = p.field();
+    let [rx0, ry0, rx1, ry1] = p.rect;
+    // what the person painted, with its blend margin
+    let reach = p.feather + 2.0;
+    let painted = |i: usize| {
+        let (x, y) = (x0 + i % w, y0 + i / w);
+        x >= rx0 && y >= ry0 && x < rx1 && y < ry1 && field.data.get((y - ry0) * field.width + (x - rx0)).is_some_and(|d| f64::from(*d) < reach)
+    };
+    let altered = scrub.apply(&mut region, (x0 as f64, y0 as f64), 1.0, &painted);
+    // the encoding is measured on the photo's own pixels
+    let own: Vec<[f32; 3]> = region.data.iter().zip(&altered).filter(|(_, a)| !**a).map(|(p, _)| *p).collect();
+    let neutral = lcc_genfill::Neutral::for_crop(&Rgb32f { width: own.len(), height: 1, data: own });
+
+    let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+    let offset = (rx0.saturating_sub(x0), ry0.saturating_sub(y0));
+    let base = piece(&region, offset, (rw, rh))?;
+    let others = scrub.other_holes(Some(stroke), (rx0 as f64, ry0 as f64), 1.0, rw, rh);
+    let keep_out = (0..rw * rh)
+        .map(|i| {
+            let j = (offset.1 + i / rw.max(1)) * w + offset.0 + i % rw.max(1);
+            let not_own = altered.get(j) == Some(&true) || others.get(i) == Some(&true);
+            not_own && field.data.get(i).is_some_and(|d| *d > 0.0)
+        })
+        .collect();
+
+    // onto the canvas, at the size sent, as the person sees it
+    let (cw, ch) = t.canvas();
+    let mut canvas = region;
+    if t.pad != [0; 4] {
+        let mean = crate::genfill_upload::mean_of(&canvas, |i| altered.get(i) == Some(&false));
+        let [l, top, ..] = t.pad;
+        canvas = Rgb32f::from_fn(cw, ch, |x, y| {
+            let inside = x >= l && y >= top && x - l < w && y - top < h;
+            if inside { canvas.data.get((y - top) * w + (x - l)).copied().unwrap_or(mean) } else { mean }
+        });
+    }
+    let sized =
+        if (cw, ch) == t.send { canvas } else { lcc_raster::resample::resize(&canvas, t.send.0, t.send.1, lcc_raster::resample::Filter::Mitchell) };
+    let turn = scrub.turn();
+    let picture = turn.turn(sized);
+    let mask = turn.turn(lcc_raster::Image { width: t.send.0, height: t.send.1, data: tile_mask(p, &field, t) });
+    Ok(AreaUpload { size: (picture.width, picture.height), rgb: neutral.encode(&picture), mask: mask.data, neutral, base, keep_out })
 }
 
 /// The mask of the crop at its send size (255 = generate): the hole's pixels.
 pub(crate) fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
-    let (cw, ch) = ((t.crop[2] - t.crop[0]) as f64, (t.crop[3] - t.crop[1]) as f64);
+    let (cw, ch) = t.canvas();
+    let (cw, ch) = (cw as f64, ch as f64);
+    // the canvas's top left corner on the source
+    let (left, top) = (t.crop[0] as f64 - t.pad[0] as f64, t.crop[1] as f64 - t.pad[1] as f64);
     let (sw, sh) = t.send;
     let mut m = vec![0u8; sw * sh];
     let [rx0, ry0, rx1, ry1] = p.rect;
@@ -582,9 +693,9 @@ pub(crate) fn tile_mask(p: &Plan, field: &Plane, t: &Tile) -> Vec<u8> {
     let k = (cw / sw as f64).max(ch / sh as f64).max(1.0);
     for y in 0..sh {
         for x in 0..sw {
-            let (sx, sy) = (t.crop[0] as f64 + (x as f64 + 0.5) * cw / sw as f64, t.crop[1] as f64 + (y as f64 + 0.5) * ch / sh as f64);
+            let (sx, sy) = (left + (x as f64 + 0.5) * cw / sw as f64, top + (y as f64 + 0.5) * ch / sh as f64);
             let (ix, iy) = (sx as usize, sy as usize);
-            if ix < rx0 || iy < ry0 || ix >= rx1 || iy >= ry1 {
+            if sx < 0.0 || sy < 0.0 || ix < rx0 || iy < ry0 || ix >= rx1 || iy >= ry1 {
                 continue;
             }
             let d = field.data.get((iy - ry0) * field.width + (ix - rx0)).copied().unwrap_or(f32::MAX);
@@ -619,22 +730,29 @@ pub(crate) fn variation_canvas(base: &Rgb32f) -> Result<Rgb32f, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// One request's results for a tile: decoded to linear light at the crop's native size.
-pub(crate) fn receive(img: &lcc_genfill::cloud::Image, neutral: lcc_genfill::Neutral, t: &Tile) -> Option<Rgb32f> {
-    let lin = neutral.decode(img.width, img.height, &img.rgb)?;
+pub(crate) fn receive(img: &lcc_genfill::cloud::Image, neutral: lcc_genfill::Neutral, t: &Tile, turn: Turn) -> Option<Rgb32f> {
+    let lin = turn.back(neutral.decode(img.width, img.height, &img.rgb)?);
     Some(to_native(lin, t))
 }
 
-/// A result at its crop's native size. Sent smaller, the model's own grain comes back enlarged as
-/// blotches: it is smoothed away (the photo's own grain is added when the patch renders).
+/// A result at its crop's native size, without the canvas's padding. Sent smaller, the model's own grain comes back
+/// enlarged as blotches: it is smoothed away (the photo's own grain is added when the patch renders).
 #[cfg(not(target_arch = "wasm32"))]
 fn to_native(lin: Rgb32f, t: &Tile) -> Rgb32f {
-    let (cw, ch) = (t.crop[2] - t.crop[0], t.crop[3] - t.crop[1]);
-    if (lin.width, lin.height) == (cw, ch) {
-        return lin;
+    let (cw, ch) = t.canvas();
+    let full = if (lin.width, lin.height) == (cw, ch) {
+        lin
+    } else {
+        let up = lcc_raster::resample::resize(&lin, cw, ch, lcc_raster::resample::Filter::Mitchell);
+        let k = (t.send.0 as f64 / cw.max(1) as f64).min(t.send.1 as f64 / ch.max(1) as f64);
+        if k < 0.9 && k > 0.0 { lcc_raster::blur::gaussian(&up, (0.8 / k) as f32) } else { up }
+    };
+    if t.pad == [0; 4] {
+        return full;
     }
-    let up = lcc_raster::resample::resize(&lin, cw, ch, lcc_raster::resample::Filter::Mitchell);
-    let k = (t.send.0 as f64 / cw.max(1) as f64).min(t.send.1 as f64 / ch.max(1) as f64);
-    if k < 0.9 && k > 0.0 { lcc_raster::blur::gaussian(&up, (0.8 / k) as f32) } else { up }
+    let [x0, y0, x1, y1] = t.crop;
+    let [l, top, ..] = t.pad;
+    Rgb32f::from_fn(x1.saturating_sub(x0), y1.saturating_sub(y0), |x, y| full.data.get((y + top) * cw + x + l).copied().unwrap_or_default())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -664,10 +782,14 @@ pub(crate) fn finish(
     mut gen_img: Rgb32f,
     provider: &str,
     neutral: lcc_genfill::Neutral,
+    keep_out: &[bool],
 ) -> Result<PatchLayer, String> {
     let [rx0, ry0, rx1, ry1] = p.rect;
+    let kept_out = |i: usize| keep_out.get(i) == Some(&true);
     let area: Vec<bool> = field.data.iter().map(|d| f64::from(*d) < p.feather).collect();
-    let ring: Vec<bool> = field.data.iter().map(|d| f64::from(*d) >= p.feather && f64::from(*d) < p.feather + p.ring).collect();
+    // (the match is measured on the photo's own pixels)
+    let ring: Vec<bool> =
+        field.data.iter().enumerate().map(|(i, d)| f64::from(*d) >= p.feather && f64::from(*d) < p.feather + p.ring && !kept_out(i)).collect();
     let _ = lcc_genfill::matching::match_to_surroundings(&mut gen_img, orig, &area, &ring);
     // outside the blend area the patch is the photo itself (its weight is 0 there)
     for (i, a) in area.iter().enumerate() {
@@ -678,7 +800,12 @@ pub(crate) fn finish(
     let alpha = Plane {
         width: field.width,
         height: field.height,
-        data: field.data.iter().map(|d| ((1.0 - smooth(0.0, p.feather, f64::from(*d))) as f32) * p.opacity).collect(),
+        data: field
+            .data
+            .iter()
+            .enumerate()
+            .map(|(i, d)| if kept_out(i) { 0.0 } else { ((1.0 - smooth(0.0, p.feather, f64::from(*d))) as f32) * p.opacity })
+            .collect(),
     };
     let (sw, sh) = (p.src_w as f64, p.src_h as f64);
     let info = PatchInfo {
@@ -749,16 +876,6 @@ pub fn new_id(salt: u64) -> String {
     h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     format!("{:016x}", h ^ (h >> 31))
-}
-
-/// The encoded crop a generation would send first (the consent dialog shows it), its mask and
-/// the transform: `(w, h, rgb8, mask)`.
-pub fn preview_crop(src: &Rgb32f, p: &Plan) -> Option<(usize, usize, Vec<u8>, Vec<u8>)> {
-    let t = &p.tile;
-    let field = p.field();
-    let crop = cut(src, t.crop, t.send);
-    let neutral = lcc_genfill::Neutral::for_crop(&crop);
-    Some((t.send.0, t.send.1, neutral.encode(&crop), tile_mask(p, &field, t)))
 }
 
 /// The record of a generation kept next to its patches (`<id>.json`), so it can be restored onto the photo
@@ -862,12 +979,18 @@ impl crate::Session {
         small.tile = {
             let t = &native.tile;
             let crop = [sc(t.crop[0], src.width), sc(t.crop[1], src.height), sc(t.crop[2], src.width), sc(t.crop[3], src.height)];
-            let (cw, ch) = ((crop[2] - crop[0]).max(1), (crop[3] - crop[1]).max(1));
+            let pad = t.pad.map(|v| (v as f64 * k).round() as usize);
+            let (cw, ch) = Tile { crop, pad, send: t.send }.canvas();
             // at most the crop's own pixels at this size (a preview is never upscaled)
             let f = (cw as f64 / t.send.0 as f64).min(ch as f64 / t.send.1 as f64).min(1.0);
-            Tile { crop, send: (((t.send.0 as f64 * f).round() as usize).max(1), ((t.send.1 as f64 * f).round() as usize).max(1)) }
+            let send = (((t.send.0 as f64 * f).round() as usize).max(1), ((t.send.1 as f64 * f).round() as usize).max(1));
+            Tile { crop, pad, send }
         };
-        preview_crop(&src, &small).ok_or_else(|| "nothing to send".into())
+        let store = self.genfill_store(&p);
+        let stroke = spot.stroke_key();
+        let scrub = Scrub::new(src.width, src.height, &p.develop, crate::media::render_lens(&p), store.as_ref(), &[stroke], !provider.is_local())?;
+        let up = area_upload(&src, &small, &scrub, stroke)?;
+        Ok((up.size.0, up.size.1, up.rgb, up.mask))
     }
 
     /// Accept (or withdraw) `provider`'s terms.
@@ -1188,7 +1311,7 @@ mod tests {
             let mut patch = Rgb32f::filled(x1 - x0, y1 - y0, [0.2, 0.3, 0.4]);
             paste(&p, &field, &p.tile, &shifted, &mut patch);
             let orig = Rgb32f::filled(x1 - x0, y1 - y0, [0.2, 0.3, 0.4]);
-            let layer = finish(&orig, &p, &field, patch, "test", lcc_genfill::Neutral::for_crop(&src)).unwrap();
+            let layer = finish(&orig, &p, &field, patch, "test", lcc_genfill::Neutral::for_crop(&src), &[]).unwrap();
             let centre = layer.rgb.data[(layer.rgb.height / 2) * layer.rgb.width + layer.rgb.width / 2];
             for (got, want) in centre.iter().zip([0.2, 0.3, 0.4]) {
                 assert!((got / want - 1.0).abs() < 0.02, "size {size}: {centre:?}");

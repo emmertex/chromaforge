@@ -116,6 +116,16 @@ plan are the bytes sent), and the price is worked out. Then:
   cannot be saved stops the run; declined content and a service's own failure on one area do not. A plan lasts 15
   minutes and holds at most 16 requests.
 
+### What is uploaded (`crates/engine/src/genfill_upload.rs`)
+Area crops, their preview and Fill Edges go through one builder, from the file's own pixels:
+- Generative patches the photo shows are composited.
+- Every spot that hides something (Remove, Heal, Clone, Fill, Cable; `lcc_pipeline::spots::hides`) is replaced by a smooth fill, dab by dab with a margin. Even Out (`Flat`) changes tone only.
+- Pixels outside the crop are the mean colour, except the painted area with its feather. The model on this computer gets them as they are.
+- Rotate and Flip are applied to the picture and mask, and undone on the reply.
+- A crop past the photo's edge is padded, not stretched; a free-size service gets at most 3:1 in multiples of 16.
+- Tone, masks and local blur are **not** applied, and the Send dialog says so.
+- The patch weighs nothing on pixels outside its own area that were not the photo's own, or lie in another Generate spot's area.
+
 ### Prices and failures
 - **Price:** `lcc_genfill::cloud::price` computes it from each service's formula for the size sent, for every area Generate will send; shown as *About* or *Up to* (an upper bound), rounded up to the cent, with the date the pricing pages were read (`PRICES_CHECKED`). With `CHROMAFORGE_GENFILL_OPENAI_MODEL` set the price is unknown and shown so.
 - **Failures** are told apart by HTTP status and the service's typed code (OpenAI `error.code`, fal `detail[].type`), never by the wording: refused key (401), no access, often a model the account may not use (403), payment or quota (402, OpenAI quota codes, fal 403), rate limit (429), content refused. Only OpenAI's `model_not_found` moves on to the next model.

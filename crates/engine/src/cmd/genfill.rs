@@ -175,7 +175,9 @@ pub fn plan_json(
         Err(e) => warnings.push(e),
     }
     let t = &plan.tile;
-    let crop = json!({"x": t.crop[0], "y": t.crop[1], "w": t.crop[2] - t.crop[0], "h": t.crop[3] - t.crop[1], "sentW": t.send.0, "sentH": t.send.1});
+    // (sent the way up the person sees the photo)
+    let (sw, sh) = if p.develop.orientation.swaps_axes() { (t.send.1, t.send.0) } else { t.send };
+    let crop = json!({"x": t.crop[0], "y": t.crop[1], "w": t.crop[2] - t.crop[0], "h": t.crop[3] - t.crop[1], "sentW": sw, "sentH": sh});
     let v = json!({
         "provider": pr.info().id,
         "requests": totals.requests,
@@ -191,7 +193,7 @@ pub fn plan_json(
         "soft": plan.scale < 0.95,
         "crop": crop,
         "photo": {"w": p.width, "h": p.height},
-        "sends": "only this crop, in one request, with the mask of the area to fill; never the whole photo unless it is smaller than the crop, never its metadata",
+        "sends": "only this crop, in one request, with the mask of the area to fill, less what retouching hides and the crop leaves out; never the whole photo unless it is smaller than the crop, never its metadata",
         "warnings": warnings,
     });
     Ok((v, plan))

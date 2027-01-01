@@ -4265,6 +4265,7 @@
   "Only one of the photo and the reference records its aperture": "Clonu uvádí jen fotografie, nebo jen reference",
   "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.": "Vytvářejí se pouze fotografie s mírou redukce šumu pomocí AI nad 0. Při exportu se chybějící obraz vždy vytvoří.",
   "Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.": "Odesílají se jen zobrazené oblasti a obrys toho, co vyplnit: ne celá fotografie ani její metadata.",
+  "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.": "Na odesílaná data se použijí vaše retuše a ořez. Tónové úpravy, masky a místní rozostření ne: co je skryté jen ztmavením nebo rozostřením, bude vidět.",
   "Only the files and folders you pick": "Jen soubory a složky, které vyberete",
   "Only the first entries of the earlier templates folder were looked at": "Ve složce dřívějších šablon byly prohlédnuty jen první položky",
   "Only the first published photos were asked.": "Dotázáno bylo jen na prvních publikovaných fotografií.",

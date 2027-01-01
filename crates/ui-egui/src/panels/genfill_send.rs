@@ -230,6 +230,16 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
         crate::i18n::tr_format!("Areas that will be sent from this photo to {name}: {areas}.", name = name, areas = view.totals.areas)
     };
     ui.label(RichText::new(what).color(t.text));
+    ui.add(
+        egui::Label::new(
+            RichText::new(crate::i18n::tr(
+                "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.",
+            ))
+            .size(11.0)
+            .color(t.text_label),
+        )
+        .wrap(),
+    );
     let prompt = match (view.erase, view.edges) {
         // (Fill Edges takes no prompt and erases nothing)
         (true, true) => None,

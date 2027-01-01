@@ -4265,6 +4265,7 @@
   "Only one of the photo and the reference records its aperture": "Vain kuva tai vain viitekuva kertoo aukon",
   "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.": "Tehdään vain kuvat, joiden tekoälykohinanpoiston määrä on yli 0. Viennit tekevät omansa aina, jos se puuttuu.",
   "Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.": "Vain näytetyt alueet ja täytettävän ääriviiva lähetetään: ei koko kuvaa eikä sen metatietoja.",
+  "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.": "Lähetettävään sovelletaan retusointisi ja rajaus. Sävysäätöjä, maskeja ja paikallista sumennusta ei: vain tummentamalla tai sumentamalla piilotettu näkyy.",
   "Only the files and folders you pick": "Vain valitsemasi tiedostot ja kansiot",
   "Only the first entries of the earlier templates folder were looked at": "Aiempien mallipohjien kansiosta katsottiin vain ensimmäiset kohteet",
   "Only the first published photos were asked.": "Vain ensimmäisistä julkaistuista kuvista kysyttiin.",

@@ -4265,6 +4265,7 @@
   "Only one of the photo and the reference records its aperture": "只有照片或只有参考照片记录了光圈",
   "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.": "只对 AI 降噪数量大于 0 的照片生成结果。导出时若缺少结果则会先生成。",
   "Only the areas shown and the outline of what to fill are sent: not the whole photo, not its metadata.": "只发送所示区域和要填充部分的轮廓：不发送整张照片，也不发送其元数据。",
+  "Your retouching and crop are applied to what is sent. Tone, masks and local blur are not: something hidden only by darkening or blurring shows.": "发送的图像会应用你的修饰和裁剪，但不会应用色调、蒙版和局部模糊：仅靠压暗或模糊隐藏的内容仍然可见。",
   "Only the files and folders you pick": "仅限您选择的文件和文件夹",
   "Only the first entries of the earlier templates folder were looked at": "仅查看了以前模板文件夹中的前面部分条目",
   "Only the first published photos were asked.": "仅查询了前面的已发布照片。",

@@ -1,5 +1,7 @@
 //! [`super`]'s native half: the plan, the approval, and the runner that posts.
 
+use crate::genfill_upload::{Scrub, Turn};
+use lcc_pipeline::genpatch::GenStore;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +82,8 @@ pub(crate) struct BuildInput {
     settings: Arc<DevelopSettings>,
     source: crate::media::SourceRef,
     header: lcc_pipeline::SourceInfo,
+    /// The patches the photo shows, which its uploads hold.
+    patches: Option<GenStore>,
     /// The areas, each with the spot as it is now.
     spots: Vec<(usize, u64, Spot)>,
     /// The photo's generative fill folder.
@@ -123,8 +127,12 @@ struct AreaItem {
     plan: Plan,
     request: Request,
     neutral: lcc_genfill::Neutral,
-    /// The area of the photo as it is, for matching the result to it.
+    /// The area of what was uploaded, for matching the result to it.
     base: Rgb32f,
+    /// Where the patch must weigh nothing ([`genfill::AreaUpload::keep_out`]).
+    keep_out: Vec<bool>,
+    /// The Rotate and Flip the upload was sent with.
+    turn: Turn,
     /// The generation's id: the name of its files.
     id: String,
     /// What a kept request of this area must have been made for.
@@ -193,22 +201,6 @@ pub(super) fn expired(made: web_time::Instant, now: web_time::Instant) -> bool {
     now.saturating_duration_since(made) >= PLAN_TTL
 }
 
-/// The pixels of `rect` of `src`, reserved fallibly.
-fn area_of(src: &Rgb32f, rect: [usize; 4]) -> Result<Rgb32f, String> {
-    let [x0, y0, x1, y1] = rect;
-    let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    let mut data = Vec::new();
-    w.checked_mul(h)
-        .filter(|n| data.try_reserve_exact(*n).is_ok())
-        .ok_or_else(|| format!("not enough memory to fill a {w}×{h} area; paint a smaller area"))?;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            data.push(src.data.get(y * src.width + x).copied().unwrap_or_default());
-        }
-    }
-    Ok(Rgb32f { width: w, height: h, data })
-}
-
 /// Build the plan of `input` from the full-size photo. Nothing is sent.
 pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, String> {
     let stopped = || if cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { Ok(()) };
@@ -222,11 +214,14 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
     let mut scale = 1.0f64;
     let mut resumed = 0;
     let provider = input.provider;
+    // what no upload may hold, and which way up the person sees the photo
+    let sending: Vec<u64> = input.spots.iter().map(|(_, stroke, _)| *stroke).collect();
+    let scrub = Scrub::new(src.width, src.height, &input.settings, info.lens.as_ref(), input.patches.as_ref(), &sending, !provider.is_local())?;
     let items = if input.wanted.job == WantedJob::Edges {
         let rect = crate::expand::fill_area(&input.settings, info.lens.as_ref(), src.width, src.height).ok_or(crate::expand::NOTHING_TO_FILL)?;
-        let mut prepared = crate::expand::edge_prepare(provider, src, rect)?;
+        let mut prepared = crate::expand::edge_prepare(provider, src, rect, &scrub)?;
         // what a service accepted for this very upload is fetched, not sent (and paid for) again
-        let of = ResumeOf::Edges { file: input.file, rect: rect.map(f64::to_bits) };
+        let of = ResumeOf::Edges { file: input.file, rect: rect.map(f64::to_bits), turn: scrub.turn() };
         let (id, accepted) = match input.resumes.iter().rev().find(|r| r.of == of) {
             Some(r) => (r.id.clone(), r.accepted.clone()),
             None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
@@ -262,7 +257,7 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                 }
             };
             // what a service accepted before a failure is fetched, not sent (and paid for) again
-            let of = ResumeOf::Area { stroke: *stroke, file: input.file, rect: plan.rect, crop: plan.tile.crop, sent: plan.tile.send };
+            let of = ResumeOf::Area { stroke: *stroke, file: input.file, rect: plan.rect, tile: plan.tile, turn: scrub.turn() };
             let again = kept.iter().rposition(|r| r.of == of).map(|i| kept.remove(i));
             let (id, accepted) = match &again {
                 Some(r) => (r.id.clone(), r.accepted.clone()),
@@ -282,21 +277,32 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
             held = held.saturating_add(bytes);
             resumed += have;
             scale = scale.min(plan.scale);
-            let crop = genfill::cut(src, plan.tile.crop, plan.tile.send);
-            let neutral = lcc_genfill::Neutral::for_crop(&crop);
-            let field = plan.field();
+            let up = genfill::area_upload(src, &plan, &scrub, *stroke)?;
             let request = Request {
-                width: plan.tile.send.0,
-                height: plan.tile.send.1,
-                rgb: neutral.encode(&crop),
-                mask: genfill::tile_mask(&plan, &field, &plan.tile),
+                width: up.size.0,
+                height: up.size.1,
+                rgb: up.rgb,
+                mask: up.mask,
                 prompt: input.prompt.clone(),
                 intent: input.intent,
                 variations: input.n,
                 seed: u64::from_str_radix(&id, 16).unwrap_or(1),
             };
-            let base = area_of(src, plan.rect)?;
-            items.push(AreaItem { index: *index, stroke: *stroke, spot: spot.clone(), plan, request, neutral, base, id, of, accepted });
+            let (neutral, base, keep_out, turn) = (up.neutral, up.base, up.keep_out, scrub.turn());
+            items.push(AreaItem {
+                index: *index,
+                stroke: *stroke,
+                spot: spot.clone(),
+                plan,
+                request,
+                neutral,
+                base,
+                keep_out,
+                turn,
+                id,
+                of,
+                accepted,
+            });
         }
         if items.is_empty() {
             return Err("the spot has no area".into());
@@ -481,10 +487,10 @@ fn finish_area(input: &BuildInput, item: &AreaItem, images: &[Image], cache: &Pa
     // area's worth whatever the number of variations (patches written before the record are unused
     // until it is, so a failure part-way leaves nothing shown)
     for (k, img) in images.iter().take(count).enumerate() {
-        let res = genfill::receive(img, item.neutral, t).ok_or("the provider sent an unreadable image")?;
+        let res = genfill::receive(img, item.neutral, t, item.turn).ok_or("the provider sent an unreadable image")?;
         let mut g = genfill::variation_canvas(&item.base)?;
         genfill::paste(&item.plan, &field, t, &res, &mut g);
-        let layer = genfill::finish(&item.base, &item.plan, &field, g, provider, item.neutral)?;
+        let layer = genfill::finish(&item.base, &item.plan, &field, g, provider, item.neutral, &item.keep_out)?;
         let path = input.dir.join(fill.file_name(k as u32));
         genfill::write_patch(&path, &layer)?;
         cache.forget(&path);
@@ -751,6 +757,7 @@ impl Session {
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
             header: crate::media::source_info(&p),
+            patches: self.genfill_store(&p),
             spots,
             dir: self.genfill_dir(wanted.photo),
             library: self.library_generation,

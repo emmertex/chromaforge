@@ -13,6 +13,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 <Aside type="caution" title="Local or online: your choice">
 With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing is paid for. The online services upload a crop of your photo (for Fill Edges, a reduced copy of the visible part of it), never its metadata, to the service you pick; they cost money on your account and some may train on uploads. Nothing is sent without your click in the app.
+
+What is sent follows your edit where it hides things: retouched areas are filled over, cropped-out parts are left blank (except what you painted), and Rotate and Flip are applied. **Tone, masks and local blur are not**, so something hidden only by darkening or blurring it is visible in what is sent. The Send window shows the exact picture.
 </Aside>
 
 - **Where**: Edit ▸ **Remove**, the Generative tool (cloud icon). Paint over the area, then choose what happens inside it: **Remove** erases it (leave the text box empty) or follows your text as an instruction ("remove the glare", "make the shirt white"); **Generate** adds what your text says ("add a tree", "add a shadow", "add sun flare"). Either one changes only the area you painted. The Remove panel acts only on what you paint in it: it has no button that generates into a mask.
