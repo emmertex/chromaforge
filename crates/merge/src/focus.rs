@@ -14,9 +14,11 @@
 //!    aligned luminance thumbnails where both are well exposed (EXIF only when that fails: auto ISO may change the
 //!    tags without changing the raw data), chained to the reference and held to ±4 EV.
 //! 3. **Fuse** at full size, one frame at a time ([`Fuser`]), outwards from the reference: each
-//!    frame's chained alignment is refined at full size against its neighbour, already aligned
-//!    ([`crate::refine`], a similarity; on small versions 8× below the frame the chain was up to
-//!    1.9 px off at the corners, refined 0.03 px). Each frame is brought to the reference's
+//!    frame is placed by its step from its neighbour, already aligned, and the step is refined at
+//!    full size ([`crate::refine`], a similarity on a dense grid of patches, neighbours being sharp
+//!    together only in a thin slice; on small versions 8× below the frame the chain was up to
+//!    1.9 px off at the corners, refined 0.03 px). A frame that can't be refined keeps the step, so
+//!    it still lies beside its neighbour. Each frame is brought to the reference's
 //!    brightness, resampled into its geometry (Lanczos-3: bilinear lost a fifth of the texture,
 //!    every frame being magnified a little differently) and decomposed into a Laplacian pyramid
 //!    (in square-root space, so shadows count). Every band is the weighted mean of the frames'
@@ -254,7 +256,6 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         if a.is_finite() { a } else { f64::INFINITY }
     };
     let reference = used.iter().copied().min_by(|&a, &b| footprint(&chain[a]).total_cmp(&footprint(&chain[b])).then(a.cmp(&b))).unwrap_or(best);
-    let to_ref = chain[reference].inverse().unwrap_or(Homography::IDENTITY);
 
     // 2. brightness along the links (ln), relative to the reference
     let mut lb = vec![0f64; n];
@@ -274,18 +275,18 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         .collect();
     check(progress, 0.3, "Stacking")?;
 
-    // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's chained alignment is
-    //    refined at full size against its neighbour, already aligned (neighbours share the most sharp detail)
+    // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's step from its
+    //    neighbour, already aligned, is refined at full size (neighbours share the most sharp detail)
     let mut fuser: Option<Fuser> = None;
     let mut alignments = vec![Alignment { model: model_name::FAILED, ..Alignment::identity() }; n];
     let mut reference_frame: Option<Frame> = None;
     let below: Vec<usize> = used.iter().rev().copied().filter(|&i| i < reference).collect();
     let above: Vec<usize> = used.iter().copied().filter(|&i| i > reference).collect();
     let order: Vec<usize> = std::iter::once(reference).chain(below.iter().copied()).chain(above.iter().copied()).collect();
-    // the reference's luminance, and the last frame's with its alignment (reference → that frame): what the next
-    // frame is refined against, each in its own geometry
-    let mut ref_luma: Option<Plane> = None;
-    let mut prev: Option<(Plane, Homography)> = None;
+    // the reference's luminance, and the last frame's, each with its index and alignment (reference → that frame):
+    // what the next frame is placed and refined against, each in its own geometry
+    let mut ref_luma: Option<(usize, Plane, Homography)> = None;
+    let mut prev: Option<(usize, Plane, Homography)> = None;
     for (k, &i) in order.iter().enumerate() {
         if above.first() == Some(&i) {
             prev = None;
@@ -303,38 +304,42 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             return Err(MergeError::Mismatch("focus stacking needs photos of the same size".into()));
         }
         let scale = sw as f64 / w as f64;
-        let mut hfull = align::scale_homography(&chain[i].mul(&to_ref), scale);
         let (model, inliers, rms) = match (i == reference, &link[i]) {
             (true, _) => (model_name::REFERENCE, 0, 0.0),
             (false, Some((_, a))) => (a.model, a.inliers, a.rms / scale),
             // the group's first frame: aligned through the frames chained to it
             (false, None) => (if opts.align { model_name::SIMILARITY } else { model_name::NONE }, 0, 0.0),
         };
-        alignments[i] = Alignment { h: hfull, model, inliers, rms };
+        alignments[i] = Alignment { h: Homography::IDENTITY, model, inliers, rms };
         let gain = (-ev[i] * std::f64::consts::LN_2).exp() as f32;
         if opts.align {
             let l = refine::luma(&f.image, small[i].gain, f.clip);
+            // against the neighbour (the reference for the first frame on each side): its pixels map to this frame's
+            // through the step between the two, found on the small versions and refined here, and the step composed with
+            // the neighbour's alignment is this frame's. A frame that can't be refined keeps its step from the refined
+            // neighbour: the chain of small-version steps from the reference is pixels away from it by then.
+            if let Some((j, p, hn)) = prev.as_ref().or(ref_luma.as_ref()) {
+                let step = align::scale_homography(&chain[i].mul(&chain[*j].inverse().unwrap_or(Homography::IDENTITY)), scale);
+                let radius = refine::radius_for(scale).min(REFINE_RADIUS);
+                let sites = refine::dense_sites(p, radius + 2);
+                let refined = refine::fit_at(p, &sites, &l, &step, radius, (i + 1) as u64, &refine::SIMILARITY)
+                    .filter(|r| within(&r.h, &step, radius as f64, w as f64, h as f64));
+                alignments[i] = match refined {
+                    Some(r) => Alignment { h: r.h.mul(hn), ..r },
+                    None => Alignment { h: step.mul(hn), ..alignments[i].clone() },
+                };
+            }
             if i == reference {
-                ref_luma = Some(l);
+                ref_luma = Some((i, l, Homography::IDENTITY));
             } else {
-                // against the neighbour (the reference for the first frame on each side): its pixels map to this frame's
-                // through hfull · h_neighbour⁻¹, and the fit composed with h_neighbour is this frame's alignment
-                let neighbour = prev.as_ref().map(|(p, h)| (p, *h)).or_else(|| ref_luma.as_ref().map(|p| (p, Homography::IDENTITY)));
-                if let Some((p, hn)) = neighbour
-                    && let Some(hn_inv) = hn.inverse()
-                    && let Some(r) =
-                        refine::fit(p, &l, &hfull.mul(&hn_inv), refine::radius_for(scale).min(REFINE_RADIUS), (i + 1) as u64, &refine::SIMILARITY)
-                {
-                    hfull = r.h.mul(&hn);
-                    alignments[i] = Alignment { h: hfull, ..r };
-                }
-                prev = Some((l, hfull));
+                prev = Some((i, l, alignments[i].h));
                 // the reference is the neighbour of the first frame on each side only: free it after its last use
                 if above.first() == Some(&i) || (above.is_empty() && below.first() == Some(&i)) {
                     ref_luma = None;
                 }
             }
         }
+        let hfull = alignments[i].h;
         fu.fill(&f.image, (i != reference).then_some(&hfull), gain);
         // only the reference's colour and metadata are kept, never its pixels
         f.image = Rgb32f::new(0, 0);
@@ -377,6 +382,13 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         lens: r.lens,
         unread_opcodes: r.unread_opcodes,
     })
+}
+
+/// Whether `a` and `b` put every corner of a `w × h` frame within `most` pixels of each other. A refinement is held to
+/// the distance its patches were searched over: one that moves a corner further was not seen there but extrapolated, from
+/// patches crowded in one place or matched wrongly, and every frame after it would follow.
+fn within(a: &Homography, b: &Homography, most: f64, w: f64, h: f64) -> bool {
+    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().all(|&(x, y)| a.apply(Point::new(x, y)).dist(b.apply(Point::new(x, y))) <= most)
 }
 
 /// ln(brightness of the frame of `b` / that of `a`): the ratio of their luminance thumbnails'
@@ -724,6 +736,16 @@ mod tests {
         };
         let r = stack_focus(3, &load, &FocusOptions { align: false }, &crate::no_progress).unwrap();
         assert_eq!(r.unread_opcodes, 3);
+    }
+
+    /// A refinement may move a corner as far as its patches were searched, no further.
+    #[test]
+    fn a_refinement_that_swings_a_corner_away_is_refused() {
+        let turn = |deg: f64| Homography([1.0, -deg.to_radians(), 0.0, deg.to_radians(), 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let (w, h) = (8256.0, 5504.0);
+        assert!(within(&turn(0.04), &Homography::IDENTITY, 8.0, w, h));
+        assert!(!within(&turn(0.06), &Homography::IDENTITY, 8.0, w, h));
+        assert!(!within(&Homography([f64::NAN; 9]), &Homography::IDENTITY, 8.0, w, h));
     }
 
     #[test]
