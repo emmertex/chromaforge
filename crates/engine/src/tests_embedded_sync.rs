@@ -4206,3 +4206,46 @@ fn still_refused_unreadable(s: &mut Session, id: PhotoId) {
     let r = check(s);
     assert_eq!((state(&r), problem(s, id).as_deref(), status(s, id).1), ("unreadable", Some("unreadable"), false), "{r}");
 }
+
+// ---- a photo that agreed with its file goes on agreeing ----
+
+/// Files of the kinds the reading and writing rules treat with care. Unchanged since their import, they are in sync on
+/// every look, none waits to be written and none is written.
+#[test]
+fn an_unchanged_photo_with_metadata_of_any_shape_stays_in_sync_and_unwritten() {
+    let src = temp_dir("emb-unchanged");
+    let files = [
+        ("placed.jpg", placed_packet()),
+        ("extensions.jpg", face_with("<mwg-rs:Extensions rdf:parseType=\"Resource\"><mwg-rs:Other>42</mwg-rs:Other></mwg-rs:Extensions>")),
+        ("partial.jpg", faces_but_the_last(&["Ada", "Grace"])),
+        ("red.jpg", labelled("Red")),
+        ("plain.jpg", packet(3, "Plain")),
+    ];
+    let mut paths: Vec<PathBuf> = files.iter().map(|(name, _)| src.join(name)).collect();
+    for (path, (_, xmp)) in paths.iter().zip(&files) {
+        jpeg(path, Some(xmp), None);
+    }
+    let twice = src.join("twice.jpg");
+    let bytes = jpeg(&twice, Some(&packet(1, "Twice")), None);
+    std::fs::write(&twice, inserted(&bytes, 2, &[0xff, 0xd8])).unwrap();
+    paths.push(twice);
+    let before: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+    let mut s = Session::new().with_fs();
+    s.execute("library.embeddedMetadataPreferences", &json!({"gps": true})).unwrap();
+    red_is_urgent(&mut s);
+    turn_on(&mut s);
+    let named: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": named})).unwrap();
+    for _ in 0..2 {
+        let r = s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+        assert_eq!((r["counts"]["inSync"].as_u64(), r["pending"].as_u64()), (Some(6), Some(0)), "{r}");
+        settle(&mut s);
+    }
+    let r = flush(&mut s, json!({"confirm": true}));
+    assert_eq!(r["written"].as_u64().unwrap_or(0), 0, "{r}");
+    assert_eq!(shown(&mut s, "problem"), Some(0));
+    for (path, bytes) in paths.iter().zip(&before) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+}
