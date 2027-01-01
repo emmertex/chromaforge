@@ -578,6 +578,8 @@ pub struct Renderer {
     /// Thumbnails (photo, job key) whose stand-in found nothing cheap to show ([`NO_QUICK_PREVIEW`]): that is no failed
     /// thumbnail, the real render is asked for instead, never a black cell with a "!".
     quick_unavailable: std::collections::HashSet<(PhotoId, u64)>,
+    /// Thumbnails (photo, job key) with nothing stored to be made from ([`lcc_engine::NOT_STORED`]).
+    needs_original: std::collections::HashSet<(PhotoId, u64)>,
     /// Photos whose grid cell showed a failure or the photo's kept thumbnail while their original
     /// was known to be missing ([`Self::note_missing_original`]): the cell asks again once the
     /// original is back.
@@ -807,6 +809,7 @@ impl Renderer {
             failed: HashMap::new(),
             thumb_failures: HashMap::new(),
             quick_unavailable: std::collections::HashSet::new(),
+            needs_original: std::collections::HashSet::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
@@ -1217,6 +1220,7 @@ impl Renderer {
         self.failed.clear();
         self.thumb_failures.clear();
         self.quick_unavailable.clear();
+        self.needs_original.clear();
         self.offline_failed.clear();
         self.prefetched.clear();
         self.ready_views.clear();
@@ -1595,7 +1599,8 @@ impl Renderer {
         let key = job.key;
         // the loupe's picture is cached (a built preview, the render of an earlier visit): reading it is
         // quick, and it does not wait behind raw decodes that hold every ordinary worker for seconds
-        let cached = slot == Slot::Main && job.cached_view_ready();
+        // (likewise a grid thumbnail's look for a stored picture)
+        let cached = slot == Slot::Main && job.cached_view_ready() || job.is_stored_only();
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
@@ -1845,6 +1850,7 @@ impl Renderer {
         self.failed.clear();
         self.thumb_failures.clear();
         self.quick_unavailable.clear();
+        self.needs_original.clear();
         self.offline_failed.clear();
         self.missing_originals.clear();
         self.found_back.clear();
@@ -2111,6 +2117,20 @@ impl Renderer {
         }
         self.quick_unavailable.insert((id, key));
         self.thumb_inputs.remove(&id);
+    }
+
+    /// Nothing stored serves photo `id`'s thumbnail (job key `key`): its cell asks for the render that reads the
+    /// original (`grid::request_thumb`).
+    fn note_needs_original(&mut self, id: PhotoId, key: u64) {
+        if self.needs_original.len() >= THUMB_FAILURES_MAX {
+            self.needs_original.clear();
+        }
+        self.needs_original.insert((id, key));
+        self.thumb_inputs.remove(&id);
+    }
+
+    pub(crate) fn needs_original(&self, id: PhotoId, key: u64) -> bool {
+        self.needs_original.contains(&(id, key))
     }
 
     /// How many grid thumbnail renders are waiting or running.
@@ -2461,6 +2481,9 @@ impl Renderer {
             let rendered = match r.rendered {
                 Ok(x) => {
                     self.failed.remove(&slot);
+                    if let Slot::Thumb(id) = slot {
+                        self.needs_original.remove(&(id, r.key));
+                    }
                     // a decode that now succeeds lifts its photo's failure (the file was fixed
                     // under the same key, or the earlier failure was transient)
                     if let Slot::Thumb(_) | Slot::ThumbQuick(_) = slot {
@@ -2474,6 +2497,15 @@ impl Renderer {
                         && e == NO_QUICK_PREVIEW
                     {
                         self.note_quick_unavailable(id, r.key);
+                        changed = true;
+                        continue;
+                    }
+                    // nothing stored to make it from is no failure either: its cell asks for the render that reads
+                    // the original
+                    if let Slot::Thumb(id) = slot
+                        && e == lcc_engine::NOT_STORED
+                    {
+                        self.note_needs_original(id, r.key);
                         changed = true;
                         continue;
                     }
@@ -3514,6 +3546,75 @@ mod thumbnail_tests {
         cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
     }
 
+    /// The interface's thread looks at no stored picture: it asks the render for what is stored, and that finds the
+    /// source or says there is none. While the grid is being zoomed, a cell with nothing stored then waits: no render
+    /// reads its original until the size has been left alone.
+    #[test]
+    fn no_raw_is_read_for_a_thumbnail_while_zooming() {
+        let (mut app, work, ctx) = fixture();
+        let dir = std::env::temp_dir().join(format!("lcc-zoom-no-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.session.media.rendered = Arc::new(lcc_preview::PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+        app.renderer.poll(&ctx, &mut app.session);
+        let id = PhotoId(1);
+        let asks_for_original =
+            |work: &std::rc::Rc<std::cell::RefCell<Work>>| work.borrow().jobs.iter().any(|(s, j)| *s == Slot::Thumb(id) && !j.is_stored_only());
+        app.grid_zoom.resize_now();
+        crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+        let (slot, job) = take_job(&work);
+        assert!(slot == Slot::Thumb(id) && job.is_stored_only());
+        work.borrow_mut().finished.push((slot, job.run(), 0.0));
+        app.renderer.poll(&ctx, &mut app.session);
+        assert!(app.renderer.thumb_failure(id).is_none(), "nothing stored is no failure");
+        app.grid_zoom.resize_now();
+        crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+        assert!(!app.renderer.is_pending(Slot::Thumb(id)) && !asks_for_original(&work));
+        // at rest it is rendered (after its stand-in)
+        app.grid_zoom.rest_now();
+        for _ in 0..500 {
+            crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+            if asks_for_original(&work) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+        assert!(asks_for_original(&work));
+
+        // with a 512 px one stored the interface's thread does the same, and the render scales it
+        let (mut app, work, _ctx) = fixture();
+        cache_thumb_sized(&mut app.session, id, 512);
+        app.grid_zoom.resize_now();
+        crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+        let (slot, job) = take_job(&work);
+        assert!(slot == Slot::Thumb(id) && job.is_stored_only());
+        let made = job.run();
+        assert!(made.loaded.is_none() && made.rendered.is_ok_and(|r| r.image.width == 256));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Auto Sync asks for a selected photo's thumbnail once, also off screen: that render reads the original when
+    /// nothing is stored, also while the grid is being zoomed.
+    #[test]
+    fn an_auto_synced_thumbnail_is_rendered_without_a_second_ask() {
+        let (mut app, work, ctx) = fixture();
+        let dir = std::env::temp_dir().join(format!("lcc-sync-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.session.media.rendered = Arc::new(lcc_preview::PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+        app.renderer.poll(&ctx, &mut app.session);
+        app.grid_zoom.resize_now();
+        crate::panels::grid::request_thumb(&mut app, PhotoId(1), 256, crate::panels::grid::SYNC_THUMB_PRIORITY);
+        let (slot, job) = take_job(&work);
+        assert!(slot == Slot::Thumb(PhotoId(1)) && !job.is_stored_only());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cache_thumb_sized(session: &mut Session, id: PhotoId, edge: usize) {
+        let job = session.thumb_job(id, edge).unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
+        cache.put(key, Arc::new(lcc_raster::Rgba8 { width: edge, height: edge, data: vec![[9, 9, 9, 255]; edge * edge] }));
+    }
+
     /// The loupe's stand-ins made ahead are taken over at the step (no job, the texture
     /// at once), a photo still wanted keeps its slot as the photos shift, and a step to a photo whose
     /// stand-in is still being made shows it when it arrives.
@@ -3995,9 +4096,12 @@ mod thumbnail_tests {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         let (mut app, work, ctx) = fixture_with(s, (*photo()).clone());
-        request(&mut app);
-        let (slot, job) = take_job(&work);
-        finish(&mut app, &work, &ctx, slot, job.run());
+        // (with a disk cache the look for a stored picture comes first, then the render)
+        for _ in 0..2 {
+            request(&mut app);
+            let (slot, job) = take_job(&work);
+            finish(&mut app, &work, &ctx, slot, job.run());
+        }
         assert!(app.renderer.thumb(PhotoId(1)).is_some());
         let cache = app.session.media.rendered.clone();
         app.session.execute("library.preferences", &serde_json::json!({"cacheMb": 300})).unwrap();
@@ -4008,7 +4112,7 @@ mod thumbnail_tests {
         for _ in 0..30 {
             request(&mut app);
         }
-        assert_eq!(app.renderer.thumb_jobs_built, 1);
+        assert_eq!(app.renderer.thumb_jobs_built, 2);
         assert!(work.borrow().jobs.is_empty());
         // an explicit clear still drops them
         app.session.execute("library.clearPreviews", &serde_json::json!({})).unwrap();

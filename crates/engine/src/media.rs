@@ -26,6 +26,8 @@ use lcc_preview::{Hash128, Hasher128, Lru, PreviewCache};
 use lcc_raster::{Histogram, Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
 
+use crate::thumb_source::StoredSources;
+
 const SETTINGS_HASH_ENTRIES: usize = 1024;
 
 #[derive(Default)]
@@ -2140,6 +2142,9 @@ pub struct RenderJob {
     /// exact size is missing, a larger cached tile serves this job shrunk via [`fit_for_display`]
     /// instead of re-rendering from source. Empty for non-face jobs.
     pub larger_face_keys: Vec<Hash128>,
+    /// A computer's grid thumbnail may be made from a picture already stored
+    /// ([`crate::Session::use_stored_sources`]). `None` for every other job.
+    pub stored: Option<StoredSources>,
     /// The longest edge of the copy a preview build keeps under [`Self::latest`] (`None`: the render as it is).
     /// A 1:1 build sets it, so the full-size picture is only under the key that discarding 1:1 previews removes.
     pub latest_max_edge: Option<usize>,
@@ -2610,6 +2615,38 @@ impl RenderJob {
         self.run_photo()
     }
 
+    /// This thumbnail scaled down from a stored picture ([`StoredSources`]): the 512 px thumbnail even when one of
+    /// this size is stored too, else, with none of this size, another larger thumbnail or the large preview.
+    fn scale_stored(&self) -> Option<Rgba8> {
+        let (stored, jc) = (self.stored.as_ref()?, self.cache.as_ref()?);
+        let (cache, generation) = (jc.cache(), self.cache_generation);
+        if let Some(image) = stored.picture(cache, generation, &stored.full) {
+            return Some(image);
+        }
+        if cache.get_at(generation, jc.asked()).is_some() {
+            return None;
+        }
+        stored.picture(cache, generation, &stored.others)
+    }
+
+    /// Whether this thumbnail may be made from stored pictures ([`crate::Session::use_stored_sources`]).
+    pub fn may_use_stored(&self) -> bool {
+        self.stored.is_some()
+    }
+
+    /// Only what is stored: the render answers [`crate::NOT_STORED`] rather than read the original. Which picture
+    /// serves is found by the render, so the interface's thread looks at no file.
+    pub fn stored_only(mut self) -> Self {
+        if let Some(stored) = &mut self.stored {
+            stored.only = true;
+        }
+        self
+    }
+
+    pub fn is_stored_only(&self) -> bool {
+        self.stored.as_ref().is_some_and(|s| s.only)
+    }
+
     /// The photo's render.
     fn run_photo(self) -> RenderResult {
         if self.load_only {
@@ -2639,6 +2676,25 @@ impl RenderJob {
                 image = fit_for_display(&image, fw, fh);
             }
             let histogram = Histogram::of_srgb8(&full);
+            return RenderResult {
+                request_id: self.request_id,
+                source_key: self.source_key(),
+                placement: self.placement,
+                photo: self.photo,
+                level: self.level,
+                key: self.key,
+                rendered: Ok(Rendered { image, histogram, deep: None, warnings: Vec::new(), coverage: None, alpha: None }),
+                gpu_fallback: None,
+                loaded: None,
+                quick: None,
+                display: None,
+                hdr_texels: None,
+                frame: None,
+            };
+        }
+        // (a computer's grid thumbnail made from a larger picture already stored: nothing of it is kept)
+        if let Some(image) = self.scale_stored() {
+            let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key(),
@@ -2699,6 +2755,9 @@ impl RenderJob {
                 hdr_texels: None,
                 frame: None,
             };
+        }
+        if self.is_stored_only() {
+            return self.failed(crate::NOT_STORED.to_string());
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below
@@ -4188,6 +4247,11 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 
+/// The source a thumbnail of `bucket` px reads when it needs `needed` px of it ([`source_edge_needed`]).
+fn thumb_level(needed: usize, bucket: usize) -> SourceLevel {
+    if needed <= bucket.saturating_mul(2) { SourceLevel::Thumb } else { SourceLevel::Preview }
+}
+
 /// What identifies a photo's pixels for caching: its content hash, else its source. Metadata the app writes into the file
 /// changes the hash and not the pixels, so such a file keeps the key it had ([`Photo::first_content_hash`]), and with it
 /// its smart preview, thumbnails and analyses.
@@ -4376,6 +4440,50 @@ impl crate::Session {
         Some(job)
     }
 
+    /// Whether this device's grid makes thumbnails from stored pictures: a computer. A phone keeps its own rule
+    /// ([`MediaCache::phone_thumbs`]) and the browser build renders each size.
+    pub fn stored_thumbs(&self) -> bool {
+        !self.media.phone_thumbs && !cfg!(target_arch = "wasm32")
+    }
+
+    /// Let the grid thumbnail `job` be scaled down from a picture already stored with the photo's current settings
+    /// (`thumb_source`). The grid asks for this; Build Previews does not, so it still renders and keeps the 512 px one.
+    pub fn use_stored_sources(&mut self, job: &mut RenderJob) {
+        if !self.stored_thumbs() {
+            return;
+        }
+        let Some((version, sensor, content_key, settings_hash, bucket)) =
+            job.kept.as_ref().map(|k| (k.version, k.sensor, k.content_key.clone(), k.settings_hash, k.bucket))
+        else {
+            return;
+        };
+        let Some(p) = self.rendered_photo_of(job.photo) else { return };
+        let (terms, _) = self.media.key_terms_and_learning(&p, &job.settings);
+        // (where the photo's own file made it, and where what is expected to back this job did)
+        let both = |kept: KeptKey| {
+            let (own, expected) = (kept.for_stand_in(StandIn::Own), kept.predicted());
+            std::iter::once(own).chain((expected != own).then_some(expected))
+        };
+        let thumbs = |b: usize| {
+            let level = thumb_level(source_edge_needed(&p, &job.settings, true, b), b);
+            both(thumb_kept(&content_key, settings_hash, b, version, sensor, terms.at(level), level))
+        };
+        let asked = job.cache.as_ref().map(JobCache::asked);
+        let full: Vec<Hash128> = thumbs(THUMB_SOURCE_EDGE).filter(|k| Some(*k) != asked).collect();
+        let mut others: Vec<Hash128> = THUMB_SIZES.into_iter().filter(|b| *b > bucket && *b < THUMB_SOURCE_EDGE).flat_map(thumbs).collect();
+        // (the large preview: not of a video, whose poster is graded on its own, nor of an HDR photo, whose loupe
+        // picture is not the thumbnail's)
+        if p.kind != MediaKind::Video && !job.settings.hdr.enabled {
+            others.extend(both(Self::view_kept(&p, true, terms, KeptEnd::Persisted)));
+        }
+        // (without a disk cache only what is in memory can serve, and that is known here without looking at any file)
+        let cache = &self.media.rendered;
+        if cache.disk().is_none() && !full.iter().chain(&others).any(|&k| cache.get_in_memory(k).is_some()) {
+            return;
+        }
+        job.stored = Some(StoredSources { bucket, full, others, only: false });
+    }
+
     fn build_job(
         &mut self,
         id: PhotoId,
@@ -4400,8 +4508,7 @@ impl crate::Session {
         // the tighter the crop, the blurrier) it reads a source of the size it needs, at most the
         // preview, never the original
         let level = match thumb_bucket {
-            Some(b) if needed <= b.saturating_mul(2) => SourceLevel::Thumb,
-            Some(_) => SourceLevel::Preview,
+            Some(b) => thumb_level(needed, b),
             None => SourceLevel::for_size(needed),
         };
         let mut source = self.media.source_ref(&p, level);
@@ -4493,6 +4600,7 @@ impl crate::Session {
             discard_source,
             load_only: false,
             larger_face_keys: Vec::new(),
+            stored: None,
             latest_max_edge: None,
         })
     }
@@ -4609,6 +4717,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            stored: None,
             latest_max_edge: None,
         })
     }
@@ -4689,6 +4798,7 @@ impl crate::Session {
             kept: None,
             placement: None,
             larger_face_keys,
+            stored: None,
             latest_max_edge: None,
         })
     }

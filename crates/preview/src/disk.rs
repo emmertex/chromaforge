@@ -324,7 +324,8 @@ impl DiskCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        match decode_jpeg(&bytes) {
+        // (a file cut short decodes with its end grey: it counts as unreadable)
+        match is_whole_jpeg(&bytes).then(|| decode_jpeg(&bytes)).flatten() {
             Some(img) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 // Recency for pruning, without a write for every read: it is remembered here for
@@ -369,6 +370,18 @@ impl DiskCache {
     /// only (no decode, no hit counted, nothing written): whether a preview is there and big
     /// enough, without loading it.
     pub fn dims(&self, key: Hash128) -> Option<(usize, usize)> {
+        jpeg_dims(&self.head(key)?)
+    }
+
+    /// [`Self::dims`] of a picture that carries no colour profile, as every one this cache writes: what another
+    /// picture may be scaled from without asking what colours its numbers mean.
+    pub fn plain_dims(&self, key: Hash128) -> Option<(usize, usize)> {
+        let head = self.head(key)?;
+        (!head.windows(11).any(|w| w == b"ICC_PROFILE")).then(|| jpeg_dims(&head)).flatten()
+    }
+
+    /// The start of the file kept under `key`.
+    fn head(&self, key: Hash128) -> Option<Vec<u8>> {
         use std::io::Read;
         let p = self.path(key);
         if !p.parent().is_some_and(is_real_dir) {
@@ -379,7 +392,7 @@ impl DiskCache {
         let (f, _) = open(&p).or_else(|_| open(&self.named(key, OLD_EXT))).ok()?;
         let mut head = Vec::with_capacity(HEADER_BYTES as usize);
         f.take(HEADER_BYTES).read_to_end(&mut head).ok()?;
-        jpeg_dims(&head)
+        Some(head)
     }
 
     /// Keep `img` under `key`; whether it is on disk now.
@@ -1024,6 +1037,37 @@ fn headers(bytes: &[u8]) -> Option<(Decoder<'_>, usize, usize)> {
     let info = d.info()?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
     fits_cache(w, h).then_some((d, w, h))
+}
+
+/// Whether a JPEG reaches its end marker: segment by segment, then through the picture data of each scan. A file
+/// cut short (or with its end zeroed) does not; bytes after the marker do not matter.
+fn is_whole_jpeg(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut at = 2usize;
+    let mut in_scan = false;
+    while let Some(&[a, marker]) = bytes.get(at..at.saturating_add(2)) {
+        match (a, marker) {
+            (0xFF, 0xD9) => return true,
+            // (a fill byte before a marker)
+            (0xFF, 0xFF) => at += 1,
+            // (in picture data: a stuffed 0xFF, or a restart marker)
+            (0xFF, 0x00 | 0xD0..=0xD7) if in_scan => at += 2,
+            (0xFF, _) => {
+                let Some(&[hi, lo]) = bytes.get(at.saturating_add(2)..at.saturating_add(4)) else { return false };
+                let len = usize::from(u16::from_be_bytes([hi, lo]));
+                if len < 2 {
+                    return false;
+                }
+                in_scan = marker == 0xDA;
+                at = at.saturating_add(2 + len);
+            }
+            _ if in_scan => at += 1,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// A JPEG's (width, height) from its headers (`None`: not a JPEG, cut short before its frame

@@ -6433,6 +6433,14 @@ mod tests {
         };
         assert!(h.step_until(SETTLE, ready));
         h.settle(SETTLE);
+        // (a cell made again is scaled from the 512 px thumbnail stored by then: the one to compare with is made again
+        // too, through the profile and back)
+        for path in [json!(p3), json!(null)] {
+            let r = h.request("engine.execute", json!({"command": "app.displayProfile", "params": {"path": path}}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(h.step_until(SETTLE, ready));
+            h.settle(SETTLE);
+        }
         let rgba =
             |c: &egui::ColorImage| lcc_raster::Rgba8 { width: c.size[0], height: c.size[1], data: c.pixels.iter().map(|p| p.to_array()).collect() };
         let tex = |h: &Headless, s: Slot| rgba(h.app.renderer.textures.get(&s).and_then(|t| t.pixels.clone()).as_deref().unwrap());

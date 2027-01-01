@@ -1367,6 +1367,31 @@ fn truncated_cache_files_are_misses_that_go() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture whose file stops before its end marker is unreadable, wherever it was cut; bytes after the marker
+/// are not damage.
+#[test]
+fn only_a_whole_jpeg_is_read_back() {
+    let dir = temp_dir("whole");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let img = gradient(160, 100, 3);
+    let full = encode_jpeg(&img).unwrap();
+    let mut longer = full.clone();
+    longer.extend_from_slice(b"\0\0trailing bytes");
+    let mut zeroed = full.clone();
+    let tail = zeroed.len() - 60;
+    zeroed[tail..].fill(0);
+    let cases: [(&[u8], bool); 5] =
+        [(&full, true), (&longer, true), (&full[..full.len() - 2], false), (&full[..full.len() * 3 / 4], false), (&zeroed, false)];
+    for (i, (bytes, whole)) in cases.into_iter().enumerate() {
+        let k = hash_bytes(&[i as u8, 7]);
+        assert!(d.put(k, &img));
+        let hex = k.to_string();
+        std::fs::write(dir.join(&hex[..2]).join(format!("{hex}.lcthumb")), bytes).unwrap();
+        assert_eq!(d.get(k).is_some(), whole, "case {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Jobs given a rank go first among jobs of their priority and pass no other; without one the order is what it always
 /// was: highest priority, newest first, also beside ranked jobs and after priorities change.
 #[test]

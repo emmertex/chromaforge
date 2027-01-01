@@ -24,6 +24,9 @@ const STEP: f32 = 1.2;
 const STILL: f32 = 6.0;
 /// After a pause this long (seconds) the wheel looks again for the photo under the pointer.
 const PAUSE: f64 = 0.5;
+/// A thumbnail that needs its original read waits until the size has been left alone this long (milliseconds), so
+/// the sizes a zoom only passes through read no raws.
+const REST_MS: f64 = 300.0;
 
 /// What changed the size.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -242,6 +245,10 @@ pub struct GridZoom {
     kept: Option<(View, u32, Anchor)>,
     drawn: Drawn,
     glide: Option<Glide>,
+    /// When the size last changed ([`crate::now_ms`]).
+    resized: Option<f64>,
+    /// The thumbnails (photo, size) waiting for the zoom to rest, so they are not asked about every frame.
+    pub(crate) deferred: std::collections::HashSet<(PhotoId, usize)>,
 }
 
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
@@ -249,6 +256,23 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 }
 
 impl GridZoom {
+    /// The size changed less than [`REST_MS`] ago.
+    pub(crate) fn zooming(&self) -> bool {
+        self.resized.is_some_and(|at| crate::now_ms() - at < REST_MS)
+    }
+
+    /// As if the zoom had been left alone long enough.
+    #[cfg(test)]
+    pub(crate) fn rest_now(&mut self) {
+        self.resized = None;
+    }
+
+    /// The size has just changed.
+    pub(crate) fn resize_now(&mut self) {
+        self.resized = Some(crate::now_ms());
+        self.deferred.clear();
+    }
+
     /// The slider or a key changed the size: hold a photo and glide.
     pub(crate) fn follow(&mut self, by: By) {
         self.asked = Some(by);
@@ -310,6 +334,22 @@ pub(crate) fn before_layout(app: &mut LccApp, ui: &egui::Ui, area: Rect, ids: &[
         let Some(size) = next_size(app, n > 0) else { break };
         app.ui.thumb_size = size;
         wheeled = true;
+    }
+    let seen = app.grid_zoom.drawn.size;
+    if app.session.stored_thumbs() && seen > 0.0 && seen != app.ui.thumb_size {
+        app.grid_zoom.resize_now();
+        // (the renders still waiting are for the size before: their cells ask again)
+        let off_screen = crate::panels::grid::SYNC_THUMB_PRIORITY;
+        // (but Auto Sync's, which are asked for once)
+        app.renderer.sync_asked_settle();
+        let sync = std::mem::take(&mut app.renderer.sync_asked);
+        app.renderer.reorder_thumbs(|id, priority, rank| (priority == off_screen || sync.contains(&id)).then_some((priority, rank)));
+        app.renderer.sync_asked = sync;
+    }
+    if let Some(at) = app.grid_zoom.resized.filter(|_| app.grid_zoom.zooming()) {
+        // (a frame when the zoom has come to rest, for what waits for it)
+        let left = (at + REST_MS - crate::now_ms()).clamp(0.0, REST_MS);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(left as u64 + 1));
     }
     let asked = app.grid_zoom.asked.take();
     if !ui.input(|i| i.pointer.any_down()) && app.grid_zoom.turn.as_ref().is_some_and(|t| t.by == By::Slider) {

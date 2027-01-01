@@ -4314,6 +4314,7 @@ impl Session {
             kept: None,
             placement: None,
             larger_face_keys: Vec::new(),
+            stored: None,
             latest_max_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
