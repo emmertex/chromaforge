@@ -50,8 +50,11 @@ const ALLOWED: &[(&str, &str)] = &[
     ("Witchcraft", "a product, company or licence name"),
     ("Eboda Colour", "a product, company or licence name"),
     ("Eboda", "a product, company or licence name"),
-    ("Apple M3 Max", "a product, company or licence name"),
     ("Metal", "a product, company or licence name"),
+    ("Vulkan", "a product, company or licence name"),
+    ("DirectX 12", "a product, company or licence name"),
+    ("Linux", "a product, company or licence name"),
+    ("Windows", "a product, company or licence name"),
     ("macOS", "a product, company or licence name"),
     ("Finder", "a product, company or licence name"),
     ("Android", "a product, company or licence name"),
@@ -131,7 +134,6 @@ const ALLOWED: &[(&str, &str)] = &[
     ("DCIM", "a file format, colour space or technical term"),
     ("wasm", "a file format, colour space or technical term"),
     ("Pixel Shift", "a file format, colour space or technical term"),
-    ("macos-arm64", "a file format, colour space or technical term"),
     ("Shift", "a key's name"),
     ("Ctrl", "a key's name"),
     ("Space", "a key's name"),
@@ -273,19 +275,57 @@ fn english_word(word: &str) -> bool {
     word.len() >= 2 && word.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+/// What a screen shows that depends on where the test runs, asked of whatever the screen asks, since no list could hold
+/// it: this computer's graphics cards, folders, name and platform, and the fonts this build carries.
+#[derive(Default)]
+struct Surroundings {
+    /// Taken out of a text wherever they stand.
+    parts: Vec<String>,
+    /// Taken out with what follows of a path below them.
+    folders: Vec<String>,
+    /// Short, and could be a word of a sentence: only a text that is nothing else.
+    whole: Vec<String>,
+}
+
+impl Surroundings {
+    fn here() -> Self {
+        let mut parts: Vec<String> = lcc_engine::gpu::adapters().into_iter().map(|card| card.name).collect();
+        parts.extend(lcc_engine::gpu::adapter_name());
+        parts.extend([crate::theme::font_credits(false), crate::theme::font_credits(true)]);
+        let mut folders = vec![crate::control::default_export_dir()];
+        folders.extend(lcc_engine::config::config_dir().map(|d| d.display().to_string()));
+        folders.extend(std::env::var_os("HOME").and_then(|h| h.into_string().ok()));
+        // the longest first: a card's name with its interface before the name alone, a folder before one it is in
+        for list in [&mut parts, &mut folders] {
+            list.retain(|p| p.len() > 1);
+            list.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        }
+        Surroundings { parts, folders, whole: vec![lcc_engine::device_sync::default_device_name(), lcc_engine::update::platform_text()] }
+    }
+}
+
 /// The words of three letters or more (shorter ones, "On" or "OK", are not checked) that are left of `text` once everything allowed is taken out.
-fn english(text: &str) -> bool {
+fn english(text: &str, around: &Surroundings) -> bool {
     // a translation that is the English on purpose, a shortcut or a command's id (the shortcut reference)
     if crate::i18n::translations(LANGUAGE).contains(text) || crate::shortcuts::parse(text).is_some() || command_id(text) {
+        return false;
+    }
+    if around.whole.iter().any(|w| w == text) {
         return false;
     }
     // the longest first, so that a short name takes nothing out of a longer one
     let mut allowed: Vec<String> = ALLOWED.iter().map(|(t, _)| lcc_brand::fill(t).replace("{env}", lcc_brand::ENV_PREFIX)).collect();
     allowed.sort_by_key(|t| std::cmp::Reverse(t.len()));
     let mut left = text.to_string();
-    // (the home folder is wherever the test runs)
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()).filter(|h| h.len() > 1) {
-        left = left.replace(&home, "");
+    for folder in &around.folders {
+        while let Some(at) = left.find(folder.as_str()) {
+            let end = at + folder.len();
+            let below = left.get(end..).filter(|rest| rest.starts_with(['/', '\\'])).map_or(0, |rest| rest.find(' ').unwrap_or(rest.len()));
+            left.replace_range(at..end + below, "|");
+        }
+    }
+    for part in &around.parts {
+        left = left.replace(part.as_str(), "|");
     }
     // a name is taken out only where it stands as a whole: not out of a word, and not out of an English phrase ("Best" leaves
     // "Best at:" as it is). Again until nothing changes, so that two names side by side both go.
@@ -311,10 +351,23 @@ fn english(text: &str) -> bool {
     left.as_bytes().windows(3).any(|w| w.iter().all(u8::is_ascii_alphabetic))
 }
 
-fn note(found: &mut BTreeMap<String, BTreeSet<String>>, text: &str, at: &str) {
-    let text = text.trim().replace('\n', " ");
-    if english(&text) {
-        found.entry(text).or_default().insert(at.to_string());
+fn note(painted: &mut BTreeMap<String, BTreeSet<String>>, text: &str, at: &str) {
+    painted.entry(text.trim().replace('\n', " ")).or_default().insert(at.to_string());
+}
+
+#[test]
+fn what_depends_on_the_computer_is_not_english_and_the_words_beside_it_still_are() {
+    // (only text to look at, in the form Windows writes it: never a file)
+    let folder = r"C:\Users\someone\Some Exports";
+    let around = Surroundings { parts: vec!["Some Card 9000 (Vulkan)".into()], folders: vec![folder.into()], whole: vec!["buildhost".into()] };
+    let card = "ვიდეობარათი: Some Card 9000 (Vulkan)".to_string();
+    let below = [format!(r"{folder}\plugins  (ნაგულისხმევი)"), format!("აქ: {folder}/plugins/more")];
+    for text in [card, format!("{folder}  (ნაგულისხმევი)"), "buildhost".into()].iter().chain(&below) {
+        assert!(!english(text, &around), "{text}");
+    }
+    let beside = ["Graphics card: Some Card 9000 (Vulkan)".to_string(), "Rename buildhost".into()];
+    for text in beside.iter().chain(&[format!("Exports go to {folder}"), format!(r"{folder}\plugins is full")]) {
+        assert!(english(text, &around), "{text}");
     }
 }
 
@@ -324,7 +377,7 @@ fn no_window_or_screen_shows_english_in_another_script() {
         lcc_testkit::skip!(Fonts, "built without a craft-fonts face for Georgian");
         return;
     }
-    let mut found = BTreeMap::new();
+    let mut painted = BTreeMap::new();
     let in_windows = crate::tests_worst_case::every_window(|name, window, dense, out| {
         let (_h, texts) = crate::tests_worst_case::open([1400.0, 3000.0], UiFontSize::Medium, dense, LANGUAGE, name, window);
         out.extend(texts.into_iter().map(|p| p.text.replace('\n', " ")));
@@ -334,7 +387,7 @@ fn no_window_or_screen_shows_english_in_another_script() {
         if let Some((at, text)) = line.split_once(": ")
             && !at.starts_with("whatsNew")
         {
-            note(&mut found, text, at);
+            note(&mut painted, text, at);
         }
     }
     let mut h = crate::tests_i18n_sweep::demo();
@@ -342,10 +395,16 @@ fn no_window_or_screen_shows_english_in_another_script() {
     h.app.ui.language = LANGUAGE;
     crate::tests_i18n_sweep::walk(&mut h, |screen, h| {
         if screen != "whatsNew" {
-            h.painted_text().iter().for_each(|text| note(&mut found, text, screen));
+            h.painted_text().iter().for_each(|text| note(&mut painted, text, screen));
         }
     });
     crate::i18n::set_language(Locale::En);
-    let lines: Vec<String> = found.iter().map(|(text, at)| format!("{text:?} on {}", at.iter().next().map_or("", String::as_str))).collect();
+    // (asked after the screens: the graphics card is listed and set up by then)
+    let around = Surroundings::here();
+    let lines: Vec<String> = painted
+        .iter()
+        .filter(|(text, _)| english(text, &around))
+        .map(|(text, at)| format!("{text:?} on {}", at.iter().next().map_or("", String::as_str)))
+        .collect();
     assert!(lines.is_empty(), "{} text(s) in English:\n{}", lines.len(), lines.join("\n"));
 }
