@@ -80,9 +80,10 @@ fn add_group(s: &mut Session, p: &Value) -> Result<Value> {
     if s.user_export_groups().len() >= MAX_GROUPS {
         return Err(bad(ID, "too many groups"));
     }
+    let before = (s.export_groups.clone(), s.export_presets.clone());
     s.settle_export_groups();
     s.export_groups.push(name);
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.export_groups, s.export_presets) = before)?;
     Ok(groups_json(s))
 }
 
@@ -93,6 +94,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     if new.is_empty() {
         return Err(bad(ID, "a group needs a name"));
     }
+    let before = (s.export_groups.clone(), s.export_presets.clone());
     s.settle_export_groups();
     let at = s.export_groups.iter().position(|g| same(g, name)).ok_or_else(|| bad(ID, format!("no group `{name}`")))?;
     let taken = BUILTIN_GROUPS.iter().any(|b| same(b, &new)) || s.export_groups.iter().enumerate().any(|(i, g)| i != at && same(g, &new));
@@ -105,7 +107,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(g) = s.export_groups.get_mut(at) {
         *g = new;
     }
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.export_groups, s.export_presets) = before)?;
     Ok(groups_json(s))
 }
 
@@ -113,16 +115,17 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.deleteGroup";
     let name = str_param(p, "name").map(str::trim).ok_or_else(|| bad(ID, "missing `name`"))?;
+    let before = (s.export_groups.clone(), s.export_presets.clone());
     s.settle_export_groups();
-    let before = s.export_groups.len();
+    let count = s.export_groups.len();
     s.export_groups.retain(|g| !same(g, name));
-    if s.export_groups.len() == before {
+    if s.export_groups.len() == count {
         return Err(bad(ID, format!("no group `{name}`")));
     }
     for x in s.export_presets.iter_mut().filter(|x| same(&x.group, name)) {
         x.group.clear();
     }
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.export_groups, s.export_presets) = before)?;
     Ok(groups_json(s))
 }
 
@@ -141,6 +144,7 @@ fn move_preset(s: &mut Session, p: &Value) -> Result<Value> {
     if !group.is_empty() && BUILTIN_GROUPS.iter().any(|b| same(b, &group)) {
         return Err(bad(ID, "the built-in groups hold only built-in presets"));
     }
+    let saved = (s.export_groups.clone(), s.export_presets.clone());
     s.settle_export_groups();
     if !group.is_empty() && !s.export_groups.iter().any(|g| same(g, &group)) {
         s.export_groups.push(group.clone());
@@ -154,7 +158,7 @@ fn move_preset(s: &mut Session, p: &Value) -> Result<Value> {
     .or_else(|| s.export_presets.iter().rposition(|y| same(&y.group, &group)).map(|i| i + 1))
     .unwrap_or(s.export_presets.len());
     s.export_presets.insert(to.min(s.export_presets.len()), x);
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.export_groups, s.export_presets) = saved)?;
     Ok(groups_json(s))
 }
 
@@ -162,12 +166,13 @@ fn move_preset(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_group(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.moveGroup";
     let name = str_param(p, "name").map(str::trim).ok_or_else(|| bad(ID, "missing `name`"))?;
+    let before = (s.export_groups.clone(), s.export_presets.clone());
     s.settle_export_groups();
     let at = s.export_groups.iter().position(|g| same(g, name)).ok_or_else(|| bad(ID, format!("no group `{name}`")))?;
     let g = s.export_groups.remove(at);
     let to = str_param(p, "before").and_then(|b| s.export_groups.iter().position(|x| same(x, b))).unwrap_or(s.export_groups.len());
     s.export_groups.insert(to, g);
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.export_groups, s.export_presets) = before)?;
     Ok(groups_json(s))
 }
 

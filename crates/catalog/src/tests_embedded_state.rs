@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::embedded_state::{
-    CAPTION, COPYRIGHT, EMBEDDED_ALL, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
+    CAPTION, COPYRIGHT, CREATOR, EMBEDDED_ALL, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
 };
 use crate::journal::{SNAPSHOT, decode_record, encode_record};
 use crate::{
@@ -163,10 +163,114 @@ fn observed_sets_a_baseline_only_on_equality_and_verifies_a_provisional_one() {
     assert!(!moved.seen.is_empty());
     assert_eq!(moved.state(&prints, EMBEDDED_ALL), EmbeddedState::FileNewer);
     assert_eq!(EmbeddedStamp::observed(Some(&moved), &catalog, &catalog), agreed);
+    // a baseline of both sides, which spell one value each their own way, stays when the file comes to state what the
+    // catalog did: only the catalog's half of one is made real by that
+    let label = |name: &str| EmbeddedSnapshot { label: name.into(), ..catalog.clone() };
+    let both = EmbeddedStamp { catalog: label("urgent").prints().to_vec(), file: label("red").prints().to_vec(), ..Default::default() };
+    let after = EmbeddedStamp::observed(Some(&both), &label("later"), &label("urgent"));
+    assert_eq!((&after.catalog, &after.file), (&both.catalog, &both.file));
+    assert_eq!(after.category(LABEL, label("later").prints()[LABEL]), EmbeddedCategoryState::Conflict);
     // a read clears the problem of the one before and keeps a standing refusal
     let failed = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&agreed), EmbeddedProblem::Unreadable) };
     let again = EmbeddedStamp::observed(Some(&failed), &catalog, &catalog);
     assert_eq!((again.problem, again.refused), (None, 9));
+}
+
+/// A record brought along to a written copy keeps the catalog's half, and of the file's only what the copy says too.
+#[test]
+fn a_repointed_record_takes_what_the_new_file_says_for_the_files_half() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let (catalog, prints) = side(&cat, id);
+    let with = |rating: u8, title: &str| EmbeddedSnapshot { rating, title: title.into(), ..catalog.clone() }.canonical();
+    let (agreed, edited) = (with(2, "Before"), with(2, "After"));
+    let old = EmbeddedStamp { problem: Some(EmbeddedProblem::ReadOnly), refused: 9, ..EmbeddedStamp::observed(None, &agreed, &agreed) };
+    // the same values: everything stays, the refusal included, and what waits goes on waiting
+    let same = old.repointed(&edited, Some(&agreed), None);
+    assert_eq!((&same.catalog, &same.file, same.problem, same.refused), (&old.catalog, &old.file, Some(EmbeddedProblem::ReadOnly), 9));
+    assert_eq!(same.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
+    // an older value, of a category with nothing waiting and of one with a change waiting: neither is newer than the
+    // catalog's, what waits still does, a later change is written, and the problem and the refusal were of the old file
+    let older = old.repointed(&edited, Some(&with(4, "Older")), None);
+    assert_eq!((&older.catalog, older.problem, older.refused), (&old.catalog, None, 0));
+    assert_eq!(older.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::Same);
+    assert_eq!(older.category(RATING, with(5, "After").prints()[RATING]), EmbeddedCategoryState::CatalogNewer);
+    assert_eq!(older.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
+    assert!(older.pending(&edited.prints(), EMBEDDED_ALL));
+    // a file that says what the catalog does now is agreed with
+    let written = old.repointed(&edited, Some(&edited), None);
+    assert_eq!(written.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::Same);
+    assert!(!written.pending(&edited.prints(), EMBEDDED_ALL));
+    // what a check had read as newer was of the other file
+    let moved = EmbeddedStamp::observed(Some(&old), &agreed, &with(5, "Before"));
+    let copy = moved.repointed(&agreed, Some(&with(2, "Before")), None);
+    assert_eq!(copy.category(RATING, agreed.prints()[RATING]), EmbeddedCategoryState::Same);
+    // a record of the catalog's half alone, refused for another file, waits again
+    let provisional = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&EmbeddedStamp::provisional(&prints)), EmbeddedProblem::Held) };
+    assert_eq!(provisional.repointed(&catalog, None, None), EmbeddedStamp::provisional(&prints));
+    // a file that is gone says so of the old place only
+    let gone = EmbeddedStamp::failed(Some(&old), EmbeddedProblem::Missing);
+    assert_eq!(gone.repointed(&agreed, Some(&agreed), None).problem, None);
+    // records too short or empty are no reason to fail
+    for odd in [EmbeddedStamp::default(), EmbeddedStamp { file: vec![1], seen: vec![0; 40], ..Default::default() }] {
+        let after = odd.repointed(&catalog, Some(&agreed), None);
+        assert!(after.file.len() <= EMBEDDED_CATEGORIES.len(), "{after:?}");
+    }
+}
+
+/// Only the content the app first wrote into, and the content it wrote last, are written copies of a photo's file.
+#[test]
+fn only_the_two_recorded_contents_are_written_copies() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let mut p = (**cat.photo(id).unwrap()).clone();
+    p.content_hash = Some("written".into());
+    assert_eq!(p.written_copy("written"), None, "the app never wrote this file");
+    p.rewritten = Some(Box::new(Rewritten { from: "first".into(), to: "written".into() }));
+    for (content, hash, copy) in [
+        (Some("written"), "first", Some("first")),
+        (Some("written"), "written", Some("written")),
+        // (whatever content the catalog has by now)
+        (Some("stranger"), "first", Some("first")),
+        (None, "written", Some("written")),
+        // the photo keeps its mark as a duplicate
+        (Some("written:dup7"), "first", Some("first:dup7")),
+        (Some("written"), "first:dup9", Some("first")),
+        // anything else, the current content included, is not one
+        (Some("stranger"), "stranger", None),
+        (Some("written"), "between", None),
+        (Some("written"), "firs", None),
+        (Some("written"), "", None),
+    ] {
+        p.content_hash = content.map(str::to_string);
+        assert_eq!(p.written_copy(hash).as_deref(), copy, "{content:?} {hash:?}");
+    }
+    // an empty `from` matches no file
+    p.rewritten = Some(Box::new(Rewritten { from: String::new(), to: "written".into() }));
+    assert_eq!(p.written_copy(""), None);
+}
+
+/// A photo's file has one other form once the app has written into it: the content before, or the content written.
+#[test]
+fn a_written_file_has_another_form_either_way() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let mut p = (**cat.photo(id).unwrap()).clone();
+    p.rewritten = Some(Box::new(Rewritten { from: "first".into(), to: "written".into() }));
+    for (hash, other) in [
+        (None, None),
+        (Some("written"), Some("first")),
+        (Some("first"), Some("written")),
+        (Some("first:dup7"), Some("written:dup7")),
+        (Some("another"), None),
+    ] {
+        p.content_hash = hash.map(str::to_string);
+        assert_eq!(p.other_content_hash().as_deref(), other, "{hash:?}");
+        assert_eq!(p.content_hashes().collect::<Vec<_>>(), hash.into_iter().chain(other).collect::<Vec<_>>(), "{hash:?}");
+    }
+    p.content_hash = Some("written".into());
+    p.rewritten = Some(Box::new(Rewritten { from: String::new(), to: "written".into() }));
+    assert_eq!(p.other_content_hash(), None);
 }
 
 #[test]
@@ -305,6 +409,11 @@ fn positions_within_rounding_are_the_same() {
     assert!(catalog.same(&file, GPS) && file.same(&catalog, GPS));
     assert!(!catalog.same(&at(48.8584, 2.294481), GPS), "thirty millionths of a degree is another place");
     assert!(!catalog.same(&at(48.8583704, 2.2945), GPS));
+    // two millionths of a degree apart is still the same place, on either axis (from zero the difference is exact)
+    for (d, same) in [(1.9e-6, true), (2.0e-6, true), (2.1e-6, false)] {
+        assert_eq!(at(0.0, 10.0).same(&at(d, 10.0), GPS), same, "latitude {d}");
+        assert_eq!(at(10.0, 0.0).same(&at(10.0, d), GPS), same, "longitude {d}");
+    }
     assert!(!catalog.same(&EmbeddedSnapshot::default(), GPS) && !EmbeddedSnapshot::default().same(&file, GPS));
     assert!(EmbeddedSnapshot::default().same(&EmbeddedSnapshot::default(), GPS));
     // a read of the two records them as agreeing, each under its own print
@@ -472,4 +581,130 @@ fn a_baseline_does_not_go_to_another_catalog() {
     assert_eq!((p.file_name.as_str(), &p.embedded), ("a.jpg", &None));
     assert!(!here.embedded_pending(p, EMBEDDED_ALL));
     assert!(cat.photo(id).unwrap().embedded.is_some(), "the source keeps its own");
+}
+
+// ---- the stored form: prints and category order are in every user's catalog (release 26.53.0) ----
+//
+// A stamp holds these numbers, and later builds compare against them. A failure here means every stamped photo would
+// read as changed, and with write-on-quit would wait to be written: don't update the numbers, keep the old rule, or
+// give the stamp a version and a way over from these.
+
+/// A photo whose values go through each step of the canonical form.
+fn pinned_photo() -> Photo {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "pinned.jpg".into() }, "pinned.jpg", "JPEG", 100, 100, "2026-12-06T00:00:00Z");
+    p.rating = 7;
+    p.flag = Flag::Pick;
+    p.meta.title = "  Dunes\r\nat dawn  ".into();
+    p.meta.caption = "First\rSecond".into();
+    p.meta.keywords = vec!["Animals | Dog".into(), " Beach ".into(), "beach".into(), "ÉTÉ".into(), "".into()];
+    p.meta.regions = vec![
+        region(lcc_meta::RegionKind::Pet, Some("Rex")),
+        region(lcc_meta::RegionKind::Face, Some(" Ada ")),
+        region(lcc_meta::RegionKind::Face, None),
+        region(lcc_meta::RegionKind::IgnoredFace, Some("Bob")),
+        region(lcc_meta::RegionKind::Focus, Some("Eye")),
+        region(lcc_meta::RegionKind::Other("Thing".into()), Some("Kite")),
+    ];
+    p.meta.creator = " Ada Example ".into();
+    p.meta.copyright = "(c) Ada".into();
+    p.meta.copyright_status = crate::CopyrightStatus::Copyrighted;
+    p.meta.gps = Some((-33.856_8, 151.215_3));
+    p
+}
+
+#[test]
+fn the_category_order_is_the_stored_one() {
+    assert_eq!(EMBEDDED_CATEGORIES, ["rating", "label", "pick", "title", "caption", "keywords", "people", "creator", "copyright", "gps"]);
+    assert_eq!([RATING, LABEL, PICK, TITLE, CAPTION, KEYWORDS, PEOPLE, CREATOR, COPYRIGHT, GPS], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(EMBEDDED_ALL, 0x03ff);
+}
+
+#[test]
+fn the_canonical_form_is_the_stored_one() {
+    let snap = EmbeddedSnapshot::of(&pinned_photo(), Some("  Urgent "));
+    assert_eq!(
+        snap,
+        EmbeddedSnapshot {
+            rating: 5,
+            pick: Flag::Pick,
+            label: "urgent".into(),
+            title: "Dunes\nat dawn".into(),
+            caption: "First\nSecond".into(),
+            keywords: vec!["animals|dog".into(), "beach".into(), "été".into()],
+            people: ["Thing\u{1f}Kite", "face\u{1f}Ada", "pet\u{1f}Rex", "region\u{1f}Bob", "region\u{1f}Eye"].map(String::from).to_vec(),
+            creator: "Ada Example".into(),
+            copyright: "(c) Ada".into(),
+            copyright_marked: Some(true),
+            gps: Some((-33.856_8, 151.215_3)),
+        }
+    );
+}
+
+#[test]
+fn the_prints_are_the_stored_ones() {
+    let full = EmbeddedSnapshot::of(&pinned_photo(), Some("  Urgent ")).prints();
+    let empty = EmbeddedSnapshot::default().prints();
+    let other = EmbeddedSnapshot { pick: Flag::Reject, copyright_marked: Some(false), ..Default::default() }.canonical().prints();
+    assert_eq!(
+        full,
+        [
+            15653410698980016976,
+            8637896813443803029,
+            16905571924252054550,
+            14879678786260533956,
+            12905325796323607443,
+            2387421966859427842,
+            12607427229337543742,
+            2428829988151997766,
+            417744762058413378,
+            5597426490827531350,
+        ]
+    );
+    assert_eq!(
+        empty,
+        [
+            15658197972608301545,
+            589734089773848310,
+            16906488916949793299,
+            591634045867018468,
+            586851170285246743,
+            12638147618137026400,
+            12638150916671911033,
+            587834133680678152,
+            2191388352356731343,
+            597404282890734446,
+        ]
+    );
+    assert_eq!((other[PICK], other[COPYRIGHT]), (16908459241787168961, 15240140190981688205));
+    // what a refusal is kept by, for all categories and for the default choice of them
+    assert_eq!((embedded_fold(&full, EMBEDDED_ALL), embedded_fold(&full, 0x01fb)), (1491180123756790876, 5016481009936145779));
+}
+
+/// A file that says "Red" where the label set calls red "Urgent" agrees with a catalog that says "urgent".
+#[test]
+fn a_colours_own_name_and_the_label_sets_name_for_it_agree() {
+    let label = |name: &str| EmbeddedSnapshot { label: name.into(), ..Default::default() }.canonical();
+    let state = |stamp: &EmbeddedStamp, now: &str| stamp.category(LABEL, label(now).prints()[LABEL]);
+    let observed =
+        |old: Option<&EmbeddedStamp>, catalog: &str, named: Option<&str>| EmbeddedStamp::observed_named(old, &label(catalog), &label("Red"), named);
+    // no baseline yet: the two names are one value, and each side keeps its own spelling
+    let agreed = observed(None, "urgent", Some("Urgent"));
+    assert_eq!(state(&agreed, "urgent"), EmbeddedCategoryState::Same);
+    assert_eq!(state(&agreed, "green"), EmbeddedCategoryState::CatalogNewer);
+    assert_eq!(observed(Some(&agreed), "urgent", Some("Urgent")), agreed, "a second look changes nothing");
+    // another colour in the catalog, or a text that stands for none: nothing to go by
+    for (catalog, named) in [("green", Some("Urgent")), ("urgent", None), ("", Some("Urgent"))] {
+        assert_eq!(state(&observed(None, catalog, named), catalog), EmbeddedCategoryState::Unknown, "{catalog:?} {named:?}");
+    }
+    // the catalog had that name at its provisional baseline and has moved since: the catalog's change
+    let imported = EmbeddedStamp::provisional(&label("urgent").prints());
+    let relabelled = observed(Some(&imported), "green", Some("Urgent"));
+    assert_eq!(state(&relabelled, "green"), EmbeddedCategoryState::CatalogNewer);
+    // it had another name then: nothing to go by
+    let other = EmbeddedStamp::provisional(&label("green").prints());
+    assert_eq!(state(&observed(Some(&other), "urgent", Some("Urgent")), "urgent"), EmbeddedCategoryState::Unknown);
+    // a baseline of both halves is not moved by it
+    let real = EmbeddedStamp { catalog: label("later").prints().to_vec(), file: label("red").prints().to_vec(), ..Default::default() };
+    let kept = observed(Some(&real), "urgent", Some("Urgent"));
+    assert_eq!((&kept.catalog, &kept.file), (&real.catalog, &real.file));
 }

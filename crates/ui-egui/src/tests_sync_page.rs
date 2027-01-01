@@ -270,6 +270,30 @@ fn once_only_what_cant_be_had_is_left_the_line_says_so_and_stays() {
     }
 }
 
+/// The sync record can't be read just now, or is still being read: the page says so, and doesn't offer to set up sync as
+/// if there had never been any.
+#[test]
+fn a_record_that_cannot_be_read_is_not_offered_to_be_set_up_again() {
+    let without_group = |extra: Value| {
+        let mut st = status(json!({"running": false, "last": 0, "error": null}));
+        let c = st["catalogue"].as_object_mut().unwrap();
+        c.insert("group".into(), Value::Null);
+        c.insert("collections".into(), json!([]));
+        c.extend(extra.as_object().unwrap().clone());
+        st
+    };
+    let offers = |h: &Headless| text(h).contains("Sync with");
+    for size in [[384.0, 832.0], [1200.0, 800.0]] {
+        let mut h = open(size, true, without_group(json!({})));
+        assert!(offers(&h), "never set up: {}", text(&h));
+        set(&mut h, without_group(json!({"error": "sync/replica.json can't be read: denied"})));
+        assert!(text(&h).contains("replica.json can't be read: denied"), "{}", text(&h));
+        assert!(!offers(&h), "{}", text(&h));
+        set(&mut h, without_group(json!({"opening": true})));
+        assert!(text(&h).contains("Opening your catalog") && !offers(&h), "{}", text(&h));
+    }
+}
+
 #[test]
 fn an_exchange_shows_how_far_it_got() {
     let mut st = status(running());

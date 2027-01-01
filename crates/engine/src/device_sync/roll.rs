@@ -88,6 +88,7 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     touched(&mut lib);
     lib.revision = None;
     s.device_sync.lib = Some(lib);
+    super::store::save_now(s);
     let v = out?;
     if v["on"] == true {
         scan_now(s);
@@ -119,6 +120,7 @@ fn ensure_collection(s: &mut Session, lib: &mut Lib, device_name: &str) {
     let album = match mapped {
         Some(a) => a,
         None => {
+            let _ = super::store::ready(s, lib);
             let aid = s.catalog.alloc_album_id();
             if s.apply_system(Op::AddAlbum { album: Album::new(aid, roll_name(device_name)) }).is_err() {
                 return;
@@ -131,6 +133,11 @@ fn ensure_collection(s: &mut Session, lib: &mut Lib, device_name: &str) {
         lib.replica.add_collection(&id, CollectionKind::CameraRoll, &roll_name(device_name), None, Grant::None, Some(album), now_ms());
     } else {
         lib.replica.albums.insert(id, album);
+    }
+    if mapped.is_none() {
+        // (before the catalogue's new collection is written, or it would pass for one the person made)
+        lib.dirty = true;
+        super::store::now(s, lib);
     }
 }
 

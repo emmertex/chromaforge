@@ -2450,3 +2450,35 @@ fn what_a_device_cannot_supply_is_counted_until_it_can() {
     assert_eq!(asked, [first.clone(), first]);
     assert_eq!(thumbs_and_lacks(&mut b, &ap), (1, 2, 1, 1));
 }
+
+/// While the replica of a large library is read (`super::opening`) the tick takes nothing in and starts nothing; when
+/// the reading breaks off it is done again.
+#[test]
+fn a_tick_waits_for_the_replica_that_is_being_read() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-opening-tick");
+    let mut s = session(&dir, "a", 36100 + (std::process::id() % 1000) as u16);
+    s.execute("sync.find", &json!({"on": true})).unwrap();
+    s.execute("sync.tick", &json!({})).unwrap();
+    super::flush(&mut s);
+    s.device_sync.lib = None;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _ = wait.recv();
+        panic!("the reading breaks off")
+    });
+    let seq = s.library.as_ref().unwrap().opened_seq;
+    s.device_sync.opening = Some(super::Opening { dir: super::library_dir(&s).unwrap(), seq, thread });
+    s.device_sync.hub.as_ref().unwrap().ask(super::Job::Missing { peer: "p".into(), key: "k".into(), lacks: None });
+    let v = s.execute("sync.tick", &json!({})).unwrap();
+    assert_eq!((&v["jobs"], &v["started"]), (&json!(0), &json!(0)), "{v}");
+    assert!(s.device_sync.opening.is_some() && s.device_sync.lib.is_none(), "still being read");
+    go.send(()).unwrap();
+    let t = Instant::now();
+    while s.device_sync.lib.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(20), "read again");
+        s.execute("sync.tick", &json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.device_sync.opening.is_none());
+    assert!(s.device_sync.lib.as_ref().unwrap().missing.contains_key(&("p".to_string(), "k".to_string())), "and what was asked meanwhile is done");
+}

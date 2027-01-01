@@ -426,6 +426,7 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
     if dry || (effects.is_empty() && dividers.is_empty()) {
         return Ok((rows, div_rows));
     }
+    let before = s.mask_effects.clone();
     s.mask_effects.retain(|e| !(e.is_empty() && dividers.iter().any(|(d, _)| d.effect.name.eq_ignore_ascii_case(&e.name))));
     // as `upsert`, with the names indexed once (the first of two same-named effects)
     let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -446,7 +447,7 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
             }
         }
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok((rows, div_rows))
 }
 
@@ -527,8 +528,7 @@ pub fn read_capped(path: &str) -> std::result::Result<Vec<u8>, String> {
 
 pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.importEffects";
-    let mut paths: Vec<String> =
-        p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let mut paths = super::lenient_strs(p, "paths").unwrap_or_default();
     if let Some(x) = str_param(p, "path") {
         paths.push(x.to_string());
     }
@@ -563,13 +563,8 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.exportEffects";
-    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing `path`"))?;
-    let mut path = std::path::PathBuf::from(path);
-    if path.extension().is_none() {
-        path.set_extension(EFFECT_EXT);
-    }
-    let names: Option<Vec<String>> =
-        p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let path = super::export_path(p, EFFECT_EXT).ok_or_else(|| bad(C, "missing `path`"))?;
+    let names = super::lenient_strs(p, "names");
     let group = str_param(p, "group").map(str::trim);
     let chosen: Vec<&MaskEffect> = s
         .mask_effects
@@ -580,11 +575,9 @@ pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
     if chosen.is_empty() {
         return Err(bad(C, "no effect presets to export"));
     }
-    let target = path.to_string_lossy();
-    s.check_write_target(&target).map_err(|e| bad(C, e))?;
     let text = serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": 2, "effects": chosen}))
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
-    crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
+    super::write_export(s, &path, text.as_bytes(), C)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
 

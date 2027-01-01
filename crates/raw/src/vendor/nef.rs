@@ -8,7 +8,7 @@
 //! Nikon tag-name documentation (`0x000c` WB_RBLevels, `0x003d` BlackLevel, `0x0096` NEFLinearizationTable); no
 //! ExifTool code or tables were taken, except the two ColorBalance offsets noted at [`COLOR_BALANCE`].
 
-use super::{active_rows, coolpix, nefc, nefhe, white_from_data};
+use super::{active_rows, coolpix, maker_note, nefc, nefhe, white_from_data};
 use crate::tiffraw::{Packing, check_image, read_image};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
@@ -169,12 +169,7 @@ pub(crate) enum Stated {
 /// having a window is [`Stated::Nothing`], which callers treat as "not stated".
 pub(crate) fn stated_window(bytes: &[u8]) -> Stated {
     let Ok(tiff) = Tiff::parse(bytes) else { return Stated::Nothing };
-    let make = tiff.ifds.first().and_then(|i| i.string(t::MAKE)).unwrap_or_default();
-    let Some(mn) =
-        tiff.exif().and_then(|x| x.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make))
-    else {
-        return Stated::Nothing;
-    };
+    let Some(mn) = maker_note(bytes, &tiff) else { return Stated::Nothing };
     let Some(values) = mn.ifd.u64s(CROP_HI_SPEED) else { return Stated::Nothing };
     match window_from_crop_hi_speed(&values) {
         Some((sensor, origin, size)) => Stated::Window(sensor, origin, size),
@@ -411,8 +406,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let (w, h) = (info.width as usize, info.height as usize);
     let bits = info.bits() as u32;
     let make = ifd0.string(t::MAKE).unwrap_or_default();
-    let mn =
-        tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
+    let mn = maker_note(bytes, &tiff);
     if let Some(strip) = small_raw_strip(&info, bytes.len(), mn.as_ref()) {
         return small_raw(bytes, &tiff, &info, strip, mode);
     }

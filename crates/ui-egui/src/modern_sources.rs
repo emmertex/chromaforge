@@ -48,7 +48,10 @@ pub(crate) fn title(app: &mut LccApp, ui: &mut egui::Ui, title_rect: Rect, heade
     let hit = title_rect.union(chevron).expand2(vec2(8.0, 6.0));
     let r = ui.interact(hit, Id::new("modern-sources-title"), Sense::click()).on_hover_text(crate::i18n::tr("Show a collection"));
 
-    let tapped = ui.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| hit.contains(p)));
+    // (Modern's canvas lies over the grid and may take the click, so the pointer is read too; not where something else,
+    // such as Settings, a menu or a popup, is in front of the title)
+    let at = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+    let tapped = at.is_some_and(|p| hit.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
     register(ui.ctx(), "button:modernSources", hit);
     ui.ctx().data_mut(|d| {
         d.insert_temp(Id::new("modern-sources-title"), hit);
@@ -59,6 +62,10 @@ pub(crate) fn title(app: &mut LccApp, ui: &mut egui::Ui, title_rect: Rect, heade
     let last = ui.ctx().data(|d| d.get_temp::<u64>(Id::new("modern-sources-toggled")));
     if (r.clicked() || tapped) && last != Some(frame) {
         set_open(ui.ctx(), !is_open(ui.ctx()));
+    }
+    // the list is a layer of its own: left open it would lie over a dialog
+    if is_open(ui.ctx()) && crate::keyboard::modal_open(app) {
+        set_open(ui.ctx(), false);
     }
     if is_open(ui.ctx()) {
         picker(app, ui.ctx(), pos2(header.left() + 12.0, header.bottom()));

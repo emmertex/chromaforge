@@ -1546,6 +1546,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/genfill.rs::on_record::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast::Add your {} API key in Settings → Generative Fill first.",
    "class": "guidance"
   },
@@ -1608,6 +1612,10 @@
   {
    "key": "crates/ui-egui/src/panels/genfill_send.rs::failed::toast_error::Generative Fill failed: {e}",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::plan::toast::Fetching results the service already has. Nothing is sent.",
+   "class": "progress"
   },
   {
    "key": "crates/ui-egui/src/panels/genfill_send.rs::body::toast_error::<e>",

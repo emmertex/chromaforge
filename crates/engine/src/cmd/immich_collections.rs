@@ -237,6 +237,8 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
         })
         .collect();
     let Some(mut lib) = s.device_sync.lib.take() else { return };
+    let _ = crate::device_sync::store::ready(s, &mut lib);
+    let at = s.pending_log.len();
     let now = now_ms();
     let me = lib.replica.device.clone();
     let set = set_id(&l.user);
@@ -294,6 +296,8 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
     }
     touched(&mut lib);
     catalog::reconcile(s, &mut lib);
+    crate::device_sync::store::one_record(s, at);
+    crate::device_sync::store::now(s, &mut lib);
     s.device_sync.lib = Some(lib);
     link.sort();
     link.dedup();

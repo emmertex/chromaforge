@@ -37,7 +37,7 @@ fn finite_f32(v: f64) -> Option<f32> {
 /// What Lightroom writes for a lens the camera knew nothing of: one without electrical contacts, like a manual-focus
 /// Nikon AI or AI-S lens. Such a lens has no name here, as when its file is read (`lcc_meta::lens_spec_name`).
 const LIGHTROOM_UNKNOWN_LENS: &str = "0.0 mm f/0.0";
-fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
+pub(crate) fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);

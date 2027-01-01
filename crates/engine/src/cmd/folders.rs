@@ -125,12 +125,24 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(bad(c, format!("no library photo is in {from}")));
     }
+    let moving: std::collections::HashSet<PhotoId> =
+        ops.iter().filter_map(|op| if let Op::Relink { id, .. } = op { Some(*id) } else { None }).collect();
+    s.record_embedded_write_of(|id| moving.contains(&id))?;
     let found = ops.iter().filter(|o| matches!(o, Op::Relink { source: Source::File { path }, .. } if Path::new(path).is_file())).count();
+    // (a file at the new place can be a written copy of a photo, from before or after the write)
+    let (mut copies, mut repointed) = (Vec::new(), Vec::new());
+    for op in &ops {
+        let Op::Relink { id, source: Source::File { path }, .. } = op else { continue };
+        if crate::embedded_sync::repoint_written_copy(&s.catalog, *id, path, None, &mut copies) {
+            repointed.push(*id);
+        }
+    }
     ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
+    ops.extend(copies);
     // what the library knows about the folder (and those inside it) goes along, in the same step;
     // what it knows about a folder already at the new place stays
     ops.extend(s.catalog.folder_records_relocate(&from, to));
-    s.commit("Update Folder Location", Op::Batch { ops })?;
+    s.commit_repointing("Update Folder Location", Op::Batch { ops }, repointed)?;
     super::browse::follow_folder(s, &from, to);
     Ok(json!({"relinked": n, "found": found, "path": to}))
 }
@@ -197,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Folder Location",
             [],
             None,
-            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}",
+            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}. Where the app has written metadata into a photo's image file and the file at `to` has another length than the one on record, it is read whole (no other file is opened): one that is, by its content, that file from before the write or after it gives the photo that content, and its record of how its metadata stood to the file's is brought to it (the catalog's values stay, what waits to be written goes on waiting). For every other file the record stays as it is",
             always,
             relocate
         ),

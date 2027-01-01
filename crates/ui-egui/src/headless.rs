@@ -491,6 +491,7 @@ impl Headless {
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()
+            || crate::import_check::busy(&self.app)
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.folder_poll.task.is_some()
@@ -5311,26 +5312,8 @@ mod tests {
         let mut h = demo([1200.0, 900.0]);
         let t = Duration::from_secs(10);
         std::fs::create_dir_all(&dir).unwrap();
-        let img = lcc_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
-        let png = lcc_engine::export::encode_image(
-            &img,
-            &lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() },
-        )
-        .unwrap();
-        std::fs::write(dir.join("a.png"), &png).unwrap();
-        // a scan that can't finish until the test lets it: the probe waits on a flag
-        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let g = gate.clone();
-        h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
-        }));
-        let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
-        assert_eq!(r["result"]["scanning"], true, "{r}");
+        // a scan that can't finish: listing reads no file, so no probe can hold a real one open
+        let stalled = crate::import::stall_scan(&mut h.app);
         let r = h.request("engine.execute", json!({"command": "file.addFromDevice", "params": {"path": dir.to_string_lossy()}}), t);
         assert_ne!(r["ok"], true, "a second scan is refused: {r}");
         assert!(!h.app.scan.as_ref().unwrap().copy, "the running scan keeps its options");
@@ -5344,7 +5327,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         assert!(h.app.scan.is_none(), "✕ closes the scan at once");
-        gate.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(stalled);
         h.settle(SETTLE);
         assert!(h.app.ui.dialog.is_none(), "a cancelled scan opens no review");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6676,6 +6659,55 @@ mod tests {
         assert_eq!(h.app.session.cache_mb, 512);
     }
 
+    /// Settings ▸ Performance gains rows once the graphics cards are listed, which moves everything below them: wait for
+    /// that before aiming a click there.
+    fn wait_for_graphics_cards(h: &mut Headless) {
+        // (ask for the listing itself: the GPU switch is the whole process's, and another test may have it off)
+        assert!(h.step_until(SETTLE, |_| lcc_engine::gpu::adapters_or_list_later().is_some()), "the graphics cards are listed");
+        h.step();
+        h.step();
+    }
+
+    /// A row that appears above the size field (as the graphics cards' rows do once the cards are listed) must not end
+    /// the edit and save half a number.
+    #[test]
+    fn a_row_appearing_above_keeps_a_cache_size_being_typed() {
+        let mut h = demo([1300.0, 820.0]);
+        let t = Duration::from_secs(10);
+        // the export cards row, hidden while exports run on the CPU: it comes and goes on a computer with any cards
+        h.app.ui.settings.export_cards = lcc_engine::export::ExportCards::Editing;
+        h.app.ui.settings.export_cpu_only = true;
+        h.request("ui.key", json!({"key": ",", "cmd": true}), t);
+        h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
+        crate::settings_screen::reveal(&mut h, "button:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "button:settingsCacheCustom"}), t);
+        h.step();
+        crate::settings_screen::reveal(&mut h, "drag:settingsCacheCustom");
+        h.request("ui.clickWidget", json!({"id": "drag:settingsCacheCustom"}), t);
+        h.step();
+        let before = h.app.session.cache_mb;
+        h.request("ui.key", json!({"key": "a", "cmd": true}), t);
+        h.request("ui.text", json!({"text": "1"}), t);
+        h.step();
+        let top = |h: &Headless| h.app.widgets.iter().rev().find(|(w, _)| w == "drag:settingsCacheCustom").map(|(_, r)| r.top());
+        let was = top(&h);
+        h.app.ui.settings.export_cpu_only = false;
+        h.step();
+        h.step();
+        assert_ne!(top(&h), was, "the row appeared and moved the field");
+        assert_eq!(h.app.session.cache_mb, before, "still being typed");
+        h.request("ui.text", json!({"text": "6"}), t);
+        h.step();
+        h.request("ui.key", json!({"key": "enter"}), t);
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.cache_mb, 16384, "the whole number is saved");
+        // the export choices are the whole process's: put them back for the other tests
+        h.app.ui.settings.export_cards = Default::default();
+        h.step();
+    }
+
     /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
     /// the engine; the delete confirmation guards ⌫.
     #[test]
@@ -6716,6 +6748,7 @@ mod tests {
         assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
         // Performance: the thumbnail cache size goes to the library preferences
         h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
+        wait_for_graphics_cards(&mut h);
         crate::settings_screen::reveal(&mut h, "button:settingsCache-1");
         h.request("ui.clickWidget", json!({"id": "button:settingsCache-1"}), t);
         assert_eq!(h.app.session.cache_mb, 512);

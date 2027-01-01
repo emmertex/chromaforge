@@ -473,7 +473,7 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         _ => Flag::None,
     };
     let label = text(&src.image, "colorLabels");
-    p.label = ctx.catalog.label_from_name(label);
+    p.label = ctx.catalog.label_from_file(label);
     // (a name that means nothing here says nothing about the label the photo has)
     if p.label.is_none() && !label.trim().is_empty() {
         p.label = had_label;

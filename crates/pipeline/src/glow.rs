@@ -199,14 +199,10 @@ impl Halo {
             [-0.5 * t * t2 + t2 - 0.5 * t, 1.5 * t * t2 - 2.5 * t2 + 1.0, -1.5 * t * t2 + 2.0 * t2 + 0.5 * t, 0.5 * t * t2 - 0.5 * t2]
         };
         let (wx, wy) = (w(tx), w(ty));
-        let p = |x: isize, y: isize| {
-            let (xx, yy) = (x.clamp(0, self.proxy.width as isize - 1) as usize, y.clamp(0, self.proxy.height as isize - 1) as usize);
-            self.proxy.data[yy * self.proxy.width + xx]
-        };
         let mut out = [0.0f32; 3];
         for (j, wy) in wy.iter().enumerate() {
             for (i, wx) in wx.iter().enumerate() {
-                let tap = p(x0 + i as isize - 1, y0 + j as isize - 1);
+                let tap = self.proxy.get_clamped(x0 + i as isize - 1, y0 + j as isize - 1);
                 for k in 0..3 {
                     out[k] += tap[k] * wx * wy;
                 }

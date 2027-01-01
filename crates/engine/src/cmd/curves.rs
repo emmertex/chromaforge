@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     CommandSpec, MAX_USER_LIST_ENTRIES, NameFault, always, bad, cmd, has_active, name_fault, name_key, name_param, paths_param, read_file_capped,
-    same_name, save_prefs_or_restore, str_list_opt, str_param,
+    same_name, save_prefs_or_restore, str_list_opt,
 };
 use crate::{Result, Session};
 
@@ -860,11 +860,7 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.exportPresets";
-    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing `path`"))?;
-    let mut path = std::path::PathBuf::from(path);
-    if path.extension().is_none() {
-        path.set_extension(CURVE_PRESET_EXT);
-    }
+    let path = super::export_path(p, CURVE_PRESET_EXT).ok_or_else(|| bad(C, "missing `path`"))?;
     let names = str_list_opt(p, "names", C)?;
     // (the names asked for that no preset has, so a typo is told and not silently left out)
     let (candidates, unmatched): (Vec<CurvePreset>, Vec<String>) = match &names {
@@ -891,10 +887,8 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
         let why: Vec<String> = skipped.iter().map(|(n, w)| format!("`{n}`: {w}")).collect();
         return Err(bad(C, format!("none of the presets can be exported ({})", why.join("; "))));
     }
-    let target = path.to_string_lossy();
-    s.check_write_target(&target).map_err(|e| bad(C, e))?;
     let json = to_file(&chosen).map_err(|e| bad(C, e))?;
-    crate::export::write_file_durable(&target, json.as_bytes()).map_err(crate::EngineError::Other)?;
+    super::write_export(s, &path, json.as_bytes(), C)?;
     Ok(json!({
         "path": path.display().to_string(),
         "count": chosen.len(),

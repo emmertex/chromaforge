@@ -11,7 +11,7 @@ const SETTLE: Duration = Duration::from_secs(60);
 
 fn screen(example: bool, command: &str, params: serde_json::Value) -> (Headless, String) {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
-    app.example_machine = example;
+    app.example_machine = example.then(|| Box::new(example_machine::Machine::pictures()));
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     let r = h.request("engine.execute", json!({"command": command, "params": params}), SETTLE);
     assert_eq!(r["ok"], true, "{r}");
@@ -60,7 +60,7 @@ fn settings_ai_models_shows_a_made_up_model_folder_only_when_asked() {
 #[test]
 fn the_made_up_computer_has_found_and_paired_no_device() {
     let mut status = json!({"found": [{"name": "a"}], "paired": [{"name": "b"}], "offers": [{}], "addresses": ["10.0.0.2:1"]});
-    example_machine::sync_status(&mut status);
+    example_machine::sync_status(&mut status, example_machine::DEVICE_NAME);
     for list in ["found", "paired", "offers"] {
         assert_eq!(status[list], json!([]), "{list}");
     }

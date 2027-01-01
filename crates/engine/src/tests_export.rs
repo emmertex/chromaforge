@@ -3225,3 +3225,62 @@ fn a_full_size_preview_goes_where_its_memory_fits() {
     let ram = crate::memory::installed_ram().unwrap_or(usize::MAX);
     assert!(full_preview_limit() <= crate::memory::budget() && full_preview_limit() <= ram / 4);
 }
+
+/// The HDR side of a preview holds the exported file's own gain map: three channels and a headroom no higher than the
+/// HDR picture reaches for JPEG, one channel for AVIF.
+#[test]
+fn an_hdr_previews_gain_map_is_the_exported_files() {
+    use crate::export::{Destination, prepare_export, run_batch};
+    use crate::export_hdr_preview::HdrLayer;
+    use lcc_codecs::gainmap;
+    let dir = temp_dir("hdr-preview-map");
+    // a bright, saturated red beside a grey: the colour a one-channel map loses
+    let picture = lcc_raster::Rgba8::from_fn(96, 64, |x, _| if x < 48 { [255, 0, 0, 255] } else { [128, 128, 128, 255] });
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&picture), &Default::default()).unwrap();
+    let source = dir.join("red.png");
+    std::fs::write(&source, png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+
+    for (name, format, channels) in [("a.jpg", "jpeg", 3), ("a.avif", "avif", 1)] {
+        let o = ExportOptions::from_json(&json!({"format": format, "hdr": true, "hdrMode": "gainMap", "quality": 92}));
+        let prepared = prepare_preview_at(&mut s, id, &o, u32::MAX).unwrap().keep_hdr(true);
+        let preview = prepared.preview_until(&|| false).unwrap();
+        let peak = match &preview.hdr.as_ref().unwrap().samples {
+            lcc_pipeline::DeepSamples::F32(v) => v.iter().copied().fold(1.0f32, f32::max),
+            lcc_pipeline::DeepSamples::U16(_) => panic!("a float HDR picture"),
+        };
+        let (sdr, layer) = HdrLayer::split(preview, &o, &|| Ok(())).unwrap();
+        let Some(HdrLayer::Gain { map, meta }) = layer else { panic!("{format}: a gain map") };
+        assert_eq!((map.channels, meta.multichannel), (channels, channels == 3), "{format}");
+        if channels == 3 {
+            assert!(meta.alternate_headroom <= peak.log2() + 1e-3, "headroom {} over a peak of {peak}", meta.alternate_headroom);
+        }
+
+        let item = prepare_export(&mut s, id, &o, 1).unwrap();
+        let out = dir.join(name).to_string_lossy().to_string();
+        let to = Destination::on_disk(dir.to_string_lossy().to_string(), Some(out.clone()));
+        let mut write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+        let done = run_batch(vec![item], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), true, &mut |_, _| true);
+        assert!(std::path::Path::new(&out).exists(), "{done:?}");
+        let file = std::fs::read(&out).unwrap();
+
+        // the preview's map, written as the export writes it, decodes to the file's
+        let image = lcc_codecs::EncodeImage::rgba8(&sdr);
+        if format == "jpeg" {
+            let file = gainmap::read_jpeg(&file).unwrap();
+            let again = gainmap::encode_jpeg(&image, &map, &meta, o.quality, lcc_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+            let again = gainmap::read_jpeg(&again).unwrap();
+            assert_eq!((again.meta, again.gain), (file.meta, file.gain));
+        } else {
+            let file = gainmap::read_avif(&file).unwrap();
+            let again = lcc_codecs::encode_avif_gain_map(&image, &map, &meta, o.quality, 8, &Default::default()).unwrap();
+            let again = gainmap::read_avif(&again).unwrap();
+            assert_eq!((again.meta, again.gain), (file.meta, file.gain));
+        }
+    }
+}

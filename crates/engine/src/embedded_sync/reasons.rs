@@ -19,7 +19,7 @@ reasons! {
     READ_ONLY = "the file is read-only";
     NOT_PERMITTED = "you do not have permission to change the file";
     READ_ONLY_VOLUME = "the file is on a read-only volume";
-    OTHER_OWNER = "the file belongs to another user or group, which a rewrite would change";
+    OTHER_OWNER = lcc_catalog::safe_file::OWNER_NOT_KEPT;
     TOO_LARGE = "the file is too large to be rewritten";
     EXTENDED_XMP = "its XMP continues in an extended packet, which is not supported";
     NEW_HEADER = "its new JPEG header would not be readable";
@@ -27,6 +27,8 @@ reasons! {
     FILE_CHANGED = "the file changed while it was being read: try again";
     PHOTO_GONE = "the photo was moved or changed since this was planned";
     PHOTO_CHANGED = "the photo changed while its file was being read: read it again";
+    /// Two records of one file: the job writes it for the first.
+    SAME_FILE = "it is the same file as another photo, which is written";
     INTERNAL = "an internal error ended the work on its file";
     /// A sync leaves a photo both sides changed.
     CONFLICT = "both sides changed: say which one wins";
@@ -36,12 +38,15 @@ reasons! {
     NO_BASELINE = "there is no baseline to say which side is newer: read or write it";
     /// A flush leaves a change that waited: the photo had no baseline its file still agrees with.
     OTHERWISE = "the file says something else, and there is no baseline to say which side is newer: read or write the photo";
+    PACKET_CUT_OFF = "its XMP packet is cut off or too large to be read whole";
     /// The parser's words follow.
     PACKET_UNREADABLE = "its XMP packet can't be read:";
     /// The names of the categories follow.
     ALSO_CHANGES = "writing it would also change what the file says of:";
     /// The error follows.
     NOT_RECORDED = "the file was written, but the catalog could not record it:";
+    /// The rest of a job after one of those.
+    CATALOG_UNSAVED = "not written: the catalog could not be saved";
     /// [`lcc_catalog::safe_file`] left the original.
     CHANGED_MEANWHILE = lcc_catalog::safe_file::CHANGED_MEANWHILE;
     READ_BACK_DIFFERENT = lcc_catalog::safe_file::READ_BACK_DIFFERENT;

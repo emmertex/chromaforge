@@ -588,3 +588,58 @@ fn the_problem_window_of_a_catalog_that_will_not_open_knows_it_has_backups() {
     assert!(!other.has_backups && !other.can_undo_restore);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A restore that does not happen says why, leaves the catalog open as it was, and drops a quit asked for while it ran,
+/// so the reason can be read.
+#[test]
+fn a_restore_that_fails_says_why_and_the_app_stays_open() {
+    let root = temp("restore-failed");
+    let mut app = app_in(&root.join("Lib"));
+    let before = app.session.catalog.len();
+    let not_a_backup = root.join("empty-backup");
+    std::fs::create_dir_all(&not_a_backup).unwrap();
+    app.run("catalog.restoreStart", json!({"backup": not_a_backup.to_string_lossy(), "confirm": true})).unwrap();
+    assert!(app.session.restore_running());
+    assert!(!crate::panels::notices::may_close(&mut app));
+    let ctx = egui::Context::default();
+    let mut waited = 0;
+    while crate::restore_ui::hold(&mut app, &ctx) {
+        waited += 1;
+        assert!(waited < 6000, "the restore did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.session.library.is_some() && !app.session.restore_running(), "open again");
+    assert_eq!(app.session.catalog.len(), before);
+    assert!(app.library_problem.is_none(), "nothing moved: {:?}", app.library_problem);
+    assert!(app.ui.toasts.iter().any(|t| t.kind == crate::ToastKind::Error), "{:?}", app.ui.toasts);
+    assert!(!app.ui.quit && !app.quit_after_restore && app.quit_prompt.is_none(), "the quit is dropped");
+    app.session.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An undo that is refused changes nothing; one that brings back a catalog that will not open leaves no catalog open, and
+/// the window that says what was left comes up.
+#[test]
+fn an_undo_that_leaves_the_catalog_unopenable_puts_up_the_problem_window() {
+    let root = temp("restore-undo-fails");
+    let lib = root.join("Lib");
+    let mut app = app_in(&lib);
+    // there is no restore to undo yet
+    assert!(app.run("catalog.restoreUndo", json!({})).is_err());
+    assert!(app.session.library.is_some() && app.library_problem.is_none(), "{:?}", app.library_problem);
+    let backup = app.run("catalog.backup", json!({})).unwrap()["backup"].as_str().unwrap().to_string();
+    app.session.close_library().unwrap();
+    // a session that holds no library, as after one that failed to open (closing only saves; this lets the library go)
+    app.session = lcc_engine::Session::new().with_fs();
+    // restored over a catalog that will not open, then undone: the damaged store comes back
+    std::fs::write(lib.join("catalog.redb"), b"not a store").unwrap();
+    let library = lib.to_string_lossy().to_string();
+    app.session.execute("catalog.restore", &json!({"library": library, "backup": backup, "confirm": true})).unwrap();
+    assert!(app.session.library.is_some() && app.library_problem.is_none(), "restored and open: {:?}", app.library_problem);
+    let e = app.run("catalog.restoreUndo", json!({"library": library})).unwrap_err();
+    assert!(e.contains("can't be opened"), "{e}");
+    assert!(app.session.library.is_none());
+    let problem = app.library_problem.as_ref().expect("the window of a catalog left closed");
+    assert!(problem.path.ends_with("Lib") && problem.error.contains("can't be opened"), "{problem:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

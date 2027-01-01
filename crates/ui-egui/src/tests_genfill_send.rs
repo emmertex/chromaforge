@@ -22,10 +22,15 @@ struct Rig {
 
 /// The app on the Remove tool's Generative mode with `areas` painted areas, the first selected, and a key for OpenAI.
 fn rig(tag: &str, areas: usize) -> Rig {
+    rig_sized(tag, areas, 900.0)
+}
+
+/// [`rig`] in a window `height` tall.
+fn rig_sized(tag: &str, areas: usize, height: f32) -> Rig {
     let dir = lcc_testkit::TempDir::new(tag);
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
     let services = Services { png: None, ..Default::default() };
-    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, 900.0], 1.0);
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), services), [1400.0, height], 1.0);
     h.app.session.genfill.keys = lcc_engine::genfill::key_store(Some(dir.join("genfill-keys.json")));
     h.app.session.genfill.mock = Some(mock.base.clone());
     set_key_by_user(&mut h.app.session, "openai", Some(KEY)).unwrap();
@@ -247,4 +252,40 @@ fn a_key_press_on_the_panel_button_opens_the_dialog() {
     r.key(egui::Key::Enter);
     assert!(r.dialog_open(), "{:?}", r.h.app.ui.dialog);
     assert_eq!(r.posts(), 0);
+}
+
+/// A result the service still holds is listed in the panel. Fetching it sends nothing, and only the person's own
+/// click throws it away.
+#[test]
+fn a_waiting_result_is_listed_and_only_the_person_throws_it_away() {
+    for press in ["genfillRecordThrow-0", "genfillRecordFetch-0"] {
+        // (tall enough that the panel's last rows are on screen)
+        let mut r = rig_sized("genfill-on-record", 1, 1400.0);
+        let photo = r.h.app.session.active().unwrap();
+        set_key_by_user(&mut r.h.app.session, "bfl", Some(KEY)).unwrap();
+        r.h.app.ui.genfill_provider = "bfl".into();
+        // (the panel's list of services is a second old at most)
+        r.h.app.ui.genfill.providers = None;
+        r.let_it_arm();
+        // the picture is made and does not arrive (every try of it)
+        r.mock.drop_next("/v1/get_result", 3);
+        r.click("button:genfillRemove");
+        if r.dialog_open() {
+            r.let_it_arm();
+            r.click("button:genfillSend");
+        }
+        assert_eq!(r.h.app.session.genfill_on_record(photo).len(), 1, "{press}");
+        let sent = r.posts();
+        if press.starts_with("genfillRecordThrow") {
+            r.click("button:genfillRecordDismiss-0");
+            // a script's click does not throw it away
+            r.request("ui.clickWidget", json!({"id": "button:genfillRecordThrow-0"}));
+            assert_eq!(r.h.app.session.genfill_on_record(photo).len(), 1);
+        }
+        r.click(&format!("button:{press}"));
+        assert_eq!(r.h.app.session.genfill_on_record(photo).len(), 0, "{press}");
+        assert_eq!(r.posts(), sent, "{press}: nothing is sent by it");
+        let filled = r.h.app.session.develop_of(photo).unwrap().spots[0].generated.is_some();
+        assert_eq!(filled, press.starts_with("genfillRecordFetch"), "{press}");
+    }
 }

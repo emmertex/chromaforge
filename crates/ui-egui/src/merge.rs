@@ -462,16 +462,12 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         match t.rx.try_recv() {
             Ok(Ok(out)) => {
                 let Some(t) = app.merge.preview_task.take() else { return };
-                if let Some(mut img) = out.preview {
-                    if let Some(d) = app.renderer.display()
-                        && let Err(e) = d.profile.from_srgb(&mut img)
-                    {
-                        log::warn!("display profile: {e}");
-                    }
-                    let color = Arc::new(egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes()));
+                if let Some(img) = out.preview {
+                    let color = Arc::new(app.renderer.display_pixels(img));
+                    let size = color.size;
                     let tex = ctx.load_texture("merge-preview", color.clone(), egui::TextureOptions::LINEAR);
                     app.merge.preview_pixels = Some(color);
-                    app.merge.preview = Some((tex, [img.width, img.height], t.options, out.info));
+                    app.merge.preview = Some((tex, size, t.options, out.info));
                 }
             }
             Ok(Err(e)) => {

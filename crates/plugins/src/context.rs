@@ -45,9 +45,22 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use crate::manifest::Field;
-use crate::permissions::{Group, Permissions, Request};
+use crate::permissions::{Group, MAX_CALL_PATH_BYTES, Permissions, Request};
 use crate::settings::SettingsStore;
 use crate::store::NamespaceStore;
+
+/// The host calls a job is refused: the catalog writes its host does not hold, and `program.start`.
+pub const REFUSED_IN_A_JOB: [&str; 5] = ["library.remove", "library.import", "develop.setCrop", "photo.virtualCopy", "program.start"];
+
+/// What a job is told when `method` is refused in it: the one wording, for the plug-in's call and
+/// for the hosts behind it.
+pub fn refused_in_a_job(method: &str) -> String {
+    if method == "program.start" {
+        "program.start is not available in a job; start the program from a command that isn't a job".into()
+    } else {
+        format!("{method}: writes to the catalog aren't available in a job yet")
+    }
+}
 
 /// Largest file `fs.readText` returns / `fs.writeText` writes, and largest HTTP body.
 pub const MAX_IO_BYTES: usize = 8 << 20;
@@ -786,11 +799,8 @@ impl CallContext<'_> {
             if job.cancelled() {
                 return Err(stopped(job));
             }
-            if matches!(method, "library.remove" | "library.import" | "develop.setCrop" | "photo.virtualCopy") {
-                return Err(format!("{method}: writes to the catalog aren't available in a job yet"));
-            }
-            if method == "program.start" {
-                return Err("program.start is not available in a job; start the program from a command that isn't a job".into());
+            if REFUSED_IN_A_JOB.contains(&method) {
+                return Err(refused_in_a_job(method));
             }
         }
         match method {
@@ -812,6 +822,10 @@ impl CallContext<'_> {
                 }
                 if !p.is_object() {
                     return Err("library.add: params must be {path, from, stack?, album?}".into());
+                }
+                // before the host looks at it, or holds it: a plug-in may send a path as long as a message
+                if let Some(n) = p.get("path").and_then(Value::as_str).map(str::len).filter(|n| *n > MAX_CALL_PATH_BYTES) {
+                    return Err(format!("library.add: the path is {n} bytes, more than the {MAX_CALL_PATH_BYTES} a path may have"));
                 }
                 self.host.library_add(p)
             }

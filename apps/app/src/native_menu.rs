@@ -174,6 +174,79 @@ fn wanted_accelerator(accel: Option<Accelerator>, sc: &str, text_focus: bool, ca
     if capturing || (text_focus && yields_to_text(sc)) { None } else { accel }
 }
 
+/// Native ids for the menu model's items: muda needs each one unique, and the model lists some commands twice (the
+/// label sets under Photo and under Metadata). Ids are given in the order the items are met, so a rebuild and a later
+/// sync that go over the same model agree on them.
+#[derive(Default)]
+struct NativeIds(HashMap<String, u32>);
+
+impl NativeIds {
+    /// The native id for the next item with the model's key `key`, and whether it is the first such item.
+    fn next(&mut self, key: String) -> (String, bool) {
+        let n = self.0.entry(key.clone()).or_default();
+        *n = n.saturating_add(1);
+        // (no command id or JSON parameter ends a key this way)
+        if *n == 1 { (key, true) } else { (format!("{key}\u{1f}{n}"), false) }
+    }
+}
+
+/// A row of a native menu, as planned from the model.
+enum Row<'a> {
+    Separator,
+    Submenu(&'a str, Vec<Row<'a>>),
+    /// `first`: no earlier item runs the same command with the same parameters, so this one takes its key.
+    Item {
+        native_id: String,
+        first: bool,
+        node: &'a MenuNode,
+    },
+}
+
+fn rows<'a>(nodes: &'a [MenuNode], ids: &mut NativeIds) -> Vec<Row<'a>> {
+    nodes
+        .iter()
+        .map(|node| match node {
+            MenuNode::Separator => Row::Separator,
+            MenuNode::Submenu { label, children } => Row::Submenu(label, rows(children, ids)),
+            MenuNode::Item { id, params, .. } => {
+                let (native_id, first) = ids.next(MenuNode::key(id, params));
+                Row::Item { native_id, first, node }
+            }
+        })
+        .collect()
+}
+
+/// Each item under `nodes` with its native id, numbered in the order [`rows`] numbers them: for the per-frame sync.
+fn each_item(nodes: &[MenuNode], ids: &mut NativeIds, f: &mut dyn FnMut(&str, &MenuNode)) {
+    for node in nodes {
+        match node {
+            MenuNode::Separator => {}
+            MenuNode::Submenu { children, .. } => each_item(children, ids, f),
+            MenuNode::Item { id, params, .. } => f(&ids.next(MenuNode::key(id, params)).0, node),
+        }
+    }
+}
+
+/// The accelerator a planned item is given: only the first of the items that run one command holds its key, as a
+/// second one would be a second claim on it.
+fn row_accelerator(first: bool, key: Option<&str>) -> Option<Accelerator> {
+    key.filter(|s| first && !CONTEXTUAL.contains(s)).and_then(accelerator)
+}
+
+/// The rows of each menu after the application menu, where About, Settings… and Quit live on macOS.
+fn menus(bar: &[(String, Vec<MenuNode>)]) -> Vec<(&str, Vec<MenuNode>)> {
+    bar.iter()
+        .map(|(title, nodes)| {
+            let nodes: Vec<MenuNode> = nodes
+                .iter()
+                .filter(|n| !matches!(n, MenuNode::Item { id, .. } if id == "app.about" || id == SETTINGS || id == QUIT))
+                .cloned()
+                .collect();
+            (title.as_str(), tidy_separators(nodes))
+        })
+        .collect()
+}
+
 pub struct NativeMenu {
     menu: Menu,
     items: HashMap<String, Item>,
@@ -387,7 +460,9 @@ impl NativeMenu {
         }
         let _ = self.menu.append(&app_menu);
 
-        for (title, nodes) in &bar {
+        let mut ids = NativeIds::default();
+        for (title, nodes) in &menus(&bar) {
+            let title = *title;
             let sub = Submenu::new(label_text(title), true);
             if title == "Window" {
                 let _ = sub.append_items(&[
@@ -396,16 +471,9 @@ impl NativeMenu {
                     &PredefinedMenuItem::separator(),
                 ]);
             }
-            // About and Settings live in the app menu on macOS
-            let nodes: Vec<MenuNode> = nodes
-                .iter()
-                .filter(|n| !matches!(n, MenuNode::Item { id, .. } if id == "app.about" || id == SETTINGS || id == QUIT))
-                .cloned()
-                .collect();
-            let nodes = tidy_separators(nodes);
             // Swapping an item in the Help menu leaves the old row in place and adds a second one
             // (measured on macOS 27 with muda 0.21): the Help menu is not addressed row for row.
-            self.append_nodes(&sub, &nodes, &app.ui.settings.keymap, title != "Help");
+            self.append_rows(&sub, &rows(nodes, &mut ids), &app.ui.settings.keymap, title != "Help");
             if title == "File" {
                 // ⌘W, the system's own item
                 let _ = sub.append_items(&[
@@ -434,24 +502,21 @@ impl NativeMenu {
 
     /// Install translated rows with their effective accelerators, preserving hint-only keys.
     /// `swappable`: whether its items may be replaced to drop their key (see `Item::swappable`).
-    fn append_nodes(&mut self, sub: &Submenu, nodes: &[MenuNode], keymap: &lcc_ui_egui::shortcuts::Keymap, swappable: bool) {
-        for n in nodes {
-            match n {
-                MenuNode::Separator => {
+    fn append_rows(&mut self, sub: &Submenu, rows: &[Row<'_>], keymap: &lcc_ui_egui::shortcuts::Keymap, swappable: bool) {
+        for row in rows {
+            match row {
+                Row::Separator => {
                     let _ = sub.append(&PredefinedMenuItem::separator());
                 }
-                MenuNode::Submenu { label, children } => {
+                Row::Submenu(label, children) => {
                     let s = Submenu::new(label_text(label), true);
-                    self.append_nodes(&s, children, keymap, swappable);
+                    self.append_rows(&s, children, keymap, swappable);
                     let _ = sub.append(&s);
                 }
-                MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
-                    let key = MenuNode::key(id, params);
-                    if self.items.contains_key(&key) {
-                        continue; // muda ids must be unique
-                    }
+                Row::Item { native_id: key, first, node } => {
+                    let MenuNode::Item { id, params, label, shortcut, enabled, checked } = node else { continue };
                     let (native_label, native_key) = native_item_presentation(keymap, id, params, label, shortcut.as_deref());
-                    let accel = native_key.filter(|s| !CONTEXTUAL.contains(s)).and_then(accelerator);
+                    let accel = row_accelerator(*first, native_key);
                     let handle = match checked {
                         Some(c) => {
                             let it = CheckMenuItem::with_id(key.clone(), lcc_brand::fill(&native_label).replace('&', "&&"), *enabled, *c, accel);
@@ -465,7 +530,7 @@ impl NativeMenu {
                         }
                     };
                     self.items.insert(
-                        key,
+                        key.clone(),
                         Item {
                             handle,
                             parent: sub.clone(),
@@ -541,53 +606,43 @@ impl NativeMenu {
             // again before any key reaches the menu, issue #281)
             self.rebuild(app);
         }
-        /// Synchronize live labels and states; accelerator ownership changes already triggered a rebuild.
-        fn walk(
-            nodes: &[MenuNode],
-            items: &mut HashMap<String, Item>,
-            keymap: &lcc_ui_egui::shortcuts::Keymap,
-            open: &dyn Fn(&str, Option<&str>) -> bool,
-        ) {
-            for n in nodes {
-                match n {
-                    MenuNode::Submenu { children, .. } => walk(children, items, keymap, open),
-                    MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
-                        let Some(it) = items.get_mut(&MenuNode::key(id, params)) else { continue };
-                        let (native_label, _) = native_item_presentation(keymap, id, params, label, shortcut.as_deref());
-                        if it.label != native_label {
-                            match &it.handle {
-                                Handle::Plain(h) => h.set_text(lcc_brand::fill(&native_label).replace('&', "&&")),
-                                Handle::Check(h) => h.set_text(lcc_brand::fill(&native_label).replace('&', "&&")),
-                            }
-                            it.label = native_label;
-                        }
-                        let enabled = *enabled && open(&it.cmd, it.shortcut.as_deref());
-                        if it.enabled != enabled {
-                            match &it.handle {
-                                Handle::Plain(h) => h.set_enabled(enabled),
-                                Handle::Check(h) => h.set_enabled(enabled),
-                            }
-                            it.enabled = enabled;
-                        }
-                        if let (Handle::Check(h), Some(c)) = (&it.handle, checked) {
-                            // also resyncs after AppKit toggled it on click
-                            if h.is_checked() != *c {
-                                h.set_checked(*c);
-                            }
-                            it.checked = Some(*c);
-                        }
-                    }
-                    MenuNode::Separator => {}
-                }
-            }
-        }
         // an item the keyboard's owner would drop shows disabled, so a click can't run it either: a
         // modal greys out all but Quit (the system's own items, Close Window, Hide…, are AppKit's)
         let (keys, text_focus) = (owner(app, ctx), ctx.egui_wants_keyboard_input());
         let open = |command: &str, shortcut: Option<&str>| menu_choice(keys, command, shortcut, text_focus) != MenuChoice::Drop;
         // (after a rebuild too: its items are made with the model's enabled state, which a modal
         // greys out, e.g. a keymap or language change in Settings)
-        walk(&bar.iter().flat_map(|(_, v)| v.clone()).collect::<Vec<_>>(), &mut self.items, &app.ui.settings.keymap, &open);
+        // Synchronize live labels and states, every copy of an item; accelerator ownership changes already triggered a
+        // rebuild. Over the rows the rebuild planned, so that both number the copies alike.
+        let model: Vec<MenuNode> = menus(&bar).into_iter().flat_map(|(_, nodes)| nodes).collect();
+        let (items, keymap) = (&mut self.items, &app.ui.settings.keymap);
+        each_item(&model, &mut NativeIds::default(), &mut |native_id, node| {
+            let MenuNode::Item { id, params, label, shortcut, enabled, checked } = node else { return };
+            let Some(it) = items.get_mut(native_id) else { return };
+            let (native_label, _) = native_item_presentation(keymap, id, params, label, shortcut.as_deref());
+            if it.label != native_label {
+                match &it.handle {
+                    Handle::Plain(h) => h.set_text(lcc_brand::fill(&native_label).replace('&', "&&")),
+                    Handle::Check(h) => h.set_text(lcc_brand::fill(&native_label).replace('&', "&&")),
+                }
+                it.label = native_label;
+            }
+            let enabled = *enabled && open(&it.cmd, it.shortcut.as_deref());
+            if it.enabled != enabled {
+                match &it.handle {
+                    Handle::Plain(h) => h.set_enabled(enabled),
+                    Handle::Check(h) => h.set_enabled(enabled),
+                }
+                it.enabled = enabled;
+            }
+            if let (Handle::Check(h), Some(c)) = (&it.handle, checked) {
+                // also resyncs after AppKit toggled it on click
+                if h.is_checked() != *c {
+                    h.set_checked(*c);
+                }
+                it.checked = Some(*c);
+            }
+        });
         for it in &mut self.app_items {
             let enabled = open(&it.cmd, it.shortcut.as_deref());
             if it.enabled != enabled {
@@ -643,6 +698,91 @@ mod tests {
         assert_eq!(label_text("Settings…"), "設定…");
         assert_eq!(lcc_brand::fill(&label_text("Quit {app}")), lcc_brand::fill("結束 {app}"));
         set_language(Locale::En);
+    }
+
+    /// Each item under `rows` as (the submenus it is in, its key, its native id, whether it takes the key).
+    fn planned(rows: &[Row<'_>], path: &str, out: &mut Vec<(String, String, String, bool)>) {
+        for row in rows {
+            match row {
+                Row::Separator => {}
+                Row::Submenu(label, children) => planned(children, &format!("{path}/{label}"), out),
+                Row::Item { native_id, first, node: MenuNode::Item { id, params, .. } } => {
+                    out.push((path.to_string(), MenuNode::key(id, params), native_id.clone(), *first))
+                }
+                Row::Item { .. } => {}
+            }
+        }
+    }
+
+    fn listed(nodes: &[MenuNode], path: &str, out: &mut Vec<(String, String)>) {
+        for node in nodes {
+            match node {
+                MenuNode::Separator => {}
+                MenuNode::Submenu { label, children } => listed(children, &format!("{path}/{label}"), out),
+                // (a menu's own About, Settings… and Quit move to the application menu; one in a submenu stays)
+                MenuNode::Item { id, params, .. } if path.contains('/') || (id != "app.about" && id != SETTINGS && id != QUIT) => {
+                    out.push((path.to_string(), MenuNode::key(id, params)))
+                }
+                MenuNode::Item { .. } => {}
+            }
+        }
+    }
+
+    /// The model lists some commands in two places: both must be in the native menu, under ids of their own that the
+    /// per-frame sync gives them too, and only one may take the key.
+    #[test]
+    fn every_item_of_the_menu_model_is_in_the_native_menu_in_every_module() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        let mut seen_twice = false;
+        for module in ["library", "develop", "map", "book", "slideshow", "print", "web"] {
+            app.run(&format!("module.{module}"), serde_json::json!({})).unwrap();
+            let bar = menu_bar(&app);
+            let (mut ids, mut native, mut model) = (NativeIds::default(), Vec::new(), Vec::new());
+            for (title, nodes) in &menus(&bar) {
+                planned(&rows(nodes, &mut ids), title, &mut native);
+            }
+            for (title, nodes) in &bar {
+                listed(nodes, title, &mut model);
+            }
+            let shown: Vec<(String, String)> = native.iter().map(|(path, key, ..)| (path.clone(), key.clone())).collect();
+            assert_eq!(shown, model, "{module}");
+
+            let unique: HashSet<&str> = native.iter().map(|(_, _, id, _)| id.as_str()).collect();
+            assert_eq!(unique.len(), native.len(), "{module}: native ids repeat");
+            let mut keys = HashSet::new();
+            for (path, key, _, first) in &native {
+                assert_eq!(*first, keys.insert(key.clone()), "{module}: {path}: {key} takes its key once, in its first place");
+            }
+            seen_twice |= native.iter().any(|(_, _, _, first)| !first);
+
+            // the per-frame sync names the same item by each id
+            let planned_ids: Vec<(String, String)> = native.iter().map(|(_, key, id, _)| (id.clone(), key.clone())).collect();
+            let flat: Vec<MenuNode> = menus(&bar).into_iter().flat_map(|(_, nodes)| nodes).collect();
+            let mut synced = Vec::new();
+            each_item(&flat, &mut NativeIds::default(), &mut |native_id, node| {
+                if let MenuNode::Item { id, params, .. } = node {
+                    synced.push((native_id.to_string(), MenuNode::key(id, params)));
+                }
+            });
+            assert_eq!(synced, planned_ids, "{module}");
+        }
+        assert!(seen_twice, "the model no longer lists anything twice: this test proves nothing");
+        app.run("module.library", serde_json::json!({})).unwrap();
+        let bar = menu_bar(&app);
+        let (mut ids, mut native) = (NativeIds::default(), Vec::new());
+        for (title, nodes) in &menus(&bar) {
+            planned(&rows(nodes, &mut ids), title, &mut native);
+        }
+        let sets = native.iter().filter(|(path, ..)| path == "Metadata/Color Label Set").count();
+        assert_eq!(sets, 3, "Colors, Review and Edit…");
+    }
+
+    #[test]
+    fn a_second_copy_of_an_item_takes_no_key() {
+        assert_eq!(row_accelerator(true, Some("Cmd+S")), accelerator("Cmd+S"));
+        assert!(row_accelerator(true, Some("Cmd+S")).is_some());
+        assert_eq!(row_accelerator(false, Some("Cmd+S")), None);
+        assert_eq!(row_accelerator(true, None), None);
     }
 
     #[test]

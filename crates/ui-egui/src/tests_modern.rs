@@ -111,7 +111,7 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
 }
 
 #[test]
-fn the_tools_open_their_panels_and_dodge_starts_a_lightening_brush() {
+fn the_tools_open_their_panels() {
     let mut h = develop([1280.0, 800.0]);
     exec(&mut h, "modern.chrome", json!({"on": true}));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:crop"}));
@@ -121,12 +121,145 @@ fn the_tools_open_their_panels_and_dodge_starts_a_lightening_brush() {
     assert!(!h.app.widgets.iter().any(|(w, r)| w.starts_with("histogram") && card.intersects(*r)), "no histogram in the crop card");
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:crop"}));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "closing a tool leaves its overlay");
-    ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:dodge"}));
+}
+
+fn masks(h: &Headless) -> Vec<lcc_develop::Mask> {
+    let id = h.app.session.active().expect("a photo");
+    h.app.session.develop_of(id).unwrap_or_default().masks.clone()
+}
+
+fn tap(h: &mut Headless, group: &str) {
+    // (near the button's left edge: an open tool card reaches over the right half of the last one)
+    let r = ask(h, "ui.clickWidget", json!({"id": format!("modern:group:{group}"), "fx": 0.2}));
+    assert_eq!(r["ok"], true, "{group}: {r}");
+}
+
+fn paint(h: &mut Headless) {
+    let r = ask(h, "ui.dragWidget", json!({"id": "canvas:image", "fx": 0.3, "fy": 0.5, "dx": 60.0, "steps": 6}));
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// The undo steps that edit something: going to the Library or another photo is a step of its own.
+fn edits(h: &Headless) -> usize {
+    h.app.session.undo.iter().filter(|u| !["Module Change", "Selection"].contains(&u.label.as_str())).count()
+}
+
+/// Develop with the dock showing and a contrast dialled in for the next new mask.
+fn dialled() -> Headless {
+    let mut h = develop([1280.0, 800.0]);
+    exec(&mut h, "modern.chrome", json!({"on": true}));
+    assert_eq!(exec(&mut h, "mask.adjust", json!({"values": {"contrast": 20}}))["ok"], true);
+    h
+}
+
+#[test]
+fn dodge_makes_its_mask_with_the_first_stroke() {
+    let mut h = develop([1280.0, 800.0]);
+    exec(&mut h, "modern.chrome", json!({"on": true}));
+    let undo = h.app.session.undo.len();
+    tap(&mut h, "dodge");
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Masking);
-    let id = h.app.session.selection.active.unwrap();
-    let masks = h.app.session.develop_of(id).unwrap_or_default().masks.clone();
-    let last = masks.last().expect("a new mask");
-    assert!(last.adjust.exposure > 0.0, "Dodge lightens ({})", last.adjust.exposure);
+    assert!(masks(&h).is_empty(), "a tap makes no mask");
+    assert_eq!(h.app.session.undo.len(), undo, "nor an undo step");
+    assert_eq!((h.app.ui.tool.as_str(), h.app.ui.brush_erase), ("brush", false), "a brush that paints");
+
+    paint(&mut h);
+    let made = masks(&h);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].name, "Dodge");
+    assert!(made[0].adjust.exposure > 0.0, "Dodge lightens ({})", made[0].adjust.exposure);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one stroke, one undo step");
+    paint(&mut h);
+    assert_eq!(masks(&h).len(), 1, "the next stroke paints on into it");
+
+    exec(&mut h, "edit.undo", json!({}));
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(masks(&h).is_empty(), "undo takes it away");
+    paint(&mut h);
+    let again = masks(&h);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].name, "Dodge", "the card is still Dodge's, so is the next stroke");
+    assert!(again[0].adjust.exposure > 0.0);
+    assert_eq!(h.app.session.mask_next, Default::default(), "nothing left over for the next ordinary mask");
+}
+
+#[test]
+fn dodge_put_away_unused_leaves_the_photo_and_the_next_mask_alone() {
+    let other_tool = |h: &mut Headless| tap(h, "crop");
+    let masks_group = |h: &mut Headless| tap(h, "masks");
+    let close = |h: &mut Headless| tap(h, "dodge");
+    let library = |h: &mut Headless| {
+        exec(h, "module.library", json!({}));
+    };
+    let grid = |h: &mut Headless| {
+        exec(h, "view.photoGrid", json!({}));
+    };
+    let photo = |h: &mut Headless| {
+        let id = h.app.session.visible_cloned()[1].0;
+        exec(h, "library.select", json!({"ids": [id]}));
+    };
+    let ways: [(&str, &dyn Fn(&mut Headless)); 6] =
+        [("close", &close), ("crop", &other_tool), ("masks", &masks_group), ("library", &library), ("grid", &grid), ("photo", &photo)];
+    for (way, leave) in ways {
+        let mut h = dialled();
+        let first = h.app.session.active().unwrap();
+        let (next, set, undo) = (h.app.session.mask_next, h.app.session.mask_next_set, edits(&h));
+        tap(&mut h, "dodge");
+        leave(&mut h);
+        assert_eq!((h.app.session.mask_next, h.app.session.mask_next_set), (next, set), "{way}");
+        assert_eq!(edits(&h), undo, "{way}: no undo step");
+        assert!(h.app.session.develop_of(first).unwrap_or_default().masks.is_empty(), "{way}: no mask");
+        assert!(masks(&h).is_empty(), "{way}: no mask");
+        assert!(h.app.ui.mask_new.is_none(), "{way}: the brush is put away");
+    }
+}
+
+#[test]
+fn dodge_then_burn_does_not_add_up_and_other_masks_do_not_take_their_settings() {
+    let mut h = dialled();
+    let next = h.app.session.mask_next;
+    tap(&mut h, "dodge");
+    tap(&mut h, "burn");
+    assert!(masks(&h).is_empty());
+    paint(&mut h);
+    let made = masks(&h);
+    assert_eq!(made.len(), 1);
+    assert_eq!((made[0].name.as_str(), made[0].adjust.exposure, made[0].adjust.contrast), ("Burn", -0.35, 0.0));
+    assert_eq!(h.app.session.mask_next, next, "what was dialled in is kept");
+
+    // a mask of another kind made while Dodge waits
+    let mut h = dialled();
+    tap(&mut h, "dodge");
+    assert_eq!(exec(&mut h, "mask.add", json!({"kind": "radial"}))["ok"], true);
+    assert_eq!((masks(&h)[0].adjust.exposure, masks(&h)[0].adjust.contrast), (0.0, 20.0));
+    assert_eq!(h.app.session.mask_next, next);
+}
+
+#[test]
+fn dodge_comes_back_with_redo_and_outlives_a_mask_that_was_not_made() {
+    let mut h = dialled();
+    tap(&mut h, "dodge");
+    assert_eq!(h.app.session.mask_next.exposure, 0.0, "a mask found or made while Dodge waits has nothing of it to take");
+    assert_eq!(exec(&mut h, "mask.add", json!({"kind": "nope"}))["ok"], false);
+    paint(&mut h);
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(masks(&h).is_empty());
+    exec(&mut h, "edit.redo", json!({}));
+    paint(&mut h);
+    let made = masks(&h);
+    assert_eq!(made.len(), 1, "the stroke after a redo goes into the mask that came back");
+    assert_eq!((made[0].name.as_str(), made[0].adjust.exposure, made[0].adjust.contrast), ("Dodge", 0.35, 0.0));
+}
+
+#[test]
+fn the_next_masks_settings_are_hidden_only_while_dodge_waits() {
+    let mut h = dialled();
+    assert_eq!(exec(&mut h, "mask.add", json!({"kind": "radial"}))["ok"], true);
+    assert_eq!(exec(&mut h, "mask.select", json!({"id": null}))["ok"], true);
+    tap(&mut h, "dodge");
+    assert!(!has(&h, "maskNextSettings"), "the stroke does not take them");
+    assert_eq!(exec(&mut h, "tool.brush", json!({}))["ok"], true);
+    assert!(has(&h, "maskNextSettings"), "an ordinary brush does");
 }
 
 #[test]

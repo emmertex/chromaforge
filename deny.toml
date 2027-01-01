@@ -43,13 +43,6 @@ multiple-versions = "allow"
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rustls-rustcrypto (no update); client-side TLS only" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa: no fixed release exists; only public-key verification (TLS client, russh client auth uses user keys locally)" },
-    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 pinned by rustls-rustcrypto; no CRLs are used" },
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 pinned by rustls-rustcrypto; needs a malicious constrained CA" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 pinned by rustls-rustcrypto; needs a malicious constrained CA" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 pinned by rustls-rustcrypto; CRL parsing is never used" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 pinned by rustls-rustcrypto (0.103 path is updated); needs a distrusted intermediate" },
     { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained proc-macro used at build time by faer/gemm" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained, via egui's ab_glyph; fonts are bundled" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained, via accesskit (Linux accessibility)" },

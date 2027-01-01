@@ -454,10 +454,8 @@ impl FolderChanges {
         let mut trashed: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !wanted.is_empty() {
             for p in library.photos().filter(|p| p.deleted) {
-                // (what the photo's file was before the app wrote metadata into it counts too, as in an import)
-                let earlier = p.earlier_content_hash();
-                let held = p.content_hash.as_deref().into_iter().chain(earlier.as_deref()).map(base_hash);
-                trashed.extend(held.filter(|h| wanted.contains(*h)).map(str::to_string));
+                // (the file's other form, before or after a metadata write, counts too, as in an import)
+                trashed.extend(p.content_hashes().map(|h| base_hash(&h).to_string()).filter(|h| wanted.contains(h.as_str())));
             }
         }
         self.duplicates
@@ -489,18 +487,35 @@ fn match_moved(
             files.push((m.path.as_str(), labels.photo(PhotoId(m.id)).map(|p| &**p)));
         }
     }
-    let mut by_hash: HashMap<&str, std::collections::VecDeque<&str>> = HashMap::new();
+    // by the content each file had when it went, then by its other form: before or after the app wrote metadata into it
+    let mut by_hash: HashMap<String, std::collections::VecDeque<&str>> = HashMap::new();
+    let mut by_earlier: HashMap<String, std::collections::VecDeque<&str>> = HashMap::new();
     for (path, p) in &files {
-        if let Some(h) = p.and_then(|p| p.content_hash.as_deref()) {
-            by_hash.entry(base_hash(h)).or_default().push_back(path);
+        let Some(p) = p else { continue };
+        if let Some(h) = p.content_hash.as_deref() {
+            by_hash.entry(base_hash(h).to_string()).or_default().push_back(path);
+        }
+        if let Some(h) = p.other_content_hash() {
+            by_earlier.entry(base_hash(&h).to_string()).or_default().push_back(path);
         }
     }
     let usable = |c: &&ImportCandidate| c.error.is_none() && c.duplicate.as_deref() != Some("path") && !c.local;
     let mut moved: HashMap<String, String> = HashMap::new();
+    let hash_of = |c: &ImportCandidate| probes.get(&c.path).and_then(|i| i.content_hash.as_deref()).map(|h| base_hash(h).to_string());
     for c in candidates.iter().filter(usable) {
-        let hash = probes.get(&c.path).and_then(|i| i.content_hash.as_deref());
-        if let Some(from) = hash.and_then(|h| by_hash.get_mut(base_hash(h))).and_then(std::collections::VecDeque::pop_front) {
+        if let Some(from) = hash_of(c).and_then(|h| by_hash.get_mut(&h)).and_then(std::collections::VecDeque::pop_front) {
             moved.insert(from.to_string(), c.path.clone());
+        }
+    }
+    // (a file that is found as it is now goes before one found as it was)
+    let found_as_now: std::collections::HashSet<String> = moved.values().cloned().collect();
+    for c in candidates.iter().filter(usable).filter(|c| !found_as_now.contains(&c.path)) {
+        let Some(from) = hash_of(c).and_then(|h| by_earlier.get_mut(&h)) else { continue };
+        while let Some(from) = from.pop_front() {
+            if !moved.contains_key(from) {
+                moved.insert(from.to_string(), c.path.clone());
+                break;
+            }
         }
     }
     let key = |size: u64, w: u32, h: u32| (size > 0 && w > 0 && h > 0).then_some((size, w, h));
@@ -909,8 +924,8 @@ pub struct SyncCommit {
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
     Import(crate::import::Prepared),
-    /// Moved photos whose file is still at its new place (photo, new path).
-    Relink(Vec<(PhotoId, String)>),
+    /// Moved photos whose file is still at its new place (photo, new path, the file's content hash when the scan read it).
+    Relink(Vec<(PhotoId, String, Option<String>)>),
     /// Missing photos whose file is still gone.
     Remove(Vec<PhotoId>),
     /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
@@ -1036,7 +1051,7 @@ impl SyncWork {
         }
         // still where the scan found it (the same content, when the scan read it), and still gone
         // from where the photo says
-        let mut relink: Vec<(PhotoId, String)> = Vec::with_capacity(moved.len());
+        let mut relink: Vec<(PhotoId, String, Option<String>)> = Vec::with_capacity(moved.len());
         for m in moved {
             // each file is read again when the scan hashed it: this can take a while on a share
             if cancel.load(Relaxed) {
@@ -1046,7 +1061,7 @@ impl SyncWork {
                 && !Path::new(&m.from).exists()
                 && m.hash.as_deref().is_none_or(|h| crate::cmd::missing::file_hash(&m.to).is_some_and(|now| base_hash(&now) == base_hash(h)));
             if still_the_file {
-                relink.push((PhotoId(m.id), m.to));
+                relink.push((PhotoId(m.id), m.to, m.hash));
             }
             step(1);
         }
@@ -1174,11 +1189,26 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> =
-                    moved.iter().filter(|(id, _)| s.catalog.photo(*id).is_some()).map(|(id, to)| crate::cmd::missing::relink_op(*id, to)).collect();
-                let n = ops.len();
+                if let Err(e) = s.record_embedded_write_of(|id| moved.iter().any(|(other, ..)| *other == id)) {
+                    report.failed.push((String::new(), e.to_string()));
+                    return;
+                }
+                let mut n = 0usize;
+                let mut repointed = Vec::new();
+                let ops: Vec<Op> = moved
+                    .iter()
+                    .filter(|(id, ..)| s.catalog.photo(*id).is_some())
+                    .flat_map(|(id, to, hash)| {
+                        n = n.saturating_add(1);
+                        let mut ops = vec![crate::cmd::missing::relink_op(*id, to)];
+                        if crate::embedded_sync::repoint_written_copy(&s.catalog, *id, to, hash.as_deref(), &mut ops) {
+                            repointed.push(*id);
+                        }
+                        ops
+                    })
+                    .collect();
                 if n > 0 {
-                    match s.commit("Relink Moved Photos", Op::Batch { ops }) {
+                    match s.commit_repointing("Relink Moved Photos", Op::Batch { ops }, repointed) {
                         Ok(()) => report.relinked += n,
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
