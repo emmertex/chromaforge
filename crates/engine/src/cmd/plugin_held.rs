@@ -22,7 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lcc_catalog::{Meta, PhotoId};
-use lcc_plugins::HostApi;
+#[cfg(test)]
+use lcc_plugins::REFUSED_IN_A_JOB;
+use lcc_plugins::{HostApi, refused_in_a_job};
 use serde_json::{Value, json};
 
 use super::library::{edit_meta, meta_edit_args};
@@ -39,14 +41,6 @@ pub(super) const MAX_HELD_BYTES: usize = 8 << 20;
 /// its photos times the bytes of its fields other than `ids`. Well above real use (10,000 photos
 /// with about 6 KB of text each); a caption of several MB for thousands of photos is refused.
 pub(super) const MAX_HELD_TEXT_BYTES: usize = 64 << 20;
-
-/// What a job's host says to a catalog write it does not hold (the one wording, also
-/// `JobHost`'s).
-pub(super) const NO_WRITES: &str = "writes to the catalog other than metadata.setStandard and library.add aren't available in a job yet";
-/// The catalog writes and program starts a job is refused, by the name a plug-in calls them: every
-/// [`HostApi`] write other than the two [`Holding`] holds.
-#[cfg(test)]
-pub(super) const REFUSED_IN_A_JOB: [&str; 5] = ["library.remove", "library.import", "develop.setCrop", "photo.virtualCopy", "program.start"];
 
 /// The bytes `v` serializes to, counted without building the text (`usize::MAX` if it can't be
 /// serialized, which is then refused as too big).
@@ -186,10 +180,9 @@ impl Held {
 
 /// A host that holds its job's catalog writes, over the host `H` the job's calls otherwise go to.
 /// It holds `metadata.setStandard` and `library.add` and refuses the other catalog writes and
-/// `program.start` itself ([`REFUSED_IN_A_JOB`]), so the rule doesn't depend on which host `H` is
-/// (the session's, for `wait: true`, or the job's own); a method it does not forward at all falls
-/// to the trait's default refusal, so a write added to [`HostApi`] later is closed here until
-/// someone opens it.
+/// `program.start` itself ([`lcc_plugins::REFUSED_IN_A_JOB`]), so the rule doesn't depend on
+/// which host `H` is (the session's, for `wait: true`, or the job's own). Every [`HostApi`] method
+/// is written out (the lint below), so one added later has to be forwarded or refused here.
 pub(super) struct Holding<H> {
     pub(super) inner: H,
     pub(super) held: Held,
@@ -201,6 +194,7 @@ impl<H: HostApi> Holding<H> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<H: HostApi> HostApi for Holding<H> {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let mut reply = self.inner.catalog(method, params)?;
@@ -262,11 +256,11 @@ impl<H: HostApi> HostApi for Holding<H> {
     // the catalog writes a job doesn't hold, and program.start: refused here, not forwarded
 
     fn library_remove(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.remove: {NO_WRITES}"))
+        Err(refused_in_a_job("library.remove"))
     }
 
     fn library_import(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.import: {NO_WRITES}"))
+        Err(refused_in_a_job("library.import"))
     }
 
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> Result<Value, String> {
@@ -274,11 +268,11 @@ impl<H: HostApi> HostApi for Holding<H> {
     }
 
     fn set_crop(&mut self, _: &str, _: [f64; 4], _: Option<f64>) -> Result<Value, String> {
-        Err(format!("develop.setCrop: {NO_WRITES}"))
+        Err(refused_in_a_job("develop.setCrop"))
     }
 
     fn virtual_copy(&mut self, _: &str, _: Option<&str>) -> Result<Value, String> {
-        Err(format!("photo.virtualCopy: {NO_WRITES}"))
+        Err(refused_in_a_job("photo.virtualCopy"))
     }
 
     fn find_program(&mut self, program: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
@@ -286,7 +280,7 @@ impl<H: HostApi> HostApi for Holding<H> {
     }
 
     fn start_program(&mut self, _: lcc_plugins::StartRequest) -> Result<(), String> {
-        Err("program.start is not available in a job".into())
+        Err(refused_in_a_job("program.start"))
     }
 
     // everything else is the job's own host's, as without the hold
@@ -450,7 +444,7 @@ pub(super) fn discarded(n: usize) -> Value {
     json!({"applied": 0, "discarded": n, "note": format!("{n} held catalog write{} not applied", if n == 1 { " was" } else { "s were" })})
 }
 
-/// Calls each catalog write and program start a job is refused ([`REFUSED_IN_A_JOB`]) on `host`,
+/// Calls each catalog write and program start a job is refused ([`lcc_plugins::REFUSED_IN_A_JOB`]) on `host`,
 /// with arguments that would succeed if they got through: `(method, the host's answer)`. `start`
 /// is a run for `program.start` ([`start_request`]). For the tests of every host a job's calls go to.
 #[cfg(test)]
@@ -675,6 +669,21 @@ mod tests {
         assert_eq!(h.held.len(), 0);
     }
 
+    /// A value `photo.setMeta` would drop without saying so is refused, naming the field; `null`
+    /// and the right types pass.
+    #[test]
+    fn a_standard_field_of_the_wrong_type_is_refused() {
+        for (field, value) in
+            [("title", json!(5)), ("caption", json!(["a"])), ("keywords", json!(7)), ("addKeywords", json!(["a", 7])), ("removeKeywords", json!({}))]
+        {
+            let mut p = json!({"ids": [1]});
+            p[field] = value;
+            let e = standard_params(&p).unwrap_err();
+            assert!(e.contains(field), "{e}");
+        }
+        assert!(standard_params(&json!({"ids": [1], "title": null, "keywords": "a, b", "addKeywords": ["c"], "gps": [1.0, 2.0]})).is_ok());
+    }
+
     /// A photo that left the library (Recently Deleted, or purged) before the job ended is skipped
     /// and named, and its held write is not applied; the others are.
     #[test]
@@ -746,7 +755,7 @@ mod tests {
         let answers = refused_calls(&mut over_a_probe, start);
         assert_eq!(answers.iter().map(|(m, _)| *m).collect::<Vec<_>>(), REFUSED_IN_A_JOB);
         for (m, r) in &answers {
-            assert!(r.as_ref().err().is_some_and(|e| e.contains(m)), "{m}: {r:?}");
+            assert_eq!(r.as_ref().err(), Some(&refused_in_a_job(m)), "{m}: the same words as the plug-in's own call gets");
         }
         assert!(over_a_probe.inner.calls.is_empty(), "none reached the host under the hold: {:?}", over_a_probe.inner.calls);
 

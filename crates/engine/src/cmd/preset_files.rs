@@ -8,12 +8,8 @@ use crate::preset_import::{group_from_dir, read_presets};
 use crate::presets::{LCPRESET_EXT, expand_preset_paths_with_seen, to_lcpreset};
 use crate::{Result, Session};
 
-fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
-    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-}
-
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let paths = strings(p, "paths").filter(|v| !v.is_empty()).ok_or_else(|| bad("preset.import", "no paths"))?;
+    let paths = super::lenient_strs(p, "paths").filter(|v| !v.is_empty()).ok_or_else(|| bad("preset.import", "no paths"))?;
     let group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).map(str::to_string);
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let mut imported = Vec::new();
@@ -125,11 +121,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("preset.export", "missing path"))?;
-    let mut path = std::path::PathBuf::from(path);
-    if path.extension().is_none() {
-        path.set_extension(LCPRESET_EXT);
-    }
+    let path = super::export_path(p, LCPRESET_EXT).ok_or_else(|| bad("preset.export", "missing path"))?;
     let invalid_ids = || bad("preset.export", "`ids` must be an array of preset IDs");
     let ids = match p.get("ids") {
         None | Some(Value::Null) => None,
@@ -150,9 +142,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if chosen.is_empty() {
         return Err(bad("preset.export", "no presets to export (create one first, or pass ids/group)"));
     }
-    let target = path.to_string_lossy();
-    s.check_write_target(&target).map_err(|e| bad("preset.export", e))?;
-    crate::export::write_file_durable(&target, to_lcpreset(&chosen).as_bytes()).map_err(crate::EngineError::Other)?;
+    super::write_export(s, &path, to_lcpreset(&chosen).as_bytes(), "preset.export")?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
 
@@ -161,7 +151,7 @@ fn export_xmp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "preset.exportXmp";
     let folder = str_param(p, "folder").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing folder"))?;
     let folder = std::path::PathBuf::from(folder);
-    let mut ids = strings(p, "ids").unwrap_or_default();
+    let mut ids = super::lenient_strs(p, "ids").unwrap_or_default();
     if let Some(id) = str_param(p, "id") {
         ids.push(id.to_string());
     }

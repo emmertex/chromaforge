@@ -1844,11 +1844,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if on != s.hold_view {
                     let was = s.hold_view;
                     s.hold_view = on;
-                    if let Err(e) = s.save_prefs() {
-                        // not kept: not changed either, so asking again does what was asked
-                        s.hold_view = was;
-                        return Err(e);
-                    }
+                    // not kept: not changed either, so asking again does what was asked
+                    super::save_prefs_or_restore(s, |s| &mut s.hold_view, was)?;
                     s.refresh_view();
                 }
                 Ok(json!({"hold": s.hold_view}))

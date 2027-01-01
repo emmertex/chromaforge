@@ -1173,6 +1173,23 @@ impl Renderer {
         self.display.as_ref()
     }
 
+    /// Put an sRGB picture through the display profile, in place (nothing to do without one).
+    pub(crate) fn to_display(&self, img: &mut lcc_raster::Rgba8) -> Result<(), String> {
+        match &self.display {
+            Some(d) => d.profile.from_srgb(img),
+            None => Ok(()),
+        }
+    }
+
+    /// The texture pixels of an sRGB preview drawn outside the renderer's own slots, shown through the display profile.
+    /// A profile that can't be applied is logged and the picture is shown as it is.
+    pub(crate) fn display_pixels(&self, mut img: lcc_raster::Rgba8) -> egui::ColorImage {
+        if let Err(e) = self.to_display(&mut img) {
+            log::warn!("display profile: {e}");
+        }
+        egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes())
+    }
+
     /// Show previews through `display` from now on (`app.displayProfile`): when it changes, every
     /// texture is made again for the new one.
     pub fn set_display(&mut self, display: Option<Arc<lcc_engine::display::Display>>) {

@@ -26,8 +26,8 @@ pub mod updates;
 
 pub use context::{
     COPY_TICK, CopyRequest, DngRequest, HostApi, JobReporter, JobUnit, MAX_FORM_NAME, MAX_FORM_PARTS, MAX_HTTP_TIMEOUT_SECS, MAX_JOB_LABEL,
-    MAX_RESPONSE_HEADERS, MAX_SECRET_BYTES, MAX_SPAWNED, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, RUN_TICK, SecretOp,
-    SecretRequest, SpawnRequest, Unwatched, secret_service,
+    MAX_RESPONSE_HEADERS, MAX_SECRET_BYTES, MAX_SPAWNED, NoHost, PIXELS_DEFAULT_EDGE, PIXELS_MAX_EDGE, PIXELS_MIN_EDGE, REFUSED_IN_A_JOB, RUN_TICK,
+    SecretOp, SecretRequest, SpawnRequest, Unwatched, refused_in_a_job, secret_service,
 };
 pub use lcc_pluginkit::about::{self, About};
 pub use manager::{

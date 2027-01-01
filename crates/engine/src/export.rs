@@ -7560,6 +7560,21 @@ mod tests {
         assert_eq!(read_source_file(&path, &|| Ok(())).map(|b| b.len() as u64), Ok(len));
     }
 
+    /// A FIFO in place of the photo of an Original export is refused, not waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_the_source_of_an_original_export_is_refused() {
+        let dir = lcc_testkit::TempDir::new("lc-fifo-source");
+        let fifo = dir.join("pipe.nef");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let e = lcc_testkit::within(20, move || read_source_file(&path, &|| Ok(())).map(|b| b.len())).expect("a FIFO must not be opened");
+        assert!(e.unwrap_err().contains("not a regular file"));
+    }
+
     /// A movie or a large Original longer than what is sent in one piece is an error that says which it is, never a cut
     /// file. (A sparse file: it is refused on its length, before anything is read.)
     #[test]

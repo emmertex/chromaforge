@@ -75,7 +75,8 @@ fn probe(app: &str) -> Caps {
         .args(["--version", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        // nothing reads it: a pipe would fill and stop a chatty editor until the time ran out
+        .stderr(std::process::Stdio::null())
         .spawn()
     else {
         return Caps::default();
@@ -322,6 +323,21 @@ mod tests {
         assert!(!is_photocraft("gimp"));
         // non-PhotoCraft apps are never probed: only their own arguments count
         assert_eq!(capabilities("/usr/bin/gimp", &["--wait".into()]), Caps { wait: true, single_instance: false });
+    }
+
+    /// An editor that writes more to stderr than a pipe holds still gets to answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_of_a_chatty_editor_gets_its_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = lcc_testkit::TempDir::new("lcc-engine-editor-probe");
+        let app = dir.join("photocraft");
+        std::fs::write(&app, "#!/bin/sh\nhead -c 1000000 /dev/zero >&2\necho '{\"features\":[\"wait\"]}'\n").unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = app.to_string_lossy();
+        // (again when it can't start: another test's fork may still hold the new script open)
+        let got = (0..3).map(|_| probe(&app)).find(|c| c.wait);
+        assert_eq!(got, Some(Caps { wait: true, single_instance: false }));
     }
 
     #[test]

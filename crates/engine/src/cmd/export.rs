@@ -175,23 +175,24 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(ID, "the built-in groups hold only built-in presets"));
     }
     let preset = ExportPreset { name: name.to_string(), params, unmapped: Vec::new(), group };
+    let before = s.export_presets.clone();
     match s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
         Some(x) => *x = preset,
         None => s.export_presets.push(preset),
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.export_presets, before)?;
     Ok(list(s))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.deletePreset";
     let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(ID, "missing `name`"))?;
-    let before = s.export_presets.len();
+    let before = s.export_presets.clone();
     s.export_presets.retain(|x| !x.name.eq_ignore_ascii_case(name.trim()));
-    if s.export_presets.len() == before {
+    if s.export_presets.len() == before.len() {
         return Err(bad(ID, format!("no user export preset `{name}`")));
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.export_presets, before)?;
     Ok(list(s))
 }
 
@@ -365,7 +366,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Apple Photos Imports",
         [],
         None,
-        "{job?} → {imports: [{job, running, exporting?, requested, album, imported?, ids?, warning?, error?, skipped?}]} (this session's, oldest first), or the one job: how Add to Apple Photos is getting on (exporting: reserved by an export still writing its files)",
+        "{job?} → {imports: [{job, running, exporting?, requested, album, imported?, ids?, warning?, error?, filesSent?, skipped?}]} (this session's, oldest first), or the one job: how Add to Apple Photos is getting on (exporting: reserved by an export still writing its files). More than 200 files go in batches of 200: when a later one fails, `error` comes with `imported` and `ids` (what the finished batches added) and `filesSent` (the files in those batches, in request order); Photos may also have some of the batch that failed",
         always,
         photos_imports
     ));

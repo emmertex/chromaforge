@@ -2172,7 +2172,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let c = "preset.copy";
                 let group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(c, "missing group"))?;
                 let group = existing_preset_group(s, group);
-                let ids = super::metadata_files::strings(p, "ids").filter(|v| !v.is_empty()).ok_or_else(|| bad(c, "missing ids"))?;
+                let ids = super::lenient_strs(p, "ids").filter(|v| !v.is_empty()).ok_or_else(|| bad(c, "missing ids"))?;
                 let copies: Vec<Preset> = s
                     .presets
                     .iter()
@@ -2205,7 +2205,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let c = "preset.deleteMany";
-                let ids = super::metadata_files::strings(p, "ids").filter(|v| !v.is_empty()).ok_or_else(|| bad(c, "missing ids"))?;
+                let ids = super::lenient_strs(p, "ids").filter(|v| !v.is_empty()).ok_or_else(|| bad(c, "missing ids"))?;
                 let gone: std::collections::HashSet<&String> =
                     s.presets.iter().filter(|q| !q.builtin && ids.contains(&q.id)).map(|q| &q.id).collect();
                 let gone: Vec<String> = gone.into_iter().cloned().collect();

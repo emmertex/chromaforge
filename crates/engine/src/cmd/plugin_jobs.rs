@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lcc_plugins::{HostApi, JobReporter, JobUnit, Manager, PendingCall, StartRequest};
+use lcc_plugins::{HostApi, JobReporter, JobUnit, Manager, PendingCall, StartRequest, refused_in_a_job};
 use serde_json::{Value, json};
 
 use super::plugin_held::{self, Held, Holding};
@@ -483,40 +483,40 @@ impl JobHost {
     }
 }
 
-use super::plugin_held::NO_WRITES;
-
+#[deny(clippy::missing_trait_methods)]
 impl HostApi for JobHost {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.reachable()?;
         self.0.ask_within(Relayed::Catalog(method.to_string()), params, ANSWER_WAIT)
     }
+    // (the two held writes: a `Holding` around this host takes them before they get here)
     fn set_metadata(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("metadata.setStandard: {NO_WRITES}"))
+        Err(refused_in_a_job("metadata.setStandard"))
     }
     fn library_add(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.add: {NO_WRITES}"))
+        Err(refused_in_a_job("library.add"))
     }
     fn library_remove(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.remove: {NO_WRITES}"))
+        Err(refused_in_a_job("library.remove"))
     }
     fn library_import(&mut self, _: &Value) -> Result<Value, String> {
-        Err(format!("library.import: {NO_WRITES}"))
+        Err(refused_in_a_job("library.import"))
     }
     fn photo_pixels(&mut self, photo: &str, long_edge: u32) -> Result<Value, String> {
         self.reachable()?;
         self.0.pixels_within(photo, long_edge, Some(ANSWER_WAIT))
     }
     fn set_crop(&mut self, _: &str, _: [f64; 4], _: Option<f64>) -> Result<Value, String> {
-        Err(format!("develop.setCrop: {NO_WRITES}"))
+        Err(refused_in_a_job("develop.setCrop"))
     }
     fn virtual_copy(&mut self, _: &str, _: Option<&str>) -> Result<Value, String> {
-        Err(format!("photo.virtualCopy: {NO_WRITES}"))
+        Err(refused_in_a_job("photo.virtualCopy"))
     }
     fn find_program(&mut self, program: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
         self.0.find_program(program)
     }
     fn start_program(&mut self, _: StartRequest) -> Result<(), String> {
-        Err("program.start is not available in a job".into())
+        Err(refused_in_a_job("program.start"))
     }
     fn copy_file(&mut self, req: &lcc_plugins::CopyRequest, tick: &mut dyn FnMut(u64) -> bool) -> Result<u64, String> {
         self.0.copy_file(req, tick)
@@ -537,6 +537,9 @@ impl HostApi for JobHost {
     }
     fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> Result<u64, String> {
         self.0.write_dng(req)
+    }
+    fn waiting(&mut self) {
+        self.0.waiting();
     }
     fn sftp_host_key(&mut self, host: &str, port: u16) -> Result<String, String> {
         self.0.sftp_host_key(host, port)
@@ -771,7 +774,7 @@ mod tests {
     use crate::cmd::plugins::tests::turn;
 
     /// The queued-work host refuses every catalog write and program start the held host over the session refuses
-    /// (`plugin_held::REFUSED_IN_A_JOB`), with the same words: one list, one text, a test over both hosts.
+    /// (`lcc_plugins::REFUSED_IN_A_JOB`), with the same words: one list, one text, a test over both hosts.
     #[test]
     fn the_job_host_refuses_what_the_held_host_refuses() {
         let mut s = Session::with_demo();
@@ -779,9 +782,9 @@ mod tests {
         let start = crate::cmd::plugin_held::start_request(&mut s, &root, "test.job.probe");
         let mut host = JobHost(RelayHost::new(relay_sender(), &s));
         let answers = crate::cmd::plugin_held::refused_calls(&mut host, start);
-        assert_eq!(answers.iter().map(|(m, _)| *m).collect::<Vec<_>>(), crate::cmd::plugin_held::REFUSED_IN_A_JOB);
+        assert_eq!(answers.iter().map(|(m, _)| *m).collect::<Vec<_>>(), lcc_plugins::REFUSED_IN_A_JOB);
         for (m, r) in &answers {
-            assert!(r.as_ref().err().is_some_and(|e| e.contains(m)), "{m}: {r:?}");
+            assert_eq!(r.as_ref().err(), Some(&refused_in_a_job(m)), "{m}: the same words as the plug-in's own call gets");
         }
     }
 
