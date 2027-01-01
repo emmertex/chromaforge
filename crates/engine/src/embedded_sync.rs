@@ -1651,11 +1651,12 @@ impl Work {
     /// Whether the file now takes what a flush would write (`Ok`), or else the problem that keeps the photo off the
     /// queue (`before`, where looking says nothing new). It looks as a write does, and changes nothing.
     fn refusal_stands(&self, look: &Look, before: Option<EmbeddedProblem>) -> std::result::Result<(), Option<EmbeddedProblem>> {
-        let unread = look.file.unread();
-        let wanted = look.choose(|c, st| {
-            let unsaid = st == EmbeddedCategoryState::Unknown && look.file.snapshot.is_empty(c);
-            !has(unread, c) && (st == EmbeddedCategoryState::CatalogNewer || unsaid)
-        });
+        // (the file was just read: that it was gone or could not be read is over, and no reason to give any more)
+        let before = match before {
+            None | Some(EmbeddedProblem::Missing | EmbeddedProblem::Unreadable) => Some(EmbeddedProblem::Held),
+            other => other,
+        };
+        let wanted = How { mode: Mode::Pending, confirm: true, overwrite: false, ..self.how }.decide(look).write;
         // a change of the catalog's that a flush would leave behind, as one without a baseline the file still agrees
         // with, is held as before
         let left = look
@@ -2221,8 +2222,9 @@ impl EmbeddedJob {
         let problem = if problem == EmbeddedProblem::Linked && !mode.writes() { EmbeddedProblem::Unreadable } else { problem };
         // the baseline stays: the file may be back, or readable, the next time
         let mut stamp = EmbeddedStamp::failed(work.photo.embedded.as_ref(), problem);
-        if standing && confirm && mode.writes() {
-            stamp.refused = embedded_fold(&prints, mask);
+        if confirm && mode.writes() {
+            // (a failure that passes ends an earlier refusal too: the change waits again)
+            stamp.refused = if standing { embedded_fold(&prints, mask) } else { 0 };
         }
         let state = stamp.state(&prints, mask);
         record(s, &work.photo, stamp);
@@ -2352,13 +2354,19 @@ impl EmbeddedJob {
     }
 
     /// Records why the file of photo `id` was not written. A standing reason takes the photo off what waits to be
-    /// written until its catalog values change; a failure that says nothing about the file is only reported.
+    /// written until its catalog values change; a failure that passes is recorded as no such reason, and ends one from
+    /// an earlier try, so the change waits.
     fn keep_refusal(&self, s: &mut Session, id: PhotoId, look: &Look, refusal: &Refusal) {
-        let (Some(problem), Some(now)) = (refusal.problem, s.catalog.photo(id).cloned()) else { return };
-        let mut stamp = EmbeddedStamp::failed(Some(&look.stamp), problem);
-        if refusal.standing {
-            stamp.refused = embedded_fold(&look.prints, self.how.mask);
-        }
+        let Some(now) = s.catalog.photo(id).cloned() else { return };
+        let mut stamp = match refusal.problem {
+            Some(problem) => EmbeddedStamp::failed(Some(&look.stamp), problem),
+            None => match &now.embedded {
+                Some(stamp) => stamp.clone(),
+                None => return,
+            },
+        };
+        // (a failure that passes ends an earlier refusal too: the write was tried again, so the change waits again)
+        stamp.refused = if refusal.standing { embedded_fold(&look.prints, self.how.mask) } else { 0 };
         record(s, &now, stamp);
     }
 

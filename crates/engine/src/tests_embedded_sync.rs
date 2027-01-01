@@ -4636,6 +4636,91 @@ fn still_refused_unreadable(s: &mut Session, id: PhotoId) {
     assert_eq!((state(&r), problem(s, id).as_deref(), status(s, id).1), ("unreadable", Some("unreadable"), false), "{r}");
 }
 
+/// A file that is gone for one look and back for the next is not said to be gone for ever because a write was refused for
+/// another reason.
+#[test]
+fn a_check_says_missing_only_while_the_file_of_a_refused_change_is_gone() {
+    let src = temp_dir("emb-refused-gone");
+    let file = src.join("photo.jpg");
+    jpeg(&file, Some(&packet(2, "Imported")), None);
+    let mut s = Session::new().with_fs();
+    turn_on(&mut s);
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    edit(&mut s, id, |m| m.title = "Here".into());
+    jpeg(&file, Some(&packet(2, "There")), None);
+    flush(&mut s, json!({"confirm": true}));
+    still_refused(&mut s, id, "held");
+    let away = src.join("away.jpg");
+    for (bytes, reason) in [(None, "missing"), (Some(vec![0x5au8; 64]), "unreadable")] {
+        std::fs::rename(&file, &away).unwrap();
+        if let Some(bytes) = bytes {
+            std::fs::write(&file, bytes).unwrap();
+        }
+        check(&mut s);
+        assert_eq!(problem(&mut s, id).as_deref(), Some(reason));
+        let _ = std::fs::remove_file(&file);
+        std::fs::rename(&away, &file).unwrap();
+        still_refused(&mut s, id, "held");
+    }
+}
+
+/// A write that was refused once and then fails for a reason that passes waits again: it is not left off the queue with
+/// nothing said of it.
+#[test]
+fn a_refused_change_waits_again_after_a_failure_that_passes() {
+    for how in ["changedMeanwhile", "gone"] {
+        let (src, file, mut s, id) = imported(&format!("refused-passing-{how}"), Some(&packet(2, "Before")), None);
+        assert_eq!(state(&check(&mut s)), "inSync");
+        edit(&mut s, id, |m| m.title = "After".into());
+        let original = std::fs::metadata(&file).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&file, locked).unwrap();
+        refused(&mut s, id, &file, "readOnly");
+        std::fs::set_permissions(&file, original).unwrap();
+        let r = if how == "gone" {
+            let away = src.join("away.jpg");
+            std::fs::rename(&file, &away).unwrap();
+            let r = write_selected(&mut s);
+            std::fs::rename(&away, &file).unwrap();
+            r
+        } else {
+            let _other = Meanwhile::new(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                std::fs::write(path, with_segment(&bytes, 0xfe, b"touched")).unwrap();
+            });
+            write_selected(&mut s)
+        };
+        assert_eq!((r["written"].as_u64(), r["failed"].as_u64()), (Some(0), Some(1)), "{how}: {r}");
+        assert!(status(&mut s, id).1, "{how}: it waits again");
+        assert_eq!(flush(&mut s, json!({"confirm": true}))["written"].as_u64(), Some(1), "{how}");
+    }
+}
+
+/// Another app's reject that the photo took over, then turned into a pick with stars: a write states both, so a check
+/// that finds the file writable again lifts the refusal.
+#[test]
+fn a_check_lifts_a_refusal_where_the_flag_takes_back_a_reject_along_with_the_stars() {
+    let (_src, file, mut s, id) = imported("refused-unreject", Some(&packet(-1, "Kept")), None);
+    s.execute("library.embeddedMetadataPreferences", &json!({"pick": true})).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    s.commit("Flag", Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    s.commit("Marks", Op::SetRating { id, rating: 3 }).unwrap();
+    let original = std::fs::metadata(&file).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&file, locked).unwrap();
+    refused(&mut s, id, &file, "readOnly");
+    still_refused(&mut s, id, "readOnly");
+    std::fs::set_permissions(&file, original).unwrap();
+    check(&mut s);
+    assert_eq!((problem(&mut s, id), status(&mut s, id).1), (None, true));
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    assert_eq!(stated(&file).rating, Some(3));
+}
+
 // ---- a photo that agreed with its file goes on agreeing ----
 
 /// Files of the kinds the reading and writing rules treat with care. Unchanged since their import, they are in sync on
