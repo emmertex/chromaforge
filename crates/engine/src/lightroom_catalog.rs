@@ -2483,8 +2483,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
     // the undo step names the program the catalog comes from
-    let step =
-        if data.kind == CatalogKind::CaptureOne { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
+    let step = if data.kind == CatalogKind::CaptureOne { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
     // photos this import makes records for: once a part of the import is committed they are in the catalog, and a
     // later image with the same original must still get its own record, as when the import was one commit
     let mut created: HashSet<PhotoId> = HashSet::new();

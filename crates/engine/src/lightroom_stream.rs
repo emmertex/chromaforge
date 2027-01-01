@@ -443,7 +443,14 @@ impl Piece<'_> {
 
 impl<'a> One<'a> {
     fn map(&self, catalog: &Catalog, from: StartFrom<'_>) -> Mapped {
-        let ctx = MapContext { catalog, look: self.look.borrow(), now: self.now, update_existing: self.ask.update_existing, capture_one: false, develop_read: false };
+        let ctx = MapContext {
+            catalog,
+            look: self.look.borrow(),
+            now: self.now,
+            update_existing: self.ask.update_existing,
+            capture_one: false,
+            develop_read: false,
+        };
         let started = start_photo(&ctx, self.src, from);
         // (nothing of a Lightroom image is tallied there)
         map_photo(&ctx, self.src, started, &mut CaptureOneTally::default())
