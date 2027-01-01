@@ -144,10 +144,18 @@ fn stored_hash(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many files [`file_hash`] was asked to read whole on this thread.
+    pub(crate) static FILES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The content hash of the file at `path` (as import computes it), if it can be read. Read in
 /// pieces: the file is whatever is on the disk, of any size.
 pub(crate) fn file_hash(path: &str) -> Option<String> {
     use std::io::Read;
+    #[cfg(test)]
+    FILES_HASHED.with(|n| n.set(n.get().saturating_add(1)));
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
     let (file, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).ok()?;
     hash_reader(file.take(len))

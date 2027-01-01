@@ -4115,6 +4115,33 @@ fn undoing_locate_while_the_file_is_replaced_records_it_first() {
     assert_records_the_written_file(&s, id, &there);
 }
 
+/// A folder located elsewhere reads the start of each JPEG, and a whole file only where it can be the photo's in its
+/// other form, which takes a photo the app has written into.
+#[test]
+fn a_relocated_folder_reads_no_file_whole_that_cannot_be_a_photos_other_form() {
+    let (src, file, mut s, id) = imported("relocate-reads", Some(&packet(2, "Before")), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let there = temp_dir("emb-relocate-reads-there");
+    std::fs::write(there.join("photo.jpg"), with_segment(&std::fs::read(&file).unwrap(), 0xfe, b"a copy")).unwrap();
+    crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
+    point_at(&mut s, "relocate", id, &src, &there);
+    assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 0);
+}
+
+/// A folder located elsewhere while one of its files is being replaced records that file first.
+#[test]
+fn a_folder_relocated_while_a_file_is_replaced_records_it_first() {
+    let (src, file, mut s, id) = held_at_replace("gone-relocate");
+    let there = temp_dir("emb-gone-relocate-there");
+    jpeg(&there.join("photo.jpg"), Some(&packet(2, "There")), None);
+    s.hold_embedded_work(None);
+    s.execute("folder.relocate", &json!({"path": src.to_string_lossy(), "to": there.to_string_lossy()})).unwrap();
+    pump_out(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path_of(&s, id), file);
+    assert_records_the_written_file(&s, id, &file);
+}
+
 /// Two records of one file: a write touches the file once, says why not for the other, and both records describe the new
 /// file.
 #[test]
