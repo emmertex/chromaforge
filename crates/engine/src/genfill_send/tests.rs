@@ -33,6 +33,11 @@ fn session(tag: &str, areas: usize) -> (Session, MockServer, PathBuf) {
     (s, mock, dir)
 }
 
+/// The active photo's fills with requests on record.
+fn on_record(s: &Session) -> usize {
+    s.genfill_on_record(s.active().unwrap()).len()
+}
+
 fn posts(mock: &MockServer) -> usize {
     mock.seen().iter().filter(|x| x.method == "POST").count()
 }
@@ -146,15 +151,15 @@ fn one_send_takes_at_most_sixteen_requests() {
     use lcc_genfill::cloud::{Intent, Provider};
     let mut t = super::native::Tally::new();
     for _ in 0..4 {
-        assert!(t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 4, 0));
+        assert!(t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 4));
     }
-    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1, 0), "the 17th request");
-    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1, 1), "nothing is added once an area was left out");
+    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1), "the 17th request");
+    assert!(!t.add(Provider::Bfl, Intent::Erase, (1024, 1024), 1), "nothing is added once an area was left out");
     assert_eq!((t.totals.requests, t.totals.areas, t.totals.left_out), (16, 4, 2));
     // the model on this computer has no limit: nothing is paid for
     let mut t = super::native::Tally::new();
     for _ in 0..17 {
-        assert!(t.add(Provider::Local, Intent::Erase, (512, 512), 1, 0));
+        assert!(t.add(Provider::Local, Intent::Erase, (512, 512), 1));
     }
     assert_eq!((t.totals.areas, t.totals.left_out), (17, 0));
 }
@@ -382,16 +387,15 @@ fn a_result_still_owed_for_part_of_an_area_is_fetched_not_bought_again() {
     assert_eq!(posts(&mock), 2, "{e}");
     let filled = |s: &Session| s.develop_of(photo).unwrap().spots[0].generated.clone().unwrap();
     assert_eq!(filled(&s).variants, 1);
-    let retry = s.genfill_retry().expect("the area is short of what was asked");
-    s.genfill_plan_start(retry.clone()).unwrap();
-    poll_until(&mut s, "never planned", |s| s.genfill_plan_poll().is_some());
-    let view = s.genfill_plan_view().unwrap();
-    assert_eq!((view.resumed, view.totals.requests), (2, 1), "only the third is new: {view:?}");
-    send_by_user(&mut s, &view.id).unwrap();
-    finish(&mut s).unwrap();
-    assert_eq!(posts(&mock), 3);
+    let first = filled(&s).id;
+    let retry = s.genfill_retry().expect("one picture is still at the service");
+    testing::send(&mut s, retry).unwrap();
+    let out = finish(&mut s).unwrap();
+    assert_eq!(posts(&mock), 2, "fetched: nothing is posted");
+    assert!(out.warnings.iter().any(|w| w.contains("2 of the 3")), "the third was never asked for: {:?}", out.warnings);
     let fill = filled(&s);
-    assert_eq!((fill.variants, fill.earlier.len()), (3, 0), "one generation, now whole: {fill:?}");
+    assert_eq!((fill.id, fill.variants, fill.earlier.len()), (first, 2, 0), "one generation");
+    assert_eq!(on_record(&s), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -412,7 +416,7 @@ fn two_areas_that_did_not_arrive_are_both_fetched_later() {
     }
     assert_eq!(posts(&mock), 2, "both fetched, neither bought again");
     assert!(s.develop_of(photo).unwrap().spots.iter().all(|x| x.generated.is_some()));
-    assert!(s.genfill.resumes.is_empty());
+    assert_eq!(on_record(&s), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -443,17 +447,19 @@ fn fill_edges_that_did_not_arrive_is_fetched_not_bought_again() {
     testing::fill_edges(&mut s, "bfl", "").unwrap();
     assert_eq!(posts(&mock), 1, "fetched, not bought again");
     assert!(s.develop_of(photo).unwrap().edge_fill.is_some());
-    assert!(s.genfill.resumes.is_empty());
+    assert_eq!(on_record(&s), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// What was made for another crop is not put on this one: its picture is sent.
+/// What was paid for is had first, even when the crop has grown since; only the next press sends again.
 #[test]
-fn fill_edges_of_another_crop_is_a_new_request() {
+fn a_waiting_fill_edges_is_fetched_before_anything_new_is_sent() {
     let (mut s, mock, dir) = edges("edge-recrop", "bfl");
     mock.drop_next("/v1/get_result", 3);
     testing::fill_edges(&mut s, "bfl", "").unwrap_err();
     extend_crop(&mut s, 0.2);
+    testing::fill_edges(&mut s, "bfl", "").unwrap();
+    assert_eq!(posts(&mock), 1);
     testing::fill_edges(&mut s, "bfl", "").unwrap();
     assert_eq!(posts(&mock), 2);
     let _ = std::fs::remove_dir_all(dir);
@@ -550,7 +556,7 @@ fn a_filtered_picture_leaves_the_rest_of_its_batch() {
         let out = generate(&mut s, json!({"provider": "fal", "mode": "fill", "prompt": "grass", "variations": 4})).unwrap();
         assert_eq!(out["generated"]["variants"], 3, "{out}");
         assert!(out["warnings"].to_string().contains("1 of 4 pictures"), "{out}");
-        assert!(s.genfill_retry().is_none() && s.genfill.resumes.is_empty(), "there is nothing left to fetch");
+        assert!(s.genfill_retry().is_none() && on_record(&s) == 0, "there is nothing left to fetch");
         assert_eq!(posts(&mock), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -587,8 +593,8 @@ fn an_unreadable_picture_of_a_batch_is_fetched_again_and_the_rest_kept() {
     testing::send(&mut s, retry).unwrap();
     finish(&mut s).unwrap();
     assert_eq!((posts(&mock), filled(&s).variants), (1, 4));
-    assert_ne!(filled(&s).id, first, "the pictures already on the photo keep their files");
-    assert!(s.genfill.resumes.is_empty());
+    assert_eq!(filled(&s).id, first, "one generation, now whole");
+    assert_eq!(on_record(&s), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -676,6 +682,166 @@ fn a_finished_run_is_read_before_the_next_one_starts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A generation with one request accepted and its result not fetched: `(id, the records folder)`.
+fn owed(s: &mut Session, mock: &MockServer) -> (String, PathBuf) {
+    mock.drop_next("/v1/get_result", 3);
+    generate(s, json!({"provider": "bfl"})).unwrap_err();
+    let photo = s.active().unwrap();
+    let id = s.genfill_on_record(photo)[0].id.clone();
+    (id, s.genfill_dir(photo).join("requests"))
+}
+
+fn edit_json(path: &Path, change: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    change(&mut v);
+    std::fs::write(path, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn a_waiting_result_is_listed_fetched_by_command_and_gone_from_the_list() {
+    let (mut s, mock, dir) = session("listed", 1);
+    set_up(&mut s, "bfl", KEY);
+    let (id, records) = owed(&mut s, &mock);
+    let list = s.execute("genfill.records", &json!({})).unwrap();
+    assert_eq!((list["records"][0]["id"].as_str(), &list["records"][0]["fetchable"]), (Some(id.as_str()), &json!(true)), "{list}");
+    assert_eq!(list["records"][0]["keyHint"], "6789");
+    assert!(!list.to_string().contains(KEY));
+    for f in std::fs::read_dir(&records).unwrap() {
+        let bytes = std::fs::read(f.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(KEY), "the key is never written down");
+    }
+    // another account's key does not ask for it
+    set_key_by_user(&mut s, "bfl", Some("another-key-000000000")).unwrap();
+    let asked = mock.seen().len();
+    let e = s.execute("genfill.fetch", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("key ending 6789"), "{e}");
+    assert_eq!(mock.seen().len(), asked);
+    set_key_by_user(&mut s, "bfl", Some(KEY)).unwrap();
+    s.execute("genfill.fetch", &json!({})).unwrap();
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    assert!(std::fs::read_dir(&records).unwrap().next().is_none(), "nothing is left behind");
+    assert!(s.execute("genfill.fetch", &json!({})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_dismiss_throws_a_waiting_result_away() {
+    let (mut s, mock, dir) = session("dismissed", 1);
+    set_up(&mut s, "bfl", KEY);
+    let (id, records) = owed(&mut s, &mock);
+    let photo = s.active().unwrap();
+    for bad in ["", "../../x", "0123456789abcdef"] {
+        super::dismiss_by_user(&mut s, photo, bad).unwrap();
+    }
+    assert_eq!(on_record(&s), 1);
+    super::dismiss_by_user(&mut s, photo, &id).unwrap();
+    assert_eq!(on_record(&s), 0);
+    assert!(std::fs::read_dir(&records).unwrap().next().is_none());
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    assert_eq!(posts(&mock), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_result_lands_where_it_was_cut_whatever_the_feather_is_now() {
+    let (mut s, mock, dir) = session("feather", 1);
+    set_up(&mut s, "bfl", KEY);
+    let photo = s.active().unwrap();
+    owed(&mut s, &mock);
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.spots[0].feather = 100.0;
+    s.set_develop(photo, d, "test").unwrap();
+    generate(&mut s, json!({"provider": "bfl"})).unwrap();
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_picture_of_another_size_is_kept_and_applied_only_when_asked() {
+    let (mut s, mock, dir) = session("sized", 1);
+    set_up(&mut s, "bfl", KEY);
+    let photo = s.active().unwrap();
+    let (id, records) = owed(&mut s, &mock);
+    let plan: Value = serde_json::from_slice(&std::fs::read(records.join(format!("{id}.plan.json"))).unwrap()).unwrap();
+    let (w, h) = (plan["sent"][0].as_u64().unwrap() as usize, plan["sent"][1].as_u64().unwrap() as usize);
+    let short = lcc_genfill::cloud::util::png_encode(w - 1, h, 3, &vec![90; (w - 1) * h * 3]).unwrap();
+    std::fs::write(records.join(format!("{id}-0.0.img")), short).unwrap();
+    edit_json(&records.join(format!("{id}-0.json")), |r| {
+        r["state"] = json!("received");
+        r["billed"] = json!("yes");
+    });
+    let e = s.execute("genfill.applyRecord", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains(&format!("{}×{h}", w - 1)) && e.contains("Apply resized"), "{e}");
+    assert!(s.develop_of(photo).unwrap().spots[0].generated.is_none());
+    assert_eq!(on_record(&s), 1, "kept");
+    s.execute("genfill.applyRecord", &json!({"id": id, "resize": true})).unwrap();
+    assert!(s.develop_of(photo).unwrap().spots[0].generated.is_some());
+    assert_eq!((posts(&mock), on_record(&s)), (1, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A library can come from someone else: whatever its records say, no key goes anywhere but the service, nothing is
+/// sized by an unchecked number and nothing panics.
+#[test]
+fn records_are_not_trusted() {
+    let (mut s, mock, dir) = session("hostile", 1);
+    set_up(&mut s, "bfl", KEY);
+    let photo = s.active().unwrap();
+    let elsewhere = MockServer::start(0, None, mean_filler()).unwrap();
+    // an address that is not the service's
+    let (id, records) = owed(&mut s, &mock);
+    edit_json(&records.join(format!("{id}-0.json")), |r| r["addresses"] = json!({"polling": format!("{}/v1/get_result?id=x", elsewhere.base)}));
+    let e = s.execute("genfill.fetch", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("unexpected address"), "{e}");
+    assert!(elsewhere.seen().is_empty(), "{:?}", elsewhere.seen());
+    super::dismiss_by_user(&mut s, photo, &id).unwrap();
+    // numbers that would size huge buffers, and reference data that is not what the plan says
+    type Damage = fn(&Path, &str);
+    let damage: [Damage; 6] = [
+        |r, id| edit_json(&r.join(format!("{id}.plan.json")), |p| p["kind"]["area"]["plan"]["rect"] = json!([0, 0, u32::MAX, u32::MAX])),
+        |r, id| edit_json(&r.join(format!("{id}.plan.json")), |p| p["kind"]["area"]["plan"]["tile"]["pad"] = json!([u64::MAX, 0, 0, 0])),
+        |r, id| edit_json(&r.join(format!("{id}.plan.json")), |p| p["kind"]["area"]["gain"] = json!(0)),
+        |r, id| std::fs::write(r.join(format!("{id}.ref")), [0x78, 0x01, 1, 2, 3]).unwrap(),
+        |r, id| std::fs::write(r.join(format!("{id}.ref")), miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; 1 << 24], 1)).unwrap(),
+        |r, id| std::fs::write(r.join(format!("{id}.plan.json")), b"{\"version\":1,").unwrap(),
+    ];
+    for (n, spoil) in damage.iter().enumerate() {
+        let (id, records) = owed(&mut s, &mock);
+        spoil(&records, &id);
+        let e = s.execute("genfill.fetch", &json!({})).unwrap_err().to_string();
+        assert!(s.develop_of(photo).unwrap().spots[0].generated.is_none(), "{n}: {e}");
+        assert_eq!(on_record(&s), 1, "{n}: still listed");
+        super::dismiss_by_user(&mut s, photo, &id).unwrap();
+        assert_eq!(on_record(&s), 0, "{n}");
+    }
+    // stray and oversize files
+    let (_, records) = owed(&mut s, &mock);
+    for name in ["x", "0123456789abcdef", "0123456789abcdef-99.json", "ééééééééé.plan.json", "0123456789abcdef-0.9999999999.img"] {
+        std::fs::write(records.join(name), b"{}").unwrap();
+    }
+    std::fs::write(records.join("fedcba9876543210-0.json"), vec![b' '; 1 << 20]).unwrap();
+    let list = s.genfill_on_record(photo);
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().any(|r| r.maybe_billed && !r.fetchable), "a state that cannot be read may have been billed: {list:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A request that got no result and may have been billed is not sent again without the person being told.
+#[test]
+fn a_request_that_may_have_been_billed_says_so_before_it_is_sent_again() {
+    let (mut s, mock, dir) = session("maybe", 1);
+    set_up(&mut s, "openai", KEY);
+    mock.drop_next("/v1/images/edits", 1);
+    generate(&mut s, json!({})).unwrap_err();
+    plan(&mut s, json!({}));
+    let view = s.genfill_plan_view().unwrap();
+    assert_eq!((view.open, view.maybe_billed), (1, 1), "{view:?}");
+    assert_eq!(posts(&mock), 1);
+    send_by_user(&mut s, &view.id).unwrap();
+    assert_eq!((posts(&mock), on_record(&s)), (2, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Every Rust source file under `dir`.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -726,6 +892,7 @@ fn the_post_and_the_press_have_no_other_callers() {
             &["engine", "examples", "genfill_check.rs"],
         ],
     );
+    calls("dismiss_by_user", &[&["genfill_send.rs"], &["crates", "engine", "src", "genfill_send"], &["ui-egui", "src", "panels", "genfill.rs"]]);
     calls(
         "set_key_by_user",
         &[

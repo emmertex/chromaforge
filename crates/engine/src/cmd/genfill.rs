@@ -380,6 +380,29 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"results": list}))
         }),
+        cmd!(query "genfill.records", "Generative Fills on Record", [], None, "{}: the active photo's fills with a request still on record (a result not yet on the photo, or one that may have been billed), oldest first; reads only → {records: [{id, fillEdges, provider, prompt, keyHint, time (seconds since 1970), fetchable (the service can be asked for its result), ready (a picture is on disk), maybeBilled, failure}], otherPhotos (other photos with records)}", has_active, |s, _| {
+            let c = "genfill.records";
+            let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+            let list: Vec<Value> = s
+                .genfill_on_record(id)
+                .into_iter()
+                .map(|r| json!({"id": r.id, "fillEdges": r.edges, "provider": r.provider, "prompt": r.prompt, "keyHint": r.key_hint, "time": r.time, "fetchable": r.fetchable, "ready": r.ready, "maybeBilled": r.maybe_billed, "failure": r.failure}))
+                .collect();
+            Ok(json!({"records": list, "otherPhotos": s.genfill_other_on_record(id)}))
+        }),
+        cmd!(query "genfill.fetch", "Fetch Generative Fill Results", [], None, "{id? (one of genfill.records; else all of the active photo's)}: ask the service for the results it already made and put them on the photo. Free: sends none of the photo and asks for nothing new → {started}: true while it runs in the background", has_active, |s, p| {
+            let c = "genfill.fetch";
+            let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+            s.genfill_fetch(id, str_param(p, "id"), false).map_err(|e| bad(c, e))?;
+            Ok(json!({"started": s.genfill.running() || s.edge_fill.running()}))
+        }),
+        cmd!(query "genfill.applyRecord", "Apply Generative Fill Result", [], None, "{id (genfill.records), resize?: bool (use a picture of another size than was asked for, stretched to fit)}: put a result on record on its photo (one undo step), fetching what is still at the service; sends none of the photo → {started}", has_active, |s, p| {
+            let c = "genfill.applyRecord";
+            let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+            let which = str_param(p, "id").ok_or_else(|| bad(c, "missing `id`"))?.to_string();
+            s.genfill_fetch(id, Some(&which), bool_or(p, "resize", false)).map_err(|e| bad(c, e))?;
+            Ok(json!({"started": s.genfill.running() || s.edge_fill.running()}))
+        }),
         cmd!(
             "spot.restoreGenerated",
             "Restore Generated Fill",

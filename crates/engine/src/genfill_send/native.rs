@@ -9,15 +9,16 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use lcc_catalog::PhotoId;
-use lcc_develop::{DevelopSettings, GenFill, GenStroke, Spot, SpotMode};
+use lcc_develop::{DevelopSettings, Spot, SpotMode};
 use lcc_genfill::PatchLayer;
 use lcc_genfill::cloud::keys::KeySource;
-use lcc_genfill::cloud::{Accepted, Control, Endpoint, GenError, Image, Intent, Outcome, Posting, Price, Provider, Request};
+use lcc_genfill::cloud::{Control, Endpoint, GenError, Image, Intent, Journal, Outcome, Posting, Price, Provider, Request};
 use lcc_raster::Rgb32f;
 
-use super::{Job, NEEDS_PRESS, PLAN_TTL, PlanView, Totals, Wanted, WantedJob};
+use super::{Job, NEEDS_PRESS, OnRecord, PLAN_TTL, PlanView, Totals, Wanted, WantedJob};
 use crate::activity::Cancel;
-use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, MAX_VARIATIONS, PatchCache, Plan, Record, Resume, ResumeOf};
+use crate::genfill::{Generated, JobState, Limits, MAX_REQUESTS, MAX_VARIATION_BYTES, MAX_VARIATIONS, PatchCache, Plan, Record};
+use crate::genfill_records as records;
 use crate::{Session, genfill};
 
 /// What a plan and a send say when the photo is not as it was approved.
@@ -44,25 +45,20 @@ impl Tally {
         Tally { totals: Totals::default(), usd: Some(0.0) }
     }
 
-    /// Add one area sent at `send` with `n` results, `resumed` of whose requests the service already has. `false`
-    /// when it no longer fits this send (a service's send has at most [`MAX_REQUESTS`] requests).
-    pub(super) fn add(&mut self, p: Provider, intent: Intent, send: (usize, usize), n: u32, resumed: u32) -> bool {
+    /// Add one area sent at `send` with `n` results. `false` when it no longer fits this send (a service's send has at
+    /// most [`MAX_REQUESTS`] requests).
+    pub(super) fn add(&mut self, p: Provider, intent: Intent, send: (usize, usize), n: u32) -> bool {
         let requests = lcc_genfill::cloud::requests_for(p, n, intent == Intent::Erase);
-        let to_post = requests.saturating_sub(resumed);
-        if !p.is_local() && (self.totals.left_out > 0 || self.totals.requests.saturating_add(to_post) > MAX_REQUESTS) {
+        if !p.is_local() && (self.totals.left_out > 0 || self.totals.requests.saturating_add(requests) > MAX_REQUESTS) {
             self.totals.left_out += 1;
             return false;
         }
         self.totals.areas += 1;
-        self.totals.requests += to_post;
+        self.totals.requests += requests;
         self.totals.images += n;
-        // (only a service that answers one picture per request has some fetched and others still to send)
-        let to_pay = if to_post == 0 { 0 } else { n.saturating_sub(resumed) };
-        if to_pay > 0 {
-            let price: Option<Price> = lcc_genfill::cloud::price(p, intent, send, send, to_pay);
-            self.usd = self.usd.zip(price).map(|(sum, x)| sum + x.usd);
-            self.totals.up_to |= price.is_some_and(|x| x.upper_bound);
-        }
+        let price: Option<Price> = lcc_genfill::cloud::price(p, intent, send, send, n);
+        self.usd = self.usd.zip(price).map(|(sum, x)| sum + x.usd);
+        self.totals.up_to |= price.is_some_and(|x| x.upper_bound);
         true
     }
 
@@ -96,27 +92,15 @@ pub(crate) struct BuildInput {
     key_source: KeySource,
     endpoint: Endpoint,
     models: Vec<String>,
-    /// What services accepted and have not delivered, for a send like this one.
-    resumes: Vec<Resume>,
-    /// The photo's file as it is ([`file_hash`]): what Fill Edges uploads is cut from it.
-    file: u64,
     restorable: Vec<String>,
-}
-
-impl BuildInput {
-    /// What to keep of a request, so that sending the same again fetches it.
-    fn owed(&self, of: ResumeOf, id: &str, accepted: &Arc<Accepted>) -> Resume {
-        Resume {
-            photo: self.wanted.photo,
-            of,
-            provider: self.provider.info().id.to_string(),
-            prompt: self.prompt.clone(),
-            intent: self.intent,
-            variations: self.n,
-            id: id.to_string(),
-            accepted: accepted.clone(),
-        }
-    }
+    /// The file it is cut from: width, height, size.
+    file: (u32, u32, u64),
+    /// Where on the file each area's stroke is.
+    footings: Vec<(u64, [f64; 5])>,
+    /// Generations of this photo with requests still on record, and how many of those areas may have been billed for
+    /// nothing.
+    open: u32,
+    maybe_billed: u32,
 }
 
 /// One area, ready to post: the request holds the picture and mask as they are sent.
@@ -135,17 +119,12 @@ struct AreaItem {
     turn: Turn,
     /// The generation's id: the name of its files.
     id: String,
-    /// What a kept request of this area must have been made for.
-    of: ResumeOf,
-    accepted: Arc<Accepted>,
 }
 
 struct EdgeItem {
     prepared: crate::expand::EdgePrepared,
     request: Request,
     id: String,
-    of: ResumeOf,
-    accepted: Arc<Accepted>,
 }
 
 enum Items {
@@ -191,6 +170,23 @@ pub(crate) enum Outgoing {
     Approved(Approved),
     /// The model on this computer: planned on the run's own thread.
     Local(Box<BuildInput>),
+    /// Results a service already made: fetched and applied. Nothing is posted.
+    Recover(Box<Recovery>),
+}
+
+/// What fetching and applying results on record takes.
+pub(crate) struct Recovery {
+    library: u64,
+    /// The photo's generative fill folder.
+    dir: PathBuf,
+    /// Use a picture of another size than was asked for.
+    resize: bool,
+    /// Areas as `(spot index, stroke key, the generations to recover)`.
+    areas: Vec<(usize, u64, Vec<String>)>,
+    /// The Fill Edges generation to recover.
+    edges: Option<String>,
+    /// The key and server of each service a record names, or why there is none.
+    access: Vec<(String, Result<(String, Endpoint), String>)>,
 }
 
 /// The name Fill Edges knows [`Outgoing`] by.
@@ -212,7 +208,6 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
     let mut tally = Tally::new();
     let mut skipped = Vec::new();
     let mut scale = 1.0f64;
-    let mut resumed = 0;
     let provider = input.provider;
     // what no upload may hold, and which way up the person sees the photo
     let sending: Vec<u64> = input.spots.iter().map(|(_, stroke, _)| *stroke).collect();
@@ -220,13 +215,7 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
     let items = if input.wanted.job == WantedJob::Edges {
         let rect = crate::expand::fill_area(&input.settings, info.lens.as_ref(), src.width, src.height).ok_or(crate::expand::NOTHING_TO_FILL)?;
         let mut prepared = crate::expand::edge_prepare(provider, src, rect, &scrub)?;
-        // what a service accepted for this very upload is fetched, not sent (and paid for) again
-        let of = ResumeOf::Edges { file: input.file, rect: rect.map(f64::to_bits), turn: scrub.turn() };
-        let (id, accepted) = match input.resumes.iter().rev().find(|r| r.of == of) {
-            Some(r) => (r.id.clone(), r.accepted.clone()),
-            None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
-        };
-        resumed = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
+        let id = genfill::new_id(input.wanted.photo.0);
         let request = Request {
             width: prepared.send.0,
             height: prepared.send.1,
@@ -237,14 +226,13 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
             variations: 1,
             seed: u64::from_str_radix(&id, 16).unwrap_or(1),
         };
-        tally.add(provider, input.intent, prepared.send, 1, resumed);
+        tally.add(provider, input.intent, prepared.send, 1);
         scale = prepared.k;
-        Items::Edges(Box::new(EdgeItem { prepared, request, id, of, accepted }))
+        Items::Edges(Box::new(EdgeItem { prepared, request, id }))
     } else {
         let lim = Limits::for_provider(provider);
         let mut items: Vec<AreaItem> = Vec::new();
         let mut held = 0usize;
-        let mut kept = input.resumes.clone();
         for (index, stroke, spot) in &input.spots {
             stopped()?;
             let plan = match genfill::plan(spot, &input.settings, info.lens.as_ref(), src.width, src.height, lim) {
@@ -256,26 +244,18 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                     continue;
                 }
             };
-            // what a service accepted before a failure is fetched, not sent (and paid for) again
-            let of = ResumeOf::Area { stroke: *stroke, file: input.file, rect: plan.rect, tile: plan.tile, turn: scrub.turn() };
-            let again = kept.iter().rposition(|r| r.of == of).map(|i| kept.remove(i));
-            let (id, accepted) = match &again {
-                Some(r) => (r.id.clone(), r.accepted.clone()),
-                None => (genfill::new_id(input.wanted.photo.0), Arc::new(Accepted::default())),
-            };
-            let have = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
+            let id = genfill::new_id(input.wanted.photo.0);
             let [x0, y0, x1, y1] = plan.rect;
             let bytes = (x1 - x0).saturating_mul(y1 - y0).saturating_mul(std::mem::size_of::<[f32; 3]>());
             // (the areas kept for matching take their own memory: what does not fit goes in another send)
             let full = !items.is_empty() && held.saturating_add(bytes) > MAX_VARIATION_BYTES;
-            if full || !tally.add(provider, input.intent, plan.tile.send, input.n, have) {
+            if full || !tally.add(provider, input.intent, plan.tile.send, input.n) {
                 if full {
                     tally.totals.left_out += 1;
                 }
                 continue;
             }
             held = held.saturating_add(bytes);
-            resumed += have;
             scale = scale.min(plan.scale);
             let up = genfill::area_upload(src, &plan, &scrub, *stroke)?;
             let request = Request {
@@ -289,20 +269,7 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
                 seed: u64::from_str_radix(&id, 16).unwrap_or(1),
             };
             let (neutral, base, keep_out, turn) = (up.neutral, up.base, up.keep_out, scrub.turn());
-            items.push(AreaItem {
-                index: *index,
-                stroke: *stroke,
-                spot: spot.clone(),
-                plan,
-                request,
-                neutral,
-                base,
-                keep_out,
-                turn,
-                id,
-                of,
-                accepted,
-            });
+            items.push(AreaItem { index: *index, stroke: *stroke, spot: spot.clone(), plan, request, neutral, base, keep_out, turn, id });
         }
         if items.is_empty() {
             return Err("the spot has no area".into());
@@ -331,21 +298,11 @@ pub(crate) fn build(input: BuildInput, cancel: &AtomicBool) -> Result<SendPlan, 
         scale,
         skipped,
         restorable: input.restorable.clone(),
-        resumed,
+        open: input.open,
+        maybe_billed: input.maybe_billed,
         pictures,
     };
     Ok(SendPlan { view, input, items, made: web_time::Instant::now() })
-}
-
-/// The photo's file as it is: which one, its size and when it was written.
-fn file_hash(p: &lcc_catalog::Photo) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(&(&p.source, p.file_size, p.width, p.height)).ok().hash(&mut h);
-    if let lcc_catalog::Source::File { path } = &p.source {
-        std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).hash(&mut h);
-    }
-    h.finish()
 }
 
 /// A key's last four characters.
@@ -388,8 +345,10 @@ struct AreaDone {
     stroke: u64,
     spot: Spot,
     outcome: Result<Generated, String>,
-    /// What to keep so that trying again fetches rather than pays.
-    resume: Option<Resume>,
+    /// Some of it is still to be had for nothing.
+    owed: bool,
+    /// Fetched from a record: it is put on its spot only when the spot has not moved on.
+    recovered: bool,
 }
 
 /// What is said of a result the service accepted and has not delivered.
@@ -408,7 +367,9 @@ struct RunEnd {
 pub(super) struct Run {
     wanted: Wanted,
     library: u64,
-    /// `None` for the model on this computer: nothing leaves it.
+    /// Fetching results on record: nothing is posted.
+    recovery: bool,
+    /// `None` for the model on this computer and for fetching: nothing is sent.
     check: Option<Check>,
     areas: u32,
     /// What the plan left for another send, and why other areas could not be planned.
@@ -461,36 +422,19 @@ fn stops_run(e: &GenError) -> bool {
     !matches!(e, GenError::Refused(_) | GenError::Failed(_))
 }
 
-/// Write the patches and record of what came back for one area.
-fn finish_area(input: &BuildInput, item: &AreaItem, images: &[Image], cache: &PatchCache) -> Result<Generated, String> {
-    let n = input.n;
-    let count = images.len().min(n as usize);
+/// Write the patches and record of what the model on this computer made for one area.
+fn finish_local(input: &BuildInput, item: &AreaItem, images: &[Image], cache: &PatchCache) -> Result<Generated, String> {
+    let count = images.len().min(input.n as usize);
     if count == 0 {
-        return Err("the provider sent no image".into());
+        return Err("the model made no image".into());
     }
     let provider = input.provider.info().id;
-    let t = &item.plan.tile;
-    let field = item.plan.field();
-    let fill = GenFill {
-        id: item.id.clone(),
-        variants: count as u32,
-        variant: 0,
-        provider: provider.to_string(),
-        prompt: input.prompt.trim().to_string(),
-        stroke: item.spot.stroke_key(),
-        scale: item.plan.scale,
-        made_for: Some(GenStroke { points: item.spot.points.clone(), size: item.spot.size }),
-        earlier: Vec::new(),
-        place: 0,
-    };
+    let fill = records::area_fill(&item.id, count as u32, provider, &input.prompt, &item.spot, item.stroke, item.plan.scale);
     // one variation at a time, its copy of the area reserved fallibly: the memory a fill takes is one
     // area's worth whatever the number of variations (patches written before the record are unused
     // until it is, so a failure part-way leaves nothing shown)
     for (k, img) in images.iter().take(count).enumerate() {
-        let res = genfill::receive(img, item.neutral, t, item.turn).ok_or("the provider sent an unreadable image")?;
-        let mut g = genfill::variation_canvas(&item.base)?;
-        genfill::paste(&item.plan, &field, t, &res, &mut g);
-        let layer = genfill::finish(&item.base, &item.plan, &field, g, provider, item.neutral, &item.keep_out)?;
+        let layer = records::area_layer(&item.base, &item.plan, &item.keep_out, item.turn, item.neutral, img, provider)?;
         let path = input.dir.join(fill.file_name(k as u32));
         genfill::write_patch(&path, &layer)?;
         cache.forget(&path);
@@ -499,28 +443,59 @@ fn finish_area(input: &BuildInput, item: &AreaItem, images: &[Image], cache: &Pa
     let made = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     genfill::write_record(&input.dir.join(genfill::record_name(&item.id)), &Record { fill: fill.clone(), made })?;
     let mut warnings = Vec::new();
-    if count < n as usize {
-        warnings.push(format!("{count} of the {n} images asked for arrived; nothing was sent again"));
-    }
     if item.plan.scale < 0.95 {
         warnings.push(format!(
             "generated at {:.0} % of the photo's resolution: the filled area is softer than the rest (paint a smaller area for a sharper fill)",
             item.plan.scale * 100.0
         ));
     }
-    // a fall back to another model is said in plain words
-    warnings.extend(lcc_genfill::cloud::take_model_note());
-    if input.endpoint.is_mock() {
-        warnings.push("made by the local mock server (<PREFIX>_GENFILL_MOCK), not a provider".into());
-    }
     Ok(Generated { fill, warnings })
+}
+
+/// The record of generation `id`, as `input` makes it.
+fn sent_record(input: &BuildInput, id: &str, sent: (usize, usize), kind: records::Kind) -> records::Sent {
+    records::Sent {
+        version: 1,
+        id: id.to_string(),
+        width: input.file.0,
+        height: input.file.1,
+        file_size: input.file.2,
+        provider: input.provider.info().id.to_string(),
+        prompt: input.prompt.clone(),
+        variations: input.n,
+        key_hint: hint(&input.key),
+        mock: input.endpoint.is_mock(),
+        sent,
+        kind,
+        reserved: Vec::new(),
+    }
+}
+
+/// The pictures each request of a generation of `n` variations asks for.
+fn asked(p: Provider, intent: Intent, n: u32) -> u32 {
+    if lcc_genfill::cloud::requests_for(p, n, intent == Intent::Erase) == 1 { n } else { 1 }
+}
+
+/// Write down what an area is about to be sent for. Nothing is posted when this fails.
+fn record_area(input: &BuildInput, item: &AreaItem) -> Result<records::Writer, String> {
+    let kind = records::Kind::Area {
+        stroke: item.stroke,
+        spot: Box::new(item.spot.clone()),
+        plan: Box::new(item.plan.clone()),
+        gain: item.neutral.gain,
+        turn: item.turn,
+        on: input.footings.iter().find(|(k, _)| *k == item.stroke).map(|(_, on)| *on),
+    };
+    let reference = records::area_reference(&item.base, &item.keep_out)?;
+    records::start(&input.dir, &sent_record(input, &item.id, item.plan.tile.send, kind), &reference).map_err(|e| format!("{e}: nothing was sent"))?;
+    Ok(records::Writer::new(&input.dir, &item.id, asked(input.provider, input.intent, input.n)))
 }
 
 /// Post one request of a plan (the only call of [`lcc_genfill::cloud::post_generation`]).
 fn post(
     input: &BuildInput,
     request: &Request,
-    accepted: &Accepted,
+    journal: Option<&records::Writer>,
     may_post: &dyn Fn() -> bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(u32, u32),
@@ -528,14 +503,14 @@ fn post(
     if input.provider.is_local() {
         // nothing is sent: Cancel stops it at once
         return match lcc_genfill::local::generate(request, cancel, progress) {
-            Ok(images) => Outcome { images, ..Outcome::default() },
+            Ok(images) => Outcome { images, error: None },
             Err(e) => Outcome { error: Some(e), ..Outcome::default() },
         };
     }
     // Cancel means send nothing more: a request not fully sent is broken off (`abort_unsent`), and what was sent is
     // waited for, so the wait for a reply is never cancelled
     let never = AtomicBool::new(false);
-    let ctl = Control { cancel: &never, stall: STALL, deadline: DEADLINE, accepted: Some(accepted) };
+    let ctl = Control { cancel: &never, stall: STALL, deadline: DEADLINE, journal: journal.map(|j| j as &dyn Journal) };
     let stopping = || cancel.load(Ordering::Relaxed);
     let posting = Posting { models: &input.models, may_post, stopping: &stopping, abort_unsent: cancel };
     lcc_genfill::cloud::post_generation(input.provider, &input.key, &input.endpoint, request, &ctl, &posting)
@@ -555,43 +530,138 @@ fn run_areas(job: &Arc<Job>, plan: &SendPlan, cache: &PatchCache, may_post: &dyn
             break;
         }
         *lock(&job.area) = (item.index, item.stroke);
-        let out = post(input, &item.request, &item.accepted, may_post, &job.cancel, progress);
+        let journal = match (!input.provider.is_local()).then(|| record_area(input, item)).transpose() {
+            Ok(j) => j,
+            Err(e) => {
+                lock(&job.run.end).why.get_or_insert(e);
+                lock(&job.run.end).not_sent.push((item.index, item.stroke));
+                break;
+            }
+        };
+        let out = post(input, &item.request, journal.as_ref(), may_post, &job.cancel, progress);
         let got = !out.images.is_empty();
         let error = out.error.as_ref().filter(|e| **e != GenError::Cancelled);
-        let outcome = if got {
-            finish_area(input, item, &out.images, cache).map(|mut g| {
-                g.warnings.extend(error.map(ToString::to_string));
-                g
-            })
-        } else if let Some(e) = error {
-            Err(e.to_string())
-        } else if out.error.is_some() {
+        let broken = journal.as_ref().and_then(records::Writer::broken);
+        if !got && error.is_none() && out.error.is_some() {
             // stopped before anything of this area was sent
             lock(&job.run.end).not_sent.push((item.index, item.stroke));
             break;
-        } else {
-            Err("the provider sent no image".into())
+        }
+        // (a service's result is applied from what is on disk, as a fetched one is)
+        let outcome = match &journal {
+            Some(_) => records::apply_area(&input.dir, &item.id, false, cache).and_then(|a| match a {
+                Some(a) => Ok(Generated { fill: a.fill, warnings: a.warnings }),
+                None => Err(broken.clone().or_else(|| error.map(ToString::to_string)).unwrap_or_else(|| "the provider sent no image".into())),
+            }),
+            None if got => finish_local(input, item, &out.images, cache),
+            None => Err(error.map_or_else(|| "the model made no image".to_string(), ToString::to_string)),
         };
+        let owed = journal.is_some() && records::read(&input.dir, &item.id).is_some_and(|g| g.recoverable());
+        // (stopped before its first request: nothing of it is on record)
+        records::tidy(&input.dir, &item.id);
+        let outcome = outcome.map(|mut g| {
+            g.warnings.extend(error.map(ToString::to_string));
+            if g.fill.variants < input.n && !owed {
+                g.warnings.push(format!("{} of the {} images asked for arrived; nothing was sent again", g.fill.variants, input.n));
+            }
+            // a fall back to another model is said in plain words
+            g.warnings.extend(lcc_genfill::cloud::take_model_note());
+            g
+        });
         if let Some(e) = error.filter(|e| stops_run(e)) {
             lock(&job.run.end).why.get_or_insert_with(|| e.to_string());
         }
         // a result that could not be kept stops the run: the next paid ones could not be either
-        if got && let Err(e) = &outcome {
-            lock(&job.run.end).why.get_or_insert_with(|| e.clone());
+        if let Some(e) = broken.or_else(|| outcome.as_ref().err().filter(|_| got).cloned()) {
+            lock(&job.run.end).why.get_or_insert(e);
         }
-        // (kept for a retry only where the service accepted something that has not arrived: all of an area's
-        // results, or some of them)
-        let short = error.is_some() && item.accepted.len() > out.images.len();
-        let resume = (!item.accepted.is_empty() && (outcome.is_err() || short || out.owed)).then(|| {
-            // (files already written keep their pictures: where fetching again would move them, it is a new generation)
-            let id = if outcome.is_ok() && out.moved { genfill::new_id(input.wanted.photo.0) } else { item.id.clone() };
-            input.owed(item.of, &id, &item.accepted)
-        });
-        lock(&job.run.done).push_back(AreaDone { index: item.index, stroke: item.stroke, spot: item.spot.clone(), outcome, resume });
+        lock(&job.run.done).push_back(AreaDone { index: item.index, stroke: item.stroke, spot: item.spot.clone(), outcome, owed, recovered: false });
         done += lcc_genfill::cloud::requests_for(input.provider, input.n, input.intent == Intent::Erase);
         progress(done.min(total), total);
     }
     lock(&job.run.end).not_sent.extend(rest.map(|i| (i.index, i.stroke)));
+}
+
+/// Ask the service of generation `id` for every result it accepted and has not delivered. Reads only: nothing is sent
+/// or billed. What could not be fetched, in words.
+fn fetch_pending(rec: &Recovery, id: &str, cancel: &AtomicBool) -> Vec<String> {
+    let Some(g) = records::read(&rec.dir, id) else { return Vec::new() };
+    let Some(sent) = &g.sent else { return vec!["its record is damaged".into()] };
+    let mut errors = Vec::new();
+    for (slot, r) in g.fetchable() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let access = rec.access.iter().find(|(p, _)| *p == sent.provider).map(|(_, a)| a);
+        let (provider, key, at) = match (Provider::parse(&sent.provider), access) {
+            (Ok(p), Some(Ok((key, at)))) => (p, key, at),
+            (Err(e), _) => {
+                errors.push(e);
+                break;
+            }
+            (_, Some(Err(e))) => {
+                errors.push(e.clone());
+                break;
+            }
+            (_, None) => {
+                errors.push("no access to its service".into());
+                break;
+            }
+        };
+        // another account's key cannot have it
+        if hint(key) != sent.key_hint {
+            errors.push(format!("fetching this needs the key ending {}", sent.key_hint));
+            break;
+        }
+        let Some(addresses) = &r.addresses else { continue };
+        let journal = records::Writer::new(&rec.dir, id, r.asked);
+        let ctl = Control { cancel, stall: STALL, deadline: DEADLINE, journal: Some(&journal) };
+        let out = lcc_genfill::cloud::fetch_result(provider, key, at, slot, addresses, r.asked, &ctl);
+        errors.extend(journal.broken());
+        errors.extend(out.error.map(|e| e.to_string()));
+    }
+    records::tidy(&rec.dir, id);
+    errors
+}
+
+/// Fetch and apply the areas on record.
+fn run_recover(job: &Arc<Job>, rec: &Recovery, cache: &PatchCache, progress: &dyn Fn(u32, u32)) {
+    let total = u32::try_from(rec.areas.iter().map(|(.., ids)| ids.len()).sum::<usize>()).unwrap_or(u32::MAX);
+    let mut done = 0;
+    progress(0, total);
+    for (index, stroke, ids) in &rec.areas {
+        for id in ids {
+            if job.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            *lock(&job.area) = (*index, *stroke);
+            let mut errors = fetch_pending(rec, id, &job.cancel);
+            let applied = records::apply_area(&rec.dir, id, rec.resize, cache);
+            let owed = records::read(&rec.dir, id).is_some_and(|g| g.recoverable());
+            let (spot, outcome) = match applied {
+                Ok(Some(mut a)) => {
+                    a.warnings.extend(errors);
+                    if a.fill.variants < a.asked && !owed {
+                        a.warnings.push(format!("{} of the {} images asked for arrived; nothing was sent again", a.fill.variants, a.asked));
+                    }
+                    (a.spot, Ok(Generated { fill: a.fill, warnings: a.warnings }))
+                }
+                Ok(None) => {
+                    if errors.is_empty() {
+                        errors.push("the service has nothing to fetch for it".into());
+                    }
+                    (Spot::default(), Err(errors.join("; ")))
+                }
+                Err(e) => {
+                    errors.push(e);
+                    (Spot::default(), Err(errors.join("; ")))
+                }
+            };
+            lock(&job.run.done).push_back(AreaDone { index: *index, stroke: *stroke, spot, outcome, owed, recovered: true });
+            done += 1;
+            progress(done, total);
+        }
+    }
 }
 
 /// What an approved Fill Edges made.
@@ -600,25 +670,58 @@ pub(crate) struct EdgeResult {
     pub id: String,
     pub provider: String,
     pub prompt: String,
+    /// The photo's folder and the generation on record in it, to be taken off once the fill is kept.
+    pub record: Option<(PathBuf, String)>,
 }
 
-/// Run a Fill Edges send: post its one request and make the patch.
+/// Run a Fill Edges send: post its one request (or fetch the one on record) and make the patch.
 pub(crate) fn post_edges(send: EdgeSend, cancel: &AtomicBool) -> Result<EdgeResult, String> {
     let plan = match send {
         Outgoing::Approved(a) => *a.plan,
         Outgoing::Local(input) => *Approved::local(build(*input, cancel)?)?.plan,
+        Outgoing::Recover(rec) => return recover_edges(&rec, cancel),
     };
+    let input = &plan.input;
     let Items::Edges(item) = &plan.items else { return Err("this send is not a Fill Edges".into()) };
+    let provider = input.provider.info().id;
     let may_post = || !cancel.load(Ordering::Relaxed);
-    let out = post(&plan.input, &item.request, &item.accepted, &may_post, cancel, &|_, _| {});
-    let Some(img) = out.images.first() else {
-        let why = out.error.map_or_else(|| "the provider sent no image".to_string(), |e| e.to_string());
-        // (the session keeps it: [`Session::genfill_send_approved`])
-        return Err(if item.accepted.is_empty() { why } else { format!("{why}. {FETCHABLE_EDGES}") });
+    if input.provider.is_local() {
+        let out = post(input, &item.request, None, &may_post, cancel, &|_, _| {});
+        let Some(img) = out.images.first() else {
+            return Err(out.error.map_or_else(|| "the model made no image".to_string(), |e| e.to_string()));
+        };
+        let layer = crate::expand::edge_finish(&item.prepared, img, provider)?;
+        return Ok(EdgeResult { layer, id: item.id.clone(), provider: provider.to_string(), prompt: input.prompt.clone(), record: None });
+    }
+    let kind = records::Kind::Edges { meta: Box::new(item.prepared.meta()) };
+    records::start(&input.dir, &sent_record(input, &item.id, item.prepared.send, kind), &item.prepared.reference()?)
+        .map_err(|e| format!("{e}: nothing was sent"))?;
+    let journal = records::Writer::new(&input.dir, &item.id, 1);
+    let out = post(input, &item.request, Some(&journal), &may_post, cancel, &|_, _| {});
+    records::tidy(&input.dir, &item.id);
+    let why = journal.broken().or_else(|| out.error.as_ref().map(ToString::to_string)).unwrap_or_else(|| "the provider sent no image".into());
+    match records::edge_picture(&input.dir, &item.id, false)? {
+        Some((_, _, img)) => {
+            let layer = crate::expand::edge_finish(&item.prepared, &img, provider)?;
+            let record = Some((input.dir.clone(), item.id.clone()));
+            Ok(EdgeResult { layer, id: item.id.clone(), provider: provider.to_string(), prompt: input.prompt.clone(), record })
+        }
+        None if records::read(&input.dir, &item.id).is_some_and(|g| g.recoverable()) => Err(format!("{why}. {FETCHABLE_EDGES}")),
+        None => Err(why),
+    }
+}
+
+/// The Fill Edges result on record, fetched and made into its patch.
+fn recover_edges(rec: &Recovery, cancel: &AtomicBool) -> Result<EdgeResult, String> {
+    let id = rec.edges.as_deref().ok_or("nothing is on record")?;
+    let errors = fetch_pending(rec, id, cancel);
+    let Some((meta, sent, img)) = records::edge_picture(&rec.dir, id, rec.resize)? else {
+        return Err(if errors.is_empty() { "the service has nothing to fetch for it".to_string() } else { errors.join("; ") });
     };
-    let provider = plan.input.provider.info().id;
-    let layer = crate::expand::edge_finish(&item.prepared, img, provider)?;
-    Ok(EdgeResult { layer, id: item.id.clone(), provider: provider.to_string(), prompt: plan.input.prompt.clone() })
+    let prepared = crate::expand::EdgePrepared::restore(&meta, |len| records::reference(&rec.dir, id, len))?;
+    let layer = crate::expand::edge_finish(&prepared, &img, &sent.provider)?;
+    let record = Some((rec.dir.clone(), id.to_string()));
+    Ok(EdgeResult { layer, id: id.to_string(), provider: sent.provider, prompt: sent.prompt, record })
 }
 
 impl Session {
@@ -635,7 +738,7 @@ impl Session {
             WantedJob::Edges => {
                 let rect = crate::expand::fill_area(&p.develop, lens, w, h).ok_or(crate::expand::NOTHING_TO_FILL)?;
                 let (send, _) = crate::expand::edge_send_size(provider, rect);
-                tally.add(provider, intent, send, 1, 0);
+                tally.add(provider, intent, send, 1);
             }
             WantedJob::Areas(areas) => {
                 let n = wanted.variations.clamp(1, MAX_VARIATIONS);
@@ -646,7 +749,7 @@ impl Session {
                     match genfill::plan(spot, &p.develop, lens, w, h, lim) {
                         Ok(plan) => {
                             planned += 1;
-                            tally.add(provider, intent, plan.tile.send, n, 0);
+                            tally.add(provider, intent, plan.tile.send, n);
                         }
                         Err(e) if planned == 0 => return Err(e),
                         // (named when the send is planned)
@@ -691,7 +794,10 @@ impl Session {
         let bytes = serde_json::to_vec(&(&p.source, p.file_size, p.width, p.height, settings)).ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut h);
-        file_hash(p).hash(&mut h);
+        // (and the file itself, which may be written over in place)
+        if let lcc_catalog::Source::File { path } = &p.source {
+            std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).hash(&mut h);
+        }
         Some(h.finish())
     }
 
@@ -745,7 +851,11 @@ impl Session {
             self.genfill_estimate(wanted)?;
         }
         let n = wanted.variations.clamp(1, MAX_VARIATIONS);
-        let resumes = self.genfill.resumes_for(wanted.photo, provider.info().id, prompt.trim(), intent, n);
+        let on_record = records::read_all(&self.genfill_dir(wanted.photo));
+        // (a result waiting for a file that has since changed cannot be had: its area would be paid for again)
+        let lost = |g: &records::Generation| g.recoverable() && !self.genfill_same_file(wanted.photo, g);
+        let maybe_billed = on_record.iter().filter(|g| (g.maybe_billed() || lost(g)) && is_for(g, wanted)).count();
+        let footings = spots.iter().filter_map(|(_, stroke, spot)| Some((*stroke, self.genfill_footing(wanted.photo, spot)?))).collect();
         let restorable = self.genfill_restorable(wanted.photo, &spots);
         let basis = self.genfill_basis(wanted).ok_or("no such photo")?;
         Ok(BuildInput {
@@ -766,9 +876,11 @@ impl Session {
             key_source,
             endpoint,
             models: lcc_genfill::cloud::models_for(provider, intent),
-            resumes,
-            file: file_hash(&p),
             restorable,
+            file: (p.width, p.height, p.file_size),
+            footings,
+            open: u32::try_from(on_record.len()).unwrap_or(u32::MAX),
+            maybe_billed: u32::try_from(maybe_billed).unwrap_or(u32::MAX),
         })
     }
 
@@ -795,6 +907,12 @@ impl Session {
             return Err("a generative fill is already running; wait for it or cancel it".into());
         }
         self.genfill_plan_drop();
+        // what a service already made for these areas is fetched first, for nothing: then there may be nothing to send
+        if !Provider::parse(&wanted.provider)?.is_local()
+            && let Some(rec) = self.genfill_recovery(wanted.photo, |g| is_for(g, &wanted) && self.genfill_same_place(wanted.photo, g))?
+        {
+            return self.genfill_recover(wanted, rec);
+        }
         let input = self.genfill_build_input(&wanted)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let planning = Arc::new(Planning { cancel: cancel.clone(), result: Mutex::new(None) });
@@ -894,12 +1012,12 @@ impl Session {
         let edges = matches!(plan.items, Items::Edges(_));
         let photo = plan.input.wanted.photo;
         let approved = Approved { plan };
+        // (the person was told these may have been billed, and chose to send again)
+        let dir = self.genfill_dir(photo);
+        for g in records::read_all(&dir).iter().filter(|g| g.maybe_billed() && is_for(g, &approved.plan.input.wanted)) {
+            records::supersede(&dir, g);
+        }
         if edges {
-            // kept before it is sent, so that whatever happens to the run, what the service accepts can be fetched
-            // (removed when the fill is on its photo)
-            if let Items::Edges(item) = &approved.plan.items {
-                self.genfill.keep_resume(approved.plan.input.owed(item.of, &item.id, &item.accepted));
-            }
             let to = (!provider.is_local()).then(|| provider.info().id.to_string());
             self.edge_fill_send(photo, Outgoing::Approved(approved), to).map(|_| ())
         } else {
@@ -967,7 +1085,9 @@ impl Session {
                 (p.input.library, check, p.view.totals.areas)
             }
             Outgoing::Local(input) => (input.library, None, u32::try_from(input.spots.len()).unwrap_or(u32::MAX)),
+            Outgoing::Recover(rec) => (rec.library, None, u32::try_from(rec.areas.len()).unwrap_or(u32::MAX)),
         };
+        let recovery = matches!(send, Outgoing::Recover(_));
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Arc::new(Job {
             photo: wanted.photo,
@@ -978,6 +1098,7 @@ impl Session {
             run: Run {
                 wanted,
                 library,
+                recovery,
                 check,
                 areas: planned,
                 left: Mutex::default(),
@@ -991,8 +1112,15 @@ impl Session {
             },
         });
         // a run on this computer has its own kind: quitting loses nothing paid for
-        let kind = if provider.is_local() { "genfillLocal" } else { "genfill" };
-        let guard = self.activity.start(kind, "Generating fill", Cancel::Flag(cancel));
+        // (quitting during a fetch loses nothing: the record stays)
+        let kind = if provider.is_local() {
+            "genfillLocal"
+        } else if recovery {
+            "genfillFetch"
+        } else {
+            "genfill"
+        };
+        let guard = self.activity.start(kind, if recovery { "Fetching results" } else { "Generating fill" }, Cancel::Flag(cancel));
         guard.detail(provider.info().name);
         let handle = guard.handle();
         let cache = self.genfill.cache.clone();
@@ -1009,6 +1137,15 @@ impl Session {
                 let plan = match send {
                     Outgoing::Approved(a) => *a.plan,
                     Outgoing::Local(input) => *Approved::local(build(*input, &j.cancel)?)?.plan,
+                    Outgoing::Recover(rec) => {
+                        run_recover(&j, &rec, &cache, &progress);
+                        // areas with nothing on record are still to be sent
+                        let on_record = |k: u64| rec.areas.iter().any(|(_, s, _)| *s == k);
+                        if let WantedJob::Areas(areas) = &j.run.wanted.job {
+                            lock(&j.run.end).not_sent.extend(areas.iter().filter(|(_, k)| !on_record(*k)));
+                        }
+                        return Ok(());
+                    }
                 };
                 *lock(&j.run.left) = (plan.view.totals.left_out, plan.view.skipped.clone());
                 run_areas(&j, &plan, &cache, &may_post, &progress);
@@ -1112,16 +1249,13 @@ impl Session {
         loop {
             let Some(done) = lock(&job.run.done).pop_front() else { return };
             let same_library = job.run.library == self.library_generation;
-            // (kept whichever catalog is open: a request is tied to its photo's file, and was paid for)
-            if let Ok(g) = &done.outcome {
-                self.genfill.drop_resume(&g.fill.id);
-            }
-            let owed = done.resume.is_some();
-            if let Some(r) = done.resume {
-                self.genfill.keep_resume(r);
-            }
+            let owed = done.owed;
             match done.outcome {
-                Ok(mut g) if same_library => match self.genfill_apply(job.photo, done.index, done.stroke, &done.spot, &g.fill) {
+                Ok(mut g) if same_library => match if done.recovered {
+                    self.genfill_land(job.photo, done.index, done.stroke, &done.spot, &g.fill)
+                } else {
+                    self.genfill_apply(job.photo, done.index, done.stroke, &done.spot, &g.fill)
+                } {
                     Ok(note) => {
                         g.warnings.extend(note);
                         if owed {
@@ -1179,7 +1313,8 @@ impl Session {
         warnings.extend(more.clone());
         warnings.extend(skipped.iter().map(|why| format!("left out: {why}")));
         let last = applied.into_iter().next_back();
-        if failed.is_empty() && (not_sent == 0 || (cancelled && end.why.is_none())) {
+        // (fetching sends nothing: areas it had nothing for are not a failure)
+        if failed.is_empty() && (not_sent == 0 || ((cancelled || job.run.recovery) && end.why.is_none())) {
             let Some(mut g) = last else {
                 return Err(if cancelled {
                     "cancelled".into()
@@ -1187,18 +1322,28 @@ impl Session {
                     end.why.unwrap_or_else(|| "the generative fill ended without a result".into())
                 });
             };
-            if not_sent > 0 {
+            if not_sent > 0 && cancelled {
                 warnings.insert(0, format!("cancelled: {} not sent", areas(not_sent)));
+            } else if not_sent > 0 {
+                warnings.insert(0, format!("only what was already made was fetched: {} still to send", areas(not_sent)));
             }
             warnings.extend(areas_said);
             warnings.dedup();
             g.warnings = warnings;
             return Ok(g);
         }
+        // every reason, each once
+        let mut whys: Vec<&str> = Vec::new();
+        for (_, _, e) in &failed {
+            if !whys.contains(&e.as_str()) {
+                whys.push(e);
+            }
+        }
+        let whys = whys.join("; ");
         let mut message = match failed.first() {
             // one area asked for, and it failed: say just why
-            Some((_, _, e)) if job.run.areas <= 1 => e.clone(),
-            Some((_, _, e)) => format!("{} could not be generated: {e}", areas(failed.len())),
+            Some(_) if job.run.areas <= 1 => whys,
+            Some(_) => format!("{} could not be generated: {whys}", areas(failed.len())),
             None => end.why.clone().unwrap_or_else(|| "the run stopped".into()),
         };
         if not_sent > 0 && job.run.areas > 1 {
@@ -1212,6 +1357,137 @@ impl Session {
             message = format!("{message}; {more}");
         }
         Err(message)
+    }
+}
+
+/// Whether generation `g` is of something `wanted` would send.
+fn is_for(g: &records::Generation, wanted: &Wanted) -> bool {
+    match &wanted.job {
+        WantedJob::Edges => g.edges(),
+        WantedJob::Areas(areas) => g.stroke().is_some_and(|k| areas.iter().any(|(_, s)| *s == k)),
+    }
+}
+
+impl Session {
+    /// Whether `g` was cut from the photo's file as it is now.
+    fn genfill_same_file(&self, photo: PhotoId, g: &records::Generation) -> bool {
+        let p = self.catalog.photo(photo);
+        p.zip(g.sent.as_ref()).is_some_and(|(p, s)| (s.width, s.height, s.file_size) == (p.width, p.height, p.file_size))
+    }
+
+    /// Where on the file `spot` is: the box its dabs cover and the widest of them (source px), from what is known
+    /// without decoding. `None` when it has no area there.
+    fn genfill_footing(&self, photo: PhotoId, spot: &Spot) -> Option<[f64; 5]> {
+        let p = self.catalog.photo(photo)?;
+        let lens = crate::media::source_info(p).lens;
+        let lim = Limits::for_provider(Provider::Bfl);
+        let plan = genfill::plan(spot, &p.develop, lens.as_ref(), p.width as usize, p.height as usize, lim).ok()?;
+        Some(plan.dabs.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN, 0.0], |[x0, y0, x1, y1, r], &(x, y, d)| {
+            [x0.min(x), y0.min(y), x1.max(x), y1.max(y), r.max(d)]
+        }))
+    }
+
+    /// Whether `g`'s stroke is still on the pixels of the file its result was made for. Corrected for the lens since, it
+    /// is not, and what is waiting is not what the person is asking for now (it stays on record, to be fetched by hand).
+    fn genfill_same_place(&self, photo: PhotoId, g: &records::Generation) -> bool {
+        let Some(records::Sent { kind: records::Kind::Area { stroke, on: Some(then), .. }, .. }) = &g.sent else { return true };
+        let spots = self.catalog.photo(photo).map(|p| &p.develop.spots);
+        let now = spots.and_then(|s| s.iter().find(|s| s.stroke_key() == *stroke)).and_then(|s| self.genfill_footing(photo, s));
+        now.is_none_or(|now| now.iter().zip(then).all(|(a, b)| (a - b).abs() <= 2.0))
+    }
+
+    /// What fetching and applying the photo's results on record takes, of those `pick` picks; `None` when there is
+    /// nothing to have.
+    fn genfill_recovery(&self, photo: PhotoId, pick: impl Fn(&records::Generation) -> bool) -> Result<Option<Recovery>, String> {
+        let dir = self.genfill_dir(photo);
+        let found: Vec<records::Generation> =
+            records::read_all(&dir).into_iter().filter(|g| g.recoverable() && pick(g) && self.genfill_same_file(photo, g)).collect();
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let spots = self.catalog.photo(photo).map(|p| p.develop.spots.clone()).unwrap_or_default();
+        let mut areas: Vec<(usize, u64, Vec<String>)> = Vec::new();
+        let mut access: Vec<(String, Result<(String, Endpoint), String>)> = Vec::new();
+        let mut edges = None;
+        for g in &found {
+            let Some(sent) = &g.sent else { continue };
+            if !access.iter().any(|(p, _)| *p == sent.provider) {
+                let got = Provider::parse(&sent.provider).and_then(|p| {
+                    let key = match self.genfill.keys.get(p) {
+                        Ok(Some((key, _))) => key,
+                        Ok(None) => return Err(GenError::NoKey.to_string()),
+                        Err(problem) => return Err(problem.to_string()),
+                    };
+                    Ok((key, self.genfill.endpoint(p)?))
+                });
+                access.push((sent.provider.clone(), got));
+            }
+            match g.stroke() {
+                Some(stroke) => match areas.iter_mut().find(|(_, k, _)| *k == stroke) {
+                    Some((.., ids)) => ids.push(g.id.clone()),
+                    None => {
+                        let index = spots.iter().position(|s| s.stroke_key() == stroke).unwrap_or(usize::MAX);
+                        areas.push((index, stroke, vec![g.id.clone()]));
+                    }
+                },
+                None => edges = Some(g.id.clone()),
+            }
+        }
+        Ok(Some(Recovery { library: self.library_generation, dir, resize: false, areas, edges, access }))
+    }
+
+    /// Start fetching `rec` for `wanted`: Fill Edges as an edge fill, areas as a run that posts nothing.
+    fn genfill_recover(&mut self, wanted: Wanted, mut rec: Recovery) -> Result<(), String> {
+        if self.genfill.running() || self.edge_fill.running() {
+            return Err("a generative fill is already running; wait for it or cancel it".into());
+        }
+        if rec.areas.is_empty() {
+            let provider = rec.access.first().map(|(p, _)| p.clone());
+            return self.edge_fill_send(wanted.photo, Outgoing::Recover(Box::new(rec)), provider).map(|_| ());
+        }
+        rec.edges = None;
+        self.genfill_start(wanted, Outgoing::Recover(Box::new(rec))).map(|_| ())
+    }
+
+    /// Fetch and apply what is on record of `photo`'s fills (all of them, or `generation` alone): free, nothing of the
+    /// photo is sent. `resize` uses a picture of another size than was asked for.
+    pub fn genfill_fetch(&mut self, photo: PhotoId, generation: Option<&str>, resize: bool) -> Result<(), String> {
+        let pick = |g: &records::Generation| generation.is_none_or(|id| g.id == id);
+        let mut rec = self.genfill_recovery(photo, pick)?.ok_or("nothing is on record to fetch or apply")?;
+        rec.resize = resize;
+        let provider = rec.access.first().map(|(p, _)| p.clone()).ok_or("nothing is on record to fetch or apply")?;
+        // (areas first; the edges on a second press)
+        let job = if rec.areas.is_empty() { WantedJob::Edges } else { WantedJob::Areas(rec.areas.iter().map(|(i, k, _)| (*i, *k)).collect()) };
+        let wanted = Wanted { photo, job, provider, prompt: String::new(), fill: false, variations: 1 };
+        self.genfill_recover(wanted, rec)
+    }
+
+    /// The photo's fills with requests still on record, oldest first. Reads only.
+    pub fn genfill_on_record(&self, photo: PhotoId) -> Vec<OnRecord> {
+        records::read_all(&self.genfill_dir(photo))
+            .into_iter()
+            .map(|g| OnRecord {
+                fetchable: g.fetchable().next().is_some() && self.genfill_same_file(photo, &g),
+                ready: g.sent.is_some() && !g.pictures.is_empty() && self.genfill_same_file(photo, &g),
+                maybe_billed: g.maybe_billed(),
+                edges: g.edges(),
+                time: g.time(),
+                provider: g.sent.as_ref().map(|s| s.provider.clone()).unwrap_or_default(),
+                prompt: g.sent.as_ref().map(|s| s.prompt.clone()).unwrap_or_default(),
+                key_hint: g.sent.as_ref().map(|s| s.key_hint.clone()).unwrap_or_default(),
+                failure: g.slots.values().find_map(|r| r.failure.clone()),
+                id: g.id,
+            })
+            .collect()
+    }
+
+    /// The person chose to throw away what is on record of `generation` ([`super::dismiss_by_user`]).
+    pub(super) fn genfill_dismiss(&mut self, photo: PhotoId, generation: &str) -> Result<(), String> {
+        if self.genfill.running() || self.edge_fill.running() {
+            return Err("a generative fill is running; wait for it or cancel it".into());
+        }
+        records::remove(&self.genfill_dir(photo), generation);
+        Ok(())
     }
 }
 

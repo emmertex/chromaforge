@@ -77,7 +77,8 @@ impl Token {
             && (t.areas, u64::from(t.requests), t.left_out) == (1, self.requests, 0)
             && t.usd() == Some(self.usd)
             && view.key_hint == self.key_hint
-            && view.resumed == 0
+            && view.open == 0
+            && view.maybe_billed == 0
             && view.restorable.is_empty()
             && view.skipped.is_empty()
             && app.session.genfill.consented(&view.provider)
@@ -99,7 +100,9 @@ pub(crate) fn plan(app: &mut LccApp, ctx: &egui::Context, wanted: Wanted, token:
     app.send_ui.token = None;
     app.send_ui.to_show = None;
     match app.session.genfill_plan_start(wanted) {
-        Ok(()) => app.send_ui.token = token,
+        Ok(()) if app.session.genfill_planning() => app.send_ui.token = token,
+        // what was already made for these areas is being fetched instead: nothing to press, nothing sent
+        Ok(()) => app.toast(ctx, crate::i18n::tr("Fetching results the service already has. Nothing is sent.")),
         Err(e) => failed(app, ctx, e),
     }
     ctx.request_repaint();
@@ -286,8 +289,11 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, plan: &str) {
             ),
         );
     }
-    if view.resumed > 0 {
-        line(ui, crate::i18n::tr_format!("Results the service already has are fetched, not paid for again: {n}.", n = view.resumed));
+    if view.maybe_billed > 0 {
+        caution(ui, crate::i18n::tr_format!("An earlier request got no result and may already have been billed: {n}.", n = view.maybe_billed));
+    }
+    if view.open > 0 {
+        line(ui, crate::i18n::tr_format!("Fills of this photo still on record, listed in the Remove panel: {n}.", n = view.open));
     }
     if !view.restorable.is_empty() {
         line(ui, crate::i18n::tr("A fill made earlier for this area can be restored without paying:").to_string());

@@ -166,36 +166,6 @@ pub enum JobState {
     Cancelled,
 }
 
-/// What a kept request was made for.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ResumeOf {
-    /// The area painted by this stroke, with the file it was cut from, where in it and which way up: a lens,
-    /// geometry, Rotate or file change would put the result on other pixels.
-    Area { stroke: u64, file: u64, rect: [usize; 4], tile: Tile, turn: Turn },
-    /// Fill Edges: the file the upload was cut from, the area filled (which another crop would change) and which way up.
-    Edges { file: u64, rect: [u64; 4], turn: Turn },
-}
-
-/// What trying a failed generation again needs to fetch, rather than pay for again, what the service already
-/// accepted: the same generation (its id, so its files are the same) and the requests the service accepted.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
-pub struct Resume {
-    pub photo: PhotoId,
-    pub of: ResumeOf,
-    pub provider: String,
-    pub prompt: String,
-    pub intent: lcc_genfill::cloud::Intent,
-    pub variations: u32,
-    pub id: String,
-    pub accepted: Arc<lcc_genfill::cloud::Accepted>,
-}
-
-/// How long a service keeps a result to fetch (Black Forest Labs: 10 minutes): a Retry later sends a new request.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const RESUME_FOR: std::time::Duration = std::time::Duration::from_secs(9 * 60);
-
 /// What a finished generation made.
 #[derive(Clone, Debug)]
 pub struct Generated {
@@ -247,10 +217,6 @@ pub struct GenfillState {
     pub job: Option<Arc<crate::genfill_send::Job>>,
     /// The last finished job's warnings or error, for the panel.
     pub last: Option<Result<Generated, String>>,
-    /// Generations that failed after the service accepted (and billed) them: asking for the same again fetches their
-    /// results instead of sending them again. One for each, none taking another's place.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub resumes: Vec<Resume>,
 }
 
 /// The consent kept in `p` of at most `max` bytes (a FIFO or a device in its place is not opened): `None` when it can't be used.
@@ -259,43 +225,6 @@ fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl GenfillState {
-    /// Keep what one generation can fetch. Only one with nothing left to fetch, and no send under way that could
-    /// still give it something, makes way.
-    pub(crate) fn keep_resume(&mut self, r: Resume) {
-        self.resumes.retain(|k| {
-            k.accepted.drop_older(RESUME_FOR);
-            k.id != r.id && (!k.accepted.is_empty() || Arc::strong_count(&k.accepted) > 1)
-        });
-        self.resumes.push(r);
-    }
-
-    /// Generation `id` is on its photo: nothing of it is left to fetch.
-    pub(crate) fn drop_resume(&mut self, id: &str) {
-        self.resumes.retain(|k| k.id != id);
-    }
-
-    /// What is still to be fetched of sends made to `provider` with these choices for `photo`, oldest first.
-    pub(crate) fn resumes_for(
-        &self,
-        photo: PhotoId,
-        provider: &str,
-        prompt: &str,
-        intent: lcc_genfill::cloud::Intent,
-        variations: u32,
-    ) -> Vec<Resume> {
-        self.resumes
-            .iter()
-            .filter(|r| r.photo == photo && r.provider == provider && r.prompt == prompt && r.intent == intent && r.variations == variations)
-            .filter(|r| {
-                r.accepted.drop_older(RESUME_FOR);
-                !r.accepted.is_empty()
-            })
-            .cloned()
-            .collect()
-    }
-}
-
 impl GenfillState {
     fn consent_file(&self) -> ConsentFile {
         let Some(p) = &self.consent_path else { return ConsentFile { accepted: self.consent_mem.clone() } };
@@ -394,14 +323,14 @@ impl GenfillState {
             None => serde_json::Value::Null,
         };
         let job = self.job.as_ref();
-        json!({"running": running, "done": done, "total": total, "provider": job.map(|j| j.provider.clone()), "photo": job.map(|j| j.photo.0), "spot": job.map(|j| j.area().0), "last": last})
+        json!({"running": running, "done": done, "total": total, "provider": job.map(|j| j.provider.clone()), "photo": job.map(|j| j.photo.0), "spot": job.map(|j| j.area().0).filter(|i| *i != usize::MAX), "last": last})
     }
 }
 
 // Planning the crop
 
 /// The hole of a spot in source pixels and how it is sent.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Source size (px) the plan is for.
     pub src_w: usize,
@@ -420,7 +349,7 @@ pub struct Plan {
     pub scale: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tile {
     /// `[x0, y0, x1, y1)` in source px.
     pub crop: [usize; 4],
@@ -935,6 +864,17 @@ impl crate::Session {
         root.join(id.0.to_string())
     }
 
+    /// How many photos other than `id` have generative fill requests still on record. Reads only.
+    pub fn genfill_other_on_record(&self, id: PhotoId) -> usize {
+        let dir = self.genfill_dir(id);
+        let Some(entries) = dir.parent().and_then(|root| std::fs::read_dir(root).ok()) else { return 0 };
+        let has_records = |d: PathBuf| {
+            std::fs::read_dir(d.join("requests"))
+                .is_ok_and(|mut files| files.any(|f| f.is_ok_and(|f| f.file_name().to_string_lossy().ends_with(".plan.json"))))
+        };
+        entries.filter_map(Result::ok).filter(|e| e.path() != dir && has_records(e.path())).count()
+    }
+
     /// The patches photo `p` shows, for its renders (`None` when no spot shows one).
     pub fn genfill_store(&self, p: &Photo) -> Option<GenStore> {
         if !p.develop.spots.iter().any(|s| s.shown_gen().is_some()) && p.develop.shown_edge_fill().is_none() {
@@ -1055,6 +995,36 @@ impl crate::Session {
             self.active_spot = Some(index);
         }
         Ok(note)
+    }
+
+    /// Put a fill fetched from a record on its spot, unless the spot has moved on since it was sent: gone, or given
+    /// another generation. `sent` is the spot as it was then.
+    pub(crate) fn genfill_land(&mut self, photo: PhotoId, at: usize, stroke: u64, sent: &Spot, fill: &GenFill) -> Result<Option<String>, String> {
+        const KEPT: &str = "the spot has changed since: the fill is kept, and Restore puts it back";
+        let mut d = (*self.develop_of(photo).ok_or("the photo is gone")?).clone();
+        let same = |s: &Spot| s.stroke_key() == stroke && s.mode == SpotMode::Generate;
+        let found = d.spots.get(at).filter(|s| same(s)).map(|_| at).or_else(|| d.spots.iter().position(same));
+        let Some(index) = found else { return Ok(Some(KEPT.to_string())) };
+        let spot = d.spots.get_mut(index).ok_or("the spot is gone")?;
+        match &mut spot.generated {
+            // some of its variations were already there: the others join them, and the one shown stays
+            Some(g) if g.id == fill.id => g.variants = fill.variants,
+            Some(g) if g.earlier.iter().any(|e| e.id == fill.id) => {
+                for e in g.earlier.iter_mut().filter(|e| e.id == fill.id) {
+                    e.variants = fill.variants;
+                }
+            }
+            _ => {
+                let then: Vec<String> = sent.generated.as_ref().map(|g| g.generations().into_iter().map(|g| g.id).collect()).unwrap_or_default();
+                let now = spot.generated.as_ref().map(|g| g.generations()).unwrap_or_default();
+                if now.iter().any(|g| !then.contains(&g.id)) {
+                    return Ok(Some(KEPT.to_string()));
+                }
+                return self.genfill_apply(photo, index, stroke, sent, fill);
+            }
+        }
+        self.set_develop(photo, d, "Generative Fill").map_err(|e| e.to_string())?;
+        Ok(None)
     }
 
     /// The generations in photo `id`'s folder, newest first: each one's record, and the spot that keeps it.

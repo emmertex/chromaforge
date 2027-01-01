@@ -24,7 +24,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `Interop/lightroom-index.json` | your own work | **yes** |  |
 | `focus-scanned.bin` | tied to the catalog | **yes** |  |
 | `face-scanned.bin` | tied to the catalog | **yes** |  |
-| `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
+| `genfill/` | your own work | a backup only (the whole folder, with the records of paid requests and their prompts and replies; you can switch it off) | the copy kept before an upgrade leaves it out |
 | `face-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
 | `ml-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
 | `denoise/` | large, built again on demand | a backup only (its `.lcdn` files) | the copy kept before an upgrade leaves it out |

@@ -96,7 +96,7 @@ fn request() -> Request {
 
 fn run(p: Provider, base: &str) -> Result<Vec<Image>, GenError> {
     let cancel = AtomicBool::new(false);
-    let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+    let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
     generate(p, KEY, &Endpoint::mock(base).unwrap(), &request(), &ctl)
 }
 
@@ -200,7 +200,7 @@ fn a_reply_with_the_wrong_number_of_images_is_taken_as_it_is() {
             http("200 OK", "application/json", first.as_bytes())
         });
         let cancel = AtomicBool::new(false);
-        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
         let mut r = request();
         r.variations = asked;
         let out = generate(Provider::OpenAi, KEY, &Endpoint::mock(&base).unwrap(), &r, &ctl).unwrap();
@@ -230,7 +230,7 @@ fn no_more_fal_results_are_fetched_than_were_asked_for() {
             }
         });
         let cancel = AtomicBool::new(false);
-        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
         let mut r = request();
         (r.variations, r.intent, r.prompt) = (asked, Intent::Fill, "grass".into());
         let out = generate(Provider::Fal, KEY, &Endpoint::mock(&base).unwrap(), &r, &ctl).unwrap();
@@ -349,7 +349,7 @@ fn a_post_is_sent_again_only_if_it_may_still_be_sent() {
     for p in [Provider::OpenAi, Provider::Bfl, Provider::Fal] {
         for yeses in [1, 2] {
             let cancel = AtomicBool::new(false);
-            let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+            let ctl = Control { cancel: &cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
             let asked = std::cell::Cell::new(0);
             let may_post = || {
                 asked.set(asked.get() + 1);
@@ -377,7 +377,7 @@ fn a_generation_cancelled_before_it_has_left_is_not_sent() {
     let r = request();
     for p in [Provider::OpenAi, Provider::Bfl, Provider::Fal] {
         let (never, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
-        let ctl = Control { cancel: &never, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None };
+        let ctl = Control { cancel: &never, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None };
         // the yes is given, and Cancel is pressed right after it
         let may_post = || !cancel.swap(true, std::sync::atomic::Ordering::Relaxed);
         let models = models_for(p, r.intent);

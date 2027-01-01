@@ -32,7 +32,7 @@ const CROP_STEPS: usize = 64;
 const MAX_SPOT_SIZE: f64 = 2.0;
 
 /// The person's Rotate and Flip.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Turn {
     orientation: Orientation,
     flip_h: bool,
@@ -42,6 +42,11 @@ pub struct Turn {
 impl Turn {
     pub(crate) fn of(s: &DevelopSettings) -> Turn {
         Turn { orientation: s.orientation, flip_h: s.crop.flip_h, flip_v: s.crop.flip_v }
+    }
+
+    /// Whether the person sees the width as the height.
+    pub(crate) fn swaps_axes(self) -> bool {
+        self.orientation.swaps_axes()
     }
 
     /// `img`, a piece of the source, as the person sees it.

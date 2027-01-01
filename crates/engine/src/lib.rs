@@ -97,6 +97,8 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+#[cfg(not(target_arch = "wasm32"))]
+mod genfill_records;
 pub mod genfill_send;
 #[cfg(not(target_arch = "wasm32"))]
 mod genfill_upload;

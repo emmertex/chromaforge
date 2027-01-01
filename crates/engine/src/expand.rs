@@ -242,12 +242,32 @@ pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> 
                     scale: made.layer.info.scale,
                     ..Default::default()
                 };
-                keep(w.kind, fill, &made.layer, &w.dir, cache)
+                let kept = keep(w.kind, fill, &made.layer, &w.dir, cache)?;
+                // the fill is on disk: its request's record has done its work
+                if let Some((photo_dir, id)) = &made.record {
+                    crate::genfill_records::remove(photo_dir, id);
+                }
+                Ok(kept)
             }
             #[cfg(target_arch = "wasm32")]
             Err("generative fill is not available in the web version".into())
         }
     }
+}
+
+/// What using a reply to [`edge_prepare`]'s upload needs, beside the canvas itself ([`EdgePrepared::reference`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EdgeMeta {
+    /// The canvas's size.
+    canvas: (usize, usize),
+    offset: (usize, usize),
+    canvas_in: (usize, usize),
+    pub(crate) turn: crate::genfill_upload::Turn,
+    rect: [f64; 4],
+    k: f64,
+    src: (usize, usize),
+    gain: f32,
 }
 
 /// What a generative edge fill uploads and needs to use the reply.
@@ -270,6 +290,77 @@ pub(crate) struct EdgePrepared {
     /// The picture and mask as sent (`send` is their size).
     pub(crate) rgb: Vec<u8>,
     pub(crate) mask: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EdgePrepared {
+    pub(crate) fn meta(&self) -> EdgeMeta {
+        EdgeMeta {
+            canvas: (self.canvas.img.width, self.canvas.img.height),
+            offset: self.offset,
+            canvas_in: self.canvas_in,
+            turn: self.turn,
+            rect: self.rect,
+            k: self.k,
+            src: (self.src_w, self.src_h),
+            gain: self.neutral.gain,
+        }
+    }
+
+    /// The canvas as bytes: its pixels, weights, holes, filled and altered pixels.
+    pub(crate) fn reference(&self) -> Result<Vec<u8>, String> {
+        let c = &self.canvas;
+        let n = c.img.data.len();
+        let mut out = Vec::new();
+        out.try_reserve_exact(n.saturating_mul(19)).map_err(|_| "not enough memory to keep the area".to_string())?;
+        out.extend(c.img.data.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        out.extend((0..n).flat_map(|i| c.alpha.get(i).copied().unwrap_or(0.0).to_le_bytes()));
+        for bits in [&c.hole, &c.fill, &self.altered] {
+            out.extend((0..n).map(|i| u8::from(bits.get(i) == Some(&true))));
+        }
+        Ok(out)
+    }
+
+    /// [`Self::reference`] read back. The record may be anyone's: every size is checked before it is used.
+    pub(crate) fn restore(m: &EdgeMeta, reference: impl FnOnce(usize) -> Result<Vec<u8>, String>) -> Result<EdgePrepared, String> {
+        const DAMAGED: &str = "its record is damaged";
+        let (w, h) = m.canvas;
+        let side = lcc_genfill::patch::MAX_SIDE as usize;
+        let sized = |(a, b): (usize, usize)| a > 0 && b > 0 && a <= side && b <= side && (a as u64 * b as u64) <= lcc_genfill::patch::MAX_PIXELS;
+        let placed = m.offset.0.checked_add(w).is_some_and(|x| x <= m.canvas_in.0) && m.offset.1.checked_add(h).is_some_and(|y| y <= m.canvas_in.1);
+        let numbers = m.rect.iter().all(|v| v.is_finite()) && m.k > 0.0 && m.k <= 1.0 && m.gain.is_finite() && m.gain > 0.0;
+        if !(sized(m.canvas) && sized(m.canvas_in) && sized(m.src) && placed && numbers) {
+            return Err(DAMAGED.into());
+        }
+        let n = w * h;
+        let bytes = reference(n.checked_mul(19).ok_or(DAMAGED)?)?;
+        let floats = |from: usize, count: usize| -> Vec<f32> {
+            bytes.get(from..from + count * 4).unwrap_or_default().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+        };
+        let bits = |from: usize| -> Vec<bool> { bytes.get(from..from + n).unwrap_or_default().iter().map(|v| *v != 0).collect() };
+        let pixels = floats(0, n * 3);
+        let img = Rgb32f { width: w, height: h, data: pixels.as_chunks::<3>().0.to_vec() };
+        let alpha = floats(n * 12, n);
+        let (hole, fill, altered) = (bits(n * 16), bits(n * 17), bits(n * 18));
+        if img.data.len() != n || alpha.len() != n || altered.len() != n {
+            return Err(DAMAGED.into());
+        }
+        Ok(EdgePrepared {
+            canvas: Canvas { img, hole, alpha, fill },
+            altered,
+            offset: m.offset,
+            canvas_in: m.canvas_in,
+            turn: m.turn,
+            rect: m.rect,
+            k: m.k,
+            src_w: m.src.0,
+            src_h: m.src.1,
+            neutral: lcc_genfill::Neutral { gain: m.gain },
+            send: (0, 0),
+            rgb: Vec::new(),
+            mask: Vec::new(),
+        })
+    }
 }
 
 /// The size `rect` (source px) is sent at to `provider`, and the resolution that is (≤ 1).
@@ -476,7 +567,18 @@ impl crate::Session {
         let kind = work.kind;
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Arc::new(Job { photo: id, kind, library: self.library_generation, to, outcome: Mutex::new(None), cancel: cancel.clone() });
-        let activity = if service { "genfillEdges" } else { "edgeFill" };
+        // (fetching a result on record loses nothing if the app quits: its own kind)
+        #[cfg(not(target_arch = "wasm32"))]
+        let fetching = matches!(work.send.as_deref(), Some(EdgeSend::Recover(_)));
+        #[cfg(target_arch = "wasm32")]
+        let fetching = false;
+        let activity = if !service {
+            "edgeFill"
+        } else if fetching {
+            "genfillFetch"
+        } else {
+            "genfillEdges"
+        };
         let guard = self.activity.start(activity, "Filling edges", Cancel::Flag(cancel.clone()));
         let cache = self.genfill.cache.clone();
         let j = job.clone();
@@ -526,8 +628,6 @@ impl crate::Session {
             d.crop.extend = true;
             d.edge_fill = Some(fill.clone());
             self.set_develop(job.photo, d, "Fill Edges").map_err(|e| e.to_string())?;
-            #[cfg(not(target_arch = "wasm32"))]
-            self.genfill.drop_resume(&fill.fill.id);
             Ok(fill)
         }))
     }
