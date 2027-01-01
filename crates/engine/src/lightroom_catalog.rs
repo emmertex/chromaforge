@@ -256,7 +256,7 @@ impl MemoryBudget {
 }
 
 /// About what `row` takes in memory: each column's name and value, and the map's share per entry.
-fn row_bytes(row: &Row) -> usize {
+pub(crate) fn row_bytes(row: &Row) -> usize {
     row.iter().fold(0usize, |sum, (k, v)| sum.saturating_add(72).saturating_add(k.len()).saturating_add(value_bytes(v)))
 }
 
@@ -373,7 +373,7 @@ impl Reader {
     }
 
     /// Charge `bytes` that the read keeps for `what` to its memory budget ([`import_memory_budget`]).
-    fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
+    pub(crate) fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
         self.memory.charge(bytes).map_err(|e| format!("{what}: {e}"))
     }
 
