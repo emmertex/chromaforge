@@ -296,7 +296,7 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
 fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64, of: u64) {
     let what = export_hdr::what(app, of, wish.screen);
     let [tries, _] = app.export_picture.tries;
-    let screen = wish.screen.map(|s| s.after(&tries, what));
+    let screen = wish.screen.map(|s| s.after(&tries, what, ctx.input(|i| i.time)));
     let kept = app.export_picture.frame.clone().filter(|f| f.key == key && (screen.is_none() || f.pic.hdr.is_some()));
     let prepared = match kept {
         Some(_) => None,

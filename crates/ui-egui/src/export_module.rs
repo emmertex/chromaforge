@@ -473,9 +473,12 @@ fn draw_photo(ui: &mut egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_ca
     // HDR is chosen, and what is on screen has none because its upload failed
     let what = export_hdr::what(app, of, screen);
     let [fit_tries, zoom_tries] = app.export_picture.tries;
+    // (zoomed, the sharp part lies over the fitted picture: it is what is on screen)
     let lost = lit
-        && (app.export_picture.shown.as_ref().is_some_and(|s| s.hdr.is_none()) && fit_tries.failed(what)
-            || zoomed.is_some() && app.export_picture.detail.window.as_ref().is_some_and(|w| w.hdr.is_none()) && zoom_tries.failed(what));
+        && match app.export_picture.detail.window.as_ref().filter(|_| zoomed.is_some()) {
+            Some(w) => w.hdr.is_none() && zoom_tries.failed(what),
+            None => app.export_picture.shown.as_ref().is_some_and(|s| s.hdr.is_none()) && fit_tries.failed(what),
+        };
     let at = zoomed.unwrap_or_else(|| export_fit::place(file.picture, room, ppp));
     let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let inside = p.with_clip_rect(room.intersect(p.clip_rect()));
@@ -1049,8 +1052,12 @@ mod tests {
 
             // it fails (another headroom makes the texture again): the SDR picture, a line, the choice kept
             hdr.2.borrow_mut().push(slot);
-            let (before, rendered) = (tries(&hdr), renders(&h));
+            let before = tries(&hdr);
             hdr.0.set(Some(3.0));
+            assert!(h.step_until(SETTLE, |_| tries(&hdr) > before), "slot {slot}: tried");
+            // (the next try is put in the future, so that slow renders here cannot make one due)
+            let n = usize::from(zoomed);
+            h.app.export_picture.tries[n].at = h.time() + 1e6;
             rest(&mut h);
             assert_eq!(tries(&hdr), before + 1, "slot {slot}");
             assert!(!draws(&h, tex) && lost(&h) && !h.app.export_tab_sdr, "slot {slot}: {:?}", h.painted_text());
@@ -1059,6 +1066,17 @@ mod tests {
                 h.step();
             }
             assert_eq!(tries(&hdr), before + 1, "slot {slot}: not at every frame");
+            // a resized window makes the picture anew, and a drag another part: neither tries before its time
+            h.size = egui::vec2(1300.0, 850.0);
+            rest(&mut h);
+            if zoomed {
+                h.app.export_zoom.pan(egui::vec2(-700.0, 0.0));
+                h.step();
+                rest(&mut h);
+            }
+            assert_eq!(tries(&hdr), before + 1, "slot {slot}: not before its time");
+            h.app.export_picture.tries[n].at = h.time();
+            let rendered = renders(&h);
 
             // a second later it is tried again and works: HDR, no line, nothing rendered again
             hdr.2.borrow_mut().clear();

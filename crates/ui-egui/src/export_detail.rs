@@ -304,7 +304,7 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
     {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0)));
     }
-    let screen = screen.map(|s| s.after(&tries, what));
+    let screen = screen.map(|s| s.after(&tries, what, now));
     let detail = &mut app.export_picture.detail;
     let seen = visible(at, area);
     let from = source.pic.sdr.width.max(source.pic.sdr.height);

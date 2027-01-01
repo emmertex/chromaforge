@@ -25,13 +25,17 @@ pub(crate) const APPROXIMATE: &str = "SDR is approximate: this file holds only H
 const RETRIES: u8 = 3;
 const RETRY_AFTER: f64 = 1.0;
 
+/// What [`part`] gives instead of HDR that isn't to be tried now: no failure of its own.
+const NOT_TRIED: &str = "not tried";
+
 /// The failed tries at one of the two HDR textures.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Tries {
     /// What they were at ([`what`]).
     what: u64,
     failed: u8,
-    at: f64,
+    /// When the last try was made, in the app's time.
+    pub(crate) at: f64,
 }
 
 impl Tries {
@@ -126,8 +130,8 @@ pub(crate) struct Rendered {
 pub(crate) struct Screen {
     pub headroom: f32,
     texels: Option<f32>,
-    /// HDR was given up for what is about to be made: none is prepared.
-    given_up: bool,
+    /// HDR is not to be tried for what is about to be made, waiting or given up: none is prepared.
+    skip: bool,
 }
 
 impl Screen {
@@ -140,12 +144,13 @@ impl Screen {
     pub(crate) fn of(app: &LccApp, offer: Offer) -> Option<Screen> {
         let headroom = app.hdr_headroom.filter(|_| offer == Offer::Switch)?;
         let texels = app.services.hdr_output.as_ref().and_then(|o| o.texel_headroom());
-        Some(Screen { headroom, texels, given_up: false })
+        Some(Screen { headroom, texels, skip: false })
     }
 
-    /// This screen for making `what`, knowing how `tries` went.
-    pub(crate) fn after(self, tries: &Tries, what: u64) -> Screen {
-        Screen { given_up: tries.given_up(what), ..self }
+    /// This screen for making `what` at time `now`, knowing how `tries` went: a part made for another reason (a new
+    /// size, a drag) doesn't try before its time.
+    pub(crate) fn after(self, tries: &Tries, what: u64, now: f64) -> Screen {
+        Screen { skip: !tries.due(what, now), ..self }
     }
 }
 
@@ -209,8 +214,8 @@ pub(crate) fn part(
             cut(&hdr.base, from, [size[0].min(from[2] - from[0]).max(1), size[1].min(from[3] - from[1]).max(1)])
         });
         let base = base.as_ref().unwrap_or(&sdr);
-        if screen.given_up {
-            return Some(Err("given up".to_owned()));
+        if screen.skip {
+            return Some(Err(NOT_TRIED.to_owned()));
         }
         let made = hdr.layer.screen_part(base, region, of.space, screen.headroom).and_then(|floats| {
             let texels =
@@ -242,7 +247,7 @@ pub(crate) fn light(app: &mut LccApp, slot: u8, made: Made, now: f64) -> (Option
             (Some(tex), made.screen)
         }
         Err(e) => {
-            if !tries.given_up(made.what) {
+            if e != NOT_TRIED {
                 log::warn!("export preview HDR: {e}");
                 tries.note(made.what, now);
             }

@@ -164,8 +164,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.visualizeHdr", "Visualize HDR", None, "View>Loupe Info"),
     // {on?}: HDR edits shown in HDR on an HDR display (off: their SDR rendition everywhere)
     ("view.hdrPreview", "HDR Preview", None, "View>Loupe Info"),
-    // {hdr?: bool}: the Export screen's preview shows an HDR export's HDR rendition on an HDR display
-    // (SDR otherwise; no menu item: the screen's own SDR | HDR choice)
+    // {hdr?: bool, target?: "dialog" | "tab"}: the Export dialog's preview (the default), or the Export module's,
+    // shows an HDR export's HDR rendition on an HDR display (no menu item: each has its own SDR | HDR choice)
     ("export.previewMode", "Export preview: HDR mode", None, ""),
     ("view.colorReadout", "Color Readout", None, ""),
     ("view.colorReadoutRgb", "Show RGB Color Values", None, "View>Loupe Info"),
