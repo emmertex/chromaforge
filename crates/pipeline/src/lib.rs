@@ -52,6 +52,7 @@ pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
 pub mod split_v9;
+pub mod spot_memory;
 pub mod spots;
 pub mod tone;
 pub mod tone_eq;
@@ -1301,7 +1302,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     // or its file is missing): no content-aware stand-in that looks like a poor AI result
     let skip: Vec<bool> = s.spots.iter().zip(&patches).map(|(sp, p)| p.is_some() || sp.mode == lcc_develop::SpotMode::Generate).collect();
     let avoid = genpatch::avoid_boxes(info.avoid.as_deref().map_or(&[][..], Vec::as_slice), &p.frame, img.width, img.height);
-    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid, s.process.process());
+    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, p.detail_scale, &skip, &avoid, s.process.process());
     redeye::apply(img, &p.eyes);
 }
 
@@ -1434,6 +1435,7 @@ enum Src<'a> {
 }
 
 fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>) -> Rendered {
+    let spots_left_out = spot_memory::skipped_here();
     // sections switched off with their eye render as if at their defaults (issue #316)
     let effective = s.effective();
     let edit: &DevelopSettings = &effective;
@@ -1586,8 +1588,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     prep.recolor = plan.recolor.clone();
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
-        // (a render whose filters stopped short at its cancel keeps nothing: its pixels aren't the stack's)
-        if !was_cut() {
+        // (a render whose filters stopped short at its cancel keeps nothing: its pixels aren't the stack's; nor does
+        // one that had no memory for a spot)
+        if !was_cut() && spot_memory::skipped_here() == spots_left_out {
             c.put(CacheEntry {
                 src: a.clone(),
                 geo,

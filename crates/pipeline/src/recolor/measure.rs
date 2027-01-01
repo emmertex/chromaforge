@@ -226,9 +226,11 @@ pub(crate) fn references(
     }
     #[cfg(test)]
     MEASURED.with(|n| n.set(n.get() + 1));
+    let spots_left_out = crate::spot_memory::skipped_here();
     let out = measure_all(src, info, s, frame, mattes, &on, draft);
-    // (a render cut short measured a picture without all its filters: not this edit's colours)
-    if !crate::was_cut() {
+    // (a render cut short measured a picture without all its filters, and one with no memory for a spot a picture
+    // without that spot: not this edit's colours)
+    if !crate::was_cut() && crate::spot_memory::skipped_here() == spots_left_out {
         KEPT.put(if draft { draft_key } else { key }, stamp, out.clone());
     }
     out

@@ -645,7 +645,7 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
     let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
     // The PNG comes back in the reply: with `--connect` the app may run on another machine, where a temp file path
     // means nothing here (upstream #3312).
-    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "inline": true})) {
+    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "inline": true, "written": save_to.is_some()})) {
         Ok(m) => m,
         Err(e) => return ToolResult::error(e),
     };
@@ -662,7 +662,7 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let path = tmp.file.to_string_lossy().to_string();
-    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "path": path})) {
+    let mut meta = match b.call("ui.render", json!({"id": id, "size": size, "path": path, "written": save_to.is_some()})) {
         Ok(m) => m,
         Err(e) => return ToolResult::error(e),
     };

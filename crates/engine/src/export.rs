@@ -9128,6 +9128,59 @@ mod tests {
         assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
     }
 
+    /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
+    /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
+    /// renders without the spot.
+    #[test]
+    fn a_saved_spot_too_large_for_memory_fails_the_export_and_writes_nothing() {
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut d = (*s.develop_of(id).expect("develop")).clone();
+        d.spots = vec![lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(0.43, 0.57)],
+            size: 0.05,
+            source_offset: Some(lcc_geom::Point::new(0.2, 0.0)),
+            ..Default::default()
+        }];
+        s.set_develop(id, d, "Heal").expect("set");
+        let dir = lcc_testkit::TempDir::new("spot-too-large");
+        let to = Destination::on_disk(dir.path().to_str().expect("a UTF-8 path").to_string(), None);
+        let export = |s: &mut crate::Session, conflict: Conflict| {
+            let o = ExportOptions { resize: Some(Resize::long_edge(200)), conflict, ..Default::default() };
+            export_batch(s, &[id], &o, &to, &mut |path, bytes| write_file(path, bytes), &|path| std::path::Path::new(path).exists())
+        };
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path()).expect("list").map(|e| e.expect("entry").path()).collect();
+            files.sort();
+            files
+        };
+        lcc_pipeline::spot_memory::hold_notices_for_test();
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = export(&mut s, Conflict::Unique);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert!(files().is_empty(), "nothing is written: {:?}", files());
+
+        export(&mut s, Conflict::Unique).expect("with room for the spot the photo exports");
+        let written = files();
+        assert_eq!(written.len(), 1, "{written:?}");
+        std::fs::write(&written[0], b"the file already there").expect("replace");
+        lcc_pipeline::spot_memory::limit_for_test(Some(1));
+        let refused = export(&mut s, Conflict::Overwrite);
+        // the render on screen goes on without the spot
+        let screen = s.render_now(id, 200, 200);
+        // a print, a contact sheet or a book renders its photos the same way
+        let printed = s.render_export(id, 200, 200, lcc_pipeline::OutputSpace::Srgb, OutputDepth::U8);
+        lcc_pipeline::spot_memory::limit_for_test(None);
+        assert!(format!("{refused:?}").contains("healing or fill spot"), "{refused:?}");
+        assert_eq!(files(), written, "no other file appears");
+        assert_eq!(std::fs::read(&written[0]).expect("read"), b"the file already there", "the file there is left as it was");
+        assert!(screen.is_ok(), "{:?}", screen.err());
+        assert!(printed.err().is_some_and(|e| e.contains("healing or fill spot")));
+        let name = s.catalog.photo(id).map(|p| p.file_name.clone());
+        assert!(s.take_notices().contains(&crate::notice::Notice::SpotTooLarge { photos: name }));
+    }
+
     /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`
     /// clamp with its lower bound above its upper one, which panics, in the export and in the
     /// Export dialog's preview on the UI thread. The encoders' limit wins, the short edge keeps a
