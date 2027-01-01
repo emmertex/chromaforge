@@ -2808,7 +2808,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             } else {
                 let prev = app.session.last_export.clone().unwrap_or_default();
                 let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
-                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
+                let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| crate::computer::export_dir(app));
                 // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
                 let mut opts = lcc_engine::export::ExportOptions::from_json(&lcc_engine::export::ExportOptions::known_keys_only(&prev));
                 // never exported: no folder picked for the person, it is asked for when the export
