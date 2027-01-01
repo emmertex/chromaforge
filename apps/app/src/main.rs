@@ -37,7 +37,6 @@ mod displays;
 mod editors;
 mod first_frame;
 mod hdr_display;
-#[cfg(any(target_os = "linux", windows))]
 #[cfg(any(windows, test))]
 mod hdr_gamut_windows;
 mod hdr_probe;
@@ -48,6 +47,7 @@ mod native_dialog;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod reveal;
+#[cfg(any(target_os = "linux", windows))]
 mod screen_icc;
 #[cfg(target_os = "macos")]
 mod screen_profile;
@@ -1199,7 +1199,7 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
             #[cfg(windows)]
             let h = match window_handle(cc) {
                 Some(window) => {
-                    let mut range = hdr_gamut_windows::HdrGamut::new(window);
+                    let mut range = hdr_gamut_windows::HdrGamut::new(window, cc.egui_ctx.clone());
                     h.with_gamut(Box::new(move || range.space()))
                 }
                 None => h,

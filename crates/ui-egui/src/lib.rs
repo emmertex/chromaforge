@@ -902,7 +902,8 @@ pub trait HdrOutput {
     /// `None` (an SDR display, HDR switched off in the OS, or unknown). Asked every frame.
     fn headroom(&mut self) -> Option<f32>;
     /// The colour range of the monitor showing the window while that monitor is in HDR mode, where HDR views may
-    /// go beyond sRGB. `None` (the default): they stay sRGB. Asked every frame.
+    /// go beyond sRGB. `None` (the default): they stay sRGB. Called every frame, so asking the system is rationed by who
+    /// implements it.
     fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
         None
     }

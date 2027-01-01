@@ -7,6 +7,8 @@
 //!
 //! Sources: VESA E-EDID 1.4 (chromaticity coordinates, bytes 25–34); Win32 docs.
 
+use std::time::{Duration, Instant};
+
 use lcc_pipeline::{DisplaySpace, OutputSpace};
 
 /// Red, green and blue `(x, y)`.
@@ -65,41 +67,85 @@ fn edid_key(path: &str) -> Option<String> {
         .then(|| format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{id}\\{instance}\\Device Parameters"))
 }
 
-/// The reader, asked every frame: the range is read again when the window's monitor or its mode changes.
+/// How long an answer about a monitor's mode is used before Windows is asked again.
+const ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// The last answer about the window's monitor: which one, when it was asked, and its range (`None`: not in HDR mode).
+#[derive(Default)]
+struct Answers {
+    last: Option<(u64, Instant, Option<DisplaySpace>)>,
+}
+
+impl Answers {
+    /// The range for the window's `monitor` at `now`. `ask` is called for another monitor than last time, and else
+    /// once the answer is [`ASK_EVERY`] old; it gets the range already read for this monitor. The second value is
+    /// `Some` for an answer from memory: how long until it is due to be asked again.
+    fn get(
+        &mut self,
+        monitor: Option<u64>,
+        now: Instant,
+        ask: impl FnOnce(u64, Option<DisplaySpace>) -> Option<DisplaySpace>,
+    ) -> (Option<DisplaySpace>, Option<Duration>) {
+        let Some(monitor) = monitor else {
+            return (self.last.and_then(|(_, _, space)| space), None);
+        };
+        let mut known = None;
+        if let Some((_, asked, space)) = self.last.filter(|(m, ..)| *m == monitor) {
+            if let Some(left) = ASK_EVERY.checked_sub(now.saturating_duration_since(asked)).filter(|left| !left.is_zero()) {
+                return (space, Some(left));
+            }
+            known = space;
+        }
+        let space = ask(monitor, known);
+        self.last = Some((monitor, now, space));
+        (space, None)
+    }
+}
+
+/// The reader, called every frame. Per frame only the window's monitor is asked; its mode when that monitor changes
+/// and else at most once a second, and its range when it is first seen in HDR mode.
 #[cfg(windows)]
 pub struct HdrGamut {
     window: isize,
-    read: Option<(u64, DisplaySpace)>,
+    ctx: eframe::egui::Context,
+    answers: Answers,
 }
 
 #[cfg(windows)]
 impl HdrGamut {
-    /// For the window with handle `window`.
-    pub fn new(window: isize) -> Self {
-        Self { window, read: None }
+    /// For the window with handle `window`, drawn by `ctx`.
+    pub fn new(window: isize, ctx: eframe::egui::Context) -> Self {
+        Self { window, ctx, answers: Answers::default() }
     }
 
     /// The range of the monitor showing the window while it is in HDR mode, else `None`.
     pub fn space(&mut self) -> Option<DisplaySpace> {
-        let Some(monitor) = lcc_winmonitor::monitor_of_window(self.window) else {
-            return self.read.map(|(_, space)| space);
-        };
-        if lcc_winmonitor::hdr(monitor) != Some(true) {
-            self.read = None;
-            return None;
-        }
-        if let Some((_, space)) = self.read.filter(|(m, _)| *m == monitor) {
-            return Some(space);
-        }
-        let edid = lcc_winmonitor::device_path(monitor).as_deref().and_then(edid_key).and_then(|key| {
-            let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(key).ok()?;
-            key.get_raw_value("EDID").ok().map(|v| v.bytes)
+        let monitor = lcc_winmonitor::monitor_of_window(self.window);
+        let (space, due) = self.answers.get(monitor, Instant::now(), |monitor, known| {
+            if lcc_winmonitor::hdr(monitor) != Some(true) {
+                return None;
+            }
+            known.or_else(|| read_range(monitor))
         });
-        let (space, own) = range_of(edid.as_deref())?;
-        log::info!("display: HDR views fitted to {}", if own { "the monitor's range (EDID)" } else { "Display P3 (no usable EDID)" });
-        self.read = Some((monitor, space));
-        Some(space)
+        // a switch of HDR may fall between two asks: one more frame when the answer is due, so that an old one
+        // doesn't stay on screen until something else redraws. (egui draws a frame early: the margin.)
+        if let Some(left) = due {
+            self.ctx.request_repaint_after(left + Duration::from_millis(50));
+        }
+        space
     }
+}
+
+/// The range of `monitor`, from its EDID.
+#[cfg(windows)]
+fn read_range(monitor: u64) -> Option<DisplaySpace> {
+    let edid = lcc_winmonitor::device_path(monitor).as_deref().and_then(edid_key).and_then(|key| {
+        let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(key).ok()?;
+        key.get_raw_value("EDID").ok().map(|v| v.bytes)
+    });
+    let (space, own) = range_of(edid.as_deref())?;
+    log::info!("display: HDR views fitted to {}", if own { "the monitor's range (EDID)" } else { "Display P3 (no usable EDID)" });
+    Some(space)
 }
 
 #[cfg(test)]
@@ -169,5 +215,52 @@ mod tests {
         for bad in ["", r"\\?\DISPLAY#ABC", r"\\?\USB#a#b", r"\\?\DISPLAY#..#b", r"\\?\DISPLAY#a\b#c"] {
             assert_eq!(edid_key(bad), None, "{bad}");
         }
+    }
+
+    fn p3() -> DisplaySpace {
+        DisplaySpace::of(OutputSpace::DisplayP3, 7).unwrap()
+    }
+
+    /// One frame: `monitor` at `ms` after `start`, in HDR mode or not. Counts the asks.
+    fn frame(a: &mut Answers, asks: &mut u32, start: Instant, ms: u64, monitor: u64, hdr: bool) -> (bool, bool) {
+        let (space, due) = a.get(Some(monitor), start + Duration::from_millis(ms), |_, known| {
+            *asks += 1;
+            hdr.then(|| known.unwrap_or_else(p3))
+        });
+        (space.is_some(), due.is_some())
+    }
+
+    #[test]
+    fn frames_within_a_second_ask_for_the_mode_once() {
+        for hdr in [true, false] {
+            let (mut a, mut asks, start) = (Answers::default(), 0, Instant::now());
+            assert_eq!(frame(&mut a, &mut asks, start, 0, 1, hdr), (hdr, false));
+            for i in 1..60 {
+                assert_eq!(frame(&mut a, &mut asks, start, i * 16, 1, hdr), (hdr, true), "from memory, \"not HDR\" too");
+            }
+            assert_eq!(asks, 1);
+            assert_eq!(frame(&mut a, &mut asks, start, 1000, 1, hdr), (hdr, false));
+            assert_eq!(asks, 2);
+        }
+    }
+
+    #[test]
+    fn another_monitor_is_asked_at_once() {
+        let (mut a, mut asks, start) = (Answers::default(), 0, Instant::now());
+        assert_eq!(frame(&mut a, &mut asks, start, 0, 1, true), (true, false));
+        assert_eq!(frame(&mut a, &mut asks, start, 16, 2, false), (false, false));
+        assert_eq!(frame(&mut a, &mut asks, start, 32, 1, true), (true, false));
+        assert_eq!(asks, 3);
+    }
+
+    #[test]
+    fn a_switch_of_mode_on_the_same_monitor_is_followed_both_ways() {
+        let (mut a, mut asks, start) = (Answers::default(), 0, Instant::now());
+        assert_eq!(frame(&mut a, &mut asks, start, 0, 1, false), (false, false));
+        // switched on: the answer from memory is still the old one and says when it is due
+        assert_eq!(frame(&mut a, &mut asks, start, 500, 1, true), (false, true));
+        assert_eq!(frame(&mut a, &mut asks, start, 1050, 1, true), (true, false));
+        assert_eq!(frame(&mut a, &mut asks, start, 1500, 1, false), (true, true));
+        assert_eq!(frame(&mut a, &mut asks, start, 2100, 1, false), (false, false));
     }
 }
