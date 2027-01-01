@@ -3765,6 +3765,25 @@ fn a_missing_photo_is_found_by_its_file_from_before_the_write() {
     }
 }
 
+/// A file that is one photo's as it is now goes to that photo, not to an earlier one it was only the file of before a write.
+#[test]
+fn a_found_file_goes_first_to_the_photo_whose_content_it_has_now() {
+    let (src, mut s, written, original) = written_once("find-order");
+    let card = temp_dir("emb-find-order-card");
+    std::fs::write(card.join("card.jpg"), &original).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [card.join("card.jpg").to_string_lossy()], "importDuplicates": true})).unwrap();
+    let twin = PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(twin.0 > written.0);
+    let there = temp_dir("emb-find-order-there");
+    std::fs::write(there.join("renamed.jpg"), &original).unwrap();
+    std::fs::remove_file(src.join("photo.jpg")).unwrap();
+    std::fs::remove_file(card.join("card.jpg")).unwrap();
+    let r = s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap();
+    assert_eq!(path_of(&s, twin), there.join("renamed.jpg"), "{r}");
+    assert_eq!(path_of(&s, written), src.join("photo.jpg"), "{r}");
+    assert_eq!(r["missing"].as_u64(), Some(1), "{r}");
+}
+
 /// Synchronize Folder takes a file from before the app wrote into it for the photo's file, and does not remove the photo.
 #[test]
 fn synchronize_relinks_a_photo_to_its_file_from_before_the_write() {

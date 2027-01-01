@@ -324,12 +324,21 @@ fn name_key(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase()
 }
 
+/// A way Find Missing knows a photo's file, the surest first: the numbered rules of [`plan_find_missing`].
+#[derive(Clone, Copy)]
+enum Pass {
+    SameName,
+    Renamed,
+    OtherForm,
+    NameAndSize,
+}
+
 /// The file-system half of Find Missing Photos: which `candidates` are gone, and which file in
 /// `folder` (recursively) is each one's. Touches only the disk — never the session — so the app
 /// runs it on a worker thread (walking a big folder on a network share and hashing look-alikes
 /// takes a while) and relinks the result with `library.findMissing {found, missing, ambiguous}`.
 ///
-/// Matching, per photo:
+/// Matching, each rule for all the photos before the next:
 /// 1. a file with the same name ([`name_key`]: any letter case), the same size and the same
 ///    content hash;
 /// 2. renamed: a file with the same content hash (and the same size, when one is on record; with
@@ -383,73 +392,94 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
     let mut hash_of = |f: &str| if stopped() { None } else { hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone() };
     let size_of = |f: &str| if stopped() { None } else { std::fs::metadata(f).map(|m| m.len()).ok() };
     let mut plan = FindPlan::default();
-    for c in &lost {
-        if stopped() {
-            return Err(FIND_MISSING_STOPPED.into());
-        }
-        let name = name_key(&c.path);
-        let size = c.size;
-        let hash = c.hash.as_deref();
-        let named: Vec<&String> = by_name
-            .get(&name)
-            .map(|v| v.iter().filter(|f| free_for(&owners, f, c.original) && (size == 0 || size_of(f) == Some(size))).collect())
-            .unwrap_or_default();
-        // 1. same name and size, confirmed by the content hash
-        let mut hit: Option<(String, MatchBy)> =
-            hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
-        // 2. renamed: same content, and same size when one is on record
-        if hit.is_none()
-            && let Some(h) = hash
-        {
-            if size > 0 {
-                let sizes = by_size.get_or_insert_with(|| {
-                    let mut m: HashMap<u64, Vec<String>> = HashMap::new();
-                    for f in &files {
-                        if let Some(n) = size_of(f) {
-                            m.entry(n).or_default().push(f.clone());
-                        }
+    // One pass over all the lost photos for each way of knowing a file, the surest first: a file that is one photo's as it
+    // is now is not taken by an earlier photo that only had it before, or only shares its name and size.
+    let mut hits: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
+    for pass in [Pass::SameName, Pass::Renamed, Pass::OtherForm, Pass::NameAndSize] {
+        for (c, slot) in lost.iter().zip(hits.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            if stopped() {
+                return Err(FIND_MISSING_STOPPED.into());
+            }
+            let name = name_key(&c.path);
+            let size = c.size;
+            let hash = c.hash.as_deref();
+            let named = |owners: &HashMap<String, HashSet<PhotoId>>| -> Vec<&String> {
+                by_name
+                    .get(&name)
+                    .map(|v| v.iter().filter(|f| free_for(owners, f, c.original) && (size == 0 || size_of(f) == Some(size))).collect())
+                    .unwrap_or_default()
+            };
+            let mut hit: Option<(String, MatchBy)> = None;
+            match pass {
+                // 1. same name and size, confirmed by the content hash
+                Pass::SameName => {
+                    hit = hash.and_then(|h| named(&owners).into_iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
+                }
+                // 2. renamed: same content, and same size when one is on record
+                Pass::Renamed => {
+                    let Some(h) = hash else { continue };
+                    if size > 0 {
+                        let sizes = by_size.get_or_insert_with(|| {
+                            let mut m: HashMap<u64, Vec<String>> = HashMap::new();
+                            for f in &files {
+                                if let Some(n) = size_of(f) {
+                                    m.entry(n).or_default().push(f.clone());
+                                }
+                            }
+                            m
+                        });
+                        hit = sizes
+                            .get(&size)
+                            .and_then(|v| v.iter().find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h)))
+                            .map(|f| (f.clone(), MatchBy::Content));
+                    } else {
+                        hit = files
+                            .iter()
+                            .find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h))
+                            .map(|f| (f.clone(), MatchBy::Content));
                     }
-                    m
-                });
-                hit = sizes
-                    .get(&size)
-                    .and_then(|v| v.iter().find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h)))
-                    .map(|f| (f.clone(), MatchBy::Content));
-            } else {
-                hit = files
-                    .iter()
-                    .find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h))
-                    .map(|f| (f.clone(), MatchBy::Content));
-            }
-        }
-        // 3. the file in its other form, which is not of the size on record
-        if hit.is_none()
-            && let Some(h) = c.earlier.as_deref()
-        {
-            let free = |f: &&String| free_for(&owners, f, c.original);
-            hit =
-                by_name.get(&name).and_then(|v| v.iter().filter(free).find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
-            if hit.is_none() {
-                let near = |f: &&String| size == 0 || size_of(f).is_some_and(|n| n.abs_diff(size) <= lcc_meta::MAX_LENGTH_CHANGE);
-                hit = files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
-            }
-        }
-        // 4. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed
-        if hit.is_none() {
-            match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
-                [] => {}
-                _ => {
-                    plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
-                    continue;
+                }
+                // 3. the file in its other form, which is not of the size on record
+                Pass::OtherForm => {
+                    let Some(h) = c.earlier.as_deref() else { continue };
+                    let free = |f: &&String| free_for(&owners, f, c.original);
+                    hit = by_name
+                        .get(&name)
+                        .and_then(|v| v.iter().filter(free).find(|f| hash_of(f).as_deref() == Some(h)))
+                        .map(|f| (f.clone(), MatchBy::Name));
+                    if hit.is_none() {
+                        let near = |f: &&String| size == 0 || size_of(f).is_some_and(|n| n.abs_diff(size) <= lcc_meta::MAX_LENGTH_CHANGE);
+                        hit = files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
+                    }
+                }
+                // 4. same name and size only (no hash, or the file was edited in place): one candidate
+                //    is taken, several are ambiguous and skipped rather than guessed
+                Pass::NameAndSize => {
+                    let named = named(&owners);
+                    match named.as_slice() {
+                        [one] => hit = Some(((*one).clone(), MatchBy::Name)),
+                        [] => {}
+                        _ => plan.ambiguous.push(AmbiguousFile {
+                            id: c.id,
+                            from: c.path.clone(),
+                            candidates: named.iter().map(|f| (*f).clone()).collect(),
+                        }),
+                    }
                 }
             }
+            if let Some((path, _)) = &hit {
+                owners.entry(path.clone()).or_default().insert(c.original);
+                *slot = hit;
+            }
         }
+    }
+    for (c, hit) in lost.iter().zip(hits) {
         let Some((path, by)) = hit else { continue };
-        owners.entry(path.clone()).or_default().insert(c.original);
         // (what was read of it: none was where there is no hash to compare with)
-        let found_hash = hash.is_some().then(|| hash_of(&path)).flatten();
+        let found_hash = c.hash.is_some().then(|| hash_of(&path)).flatten();
         plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, hash: found_hash });
     }
     if stopped() {
