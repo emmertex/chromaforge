@@ -178,46 +178,42 @@ fn observed_sets_a_baseline_only_on_equality_and_verifies_a_provisional_one() {
 
 /// A record brought along to a written copy keeps the catalog's half, and of the file's only what the copy says too.
 #[test]
-fn a_repointed_record_keeps_of_the_file_only_what_the_new_one_says_too() {
+fn a_repointed_record_takes_what_the_new_file_says_for_the_files_half() {
     let mut cat = Catalog::new();
     let id = add_photo(&mut cat, "a.jpg");
     let (catalog, prints) = side(&cat, id);
     let with = |rating: u8, title: &str| EmbeddedSnapshot { rating, title: title.into(), ..catalog.clone() }.canonical();
     let (agreed, edited) = (with(2, "Before"), with(2, "After"));
     let old = EmbeddedStamp { problem: Some(EmbeddedProblem::ReadOnly), refused: 9, ..EmbeddedStamp::observed(None, &agreed, &agreed) };
-    for same_content in [false, true] {
-        // the same values: everything stays, the refusal included, and what waits goes on waiting
-        let same = old.repointed(&edited, Some(&agreed), None, same_content);
-        assert_eq!((&same.catalog, &same.file, same.problem, same.refused), (&old.catalog, &old.file, Some(EmbeddedProblem::ReadOnly), 9));
-        assert_eq!(same.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
-        // one value differs: that category has nothing of the file, and the problem and the refusal were of the old file
-        let other = old.repointed(&edited, Some(&with(4, "Before")), None, same_content);
-        assert_eq!((other.file[RATING], other.catalog[RATING]), (0, old.catalog[RATING]));
-        assert_eq!((other.file[TITLE], other.problem, other.refused), (old.file[TITLE], None, 0));
-        assert_eq!(other.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::Unknown);
-        // a file that says what the catalog does now is agreed with
-        let written = old.repointed(&edited, Some(&edited), None, same_content);
-        assert_eq!(written.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::Same);
-        // a file that could not be read leaves the catalog's half alone
-        let unread = old.repointed(&edited, None, None, same_content);
-        assert_eq!((&unread.catalog, unread.file.len(), unread.seen.len(), unread.problem, unread.refused), (&old.catalog, 0, 0, None, 0));
-        assert!(unread.pending(&edited.prints(), EMBEDDED_ALL));
-    }
-    // what was read as newer stays so for the content it was read from, and for no other
+    // the same values: everything stays, the refusal included, and what waits goes on waiting
+    let same = old.repointed(&edited, Some(&agreed), None);
+    assert_eq!((&same.catalog, &same.file, same.problem, same.refused), (&old.catalog, &old.file, Some(EmbeddedProblem::ReadOnly), 9));
+    assert_eq!(same.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
+    // an older value, of a category with nothing waiting and of one with a change waiting: neither is newer than the
+    // catalog's, what waits still does, a later change is written, and the problem and the refusal were of the old file
+    let older = old.repointed(&edited, Some(&with(4, "Older")), None);
+    assert_eq!((&older.catalog, older.problem, older.refused), (&old.catalog, None, 0));
+    assert_eq!(older.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::Same);
+    assert_eq!(older.category(RATING, with(5, "After").prints()[RATING]), EmbeddedCategoryState::CatalogNewer);
+    assert_eq!(older.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::CatalogNewer);
+    assert!(older.pending(&edited.prints(), EMBEDDED_ALL));
+    // a file that says what the catalog does now is agreed with
+    let written = old.repointed(&edited, Some(&edited), None);
+    assert_eq!(written.category(TITLE, edited.prints()[TITLE]), EmbeddedCategoryState::Same);
+    assert!(!written.pending(&edited.prints(), EMBEDDED_ALL));
+    // what a check had read as newer was of the other file
     let moved = EmbeddedStamp::observed(Some(&old), &agreed, &with(5, "Before"));
-    let there = moved.repointed(&agreed, Some(&with(5, "Before")), None, true);
-    assert_eq!(there.category(RATING, agreed.prints()[RATING]), EmbeddedCategoryState::FileNewer);
-    let copy = moved.repointed(&agreed, Some(&with(5, "Before")), None, false);
-    assert_eq!(copy.category(RATING, agreed.prints()[RATING]), EmbeddedCategoryState::Unknown);
+    let copy = moved.repointed(&agreed, Some(&with(2, "Before")), None);
+    assert_eq!(copy.category(RATING, agreed.prints()[RATING]), EmbeddedCategoryState::Same);
     // a record of the catalog's half alone, refused for another file, waits again
     let provisional = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&EmbeddedStamp::provisional(&prints)), EmbeddedProblem::Held) };
-    assert_eq!(provisional.repointed(&catalog, None, None, false), EmbeddedStamp::provisional(&prints));
+    assert_eq!(provisional.repointed(&catalog, None, None), EmbeddedStamp::provisional(&prints));
     // a file that is gone says so of the old place only
     let gone = EmbeddedStamp::failed(Some(&old), EmbeddedProblem::Missing);
-    assert_eq!(gone.repointed(&agreed, Some(&agreed), None, true).problem, None);
+    assert_eq!(gone.repointed(&agreed, Some(&agreed), None).problem, None);
     // records too short or empty are no reason to fail
     for odd in [EmbeddedStamp::default(), EmbeddedStamp { file: vec![1], seen: vec![0; 40], ..Default::default() }] {
-        let after = odd.repointed(&catalog, Some(&agreed), None, true);
+        let after = odd.repointed(&catalog, Some(&agreed), None);
         assert!(after.file.len() <= EMBEDDED_CATEGORIES.len(), "{after:?}");
     }
 }

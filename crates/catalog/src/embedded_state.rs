@@ -379,43 +379,30 @@ impl EmbeddedStamp {
     }
 
     /// What this record becomes when the photo is pointed at a copy of its file from before or after a metadata write
-    /// ([`Photo::written_copy`]), which says `file` (`None`: its header could not be read). The catalog's half stays, so
-    /// that what waits to be written goes on waiting. A category's half of the file stays only where the copy says what
-    /// the record has of the file at its baseline, or, where the copy has the content the photo's file had (`same_content`),
-    /// at the last read: anywhere else its value would pass for a change made since, and be newer than the catalog's. Then
-    /// the copy is read as a check reads it ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was
-    /// the old one, and so was what a write was refused for: either goes with the first half that does, and where there
-    /// was none.
-    pub fn repointed(
-        &self,
-        catalog: &EmbeddedSnapshot,
-        file: Option<&EmbeddedSnapshot>,
-        label_name: Option<&str>,
-        same_content: bool,
-    ) -> EmbeddedStamp {
+    /// ([`Photo::written_copy`]), which says `file` (`None`: the record has nothing of a file to compare). The catalog's
+    /// half stays, so that what waits to be written goes on waiting. Where the record has a half of the file, that becomes
+    /// what the copy says: its value is then no change made since, and never newer than the catalog's, while a catalog
+    /// change, waiting or made later, is written into it. The copy is read as a check reads it
+    /// ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was the old one, and so was what a write
+    /// was refused for: either goes where the copy says something else than the record had, and where the record had
+    /// nothing of a file.
+    pub fn repointed(&self, catalog: &EmbeddedSnapshot, file: Option<&EmbeddedSnapshot>, label_name: Option<&str>) -> EmbeddedStamp {
         let now = file.map(EmbeddedSnapshot::prints);
         let mut kept = self.clone();
-        let (mut had, mut dropped) = (false, false);
-        for (c, was) in kept.file.iter_mut().enumerate() {
-            if *was == 0 {
-                continue;
-            }
+        let (mut had, mut changed) = (false, false);
+        for (c, was) in kept.file.iter_mut().enumerate().filter(|(_, was)| **was != 0) {
             had = true;
             let says = now.as_ref().map_or(0, |now| at(now, c));
-            if says == 0 || (says != *was && !(same_content && says == at(&self.seen, c))) {
-                (*was, dropped) = (0, true);
+            if says != 0 && says != *was {
+                (*was, changed) = (says, true);
             }
-        }
-        if kept.file.iter().all(|print| *print == 0) {
-            kept.file.clear();
-            kept.seen.clear();
         }
         let problem = kept.problem.filter(|p| !matches!(p, EmbeddedProblem::Missing | EmbeddedProblem::Unreadable));
         let mut stamp = match file {
             Some(file) => EmbeddedStamp::observed_named(Some(&kept), catalog, file, label_name),
             None => kept,
         };
-        (stamp.problem, stamp.refused) = if had && !dropped { (problem, self.refused) } else { (None, 0) };
+        (stamp.problem, stamp.refused) = if had && !changed { (problem, self.refused) } else { (None, 0) };
         stamp
     }
 

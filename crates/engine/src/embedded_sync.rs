@@ -487,18 +487,20 @@ fn colour_named(labels: &LabelNames, file: &EmbeddedSnapshot) -> Option<String> 
     labels.label(&file.label).map(|colour| labels.name(colour))
 }
 
-/// What goes along when photo `id` is pointed at the file at `path`, with the content hash `known` where the caller has
-/// read it already: the one place that decides (issue #2258).
+/// What goes along when photo `id` is pointed at the file at `path`, with the content hash `known` where the app has read
+/// it from that file for this step: the one place that decides (issue #2258).
 ///
-/// Only a file that by its content is the photo's own from before or after a metadata write ([`Photo::written_copy`])
-/// changes anything. The ops are added to `ops`, what the step does already, and the answer is `true`: the photo gets the
-/// content and size of that file, and its record of how its metadata stood to its file's is brought to it
-/// ([`EmbeddedStamp::repointed`]). The step holds the record as it was, for Undo. For every other file, and for a photo
-/// whose file the app never wrote, nothing is added: the record stays as it is.
+/// Only a file that by its content is the photo's own from before or after a metadata write ([`Photo::written_copy`]),
+/// and not the content on record, changes anything. The ops are added to `ops`, what the step does already, and the
+/// answer is `true`: the photo gets the content and size of that file, and its record of how its metadata stood to its
+/// file's is brought to it ([`EmbeddedStamp::repointed`]). The step holds the record as it was, for Undo. Otherwise
+/// nothing is added and the record stays as it is: for any other file; for a file of the content on record, which was
+/// only moved; for a photo whose file the app never wrote; and where the file's header, which the record is to be checked
+/// against, can't be read.
 ///
 /// Without `known` a file is read whole only where it could change anything: for a photo whose file the app has written,
-/// and of a length other than the one on record. One of that length is the photo's file as the catalog has it, for which
-/// there is nothing to do, or some other one. A written copy that happens to be that long passes for the latter.
+/// and of a length other than the one on record. One of that length is the photo's file as the catalog has it, or some
+/// other one. A written copy that happens to be that long passes for the latter.
 pub(crate) fn repoint_written_copy(cat: &Catalog, id: PhotoId, path: &str, known: Option<&str>, ops: &mut Vec<Op>) -> bool {
     let Some(p) = cat.photo(id).filter(|p| p.rewritten.is_some()) else { return false };
     let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
@@ -508,6 +510,18 @@ pub(crate) fn repoint_written_copy(cat: &Catalog, id: PhotoId, path: &str, known
         None => crate::cmd::missing::file_hash(path),
     };
     let Some(content) = hash.and_then(|hash| p.written_copy(&hash)) else { return false };
+    // (a step holds a record only where the content differs: after a write, Undo must not bring back an older one)
+    if p.content_hash.as_ref() == Some(&content) {
+        return false;
+    }
+    // (the header is read only where the record has a half of the file's to check)
+    let mut file = None;
+    if p.embedded.as_ref().is_some_and(|old| old.file.iter().any(|print| *print != 0)) {
+        file = read_file_side(cat, p, path);
+        if file.is_none() {
+            return false;
+        }
+    }
     // (what the step has read of the file already, as Locate does, stands for its other facts)
     let read = ops.iter().rev().find(|op| matches!(op, Op::SetContent { id: of, .. } if *of == id)).cloned();
     let mut facts = read.unwrap_or_else(|| Op::SetContent {
@@ -525,13 +539,8 @@ pub(crate) fn repoint_written_copy(cat: &Catalog, id: PhotoId, path: &str, known
         (*file_size, *content_hash) = (len, Some(content.clone()));
         ops.push(facts);
     }
-    let same_content = p.content_hash.as_deref().map(crate::sync::base_hash) == Some(crate::sync::base_hash(&content));
-    let stamp = p.embedded.as_ref().map(|old| {
-        // (the header is read only where the record has a half of the file's to check)
-        let file = old.file.iter().any(|print| *print != 0).then(|| read_file_side(cat, p, path)).flatten();
-        let named = file.as_ref().and_then(|file| colour_named(&cat.label_names(), file));
-        old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref(), same_content)
-    });
+    let named = file.as_ref().and_then(|file| colour_named(&cat.label_names(), file));
+    let stamp = p.embedded.as_ref().map(|old| old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref()));
     ops.push(Op::SetEmbeddedStamp { id, stamp });
     true
 }

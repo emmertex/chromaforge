@@ -23,7 +23,12 @@ fn jpeg(path: &Path, xmp: Option<&str>, exif: Option<&lcc_meta::Metadata>) -> Ve
 
 /// [`jpeg`] with the bytes of its Exif block.
 fn jpeg_with(path: &Path, xmp: Option<&str>, exif: Option<&[u8]>) -> Vec<u8> {
-    let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    jpeg_sized(path, (32, 24), xmp, exif)
+}
+
+/// [`jpeg_with`] of an image of `size`.
+fn jpeg_sized(path: &Path, size: (u16, u16), xmp: Option<&str>, exif: Option<&[u8]>) -> Vec<u8> {
+    let img = lcc_raster::Rgba8::from_fn(size.0.into(), size.1.into(), |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let meta = lcc_codecs::EncodeMeta { xmp, exif, ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, &bytes).unwrap();
@@ -2077,9 +2082,9 @@ fn the_original_of_a_written_file_brings_a_deleted_photo_back() {
         let bytes = std::fs::read(&original).unwrap();
         let p = s.catalog.photos().next().unwrap();
         assert_eq!((p.file_size, p.content_hash.clone()), (bytes.len() as u64, Some(lcc_preview::hash_bytes(&bytes).to_string())));
-        // (the record of a restored photo has nothing of the title the file had, which is gone)
+        // (the record of a restored photo has for its file's title the original's, not the one of the file that is gone)
         let file_title = p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied());
-        assert_eq!((p.deleted, file_title), (false, (how == "restore").then_some(Some(0))), "{how}");
+        assert_eq!((p.deleted, file_title), (false, (how == "restore").then_some(title_print("Before"))), "{how}");
         if how == "restore" {
             assert_eq!((r["restored"][0].as_u64(), p.id, p.meta.title.as_str()), (Some(id.0), id, "After"), "{r}");
         } else {
@@ -3741,10 +3746,16 @@ fn title_after_a_sync(s: &mut Session, id: PhotoId) -> String {
     title(s, id)
 }
 
-/// The record of photo `id` still has the catalog's half it had `before`, and nothing of the title the file had then.
-fn assert_knows_nothing_of_the_files_title(s: &Session, id: PhotoId, before: &lcc_catalog::Photo) {
+/// What a record holds of a file that states the title `title`.
+fn title_print(title: &str) -> Option<u64> {
+    lcc_catalog::EmbeddedSnapshot { title: title.into(), ..Default::default() }.canonical().prints().get(TITLE).copied()
+}
+
+/// The record of photo `id` still has the catalog's half it had `before`, and for its file's title the one the file from
+/// before the write states.
+fn assert_holds_the_older_title(s: &Session, id: PhotoId, before: &lcc_catalog::Photo) {
     let (now, before) = (s.catalog.photo(id).unwrap().embedded.clone().unwrap(), before.embedded.clone().unwrap());
-    assert_eq!((now.catalog, now.file.get(TITLE).copied()), (before.catalog, Some(0)));
+    assert_eq!((now.catalog, now.file.get(TITLE).copied()), (before.catalog, title_print("Old")));
 }
 
 /// A photo pointed at its file as it was before the app wrote into it does not take that file's values for newer ones.
@@ -3760,7 +3771,7 @@ fn a_photo_located_at_its_file_from_before_a_write_does_not_take_its_values_for_
     s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
     // (what Locate reads of the file in any case serves)
     assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 0);
-    assert_knows_nothing_of_the_files_title(&s, id, &before);
+    assert_holds_the_older_title(&s, id, &before);
     assert_ne!(state(&check(&mut s)), "fileNewer");
     // the photo has the content it had before the write again
     assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(bytes_hash(&original)));
@@ -3813,7 +3824,7 @@ fn a_missing_photo_is_found_by_its_file_from_before_the_write() {
         if !both {
             let p = s.catalog.photo(id).unwrap();
             assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)), "{name}");
-            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)), "{name}");
+            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(title_print("Old")), "{name}");
             assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was", "{name}");
         }
     }
@@ -3850,7 +3861,7 @@ fn synchronize_relinks_a_photo_to_its_file_from_before_the_write() {
     let p = s.catalog.photo(id).unwrap();
     assert!(!p.deleted);
     assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)));
-    assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)));
+    assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(title_print("Old")));
 }
 
 /// Changes the rating a file's XMP states from `from` to `to`, leaving its length as it was.
@@ -3901,7 +3912,12 @@ fn a_waiting_change_still_waits_after_the_photo_is_pointed_at_its_file_elsewhere
 
 /// A JPEG that states no metadata at all, made `len` bytes long by a comment.
 fn strangers_jpeg(path: &Path, len: usize) -> Vec<u8> {
-    let bare = jpeg(path, None, None);
+    strangers_jpeg_sized(path, (32, 24), len)
+}
+
+/// [`strangers_jpeg`] of an image of `size`.
+fn strangers_jpeg_sized(path: &Path, size: (u16, u16), len: usize) -> Vec<u8> {
+    let bare = jpeg_sized(path, size, None, None);
     let pad = len.checked_sub(bare.len() + 4).expect("longer than a bare JPEG");
     let bytes = with_segment(&bare, 0xfe, &vec![b'x'; pad]);
     assert_eq!(bytes.len(), len);
@@ -3948,6 +3964,14 @@ fn forget_content(s: &mut Session, id: PhotoId) {
     s.apply_system(content).unwrap();
 }
 
+/// `photo` with the path `path`, and the file name that goes with it: what pointing a photo at a file has always changed.
+fn pointed_at(photo: &lcc_catalog::Photo, path: &Path) -> lcc_catalog::Photo {
+    let mut photo = photo.clone();
+    photo.source = Source::File { path: path.to_string_lossy().into_owned() };
+    photo.file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+    photo
+}
+
 /// A file that is not, by its content, the photo's from before the app's first write into it or after its latest one is
 /// taken as it is: the record of how the photo's metadata stood to its file's stays exactly as it was, by every way of
 /// pointing the photo at the file, and through Undo and Redo.
@@ -3976,13 +4000,18 @@ fn a_file_that_is_no_written_copy_leaves_the_record_as_it_was() {
             edit(&mut s, id, |m| m.caption = "Waiting".into());
             assert!(status(&mut s, id).1, "{tag}");
             let now = std::fs::read(&file).unwrap();
+            // (a synchronize that knows no content takes a file of the photo's dimensions alone for it)
+            let mut dimensions = (32, 24);
             let other = match kind {
                 "between" => between,
                 "edited" | "edited-unwritten" => rate_in_place(&now, 1, 3),
                 // (of the same length, which is no reason to take it for the photo's)
                 _ => {
+                    if how != "synchronize" {
+                        dimensions = (40, 30);
+                    }
                     let scratch = src.join("stranger.tmp");
-                    let bytes = strangers_jpeg(&scratch, now.len());
+                    let bytes = strangers_jpeg_sized(&scratch, dimensions, now.len());
                     std::fs::remove_file(&scratch).unwrap();
                     bytes
                 }
@@ -3993,20 +4022,23 @@ fn a_file_that_is_no_written_copy_leaves_the_record_as_it_was() {
             std::fs::remove_file(&file).unwrap();
             let before = s.catalog.photo(id).unwrap().clone();
             let (_there, path) = point_at_bytes(&mut s, how, id, &src, &tag, &other);
-            let p = s.catalog.photo(id).unwrap();
-            assert_eq!((&p.embedded, &p.rewritten), (&before.embedded, &before.rewritten), "{tag}");
-            // (Locate reads the file it is given, and Find Missing one for a photo with no camera data, as they always
-            // have)
-            let content = if matches!(how, "locate" | "find") { Some(bytes_hash(&other)) } else { before.content_hash.clone() };
-            assert_eq!(p.content_hash, content, "{tag}");
+            let after = s.catalog.photo(id).unwrap().clone();
+            // what these commands have always changed, and nothing else: the path, and for Locate, which reads the file
+            // it is given, as Find Missing does for a photo with no camera data, what it read of it
+            let mut expected = pointed_at(&before, &path);
+            if matches!(how, "locate" | "find") {
+                (expected.content_hash, expected.file_size) = (Some(bytes_hash(&other)), other.len() as u64);
+                (expected.width, expected.height) = (dimensions.0.into(), dimensions.1.into());
+            }
+            assert_eq!(*after, expected, "{tag}");
             while path_of(&s, id) != file {
                 s.execute("edit.undo", &json!({})).unwrap();
             }
-            assert_eq!(s.catalog.photo(id).unwrap().embedded, before.embedded, "{tag} undone");
+            assert_eq!(s.catalog.photo(id), Some(&before), "{tag} undone");
             while path_of(&s, id) != path {
                 s.execute("edit.redo", &json!({})).unwrap();
             }
-            assert_eq!(s.catalog.photo(id).unwrap().embedded, before.embedded, "{tag} redone");
+            assert_eq!(s.catalog.photo(id), Some(&after), "{tag} redone");
         }
     }
 }
@@ -4019,8 +4051,7 @@ fn a_folder_relocated_to_where_a_file_is_not_leaves_the_record_as_it_was() {
     let before = s.catalog.photo(id).unwrap().clone();
     s.execute("folder.relocate", &json!({"path": src.to_string_lossy(), "to": there.to_string_lossy()})).unwrap();
     assert_eq!(path_of(&s, id), there.join("photo.jpg"));
-    let p = s.catalog.photo(id).unwrap();
-    assert_eq!((&p.embedded, &p.content_hash, p.file_size), (&before.embedded, &before.content_hash, before.file_size));
+    assert_eq!(**s.catalog.photo(id).unwrap(), pointed_at(&before, &there.join("photo.jpg")));
 }
 
 /// A restore finds the photo's file by its content alone; where that content is no written copy, the record stays as it
@@ -4050,8 +4081,8 @@ fn a_restore_for_content_that_is_no_written_copy_leaves_the_record_as_it_was() {
         let path = there.join("moved.jpg");
         std::fs::write(&path, &bytes).unwrap();
         s.execute("library.import", &json!({"paths": [path.to_string_lossy()], "onDeleted": "restore"})).unwrap();
-        assert_eq!((s.catalog.photo(id).unwrap().deleted, path_of(&s, id)), (false, path.clone()), "{tag}");
-        assert_eq!(s.catalog.photo(id).unwrap().embedded, before.embedded, "{tag}");
+        assert_eq!(path_of(&s, id), path, "{tag}");
+        assert_eq!(**s.catalog.photo(id).unwrap(), pointed_at(&before, &path), "{tag}");
     }
 }
 
@@ -4173,28 +4204,22 @@ fn a_photo_pointed_at_its_file_from_before_a_write_still_knows_the_written_one()
     assert_eq!(s.catalog.photo(id).unwrap().content_hash, Some(bytes_hash(&written)));
 }
 
-/// Undo of a step that pointed the photo at a written copy brings back the record it had of the first file, also after
-/// the app has written into the copy, when the first file is neither of the two recorded contents any more. Update
-/// Folder Location does not open a copy of the length on record, so its step holds no record, and Undo leaves the one
-/// there is.
+/// Undo of a step that pointed the photo at its file from before a write brings back the record it had of the first file,
+/// also after the app has written into that copy.
 #[test]
 fn undoing_a_relink_to_a_written_copy_gives_the_first_file_its_record_back() {
     for how in ["locate", "relocate"] {
         let tag = format!("undo-to-first-{how}");
-        let (src, mut s, id, _) = written_once(&tag);
+        let (src, mut s, id, original) = written_once(&tag);
         let file = src.join("photo.jpg");
         edit(&mut s, id, |m| m.title = "Edited, not yet written".into());
         let there = temp_dir(&format!("emb-{tag}-there"));
-        std::fs::copy(&file, there.join("photo.jpg")).unwrap();
+        std::fs::write(there.join("photo.jpg"), &original).unwrap();
         point_at(&mut s, how, id, &src, &there);
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{tag}");
-        let written = s.catalog.photo(id).unwrap().embedded.clone();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(path_of(&s, id), file, "{tag}");
-        if how == "relocate" {
-            assert_eq!(s.catalog.photo(id).unwrap().embedded, written, "{tag}");
-            continue;
-        }
         let (stands, pending) = status(&mut s, id);
         assert_eq!((stands.as_str(), pending), ("catalogNewer", true), "{tag}");
         assert_eq!(title_after_a_sync(&mut s, id), "Edited, not yet written", "{tag}");
@@ -4274,6 +4299,13 @@ fn held_at_replace(tag: &str) -> (lcc_testkit::TempDir, PathBuf, Session, PhotoI
     (src, file, s, id)
 }
 
+/// Lets a held replace of `file` go on and waits until the new file is there: what a command then still has to take in is
+/// the word of it, which it does not wait long for.
+fn let_it_replace(s: &Session, file: &Path) {
+    s.hold_embedded_work(None);
+    until("the file is replaced", || stated(file).title.as_deref() == Some("After"));
+}
+
 /// The record of photo `id` is that of the file at `file` as it was written.
 fn assert_records_the_written_file(s: &Session, id: PhotoId, file: &Path) {
     let bytes = std::fs::read(file).unwrap();
@@ -4308,7 +4340,7 @@ fn a_photo_removed_or_relinked_while_its_file_is_replaced_records_the_file_first
         if how == "library.emptyRecentlyDeleted" {
             s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
         }
-        s.hold_embedded_work(None);
+        let_it_replace(&s, &file);
         s.execute(how, &json!({"ids": [id.0], "id": id.0, "path": there.to_string_lossy()})).unwrap();
         pump_out(&mut s);
         s.execute("edit.undo", &json!({})).unwrap();
@@ -4329,7 +4361,7 @@ fn redoing_locate_while_the_file_is_replaced_records_it_first() {
     s.execute("edit.undo", &json!({})).unwrap();
     write(&mut s, json!({"confirm": true, "overwrite": true, "background": true}));
     hang(&mut s, Stage::Replace);
-    s.hold_embedded_work(None);
+    let_it_replace(&s, &file);
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(path_of(&s, id), there);
     pump_out(&mut s);
@@ -4405,7 +4437,7 @@ fn undoing_locate_while_the_file_is_replaced_records_it_first() {
     s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
     write(&mut s, json!({"confirm": true, "overwrite": true, "background": true}));
     hang(&mut s, Stage::Replace);
-    s.hold_embedded_work(None);
+    let_it_replace(&s, &there);
     s.execute("edit.undo", &json!({})).unwrap();
     pump_out(&mut s);
     s.execute("edit.redo", &json!({})).unwrap();
@@ -4505,12 +4537,14 @@ fn a_folder_relocated_from_a_copy_before_a_write_to_the_written_one_is_recognise
 
 /// The limit of reading by length: where a write left the file as long as it was (here a rating changed in a file whose
 /// rating another library had written before), Update Folder Location does not open the copy from before it, which counts
-/// as any other file. Locate reads it, and knows it.
+/// as any other file. So does Find Missing Photos, though its search knows the copy by content. Locate reads it, and
+/// knows it.
 #[test]
 fn a_copy_as_long_as_the_written_file_is_not_opened_by_update_folder_location() {
-    for how in ["relocate", "locate"] {
+    let camera = lcc_meta::Metadata { make: Some("Maker".into()), model: Some("Model".into()), ..Default::default() };
+    for how in ["relocate", "find", "locate"] {
         let tag = format!("same-length-{how}");
-        let (_seed, seeded, mut other, rated) = imported(&format!("{tag}-seed"), Some(&packet(1, "Old")), None);
+        let (_seed, seeded, mut other, rated) = imported(&format!("{tag}-seed"), Some(&packet(1, "Old")), Some(&camera));
         assert_eq!(state(&check(&mut other)), "inSync");
         other.execute("photo.rate", &json!({"ids": [rated.0], "rating": 2})).unwrap();
         assert_eq!(write_selected(&mut other)["written"].as_u64(), Some(1), "{tag}");
@@ -4530,11 +4564,143 @@ fn a_copy_as_long_as_the_written_file_is_not_opened_by_update_folder_location() 
         std::fs::write(there.join("photo.jpg"), &original).unwrap();
         std::fs::remove_file(&file).unwrap();
         let before = s.catalog.photo(id).unwrap().embedded.clone();
-        point_at(&mut s, how, id, &src, &there);
+        if how == "find" {
+            s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap();
+            assert_eq!(path_of(&s, id), there.join("photo.jpg"), "{tag}");
+        } else {
+            point_at(&mut s, how, id, &src, &there);
+        }
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         let recognised = how == "locate";
         assert_eq!(s.catalog.photo(id).unwrap().embedded == before, !recognised, "{tag}");
         assert_eq!(state(&check(&mut s)) == "fileNewer", !recognised, "{tag}");
     }
+}
+
+/// A written file that was only moved is the content the catalog has: pointing the photo at it holds nothing for Undo.
+/// So after a write there, undoing the move and the edit before it leaves the record of what was written, and the
+/// catalog's older value waits to be written back.
+#[test]
+fn a_moved_file_pointed_at_again_holds_no_older_record_for_undo() {
+    let mut wrong = Vec::new();
+    for how in ["locate", "relocate", "find", "synchronize", "restore"] {
+        let tag = format!("undo-moved-{how}");
+        let (src, mut s, id, _) = written_once(&tag);
+        let file = src.join("photo.jpg");
+        let there = temp_dir(&format!("emb-{tag}-there"));
+        let moved = if how == "synchronize" { src.join("renamed.jpg") } else { there.join("photo.jpg") };
+        std::fs::rename(&file, &moved).unwrap();
+        edit(&mut s, id, |m| m.title = "Edited".into());
+        match how {
+            "find" => drop(s.execute("library.findMissing", &json!({"folder": there.to_string_lossy()})).unwrap()),
+            "synchronize" => drop(s.execute("folder.synchronize", &json!({"path": src.to_string_lossy()})).unwrap()),
+            "restore" => {
+                s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+                s.execute("library.import", &json!({"paths": [moved.to_string_lossy()], "onDeleted": "restore"})).unwrap();
+            }
+            _ => point_at(&mut s, how, id, &src, &there),
+        }
+        assert_eq!(path_of(&s, id), moved, "{tag}");
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{tag}");
+        for _ in 0..4 {
+            if path_of(&s, id) != file || title(&s, id) != "New, and longer than it was" {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
+        assert_eq!((path_of(&s, id), title(&s, id)), (file.clone(), "New, and longer than it was".to_string()), "{tag}");
+        if status(&mut s, id) != ("catalogNewer".to_string(), true) {
+            wrong.push(how);
+            continue;
+        }
+        s.execute("photo.relink", &json!({"id": id.0, "path": moved.to_string_lossy()})).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was", "{tag}");
+        assert_eq!(stated(&moved).title.as_deref(), Some("New, and longer than it was"), "{tag}");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The file from before a write states the earlier values. What waits is written into it, its values are not taken for
+/// newer ones, and a change made afterwards is written too.
+#[test]
+fn a_waiting_change_is_written_into_the_file_from_before_a_write() {
+    let mut wrong = Vec::new();
+    for how in ["locate", "relocate", "find", "synchronize", "restore"] {
+        for waiting in [true, false] {
+            let tag = format!("waits-older-{how}-{waiting}");
+            let (src, mut s, id, original) = written_once(&tag);
+            let mut expected = "New, and longer than it was";
+            if waiting {
+                expected = "Newer, and waiting to be written";
+                edit(&mut s, id, |m| m.title = expected.into());
+            }
+            std::fs::remove_file(src.join("photo.jpg")).unwrap();
+            let (_there, path) = point_at_bytes(&mut s, how, id, &src, &tag, &original);
+            let (stands, pending) = status(&mut s, id);
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let checked = state(&check(&mut s)).to_string();
+            if stands == "fileNewer" || checked == "fileNewer" || pending != waiting || status(&mut s, id).1 != waiting {
+                wrong.push(format!("{tag}: {stands} {pending}, checked {checked}"));
+                continue;
+            }
+            if waiting {
+                assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{tag}");
+                assert_eq!(stated(&path).title.as_deref(), Some(expected), "{tag}");
+            }
+            assert_eq!(title_after_a_sync(&mut s, id), expected, "{tag}");
+            edit(&mut s, id, |m| m.title = "Later".into());
+            if write_selected(&mut s)["written"].as_u64() != Some(1) {
+                wrong.push(format!("{tag}: a later change is not written"));
+                continue;
+            }
+            assert_eq!(stated(&path).title.as_deref(), Some("Later"), "{tag}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A copy from before a write whose header can't be read (here through a link, which the app does not follow to read
+/// metadata) leaves the record as it was.
+#[cfg(unix)]
+#[test]
+fn a_written_copy_whose_header_cannot_be_read_leaves_the_record() {
+    for how in ["locate", "relocate"] {
+        let tag = format!("unread-header-{how}");
+        let (src, mut s, id, original) = written_once(&tag);
+        edit(&mut s, id, |m| m.caption = "Waiting".into());
+        std::fs::remove_file(src.join("photo.jpg")).unwrap();
+        let kept = temp_dir(&format!("emb-{tag}-kept"));
+        std::fs::write(kept.join("original.jpg"), &original).unwrap();
+        let there = temp_dir(&format!("emb-{tag}-there"));
+        std::os::unix::fs::symlink(kept.join("original.jpg"), there.join("photo.jpg")).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        point_at(&mut s, how, id, &src, &there);
+        let after = s.catalog.photo(id).unwrap();
+        let mut expected = pointed_at(&before, &there.join("photo.jpg"));
+        if how == "locate" {
+            (expected.content_hash, expected.file_size) = (Some(bytes_hash(&original)), original.len() as u64);
+        }
+        assert_eq!(**after, expected, "{tag}");
+    }
+}
+
+/// What a find plan says a file holds is not taken for what it holds: the file itself is read.
+#[test]
+fn a_content_hash_given_with_a_find_plan_is_not_taken_for_the_files() {
+    let camera = lcc_meta::Metadata { make: Some("Maker".into()), model: Some("Model".into()), ..Default::default() };
+    let (src, file, mut s, id) = imported("given-hash", Some(&packet(1, "Old")), Some(&camera));
+    let original = std::fs::read(&file).unwrap();
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.title = "New, and longer than it was".into());
+    assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1));
+    std::fs::remove_file(&file).unwrap();
+    let other = src.join("stranger.jpg");
+    strangers_jpeg(&other, original.len() + 100);
+    let before = s.catalog.photo(id).unwrap().clone();
+    let found = json!({"id": id.0, "from": file.to_string_lossy(), "to": other.to_string_lossy(), "by": "name", "hash": bytes_hash(&original)});
+    s.execute("library.findMissing", &json!({"found": [found], "missing": 0, "ambiguous": []})).unwrap();
+    assert_eq!(**s.catalog.photo(id).unwrap(), pointed_at(&before, &other));
 }
 
 /// A job that is writing when a folder is said to be elsewhere does not take itself to the files there: a photo it had
@@ -4561,7 +4727,7 @@ fn a_folder_relocated_while_a_file_is_replaced_records_it_first() {
     let (src, file, mut s, id) = held_at_replace("gone-relocate");
     let there = temp_dir("emb-gone-relocate-there");
     jpeg(&there.join("photo.jpg"), Some(&packet(2, "There")), None);
-    s.hold_embedded_work(None);
+    let_it_replace(&s, &file);
     s.execute("folder.relocate", &json!({"path": src.to_string_lossy(), "to": there.to_string_lossy()})).unwrap();
     pump_out(&mut s);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -4634,7 +4800,7 @@ fn a_relocated_folder_brings_the_record_to_a_written_copy() {
             assert_eq!(p.embedded, before);
         } else {
             assert_eq!(p.content_hash.clone(), Some(bytes_hash(&original)));
-            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(Some(0)));
+            assert_eq!(p.embedded.as_ref().map(|stamp| stamp.file.get(TITLE).copied()), Some(title_print("Old")));
             assert_eq!(title_after_a_sync(&mut s, id), "New, and longer than it was");
         }
     }

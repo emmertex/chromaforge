@@ -231,8 +231,6 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
-    /// The content hash of the file found, when the search read it.
-    pub hash: Option<String>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -260,17 +258,7 @@ impl FindPlan {
     /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self
-            .found
-            .iter()
-            .map(|f| {
-                let mut found = json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()});
-                if let Some(hash) = &f.hash {
-                    found["hash"] = json!(hash);
-                }
-                found
-            })
-            .collect();
+        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -287,7 +275,6 @@ impl FindPlan {
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
                     by,
-                    hash: str_param(f, "hash").map(str::to_string),
                 })
             })
             .collect();
@@ -469,9 +456,7 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
     }
     for (c, hit) in lost.iter().zip(hits) {
         let Some((path, by)) = hit else { continue };
-        // (what was read of it: none was where there is no hash to compare with)
-        let found_hash = c.hash.is_some().then(|| hash_of(&path)).flatten();
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, hash: found_hash });
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
     }
     if stopped() {
         return Err(FIND_MISSING_STOPPED.into());
@@ -520,10 +505,9 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
                     Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
                     _ => (vec![relink_op(f.id, &f.to)], None),
                 };
-                // (by the hash already read of it, here or by the search: a photo whose file was written can be found as
-                // a copy of it)
-                let known = read.as_deref().or(f.hash.as_deref());
-                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, known, &mut ops) {
+                // (a photo whose file was written can be found as a copy of it: what the search, or a caller, says the
+                // file holds does not count, only what is read of it now)
+                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, read.as_deref(), &mut ops) {
                     repointed.push(f.id);
                 }
                 ops
@@ -583,7 +567,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}; a photo whose image file the app has written metadata into is also found as that file from before the write or after it (`found` then carries the `hash` read), and its record of how its metadata stood to its file's is brought to it; for every other file the record stays as it is",
+            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}; a photo whose image file the app has written metadata into is also found as that file from before the write or after it, and where the file found has another length than the one on record it is read again at relinking and, if it is one of those two by its content, the photo's record of how its metadata stood to its file's is brought to it; for every other file the record stays as it is",
             always,
             find_missing
         ),
