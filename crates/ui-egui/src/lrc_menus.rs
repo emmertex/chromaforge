@@ -783,7 +783,7 @@ pub fn is_coming_soon(id: &str) -> bool {
     id.starts_with("soon.")
 }
 
-pub const COMING_SOON_HINT: &str = "Coming soon";
+pub const COMING_SOON_HINT: &str = lcc_brand::msgid("Coming soon");
 
 #[derive(Debug, PartialEq)]
 pub enum Slot<'a> {

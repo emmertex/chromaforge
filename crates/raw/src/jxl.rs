@@ -278,16 +278,18 @@ pub(crate) fn decode(src: &[u8], cw: usize, ch: usize, vw: usize, vh: usize, cpp
     let render = img.render_frame(0).map_err(corrupt)?;
     let fb = render.image_all_channels();
     let (jw, jh, fc) = (fb.width(), fb.height(), fb.channels());
-    if jw == 0 || jh == 0 || jw > cw || jh > ch || fc < cpp {
-        return Err(corrupt(format!("rendered {jw}×{jh}×{fc}, expected {cw}×{ch}×{cpp}")));
-    }
-    let n = cw.saturating_mul(ch).saturating_mul(cpp);
-    let rows = fb.buf().chunks_exact(jw * fc);
     // lossy data: restore the declared primaries and transfer curve (see the module documentation)
     let (matrix, curve) = match output {
         Output::FromXyb(m, c) => (m, c),
         Output::AsCoded => (None, Curve::Linear),
     };
+    // a matrix reads three channels, also for a single plane
+    let needed = if matrix.is_some() { 3 } else { cpp };
+    if jw == 0 || jh == 0 || jw > cw || jh > ch || fc < needed {
+        return Err(corrupt(format!("rendered {jw}×{jh}×{fc}, expected {cw}×{ch}×{needed}")));
+    }
+    let n = cw.saturating_mul(ch).saturating_mul(cpp);
+    let rows = fb.buf().chunks_exact(jw * fc);
     let restore = |s: &[f32], d: &mut [f32]| {
         match matrix {
             Some(m) => {

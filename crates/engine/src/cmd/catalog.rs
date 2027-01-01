@@ -109,7 +109,8 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
 fn backup(s: &mut Session, p: &Value) -> Result<Value> {
     let root = str_param(p, "dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
     let out = s.backup_catalog(root.as_deref())?;
-    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": caches_left_out(&out), "linkedLeftOut": linked_left_out(&out)}))
+    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": caches_left_out(&out), "linkedLeftOut": linked_left_out(&out),
+        "linkedCopied": s.linked_into_backup()}))
 }
 
 /// The library folder a restore command is about: `library` if given, else the open library's.
@@ -292,6 +293,8 @@ fn recover(s: &mut Session, p: &Value, id: &str, finish: bool) -> Result<Value> 
     if s.restore_running() {
         return Err(bad(id, "a restore is being made; wait for it to finish"));
     }
+    // (it closes the open library and opens another: refused before it closes anything)
+    s.refuse_while_importing(crate::import_turn::Refused::Restore)?;
     if s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir)) {
         return Err(bad(id, "that library is open: a restore that did not finish is in a library that can't be"));
     }
@@ -357,7 +360,8 @@ fn backup_if_due(s: &mut Session, _: &Value) -> Result<Value> {
     let out = s.backup_catalog_if_due()?;
     let left = out.as_deref().and_then(caches_left_out);
     let linked = out.as_deref().map(linked_left_out).unwrap_or_default();
-    Ok(json!({"backup": out.map(|o| o.display().to_string()), "cachesLeftOut": left, "linkedLeftOut": linked}))
+    let copied = if out.is_some() { s.linked_into_backup() } else { Vec::new() };
+    Ok(json!({"backup": out.map(|o| o.display().to_string()), "cachesLeftOut": left, "linkedLeftOut": linked, "linkedCopied": copied}))
 }
 
 fn check(s: &mut Session, _: &Value) -> Result<Value> {
@@ -440,6 +444,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         out["imported"] = json!(false);
         return Ok(out);
     }
+    // (a second import beside one that runs, which stops at its own pace: the preview above reads and changes nothing)
+    s.refuse_while_importing(crate::import_turn::Refused::SecondImport)?;
+    // (nor beside one that is not finished: the photos it changes could not be taken back with that one any more)
+    crate::lightroom_import::refuse_while_unfinished(s, Path::new(path))?;
     let op = plan.ops(&mut s.catalog, &other, rule);
     s.commit("Import from Catalog", op)?;
     out["imported"] = json!(true);
@@ -465,7 +473,7 @@ pub fn specs() -> Vec<CommandSpec> {
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}, linkedLeftOut: [name]} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it; linkedLeftOut: files of yours the backup does not hold because a link leads elsewhere)", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}, linkedLeftOut: [name], linkedCopied: [name]} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it; linkedLeftOut: files of yours the backup does not hold because a link leads elsewhere; linkedCopied: files it holds a copy of through a link, which a restore will not replace)", on_disk, backup),
         cmd!(query "catalog.backups", "Backups of this Catalog", [], None, "{library?}: the backups a restore may take, newest first → {library, backups: [{path, name, kind: backup|beforeUpgrade, created, reason, catalogFormat, seq, nextPhoto, bytes, verified: has a manifest (checksummed), problem}]}", always, backups),
         cmd!(
             query "catalog.restore",
@@ -503,7 +511,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             restore_undo
         ),
-        cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null, cachesLeftOut, linkedLeftOut}", always, backup_if_due),
+        cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null, cachesLeftOut, linkedLeftOut, linkedCopied}", always, backup_if_due),
         cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Catalog"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, unreadableRecords: records the catalog could not read when it was opened (they fail the test), inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
         cmd!(query "catalog.optimize", "Optimize Catalog Store", [], None, "{}: rewrite the store, rebuild indexes, compact → {bytesBefore, bytesAfter, ms}", on_disk, optimize),
         cmd!(

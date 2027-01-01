@@ -29,6 +29,7 @@ pub mod calibration;
 pub mod extract;
 
 use lcc_color::{Mat3, Xy};
+use lcc_raw::spectral::{brand, key};
 use lcc_raw::{ColorData, RawImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -443,26 +444,6 @@ pub fn has_matrices_camera(camera: &str) -> bool {
 /// Every entry: the embedded files, then the spectral table.
 pub fn entries() -> Vec<Entry> {
     embedded().iter().cloned().chain(lcc_raw::spectral::cameras().iter().map(spectral_entry)).collect()
-}
-
-/// First word of a make, upper case ("NIKON CORPORATION" → "NIKON").
-fn brand(make: &str) -> String {
-    make.split_whitespace().next().unwrap_or_default().to_uppercase()
-}
-
-/// Strips case, leading brand word, leading `EOS`, trailing `DIGITAL` (matches [`lcc_raw::spectral`]).
-fn key(brand: &str, model: &str) -> String {
-    let mut words: Vec<String> = model.split_whitespace().map(str::to_uppercase).collect();
-    if words.len() > 1 && words.first().is_some_and(|w| *w == brand) {
-        words.remove(0);
-    }
-    if words.len() > 1 && words.first().is_some_and(|w| w == "EOS") {
-        words.remove(0);
-    }
-    if words.len() > 1 && words.last().is_some_and(|w| w == "DIGITAL") {
-        words.pop();
-    }
-    words.join(" ")
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE-GPL-3.0.txt"><img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue"></a>
+  <a href="LICENSE"><img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue"></a>
   <img alt="Rust" src="https://img.shields.io/badge/built_with-Rust-orange">
   <img alt="Platforms: macOS, Windows, Linux, web, Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20web%20%7C%20Android-lightgrey">
 </p>
@@ -277,7 +277,7 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 
 ## Licence and credits
 
-The app and every `lcc-*` crate are licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt).
+The app and every `lcc-*` crate are licensed under the [GNU GPL v3 or later](LICENSE).
 Code adopted from other sources must be under a GPL-3.0-compatible licence (GPL, LGPL, Apache-2.0, MIT, BSD,
 ISC, Zlib); there is no CLA or copyright assignment, so contributions stay GPL. Adopted code keeps its original licence (see [NOTICE](NOTICE)); the combined
 work is distributed under GPL-3.0-or-later. It is a fork of an

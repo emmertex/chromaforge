@@ -8,7 +8,7 @@ use egui::{Align, Rect, Sense, Ui, pos2, vec2};
 use lcc_catalog::{Photo, PhotoId};
 use serde_json::json;
 
-use super::{MIXED, PRESETS, Row, common, rows, shown_ids};
+use super::{PRESETS, Row, common, mixed_text, rows, shown_ids};
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::look::{self, Draw, Is, Mark, PLAIN, parts};
@@ -173,7 +173,7 @@ fn read(ui: &mut Ui, label: &str, value: Option<&str>, key: Option<(Icon, &str, 
         let s = look::style_of(ui);
         let d = Draw::of(ui);
         let (text, color) = match value {
-            None => (MIXED, s.ink_dim),
+            None => (mixed_text(), s.ink_dim),
             Some("") => ("", s.ink_dim),
             Some(v) => (v, s.ink),
         };
@@ -214,7 +214,7 @@ fn text_field(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>], ids: &[u64],
         } else {
             crate::text_field::TextField::singleline(&widget, &mut text)
         };
-        let field = if shared.is_none() { field.hint(MIXED) } else { field };
+        let field = if shared.is_none() { field.hint(mixed_text()) } else { field };
         form::text_in(ui, rect, field, &widget, lines)
     });
     crate::access::label(&r.response, label);
@@ -242,7 +242,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>]) {
     let g = look::style_of(ui).grid;
     let current = photos.first().map(|p| p.meta.copyright_status).unwrap_or_default();
     let mixed = common(photos, "copyrightStatus").is_none();
-    let text = if mixed { MIXED.to_string() } else { crate::i18n::tr(current.label()).to_string() };
+    let text = if mixed { mixed_text().to_string() } else { crate::i18n::tr(current.label()).to_string() };
     form::row(ui, "Copyright Status", g.number_h, |ui, rect| {
         let r = parts::dropdown(ui, rect, "info-copyright-status", &text, PLAIN);
         register(ui.ctx(), "field:copyrightStatus", r.rect);
@@ -299,7 +299,7 @@ fn gps(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>], ids: &[u64]) {
     let gps = shared.clone().unwrap_or_default();
     let gid = egui::Id::new("info-gps");
     let mut text: String = ui.data(|d| d.get_temp(gid)).unwrap_or_else(|| gps.clone());
-    let hint = if shared.is_none() { MIXED } else { crate::i18n::tr("latitude, longitude") };
+    let hint = if shared.is_none() { mixed_text() } else { crate::i18n::tr("latitude, longitude") };
     let r = form::row(ui, "GPS", g.number_h, |ui, rect| {
         let field = crate::text_field::TextField::singleline("field:gps", &mut text).hint(hint);
         form::text_in(ui, rect, field, "field:gps", 1)
@@ -382,7 +382,7 @@ fn rating(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>]) {
         if mixed {
             let room = Rect::from_min_max(pos2(field.right() + g.gutter, rect.top()), rect.max);
             let s = look::style_of(ui);
-            d.text(room, Align::Min, rect.center().y, look::parts::Text { color: s.ink_dim, ..d.body() }, MIXED);
+            d.text(room, Align::Min, rect.center().y, look::parts::Text { color: s.ink_dim, ..d.body() }, mixed_text());
         }
         out
     });
@@ -421,7 +421,7 @@ fn label(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>]) {
         }
         let note = match (current, mixed) {
             (Some(l), _) => Some(app.session.catalog.label_name(l).to_string()),
-            (None, true) => Some(MIXED.to_string()),
+            (None, true) => Some(mixed_text().to_string()),
             _ => None,
         };
         if let Some(note) = note {

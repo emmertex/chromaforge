@@ -114,6 +114,8 @@ impl Photo {
             embedded_lens: _,
             sha1: _,
             xmp: _,
+            embedded: _,
+            rewritten: _,
             preview_only: _,
             preview_checked: _,
             local_baseline: _,
@@ -162,7 +164,6 @@ impl Photo {
             flash: _,
             exposure_bias: _,
             lens_range: _,
-            country_code: _,
             focus: _,
             source_colour: _,
             image_number: _,
@@ -175,6 +176,7 @@ impl Photo {
             city,
             state,
             country,
+            country_code,
             gps,
             gps_removed,
             title,
@@ -246,6 +248,7 @@ impl Photo {
             && city.is_empty()
             && state.is_empty()
             && country.is_empty()
+            && country_code.is_empty()
             && gps.is_none()
             && gps_removed.is_none()
             && regions.is_empty()
@@ -435,6 +438,8 @@ impl Op {
             | Op::SetSha1 { id, .. }
             | Op::SetKind { id, .. }
             | Op::SetXmpStamp { id, .. }
+            | Op::SetEmbeddedStamp { id, .. }
+            | Op::SetRewritten { id, .. }
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
@@ -466,7 +471,12 @@ impl Op {
             | Op::SetFolderRecord { .. }
             | Op::SetSavedLocation { .. }
             | Op::AddVignettingMap { .. }
-            | Op::SetVignettingMapState { .. } => {}
+            | Op::SetVignettingMapState { .. }
+            // (the import journal names photos in its rows, which an undo step never holds)
+            | Op::ImportChunk { .. }
+            | Op::ImportUnchunk { .. }
+            | Op::ImportStatus { .. }
+            | Op::ImportDrop { .. } => {}
         }
     }
 }

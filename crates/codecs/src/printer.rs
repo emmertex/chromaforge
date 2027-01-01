@@ -8,9 +8,18 @@ use lcc_color::{REC2020, SRGB};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 
 use crate::display::MAX_PROFILE_BYTES;
+use crate::guarded_option as guarded;
 pub use crate::proof::ProofIntent as PrintIntent;
 
 pub const PRINT_GRID: usize = 33;
+
+/// The number of channels of a printer profile's device values: 1 for a grey profile, else 3
+/// ([`PrinterTransform::new`] refuses every other kind). Output tagged with the profile must hold
+/// this many.
+pub fn profile_channels(bytes: &[u8]) -> u8 {
+    // the data colour space field of the ICC header
+    if bytes.get(16..20) == Some(b"GRAY") { 1 } else { 3 }
+}
 
 /// sRGB-encoded RGB → printer device RGB (both [0, 1]).
 #[derive(Clone, Debug, PartialEq)]
@@ -20,10 +29,6 @@ pub struct PrinterTransform {
     pub description: Option<String>,
     /// Device black (linear Rec.2020 luminance) mapped by BPC; 0 when off.
     pub black_point: f32,
-}
-
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 impl PrinterTransform {
@@ -78,6 +83,7 @@ impl PrinterTransform {
         Ok(PrinterTransform { n, data, description, black_point })
     }
 
+    /// Device values for `rgb`; all three are the grey value for a grey profile.
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let m = (self.n - 1) as f32;
         let f = rgb.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) * m } else { 0.0 });

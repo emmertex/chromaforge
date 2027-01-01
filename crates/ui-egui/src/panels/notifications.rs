@@ -92,6 +92,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(kind) = fire
         && let Err(e) = app.run("notifications.testFire", json!({"kind": kind}))
     {
-        app.toast_as(&ui.ctx().clone(), crate::ToastKind::Error, e);
+        app.toast_error(&ui.ctx().clone(), e);
     }
 }

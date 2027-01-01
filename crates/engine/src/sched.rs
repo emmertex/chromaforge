@@ -44,6 +44,21 @@ fn deaf_to_the_screen() -> bool {
 pub const USER_BATCH_KINDS: [&str; 9] = ["export", "import", "merge", "benchmark", "lightroom", "aiMasks", "denoise", "upright", "pluginJob"];
 
 impl Session {
+    /// Before a front end without a window ends (lcc-cli `run`, the MCP server), ends every scan that
+    /// writes its results only when it finishes and is still running: started without `wait`, or a
+    /// `wait` that passed its limit. Nothing else drives one there (in the app its pump command does,
+    /// every frame), so the process would otherwise drop it with everything it measured.
+    ///
+    /// `to_the_end` (the user at a shell asked for it) does the rest of the work, without waiting for
+    /// spare capacity. Otherwise (an agent's server going away) it is cancelled, which writes what the
+    /// command's own cancel writes: the scores measured so far, and no partial burst stacks. Returns
+    /// the summary of each run ended.
+    pub fn finish_scans_before_exit(&mut self, to_the_end: bool) -> Vec<Value> {
+        let quality = self.finish_quality_scan_before_exit(to_the_end);
+        let [analyze, stacks] = self.finish_culling_before_exit(to_the_end);
+        [quality, analyze, stacks].into_iter().flatten().collect()
+    }
+
     /// Why work of rank 3 waits now (`None`: there is spare capacity): `"export"`, `"import"`… while the user's own
     /// batch work runs, `"previews"` while a preview build that was asked for runs (an import's, Build Previews),
     /// `"screen"` while the photo on screen is being made or something on screen lacks its first picture.
@@ -83,6 +98,26 @@ mod tests {
         assert_eq!(s.spare_pace(&json!({"pace": "full"})), Some("pause"), "the scans pause while the export runs");
         drop(export);
         assert_ne!(s.spare_held(), Some("export"));
+    }
+
+    /// A run to be finished before exit is not paced: something that holds the spare work then
+    /// (and will never end, with the process leaving) must not hold the exit forever.
+    #[test]
+    fn a_run_finished_before_exit_does_not_wait_for_spare_capacity() {
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = Session::with_demo();
+            let _import = s.activity.start("import", "Importing", Cancel::Yes);
+            let ids: Vec<u64> = s.visible_cloned().iter().take(10).map(|i| i.0).collect();
+            for command in ["photo.qualityScan", "photo.analyze", "cull.stackBursts"] {
+                let r = s.execute(command, &json!({"ids": ids, "rescan": true})).unwrap();
+                assert_eq!(r["started"], true, "{command}: {r}");
+            }
+            done.send(s.finish_scans_before_exit(true)).unwrap();
+        });
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(120)).expect("the held runs are finished all the same");
+        assert_eq!(ended.len(), 3, "{ended:?}");
+        assert!(ended.iter().all(|r| r["done"] == true && r.get("error").is_none()), "{ended:?}");
     }
 
     #[test]

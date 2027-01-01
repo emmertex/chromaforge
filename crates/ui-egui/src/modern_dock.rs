@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use lcc_develop::{ControlSpec, controls};
 use serde::{Deserialize, Serialize};
@@ -44,8 +45,8 @@ impl Group {
             Group::Crop => "Crop",
             Group::Masks => "Masks",
             Group::Heal => "Heal",
-            Group::Dodge => "Dodge",
-            Group::Burn => "Burn",
+            Group::Dodge => lcc_brand::msgid("Dodge"),
+            Group::Burn => lcc_brand::msgid("Burn"),
         }
     }
 
@@ -224,8 +225,8 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
         }
         Group::Dodge | Group::Burn => {
             app.ui.right = RightPanel::Masking;
-            let (name, exposure) = if g == Group::Dodge { ("Dodge", 0.35) } else { ("Burn", -0.35) };
-            app.run("mask.add", json!({"kind": "brush", "name": crate::i18n::tr(name).to_string()}))?;
+            let (name, exposure) = if g == Group::Dodge { (lcc_brand::msgid("Dodge"), 0.35) } else { (lcc_brand::msgid("Burn"), -0.35) };
+            app.run("mask.add", json!({"kind": "brush", "name": name}))?;
             app.run("mask.adjust", json!({"values": {"exposure": exposure}}))?;
         }
         _ => {
@@ -317,7 +318,11 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
                         }
                     }
                     Slot::Switch => {
-                        let (icon, label) = if side { (Icon::PanelBottom, "Dock at Bottom") } else { (Icon::Sidebar, "Dock at Side") };
+                        let (icon, label) = if side {
+                            (Icon::PanelBottom, lcc_brand::msgid("Dock at Bottom"))
+                        } else {
+                            (Icon::Sidebar, lcc_brand::msgid("Dock at Side"))
+                        };
                         let short = if side { "Bottom" } else { "Side" };
                         let resp = segment(ui, item, "modern:dockSwitch", icon, short, false, false, !side);
                         let resp = resp.on_hover_text(crate::i18n::tr(label));
@@ -330,9 +335,15 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
         };
         let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
         if side {
-            egui::ScrollArea::vertical().id_salt("modern-dock-scroll-v").scroll_bar_visibility(hidden).show(&mut child, |ui| ui.vertical(body));
+            egui::ScrollArea::vertical()
+                .id_salt("modern-dock-scroll-v")
+                .scroll_bar_visibility(hidden)
+                .show_following(&mut child, |ui| ui.vertical(body));
         } else {
-            egui::ScrollArea::horizontal().id_salt("modern-dock-scroll-h").scroll_bar_visibility(hidden).show(&mut child, |ui| ui.horizontal(body));
+            egui::ScrollArea::horizontal()
+                .id_salt("modern-dock-scroll-h")
+                .scroll_bar_visibility(hidden)
+                .show_following(&mut child, |ui| ui.horizontal(body));
         }
     });
     match chosen {
@@ -442,54 +453,57 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
             });
             ui.add_space(6.0);
             let photo = app.session.active();
-            egui::ScrollArea::vertical().id_salt(("modern-card-scroll", g.label(), side, more.clone())).max_height(max_h - 60.0).show(ui, |ui| {
-                ui.set_width(max_w - 24.0);
-                if let (Some(key), Some(photo)) = (&more, photo) {
-                    if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
-                        edit::section_body(app, ui, photo, "primaries");
-                        ui.add_space(10.0);
+            egui::ScrollArea::vertical().id_salt(("modern-card-scroll", g.label(), side, more.clone())).max_height(max_h - 60.0).show_following(
+                ui,
+                |ui| {
+                    ui.set_width(max_w - 24.0);
+                    if let (Some(key), Some(photo)) = (&more, photo) {
+                        if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
+                            edit::section_body(app, ui, photo, "primaries");
+                            ui.add_space(10.0);
 
-                        if !crate::is_bw(&app.session.develop_of(photo).unwrap_or_default()) {
-                            edit::section_body(app, ui, photo, "hsl");
+                            if !crate::is_bw(&app.session.develop_of(photo).unwrap_or_default()) {
+                                edit::section_body(app, ui, photo, "hsl");
+                            }
+                        } else {
+                            edit::section_body(app, ui, photo, key);
                         }
+                    } else if sliders {
+                        let all = specs(app, g);
+                        if columns {
+                            let half = all.len().div_ceil(2);
+                            ui.columns(2, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    for spec in all.iter().skip(i * half).take(half) {
+                                        pill(app, col, spec);
+                                    }
+                                }
+                            });
+                        } else {
+                            for spec in all {
+                                pill(app, ui, spec);
+                            }
+                        }
+                    } else if g == Group::Presets {
+                        crate::panels::presets::show(app, ui, crate::module::DEVELOP_LEFT, false);
                     } else {
-                        edit::section_body(app, ui, photo, key);
+                        crate::panels::right::tool_only(app, ui);
                     }
-                } else if sliders {
-                    let all = specs(app, g);
-                    if columns {
-                        let half = all.len().div_ceil(2);
-                        ui.columns(2, |cols| {
-                            for (i, col) in cols.iter_mut().enumerate() {
-                                for spec in all.iter().skip(i * half).take(half) {
-                                    pill(app, col, spec);
+
+                    if more.is_none() && !g.sections().is_empty() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            for (key, label) in g.sections() {
+                                let b = crate::button::Button::new(label).icon(Icon::ChevronRight).widget(format!("modern:more:{key}"));
+                                if b.show(ui).clicked() {
+                                    app.ui.modern.more = Some((*key).to_string());
                                 }
                             }
                         });
-                    } else {
-                        for spec in all {
-                            pill(app, ui, spec);
-                        }
                     }
-                } else if g == Group::Presets {
-                    crate::panels::presets::show(app, ui, crate::module::DEVELOP_LEFT, false);
-                } else {
-                    crate::panels::right::tool_only(app, ui);
-                }
-
-                if more.is_none() && !g.sections().is_empty() {
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        for (key, label) in g.sections() {
-                            let b = crate::button::Button::new(label).icon(Icon::ChevronRight).widget(format!("modern:more:{key}"));
-                            if b.show(ui).clicked() {
-                                app.ui.modern.more = Some((*key).to_string());
-                            }
-                        }
-                    });
-                }
-            });
+                },
+            );
         });
         let r = shown.response.rect;
         register(ui.ctx(), "modern:card", r);

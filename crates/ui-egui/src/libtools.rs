@@ -55,8 +55,8 @@ impl PaintKind {
             PaintKind::Rating => "Rating",
             PaintKind::MetadataPreset => "Metadata",
             PaintKind::Settings => "Settings",
-            PaintKind::Rotation => "Rotation",
-            PaintKind::TargetCollection => "Target Collection",
+            PaintKind::Rotation => lcc_brand::msgid("Rotation"),
+            PaintKind::TargetCollection => lcc_brand::msgid("Target Collection"),
         }
     }
 

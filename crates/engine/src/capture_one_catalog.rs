@@ -608,6 +608,7 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
         stacks: Vec::new(),
         warnings,
         skipped,
+        not_media: Vec::new(),
     };
     // Here, as the Lightroom reader does, not only where the records are made: the import job adds
     // every photo it is handed before that, so a refused file would be added without its metadata.

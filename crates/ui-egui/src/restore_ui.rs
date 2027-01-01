@@ -6,6 +6,7 @@
 //! [`hold`] when the task ends. While it runs the session holds no library, so the frame's logic waits ([`hold`]) and the card
 //! ([`show`]) has the only buttons: **Cancel**, until the first file moves.
 
+use crate::widgets::FollowFocus as _;
 use lcc_engine::restore_task::{RestoreEvent, RestorePhase, RestoreStatus};
 use serde_json::{Value, json};
 
@@ -31,8 +32,7 @@ pub struct Chosen {
 /// The library open now is not the one the interface was showing (a restore, an undo of one, a finish or a roll back): what the
 /// interface held of the other is dropped.
 pub fn library_replaced(app: &mut LccApp) {
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;
@@ -139,7 +139,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
     ui.label(egui::RichText::new(crate::i18n::tr("Choose the backup to restore:")).strong());
     let mut picked = None;
     let list_h = crate::panels::dialogs::list_height(ui, 150.0);
-    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show_following(ui, |ui| {
         for (i, b) in c.backups.iter().enumerate() {
             let before_upgrade = b.field("kind") == "beforeUpgrade";
             let label = if before_upgrade { crate::i18n::tr_format!("{when} (before an upgrade)", when = when(b)) } else { when(b) };
@@ -351,17 +351,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     true
 }
 
-fn size(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b >> 10),
-        b => format!("{b} B"),
-    }
-}
-
 pub(crate) fn progress_text(status: &RestoreStatus) -> String {
-    let (done, total) = (size(status.done), size(status.total));
+    let (done, total) = (crate::i18n::file_size(status.done), crate::i18n::file_size(status.total));
     match status.phase {
         RestorePhase::Staging => crate::i18n::tr_format!("Copying {done} of {total}…", done = done, total = total),
         RestorePhase::Reworking => crate::i18n::tr("Checking what the catalog keeps…").to_string(),

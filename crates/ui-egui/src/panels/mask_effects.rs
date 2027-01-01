@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Sense, vec2};
 use lcc_develop::Mask;
 use lcc_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect, RECOLOR_FIELDS};
@@ -238,7 +239,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     let screen_h = ui.ctx().content_rect().height();
     let list_max = (screen_h - 160.0).max(200.0);
     let list_h = crate::panels::pane_size::height(app, "maskEffectList", 420.0_f32.min(list_max), 120.0, list_max);
-    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
         let mut section: Option<&str> = None;
         for (i, (group, name, widget)) in rows.iter().enumerate() {
             if section != Some(group.as_str()) {
@@ -456,7 +457,7 @@ pub fn save_body(
         }
     });
     ui.horizontal(|ui| {
-        for (id, text) in [("all", "All"), ("none", "None"), ("changed", "Changed Only")] {
+        for (id, text) in [("all", "All"), ("none", "None"), ("changed", lcc_brand::msgid("Changed Only"))] {
             let b = ui.small_button(crate::i18n::tr(text));
             register(ui.ctx(), format!("effectInclude:{id}"), b.rect);
             if b.clicked() {
@@ -533,7 +534,7 @@ pub fn manage_body(
     let screen_h = ui.ctx().content_rect().height();
     let list_max = (screen_h - 200.0).max(200.0);
     let list_h = crate::panels::pane_size::height(app, "manageEffects", 380.0_f32.min(list_max), 120.0, list_max);
-    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
                 .iter()
@@ -659,7 +660,7 @@ pub fn manage_body(
         {
             apply(app, ui.ctx(), name, json!({"id": mid}));
         }
-        if button(ui, "Update", "Update with Mask", one.is_some() && mask.is_some())
+        if button(ui, "Update", lcc_brand::msgid("Update with Mask"), one.is_some() && mask.is_some())
             && let (Some(name), Some(mid)) = (&one, mask)
         {
             let _ = app.run("mask.updateEffect", json!({"name": name, "id": mid}));
@@ -676,7 +677,7 @@ pub fn manage_body(
         {
             *selected = vec![copy.to_string()];
         }
-        if button(ui, "Favorite", "★ Favorite", n > 0) {
+        if button(ui, "Favorite", lcc_brand::msgid("★ Favorite"), n > 0) {
             let all_fav = selected.iter().all(|s| effects.iter().any(|e| &e.name == s && e.favorite));
             let _ = app.run("mask.favoriteEffect", json!({"names": selected.clone(), "favorite": !all_fav}));
         }

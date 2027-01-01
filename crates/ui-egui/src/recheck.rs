@@ -5,7 +5,7 @@ use lcc_engine::cmd::recheck;
 
 use crate::LccApp;
 
-pub const LABEL: &str = "Checking raw files";
+pub const LABEL: &str = lcc_brand::msgid("Checking raw files");
 
 pub fn tick(app: &mut LccApp) {
     let library = app.session.library_generation();

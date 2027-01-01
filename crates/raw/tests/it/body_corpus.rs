@@ -7,11 +7,8 @@
 //! Missing files are reported as skipped.
 
 use lcc_raw::{RawData, decode, embedded_preview, probe_info};
-use std::path::{Path, PathBuf};
-
-fn corpus() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-}
+use lcc_testkit::corpus;
+use std::path::PathBuf;
 
 /// Green of the decoded mosaic against the camera's embedded JPEG on a `gw × gh` grid of the active area.
 fn green_vs_camera_jpeg(raw: &lcc_raw::RawImage, jpeg: &[u8], gw: usize, gh: usize) -> f64 {
@@ -219,13 +216,7 @@ fn nikon_and_fujifilm_bodies_decode_like_the_camera_jpeg() {
     // bodies whose red / blue phase was set from a decoder reference, not a CFA tag: the red-to-blue balance of
     // the mosaic must follow the camera JPEG's too (a swapped phase gives a negative r)
     let chroma_checked = ["raf-fuji-finepix-s200exr.raf", "srf-sony-dsc-f828.srf"];
-    let mut seen = 0;
-    for &(name, sensor) in cases {
-        let path = corpus().join("raw").join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            continue;
-        };
+    let seen = corpus::each_case("raw", cases, |name, bytes, &(_, sensor)| {
         let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         raw.validate().unwrap();
         assert_eq!((raw.width, raw.height, raw.cpp), (sensor.0, sensor.1, 1), "{name}: sensor size");
@@ -241,8 +232,7 @@ fn nikon_and_fujifilm_bodies_decode_like_the_camera_jpeg() {
             eprintln!("{name:40} red / blue follows the camera JPEG, r = {rb:.3}");
             assert!(rb > 0.5, "{name}: red and blue look swapped against the camera JPEG (r = {rb:.3})");
         }
-        seen += 1;
-    }
+    });
     eprintln!("Nikon / Fujifilm bodies checked on {seen} files");
 }
 

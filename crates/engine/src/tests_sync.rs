@@ -277,6 +277,17 @@ fn a_sidecar_saved_by_another_app_is_a_metadata_update() {
     assert_eq!(paths(&r, "metadata"), vec![dir.path("trip/a.png")], "{r}");
 }
 
+/// The scan looks for a sidecar as the read does: one spelled in another letter case (as some apps write it) is news
+/// too. (On a volume that ignores case the first name already finds it; a case-sensitive one is where this can fail.)
+#[test]
+fn a_sidecar_spelled_in_another_letter_case_is_a_metadata_update() {
+    let dir = Scratch::new("other-case");
+    let mut s = library(&dir);
+    std::fs::write(dir.path("trip/A.xmp"), sidecar(4)).unwrap();
+    let v = scan(&mut s, &dir.path("trip"));
+    assert_eq!(paths(&v, "metadata"), [dir.path("trip/a.png")], "{v}");
+}
+
 #[test]
 fn an_old_sidecar_or_one_that_agrees_is_no_update() {
     let dir = Scratch::new("meta-old");
@@ -1806,4 +1817,17 @@ fn a_read_committed_between_commands_does_not_swallow_the_next_commands_sidecar_
     s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
     let after = std::fs::read_to_string(&sidecar).unwrap();
     assert!(after.contains("<xmp:Rating>4</xmp:Rating>"), "the edit made after the read is in the sidecar:\n{after}");
+}
+
+/// A sidecar cut off in the middle (still being written, or left so) is not applied as far as it goes.
+#[test]
+fn a_sidecar_cut_off_in_the_middle_is_not_read_by_synchronize() {
+    let dir = Scratch::new("cut-off");
+    let mut s = library(&dir);
+    let whole = sidecar(5);
+    let cut = whole.split("</rdf:RDF>").next().unwrap();
+    std::fs::write(dir.0.join("trip/a.xmp"), cut).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "readMetadata": true})).unwrap();
+    assert_eq!(s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().rating, 0, "nothing was read from it: {r}");
+    assert!(r.to_string().contains("cut off"), "and it is said why: {r}");
 }

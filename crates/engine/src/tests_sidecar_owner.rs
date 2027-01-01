@@ -163,3 +163,236 @@ fn delete_from_disk_leaves_the_sidecar_of_a_file_spelled_otherwise() {
     assert_eq!(folders.sidecars_of(&dir.join("IMG_1.JPG")), vec![dir.join("IMG_1.JPG.xmp")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const NAMINGS: [crate::sidecar::SidecarNaming; 2] = [crate::sidecar::SidecarNaming::Stem, crate::sidecar::SidecarNaming::Full];
+
+/// A folder with a raw the library is not given, the JPEG beside it and the raw's `IMG_1.xmp`.
+fn pair_folder(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(tag);
+    let jpg = dir.join("IMG_1.JPG");
+    std::fs::write(dir.join("IMG_1.CR3"), b"never imported").unwrap();
+    write_jpeg(&jpg);
+    std::fs::write(dir.join("IMG_1.xmp"), xmp(2)).unwrap();
+    (dir, jpg)
+}
+
+/// A raw the library never took in still owns the pair's `IMG_1.xmp`, as rename and Delete from Disk have it: the JPEG
+/// imported alone neither reads it nor writes into it, under either naming and whichever thread writes.
+#[test]
+fn a_jpeg_imported_without_its_raw_leaves_the_raws_sidecar_alone() {
+    for naming in NAMINGS {
+        for background in [false, true] {
+            let (dir, jpg) = pair_folder(&format!("lone-jpeg-{naming:?}-{background}"));
+            let mut s = Session::new().with_fs();
+            s.xmp.naming = naming;
+            s.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap();
+            assert_eq!(rating_of(&s, "IMG_1.JPG"), 0, "{naming:?}: the raw's rating is not taken");
+            s.xmp.auto_write = true;
+            s.set_background_sidecar_writes(background);
+            s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+            s.flush_sidecar_writes();
+            assert_eq!(std::fs::read_to_string(dir.join("IMG_1.xmp")).unwrap(), xmp(2), "{naming:?} {background}");
+            let own = std::fs::read_to_string(dir.join("IMG_1.JPG.xmp")).unwrap();
+            assert!(own.contains("<xmp:Rating>4</xmp:Rating>"), "{naming:?} {background}: {own}");
+            s.xmp.auto_write = false;
+            s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+            s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+            s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+            s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+            assert_eq!(rating_of(&s, "IMG_1.JPG"), 1, "{naming:?} {background}: it reads its own");
+            assert_eq!(std::fs::read_to_string(dir.join("IMG_1.xmp")).unwrap(), xmp(2), "{naming:?} {background}: saved");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A photo never in step with a sidecar: the first automatic write looks at its own, not at the raw's (which would read
+/// as a conflict).
+#[test]
+fn a_first_automatic_write_looks_past_the_raws_sidecar() {
+    for background in [false, true] {
+        let (dir, jpg) = pair_folder(&format!("lone-first-{background}"));
+        let mut s = Session::new().with_fs();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: jpg.to_string_lossy().into_owned() }, "IMG_1.JPG", "JPEG", 40, 24, "");
+        p.kind = MediaKind::Image;
+        // (read: an unread original gets no automatic write)
+        p.content_hash = Some("read".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.selection = crate::Selection::single(PhotoId(1));
+        s.xmp.auto_write = true;
+        s.set_background_sidecar_writes(background);
+        s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+        s.flush_sidecar_writes();
+        assert_eq!(std::fs::read_to_string(dir.join("IMG_1.xmp")).unwrap(), xmp(2), "{background}");
+        let own = std::fs::read_to_string(dir.join("IMG_1.JPG.xmp"))
+            .unwrap_or_else(|e| panic!("{background}: {e}: {:?} {:?}", names(&dir), s.catalog.photo(PhotoId(1))));
+        assert!(own.contains("<xmp:Rating>4</xmp:Rating>"), "{background}: {own}");
+        assert!(!s.catalog.photo(PhotoId(1)).unwrap().xmp.is_some_and(|x| x.disagrees), "{background}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A raw copied in beside a JPEG that had `IMG_1.xmp` to itself takes it: the JPEG shows its file as changed, and its
+/// next write goes to `IMG_1.JPG.xmp`.
+#[test]
+fn a_raw_arriving_beside_a_jpeg_takes_the_stem_sidecar() {
+    let dir = temp_dir("raw-arrives");
+    let jpg = dir.join("IMG_1.JPG");
+    write_jpeg(&jpg);
+    std::fs::write(dir.join("IMG_1.xmp"), xmp(2)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap();
+    assert_eq!(rating_of(&s, "IMG_1.JPG"), 2, "alone, it owns the stem sidecar");
+    let id = s.catalog.photos().next().unwrap().id;
+    std::fs::write(dir.join("IMG_1.CR3"), b"copied in later").unwrap();
+    crate::sidecar_owner::forget_listings();
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::ChangedOnDisk);
+    s.xmp.auto_write = true;
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("IMG_1.xmp")).unwrap(), xmp(2));
+    assert!(std::fs::read_to_string(dir.join("IMG_1.JPG.xmp")).unwrap().contains("<xmp:Rating>4</xmp:Rating>"));
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Renaming the JPEG does not take a copy of the raw's `IMG_1.xmp` to its new name, where it would be its own.
+#[test]
+fn renaming_a_jpeg_beside_a_raw_leaves_the_raws_sidecar() {
+    for naming in NAMINGS {
+        let (dir, jpg) = pair_folder(&format!("lone-rename-{naming:?}"));
+        let mut s = Session::new().with_fs();
+        s.xmp.naming = naming;
+        s.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap();
+        s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+        s.execute("photo.rename", &json!({"template": "Trip"})).unwrap();
+        let after = names(&dir);
+        assert_eq!(after, ["IMG_1.CR3", "IMG_1.xmp", "Trip.JPG", "Trip.JPG.xmp"], "{naming:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("IMG_1.xmp")).unwrap(), xmp(2), "{naming:?}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An old `<file>.xmp` that becomes the JPEG's sidecar when a raw arrives is not read over the library unasked; one
+/// saved since, or within the same second, is.
+#[test]
+fn an_old_sidecar_that_takes_the_stem_ones_place_is_not_read_automatically() {
+    for (offset, read) in [(-3600_i64, false), (-1, false), (0, true), (3600, true)] {
+        let dir = temp_dir(&format!("leftover{offset}"));
+        let jpg = dir.join("IMG_1.JPG");
+        write_jpeg(&jpg);
+        std::fs::write(dir.join("IMG_1.xmp"), xmp(2)).unwrap();
+        let own = dir.join("IMG_1.JPG.xmp");
+        // (a size of its own, so a sidecar of the same second still shows as changed)
+        std::fs::write(&own, format!("{}\n", xmp(5))).unwrap();
+        let second = std::time::Duration::from_secs(1_700_000_000);
+        let set = |p: &Path, offset: i64| {
+            let time = std::time::UNIX_EPOCH + second + std::time::Duration::from_secs((3600 + offset) as u64);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(time).unwrap();
+        };
+        set(&dir.join("IMG_1.xmp"), 0);
+        set(&own, offset);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        assert_eq!(rating_of(&s, "IMG_1.JPG"), 2);
+        std::fs::write(dir.join("IMG_1.CR3"), b"copied in later").unwrap();
+        crate::sidecar_owner::forget_listings();
+        s.execute("photo.autoReadMetadata", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(rating_of(&s, "IMG_1.JPG"), if read { 5 } else { 2 }, "{offset}");
+        // one held back is marked for the person to settle, as Synchronize says it is
+        assert_eq!(s.xmp_status(id) == lcc_catalog::XmpStatus::Conflict, !read, "{offset}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// On a case-sensitive volume, the JPEG's own sidecar spelled in another case is found past the raw's stem one.
+#[test]
+fn a_jpegs_own_sidecar_in_another_case_is_found_past_the_raws() {
+    crate::tests_xmp::skip_on_case_insensitive_volume!();
+    let (dir, jpg) = pair_folder("lone-case");
+    std::fs::rename(dir.join("IMG_1.xmp"), dir.join("img_1.xmp")).unwrap();
+    std::fs::write(dir.join("img_1.jpg.xmp"), xmp(3)).unwrap();
+    let found = crate::sidecar::find_sidecar(&jpg.to_string_lossy(), crate::sidecar::SidecarNaming::Stem);
+    assert_eq!(found, Some(dir.join("img_1.jpg.xmp")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Renaming a raw and its JPEG together, in either order, sends the raw's `IMG_1.xmp` with the raw, and undoing it
+/// puts every file back.
+#[test]
+fn a_batch_rename_keeps_the_stem_sidecar_with_the_raw() {
+    for (raw_to, jpg_to) in [("Trip-1.CR3", "Trip-2.JPG"), ("Trip.CR3", "Trip.JPG")] {
+        for raw_first in [true, false] {
+            let dir = temp_dir(&format!("batch-{raw_to}-{raw_first}"));
+            let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+            for (name, body) in [("IMG_1.CR3", "raw"), ("IMG_1.JPG", "jpg"), ("IMG_1.xmp", "raw's"), ("IMG_1.JPG.xmp", "jpg's")] {
+                std::fs::write(dir.join(name), body).unwrap();
+            }
+            let mut moves = vec![(at("IMG_1.CR3"), at(raw_to)), (at("IMG_1.JPG"), at(jpg_to))];
+            if !raw_first {
+                moves.reverse();
+            }
+            let what = format!("{raw_to} {jpg_to} raw first: {raw_first}");
+            crate::rename::move_all(&crate::rename::RealFs, &moves).unwrap();
+            let raw_xmp = Path::new(raw_to).with_extension("xmp").to_string_lossy().into_owned();
+            let mut want = vec![raw_to.to_string(), raw_xmp.clone(), jpg_to.to_string(), format!("{jpg_to}.xmp")];
+            want.sort();
+            let mut got = names(&dir);
+            got.sort();
+            assert_eq!(got, want, "{what}");
+            assert_eq!(std::fs::read_to_string(dir.join(&raw_xmp)).unwrap(), "raw's", "{what}");
+            assert_eq!(std::fs::read_to_string(dir.join(format!("{jpg_to}.xmp"))).unwrap(), "jpg's", "{what}");
+
+            let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
+            crate::rename::move_all(&crate::rename::RealFs, &back).unwrap();
+            let mut got = names(&dir);
+            got.sort();
+            assert_eq!(got, ["IMG_1.CR3", "IMG_1.JPG", "IMG_1.JPG.xmp", "IMG_1.xmp"], "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Without a raw beside it, or a raw itself (a DNG beside the file it was converted from), a file of a pair reads the
+/// stem sidecar as before under Stem naming, and not under Full naming when another file owns it.
+#[test]
+fn a_pair_without_a_raw_to_hold_it_off_reads_as_before() {
+    use crate::sidecar::{SidecarNaming, find_sidecar};
+    for (owner, other) in [("IMG_1.jpg", "IMG_1.png"), ("IMG_1.CR3", "IMG_1.dng")] {
+        let dir = temp_dir(&format!("noraw-{other}"));
+        for name in [owner, other, "IMG_1.xmp"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let path = dir.join(other).to_string_lossy().into_owned();
+        assert_eq!(find_sidecar(&path, SidecarNaming::Stem), Some(dir.join("IMG_1.xmp")), "{other}");
+        assert_eq!(find_sidecar(&path, SidecarNaming::Full), None, "{other}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A lone sidecar of another name put in place with an older date, no raw beside it, is read as any change is.
+#[test]
+fn a_lone_older_sidecar_is_still_read_automatically() {
+    let dir = temp_dir("lone-older");
+    let jpg = dir.join("IMG_1.JPG");
+    write_jpeg(&jpg);
+    let stem = dir.join("IMG_1.xmp");
+    std::fs::write(&stem, xmp(2)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let own = dir.join("IMG_1.JPG.xmp");
+    std::fs::write(&own, format!("{}\n", xmp(5))).unwrap();
+    let time = std::fs::metadata(&stem).unwrap().modified().unwrap() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&own).unwrap().set_modified(time).unwrap();
+    std::fs::remove_file(&stem).unwrap();
+    s.execute("photo.autoReadMetadata", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(rating_of(&s, "IMG_1.JPG"), 5);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

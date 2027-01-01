@@ -197,16 +197,26 @@ fn refusal_text(p: &Plausibility) -> String {
     )
 }
 
-/// Measure the raw at `path` (the photo's `file_name` and `captured` go into the map's source) as a vignetting reference.
-/// A raw that clearly isn't a flat-field reference is refused ([`MeasureError::Implausible`]) before a map is made.
-pub fn measure(path: &str, file_name: &str, captured: Option<String>) -> std::result::Result<Measured, MeasureError> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+/// A reference raw, decoded: what [`measure`] and the command line's `vignetting-calibration` start from, so both
+/// read a file alike.
+pub struct Reference {
+    pub raw: lcc_raw::RawImage,
+    /// The file's metadata, with the decoder's for whatever it lacks.
+    pub meta: lcc_meta::Metadata,
+    pub normalized: lcc_raw::Normalized,
+    /// Where the active area sits on the full sensor, when the file says.
+    pub window: Option<lcc_raw::SensorWindow>,
+    pub sha1: String,
+}
+
+/// Decode a reference raw's bytes.
+pub fn decode_reference(bytes: &[u8]) -> std::result::Result<Reference, String> {
     let mut sha = lcc_hash::Sha1::new();
-    sha.update(&bytes);
+    sha.update(bytes);
     let sha1 = sha.finish().to_hex();
-    let raw = lcc_raw::decode(&bytes).map_err(|e| e.to_string())?;
+    let raw = lcc_raw::decode(bytes).map_err(|e| e.to_string())?;
     let meta = {
-        let mut m = lcc_meta::extract(&bytes);
+        let mut m = lcc_meta::extract(bytes);
         let r = &raw.metadata;
         m.make = m.make.or_else(|| r.make.clone());
         m.model = m.model.or_else(|| r.model.clone());
@@ -217,14 +227,30 @@ pub fn measure(path: &str, file_name: &str, captured: Option<String>) -> std::re
         m.f_number = m.f_number.or(r.f_number);
         m
     };
-    let n = raw.normalized().map_err(|e| e.to_string())?;
-    // a landscape, a portrait, a sky with a bird: refused before a map is made of it
-    let plausibility = vp::check(&n).ok_or("the raw has no image to measure")?;
+    let normalized = raw.normalized().map_err(|e| e.to_string())?;
+    let window = lcc_raw::sensor_window(bytes, [normalized.width, normalized.height]);
+    Ok(Reference { raw, meta, normalized, window, sha1 })
+}
+
+/// Whether decoded samples look like a flat field. A landscape, a portrait, a sky with a bird is refused
+/// ([`MeasureError::Implausible`]) before a map is made of it; a [`Verdict::Borderline`] one is the caller's to
+/// keep only when told to.
+pub fn flat_field_check(n: &lcc_raw::Normalized) -> std::result::Result<Plausibility, MeasureError> {
+    let plausibility = vp::check(n).ok_or("the raw has no image to measure")?;
     if plausibility.verdict == Verdict::Fail {
         return Err(MeasureError::Implausible(Box::new(plausibility)));
     }
-    let window = lcc_raw::sensor_window(&bytes, [n.width, n.height]);
+    Ok(plausibility)
+}
+
+/// Measure the raw at `path` (the photo's `file_name` and `captured` go into the map's source) as a vignetting reference.
+/// A raw that clearly isn't a flat-field reference is refused ([`flat_field_check`]) before a map is made.
+pub fn measure(path: &str, file_name: &str, captured: Option<String>) -> std::result::Result<Measured, MeasureError> {
+    let bytes = crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))?;
+    let Reference { raw, meta, normalized: n, window, sha1 } = decode_reference(&bytes)?;
     drop(bytes);
+    drop(raw);
+    let plausibility = flat_field_check(&n)?;
     let source = lcc_raw::vignetting_calibration::VignettingCalibrationSource::from_metadata(&meta, Some(sha1.clone()));
     let opts = lcc_raw::vignetting_calibration::VignettingCalibrationOptions::default();
     let mut exposure = exposure_of(&n, opts.clip);

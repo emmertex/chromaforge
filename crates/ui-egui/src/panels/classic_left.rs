@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Rect, pos2, vec2};
 use lcc_catalog::AlbumId;
 use lcc_engine::LibrarySource;
@@ -66,7 +67,7 @@ pub(crate) fn library_bar(app: &LccApp) -> Bar {
     LIBRARY_BAR
 }
 /// Develop's bar: Copy… / Paste.
-pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
+pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", lcc_brand::msgid("Copy…"), "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
 
 /// Lightroom Classic's bar under the left column: two buttons sharing its width.
 fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, buttons: Bar) {
@@ -149,7 +150,7 @@ fn tray_gap(ui: &mut egui::Ui) {
 
 /// The column's panels under the pinned Navigator, in their scroll area.
 fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total: usize, picks: usize, deleted: usize) {
-    egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport_following(ui, |ui, viewport| {
         super::drag_auto_scroll(app, ui);
         // rows are as wide as the widest one needs (last frame), at least the panel
         // (the new look keeps everything inside the margins: long names are cut instead)
@@ -163,7 +164,6 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
         });
         columns(app, ui, viewport, side, total, picks, deleted);
         ui.data_mut(|d| d.remove::<String>(egui::Id::new(super::SCROLL_TO_ROW)));
-        crate::widgets::follow_focus(ui);
         let next = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-content-width-next"))).unwrap_or(0.0);
         if (next - super::content_width(ui.ctx())).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(egui::Id::new("left-content-width"), next));
@@ -301,7 +301,7 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
     for (id, icon, label, count, s) in [
         ("all", Icon::Photos, "All Photographs", Some(total), LibrarySource::All),
         ("quickCollection", Icon::Album, "Quick Collection", Some(quick), LibrarySource::QuickCollection),
-        ("previousImport", Icon::Clock, "Previous Import", None, LibrarySource::PreviousImport),
+        ("previousImport", Icon::Clock, lcc_brand::msgid("Previous Import"), None, LibrarySource::PreviousImport),
         ("recentlyAdded", Icon::Clock, "Recently Added", None, LibrarySource::RecentlyAdded),
         ("picks", Icon::FlagPick, "Picks", Some(picks), LibrarySource::Picks),
         ("memories", Icon::Clock, "On This Day", None, LibrarySource::Memories),

@@ -323,7 +323,7 @@ pub struct MergeOutput {
     /// Statistics for the caller (exposures, alignment, projection, …).
     pub info: Value,
     /// The layered PSD/PSB when [`MergeFinish::layers`] asked for one (full-size runs only).
-    pub layers: Option<Vec<u8>>,
+    pub(crate) layers: Option<crate::cmd::edit_in::LayeredDocument>,
 }
 
 pub type ProgressFn<'a> = dyn Fn(f32, &str) -> bool + Sync + 'a;
@@ -1295,7 +1295,7 @@ impl Session {
         let mut dimensions = MergeDimensions::default();
         let read: ByteReader = match &self.media.file_bytes {
             Some(r) => r.clone(),
-            None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
+            None => Arc::new(|path: &str| crate::bounded_read::read_media(path).map_err(|e| format!("{path}: {e}"))),
         };
         let mut seen = std::collections::HashSet::new();
         for id in ids.iter().filter(|id| seen.insert(**id)) {
@@ -1509,11 +1509,10 @@ impl Session {
         let header = match &self.media.file_bytes {
             Some(read) => read(path).map_err(unreadable).map(|bytes| read_header(&bytes)),
             None => (|| -> std::io::Result<_> {
-                let mut file = std::fs::File::open(path)?;
-                let len = file.metadata()?.len();
+                let (mut file, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links)?;
                 let mut prefix = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(HEADER_PREFIX_BYTES)];
                 file.read_exact(&mut prefix)?;
-                Ok(read_header_with(&prefix, len, || std::fs::read(path)))
+                Ok(read_header_with(&prefix, len, || crate::bounded_read::read_media(path).map_err(std::io::Error::from)))
             })()
             .map_err(|e| unreadable(e.to_string())),
         }?;
@@ -1604,7 +1603,7 @@ impl Session {
             }
         };
         let layered = match (&out.layers, &job.finish.layers) {
-            (Some(bytes), Some(lo)) => Some(self.add_merge_layers(first, bytes, lo.format.extension())?),
+            (Some(doc), Some(_)) => Some(self.add_merge_layers(first, &doc.bytes, doc.extension)?),
             _ => None,
         };
         let mut under: Vec<PhotoId> = Vec::new();
@@ -1678,7 +1677,7 @@ impl Session {
         // a repeated identical merge gives the verified result it already made (no new file, edits kept)
         info["reused"] = json!(reused);
         if let Some((lid, lpath)) = layered {
-            info["layers"] = json!({"id": lid.0, "path": lpath, "bytes": out.layers.as_ref().map(Vec::len)});
+            info["layers"] = json!({"id": lid.0, "path": lpath, "bytes": out.layers.as_ref().map(|d| d.bytes.len())});
         }
         Ok(info)
     }
@@ -1709,7 +1708,7 @@ impl Session {
             .collect();
         let live = |path: &str| match &self.media.file_bytes {
             Some(read) => read(path).ok(),
-            None => std::fs::read(path).ok(),
+            None => crate::bounded_read::read_media(path).ok(),
         };
         if let Some((id, path, _)) =
             candidates.iter().find(|(_, path, deleted)| !*deleted && live(path).is_some_and(|b| lcc_preview::hash_bytes(&b).to_string() == hash))

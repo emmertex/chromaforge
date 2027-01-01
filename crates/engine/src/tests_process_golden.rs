@@ -9,8 +9,8 @@
 //! joint colour NR changes that came with staging (FIXREV-D50 / D52 / D55 in `nrc_joint`).
 //!
 //! The hashes are per platform (`tests/data/process-golden/<os>-<arch>.json`: the maths libraries round the last
-//! bit differently), so a platform without a file skips. The corpus part runs when the corpus is there
-//! (`<PREFIX>_CORPUS`, default `corpus/` at the workspace root); the scenes always run where there are hashes.
+//! bit differently), so a platform without a file skips. The corpus part runs on the raws with
+//! recorded hashes that are there ([`lcc_testkit::corpus`]); the scenes always run where there are hashes.
 //! Record (only on the commit the set is frozen at): `<PREFIX>_PROCESS_GOLDEN_WRITE=1 cargo test -p lcc-engine
 //! --lib process_golden -- --ignored --nocapture`, with the corpus present.
 
@@ -18,7 +18,7 @@ use crate::media::LoadOptions;
 use lcc_develop::{DevelopSettings, Hdr, Process};
 use lcc_pipeline::{OutputDepth, OutputSpace, RenderRequest, SourceInfo};
 use lcc_raster::Rgb32f;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Long edge of every render (and of the raw decodes, which bin to it).
@@ -40,10 +40,6 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 
 fn golden_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/process-golden").join(format!("{}-{}.json", std::env::consts::OS, std::env::consts::ARCH))
-}
-
-fn corpus_dir() -> PathBuf {
-    lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")).join("raw")
 }
 
 /// The edits every picture is rendered with, as (name, settings, request).
@@ -82,8 +78,8 @@ fn render_hash(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     format!("{h:016x}")
 }
 
-/// Every render of the golden set this machine can make: key → hash ("error: …" for a raw that doesn't decode).
-fn render_set(with_corpus: bool) -> BTreeMap<String, String> {
+/// The renders of the procedural scenes: key → hash.
+fn render_scenes() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (i, scene) in lcc_scenes::demo_library().iter().take(4).enumerate() {
         let src = scene.render_fit_serial(EDGE);
@@ -94,60 +90,67 @@ fn render_set(with_corpus: bool) -> BTreeMap<String, String> {
             }
         }
     }
-    if !with_corpus {
-        return out;
-    }
-    crate::camera_profiles::install_dcps();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(corpus_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    files.sort();
-    for path in files {
-        let Some(file) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let mut decoded: Vec<(LoadOptions, Result<(Rgb32f, SourceInfo), String>)> = Vec::new();
-        let mut full: Vec<(LoadOptions, Result<(Rgb32f, SourceInfo), String>)> = Vec::new();
-        for p in frozen() {
-            // the import defaults of a raw, then this process; the decode follows the settings as a photo's does
-            let probe = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
-            let options = LoadOptions::of(&probe);
-            if !decoded.iter().any(|(o, _)| *o == options) {
-                let d = crate::files::load_bytes_with(&bytes, EDGE, options.clone());
-                decoded.push((options.clone(), d));
-            }
-            let Some((_, d)) = decoded.iter().find(|(o, _)| *o == options) else { continue };
-            let (src, info) = match d {
-                Ok(d) => d,
-                Err(e) => {
-                    out.insert(format!("{file}|V{}|decode", p.version().0), format!("error: {e}"));
-                    continue;
-                }
-            };
-            let mut base = DevelopSettings::for_raw(info.as_shot_temp, info.as_shot_tint);
-            base.process = p.version();
-            for (name, s, req) in variants(&base) {
-                out.insert(format!("{file}|V{}|{name}", p.version().0), render_hash(src, info, &s, &req));
-            }
-            // the full-size decode an export or a 1:1 preview makes (demosaiced, not binned), rendered at EDGE
-            if !full.iter().any(|(o, _)| *o == options) {
-                full.push((options.clone(), crate::files::load_bytes_with(&bytes, FULL, options.clone())));
-            }
-            let Some((_, Ok((src, info)))) = full.iter().find(|(o, _)| *o == options) else { continue };
-            out.insert(format!("{file}|V{}|full", p.version().0), render_hash(src, info, &base, &RenderRequest::fit(EDGE, EDGE)));
+    out
+}
+
+/// The renders of one raw: key → hash ("error: …" when it doesn't decode).
+fn render_raw(file: &str, bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut decoded: Vec<(LoadOptions, Result<(Rgb32f, SourceInfo), String>)> = Vec::new();
+    let mut full: Vec<(LoadOptions, Result<(Rgb32f, SourceInfo), String>)> = Vec::new();
+    for p in frozen() {
+        // the import defaults of a raw, then this process; the decode follows the settings as a photo's does
+        let probe = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        let options = LoadOptions::of(&probe);
+        if !decoded.iter().any(|(o, _)| *o == options) {
+            let d = crate::files::load_bytes_with(bytes, EDGE, options.clone());
+            decoded.push((options.clone(), d));
         }
+        let Some((_, d)) = decoded.iter().find(|(o, _)| *o == options) else { continue };
+        let (src, info) = match d {
+            Ok(d) => d,
+            Err(e) => {
+                out.insert(format!("{file}|V{}|decode", p.version().0), format!("error: {e}"));
+                continue;
+            }
+        };
+        let mut base = DevelopSettings::for_raw(info.as_shot_temp, info.as_shot_tint);
+        base.process = p.version();
+        for (name, s, req) in variants(&base) {
+            out.insert(format!("{file}|V{}|{name}", p.version().0), render_hash(src, info, &s, &req));
+        }
+        // the full-size decode an export or a 1:1 preview makes (demosaiced, not binned), rendered at EDGE
+        if !full.iter().any(|(o, _)| *o == options) {
+            full.push((options.clone(), crate::files::load_bytes_with(bytes, FULL, options.clone())));
+        }
+        let Some((_, Ok((src, info)))) = full.iter().find(|(o, _)| *o == options) else { continue };
+        out.insert(format!("{file}|V{}|full", p.version().0), render_hash(src, info, &base, &RenderRequest::fit(EDGE, EDGE)));
+    }
+    out
+}
+
+/// Every render of the golden set: the scenes and each raw of the corpus.
+fn render_set(raws: &[PathBuf]) -> BTreeMap<String, String> {
+    let mut out = render_scenes();
+    for path in raws {
+        let file = path.file_name().unwrap().to_string_lossy();
+        out.extend(render_raw(&file, &std::fs::read(path).unwrap()));
     }
     out
 }
 
 #[test]
 #[ignore = "records the golden set: run on the commit it is frozen at"]
-fn process_golden_record() {
+fn process_golden_record_with_the_corpus() {
     if lcc_brand::env_os("PROCESS_GOLDEN_WRITE").is_none() {
         return;
     }
-    let corpus = corpus_dir().is_dir();
-    assert!(corpus, "the corpus belongs in the golden set: {} absent", corpus_dir().display());
-    let first = render_set(true);
+    let raws = lcc_testkit::corpus::files("raw");
+    assert!(!raws.is_empty() && !lcc_testkit::corpus::scoped(), "the whole corpus belongs in the golden set");
+    crate::camera_profiles::install_dcps();
+    let first = render_set(&raws);
     // a render that isn't the same twice can't be frozen
-    let again = render_set(true);
+    let again = render_set(&raws);
     let unstable: Vec<&String> = first.keys().filter(|k| first.get(*k) != again.get(*k)).collect();
     assert!(unstable.is_empty(), "not deterministic: {unstable:?}");
     let path = golden_path();
@@ -156,31 +159,53 @@ fn process_golden_record() {
     eprintln!("wrote {} renders to {}", first.len(), path.display());
 }
 
-#[test]
-fn processes_v1_to_v8_render_the_golden_set_unchanged() {
+/// This platform's recorded hashes, or `None` with the skip recorded.
+#[track_caller]
+fn golden() -> Option<BTreeMap<String, String>> {
     let Ok(text) = std::fs::read_to_string(golden_path()) else {
         lcc_testkit::skip!(Input, "no golden hashes for this platform ({})", golden_path().display());
-        return;
+        return None;
     };
-    let golden: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
-    let corpus = corpus_dir().is_dir();
-    if !corpus {
-        lcc_testkit::skip!(Corpus, "{} absent: only the procedural scenes are checked", corpus_dir().display());
-    }
-    let now = render_set(corpus);
-    let mut changed = Vec::new();
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+/// The picture a golden key is a render of: a scene, or a raw's file name.
+fn picture(key: &str) -> &str {
+    key.split('|').next().unwrap_or(key)
+}
+
+/// Every recorded render of `name` is among `now`, with the same hash.
+fn assert_unchanged(golden: &BTreeMap<String, String>, name: &str, now: &BTreeMap<String, String>) {
     let mut checked = 0usize;
-    for (key, want) in &golden {
-        // a raw that didn't decode when the set was frozen may decode now (a reader fix is not a look change)
-        if want.starts_with("error:") || (!corpus && !key.starts_with("scene")) {
-            continue;
-        }
+    let mut changed = Vec::new();
+    // a raw that didn't decode when the set was frozen may decode now (a reader fix is not a look change)
+    for (key, want) in golden.iter().filter(|(k, want)| picture(k) == name && !want.starts_with("error:")) {
         checked += 1;
         match now.get(key) {
             Some(got) if got == want => {}
             got => changed.push(format!("{key}: {want} → {}", got.map_or("missing", |g| g.as_str()))),
         }
     }
-    eprintln!("golden set: {checked} renders checked, {} changed", changed.len());
     assert!(changed.is_empty(), "{} of {checked} frozen renders changed:\n{}", changed.len(), changed.join("\n"));
+}
+
+#[test]
+fn processes_v1_to_v8_render_the_golden_scenes_unchanged() {
+    let Some(golden) = golden() else { return };
+    let now = render_scenes();
+    let scenes: BTreeSet<&str> = golden.keys().map(|k| picture(k)).filter(|p| p.starts_with("scene")).collect();
+    assert!(!scenes.is_empty(), "the golden set has scenes");
+    for scene in scenes {
+        assert_unchanged(&golden, scene, &now);
+    }
+}
+
+#[test]
+fn processes_v1_to_v8_render_the_golden_corpus_raws_unchanged() {
+    let Some(golden) = golden() else { return };
+    // (installs the bundled calibrations, and no other test empties them meanwhile)
+    let _lock = crate::camera_profiles::test_library_lock();
+    let raws: BTreeSet<&str> = golden.keys().map(|k| picture(k)).filter(|p| !p.starts_with("scene")).collect();
+    let raws: Vec<&str> = raws.into_iter().collect();
+    lcc_testkit::corpus::each_case("raw", &raws, |name, bytes, _| assert_unchanged(&golden, name, &render_raw(name, &bytes)));
 }

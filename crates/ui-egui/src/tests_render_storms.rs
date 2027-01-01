@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use std::time::Duration;
 
 use serde_json::json;
@@ -61,7 +62,7 @@ fn an_edit_renders_only_the_profile_thumbnails_in_view() {
         let raw = HeadlessView::raw_input(egui::vec2(320.0, 700.0), 1.0, n as f64 / 60.0, vec![]);
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| crate::panels::profiles::show(app, ui, photo));
+                egui::ScrollArea::vertical().show_following(ui, |ui| crate::panels::profiles::show(app, ui, photo));
             });
         });
         out.textures_delta.clear();

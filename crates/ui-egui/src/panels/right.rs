@@ -1,5 +1,6 @@
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lcc_catalog::PhotoId;
 use serde_json::json;
@@ -25,7 +26,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let held = held_offset(ui.ctx());
         let Some(id) = app.session.active() else {
             if app.ui.right == RightPanel::Keywords {
-                egui::ScrollArea::vertical().id_salt("right-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("right-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if fold_header(app, ui, "keywording", "Keywords") {
                         padded(ui, |ui| {
@@ -33,7 +34,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         });
                     }
                     super::keyword_list::show(app, ui);
-                    crate::widgets::follow_focus(ui);
                 });
                 return;
             }
@@ -74,7 +74,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
                 None => d.remove::<f32>(egui::Id::new(OFFSET)),
             });
-            let scrolled = area.show(ui, |ui| {
+            let scrolled = area.show_following(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if crate::theme::compact(ui.ctx()) {
                     ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(12.0));
@@ -93,7 +93,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     RightPanel::Activity => activity(app, ui, id),
                     RightPanel::None => {}
                 }
-                crate::widgets::follow_focus(ui);
             });
             ui.data_mut(|d| d.insert_temp(egui::Id::new(AREA), scrolled.id));
         });
@@ -319,9 +318,6 @@ pub fn fold_title(app: &mut LccApp, ui: &egui::Ui, id: &str, r: Rect, resp: &egu
     if resp.hovered() {
         p.rect_filled(r, 0.0, t.chrome.gamma_multiply(1.06));
     }
-    if resp.has_focus() {
-        p.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-    }
     p.text(pos2(r.left() + 12.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
     let chevron = Rect::from_center_size(pos2(r.right() - 30.0, r.center().y + 2.0), vec2(14.0, 14.0));
     paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.icon);
@@ -491,7 +487,7 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.set_min_width(260.0);
     }
     let max = (ui.ctx().content_rect().bottom() - ui.max_rect().top() - 160.0).max(120.0);
-    egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show_following(ui, |ui| {
         for (label, key) in BUILTIN_ASPECTS {
             let hidden = app.session.crop_aspects.is_hidden(key);
             if editing {
@@ -550,7 +546,7 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         custom_aspect(app, ui);
         ui.separator();
     }
-    if text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing).clicked() {
+    if text_button(ui, "cropAspectEdit", if editing { "Done" } else { lcc_brand::msgid("Edit List") }, editing).clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, !editing));
     }
 }

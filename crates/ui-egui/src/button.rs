@@ -375,9 +375,6 @@ impl<'a> Button<'a> {
             p.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
         }
 
-        if resp.has_focus() {
-            p.rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
-        }
         let galley = self.galley(ui);
         let icon_s = self.size.icon();
 

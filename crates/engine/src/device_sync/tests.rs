@@ -969,6 +969,401 @@ fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
     assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
 }
 
+/// One whole exchange between two sessions over a connection, led by `a`, each session answering its own thread as
+/// `sync.tick` does. Returns what each side's status says of it.
+fn exchange(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer::Peer) -> (super::Link, super::Link) {
+    use super::wire::{answer, tests as wire};
+    let (ca, cb) = wire::channels();
+    let (ha, hb) = (std::sync::Arc::new(hub(None)), std::sync::Arc::new(hub(None)));
+    let (h, p) = (ha.clone(), bp.clone());
+    let leading = std::thread::spawn(move || wire::lead_over(&h, &p, ca));
+    let (h, p) = (hb.clone(), ap.clone());
+    let following = std::thread::spawn(move || answer(&h, p, cb));
+    let t = Instant::now();
+    loop {
+        // (looked at first: what a thread asked last is still answered)
+        let done = leading.is_finished() && following.is_finished();
+        for (s, h) in [(&mut *a, &ha), (&mut *b, &hb)] {
+            let jobs = std::mem::take(&mut *super::lock(&h.jobs));
+            for job in jobs {
+                super::answer_job(s, h, job);
+            }
+        }
+        if done {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "the exchange doesn't end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    leading.join().unwrap();
+    following.join().unwrap();
+    let link = |h: &super::Hub, peer: &lcc_peer::Peer| super::lock(&h.links).get(&peer.device_id).cloned().unwrap();
+    (link(&ha, bp), link(&hb, ap))
+}
+
+/// A rating written into a JPEG changes the file, not the photo: another device that lists it already takes the
+/// original as it is now, under the key it always had, and knows it for what it is; the photo after it comes too, and
+/// the next exchange has nothing to fetch.
+#[test]
+fn a_jpeg_with_metadata_written_into_it_still_reaches_another_device() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-written-jpeg");
+    let (jpg, png) = (dir.join("a.jpg"), dir.join("b.png"));
+    let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &Default::default()).unwrap();
+    std::fs::write(&jpg, &bytes).unwrap();
+    write_png(&png, 2);
+    let (mut a, ap) = offline(&dir, "a");
+    let (mut b, bp) = offline(&dir, "b");
+    let ids: Vec<u64> = a.execute("library.import", &json!({"paths": [jpg.to_string_lossy(), png.to_string_lossy()]})).unwrap()["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    let ia = a.catalog.photos().find(|p| p.file_name == "a.jpg").unwrap().id;
+    let trip = a.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    a.selection = crate::Selection::single(ia);
+    a.execute("album.addPhotos", &json!({"id": trip, "ids": ids})).unwrap();
+    offline_group(&mut a, &ap, &mut b, &bp);
+    a.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    let cid = a.device_sync.lib.as_ref().unwrap().replica.collection_of_album(trip).unwrap().to_string();
+    swap(&mut a, &ap, &mut b, &bp);
+    b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let key = key_of(&a, ia.0).unwrap();
+    let ib = *b.device_sync.lib.as_ref().unwrap().keys.get(&key).expect("b lists the photo");
+    assert_eq!(b.catalog.photo(ib).unwrap().content_hash, a.catalog.photo(ia).unwrap().content_hash);
+
+    // the file changes, the photo's key doesn't
+    a.execute("photo.rate", &json!({"ids": [ia.0], "rating": 4})).unwrap();
+    let r = a.execute("photo.writeMetadataToImageFiles", &json!({"ids": [ia.0], "confirm": true})).unwrap();
+    assert_eq!(r["written"], 1, "{r}");
+    let written = std::fs::read(&jpg).unwrap();
+    assert_ne!(written, bytes);
+    assert_eq!(key_of(&a, ia.0), Some(key.clone()));
+
+    b.execute("sync.take", &json!({"collection": cid, "take": "fullSync"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let (la, lb) = exchange(&mut a, &ap, &mut b, &bp);
+    assert_eq!((la.error, lb.error, lb.files), (None, None, 2));
+    assert!(b.device_sync.lib.as_ref().unwrap().wanting.is_empty(), "nothing is left to ask for");
+    let pb = b.catalog.photo(ib).unwrap().clone();
+    let file = |p: &lcc_catalog::Photo| match &p.source {
+        lcc_catalog::Source::File { path } => std::fs::read(path).unwrap(),
+        lcc_catalog::Source::Demo { .. } => panic!("a file"),
+    };
+    assert_eq!(file(&pb), written);
+    assert_eq!(file(b.catalog.photos().find(|p| p.file_name == "b.png").unwrap()), std::fs::read(&png).unwrap());
+    // one photo on both, described as the file is that each of them has
+    assert_eq!((key_of(&b, ib.0), b.catalog.photos().count()), (Some(key), 2));
+    let hash = lcc_preview::hash_bytes(&written).to_string();
+    assert_eq!((pb.content_hash.as_deref(), pb.file_size), (Some(hash.as_str()), written.len() as u64));
+    assert_eq!(a.catalog.photo(ia).unwrap().content_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!((pb.rating, &pb.embedded), (4, &None));
+    // (a device that lists the photo by the content hash it had is still understood, also after a restart)
+    let mut l = b.device_sync.lib.take().unwrap();
+    super::catalog::index(&b, &mut l);
+    assert_eq!(super::catalog::local_key(&l, &lcc_preview::hash_bytes(&bytes).to_string()), pb.sha1.as_ref().map(|h| format!("sha1:{h}")).unwrap());
+    b.device_sync.lib = Some(l);
+
+    let (la, lb) = exchange(&mut a, &ap, &mut b, &bp);
+    assert_eq!((la.error, la.files, lb.error, lb.files), (None, 0, None, 0), "nothing is fetched twice");
+    assert_eq!((a.catalog.photos().count(), b.catalog.photos().count()), (2, 2));
+}
+
+/// The original that came isn't the file the record told of: the photo and its virtual copy are described by the file
+/// that is here, a duplicate's mark is kept, the key stays, and it is no undo step. A photo whose original was never
+/// read is left to be read.
+#[test]
+fn an_original_with_other_bytes_is_described_as_it_is_and_keeps_its_key() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-other-bytes");
+    let src = dir.join("x.png");
+    write_png(&src, 3);
+    let (mut s, _) = offline(&dir, "a");
+    let id = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    s.selection = crate::Selection::single(lcc_catalog::PhotoId(id));
+    s.execute("photo.virtualCopy", &json!({})).unwrap();
+    assert_eq!(s.catalog.photos().count(), 2);
+    let (key, undo) = (key_of(&s, id), s.undo.len());
+    let id = lcc_catalog::PhotoId(id);
+    let sha1 = s.catalog.photo(id).unwrap().sha1.clone();
+    let (w, h) = s.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let file = super::Arrived { content: "00112233445566778899aabbccddeeff".into(), size: 5, pixels: Some((7, 5)) };
+    super::catalog::original_arrived(&mut s, id, &file);
+    for p in s.catalog.photos() {
+        assert_eq!((p.content_hash.as_ref(), p.file_size), (Some(&file.content), 5), "{}", p.id.0);
+        assert_eq!((p.width, p.height), (7, 5), "{}", p.id.0);
+    }
+    // a size that isn't known, or is only the recorded one turned, changes nothing
+    for (n, pixels) in [None, Some((h, w))].into_iter().enumerate() {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let op = lcc_catalog::Op::SetContent {
+            id,
+            width: w,
+            height: h,
+            file_size: 1,
+            content_hash: p.content_hash.clone(),
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        s.apply_system(op).unwrap();
+        let other = super::Arrived { content: format!("{n:032x}"), pixels, ..file.clone() };
+        super::catalog::original_arrived(&mut s, id, &other);
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.content_hash.as_ref(), p.width, p.height), (Some(&other.content), w, h), "{pixels:?}");
+    }
+    assert_eq!((key_of(&s, id.0), s.undo.len()), (key, undo));
+    assert_eq!(s.catalog.photo(id).unwrap().sha1, sha1);
+    for (was, is) in [(Some("aabb:dup7"), Some("00112233445566778899aabbccddeeff:dup7")), (None, None)] {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let op = lcc_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: 1,
+            content_hash: was.map(str::to_string),
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        s.apply_system(op).unwrap();
+        super::catalog::original_arrived(&mut s, id, &file);
+        assert_eq!(s.catalog.photo(id).unwrap().content_hash.as_deref(), is);
+    }
+}
+
+fn jpeg_of(w: usize, h: usize) -> Vec<u8> {
+    let img = lcc_raster::Rgba8::from_fn(w, h, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &Default::default()).unwrap()
+}
+
+/// Two devices that list the one JPEG `a.jpg` (of `bytes`), whose file is at the first: (its session and pairing, the
+/// other's, the photo's id at each, the shared collection). The first has hashed the original only if `hashed`.
+#[allow(clippy::type_complexity)]
+fn one_jpeg_on_two(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    hashed: bool,
+) -> (Session, lcc_peer::Peer, Session, lcc_peer::Peer, lcc_catalog::PhotoId, lcc_catalog::PhotoId, String) {
+    let jpg = dir.join("a.jpg");
+    std::fs::write(&jpg, bytes).unwrap();
+    let (mut a, ap) = offline(dir, "a");
+    let (mut b, bp) = offline(dir, "b");
+    let ia = a.execute("library.import", &json!({"paths": [jpg.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    let ia = lcc_catalog::PhotoId(ia);
+    if !hashed {
+        a.apply_system(lcc_catalog::Op::SetSha1 { id: ia, sha1: None }).unwrap();
+    }
+    let trip = a.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    a.selection = crate::Selection::single(ia);
+    a.execute("album.addPhotos", &json!({"id": trip, "ids": [ia.0]})).unwrap();
+    let mut l = a.device_sync.lib.take().unwrap();
+    super::catalog::index(&a, &mut l);
+    a.device_sync.lib = Some(l);
+    offline_group(&mut a, &ap, &mut b, &bp);
+    a.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    let cid = a.device_sync.lib.as_ref().unwrap().replica.collection_of_album(trip).unwrap().to_string();
+    swap(&mut a, &ap, &mut b, &bp);
+    b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let key = key_of(&a, ia.0).unwrap();
+    let ib = *b.device_sync.lib.as_ref().unwrap().keys.get(&key).expect("b lists the photo");
+    (a, ap, b, bp, ia, ib, cid)
+}
+
+/// A photo another device listed before its original was hashed is known there by its content hash, which changes when
+/// metadata is written into the file. It is told what the photo was called before, also when both apps were started
+/// again meanwhile, and takes the name that stays: one photo on both, and its original comes.
+#[test]
+fn a_photo_known_by_its_content_hash_stays_one_photo_when_its_original_is_rewritten() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-written-unhashed");
+    let bytes = jpeg_of(32, 24);
+    let (mut a, ap, mut b, bp, ia, ib, cid) = one_jpeg_on_two(&dir, &bytes, false);
+    let old = key_of(&b, ib.0).unwrap();
+    assert_eq!((old.clone(), key_of(&a, ia.0)), (lcc_preview::hash_bytes(&bytes).to_string(), Some(old.clone())));
+
+    // the first device hashes the original and writes into it before the other one hears of either
+    let sha1 = lcc_hash::sha1_bytes(&bytes).to_hex();
+    a.apply_system(lcc_catalog::Op::SetSha1 { id: ia, sha1: Some(sha1.clone()) }).unwrap();
+    a.execute("photo.rate", &json!({"ids": [ia.0], "rating": 4})).unwrap();
+    let r = a.execute("photo.writeMetadataToImageFiles", &json!({"ids": [ia.0], "confirm": true})).unwrap();
+    assert_eq!(r["written"], 1, "{r}");
+    let written = std::fs::read(dir.join("a.jpg")).unwrap();
+    let mut l = a.device_sync.lib.take().unwrap();
+    super::catalog::scan(&a, &mut l);
+    a.device_sync.lib = Some(l);
+    for s in [&mut a, &mut b] {
+        let mut l = s.device_sync.lib.take().unwrap();
+        super::catalog::index(s, &mut l);
+        s.device_sync.lib = Some(l);
+    }
+    let key = format!("sha1:{sha1}");
+    assert_eq!(super::catalog::local_key(a.device_sync.lib.as_ref().unwrap(), &old), key, "still known by the old name");
+    swap(&mut a, &ap, &mut b, &bp);
+    assert_eq!((key_of(&a, ia.0), key_of(&b, ib.0)), (Some(key.clone()), Some(key.clone())));
+    assert_eq!((a.catalog.photos().count(), b.catalog.photos().count()), (1, 1), "nobody lists it twice");
+    assert_eq!(b.catalog.photo(ib).unwrap().rating, 4);
+    assert!(!b.device_sync.lib.as_ref().unwrap().replica.photos.contains_key(&old), "nothing is left under the old name");
+
+    b.execute("sync.take", &json!({"collection": cid, "take": "fullSync"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    let (la, lb) = exchange(&mut a, &ap, &mut b, &bp);
+    assert_eq!((la.error, lb.error, lb.files), (None, None, 1));
+    let pb = b.catalog.photo(ib).unwrap().clone();
+    let lcc_catalog::Source::File { path } = &pb.source else { panic!("a file") };
+    assert_eq!(std::fs::read(path).unwrap(), written);
+    assert_eq!((pb.sha1.as_deref(), pb.content_hash.clone()), (Some(sha1.as_str()), Some(lcc_preview::hash_bytes(&written).to_string())));
+    swap(&mut a, &ap, &mut b, &bp);
+    assert_eq!((key_of(&b, ib.0), a.catalog.photos().count(), b.catalog.photos().count()), (Some(key), 1, 1));
+}
+
+/// Metadata is written into an original that was not hashed yet: the photo takes the SHA-1 the file had before, so it is
+/// one photo on the device that listed it by its content hash, and the back-fill gives it no other name.
+#[test]
+fn a_photo_written_before_it_was_hashed_keeps_the_name_of_its_original() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-written-first");
+    let bytes = jpeg_of(32, 24);
+    let (mut a, ap, mut b, bp, ia, ib, _) = one_jpeg_on_two(&dir, &bytes, false);
+    a.execute("photo.rate", &json!({"ids": [ia.0], "rating": 4})).unwrap();
+    let r = a.execute("photo.writeMetadataToImageFiles", &json!({"ids": [ia.0], "confirm": true})).unwrap();
+    assert_eq!(r["written"], 1, "{r}");
+    assert_ne!(std::fs::read(dir.join("a.jpg")).unwrap(), bytes);
+    let key = Some(format!("sha1:{}", lcc_hash::sha1_bytes(&bytes).to_hex()));
+    assert_eq!(key_of(&a, ia.0), key);
+    for _ in 0..2 {
+        swap(&mut a, &ap, &mut b, &bp);
+        assert_eq!((key_of(&a, ia.0), key_of(&b, ib.0)), (key.clone(), key.clone()));
+        assert_eq!((a.catalog.photos().count(), b.catalog.photos().count()), (1, 1));
+        hash_all(&mut a);
+    }
+}
+
+/// Three devices: one knows the photo by its content hash only, and hears of the hashed and rewritten original not from
+/// the device that has it but from one that got the photo from there. It is told the old name all the same.
+#[test]
+fn a_device_told_of_a_rewritten_original_passes_its_old_name_on() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-written-three");
+    let bytes = jpeg_of(32, 24);
+    let (mut a, ap, mut b, bp, ia, ib, cid) = one_jpeg_on_two(&dir, &bytes, false);
+    let old = key_of(&b, ib.0).unwrap();
+    // a third device joins, and the second one hears of it
+    let (mut c, cp) = offline(&dir, "c");
+    let la = a.device_sync.lib.as_mut().unwrap();
+    la.replica.invited.insert(cp.device_id.clone());
+    let group = la.replica.group.clone().unwrap();
+    let mut l = c.device_sync.lib.take().unwrap();
+    l.replica.join_group(&group, &cp.name, super::now_ms()).unwrap();
+    super::catalog::register_all(&c, &mut l);
+    c.device_sync.lib = Some(l);
+    swap(&mut a, &ap, &mut c, &cp);
+    swap(&mut a, &ap, &mut b, &bp);
+    assert!(b.device_sync.lib.as_ref().unwrap().replica.in_group_with(&cp.device_id));
+    assert_eq!(c.catalog.photos().count(), 0, "it takes nothing yet");
+
+    let sha1 = lcc_hash::sha1_bytes(&bytes).to_hex();
+    a.apply_system(lcc_catalog::Op::SetSha1 { id: ia, sha1: Some(sha1.clone()) }).unwrap();
+    a.execute("photo.rate", &json!({"ids": [ia.0], "rating": 4})).unwrap();
+    let r = a.execute("photo.writeMetadataToImageFiles", &json!({"ids": [ia.0], "confirm": true})).unwrap();
+    assert_eq!(r["written"], 1, "{r}");
+    c.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    swap(&mut a, &ap, &mut c, &cp);
+    let key = format!("sha1:{sha1}");
+    assert_eq!(c.catalog.photos().count(), 1);
+    assert_eq!(super::catalog::local_key(c.device_sync.lib.as_ref().unwrap(), &old), key, "the third device understands the old name");
+
+    swap(&mut c, &cp, &mut b, &bp);
+    assert_eq!((key_of(&b, ib.0), b.catalog.photos().count(), c.catalog.photos().count()), (Some(key.clone()), 1, 1));
+    assert_eq!(b.catalog.photo(ib).unwrap().rating, 4);
+    swap(&mut a, &ap, &mut b, &bp);
+    assert_eq!((key_of(&a, ia.0), a.catalog.photos().count(), b.catalog.photos().count()), (Some(key), 1, 1));
+}
+
+/// The old name another device tells of a photo that is known here already is kept once, and only if it can be one.
+#[test]
+fn an_old_name_told_later_is_kept() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-old-name");
+    let bytes = jpeg_of(32, 24);
+    let (_a, ap, mut b, _bp, _ia, ib, _cid) = one_jpeg_on_two(&dir, &bytes, true);
+    let key = key_of(&b, ib.0).unwrap();
+    let hash = lcc_preview::hash_bytes(&bytes).to_string();
+    let content = hash.as_str();
+    for (told, kept) in [
+        (json!(null), content),
+        (json!(5), content),
+        (json!(""), content),
+        (json!("k".repeat(200)), content),
+        (json!("sha1:a9993e364706816aba3e25717850c26c9cd0d89d"), content),
+        (json!("aa11"), "aa11"),
+        (json!("bb22"), "aa11"),
+    ] {
+        let info = json!({"was": told});
+        let batch = lcc_sync::proto::Batch {
+            items: vec![lcc_sync::replica::Item::Photo { key: key.clone(), info, fields: Default::default(), here: Default::default() }],
+            upto: 1,
+            more: false,
+            ..Default::default()
+        };
+        let mut l = b.device_sync.lib.take().unwrap();
+        super::catalog::apply(&mut b, &mut l, &ap, &batch).unwrap();
+        assert_eq!(l.replica.photos.get(&key).and_then(|e| e.was.as_deref()), Some(kept), "{told}");
+        assert_eq!(super::catalog::local_key(&l, kept), key, "{told}");
+        b.device_sync.lib = Some(l);
+    }
+    assert_eq!(b.catalog.photos().count(), 1);
+}
+
+/// A JPEG another program saved in another size, reloaded on the device that has it: one that listed it before gets the
+/// file and records the size it has now.
+#[test]
+fn an_original_of_another_size_is_recorded_with_its_size() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-cropped");
+    let (mut a, ap, mut b, bp, ia, ib, cid) = one_jpeg_on_two(&dir, &jpeg_of(32, 24), true);
+    let size = |s: &Session, id: lcc_catalog::PhotoId| s.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    assert_eq!(size(&b, ib), (32, 24));
+    let cropped = jpeg_of(20, 10);
+    std::fs::write(dir.join("a.jpg"), &cropped).unwrap();
+    a.execute("photo.reload", &json!({"ids": [ia.0]})).unwrap();
+    assert_eq!(size(&a, ia), (20, 10));
+    b.execute("sync.take", &json!({"collection": cid, "take": "fullSync"})).unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    assert_eq!(size(&b, ib), (32, 24), "the record does not travel again");
+    let (la, lb) = exchange(&mut a, &ap, &mut b, &bp);
+    assert_eq!((la.error, lb.error, lb.files), (None, None, 1));
+    let p = b.catalog.photo(ib).unwrap();
+    assert_eq!((size(&b, ib), p.file_size), ((20, 10), cropped.len() as u64));
+    assert_eq!(p.content_hash, a.catalog.photo(ia).unwrap().content_hash);
+}
+
+/// What a photo's file last said of its metadata is about the file on this device: it isn't sent with the photo, and
+/// isn't taken over from a device that sends it.
+#[test]
+fn the_embedded_metadata_baseline_stays_on_its_device() {
+    let source = lcc_catalog::Source::File { path: "/x/a.jpg".into() };
+    let mut p = lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), source, "a.jpg", "JPEG", 10, 10, "2026-12-30T00:00:00Z");
+    p.embedded = Some(lcc_catalog::EmbeddedStamp { catalog: vec![1; 10], file: vec![2; 10], ..Default::default() });
+    let info = super::record::info(&p);
+    assert!(info["file_name"] == "a.jpg" && info["embedded"].is_null(), "{info}");
+    let whole = serde_json::to_value(&p).unwrap();
+    assert!(whole["embedded"].is_object(), "{whole}");
+    let key = "sha1:a9993e364706816aba3e25717850c26c9cd0d89d";
+    let q = super::record::photo_from(&whole, key, lcc_catalog::PhotoId(2), "/y/a.jpg", "2026-12-30T00:00:00Z").unwrap();
+    assert_eq!((q.file_name.as_str(), q.embedded), ("a.jpg", None));
+}
+
+/// What an original was before metadata was written into it goes with the photo (its previews are named by it), unless
+/// what another device says of it is no content hash.
+#[test]
+fn what_an_original_was_before_a_write_is_told_to_other_devices() {
+    let source = lcc_catalog::Source::File { path: "/x/a.jpg".into() };
+    let mut p = lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), source, "a.jpg", "JPEG", 10, 10, "2026-12-30T00:00:00Z");
+    p.content_hash = Some("written".into());
+    let key = "sha1:a9993e364706816aba3e25717850c26c9cd0d89d";
+    for (from, named) in [("first".to_string(), "first"), ("x".repeat(500), "written"), ("fi\nrst".into(), "written")] {
+        p.rewritten = Some(Box::new(lcc_catalog::Rewritten { from, to: "written".into() }));
+        let q = super::record::photo_from(&super::record::info(&p), key, lcc_catalog::PhotoId(2), "/y/a.jpg", "2026-12-30T00:00:00Z").unwrap();
+        assert_eq!(q.first_content_hash().as_deref(), Some(named));
+    }
+}
+
 /// A photo from another device is named by its file name when free, else with part of its key: also when a photo
 /// adopted earlier in the same batch, or an existing file, took the name.
 #[test]
@@ -988,6 +1383,9 @@ fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_th
     std::fs::write(lib.dir.join("Synced").join("other"), b"x").unwrap();
     let third = super::catalog::synced_path(&s, lib, &mut listed, "other", "key1");
     assert_eq!(third, lib.dir.join("Synced").join("other-key1"));
+    // a name another system allows is no reason for the file never to come
+    let odd = super::catalog::synced_path(&s, lib, &mut listed, "what?.jpg", "key2");
+    assert_eq!(odd, lib.dir.join("Synced").join(if cfg!(windows) { "what-.jpg" } else { "what?.jpg" }));
 }
 
 fn hub(waker: Option<super::Waker>) -> super::Hub {
@@ -1052,6 +1450,11 @@ fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
     assert_eq!(woken.load(Ordering::SeqCst), 1, "a removed waker is not called");
 }
 
+/// A thumbnail or smart preview at `path`, as `catalog::locate` answers.
+fn proxy_at(path: &std::path::Path) -> super::Here {
+    super::Here { path: path.to_path_buf(), content: None }
+}
+
 /// `a` owns a collection holding one photo and allows previews; `b` takes it at `take`. Returns
 /// the photo's id at `a`, its key, and the photo's id at `b` once `b` lists it.
 fn shared_at(dir: &std::path::Path, take: &str) -> (Session, lcc_peer::Peer, Session, lcc_peer::Peer, u64, String, lcc_catalog::PhotoId) {
@@ -1089,14 +1492,14 @@ fn a_device_that_takes_thumbnails_asks_for_them_and_holds_them() {
         a.device_sync.lib = Some(l);
         f
     };
-    assert_eq!(found[0], Ok(thumb.clone()));
+    assert_eq!(found[0], Ok(proxy_at(&thumb)));
     // (a preview is for a photo the device opened: asked for, it is made now and sent; see the opening test)
     assert_eq!(found[1], Err(true), "a device that takes thumbnails may be sent a preview, not the original");
     // it arrives at B
     std::fs::create_dir_all(wants[0].dest.parent().unwrap()).unwrap();
     std::fs::copy(&thumb, &wants[0].dest).unwrap();
     let h = std::sync::Arc::new(hub(None));
-    super::answer_job(&mut b, &h, super::Job::Got { key: key.clone(), depth: lcc_sync::Depth::Thumb });
+    super::answer_job(&mut b, &h, super::Job::Got { key: key.clone(), depth: lcc_sync::Depth::Thumb, original: None });
     assert!(b.sync_thumbnail_only(ib));
     assert!(b.device_sync.lib.as_ref().unwrap().wanting.is_empty(), "a thumbnail is all it takes");
     assert_eq!(b.sync_pill(ib).map(|p| p.letters()), Some("RT".into()));
@@ -1127,7 +1530,7 @@ fn the_keeper_builds_what_other_devices_take_before_they_ask() {
     assert!(!smart.exists(), "no smart preview: nobody takes previews");
     assert_eq!(super::build::plan(&mut a, &mut l), (0, false), "built: planning again queues nothing");
     let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Thumb)]);
-    assert_eq!(found, vec![Ok(thumb.clone())]);
+    assert_eq!(found, vec![Ok(proxy_at(&thumb))]);
     // B moves up to previews: asked before the plan gets to it, it is built first
     l.replica.collections.values_mut().for_each(|e| {
         e.c.takes.insert(
@@ -1139,7 +1542,7 @@ fn the_keeper_builds_what_other_devices_take_before_they_ask() {
     assert_eq!(found, vec![Err(true)], "being made: ask again");
     assert!(b.wait_idle(Duration::from_secs(60)));
     let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview)]);
-    assert_eq!(found, vec![Ok(smart.clone())]);
+    assert_eq!(found, vec![Ok(proxy_at(&smart))]);
     assert!(crate::smart::is_current(&smart, false));
     a.device_sync.lib = Some(l);
 }
@@ -1205,7 +1608,7 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
         a.device_sync.lib = Some(l);
         f
     };
-    assert_eq!(found, vec![Ok(smart.clone()), Err(false)]);
+    assert_eq!(found, vec![Ok(proxy_at(&smart)), Err(false)]);
 
     // the open photo renders from its thumbnail (its decoded source is held), with an edit made on it
     let pb = b.catalog.photo(opened).unwrap().clone();

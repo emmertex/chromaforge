@@ -210,6 +210,25 @@ fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> st
     Ok(names)
 }
 
+/// The files and folders of the library in `dir` that a backup copies through a link to somewhere else. A restore moves
+/// nothing through a link, so it is refused until each is the real file or folder again: said when the backup is made,
+/// not only then.
+pub fn linked_into_backup(dir: &Path) -> Vec<String> {
+    let options = CatalogSettings::load(dir).backup_options();
+    // (a folder that can't be listed fails the backup itself, which says so)
+    let Ok(names) = backup_names(dir, &options) else { return Vec::new() };
+    crate::upgrade_backup::with_entry_and_settings(dir, &names)
+        .into_iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            // (a folder taken whole that is a link is not copied, and is named as left out)
+            !crate::library_files::entry_for(name).is_some_and(|f| f.tree)
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                && path.try_exists().unwrap_or(false)
+        })
+        .collect()
+}
+
 /// The bytes the files in the tree `folder` take, or `None` when there are too many to count at a glance (or it is
 /// not there): for showing what a backup would add.
 pub fn tree_bytes(folder: &Path) -> Option<u64> {
@@ -704,22 +723,67 @@ pub(crate) fn stamp(secs: i64) -> String {
     crate::dates::civil(secs).replace('T', " ").replace(':', "")
 }
 
-/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none). Only the header
-/// is wanted, and the catalog in the file is skipped, not built: the file is read as a stream, so a snapshot of gigabytes
-/// is never held in memory by this step (the upgrade then reads the library whole). A plain file, never a link: `open_regular`.
+/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none).
+#[cfg(test)]
 fn snapshot_version(snapshot: &Path) -> u32 {
+    snapshot_header(snapshot).and_then(std::result::Result::ok).unwrap_or(0)
+}
+
+/// The version in the header of the v3 JSON snapshot, or why the header doesn't parse; `None` when there is no file that
+/// could be read. Only the header is wanted, and the catalog in the file is skipped, not built: the file is read as a
+/// stream, so a snapshot of gigabytes is never held in memory by this step (the upgrade then reads the library whole). A
+/// plain file, never a link: `open_regular`.
+fn snapshot_header(snapshot: &Path) -> Option<std::result::Result<u32, serde_json::Error>> {
     #[derive(Deserialize)]
     struct Header {
         #[serde(default)]
         version: u32,
     }
-    match crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)) {
-        Ok(Some(file)) => {
-            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-            // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
-            Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)).ok().map_or(0, |h| h.version)
+    let file = crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)).ok().flatten()?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
+    match Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)) {
+        Ok(h) => Some(Ok(h.version)),
+        // (a read that failed says nothing about what the file holds: the open reports it)
+        Err(e) if e.is_io() => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Refuse a folder whose log starts past its first change and has no snapshot before it. A v3 log starts at 1 until its
+/// first snapshot is written, so this is the log of a library whose [`DB_FILE`] and [`SNAPSHOT`] are gone: replayed
+/// alone it would be migrated into a nearly empty library. The first record that reads says where the log starts: a
+/// line before it that is empty or damaged says nothing.
+pub(crate) fn refuse_log_without_its_start(dir: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+    if dir.join(SNAPSHOT).exists() {
+        return Ok(());
+    }
+    let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? else {
+        return Ok(());
+    };
+    let mut log = std::io::BufReader::new(log);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if log.by_ref().take(crate::journal::MAX_CHECKED_LINE as u64).read_until(b'\n', &mut line).map_err(ioe)? == 0 {
+            return Ok(());
         }
-        _ => 0,
+        // (a line longer than is checked says nothing here: the replay reads it)
+        if line.len() >= crate::journal::MAX_CHECKED_LINE && line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        // (a torn start of a failed append and its retry on one line read as the retry, as the replay reads them)
+        let Some((seq, _)) = crate::journal::decode_line_or_resync(line.strip_suffix(b"\n").unwrap_or(&line), 0) else {
+            continue;
+        };
+        if seq <= 1 {
+            return Ok(());
+        }
+        return Err(CatalogError::Corrupt(format!(
+            "{LOG} starts at change {seq}, but neither {DB_FILE} nor {SNAPSHOT} is here to hold the ones before it; \
+             put {DB_FILE} back, or restore the library from a backup"
+        )));
     }
 }
 
@@ -729,7 +793,15 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
         return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {f:?}")));
     }
     let _running = crate::progress::Running::start(MigrationKind::V3ToV4, dir.display().to_string());
-    let from = snapshot_version(&dir.join(SNAPSHOT));
+    // a snapshot whose header doesn't parse is refused here, as the open would refuse it (it may be a newer build's), so
+    // that an open that can't succeed copies nothing into the library
+    let from = match snapshot_header(&dir.join(SNAPSHOT)) {
+        Some(Ok(version)) => version,
+        Some(Err(e)) => {
+            return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")));
+        }
+        None => 0,
+    };
     // a library a newer build wrote is refused before anything is copied, as the open refuses it (journal.rs: "a newer
     // format is refused, untouched")
     if from > VERSION {
@@ -738,6 +810,7 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     if let Some(log) = crate::safe_file::open_regular(&dir.join(LOG), std::fs::OpenOptions::new().read(true)).map_err(ioe)? {
         crate::journal::refuse_newer_records_in(std::io::BufReader::new(log))?;
     }
+    refuse_log_without_its_start(dir)?;
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
     let v3_files = names_to_keep(dir).map_err(ioe)?;
@@ -995,7 +1068,7 @@ pub struct IntegrityReport {
     pub stored_photos: u64,
     pub photos: u64,
     pub dangling_refs: usize,
-    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
+    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews, import journal), as counted
     /// when the library opened. They are left out of what the library shows and kept as they are in the store.
     pub unreadable_records: usize,
 }
@@ -1860,6 +1933,24 @@ mod tests {
         std::fs::write(s.path().join("full").join("a"), b"").unwrap();
         assert!(has_content(&s.path().join("full")) && has_content(&s.path().join("full").join("a")));
         assert!(!has_content(&s.path().join("empty")) && !has_content(&s.path().join("missing")));
+    }
+
+    /// A library file that is a link is copied through it, and named, since a restore will not replace a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_file_that_is_a_link_is_named_at_backup_time() {
+        let (s, dir, _j, _c) = library("rsd-linked-file");
+        assert!(linked_into_backup(&dir).is_empty());
+        std::fs::write(s.path().join("shared-presets.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(s.path().join("shared-presets.json"), dir.join("presets.json")).unwrap();
+        // (one that leads nowhere is left out of the copy, and said to be by the backup itself)
+        std::os::unix::fs::symlink(s.path().join("nothing"), dir.join("people.json")).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json"]);
+        // the settings file is copied too, though it is not one of the listed library files
+        std::fs::write(s.path().join("shared-settings.json"), b"{}").unwrap();
+        let _ = std::fs::remove_file(dir.join(SETTINGS_FILE));
+        std::os::unix::fs::symlink(s.path().join("shared-settings.json"), dir.join(SETTINGS_FILE)).unwrap();
+        assert_eq!(linked_into_backup(&dir), ["presets.json", SETTINGS_FILE]);
     }
 
     /// A linked folder with nothing of the backup's behind it leaves nothing out.

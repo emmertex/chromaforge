@@ -35,6 +35,8 @@ const MAX_ENTRIES: u64 = 8192;
 
 /// The focus tags whose values [`crate::focus`] reads from a Sony maker note.
 const FOCUS_TAGS: [u16; 6] = [0x201b, 0x201c, 0x2021, 0x2027, 0x2037, 0x9402];
+/// The focus tags of a Canon maker note (`focus_canon`).
+const CANON_FOCUS_TAGS: [u16; 2] = [crate::focus_canon::AF_INFO2, crate::focus_canon::AF_INFO3];
 /// The focus tags of a Nikon maker note (`focus_nikon`).
 const NIKON_FOCUS_TAGS: [u16; 3] = [crate::focus_nikon::FOCUS_MODE, crate::focus_nikon::AF_INFO2, crate::focus_nikon_dslr::CROP_HI_SPEED];
 
@@ -432,7 +434,7 @@ fn plan(buf: &[u8], loaded: &Loaded) -> Step {
         }
         return w.step();
     }
-    // another maker's header: `focus::read` only decodes Sony, Nikon and header-less notes
+    // another maker's header: `focus::read` only decodes Sony, Nikon and header-less (Canon, Sony) notes
     let foreign: [&[u8]; 12] = [
         b"FUJIFILM",
         b"GENERALE",
@@ -465,7 +467,8 @@ fn plan(buf: &[u8], loaded: &Loaded) -> Step {
             None => return w.step(),
         },
     };
-    for e in entries.iter().filter(|e| FOCUS_TAGS.contains(&e.tag)) {
+    // a header-less note is Canon's or Sony's: their tags don't collide
+    for e in entries.iter().filter(|e| FOCUS_TAGS.contains(&e.tag) || CANON_FOCUS_TAGS.contains(&e.tag)) {
         w.want(e.start, e.end);
     }
     w.step()
@@ -499,6 +502,22 @@ mod tests {
         assert_eq!(l.0, vec![(10, 40)]);
         assert!(l.contains(12, 38) && !l.contains(5, 12));
         assert!(l.gaps(15, 35).is_empty());
+    }
+
+    /// A Canon AF record lies wherever the maker note points, not necessarily in the first block read.
+    #[test]
+    fn a_canon_af_record_past_the_first_block_is_asked_for() {
+        let mut f = crate::focus::synthetic_cr2(200_000);
+        let record = f[92..120].to_vec();
+        let at = f.windows(12).position(|w| w == [0x26, 0, 3, 0, 14, 0, 0, 0, 92, 0, 0, 0]).unwrap();
+        f[at + 8..at + 12].copy_from_slice(&100_000u32.to_le_bytes());
+        f[92..120].fill(0);
+        f[100_000..100_028].copy_from_slice(&record);
+        let whole = crate::extract(&f).focus;
+        assert!(whole.is_some());
+        let (r, asked) = read(&f);
+        assert_eq!(r.unwrap().focus, whole);
+        assert!(asked < f.len() as u64 / 2, "{asked}");
     }
 
     #[test]

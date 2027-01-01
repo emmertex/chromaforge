@@ -5,6 +5,7 @@
 //! hides panels (`panel.show`), and the order is the user's (`panel.order`). Solo Mode and the folds
 //! are kept for each column of each module (`UiState::columns`), and saved with the catalog.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
@@ -394,7 +395,7 @@ pub fn stack(
     mut body: impl FnMut(&mut LccApp, &mut egui::Ui, PanelId),
 ) {
     let column = ui.max_rect();
-    egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show_following(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for p in ordered(app, side) {
             if !applies(app, p) {
@@ -414,7 +415,6 @@ pub fn stack(
                 body(app, ui, p);
             });
         }
-        crate::widgets::follow_focus(ui);
     });
     empty_space_menu(app, ui, column, side_edge(side));
 }
@@ -455,7 +455,7 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
             rest = egui::Rect::from_min_max(pos2(rest.left(), bottom), rest.max);
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
-            egui::ScrollArea::vertical().id_salt("classic-right-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("classic-right-scroll").auto_shrink([false, false]).show_following(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for p in ordered(app, declared) {
                     if look::dense(ui).is_some() {
@@ -493,7 +493,6 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
                     // room under the last row, clear of the foot
                     ui.add_space(look::style_of(ui).grid.footer_h);
                 }
-                crate::widgets::follow_focus(ui);
             });
         });
         empty_space_menu(app, ui, rest, Edge::Right);

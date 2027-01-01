@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-const LABEL: &str = "Auto Locate This Photo";
+const LABEL: &str = lcc_brand::msgid("Auto Locate This Photo");
 
 /// How many photos each side of the missing one are asked where they live.
 const NEIGHBOURS: usize = 8;

@@ -61,7 +61,12 @@ impl Later {
         let bare = add("bare", 3, None);
         let cut_off = add("cut_off", 4, Some(CUT_OFF.to_string()));
         let stamped = add("stamped", 5, Some(packet(CATALOG_RATING + 1)));
-        s.catalog.apply(Op::SetXmpStamp { id: stamped, stamp: Some(XmpStamp { fingerprint: 7, file: None, disagrees: false }) }).unwrap();
+        s.catalog
+            .apply(Op::SetXmpStamp {
+                id: stamped,
+                stamp: Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0, stated_in: 0 }),
+            })
+            .unwrap();
         // the camera is a field the catalog leaves empty and reading the file fills in: an edit the sidecar carries
         let real = s.media.file_probe.clone().expect("file access");
         s.media.file_probe = Some(Arc::new(move |path: &str| {
@@ -132,7 +137,7 @@ fn a_later_read_compares_sidecars_with_the_catalog() {
     assert!(!f.s.catalog.photo(f.cut_off).unwrap().xmp.unwrap().disagrees);
     // the stamp it had is the one it keeps, though its sidecar says another rating
     let kept = f.s.catalog.photo(f.stamped).unwrap().xmp;
-    assert_eq!(kept, Some(XmpStamp { fingerprint: 7, file: None, disagrees: false }));
+    assert_eq!(kept, Some(XmpStamp { fingerprint: 7, file: None, disagrees: false, rule: 0, stated: 0, stated_in: 0 }));
     assert!(f.sidecars() == before, "reading changes no sidecar");
     assert_eq!(f.s.catalog.photo(f.differ).unwrap().rating, CATALOG_RATING, "the catalog's values stay");
     // nothing reads the conflict automatically; Read Metadata from File settles it with the sidecar's values
@@ -279,4 +284,31 @@ fn a_browsed_photo_without_a_hash_is_written_at_once() {
         let written = std::fs::read_to_string(f.sidecar(id)).expect("a browsed photo's sidecar");
         assert!(written.contains("<xmp:Rating>2</xmp:Rating>"), "background = {background}: {written}");
     }
+}
+
+/// What a sidecar says that cannot be carried over whole is said when it is compared, as by every reader of sidecars.
+#[test]
+fn a_later_read_reports_what_a_sidecar_could_not_carry_over() {
+    let mut f = Later::new("later-warnings", false);
+    let meta = lcc_meta::Metadata { rating: Some(CATALOG_RATING as i8), ..Default::default() };
+    std::fs::write(f.sidecar(f.agree), lcc_meta::write_xmp(&meta, Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#))).unwrap();
+    let r = f.read();
+    let w = r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {r}"));
+    assert_eq!(w.len(), 1, "{r}");
+    assert_eq!((w[0]["code"].clone(), w[0]["photo"].clone()), (json!("settingsUnreadable"), json!(f.agree.0)), "{r}");
+    // (and no key where there is nothing to say)
+    assert!(Later::new("later-no-warnings", false).read().get("warnings").is_none());
+}
+
+/// Whoever applies what was read: nothing is filled in while an import is not over.
+#[test]
+fn what_was_read_is_not_applied_while_an_import_is_not_finished() {
+    let mut f = Later::new("later-unfinished", false);
+    let listed = crate::cmd::read_originals::unread(&f.s.catalog, &Default::default(), 10);
+    let probe = f.s.media.file_probe.clone().unwrap();
+    let results: Vec<_> = listed.into_iter().map(|u| (u.clone(), probe(&u.path))).collect();
+    f.s.catalog.apply(crate::tests_import_ops::chunk()).unwrap();
+    let was = f.s.catalog.photo(f.agree).unwrap().clone();
+    assert!(crate::cmd::read_originals::apply(&mut f.s, results, Vec::new()).is_err());
+    assert_eq!(f.s.catalog.photo(f.agree).unwrap(), &was);
 }

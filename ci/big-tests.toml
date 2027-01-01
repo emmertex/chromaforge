@@ -1,0 +1,34 @@
+# Big tests: each one holds more than 4 GiB at its peak, measured alone. Under nextest (CI), when the machine hasn't
+# 6 GB of free memory for every test thread, one claims several threads and only as many run at once as the memory
+# holds (docs/ci.md → Big tests). They all still run.
+# Library unit tests only, as `<package>::<test path>`. Measure a new one with `/usr/bin/time -l` (macOS, "peak memory
+# footprint") on `<test binary> --exact <test path>`.
+tests = [
+  "lcc-ui-egui::headless::tests::navigator_pans_the_zoomed_loupe",
+  "lcc-ui-egui::tests_before_after::a_click_in_the_before_view_zooms_in_on_the_point_clicked",
+  "lcc-ui-egui::tests_crop_draw::with_the_lock_open_the_box_spans_from_the_press_to_the_pointer_in_every_direction",
+  "lcc-ui-egui::tests_crop_frame::crop_respects_zoom_level",
+  "lcc-ui-egui::tests_crop_frame::zoomed_crop_frame_stays_on_the_canvas",
+  "lcc-ui-egui::tests_crop_move_box::a_click_on_an_overview_map_goes_to_that_point",
+  "lcc-ui-egui::tests_crop_move_box::a_large_move_and_resize_leave_the_photo_still",
+  "lcc-ui-egui::tests_crop_move_box::a_middle_drag_pans_the_zoomed_photo_even_with_a_small_crop",
+  "lcc-ui-egui::tests_crop_move_box::a_pan_after_straightening_starts_where_the_photo_is",
+  "lcc-ui-egui::tests_crop_move_box::a_small_crop_moved_a_long_way_while_zoomed_leaves_the_photo_still",
+  "lcc-ui-egui::tests_crop_move_box::arrows_move_the_box_their_own_way_over_a_still_photo",
+  "lcc-ui-egui::tests_crop_move_box::photo_mode_arrows_are_unchanged",
+  "lcc-ui-egui::tests_crop_move_box::photo_mode_fit_commands_give_the_fitted_view",
+  "lcc-ui-egui::tests_crop_move_box::x_a_new_ratio_undo_and_redo_leave_the_photo_still",
+  "lcc-ui-egui::tests_fix_masking::at_the_cap_a_new_mask_and_a_duplicate_say_the_engine_refused_and_the_list_is_as_it_was",
+  "lcc-ui-egui::tests_guided_guides::a_press_on_the_navigator_draws_no_guide",
+  "lcc-ui-egui::tests_masking::edit_in_photocraft_opens_a_psd_copy",
+  "lcc-ui-egui::tests_survey_zoom::a_held_slider_keeps_the_hdr_window_and_releasing_it_sharpens_every_photo",
+  "lcc-ui-egui::tests_survey_zoom::a_pan_keeps_each_window_until_its_turn",
+  "lcc-ui-egui::tests_survey_zoom::a_surveys_hdr_photo_at_100_percent_has_the_loupes_pixels",
+  "lcc-ui-egui::tests_survey_zoom::an_edit_of_several_hdr_photos_shows_no_old_window_and_does_not_flicker",
+  "lcc-ui-egui::tests_survey_zoom::an_edit_of_the_active_hdr_photo_never_loses_its_window",
+  "lcc-ui-egui::tests_survey_zoom::hdr_windows_are_freed_at_fit_on_removal_and_on_leaving",
+  "lcc-ui-egui::tests_survey_zoom::survey_at_100_percent_shows_the_loupes_pixels",
+  "lcc-ui-egui::tests_worst_case::every_window_fits_a_usual_app_window_in_english",
+  "lcc-ui-egui::tests_worst_case::every_window_fits_the_smallest_app_window_at_large_text_in_its_longest_language",
+  "lcc-ui-egui::tests_zoom::zoomed_before_after_views_stay_in_their_panes",
+]

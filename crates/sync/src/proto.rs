@@ -95,6 +95,11 @@ pub struct Get {
     pub depth: Depth,
     #[serde(default)]
     pub offset: u64,
+    /// The asker takes an original whose bytes are no longer those `key` names, checked against [`Msg::Blob`]'s
+    /// `sha1`, and waits for as long as it is told to ([`Msg::Wait`]). Absent from an older build, which could only take
+    /// such a file for a damaged one: it is not sent one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restated: bool,
 }
 
 pub const MAX_GETS: usize = 64;
@@ -104,11 +109,31 @@ pub const MAX_GETS: usize = 64;
 pub enum Msg {
     Hello(Hello),
     Batch(Batch),
-    Gets { wants: Vec<Get> },
-    Blob { key: String, depth: Depth, size: u64, offset: u64 },
-    NotHere { key: String, depth: Depth, later: bool },
+    Gets {
+        wants: Vec<Get>,
+    },
+    Blob {
+        key: String,
+        depth: Depth,
+        size: u64,
+        offset: u64,
+        /// The SHA-1 (hex) of the whole file as it is sent, when it is not the file `key` names: metadata was written
+        /// into the original since. The key stays the photo's. Only for a [`Get`] that is `restated`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha1: Option<String>,
+    },
+    /// The next file asked for is still being read through before it is sent (a slow drive): its answer comes after
+    /// this. Any number of them, and only for a [`Get`] that is `restated`.
+    Wait,
+    NotHere {
+        key: String,
+        depth: Depth,
+        later: bool,
+    },
     Turn,
-    Bye { reason: String },
+    Bye {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,12 +197,44 @@ mod tests {
         let me = hello("26.49.0", 1_000_000_000);
         assert_eq!(check(&me, &Hello { proto: 2, ..hello("26.49.0", 1_000_000_000) }), Err(Refusal::Protocol));
         assert_eq!(check(&Hello { proto: 2, ..me.clone() }, &me), Err(Refusal::Protocol), "and the other way round");
-        let gets = Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 0 }] };
+        let gets = Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 0, restated: false }] };
         let text = serde_json::to_string(&gets).unwrap();
         assert!(text.contains(r#""depth":"thumb""#), "{text}");
         assert_eq!(serde_json::from_str::<Msg>(&text).unwrap(), gets);
-        let blob = Msg::Blob { key: "sha1:ab".into(), depth: Depth::Thumb, size: 10, offset: 0 };
+        let blob = Msg::Blob { key: "sha1:ab".into(), depth: Depth::Thumb, size: 10, offset: 0, sha1: None };
         assert_eq!(serde_json::from_str::<Msg>(&serde_json::to_string(&blob).unwrap()).unwrap(), blob);
+    }
+
+    /// The checksum of a rewritten original is an addition both ways: a message without it reads as before (from an
+    /// older build of the same release), one that doesn't need it is written as before, and a field this build does
+    /// not know is passed over, as the older build passes over these.
+    #[test]
+    fn a_rewritten_originals_checksum_is_optional_on_both_sides() {
+        let old = r#"{"t":"gets","wants":[{"key":"sha1:ab","depth":"full","offset":0}]}"#;
+        let Msg::Gets { wants } = serde_json::from_str::<Msg>(old).unwrap() else { panic!("{old}") };
+        assert!(!wants[0].restated, "an older build is never taken to understand it");
+        assert_eq!(serde_json::to_string(&Msg::Gets { wants }).unwrap(), old);
+        let old = r#"{"t":"blob","key":"sha1:ab","depth":"full","size":10,"offset":0}"#;
+        let blob = serde_json::from_str::<Msg>(old).unwrap();
+        assert!(matches!(&blob, Msg::Blob { sha1: None, .. }));
+        assert_eq!(serde_json::to_string(&blob).unwrap(), old);
+        for new in [
+            Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Full, offset: 0, restated: true }] },
+            Msg::Blob { key: "sha1:ab".into(), depth: Depth::Full, size: 10, offset: 0, sha1: Some("cd".into()) },
+            Msg::Wait,
+        ] {
+            assert_eq!(serde_json::from_str::<Msg>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+        }
+        let newer = r#"{"t":"gets","wants":[{"key":"sha1:ab","depth":"full","offset":0,"unknown":{"a":1}}]}"#;
+        assert!(serde_json::from_str::<Msg>(newer).is_ok());
+        let newer = r#"{"t":"blob","key":"sha1:ab","depth":"full","size":10,"offset":0,"unknown":true}"#;
+        assert!(serde_json::from_str::<Msg>(newer).is_ok());
+        for bad in [
+            r#"{"t":"gets","wants":[{"key":"k","depth":"full","restated":"yes"}]}"#,
+            r#"{"t":"blob","key":"k","depth":"full","size":1,"offset":0,"sha1":7}"#,
+        ] {
+            assert!(serde_json::from_str::<Msg>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -215,7 +272,8 @@ mod tests {
             assert!(serde_json::from_str::<Msg>(bad).is_err(), "{bad}");
         }
         // every prefix of a good message, and bytes that aren't text, are errors or messages, never a panic
-        let good = serde_json::to_string(&Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 7 }] }).unwrap();
+        let good = serde_json::to_string(&Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 7, restated: false }] })
+            .unwrap();
         for n in 0..good.len() {
             assert!(serde_json::from_str::<Msg>(&good[..n]).is_err(), "{n} bytes of {good}");
         }

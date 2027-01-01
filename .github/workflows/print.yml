@@ -27,7 +27,7 @@ jobs:
     # incremental; the runners' own target dirs are never used here.
     runs-on: [self-hosted, Linux, X64, lcc]
     container:
-      image: rust:1-bookworm
+      image: rust:1.100.1-bookworm
       volumes:
         - lcc-ci-cargo-registry:/usr/local/cargo/registry
         - lcc-ci-target-print:/ci-target

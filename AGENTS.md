@@ -7,7 +7,7 @@ Chromaforge: clean-room, Rust-first photo library + non-destructive raw develope
 ## Starting work
 [`docs/status.md`](docs/status.md) + the crate docs. Pick work from [`docs/gaps.md`](docs/gaps.md) (`B` = beta blocker); tracker: [`docs/parity-checklist.md`](docs/parity-checklist.md). Update rows, gap and the parity numbers in [`docs/target-app-parity.md`](docs/target-app-parity.md) in the same commit, 🟡 when partial.
 
-Before building, read [`CONTRIBUTING.md`](CONTRIBUTING.md): claims, branches, pre-push checks, commits and the pull request. Never delete, rename or force-push `staging`/`main`/`release`; never `--delete-branch` on a PR headed by one.
+Before building, read [`CONTRIBUTING.md`](CONTRIBUTING.md): claims, branches, pre-push checks, commits and the pull request. Before opening a pull request, have a reader that didn't write the change (a new subagent will do) run [`docs/review-prompt.md`](docs/review-prompt.md); a translation or one-line fix may skip it. To review someone else's: [`docs/reviewing.md`](docs/reviewing.md). Never delete, rename or force-push `staging`/`main`/`release`; never `--delete-branch` on a PR headed by one.
 
 ## Never crash (outranks features)
 Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable error, never panic. Fix crashes before building on them.
@@ -26,8 +26,8 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 - **Activity stack** ([`docs/background-tasks.md`](docs/background-tasks.md)): off-UI-thread work > a moment holds `TaskGuard` from `session.activity.start(kind, label, cancel)`. No own progress UI.
 - **Resolution independence:** normalized image coordinates, relative radii; previews == exports.
 - **Time via `chrono`** (no hand-rolled calendar math). Past chrono's range: shift by whole 400-year Gregorian cycles (146,097 days), compute, add cycles back.
-- **Localized UI text:** `tr`/`tr_format!`; fork messages in `crates/ui-egui/locales/fork/`, complete in every language ([`docs/localization.md`](docs/localization.md)).
-- **Release notes:** one file per user-visible change, `<date>-<slug>.md` in `docs/whats-new/` (+ `docs/changelog/unreleased/` if notable); never touch frozen `docs/whats-new.md` or released changelogs.
+- **Localized UI text:** `tr`/`tr_format!`; messages in `crates/ui-egui/locales/`, complete in every language ([`docs/localization.md`](docs/localization.md)). New text needs an entry in all of them in the same commit; a best-effort (machine) translation is enough, and no native review is needed.
+- **Release notes:** one file per user-visible change, `<date>-<slug>.md` in `docs/changelog/unreleased/` ([form](docs/changelog/unreleased/README.md)): a short line for the app, detail indented under it for the release page; never touch released changelogs.
 - **Manual moves with product:** user-visible changes update `docs/manual-site/src/content/docs/` in the same commit ([`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)); fix false sentences, retake/`<NeedsImage>` shots. Releases: [`docs/release-process.md`](docs/release-process.md).
 
 ## Licence and derivation
@@ -61,4 +61,5 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 - Pyramid: unit/property tests (every hostile-input path) → SIL (`cargo xtask sil`, [`docs/testing-sil.md`](docs/testing-sil.md)) → e2e (`crates/mcp/tests/it/e2e.rs`, `apps/cli/tests/`) → app smoke (control script + `ui.screenshot`).
 - User-visible changes: run app, screenshot, inspect; `ui.inspect` → `perf`. Measure (`CHROMAFORGE_PROFILE=1`, `cargo xtask bench`), record in `docs/status.md` → Metrics ([`docs/perf.md`](docs/perf.md)). Compare bench numbers only as same-machine before/after pairs.
 - Rendering, decoding or speed changes: before and after numbers on more than one photo or camera (ΔE against the reference, `cargo xtask bench`, memory), files named.
+- **Paths and platforms:** code and tests run on macOS, Windows and Linux (the nightly runs all three). Build and take apart paths with `Path`/`PathBuf` (`join`, `file_name`, `components`), never by splitting or joining text on `/` or `\`; a test's absolute path comes from `std::env::temp_dir()` or a temp folder, not a literal like `/pics`, which gains a drive letter on Windows. macOS and Windows file systems are usually case-insensitive and Linux's is not: never rely on names that differ only in case being different files, or on a name matching another's different case.
 - Unrunnable tests: `lcc_testkit::skip!(Gpu, "why")`, not `eprintln!`.

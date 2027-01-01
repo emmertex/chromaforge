@@ -5,6 +5,9 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::deadline::Waited;
 
 pub use wgpu::Backends;
 
@@ -102,6 +105,35 @@ pub fn pick_compute_backend(order: &[Backends], compiled: Backends, window: Opti
         .unwrap_or_else(|| order.first().copied().unwrap_or(Backends::PRIMARY))
 }
 
+/// Backends the automatic choice leaves out ([`avoid_compute_backends`]).
+static AVOID: Mutex<Backends> = Mutex::new(Backends::empty());
+
+/// Leave `backends` out of the automatic compute choice: their drivers hung or died while the window was starting, and
+/// asking them again can hang too. A backend named by the settings or the environment is still used. Call it at launch,
+/// before any compute device is created.
+pub fn avoid_compute_backends(backends: Backends) {
+    *AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = backends;
+}
+
+/// [`pick_compute_backend`] among the backends of `order` outside `avoid`; empty (no card, so the CPU) when that leaves
+/// none of them.
+pub fn pick_automatic(
+    order: &[Backends],
+    avoid: Backends,
+    compiled: Backends,
+    window: Option<Backends>,
+    has_adapter: impl Fn(Backends) -> bool,
+) -> Backends {
+    let left: Vec<Backends> = order.iter().copied().filter(|b| !avoid.intersects(*b)).collect();
+    if left.len() < order.len() {
+        log::warn!("gpu: not trying {:?}: it hung or died at start-up", avoid);
+    }
+    if left.is_empty() && !order.is_empty() {
+        return Backends::empty();
+    }
+    pick_compute_backend(&left, compiled, window, has_adapter)
+}
+
 /// The backend the window's renderer runs on (set by [`crate::offer_window_device`]).
 static WINDOW_BACKEND: Mutex<Option<Backends>> = Mutex::new(None);
 
@@ -109,14 +141,111 @@ pub(crate) fn note_window_backend(b: wgpu::Backend) {
     *WINDOW_BACKEND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Backends::from(b));
 }
 
+/// Backends whose driver did not answer in time: not asked again while the app runs.
+static STUCK: Mutex<Backends> = Mutex::new(Backends::empty());
+
+pub(crate) fn stuck() -> Backends {
+    *STUCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The backends `<PREFIX>_GPU_HANG` names: none when unset or not a backend's name.
+fn hang_from(env: Option<&str>) -> Backends {
+    match env.and_then(parse_backends) {
+        Some(BackendChoice::Use(b)) => b,
+        _ => Backends::empty(),
+    }
+}
+
+/// Never return when `<PREFIX>_GPU_HANG` names one of `asked`: a stand-in for a driver that hangs, so that a machine
+/// with a working one can try the recovery.
+pub fn simulate_hang(asked: Backends) {
+    hang_if(asked, hang_from(lcc_brand::env("GPU_HANG").as_deref()));
+}
+
+fn hang_if(asked: Backends, named: Backends) {
+    if asked.intersects(named) {
+        log::warn!("gpu: simulating a hung {asked:?} driver ({} is set)", lcc_brand::env_var("GPU_HANG"));
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// `ask` the driver of `backends` as the start-up step `what`, giving up after `limit`: `None` then, and from then on.
+fn ask_driver<T: Send + 'static>(
+    stuck: &Mutex<Backends>,
+    what: String,
+    backends: Backends,
+    limit: Duration,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if stuck.lock().unwrap_or_else(std::sync::PoisonError::into_inner).intersects(backends) {
+        return None;
+    }
+    let step = crate::steps::Step::begin(what);
+    let waited = crate::deadline::within(Some(limit), move || {
+        simulate_hang(backends);
+        ask()
+    });
+    match waited {
+        Waited::Done(v) => {
+            step.done();
+            Some(v)
+        }
+        Waited::TimedOut => {
+            step.ended("timed out");
+            log::error!("gpu: the {backends:?} driver did not answer in {} s; not asking it again", limit.as_secs());
+            *stuck.lock().unwrap_or_else(std::sync::PoisonError::into_inner) |= backends;
+            None
+        }
+        Waited::Failed => {
+            step.ended("failed");
+            None
+        }
+    }
+}
+
+fn listing_limit() -> Duration {
+    crate::stall_limit()
+}
+
 /// The graphics cards on `backends`, logged before the driver is loaded and once it has answered
-/// (`purpose` tells the listings of one start apart).
+/// (`purpose` tells the listings of one start apart). No cards from a driver that doesn't answer.
 pub(crate) fn list_adapters(purpose: &str, backends: Backends) -> (wgpu::Instance, Vec<wgpu::Adapter>) {
-    crate::steps::run(format!("listing {backends:?} graphics cards {purpose}"), || {
+    let listed = ask_driver(&STUCK, format!("listing {backends:?} graphics cards {purpose}"), backends, listing_limit(), move || {
         let instance = crate::ctx::instance(backends);
         let adapters = pollster::block_on(instance.enumerate_adapters(backends));
         (instance, adapters)
+    });
+    listed.unwrap_or_else(|| (crate::ctx::instance(Backends::empty()), Vec::new()))
+}
+
+/// The cards of `instance` on `backends`, logged and limited as [`list_adapters`] is.
+pub(crate) fn enumerate(purpose: &str, instance: &wgpu::Instance, backends: Backends) -> Vec<wgpu::Adapter> {
+    let instance = instance.clone();
+    ask_driver(&STUCK, format!("listing {backends:?} graphics cards {purpose}"), backends, listing_limit(), move || {
+        pollster::block_on(instance.enumerate_adapters(backends))
     })
+    .unwrap_or_default()
+}
+
+/// [`pick_automatic`], passing over a backend that stops answering while it is asked.
+pub fn pick_answering(
+    order: &[Backends],
+    avoid: Backends,
+    compiled: Backends,
+    window: Option<Backends>,
+    has_adapter: impl Fn(Backends) -> bool,
+    stuck: impl Fn() -> Backends,
+) -> Backends {
+    let mut avoid = avoid;
+    loop {
+        let b = pick_automatic(order, avoid, compiled, window, &has_adapter);
+        if !b.intersects(stuck()) || avoid.contains(b) {
+            return b;
+        }
+        avoid |= b;
+    }
 }
 
 /// Whether `backends` offers a hardware graphics card (not a software adapter).
@@ -142,7 +271,8 @@ fn auto_compute_backends() -> Backends {
     *AUTO.get_or_init(|| {
         let os = this_platform();
         let window = *WINDOW_BACKEND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let b = pick_compute_backend(&compute_backend_order(os), wgpu::Instance::enabled_backend_features(), window, has_hardware_adapter);
+        let avoid = *AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = pick_answering(&compute_backend_order(os), avoid, wgpu::Instance::enabled_backend_features(), window, has_hardware_adapter, stuck);
         log::info!("gpu: compute backend {b:?} (window {window:?})");
         b
     })
@@ -210,7 +340,16 @@ fn env_choice() -> BackendChoice {
 /// Why there is no GPU when `{ENV_PREFIX}_GPU_BACKEND=off`: the one text of it ([`crate::env_off_reason`], the render
 /// device's creation and every module's creation say it).
 pub(crate) fn off_reason() -> String {
-    format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+    off_text(env_choice() == BackendChoice::Off)
+}
+
+fn off_text(by_environment: bool) -> String {
+    if by_environment {
+        format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+    } else {
+        // the only other way to have no backend: the automatic choice left every one out
+        "the graphics driver hung at start-up; choose a graphics interface in Settings ▸ Performance".into()
+    }
 }
 
 /// [`compute_backends`], or [`off_reason`] when the backend is switched off.
@@ -218,12 +357,16 @@ pub(crate) fn compute_backends_or_off() -> Result<Backends, String> {
     compute_backends().ok_or_else(off_reason)
 }
 
-/// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`).
+/// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`, or every automatic one hung).
 pub fn compute_backends() -> Option<Backends> {
     let choice = compute_choice(env_choice(), env_is_set(), COMPUTE_PREFERENCE.get().copied());
     let compiled = wgpu::Instance::enabled_backend_features();
     match choice {
-        BackendChoice::Auto => Some(auto_compute_backends()),
+        BackendChoice::Auto => {
+            crate::steps::note_driver_ask();
+            let chosen = auto_compute_backends();
+            (!chosen.is_empty()).then_some(chosen)
+        }
         c => resolve(c, default_compute_backends(this_platform()), compiled),
     }
 }
@@ -334,6 +477,10 @@ pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgp
 
 /// [`pick_adapter`] for an explicit `wanted` name (part of it, any case) instead of the variable's.
 pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, CreateFailure> {
+    // a driver that never answered a listing would not answer this either
+    if stuck().intersects(backends) {
+        return Err(CreateFailure::Other(format!("the graphics driver did not answer while its cards were listed ({backends:?})")));
+    }
     if software_forced() {
         // wgpu's fallback adapter is the software one (WARP on DX12, lavapipe on Vulkan)
         return pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() }))
@@ -345,7 +492,7 @@ pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted:
             });
     }
     if let Some(w) = wanted {
-        let all = pollster::block_on(instance.enumerate_adapters(backends));
+        let all = enumerate("to pick one", instance, backends);
         let infos: Vec<wgpu::AdapterInfo> = all.iter().map(|a| a.get_info()).collect();
         let found = find_named_adapter(w, infos.iter().map(|i| (i.name.as_str(), i.device_type)));
         if let Some(adapter) = found.and_then(|i| all.into_iter().nth(i)) {
@@ -930,5 +1077,70 @@ mod tests {
         assert!(!m.exists(), "the last surviving scope removes the marker");
         assert_eq!(*active.lock().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backend_that_hung_while_the_window_started_is_not_asked_again() {
+        let (vk, dx) = (Backends::VULKAN, Backends::DX12);
+        let order = [vk, dx];
+        let all = Backends::all();
+        let stand_in = |b: Backends| {
+            assert_ne!(b, vk, "the hung backend's driver was asked");
+            true
+        };
+        assert_eq!(pick_automatic(&order, vk, all, None, stand_in), dx);
+        // not even as the window's backend, and not as the fallback when the other has no card
+        assert_eq!(pick_automatic(&order, vk, all, Some(vk), stand_in), dx);
+        assert_eq!(pick_automatic(&order, vk, all, None, |_| false), dx);
+        // both: the CPU, without asking either
+        assert_eq!(pick_automatic(&order, vk | dx, all, None, |b| panic!("asked {b:?}")), Backends::empty());
+        // nothing hung, or something processing never uses: as before
+        assert_eq!(pick_automatic(&order, Backends::empty(), all, None, |_| true), vk);
+        assert_eq!(pick_automatic(&order, Backends::GL, all, None, |_| true), vk);
+    }
+
+    #[test]
+    fn no_backend_left_says_why() {
+        assert!(off_text(true).ends_with("=off"));
+        assert!(off_text(false).contains("hung") && off_text(false).contains("Settings"));
+    }
+
+    #[test]
+    fn a_listing_that_never_returns_is_passed_over() {
+        let (vk, dx) = (Backends::VULKAN, Backends::DX12);
+        let order = [vk, dx];
+        // its own record: the app's would keep other tests off these backends
+        let record = Mutex::new(Backends::empty());
+        let stuck = || *record.lock().unwrap();
+        let stand_in = |b: Backends| {
+            let answered = ask_driver(&record, format!("a stand-in listing of {b:?}"), b, Duration::from_millis(20), move || {
+                if b == vk {
+                    // far longer than the limit: a driver that never answers
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                true
+            });
+            answered.unwrap_or(false)
+        };
+        assert_eq!(pick_answering(&order, Backends::empty(), Backends::all(), None, stand_in, stuck), dx);
+        // both stuck: the CPU
+        assert_eq!(pick_answering(&order, Backends::empty(), Backends::all(), None, |_| false, || vk | dx), Backends::empty());
+    }
+
+    #[test]
+    fn a_named_backend_never_answers_and_the_others_do() {
+        let asked = |asked, named| crate::deadline::within(Some(Duration::from_millis(200)), move || hang_if(asked, named));
+        assert_eq!(asked(Backends::VULKAN, Backends::VULKAN), Waited::TimedOut);
+        assert_eq!(asked(Backends::DX12, Backends::VULKAN), Waited::Done(()));
+        assert_eq!(asked(Backends::VULKAN, Backends::empty()), Waited::Done(()));
+    }
+
+    #[test]
+    fn only_a_backends_name_simulates_a_hang() {
+        assert_eq!(hang_from(Some("vulkan")), Backends::VULKAN);
+        assert_eq!(hang_from(Some("dx12")), Backends::DX12);
+        for nothing in [None, Some(""), Some("off"), Some("auto"), Some("banana"), Some("1")] {
+            assert_eq!(hang_from(nothing), Backends::empty(), "{nothing:?}");
+        }
     }
 }

@@ -1184,7 +1184,7 @@ pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
 pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
+pub const LOUPE_EDGE_CEILING: u32 = lcc_engine::media::MAX_VIEW_EDGE as u32;
 
 /// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
 /// than the photos there are (a window holds only what is on screen, so the frame costs nothing).
@@ -1479,8 +1479,8 @@ impl SpaceZoom {
     /// The menu's words.
     pub fn label(self) -> &'static str {
         match self {
-            SpaceZoom::FocusPoint => "Camera Focus Point, Else the Eyes",
-            SpaceZoom::Eye => "Main Subject's Eyes, Else the Focus Point",
+            SpaceZoom::FocusPoint => lcc_brand::msgid("Camera Focus Point, Else the Eyes"),
+            SpaceZoom::Eye => lcc_brand::msgid("Main Subject's Eyes, Else the Focus Point"),
         }
     }
 }
@@ -1574,16 +1574,17 @@ pub use crate::toast::{Toast, ToastKind};
 /// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
 /// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
 pub fn plain_toast_text(text: String) -> String {
-    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
-        if let Some(rest) = text.strip_prefix(head)
-            && let Some((_, reason)) = rest.split_once(tail)
-            && !reason.trim().is_empty()
-        {
-            let mut chars = reason.trim().chars();
-            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-        }
-    }
-    text
+    let Some(reason) = refusal_reason(&text) else { return text };
+    let mut chars = reason.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The reason in a refusal that names a command, as the engine wrote it; `None` for any other text.
+pub(crate) fn refusal_reason(text: &str) -> Option<&str> {
+    [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")].into_iter().find_map(|(head, tail)| {
+        let (_, reason) = text.strip_prefix(head)?.split_once(tail)?;
+        Some(reason.trim()).filter(|reason| !reason.is_empty())
+    })
 }
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
@@ -2684,6 +2685,24 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
+    /// What a catalog import asks before it goes on (`crate::lightroom_ask`).
+    LightroomQuestion {
+        question: Box<lcc_engine::import_question::ImportQuestion>,
+        /// Its figures are being worked out: it can't be answered yet.
+        counting: bool,
+        /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
+        command: String,
+        params: serde_json::Value,
+    },
+    /// A catalog import that began and stopped, with the ways to go on.
+    LightroomStopped {
+        summary: String,
+        details: Vec<String>,
+        /// The command that goes on with it.
+        goes_on: Option<(String, serde_json::Value)>,
+        /// The record it stopped at (`skipRecord`).
+        rejected: Option<serde_json::Value>,
+    },
     ContactSheet {
         options: lcc_engine::creations::ContactSheetOptions,
     },
@@ -3174,15 +3193,11 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
-    /// Before a generative fill provider is used for the first time: what is uploaded (the crop,
-    /// shown), the provider's data policy and the cost; OK agrees and generates spot `index`.
-    GenfillConsent {
-        provider: String,
-        index: usize,
-        prompt: String,
-        /// Generative Fill (invent what the prompt says) rather than Remove.
-        fill: bool,
-        variations: u32,
+    /// A planned send to a generative fill service: what is uploaded (shown), where, the price and
+    /// the service's data policy. Only its own Send button, pressed by the person, sends
+    /// ([`crate::panels::genfill_send`]); OK and `ui.dialog.confirm` do not.
+    GenfillSend {
+        plan: String,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
     /// `task` and `warning` are shown as given (translated, names in); confirming runs `activity.cancel` for `id`.

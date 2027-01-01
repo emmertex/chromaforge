@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-pub const LABEL: &str = "Reload from Disk";
+pub const LABEL: &str = lcc_brand::msgid("Reload from Disk");
 
 pub fn command(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) {

@@ -160,9 +160,9 @@ pub(crate) fn params_doc(id: &str) -> Option<String> {
 /// The activity row's label for an export of `kind`.
 fn label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Jpeg => "Exporting JPEG slideshow",
-        Kind::Pdf => "Exporting PDF slideshow",
-        Kind::Video(_) => "Exporting slideshow video",
+        Kind::Jpeg => lcc_brand::msgid("Exporting JPEG slideshow"),
+        Kind::Pdf => lcc_brand::msgid("Exporting PDF slideshow"),
+        Kind::Video(_) => lcc_brand::msgid("Exporting slideshow video"),
     }
 }
 
@@ -701,7 +701,9 @@ pub(crate) fn migrate_legacy(app: &mut LccApp) {
     let mut report: Vec<LegacyIssue> = Vec::new();
     for (wanted, settings, notes) in earlier {
         // the module's own settings become the earlier ones while they were never changed (the first place that has some)
-        if app.ui.slides.settings == Settings::default() {
+        // (settings saved before text codes were numbered still count as never changed)
+        let numbered = Settings { text_codes: Default::default(), ..app.ui.slides.settings.clone() };
+        if numbered == Settings::default() {
             app.ui.slides.settings = settings.clone();
         }
         match add_template(app, Template { name: wanted.clone(), folder: Some(IMPORTED_FOLDER.into()), settings }) {
