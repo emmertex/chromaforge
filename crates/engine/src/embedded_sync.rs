@@ -1863,7 +1863,9 @@ impl EmbeddedJob {
         if hand.permit.withdraw() {
             return None;
         }
-        Some(EmbeddedJob { hand: Some(hand), worker: self.worker.take(), ..EmbeddedJob::empty(self.command, self.how) })
+        // (the other records of the file are recorded with the photo's)
+        let twins = std::mem::take(&mut self.twins);
+        Some(EmbeddedJob { hand: Some(hand), worker: self.worker.take(), twins, ..EmbeddedJob::empty(self.command, self.how) })
     }
 
     /// Takes in what the worker says of the file in hand, within `wait`; `None` while it has not said anything.

@@ -2907,7 +2907,7 @@ fn no_two_files_are_replaced_at_once() {
     s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
     edit(&mut s, a, |m| m.title = "A here".into());
     edit(&mut s, b, |m| m.title = "B here".into());
-    write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "overwrite": true, "background": true}));
     hang(&mut s, Stage::Replace);
     s.embedded_stop();
     let e = s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [b.0], "confirm": true})).unwrap_err().to_string();
@@ -2937,7 +2937,7 @@ fn a_file_edited_while_it_waits_for_its_turn_is_left_as_it_is() {
     s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
     edit(&mut s, a, |m| m.title = "A here".into());
     edit(&mut s, b, |m| m.title = "B here".into());
-    write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "overwrite": true, "background": true}));
     hang(&mut s, Stage::Replace);
     s.embedded_stop();
     write(&mut s, json!({"ids": [b.0], "confirm": true, "background": true}));
@@ -3628,7 +3628,7 @@ fn a_file_renamed_right_after_it_was_replaced_keeps_its_record() {
     let (src, mut s, a, _) = pair("rename-after");
     s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
     edit(&mut s, a, |m| m.title = "A here".into());
-    write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "overwrite": true, "background": true}));
     hang(&mut s, Stage::Replace);
     s.hold_embedded_work(None);
     until("the file is replaced", || stated(&src.join("a.jpg")).title.as_deref() == Some("A here"));
@@ -3792,6 +3792,27 @@ fn a_file_that_two_photos_name_is_written_once() {
                 assert_eq!((p.content_hash.clone(), p.file_size), (Some(bytes_hash(&bytes)), bytes.len() as u64), "{id:?}");
             }
         }
+    }
+}
+
+/// A job that is stopped while it replaces a file that two photos point at records the file for both of them.
+#[test]
+fn a_stopped_job_records_a_replaced_file_for_both_photos_that_point_at_it() {
+    let (src, mut s, a, b) = pair("twins-stopped");
+    std::fs::remove_file(src.join("b.jpg")).unwrap();
+    s.execute("photo.relink", &json!({"id": b.0, "path": src.join("a.jpg").to_string_lossy()})).unwrap();
+    edit(&mut s, a, |m| m.title = "A here".into());
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "overwrite": true, "background": true}));
+    hang(&mut s, Stage::Replace);
+    s.embedded_stop();
+    s.hold_embedded_work(None);
+    assert!(s.take_late_words(T), "the replace ends");
+    let bytes = std::fs::read(src.join("a.jpg")).unwrap();
+    assert_eq!(stated(&src.join("a.jpg")).title.as_deref(), Some("A here"));
+    for id in [a, b] {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.content_hash.clone(), p.file_size), (Some(bytes_hash(&bytes)), bytes.len() as u64), "{id:?}");
+        assert!(p.rewritten.is_some(), "{id:?}");
     }
 }
 
