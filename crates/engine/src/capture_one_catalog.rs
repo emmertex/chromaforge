@@ -1571,7 +1571,46 @@ mod tests {
         let (command, desktop) = (run(false), run(true));
         assert_eq!(command.len(), 2);
         assert_eq!(desktop, command);
-        assert!(desktop.iter().all(|p| p.1.as_deref() == Some("2001-02-03T04:05:06") && p.2 == Some(2.8) && p.3 == Some((4200.0, 20.0))), "{desktop:?}");
+        assert!(
+            desktop.iter().all(|p| p.1.as_deref() == Some("2001-02-03T04:05:06") && p.2 == Some(2.8) && p.3 == Some((4200.0, 20.0))),
+            "{desktop:?}"
+        );
+    }
+
+    /// A setting the reader takes but the photo can't: the report names it and counts the photos.
+    #[test]
+    fn settings_that_cannot_be_applied_to_the_photo_are_warned_about() {
+        let dir = lcc_testkit::TempDir::new("c1-apply-skips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Test.cocatalogdb");
+        std::fs::write(
+            &db,
+            sqlite(&[
+                ("ZPATHLOCATION", vec![json!({"Z_PK": 1, "ZWINROOT": "Q:\\", "ZMACROOT": "/Volumes/Gone", "ZRELATIVEPATH": "Photos"})]),
+                (
+                    "ZIMAGE",
+                    vec![json!({"Z_PK": 1, "ZIMAGEFILENAME": "a.JPG", "ZIMAGELOCATION": 1, "ZWIDTH": 6000, "ZHEIGHT": 4000,
+                        "ZCAMERA_MAKE": "Canon", "ZCAMERA_MODEL": "Canon EOS R5"})],
+                ),
+                ("ZVARIANT", vec![json!({"Z_PK": 7, "ZIMAGE": 1, "ZVARIANTUUID": "a"})]),
+                ("ZENTITIES", vec![json!({"Z_ENT": 17, "ZNAME": "VariantAdjustmentLayer"}), json!({"Z_ENT": 18, "ZNAME": "VariantDefaultLayer"})]),
+                (
+                    "ZVARIANTLAYER",
+                    vec![
+                        layer(1, 18, 7, json!({"ZWHITEBALANCE": "2.000;1.000;1.500"})),
+                        layer(2, 17, 7, json!({"ZWHITEBALANCE": "2.300;1.000;1.300", "ZCROP": "90000;90000;100;100"})),
+                    ],
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut s = crate::Session::new();
+        let report = crate::lightroom_catalog::import(&mut s, &db, false).unwrap();
+        let warnings = report["warnings"].to_string();
+        for setting in ["White Balance (not a raw file)", "Crop (outside the image)"] {
+            let line = format!("Capture One {setting}: not applied to 1 photo(s)");
+            assert!(warnings.contains(&line), "{line}: {warnings}");
+        }
     }
 
     /// End to end through the import job: a variant's exposure, crop and quarter turn land in its settings, dated at
