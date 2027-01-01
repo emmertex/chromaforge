@@ -57,6 +57,7 @@ pub mod comments_ui {
 
     pub fn show(_: &mut crate::LccApp, _: &egui::Context) {}
 }
+mod computer;
 pub mod control;
 pub mod control_channel;
 pub mod creations_ui;
@@ -1293,7 +1294,7 @@ pub(crate) fn json_set(v: &mut Value, key: &str, value: Value) {
 
 pub struct LccApp {
     /// Draw a made-up computer's details instead of this one's ([`example_machine`]).
-    pub example_machine: bool,
+    pub example_machine: Option<Box<example_machine::Machine>>,
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
     pub caches: Caches,
@@ -1964,7 +1965,7 @@ impl LccApp {
             immich: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             peer_sync: Default::default(),
-            example_machine: false,
+            example_machine: None,
             print: Default::default(),
             map: Default::default(),
             help: Default::default(),

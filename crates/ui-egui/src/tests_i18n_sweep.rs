@@ -88,12 +88,19 @@ fn leak(s: String) -> &'static str {
 }
 
 pub(crate) fn demo() -> Headless {
+    demo_on(None)
+}
+
+/// [`demo`] on a made-up computer, from the first frame.
+pub(crate) fn demo_on(machine: Option<Box<crate::example_machine::Machine>>) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut session = lcc_engine::Session::with_demo();
     // no actions or editor presets that another test saved in the settings folder
     session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
     session.selection = lcc_engine::Selection::single(session.visible_cloned()[0]);
-    let mut h = Headless::new(LccApp::new(session, services), [1600.0, 1000.0], 1.0);
+    let mut app = LccApp::new(session, services);
+    app.example_machine = machine;
+    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     h.settle(SETTLE);
     h
 }

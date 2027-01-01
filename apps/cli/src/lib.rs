@@ -1396,7 +1396,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // before the first frame can start background adapter discovery.
     // This UI state is session-local: the CLI neither loads nor saves desktop ui.json.
     app.ui.settings.gpu = false;
-    app.example_machine = example_machine;
+    app.example_machine = example_machine.then(|| Box::new(lcc_ui_egui::example_machine::Machine::pictures()));
     // as the desktop app opens it: an empty library on the grid, where Import is offered
     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
     let mut h = Headless::new(app, size, scale);
