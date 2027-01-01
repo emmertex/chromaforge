@@ -4,7 +4,7 @@
 
 ## Entry points & destination dialog
 
-- `File → Open Catalog…` on a Lightroom folder, `.lrdata`, `.lrcat-data`, or `.lrcat` (`crates/engine/src/lightroom_folder.rs`, #891) redirects to import; `chromaforge-cli --library` refuses these paths.
+- `File → Open Catalog…` on a Lightroom folder, `.lrdata`, `.lrcat-data`, or `.lrcat` (`crates/engine/src/lightroom_folder.rs`, #891) redirects to import; `chromaforge-cli --library` refuses these paths. A Capture One catalog (`.cocatalogdb`, a folder holding one, a `.cocatalog` package or a path inside it) is refused the same way. Of several `.lrcat` files in a folder the one written last is offered (AppleDouble `._` files ignored; the others are logged).
 - Destination prompt (#2672) unless `alwaysMerge`:
   - **Merge into the open library "<name>" (N photos)** (default when open library has 0 photos; `<name>` = folder name).
   - **Create a new library** (default when open library has >0 photos): defaults to catalog stem (`Travel.lrcat` → `Travel`, or `Travel 2`) in open library's parent folder; folder (`Choose…`) must be new/empty; refused while another import runs. Opens via `File → New Catalog…`; previous library stays in `File → Open Recent Catalog`.

@@ -278,10 +278,10 @@ pub enum EngineError {
     /// Another process (the app, the CLI, another computer) has the library open.
     #[error("{0}")]
     LibraryInUse(String),
-    /// The folder (or file) asked for is a Lightroom Classic catalog or part of one, not a
-    /// library of the app (issue #891): nothing was created or opened. `catalog`: the `.lrcat`
+    /// The folder (or file) asked for is a Lightroom Classic or Capture One catalog or part of one, not a
+    /// library of the app (issue #891): nothing was created or opened. `catalog`: the `.lrcat` or `.cocatalogdb`
     /// to import with `library.importLightroom`, when one was found.
-    #[error("{} is a Lightroom Classic catalog, not a catalog of the app; import it into one with File ▸ Import Lightroom Catalog…{}", path.display(), catalog.as_ref().map_or(String::new(), |c| format!(" ({})", c.display())))]
+    #[error("{}", lightroom_folder::refusal(path, catalog.as_deref()))]
     LightroomCatalog { path: std::path::PathBuf, catalog: Option<std::path::PathBuf> },
     /// The work was cancelled (by the person, an agent or a newer request): not a failure.
     #[error("{0}")]
