@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::embedded_state::{
-    CAPTION, COPYRIGHT, EMBEDDED_ALL, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
+    CAPTION, COPYRIGHT, CREATOR, EMBEDDED_ALL, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
 };
 use crate::journal::{SNAPSHOT, decode_record, encode_record};
 use crate::{
@@ -484,4 +484,101 @@ fn a_baseline_does_not_go_to_another_catalog() {
     assert_eq!((p.file_name.as_str(), &p.embedded), ("a.jpg", &None));
     assert!(!here.embedded_pending(p, EMBEDDED_ALL));
     assert!(cat.photo(id).unwrap().embedded.is_some(), "the source keeps its own");
+}
+
+// ---- the stored form: prints and category order are in every user's catalog (release 26.53.0) ----
+//
+// A stamp holds these numbers, and later builds compare against them. A failure here means every stamped photo would
+// read as changed, and with write-on-quit would wait to be written: don't update the numbers, keep the old rule, or
+// give the stamp a version and a way over from these.
+
+/// A photo whose values go through each step of the canonical form.
+fn pinned_photo() -> Photo {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "pinned.jpg".into() }, "pinned.jpg", "JPEG", 100, 100, "2026-12-06T00:00:00Z");
+    p.rating = 7;
+    p.flag = Flag::Pick;
+    p.meta.title = "  Dunes\r\nat dawn  ".into();
+    p.meta.caption = "First\rSecond".into();
+    p.meta.keywords = vec!["Animals | Dog".into(), " Beach ".into(), "beach".into(), "ÉTÉ".into(), "".into()];
+    p.meta.regions = vec![
+        region(lcc_meta::RegionKind::Pet, Some("Rex")),
+        region(lcc_meta::RegionKind::Face, Some(" Ada ")),
+        region(lcc_meta::RegionKind::Face, None),
+        region(lcc_meta::RegionKind::IgnoredFace, Some("Bob")),
+        region(lcc_meta::RegionKind::Focus, Some("Eye")),
+        region(lcc_meta::RegionKind::Other("Thing".into()), Some("Kite")),
+    ];
+    p.meta.creator = " Ada Example ".into();
+    p.meta.copyright = "(c) Ada".into();
+    p.meta.copyright_status = crate::CopyrightStatus::Copyrighted;
+    p.meta.gps = Some((-33.856_8, 151.215_3));
+    p
+}
+
+#[test]
+fn the_category_order_is_the_stored_one() {
+    assert_eq!(EMBEDDED_CATEGORIES, ["rating", "label", "pick", "title", "caption", "keywords", "people", "creator", "copyright", "gps"]);
+    assert_eq!([RATING, LABEL, PICK, TITLE, CAPTION, KEYWORDS, PEOPLE, CREATOR, COPYRIGHT, GPS], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(EMBEDDED_ALL, 0x03ff);
+}
+
+#[test]
+fn the_canonical_form_is_the_stored_one() {
+    let snap = EmbeddedSnapshot::of(&pinned_photo(), Some("  Urgent "));
+    assert_eq!(
+        snap,
+        EmbeddedSnapshot {
+            rating: 5,
+            pick: Flag::Pick,
+            label: "urgent".into(),
+            title: "Dunes\nat dawn".into(),
+            caption: "First\nSecond".into(),
+            keywords: vec!["animals|dog".into(), "beach".into(), "été".into()],
+            people: ["Thing\u{1f}Kite", "face\u{1f}Ada", "pet\u{1f}Rex", "region\u{1f}Bob", "region\u{1f}Eye"].map(String::from).to_vec(),
+            creator: "Ada Example".into(),
+            copyright: "(c) Ada".into(),
+            copyright_marked: Some(true),
+            gps: Some((-33.856_8, 151.215_3)),
+        }
+    );
+}
+
+#[test]
+fn the_prints_are_the_stored_ones() {
+    let full = EmbeddedSnapshot::of(&pinned_photo(), Some("  Urgent ")).prints();
+    let empty = EmbeddedSnapshot::default().prints();
+    let other = EmbeddedSnapshot { pick: Flag::Reject, copyright_marked: Some(false), ..Default::default() }.canonical().prints();
+    assert_eq!(
+        full,
+        [
+            15653410698980016976,
+            8637896813443803029,
+            16905571924252054550,
+            14879678786260533956,
+            12905325796323607443,
+            2387421966859427842,
+            12607427229337543742,
+            2428829988151997766,
+            417744762058413378,
+            5597426490827531350,
+        ]
+    );
+    assert_eq!(
+        empty,
+        [
+            15658197972608301545,
+            589734089773848310,
+            16906488916949793299,
+            591634045867018468,
+            586851170285246743,
+            12638147618137026400,
+            12638150916671911033,
+            587834133680678152,
+            2191388352356731343,
+            597404282890734446,
+        ]
+    );
+    assert_eq!((other[PICK], other[COPYRIGHT]), (16908459241787168961, 15240140190981688205));
+    // what a refusal is kept by, for all categories and for the default choice of them
+    assert_eq!((embedded_fold(&full, EMBEDDED_ALL), embedded_fold(&full, 0x01fb)), (1491180123756790876, 5016481009936145779));
 }
