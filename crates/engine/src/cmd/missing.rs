@@ -71,8 +71,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // (the record of a file being replaced goes to the photo before it points elsewhere)
     s.record_embedded_write_of(|other| other == id)?;
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
-    let mut ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
-    let copy = crate::embedded_sync::repoint_written_copy(&s.catalog, id, &abs, None, &mut ops);
+    let (mut ops, read) = relink_ops(s, id, &abs, &mut changed, &mut hashed);
+    let copy = crate::embedded_sync::repoint_written_copy(&s.catalog, id, &abs, read.as_deref(), &mut ops);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -95,16 +95,18 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets `id` when it takes the new file's SHA-1, to queue once committed
 /// ([`crate::cmd::convert::queue_link_check`]). Only `id` itself takes any of the new file's facts,
 /// never its family ([`crate::cmd::convert::Reach::Target`]): the family is read before the relink
-/// applies and still names the old file.
-pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec<PhotoId>, hashed: &mut Vec<PhotoId>) -> Vec<Op> {
+/// applies and still names the old file. Returned with the ops: the content hash of the file, where the probe read it.
+pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec<PhotoId>, hashed: &mut Vec<PhotoId>) -> (Vec<Op>, Option<String>) {
     let mut ops = vec![relink_op(id, path)];
+    let mut read = None;
     if s.media.file_probe.is_some()
         && let Some(Ok(info)) = crate::import::probe_paths(s, std::slice::from_ref(&path.to_string())).pop()
     {
+        read = info.content_hash.clone();
         let reach = crate::cmd::convert::Reach::Target;
         crate::cmd::convert::reload_ops(&s.catalog, id, &info, reach, &mut ops, changed, hashed);
     }
-    ops
+    (ops, read)
 }
 
 /// A record that takes what its file says when it is found again: one whose original was never read (a Lightroom
@@ -514,12 +516,14 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         let ops = found
             .iter()
             .flat_map(|f| {
-                let mut ops = match s.catalog.photo(f.id) {
+                let (mut ops, read) = match s.catalog.photo(f.id) {
                     Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
-                    _ => vec![relink_op(f.id, &f.to)],
+                    _ => (vec![relink_op(f.id, &f.to)], None),
                 };
-                // (by the hash the search read: a photo whose file was written can be found as a copy of it)
-                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, f.hash.as_deref(), &mut ops) {
+                // (by the hash already read of it, here or by the search: a photo whose file was written can be found as
+                // a copy of it)
+                let known = read.as_deref().or(f.hash.as_deref());
+                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, known, &mut ops) {
                     repointed.push(f.id);
                 }
                 ops

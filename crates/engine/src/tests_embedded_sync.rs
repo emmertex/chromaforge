@@ -3756,7 +3756,10 @@ fn a_photo_located_at_its_file_from_before_a_write_does_not_take_its_values_for_
     std::fs::write(&there, &original).unwrap();
     std::fs::remove_file(src.join("photo.jpg")).unwrap();
     let before = s.catalog.photo(id).unwrap().clone();
+    crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
     s.execute("photo.relink", &json!({"id": id.0, "path": there.to_string_lossy()})).unwrap();
+    // (what Locate reads of the file in any case serves)
+    assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 0);
     assert_knows_nothing_of_the_files_title(&s, id, &before);
     assert_ne!(state(&check(&mut s)), "fileNewer");
     // the photo has the content it had before the write again
@@ -4171,7 +4174,9 @@ fn a_photo_pointed_at_its_file_from_before_a_write_still_knows_the_written_one()
 }
 
 /// Undo of a step that pointed the photo at a written copy brings back the record it had of the first file, also after
-/// the app has written into the copy, when the first file is neither of the two recorded contents any more.
+/// the app has written into the copy, when the first file is neither of the two recorded contents any more. Update
+/// Folder Location does not open a copy of the length on record, so its step holds no record, and Undo leaves the one
+/// there is.
 #[test]
 fn undoing_a_relink_to_a_written_copy_gives_the_first_file_its_record_back() {
     for how in ["locate", "relocate"] {
@@ -4183,8 +4188,13 @@ fn undoing_a_relink_to_a_written_copy_gives_the_first_file_its_record_back() {
         std::fs::copy(&file, there.join("photo.jpg")).unwrap();
         point_at(&mut s, how, id, &src, &there);
         assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{tag}");
+        let written = s.catalog.photo(id).unwrap().embedded.clone();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(path_of(&s, id), file, "{tag}");
+        if how == "relocate" {
+            assert_eq!(s.catalog.photo(id).unwrap().embedded, written, "{tag}");
+            continue;
+        }
         let (stands, pending) = status(&mut s, id);
         assert_eq!((stands.as_str(), pending), ("catalogNewer", true), "{tag}");
         assert_eq!(title_after_a_sync(&mut s, id), "Edited, not yet written", "{tag}");
@@ -4413,6 +4423,118 @@ fn a_relocated_folder_reads_no_file_of_a_never_written_photo() {
     crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
     point_at(&mut s, "relocate", id, &src, &there);
     assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 0);
+}
+
+/// A folder of written photos moved as it stands: Update Folder Location opens none of their files, and neither do Undo
+/// and Redo, or pointing it back.
+#[test]
+fn an_ordinary_move_of_written_photos_reads_no_file() {
+    let (src, mut s, a, b) = pair("ordinary-move");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    edit(&mut s, a, |m| m.title = "A here, and longer".into());
+    edit(&mut s, b, |m| m.title = "B here, and longer".into());
+    assert_eq!(write(&mut s, json!({"ids": [a.0, b.0], "confirm": true}))["written"].as_u64(), Some(2));
+    edit(&mut s, a, |m| m.caption = "Waiting".into());
+    let there = temp_dir("emb-ordinary-move-there");
+    let move_files = |from: &Path, to: &Path| {
+        for name in ["a.jpg", "b.jpg"] {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+            std::fs::remove_file(from.join(name)).unwrap();
+        }
+    };
+    let records = |s: &Session| [a, b].map(|id| s.catalog.photo(id).unwrap().embedded.clone());
+    let before = records(&s);
+    crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
+    let relocate = |s: &mut Session, from: &Path, to: &Path| {
+        s.execute("folder.relocate", &json!({"path": from.to_string_lossy(), "to": to.to_string_lossy()})).unwrap();
+    };
+    move_files(&src, &there);
+    relocate(&mut s, &src, &there);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    // (undone with the files back where they were, too)
+    move_files(&there, &src);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path_of(&s, a), src.join("a.jpg"));
+    assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 0);
+    assert_eq!(records(&s), before);
+    assert!(status(&mut s, a).1, "what waits still does");
+}
+
+/// A file is read whole where its length is not the one on record, by one byte either way, and not where it is.
+#[test]
+fn a_relocated_folder_reads_a_file_only_of_another_length_than_the_one_on_record() {
+    let (src, s, _, _) = written_once("relocate-length");
+    let written = std::fs::read(src.join("photo.jpg")).unwrap();
+    drop(s);
+    let mut same = written.clone();
+    *same.last_mut().unwrap() ^= 1;
+    let shorter = written[..written.len() - 1].to_vec();
+    let mut longer = written.clone();
+    longer.push(0);
+    for (name, other, reads) in [("shorter", shorter, 1), ("same", same, 0), ("longer", longer, 1)] {
+        let tag = format!("relocate-length-{name}");
+        let (src, mut s, id, _) = written_once(&tag);
+        let there = temp_dir(&format!("emb-{tag}-there"));
+        std::fs::write(there.join("photo.jpg"), &other).unwrap();
+        crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
+        point_at(&mut s, "relocate", id, &src, &there);
+        assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), reads, "{tag}");
+    }
+}
+
+/// The length on record is that of the file the photo has: pointed back at the file from before a write, the written
+/// one is the one of another length, and is read and recognised.
+#[test]
+fn a_folder_relocated_from_a_copy_before_a_write_to_the_written_one_is_recognised() {
+    let (src, mut s, id, original) = written_once("relocate-back-and-forth");
+    let written = std::fs::read(src.join("photo.jpg")).unwrap();
+    assert_ne!(written.len(), original.len());
+    let older = temp_dir("emb-relocate-back-and-forth-older");
+    std::fs::write(older.join("photo.jpg"), &original).unwrap();
+    std::fs::remove_file(src.join("photo.jpg")).unwrap();
+    point_at(&mut s, "locate", id, &src, &older);
+    let newer = temp_dir("emb-relocate-back-and-forth-newer");
+    std::fs::write(newer.join("photo.jpg"), &written).unwrap();
+    crate::cmd::missing::FILES_HASHED.with(|n| n.set(0));
+    point_at(&mut s, "relocate", id, &older, &newer);
+    assert_eq!(crate::cmd::missing::FILES_HASHED.with(std::cell::Cell::get), 1);
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.content_hash.clone(), p.file_size), (Some(bytes_hash(&written)), written.len() as u64));
+}
+
+/// The limit of reading by length: where a write left the file as long as it was (here a rating changed in a file whose
+/// rating another library had written before), Update Folder Location does not open the copy from before it, which counts
+/// as any other file. Locate reads it, and knows it.
+#[test]
+fn a_copy_as_long_as_the_written_file_is_not_opened_by_update_folder_location() {
+    for how in ["relocate", "locate"] {
+        let tag = format!("same-length-{how}");
+        let (_seed, seeded, mut other, rated) = imported(&format!("{tag}-seed"), Some(&packet(1, "Old")), None);
+        assert_eq!(state(&check(&mut other)), "inSync");
+        other.execute("photo.rate", &json!({"ids": [rated.0], "rating": 2})).unwrap();
+        assert_eq!(write_selected(&mut other)["written"].as_u64(), Some(1), "{tag}");
+        let original = std::fs::read(&seeded).unwrap();
+        let src = temp_dir(&format!("emb-{tag}"));
+        let file = src.join("photo.jpg");
+        std::fs::write(&file, &original).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(state(&check(&mut s)), "inSync");
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+        assert_eq!(write_selected(&mut s)["written"].as_u64(), Some(1), "{tag}");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), original.len() as u64, "{tag}");
+        let there = temp_dir(&format!("emb-{tag}-there"));
+        std::fs::write(there.join("photo.jpg"), &original).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let before = s.catalog.photo(id).unwrap().embedded.clone();
+        point_at(&mut s, how, id, &src, &there);
+        let recognised = how == "locate";
+        assert_eq!(s.catalog.photo(id).unwrap().embedded == before, !recognised, "{tag}");
+        assert_eq!(state(&check(&mut s)) == "fileNewer", !recognised, "{tag}");
+    }
 }
 
 /// A job that is writing when a folder is said to be elsewhere does not take itself to the files there: a photo it had

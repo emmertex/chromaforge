@@ -209,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Folder Location",
             [],
             None,
-            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}. Where the app has written metadata into a photo's image file, the file at `to` is read whole: one that is, by its content, that file from before the write or after it gives the photo that content, and its record of how its metadata stood to the file's is brought to it (the catalog's values stay, what waits to be written goes on waiting). For every other file the record stays as it is",
+            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}. Where the app has written metadata into a photo's image file and the file at `to` has another length than the one on record, it is read whole (no other file is opened): one that is, by its content, that file from before the write or after it gives the photo that content, and its record of how its metadata stood to the file's is brought to it (the catalog's values stay, what waits to be written goes on waiting). For every other file the record stays as it is",
             always,
             relocate
         ),

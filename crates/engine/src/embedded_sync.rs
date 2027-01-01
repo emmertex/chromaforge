@@ -488,18 +488,26 @@ fn colour_named(labels: &LabelNames, file: &EmbeddedSnapshot) -> Option<String> 
 }
 
 /// What goes along when photo `id` is pointed at the file at `path`, with the content hash `known` where the caller has
-/// read it: the one place that decides (issue #2258).
+/// read it already: the one place that decides (issue #2258).
 ///
 /// Only a file that by its content is the photo's own from before or after a metadata write ([`Photo::written_copy`])
 /// changes anything. The ops are added to `ops`, what the step does already, and the answer is `true`: the photo gets the
 /// content and size of that file, and its record of how its metadata stood to its file's is brought to it
 /// ([`EmbeddedStamp::repointed`]). The step holds the record as it was, for Undo. For every other file, and for a photo
-/// whose file the app never wrote (whose file is not read for this), nothing is added: the record stays as it is.
+/// whose file the app never wrote, nothing is added: the record stays as it is.
+///
+/// Without `known` a file is read whole only where it could change anything: for a photo whose file the app has written,
+/// and of a length other than the one on record. One of that length is the photo's file as the catalog has it, for which
+/// there is nothing to do, or some other one. A written copy that happens to be that long passes for the latter.
 pub(crate) fn repoint_written_copy(cat: &Catalog, id: PhotoId, path: &str, known: Option<&str>, ops: &mut Vec<Op>) -> bool {
     let Some(p) = cat.photo(id).filter(|p| p.rewritten.is_some()) else { return false };
-    let Some(hash) = known.map(str::to_string).or_else(|| crate::cmd::missing::file_hash(path)) else { return false };
-    let Some(content) = p.written_copy(&hash) else { return false };
     let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
+    let hash = match known {
+        Some(hash) => Some(hash.to_string()),
+        None if len == p.file_size => None,
+        None => crate::cmd::missing::file_hash(path),
+    };
+    let Some(content) = hash.and_then(|hash| p.written_copy(&hash)) else { return false };
     // (what the step has read of the file already, as Locate does, stands for its other facts)
     let read = ops.iter().rev().find(|op| matches!(op, Op::SetContent { id: of, .. } if *of == id)).cloned();
     let mut facts = read.unwrap_or_else(|| Op::SetContent {
