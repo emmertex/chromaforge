@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "alkuperäinen, XMP-sivutiedostolla",
   "the photo changed while its file was being read: read it again": "kuva muuttui, kun sen tiedostoa luettiin: lue se uudelleen",
   "the photo was moved or changed since this was planned": "kuva on siirretty tai sitä on muutettu suunnittelun jälkeen",
+  "not written: the catalog could not be saved": "ei kirjoitettu: luetteloa ei voitu tallentaa",
+  "it is the same file as another photo, which is written": "se on sama tiedosto kuin toisella kuvalla, jonka tiedot kirjoitetaan",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "kuvan Exif-metatietoja ei voitu kirjoittaa ({error}); jätä ne pois viemällä niin, että Metatiedot-asetus on Ei mitään",
   "the photos in view": "näkyvissä olevat kuvat",
   "the plug-in worker stopped unexpectedly": "laajennuksen työsäie pysähtyi odottamatta",

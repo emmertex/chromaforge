@@ -7594,6 +7594,8 @@
   "the original, with an XMP sidecar": "asli, dengan sidecar XMP",
   "the photo changed while its file was being read: read it again": "foto berubah saat filenya sedang dibaca: baca lagi",
   "the photo was moved or changed since this was planned": "foto telah dipindahkan atau diubah sejak ini direncanakan",
+  "not written: the catalog could not be saved": "tidak ditulis: katalog tidak dapat disimpan",
+  "it is the same file as another photo, which is written": "ini berkas yang sama dengan milik foto lain, yang ditulis",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "metadata Exif foto tidak dapat ditulis ({error}); ekspor dengan Metadata diatur ke Tidak Ada untuk menghilangkannya",
   "the photos in view": "foto yang terlihat",
   "the plug-in worker stopped unexpectedly": "proses plug-in berhenti secara tak terduga",

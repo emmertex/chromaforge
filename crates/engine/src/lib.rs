@@ -799,6 +799,8 @@ pub struct Session {
     /// Ops handed to the catalog log so far (a running count): a command that saved its own changes while it ran
     /// (an import commits in batches) still waits for them to reach the disk before it reports success (#1359).
     logged_ops: u64,
+    /// What the running command saved before it ended ([`embedded_sync`]), for the report of what it changed.
+    saved_early: Vec<Op>,
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
@@ -1270,6 +1272,7 @@ impl Session {
             workflow: Default::default(),
             pending_log: Vec::new(),
             logged_ops: 0,
+            saved_early: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             depth: 0,
@@ -1507,10 +1510,18 @@ impl Session {
         let (commits_before, silent_before) = (self.commits, self.silent_changes);
         // where the view stood, and the history: a command that changes the view and leaves the history as it was is navigation
         let navigating = (self.depth == 0 && self.record_view_steps).then(|| (self.view_state(), self.undo_mark(), self.redo.len()));
+        if self.depth == 0 {
+            self.saved_early.clear();
+        }
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // (a command can save what it changed while it runs, which takes it off the queue: `log_start` is where what is
+        // still queued of this command begins, `queued_start` where it began when the command did)
+        let queued_start = log_start;
+        let saved = usize::try_from(self.logged_ops.wrapping_sub(logged_before)).unwrap_or(usize::MAX);
+        let log_start = queued_start.saturating_sub(saved);
         // A torn or panicked apply left the records half changed: nothing of them is saved, written beside the originals
         // (the automatic version and the sidecar auto-write below would) or sent anywhere. The library is opened again
         // from what is on disk, if it can be now, and the command did not succeed whatever it said.
@@ -1585,7 +1596,7 @@ impl Session {
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             // (ops it saved while it ran count too: an import hands its batches to the log as it goes, which left
             // nothing queued here and skipped the wait, reporting success before the import was on disk, #1359)
-            let produced = self.pending_log.len() > log_start || self.logged_ops != logged_before;
+            let produced = self.pending_log.len() > queued_start || self.logged_ops != logged_before;
             let mut persisted = self.persist();
             if persisted.is_ok() && produced && self.wait_for_catalog_log {
                 persisted = self.flush_catalog();
@@ -1606,8 +1617,10 @@ impl Session {
         if change_report::is_background(id) {
             return;
         }
-        let logged = self.pending_log.get(log_start..).unwrap_or_default();
-        let (photos, kind, live) = match change_report::summarize(logged) {
+        // (with what the command saved while it ran)
+        let mut logged = std::mem::take(&mut self.saved_early);
+        logged.extend_from_slice(self.pending_log.get(log_start..).unwrap_or_default());
+        let (photos, kind, live) = match change_report::summarize(&logged) {
             Some((n, k)) => (n, k, false),
             None if self.silent_changes != silent_before => {
                 // a drag or a turning dial: the active photo, and the ones moving along
@@ -1786,7 +1799,12 @@ impl Session {
                         pixels: before.map(|p| media::content_key(p)),
                     });
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } => {
+                Op::SetFile { id, .. } => {
+                    seen.invalidated.push(*id);
+                    seen.moved.push(*id);
+                    seen.renamed.push(*id);
+                }
+                Op::Relink { id, .. } => {
                     seen.invalidated.push(*id);
                     seen.moved.push(*id);
                 }
@@ -1810,7 +1828,13 @@ impl Session {
 
     /// What `apply_through` does after the catalog took an op: forget what the session cached of the photos it replaced.
     fn after_apply(&mut self, seen: Applying) {
-        let Applying { invalidated, replaced, moved, added_photo } = seen;
+        let Applying { invalidated, replaced, moved, renamed, added_photo } = seen;
+        // (the app renamed or moved these files itself: a running job over image files reads them where they are now)
+        if !renamed.is_empty() {
+            let (renamed, cat) = (renamed.into_iter().collect::<std::collections::HashSet<_>>(), &self.catalog);
+            self.embedded_run
+                .follow(|id, _| renamed.contains(&id).then(|| cat.photo(id).and_then(|p| sidecar::file_path(p)).map(str::to_string)).flatten());
+        }
         for id in invalidated {
             self.media.forget(id);
         }
@@ -3667,6 +3691,8 @@ struct Applying {
     replaced: Vec<ReplacedFile>,
     /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
     moved: Vec<PhotoId>,
+    /// Those of them whose file the app renamed or moved itself, rather than being pointed at another.
+    renamed: Vec<PhotoId>,
     added_photo: bool,
 }
 

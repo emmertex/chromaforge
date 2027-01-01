@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "ორიგინალი, XMP-საიდკარით",
   "the photo changed while its file was being read: read it again": "ფოტო მისი ფაილის წაკითხვისას შეიცვალა: წაიკითხეთ ხელახლა",
   "the photo was moved or changed since this was planned": "დაგეგმვის შემდეგ ფოტო გადატანილია ან შეცვლილია",
+  "not written: the catalog could not be saved": "არ ჩაიწერა: კატალოგის შენახვა ვერ მოხერხდა",
+  "it is the same file as another photo, which is written": "ეს იგივე ფაილია, რაც სხვა ფოტოს აქვს, და მისთვის იწერება",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "ფოტოს Exif მეტამონაცემები ვერ ჩაიწერა ({error}); მათ გამოსატოვებლად გაიტანეთ პარამეტრით „მეტამონაცემები: არცერთი“",
   "the photos in view": "ხედში არსებული ფოტოები",
   "the plug-in worker stopped unexpectedly": "დანამატის დამმუშავებელი მოულოდნელად გაჩერდა",

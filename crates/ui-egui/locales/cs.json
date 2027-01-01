@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "originál, se sidecarem XMP",
   "the photo changed while its file was being read: read it again": "fotka se změnila během čtení jejího souboru: načtěte ji znovu",
   "the photo was moved or changed since this was planned": "fotka byla od naplánování přesunuta nebo změněna",
+  "not written: the catalog could not be saved": "nezapsáno: katalog se nepodařilo uložit",
+  "it is the same file as another photo, which is written": "je to stejný soubor jako u jiné fotografie, který se zapisuje",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "metadata Exif fotografie se nepodařilo zapsat ({error}); chcete-li je vynechat, exportujte s volbou Metadata nastavenou na Žádná",
   "the photos in view": "fotografie v zobrazení",
   "the plug-in worker stopped unexpectedly": "pracovní vlákno zásuvného modulu se nečekaně zastavilo",

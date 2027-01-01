@@ -7596,6 +7596,8 @@
   "the original, with an XMP sidecar": "原始文件,附 XMP 边车文件",
   "the photo changed while its file was being read: read it again": "读取文件时照片发生了更改：请重新读取",
   "the photo was moved or changed since this was planned": "自计划此操作以来，照片已被移动或更改",
+  "not written: the catalog could not be saved": "未写入：无法保存目录",
+  "it is the same file as another photo, which is written": "它与另一张照片是同一个文件，文件按那张照片写入",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "无法写入照片的 Exif 元数据（{error}）；如需省略，请将元数据设为“无”后导出",
   "the photos in view": "视图中的照片",
   "the plug-in worker stopped unexpectedly": "插件工作线程意外停止",

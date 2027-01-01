@@ -2922,7 +2922,7 @@ fn no_two_files_are_replaced_at_once() {
     let r = pump_out(&mut s);
     assert_eq!(r["result"]["written"].as_u64(), Some(1), "{r}");
     assert_eq!((stated(&src.join("a.jpg")).title.as_deref(), stated(&src.join("b.jpg")).title.as_deref()), (Some("A here"), Some("B here")));
-    assert_eq!((status(&mut s, a).0.as_str(), status(&mut s, b).0.as_str()), ("catalogNewer", "inSync"), "the first one's word was dropped");
+    assert_eq!((status(&mut s, a).0.as_str(), status(&mut s, b).0.as_str()), ("inSync", "inSync"), "the first one's word is taken in when it comes");
     let r = s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
     assert_eq!((r["counts"]["inSync"].as_u64(), r["pending"].as_u64()), (Some(2), Some(0)), "{r}");
 }
@@ -2969,10 +2969,18 @@ fn a_stopped_write_records_the_file_it_had_begun_to_replace() {
         let r = pump_out(&mut s);
         let n = u64::from(answers);
         assert_eq!((r["result"]["cancelled"].as_bool(), r["result"]["written"].as_u64()), (Some(true), Some(n)), "{r}");
-        assert!(!s.embedded_wants_pump() && s.activity.list().is_empty());
+        // (without an answer the job is over all the same, and the word on the file is still to be taken in)
+        assert!(s.activity.list().is_empty());
+        assert_eq!(s.embedded_wants_pump(), !answers);
         assert_eq!(status(&mut s, a), if answers { ("inSync".to_string(), false) } else { ("catalogNewer".to_string(), true) });
         s.hold_embedded_work(None);
         until("the file is replaced", written);
+        let began = Instant::now();
+        while s.embedded_wants_pump() {
+            s.execute("photo.embeddedMetadataPump", &json!({"budgetMs": 10})).unwrap();
+            assert!(began.elapsed() < T, "the word on the file was never taken in");
+        }
+        assert_eq!(status(&mut s, a), ("inSync".to_string(), false));
         let titles = ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
         assert_eq!(titles, ["A here", "B"], "the next one is not begun");
     }
@@ -3015,7 +3023,7 @@ fn a_photo_changed_while_its_file_is_read_is_looked_at_again() {
     s.execute("photo.checkEmbeddedMetadata", &start).unwrap();
     hang(&mut s, Stage::Read);
     let elsewhere = Source::File { path: "/somewhere/else.jpg".into() };
-    s.commit("Relink", Op::SetFile { id, file_name: "else.jpg".into(), source: elsewhere }).unwrap();
+    s.commit("Relink", Op::Relink { id, file_name: "else.jpg".into(), source: elsewhere, format: None }).unwrap();
     let stamp = s.catalog.photo(id).unwrap().embedded.clone();
     s.hold_embedded_work(None);
     let r = pump_out(&mut s);
@@ -3039,8 +3047,9 @@ fn rename(s: &mut Session, id: PhotoId) -> crate::Result<Value> {
     s.execute("photo.rename", &json!({"ids": [id.0], "template": "moved"}))
 }
 
-/// A photo whose file is renamed, moved back by an undo or sent to the trash, or that leaves the catalog, right before its
-/// new file would take the old one's place: nothing appears at the old name, and the file stays as it was.
+/// A photo whose file is sent to the trash, or that leaves the catalog, right before its new file would take the old one's
+/// place: nothing appears at the old name, and the file stays as it was. One that is renamed, or renamed back by an undo,
+/// is written where it is then.
 #[test]
 fn a_file_the_app_moves_or_deletes_while_it_is_written_does_not_come_back() {
     type Act = fn(&mut Session, PhotoId);
@@ -3052,13 +3061,14 @@ fn a_file_the_app_moves_or_deletes_while_it_is_written_does_not_come_back() {
         let op = s.catalog.delete_photos_permanently_ops(&[id]);
         s.commit("Remove from Catalog", op).unwrap();
     };
-    let cases: [(&str, Act, Act, &[&str]); 4] = [
-        ("rename", nothing, renamed, &["b.jpg", "moved.jpg"]),
-        ("undo", renamed, undone, &["a.jpg", "b.jpg"]),
-        ("delete", nothing, deleted, &["b.jpg"]),
-        ("remove", nothing, removed, &["a.jpg", "b.jpg"]),
+    // (what happens before and during the write, the files there are then, and the one that is written)
+    let cases: [(&str, Act, Act, &[&str], Option<&str>); 4] = [
+        ("rename", nothing, renamed, &["b.jpg", "moved.jpg"], Some("moved.jpg")),
+        ("undo", renamed, undone, &["a.jpg", "b.jpg"], Some("a.jpg")),
+        ("delete", nothing, deleted, &["b.jpg"], None),
+        ("remove", nothing, removed, &["a.jpg", "b.jpg"], None),
     ];
-    for (what, before, meanwhile, left) in cases {
+    for (what, before, meanwhile, left, written) in cases {
         let bin = temp_dir(&format!("emb-move-{what}-bin"));
         let (src, mut s, a, _) = pair(&format!("move-{what}"));
         s.trash = Some(trash_into(&bin));
@@ -3069,11 +3079,14 @@ fn a_file_the_app_moves_or_deletes_while_it_is_written_does_not_come_back() {
         meanwhile(&mut s, a);
         s.hold_embedded_work(None);
         let r = pump_out(&mut s);
-        assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(0), Some(1)), "{what}: {r}");
-        assert!(r["result"]["photos"][0]["error"].as_str().is_some_and(|why| why.contains("moved or changed")), "{what}: {r}");
+        let n = u64::from(written.is_some());
+        assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(n), Some(1 - n)), "{what}: {r}");
+        if written.is_none() {
+            assert!(r["result"]["photos"][0]["error"].as_str().is_some_and(|why| why.contains("moved or changed")), "{what}: {r}");
+        }
         assert_eq!(listing(&src), left, "{what}");
         for name in left {
-            assert_ne!(stated(&src.join(name)).title.as_deref(), Some("A here"), "{what}: {name}");
+            assert_eq!(stated(&src.join(name)).title.as_deref() == Some("A here"), written == Some(name), "{what}: {name}");
         }
     }
 }
@@ -3112,7 +3125,6 @@ fn a_folder_moves_only_without_the_new_file_of_a_write() {
             let id = only(&s);
             edit(&mut s, id, |m| m.title = "A here".into());
             before(&mut s, &trip).unwrap();
-            let all = json!({"ids": [id.0], "confirm": true, "overwrite": true});
             write(&mut s, json!({"ids": [id.0], "confirm": true, "overwrite": true, "background": true}));
             hang(&mut s, stage);
             assert_eq!(listing(&from).len(), 2, "{what}, {stage:?}: the new file is beside the old one");
@@ -3128,8 +3140,8 @@ fn a_folder_moves_only_without_the_new_file_of_a_write() {
             assert_eq!(listing(&to), ["a.jpg"], "{what}, {stage:?}");
             assert_eq!(stated(&to.join("a.jpg")).title.as_deref(), Some("A"), "{what}, {stage:?}");
             let r = pump_out(&mut s);
-            assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(0), Some(1)), "{what}, {stage:?}: {r}");
-            assert_eq!(write(&mut s, all)["written"].as_u64(), Some(1), "{what}, {stage:?}");
+            // (and the photo is written where it is now)
+            assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(1), Some(0)), "{what}, {stage:?}: {r}");
             assert_eq!((listing(&to), stated(&to.join("a.jpg")).title), (vec!["a.jpg".to_string()], Some("A here".to_string())));
         }
     }
@@ -3398,6 +3410,173 @@ fn edits_of_unchecked_photos_wait_where_no_quit_could_write() {
     assert_eq!(s.embedded_pending(), (1, 1));
 }
 
+/// A library on disk with `a.jpg` ("A") and `b.jpg` ("B") from a folder of their own, both checked and then edited in the
+/// catalog: the folder, the library's folder, the session, the photos.
+fn waiting_pair(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session, PhotoId, PhotoId) {
+    let (src, lib) = (temp_dir(&format!("emb-{tag}-src")), temp_dir(&format!("emb-{tag}-lib")));
+    jpeg(&src.join("a.jpg"), Some(&packet(1, "A")), None);
+    jpeg(&src.join("b.jpg"), Some(&packet(1, "B")), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (a, b) = (id("a.jpg"), id("b.jpg"));
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    edit(&mut s, a, |m| m.title = "A here".into());
+    edit(&mut s, b, |m| m.title = "B here".into());
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    (src, lib, s, a, b)
+}
+
+/// The content hash of the file at `path`.
+fn content_hash(path: &Path) -> String {
+    lcc_preview::hash_bytes(&std::fs::read(path).unwrap()).to_string()
+}
+
+/// The catalog describes the file at `path` as photo `id`'s, and the two sides agree.
+fn recorded(s: &mut Session, id: PhotoId, path: &Path) -> bool {
+    s.catalog.photo(id).unwrap().content_hash.as_deref() == Some(content_hash(path).as_str()) && status(s, id).0 == "inSync"
+}
+
+/// Each file's record is in the library's log before the next file is replaced: a command, or an app, that is cut off
+/// keeps what it had done.
+#[test]
+fn a_written_files_record_is_saved_before_the_next_file_is_replaced() {
+    for durable in [true, false] {
+        let (src, lib, mut s, a, b) = waiting_pair(&format!("saved-each-{durable}"));
+        s.wait_for_catalog_log = durable;
+        let (first, log) = (src.join("a.jpg"), lib.join("catalog.log"));
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let r = {
+            let seen = std::rc::Rc::clone(&seen);
+            let _look = Meanwhile::new(move |path| {
+                if path.file_name().is_some_and(|name| name == "b.jpg") {
+                    let hash = content_hash(&first);
+                    let logged = || String::from_utf8_lossy(&std::fs::read(&log).unwrap()).contains(&hash);
+                    // (handed to the log's thread where the command does not wait for it: that takes a moment)
+                    let began = Instant::now();
+                    while !durable && !logged() && began.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    seen.set(logged());
+                }
+            });
+            write(&mut s, json!({"ids": [a.0, b.0], "confirm": true}))
+        };
+        assert_eq!(r["written"].as_u64(), Some(2), "{r}");
+        assert!(seen.get(), "durable {durable}: the first file's record was not in the log yet");
+        s.close_library().unwrap();
+    }
+}
+
+/// When the catalog cannot save the record of a file that was replaced, no other file is replaced.
+#[test]
+fn nothing_more_is_written_once_a_record_cannot_be_saved() {
+    let (src, lib, mut s, a, b) = waiting_pair("unsaved");
+    let r = {
+        let _full = lcc_catalog::fail_log_writes_under(&lib);
+        s.execute("photo.writeMetadataToImageFiles", &json!({"ids": [a.0, b.0], "confirm": true}))
+    };
+    // (the command says so, as a whole or photo by photo: which, depends on whether a snapshot has saved the record since)
+    match &r {
+        Ok(r) => {
+            assert!(r["photos"][0]["why"].as_str().is_some_and(|why| why.starts_with(crate::embedded_sync::reasons::NOT_RECORDED)), "{r}");
+            assert_eq!(r["photos"][1]["error"].as_str(), Some(crate::embedded_sync::reasons::CATALOG_UNSAVED), "{r}");
+        }
+        Err(e) => assert!(matches!(e, crate::EngineError::NotSaved(_) | crate::EngineError::DiskFull(_)), "{e}"),
+    }
+    let titles = || ["a.jpg", "b.jpg"].map(|name| stated(&src.join(name)).title.unwrap());
+    assert_eq!(titles(), ["A here", "B"]);
+    // with room again the record is saved, and the rest can be written
+    assert_eq!(write(&mut s, json!({"ids": [a.0, b.0], "confirm": true}))["written"].as_u64(), Some(1));
+    assert_eq!(titles(), ["A here", "B here"]);
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    assert!(recorded(&mut s, a, &src.join("a.jpg")) && recorded(&mut s, b, &src.join("b.jpg")));
+    s.close_library().unwrap();
+}
+
+/// A file that was replaced while nothing took in the word on it is recorded when the library closes, also when the job
+/// was stopped first (Quit Without Writing).
+#[test]
+fn closing_the_library_records_a_file_that_was_replaced() {
+    for stopped in [false, true] {
+        let (src, lib, mut s, a, b) = waiting_pair(&format!("close-records-{stopped}"));
+        write(&mut s, json!({"ids": [a.0, b.0], "confirm": true, "background": true}));
+        hang(&mut s, Stage::Replace);
+        if stopped {
+            s.embedded_stop();
+        }
+        s.hold_embedded_work(None);
+        until("the file is replaced", || stated(&src.join("a.jpg")).title.as_deref() == Some("A here"));
+        s.close_library().unwrap();
+        s.open_library(&lib, false).unwrap();
+        assert!(recorded(&mut s, a, &src.join("a.jpg")), "stopped {stopped}");
+        assert_eq!((stated(&src.join("b.jpg")).title.as_deref(), status(&mut s, b)), (Some("B"), ("catalogNewer".to_string(), true)));
+        s.close_library().unwrap();
+    }
+}
+
+/// A stopped job's file that the drive is slow with is recorded when the drive answers: by the pump, or as the app ends.
+#[test]
+fn a_stopped_jobs_file_is_recorded_when_the_drive_answers() {
+    for ending in [false, true] {
+        let (src, mut s, a, _) = pair(&format!("late-word-{ending}"));
+        s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+        edit(&mut s, a, |m| m.title = "A here".into());
+        write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+        hang(&mut s, Stage::Replace);
+        s.embedded_stop();
+        assert!(!s.embedded_job_running() && s.embedded_wants_pump() && s.activity.list().is_empty());
+        let r = s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+        assert_eq!(r, json!({"running": false, "waiting": true}));
+        s.hold_embedded_work(None);
+        if ending {
+            assert!(s.embedded_files_done(T));
+        } else {
+            let began = Instant::now();
+            while s.embedded_wants_pump() {
+                s.execute("photo.embeddedMetadataPump", &json!({})).unwrap();
+                assert!(began.elapsed() < T);
+            }
+        }
+        assert!(recorded(&mut s, a, &src.join("a.jpg")), "ending {ending}");
+    }
+}
+
+/// A file that was replaced is recorded before it is renamed, and the job says that it was written.
+#[test]
+fn a_file_renamed_right_after_it_was_replaced_keeps_its_record() {
+    let (src, mut s, a, _) = pair("rename-after");
+    s.execute("photo.checkEmbeddedMetadata", &json!({"scope": "all"})).unwrap();
+    edit(&mut s, a, |m| m.title = "A here".into());
+    write(&mut s, json!({"ids": [a.0], "confirm": true, "background": true}));
+    hang(&mut s, Stage::Replace);
+    s.hold_embedded_work(None);
+    until("the file is replaced", || stated(&src.join("a.jpg")).title.as_deref() == Some("A here"));
+    assert_eq!(rename(&mut s, a).unwrap()["renamed"], 1);
+    let r = pump_out(&mut s);
+    assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(recorded(&mut s, a, &src.join("moved.jpg")));
+}
+
+/// A photo whose file is renamed before its turn came is written under its new name.
+#[test]
+fn a_file_renamed_before_its_turn_is_written_under_its_new_name() {
+    let (src, mut s, a, b) = pair("rename-before-turn");
+    edit(&mut s, a, |m| m.title = "A here".into());
+    edit(&mut s, b, |m| m.title = "B here".into());
+    write(&mut s, json!({"ids": [a.0, b.0], "confirm": true, "overwrite": true, "background": true}));
+    hang(&mut s, Stage::Write);
+    rename(&mut s, b).unwrap();
+    s.hold_embedded_work(None);
+    let r = pump_out(&mut s);
+    assert_eq!((r["result"]["written"].as_u64(), r["result"]["failed"].as_u64()), (Some(2), Some(0)), "{r}");
+    assert_eq!(listing(&src), ["a.jpg", "moved.jpg"]);
+    assert_eq!(stated(&src.join("moved.jpg")).title.as_deref(), Some("B here"));
+    assert!(recorded(&mut s, b, &src.join("moved.jpg")));
+}
+
 /// A library photo of `photo.jpg` titled "Old", into which "New" was then written: the folder, the session, the photo, and
 /// the file's bytes as they were before the write (a card's copy, a backup).
 fn written_once(tag: &str) -> (lcc_testkit::TempDir, Session, PhotoId, Vec<u8>) {
@@ -3511,6 +3690,31 @@ fn synchronize_relinks_a_photo_to_its_file_from_before_the_write() {
     let p = s.catalog.photo(id).unwrap();
     assert!(!p.deleted);
     assert_eq!((p.content_hash.clone(), p.embedded.clone()), (Some(bytes_hash(&original)), None));
+}
+
+/// Two records of one file: a write touches the file once, says why not for the other, and both records describe the new
+/// file.
+#[test]
+fn a_file_that_two_photos_name_is_written_once() {
+    for confirm in [false, true] {
+        let (src, mut s, a, b) = pair(&format!("twins-{confirm}"));
+        std::fs::remove_file(src.join("b.jpg")).unwrap();
+        s.execute("photo.relink", &json!({"id": b.0, "path": src.join("a.jpg").to_string_lossy()})).unwrap();
+        edit(&mut s, a, |m| m.title = "A here".into());
+        edit(&mut s, b, |m| m.title = "B here".into());
+        let r = write(&mut s, json!({"ids": [a.0, b.0], "confirm": confirm, "overwrite": true}));
+        assert_eq!(r["plan"]["write"].as_u64(), Some(1), "confirm {confirm}: {r}");
+        assert_eq!(r["written"].as_u64().unwrap_or(0), u64::from(confirm), "{r}");
+        assert_eq!(r["photos"][1]["why"].as_str(), Some(crate::embedded_sync::reasons::SAME_FILE), "confirm {confirm}: {r}");
+        if confirm {
+            assert_eq!(stated(&src.join("a.jpg")).title.as_deref(), Some("A here"));
+            let bytes = std::fs::read(src.join("a.jpg")).unwrap();
+            for id in [a, b] {
+                let p = s.catalog.photo(id).unwrap();
+                assert_eq!((p.content_hash.clone(), p.file_size), (Some(bytes_hash(&bytes)), bytes.len() as u64), "{id:?}");
+            }
+        }
+    }
 }
 
 /// A folder located at another one: a file there of another length than the one on record is not taken for the one the

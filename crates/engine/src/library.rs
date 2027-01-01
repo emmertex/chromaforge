@@ -978,6 +978,10 @@ impl Session {
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
         self.settle_queued_sidecar_writes()?;
+        // (and what came of an image file being replaced is recorded in the library it is of)
+        if !self.record_replaced_files(crate::embedded_sync::PATIENCE) {
+            log::warn!("opening a library: an image file of the last one is still being replaced; what comes of it is not recorded");
+        }
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
@@ -1653,6 +1657,10 @@ impl Session {
             return self.close_torn_library();
         }
         let _ = self.end_interaction();
+        // what came of an image file being replaced is recorded while this library is still open
+        if !self.record_replaced_files(crate::embedded_sync::PATIENCE) {
+            log::warn!("closing the library: an image file is still being replaced; what comes of it is not recorded");
+        }
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();

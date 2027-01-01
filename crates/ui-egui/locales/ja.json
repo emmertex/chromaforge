@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "オリジナル (XMP サイドカー付き)",
   "the photo changed while its file was being read: read it again": "ファイルの読み取り中に写真が変更されました。もう一度読み込んでください",
   "the photo was moved or changed since this was planned": "この処理の準備後に写真が移動または変更されました",
+  "not written: the catalog could not be saved": "書き込まれていません: カタログを保存できませんでした",
+  "it is the same file as another photo, which is written": "別の写真と同じファイルのため、その写真の内容が書き込まれます",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "写真の Exif メタデータを書き込めませんでした ({error})。省くにはメタデータを「なし」にして書き出してください",
   "the photos in view": "表示中の写真",
   "the plug-in worker stopped unexpectedly": "プラグインのワーカーが予期せず停止しました",

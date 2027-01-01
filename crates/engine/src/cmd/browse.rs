@@ -597,6 +597,8 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
     // a library folder chosen at or below it follows too, as a source or as a filter, and so do the folders of
     // several sources shown together
+    // and a running job over image files finds those it has still to do
+    s.embedded_run.follow(|_, path| moved_below(path, from, to));
     follow_library_folder(&mut s.library_folder, from, to);
     for m in &mut s.source_union {
         follow_library_folder(&mut m.folder, from, to);
@@ -621,11 +623,16 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
 /// way the filter does, by folder identity, so a differently spelled choice is not widened to
 /// the folder itself.
 fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str) {
-    let Some(c) = chosen.as_deref() else { return };
-    if let Some(rest) = lcc_catalog::query::folder_rest(c, from) {
-        // joined by the platform, so the result is spelled like `to` and like a path read from disk
-        *chosen = Some(rest.iter().fold(std::path::PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
+    if let Some(now) = chosen.as_deref().and_then(|c| moved_below(c, from, to)) {
+        *chosen = Some(now);
     }
+}
+
+/// Where `path`, at or below the folder `from`, is once that folder has become `to`; `None` for a path outside it.
+fn moved_below(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = lcc_catalog::query::folder_rest(path, from)?;
+    // joined by the platform, so the result is spelled like `to` and like a path read from disk
+    Some(rest.iter().fold(std::path::PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string())
 }
 
 /// `path` spelled the way the open library spells its own folder, when the two differ only in

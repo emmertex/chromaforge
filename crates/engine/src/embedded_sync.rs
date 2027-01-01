@@ -203,9 +203,26 @@ pub struct Run {
     /// Whose turn it is to replace a file. It stays when the library changes: a file of the last one may still be being
     /// replaced.
     gate: Arc<Gate>,
+    /// What is left of jobs that ended while a file of theirs was being replaced: the word on that file, which is
+    /// recorded when it comes ([`EmbeddedJob::park`]).
+    late: Vec<EmbeddedJob>,
 }
 
 impl Run {
+    /// The app moved files: the photos of the running job whose turn is still to come are read where `to` says they are
+    /// now (`None`: where they were). So are the files it has written, which it does not write again.
+    pub(crate) fn follow(&mut self, to: impl Fn(PhotoId, &str) -> Option<String>) {
+        let Some(job) = &mut self.job else { return };
+        for (id, path) in job.items.iter_mut().skip(job.next) {
+            if let Some(now) = to(*id, path) {
+                if job.taken.remove(path.as_str()) {
+                    job.taken.insert(now.clone());
+                }
+                *path = now;
+            }
+        }
+    }
+
     /// The library was closed or another opened: its job is dropped, without waiting for the file in hand.
     pub(crate) fn library_changed(&mut self) {
         *self = Run { gate: Arc::clone(&self.gate), ..Run::default() };
@@ -842,7 +859,7 @@ thread_local! {
 }
 
 /// Most time a call that waits for its files, or that moves files, gives a replace that was begun to end ([`Gate`]).
-const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+pub(crate) const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
 
 /// What goes on beside the originals.
 #[derive(Default)]
@@ -1137,13 +1154,19 @@ fn write_original(work: &Work, look: &Look, wanted: u16) -> std::result::Result<
 /// what was made from it stays the photo's (smart preview, thumbnails, embeddings), and an import knows a copy of the
 /// original for this photo. Not when the replaced file was not the one the catalog describes: what the catalog has was
 /// then made from another file, which could be another picture.
-fn describe_rewritten(cat: &Catalog, id: PhotoId, file: &NewFile, ops: &mut Vec<Op>) -> Vec<PhotoId> {
+fn describe_rewritten(cat: &Catalog, id: PhotoId, twins: &[PhotoId], file: &NewFile, ops: &mut Vec<Op>) -> Vec<PhotoId> {
     let Some(ph) = cat.photo(id) else { return Vec::new() };
     let mut family = Vec::new();
-    for p in std::iter::once(id).chain(cat.copies_of(id)).filter_map(|id| cat.photo(id)) {
-        if !crate::cmd::convert::shares_reload_source(p, ph) {
-            continue;
-        }
+    // the photo, and the other records that still name its file, each with its virtual copies
+    let path = crate::sidecar::file_path(ph);
+    let records = std::iter::once(ph).chain(twins.iter().filter_map(|twin| cat.photo(*twin)).filter(|twin| crate::sidecar::file_path(twin) == path));
+    let members = records.flat_map(|record| {
+        std::iter::once(record.id)
+            .chain(cat.copies_of(record.id))
+            .filter_map(|id| cat.photo(id))
+            .filter(move |p| crate::cmd::convert::shares_reload_source(p, record))
+    });
+    for p in members {
         let base = p.content_hash.as_deref().map(crate::sync::base_hash);
         if base.is_none_or(|base| base == file.was) {
             // (already one the app wrote: the original is the one before that)
@@ -1385,6 +1408,8 @@ struct Work {
     labels: LabelNames,
     how: How,
     permit: Arc<Permit>,
+    /// The job has written this file already, for another record of it: it is not written again.
+    written_already: bool,
 }
 
 /// What came of a [`Work`].
@@ -1465,6 +1490,9 @@ impl Work {
     fn write(&self, look: &Look, wanted: u16) -> std::result::Result<Made, Refusal> {
         if wanted == 0 {
             return Ok(Made::default());
+        }
+        if self.written_already {
+            return Err(Refusal::passing(reasons::SAME_FILE));
         }
         if self.how.confirm {
             return write_original(self, look, wanted);
@@ -1587,6 +1615,12 @@ pub struct EmbeddedJob {
     failed: Vec<PhotoId>,
     /// The result also names the photos behind its numbers (`groups`).
     groups: bool,
+    /// The catalog did not save the record of a file that was replaced: no other one is replaced.
+    unrecorded: bool,
+    /// The files that are written (or, unconfirmed, would be): two records of one file do not write it twice.
+    taken: std::collections::HashSet<String>,
+    /// The other records of a photo's file (one relinked to another's file), which change with it.
+    twins: std::collections::HashMap<PhotoId, Vec<PhotoId>>,
 }
 
 impl EmbeddedJob {
@@ -1608,9 +1642,40 @@ impl EmbeddedJob {
         } else {
             targets(s, command, p)?
         };
-        let mut job = EmbeddedJob {
+        let mut job = EmbeddedJob::empty(command, How { mode, confirm, overwrite, conflicts, mask });
+        job.groups = groups;
+        let mut seen = std::collections::HashSet::new();
+        for id in named {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(photo) = s.catalog.photo(id) else { continue };
+            job.ids.push(id);
+            match (photo.embedded_unsupported(), crate::sidecar::file_path(photo)) {
+                (None, Some(path)) => job.items.push((id, path.to_string())),
+                (why, _) => {
+                    job.stands(id, EmbeddedState::Unsupported);
+                    job.row(json!({"id": id.0, "state": EmbeddedState::Unsupported.key(), "why": why.unwrap_or("notAFile")}));
+                }
+            }
+        }
+        if mode.writes() {
+            job.find_twins(&s.catalog);
+        }
+        if !job.items.is_empty() {
+            let (kind, label) = mode.activity();
+            let task = s.activity.start(kind, label, Cancel::Yes);
+            task.progress(0, job.items.len() as u64);
+            job.task = Some(task);
+        }
+        Ok(job)
+    }
+
+    /// A job that has nothing to do yet.
+    fn empty(command: &'static str, how: How) -> EmbeddedJob {
+        EmbeddedJob {
             command,
-            how: How { mode, confirm, overwrite, conflicts, mask },
+            how,
             worker: None,
             hand: None,
             tries: 0,
@@ -1631,30 +1696,60 @@ impl EmbeddedJob {
             written: 0,
             unchanged: 0,
             failed: Vec::new(),
-            groups,
-        };
-        let mut seen = std::collections::HashSet::new();
-        for id in named {
-            if !seen.insert(id) {
-                continue;
+            groups: false,
+            unrecorded: false,
+            taken: Default::default(),
+            twins: Default::default(),
+        }
+    }
+
+    /// Notes the other records of the files to be written.
+    fn find_twins(&mut self, cat: &Catalog) {
+        let mut by_path: std::collections::HashMap<&str, Vec<PhotoId>> = self.items.iter().map(|(_, path)| (path.as_str(), Vec::new())).collect();
+        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
+            if let Some(ids) = crate::sidecar::file_path(p).and_then(|path| by_path.get_mut(path)) {
+                ids.push(p.id);
             }
-            let Some(photo) = s.catalog.photo(id) else { continue };
-            job.ids.push(id);
-            match (photo.embedded_unsupported(), crate::sidecar::file_path(photo)) {
-                (None, Some(path)) => job.items.push((id, path.to_string())),
-                (why, _) => {
-                    job.stands(id, EmbeddedState::Unsupported);
-                    job.row(json!({"id": id.0, "state": EmbeddedState::Unsupported.key(), "why": why.unwrap_or("notAFile")}));
+        }
+        for (id, path) in &self.items {
+            let others: Vec<PhotoId> = by_path.get(path.as_str()).into_iter().flatten().copied().filter(|other| other != id).collect();
+            if !others.is_empty() {
+                self.twins.insert(*id, others);
+            }
+        }
+    }
+
+    /// The job ends while a file is in hand. One that has not begun to be replaced is called off; for one that has, this
+    /// is what is left of the job, to take in the word on it when it comes. The job's row in the activity stack ends.
+    fn park(&mut self) -> Option<EmbeddedJob> {
+        let hand = self.hand.take()?;
+        if hand.permit.withdraw() {
+            return None;
+        }
+        Some(EmbeddedJob { hand: Some(hand), worker: self.worker.take(), ..EmbeddedJob::empty(self.command, self.how) })
+    }
+
+    /// Takes in what the worker says of the file in hand, within `wait`; `None` while it has not said anything.
+    fn hear(&mut self, s: &mut Session, wait: Duration) -> Option<Step> {
+        match self.word(wait) {
+            Ok(found) => {
+                // (dropped after the file is taken in: that takes the permit back, which would read as work given up)
+                let hand = self.hand.take();
+                let done = self.take_in(s, found);
+                drop(hand);
+                Some(if done { self.next_photo() } else { Step::Did })
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(hand) = self.hand.take() {
+                    self.broken(hand.id);
                 }
+                if self.next.saturating_add(1) < self.items.len() {
+                    self.worker = Worker::start();
+                }
+                Some(self.next_photo())
             }
         }
-        if !job.items.is_empty() {
-            let (kind, label) = mode.activity();
-            let task = s.activity.start(kind, label, Cancel::Yes);
-            task.progress(0, job.items.len() as u64);
-            job.task = Some(task);
-        }
-        Ok(job)
     }
 
     /// Photo `id` is in `state`.
@@ -1685,6 +1780,12 @@ impl EmbeddedJob {
         }
         if self.hand.is_none() {
             let Some((id, path)) = self.items.get(self.next).cloned() else { return Step::Over };
+            // (a file the catalog can't record is not replaced)
+            if self.unrecorded && self.how.replaces() {
+                self.failed.push(id);
+                self.row(json!({"id": id.0, "error": reasons::CATALOG_UNSAVED}));
+                return self.next_photo();
+            }
             // (files are going to the trash, on a worker: this could be one of them)
             if self.how.replaces() && crate::disk_delete::running(s) {
                 return Step::Waits;
@@ -1699,7 +1800,9 @@ impl EmbeddedJob {
             };
             let permit = Arc::new(Permit::new(&s.embedded_run.gate));
             let catalog = s.catalog.embedded_snapshot(&photo);
-            let work = Work { id, photo, path, catalog, labels: s.catalog.label_names(), how: self.how, permit: Arc::clone(&permit) };
+            let written_already = self.taken.contains(&path);
+            let work =
+                Work { id, photo, path, catalog, labels: s.catalog.label_names(), how: self.how, permit: Arc::clone(&permit), written_already };
             let Some(worker) = &self.worker else {
                 let found = work.run();
                 return if self.take_in(s, found) { self.next_photo() } else { Step::Did };
@@ -1708,23 +1811,7 @@ impl EmbeddedJob {
             // (a worker that is gone is noticed below)
             let _ = worker.to.send(work);
         }
-        match self.word(wait) {
-            Ok(found) => {
-                // (dropped after the file is taken in: that takes the permit back, which would read as work given up)
-                let hand = self.hand.take();
-                let done = self.take_in(s, found);
-                drop(hand);
-                if done { self.next_photo() } else { Step::Did }
-            }
-            Err(RecvTimeoutError::Timeout) => Step::Waits,
-            Err(RecvTimeoutError::Disconnected) => {
-                if let Some(hand) = self.hand.take() {
-                    self.broken(hand.id);
-                }
-                self.worker = Worker::start();
-                self.next_photo()
-            }
-        }
+        self.hear(s, wait).unwrap_or(Step::Waits)
     }
 
     /// What the worker says of the file it has, within `wait`.
@@ -1743,7 +1830,7 @@ impl EmbeddedJob {
     }
 
     /// The job was stopped: the photo in hand is given up, unless its file is being replaced, or was. What came of that is
-    /// recorded like the files before it, if the drive says so soon.
+    /// recorded like the files before it, if the drive says so soon, and when it says so otherwise.
     fn wind_up(&mut self, s: &mut Session, wait: Duration) -> Step {
         let Some(hand) = &mut self.hand else { return Step::Over };
         if hand.permit.withdraw() {
@@ -1751,18 +1838,13 @@ impl EmbeddedJob {
             return Step::Over;
         }
         let until = *hand.until.get_or_insert_with(|| web_time::Instant::now() + LAST_WORD);
-        let word = self.word(wait);
-        if matches!(word, Err(RecvTimeoutError::Timeout)) && web_time::Instant::now() < until {
-            return Step::Waits;
-        }
-        self.hand = None;
-        match word {
-            Ok(found) => {
-                if self.take_in(s, found) {
-                    self.next_photo();
-                }
+        if self.hear(s, wait).is_none() {
+            if web_time::Instant::now() < until {
+                return Step::Waits;
             }
-            Err(_) => log::warn!("an image file was still being replaced when its job was stopped: the next check says how it stands"),
+            if let Some(rest) = self.park() {
+                s.embedded_run.late.push(rest);
+            }
         }
         Step::Over
     }
@@ -1784,18 +1866,18 @@ impl EmbeddedJob {
     fn take_in(&mut self, s: &mut Session, found: Found) -> bool {
         let Found { work, came } = found;
         let id = work.id;
-        let Some(now) = s.catalog.photo(id).filter(|p| is_of(p, &work.path)).cloned() else {
-            // (a file that was replaced agrees with the values it was given, which the next check finds)
-            self.lost(id);
-            return true;
-        };
-        let same = Arc::ptr_eq(&now, &work.photo);
         // a file that was replaced is recorded by what it was given: an edit made since is newer than that
         let replaced = matches!(&came, Came::Seen(seen) if matches!(&seen.went, Went::ToFile { made: Ok(made), .. } if made.file.is_some()));
         // (given up for a file operation, not for good; each of those is a command, so this comes to an end)
         if work.permit.is_withdrawn() && !replaced {
             return false;
         }
+        let Some(now) = s.catalog.photo(id).filter(|p| is_of(p, &work.path)).cloned() else {
+            // (a file that was replaced agrees with the values it was given, which the next check finds)
+            self.lost(id);
+            return true;
+        };
+        let same = Arc::ptr_eq(&now, &work.photo);
         if !same && !replaced {
             self.tries = self.tries.saturating_add(1);
             if self.tries < TRIES {
@@ -1824,7 +1906,12 @@ impl EmbeddedJob {
             self.differing = self.differing.saturating_add(1);
         }
         match went {
-            Went::ToFile { made, unwritable } => self.written_into_file(s, id, &look, made, unwritable),
+            Went::ToFile { made, unwritable } => {
+                if made.as_ref().is_ok_and(|made| made.after.is_some()) {
+                    self.taken.insert(work.path.clone());
+                }
+                self.written_into_file(s, id, &look, made, unwritable)
+            }
             Went::ToCatalog { wanted, ops, after, held } => self.read_into_catalog(s, id, &look, wanted, ops, &after, held),
             Went::Neither(_) if self.how.mode == Mode::Check => {
                 self.row(json!({"id": id.0, "state": look.state.key(), "changed": names(look.differing)}));
@@ -1951,18 +2038,23 @@ impl EmbeddedJob {
                     let sha1 = file.sha1.clone().filter(|_| s.catalog.photo(id).is_some_and(|p| crate::cmd::convert::takes_sha1(p)));
                     let named = sha1.is_some();
                     ops.extend(sha1.map(|sha1| Op::SetSha1 { id, sha1: Some(sha1) }));
-                    let family = describe_rewritten(&s.catalog, id, &file, &mut ops);
-                    match s.apply_system(Op::Batch { ops }) {
-                        Ok(()) => {
-                            forget_older_stamps(s, id);
-                            if named {
-                                crate::cmd::convert::queue_link_check(s, &[id]);
-                            }
+                    let twins = self.twins.get(&id).map_or(&[][..], Vec::as_slice);
+                    let family = describe_rewritten(&s.catalog, id, twins, &file, &mut ops);
+                    let record = Op::Batch { ops };
+                    // (saved below, before the command ends: kept here for the report of what it changed)
+                    s.saved_early.push(record.clone());
+                    let applied = s.apply_system(record);
+                    if applied.is_ok() {
+                        forget_older_stamps(s, id);
+                        if named {
+                            crate::cmd::convert::queue_link_check(s, &[id]);
                         }
-                        Err(e) => {
-                            log::warn!("photo {}: its image file was written, but the catalog's record of it was not: {e}", id.0);
-                            row["why"] = json!(format!("{} {e}", reasons::NOT_RECORDED));
-                        }
+                    }
+                    // saved before the next file is touched, so that a command or an app that is cut off keeps it
+                    if let Err(e) = applied.and_then(|()| s.save_file_record()) {
+                        log::warn!("photo {}: its image file was written, but the catalog's record of it was not saved: {e}", id.0);
+                        row["why"] = json!(format!("{} {e}", reasons::NOT_RECORDED));
+                        self.unrecorded = true;
                     }
                     for id in family {
                         s.media.forget(id);
@@ -2092,6 +2184,9 @@ impl EmbeddedJob {
         if self.hand.is_some() {
             self.cancelled = true;
             self.wind_up(s, Duration::ZERO);
+            if let Some(rest) = self.park() {
+                s.embedded_run.late.push(rest);
+            }
         }
         let read = self.commit_reads(s)?;
         let (total, done) = (self.total(), self.done());
@@ -2145,6 +2240,7 @@ pub fn run(s: &mut Session, command: &'static str, mode: Mode, p: &Value) -> Res
     if let Some(stopped) = s.embedded_run.job.take_if(|j| j.task.as_ref().is_some_and(|t| t.is_cancelled())) {
         stopped.finish(s)?;
     }
+    s.take_late_words(Duration::ZERO);
     if s.embedded_run.job.is_some() {
         return Err(bad(command, "metadata in image files is already being worked on: let it finish, or stop it in the activity stack"));
     }
@@ -2305,10 +2401,16 @@ fn stamp_some(s: &mut Session) -> bool {
 /// job's thread for what is left of that time: with none it only takes in what is there, at most one photo.
 pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(10).min(1000));
+    s.take_late_words(Duration::ZERO);
     // (not once a read has gathered something: it takes over nothing for a photo whose record changed since)
     let stamping = s.embedded_run.job.as_ref().is_none_or(|job| job.reads.is_empty()) && stamp_some(s);
     let Some(mut job) = s.embedded_run.job.take() else {
-        return Ok(if stamping { json!({"running": false, "stamping": true}) } else { json!({"running": false}) });
+        return Ok(match (stamping, s.embedded_run.late.is_empty()) {
+            (true, _) => json!({"running": false, "stamping": true}),
+            // (a file of a stopped job is still being replaced: the caller asks again, in its own time)
+            (false, false) => json!({"running": false, "waiting": true}),
+            (false, true) => json!({"running": false}),
+        });
     };
     let began = web_time::Instant::now();
     // (the job is out of the session while it works, so a panic below drops it and its row)
@@ -2342,7 +2444,9 @@ impl Session {
     /// A frontend calls the pump (`photo.embeddedMetadataPump`) while this is true (the caller repeats it): for a job,
     /// or because the catalog changed and photos new to it may need a baseline.
     pub fn embedded_wants_pump(&self) -> bool {
-        self.embedded_run.job.is_some() || (lazy(self) && self.embedded_run.stamped_at != Some(self.catalog.revision))
+        self.embedded_run.job.is_some()
+            || !self.embedded_run.late.is_empty()
+            || (lazy(self) && self.embedded_run.stamped_at != Some(self.catalog.revision))
     }
 
     /// The photos whose catalog metadata waits to be written into their files, and how many of those can be tried now:
@@ -2374,32 +2478,83 @@ impl Session {
     }
 
     /// Stop and drop the running job, without waiting for the file in hand: it is not replaced any more, unless that has
-    /// begun. What was already written is recorded; what a read had gathered is not taken over.
+    /// begun. What was already written is recorded, and so is the file that was being replaced once the word on it comes
+    /// (the pump, and closing the library, take it in); what a read had gathered is not taken over.
     pub fn embedded_stop(&mut self) {
-        self.embedded_run.job = None;
+        if let Some(mut job) = self.embedded_run.job.take()
+            && let Some(rest) = job.park()
+        {
+            self.embedded_run.late.push(rest);
+        }
+    }
+
+    /// Saves the record of a file that was just replaced, as a command does what it changed when it ends: with
+    /// [`Session::wait_for_catalog_log`] it is durable on return, else it is handed to the log's thread.
+    fn save_file_record(&mut self) -> Result<()> {
+        self.persist()?;
+        if self.wait_for_catalog_log { self.flush_catalog() } else { Ok(()) }
+    }
+
+    /// Takes in what stopped jobs' drives said of the files they were replacing, waiting at most `patience`; `false` when a
+    /// word is still out.
+    pub(crate) fn take_late_words(&mut self, patience: Duration) -> bool {
+        let began = web_time::Instant::now();
+        for mut job in std::mem::take(&mut self.embedded_run.late) {
+            if job.hear(self, patience.saturating_sub(began.elapsed())).is_none() {
+                self.embedded_run.late.push(job);
+            }
+        }
+        self.embedded_run.late.is_empty()
+    }
+
+    /// Records what came of the files whose replace has begun, waiting at most `patience` for the drive's word: the one the
+    /// job has in hand, and those of jobs that are over. `false` when a word is still out. A file that has not begun is
+    /// called off (the job looks at it again). For before the records of these photos change or go.
+    pub(crate) fn record_replaced_files(&mut self, patience: Duration) -> bool {
+        // (a catalog an internal error left half changed takes nothing in)
+        if self.catalog.is_suspect() {
+            return true;
+        }
+        let began = web_time::Instant::now();
+        let mut heard = true;
+        if let Some(mut job) = self.embedded_run.job.take() {
+            if job.hand.as_ref().is_some_and(|hand| !hand.permit.withdraw()) {
+                heard = job.hear(self, patience).is_some();
+            }
+            self.embedded_run.job = Some(job);
+        }
+        self.take_late_words(patience.saturating_sub(began.elapsed())) && heard
     }
 
     /// Before files are moved, renamed or deleted: the file the background job has in hand is not replaced any more, so
     /// that the new one can't land at an old name, and its photo is looked at again afterwards. A replace that has begun,
-    /// be it of a job or library that is gone, is waited for; an error, with nothing to be moved, when it does not end.
-    pub(crate) fn settle_embedded_write(&self) -> Result<()> {
+    /// be it of a job or library that is gone, is waited for and recorded, while its record is still where the file is; an
+    /// error, with nothing to be moved, when it does not end.
+    pub(crate) fn settle_embedded_write(&mut self) -> Result<()> {
         self.call_off_embedded_write(|_| true);
-        if self.embedded_run.gate.free_within(PATIENCE) { Ok(()) } else { Err(still_writing()) }
+        let done = self.embedded_run.gate.free_within(PATIENCE) && self.record_replaced_files(PATIENCE);
+        if done { Ok(()) } else { Err(still_writing()) }
     }
 
     /// The same before a whole folder is renamed or moved: a new file that is being written beside an original would go
     /// along with the folder, and could not be taken away afterwards. The work that was given up is waited for until its
     /// file is gone.
-    pub fn settle_embedded_folders(&self) -> Result<()> {
+    pub fn settle_embedded_folders(&mut self) -> Result<()> {
         self.call_off_embedded_write(|_| true);
-        if self.embedded_run.gate.clear_within(PATIENCE) { Ok(()) } else { Err(still_writing()) }
+        let done = self.embedded_run.gate.clear_within(PATIENCE) && self.record_replaced_files(PATIENCE);
+        if done { Ok(()) } else { Err(still_writing()) }
     }
 
     /// The app is about to end: stops the job, and gives work that was given up until `timeout` to take the new file away
     /// it was writing beside an original. `false` when one may be left there, as on a drive that does not answer.
     pub fn embedded_files_done(&mut self, timeout: Duration) -> bool {
         self.embedded_stop();
-        self.embedded_run.gate.clear_within(timeout)
+        let began = web_time::Instant::now();
+        let clear = self.embedded_run.gate.clear_within(timeout);
+        if !self.take_late_words(timeout.saturating_sub(began.elapsed())) {
+            log::warn!("an image file was still being replaced: what came of it is not recorded, and the next check says how it stands");
+        }
+        clear
     }
 
     /// The file the background job has in hand is not replaced any more, if it is one of a photo `of` says yes to and that

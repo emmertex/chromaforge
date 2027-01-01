@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "originalet, med en XMP-sidfilspar",
   "the photo changed while its file was being read: read it again": "bilden ändrades medan dess fil lästes: läs in den igen",
   "the photo was moved or changed since this was planned": "bilden har flyttats eller ändrats sedan detta planerades",
+  "not written: the catalog could not be saved": "inte skrivet: katalogen kunde inte sparas",
+  "it is the same file as another photo, which is written": "det är samma fil som för ett annat foto, och den skrivs för det",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "fotots Exif-metadata kunde inte skrivas ({error}); exportera med Metadata inställt på Inga för att utelämna dem",
   "the photos in view": "bilderna i vyn",
   "the plug-in worker stopped unexpectedly": "tilläggets arbetstråd stannade oväntat",

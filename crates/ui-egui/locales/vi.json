@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "bản gốc, kèm tệp sidecar XMP",
   "the photo changed while its file was being read: read it again": "ảnh đã thay đổi trong khi đang đọc tệp: hãy đọc lại",
   "the photo was moved or changed since this was planned": "ảnh đã được di chuyển hoặc thay đổi kể từ khi lên kế hoạch",
+  "not written: the catalog could not be saved": "chưa ghi: không thể lưu danh mục",
+  "it is the same file as another photo, which is written": "đây là cùng một tệp với ảnh khác, ảnh được ghi vào tệp",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "không ghi được siêu dữ liệu Exif của ảnh ({error}); hãy xuất với Siêu dữ liệu đặt là Không để bỏ qua",
   "the photos in view": "các ảnh trong chế độ xem",
   "the plug-in worker stopped unexpectedly": "tiến trình của plugin dừng bất ngờ",

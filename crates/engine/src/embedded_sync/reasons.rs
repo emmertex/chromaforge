@@ -27,6 +27,8 @@ reasons! {
     FILE_CHANGED = "the file changed while it was being read: try again";
     PHOTO_GONE = "the photo was moved or changed since this was planned";
     PHOTO_CHANGED = "the photo changed while its file was being read: read it again";
+    /// Two records of one file: the job writes it for the first.
+    SAME_FILE = "it is the same file as another photo, which is written";
     INTERNAL = "an internal error ended the work on its file";
     /// A sync leaves a photo both sides changed.
     CONFLICT = "both sides changed: say which one wins";
@@ -42,6 +44,8 @@ reasons! {
     ALSO_CHANGES = "writing it would also change what the file says of:";
     /// The error follows.
     NOT_RECORDED = "the file was written, but the catalog could not record it:";
+    /// The rest of a job after one of those.
+    CATALOG_UNSAVED = "not written: the catalog could not be saved";
     /// [`lcc_catalog::safe_file`] left the original.
     CHANGED_MEANWHILE = lcc_catalog::safe_file::CHANGED_MEANWHILE;
     READ_BACK_DIFFERENT = lcc_catalog::safe_file::READ_BACK_DIFFERENT;

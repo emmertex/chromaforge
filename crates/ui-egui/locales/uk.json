@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "оригінал з XMP-сайдкаром",
   "the photo changed while its file was being read: read it again": "фото змінилося під час читання його файлу: прочитайте його знову",
   "the photo was moved or changed since this was planned": "фото переміщено або змінено після планування",
+  "not written: the catalog could not be saved": "не записано: не вдалося зберегти каталог",
+  "it is the same file as another photo, which is written": "це той самий файл, що й в іншої фотографії, для якої він записується",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "не вдалося записати метадані Exif фото ({error}); щоб пропустити їх, експортуйте з параметром «Метадані: немає»",
   "the photos in view": "фотографії у поданні",
   "the plug-in worker stopped unexpectedly": "робочий потік плагіна несподівано зупинився",

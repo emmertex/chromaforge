@@ -7595,6 +7595,8 @@
   "the original, with an XMP sidecar": "l'original, avec un sidecar XMP",
   "the photo changed while its file was being read: read it again": "la photo a changé pendant la lecture de son fichier : relisez-la",
   "the photo was moved or changed since this was planned": "la photo a été déplacée ou modifiée depuis la planification",
+  "not written: the catalog could not be saved": "non écrit : le catalogue n'a pas pu être enregistré",
+  "it is the same file as another photo, which is written": "c'est le même fichier que celui d'une autre photo, pour laquelle il est écrit",
   "the photo's Exif metadata could not be written ({error}); export with Metadata set to None to leave it out": "les métadonnées Exif de la photo n’ont pas pu être écrites ({error}) ; exportez avec Métadonnées réglé sur Aucune pour les omettre",
   "the photos in view": "les photos affichées",
   "the plug-in worker stopped unexpectedly": "le processus du module s’est arrêté de façon inattendue",
