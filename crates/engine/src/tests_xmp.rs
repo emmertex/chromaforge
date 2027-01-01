@@ -3303,3 +3303,39 @@ fn reading_a_sidecar_that_is_not_utf8_says_which_file_and_why() {
     }
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A label Lightroom wrote in its own language, taken off here, stays off: the next read must not bring it back.
+#[test]
+fn clearing_a_label_read_from_lightrooms_german_name_takes_the_name_out_of_the_sidecar() {
+    // cleared after a save with the colour, and cleared straight after the import
+    for saved_first in [true, false] {
+        clear_a_german_label(saved_first);
+    }
+}
+
+fn clear_a_german_label(saved_first: bool) {
+    let dir = temp_dir(&format!("german-label-cleared-{saved_first}"));
+    let file = dir.join("a.png");
+    write_png(&file, 3);
+    let sidecar = dir.join("a.xmp");
+    let xmp = lcc_meta::write_xmp(&lcc_meta::Metadata { label: Some("Lila".into()), ..Default::default() }, None);
+    std::fs::write(&sidecar, xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let label = |s: &Session| s.catalog.photo(id).unwrap().label;
+    assert_eq!(label(&s), Some(ColorLabel::Purple));
+    let save = |s: &mut Session| {
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        std::fs::read_to_string(&sidecar).unwrap()
+    };
+    // saved with its colour, the name stays as Lightroom wrote it
+    if saved_first {
+        assert!(save(&mut s).contains("Lila"));
+    }
+    s.execute("photo.label", &json!({"ids": [id.0], "label": "none"})).unwrap();
+    let after = save(&mut s);
+    assert!(!after.contains("Lila"), "saved first: {saved_first}: {after}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(label(&s), None);
+}

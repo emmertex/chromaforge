@@ -129,6 +129,37 @@ fn a_new_photo_with_a_label_name_that_means_nothing_here_has_none_and_is_listed(
     assert!(all[0]["reason"].as_str().unwrap().contains("“Approved”"), "{all:?}");
 }
 
+/// Lightroom keeps a label as the name its label set gives it, which is in the language it ran in.
+#[test]
+fn lightrooms_default_label_names_in_other_languages_import_as_their_colours() {
+    use ColorLabel::{Blue, Green, Purple, Red, Yellow};
+    let cases = [
+        ("Rot", Red),
+        ("Gelb", Yellow),
+        ("Grün", Green),
+        // the same name with the accent as a separate character
+        ("Gru\u{308}n", Green),
+        ("Blau", Blue),
+        ("Lila", Purple),
+        (" lila ", Purple),
+        ("Rouge", Red),
+        ("イエロー", Yellow),
+        ("자주", Purple),
+        ("Фиолетовый", Purple),
+    ];
+    let (_dir, mut s) = on_disk("localized-labels");
+    let data = catalog_of((1..).zip(cases).map(|(id, _)| plain(id, 0, 0)).collect());
+    let mut data = data;
+    for (photo, (name, _)) in data.photos.iter_mut().zip(cases) {
+        photo.image.insert("colorLabels".into(), json!(name));
+    }
+    let ended = import(&mut s, &data, false);
+    for (n, (name, colour)) in (1..).zip(cases) {
+        assert_eq!(s.catalog.photo(at_path(&s, &format!("/lr/{n:04}.jpg"))[0]).unwrap().label, Some(colour), "{name}");
+    }
+    assert!(lines(&s, ended.import).is_empty(), "every name was understood");
+}
+
 #[test]
 fn a_rating_outside_none_to_five_is_held_to_it() {
     let (_dir, mut s) = on_disk("rating-bounds");

@@ -3868,7 +3868,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 p.meta = info.meta;
                 p.rating = info.rating;
                 p.flag = info.flag;
-                p.label = info.label_text.as_deref().and_then(|t| s.catalog.label_from_name(t)).or(info.label);
+                p.label = info.label_text.as_deref().and_then(|t| s.catalog.label_from_file(t)).or(info.label);
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 // a raw imported with companions on: the JPEG beside it is not a photo of its own
