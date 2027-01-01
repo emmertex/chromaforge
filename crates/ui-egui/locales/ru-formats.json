@@ -369,6 +369,7 @@
   "Not emailed: {why}. The photos are in {dir}": "Не отправлено по почте: {why}. Фото находятся в {dir}",
   "Not in a collection on {device}": "Вне коллекций на {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Нет в резервной копии, так как ссылка ведёт в другое место: {names}",
+  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "Не распознано как файл этой фотографии, запись больше не ожидается: {n}",
   "Not selected, the photo has no matte for: {parts}": "Не выделено, в фото нет маски для: {parts}",
   "Not the full size: a {n} px version is shown": "Не полный размер: показана версия {n} px",
   "Not updated automatically: {reason}": "Не обновляется автоматически: {reason}",

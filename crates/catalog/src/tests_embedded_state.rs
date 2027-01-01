@@ -218,6 +218,61 @@ fn a_repointed_record_keeps_of_the_file_only_what_the_new_one_says_too() {
     }
 }
 
+/// A detached record has nothing to compare with, holds nothing waiting, and stays so through all that is recorded on it
+/// until the app has written the file or taken values from it.
+#[test]
+fn a_detached_record_holds_nothing_waiting_until_it_is_attached() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let (catalog, prints) = side(&cat, id);
+    let edited = EmbeddedSnapshot { rating: 3, ..catalog.clone() }.canonical();
+    let detached = EmbeddedStamp::detached();
+    assert!(detached.is_detached() && detached.catalog.is_empty() && detached.file.is_empty());
+    assert!(!EmbeddedStamp::default().is_detached());
+    // (with a baseline it would be pending: the mark alone holds it back)
+    let mut marked = EmbeddedStamp::provisional(&prints);
+    assert!(marked.pending(&edited.prints(), EMBEDDED_ALL));
+    marked.refused = EmbeddedStamp::detached().refused;
+    assert!(!marked.pending(&edited.prints(), EMBEDDED_ALL));
+    for fold in [0, 9] {
+        marked.set_refused(fold);
+        assert!(marked.is_detached(), "{fold}");
+    }
+    assert!(EmbeddedStamp::observed(Some(&marked), &edited, &catalog).is_detached());
+    assert!(EmbeddedStamp::failed(Some(&marked), EmbeddedProblem::Missing).is_detached());
+    assert!(marked.repointed(&edited, Some(&catalog), None).is_detached());
+    assert!(marked.repointed(&edited, None, None).is_detached());
+    marked.attach();
+    assert_eq!(marked.refused, 0);
+    assert!(marked.pending(&edited.prints(), EMBEDDED_ALL));
+    // neither touches a refusal of a record that is not detached
+    marked.set_refused(9);
+    marked.attach();
+    assert_eq!(marked.refused, 9);
+}
+
+/// A file agrees with a record's half of the file where it says, in every category that has one, what the file said at
+/// the baseline or at the last read.
+#[test]
+fn a_file_agrees_with_a_record_by_its_baseline_or_its_last_read() {
+    let mut record = baseline(5, 7);
+    let mut file = [7; 10];
+    assert!(record.file_says(&file));
+    file[TITLE] = 8;
+    assert!(!record.file_says(&file));
+    record.seen = vec![7; 10];
+    record.seen[TITLE] = 8;
+    assert!(record.file_says(&file), "as last read");
+    // a category with no half of the file's says nothing against it; one the file gives no print of does
+    record.file[TITLE] = 0;
+    file[TITLE] = 9;
+    assert!(record.file_says(&file));
+    file[RATING] = 0;
+    record.seen.clear();
+    assert!(!record.file_says(&file));
+    assert!(EmbeddedStamp::default().file_says(&[0; 10]));
+}
+
 /// A photo's file has one other form once the app has written into it: the content before, or the content written.
 #[test]
 fn a_written_file_has_another_form_either_way() {

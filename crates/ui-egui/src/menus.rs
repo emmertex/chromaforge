@@ -953,6 +953,20 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 }
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
+/// What to tell of the photos a command pointed at files it did not recognise as theirs, whose changes no longer wait to be
+/// written: nothing where there are none (`noLongerWaiting` in its result).
+pub(crate) fn waiting_note(result: &Value) -> Option<String> {
+    let n = result.get("noLongerWaiting").and_then(Value::as_u64).unwrap_or(0);
+    (n > 0).then(|| crate::i18n::tr_format!("Not recognized as the photo's file, so no longer waiting to be written: {n}", n = n))
+}
+
+/// [`waiting_note`], as a toast.
+pub(crate) fn toast_waiting(app: &mut LccApp, ctx: &egui::Context, result: &Value) {
+    if let Some(note) = waiting_note(result) {
+        app.toast(ctx, note);
+    }
+}
+
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     // on the Export tab the zoom commands are its preview's, never the loupe's or Survey's (before any view's own)
     if app.ui.module == crate::module::ModuleId::Export && crate::export_zoom::is_zoom_command(id) {
@@ -3327,16 +3341,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         } else {
                             String::new()
                         };
-                        app.toast(
-                            ctx,
-                            crate::i18n::tr_format!(
-                                "Found {n} missing photo{}; {left} still missing{unsure}",
-                                if n == 1 { "" } else { "s" },
-                                left = left,
-                                n = n,
-                                unsure = unsure
-                            ),
+                        let mut found = crate::i18n::tr_format!(
+                            "Found {n} missing photo{}; {left} still missing{unsure}",
+                            if n == 1 { "" } else { "s" },
+                            left = left,
+                            n = n,
+                            unsure = unsure
                         );
+                        if let Some(note) = waiting_note(&v) {
+                            found = format!("{found} · {note}");
+                        }
+                        app.toast(ctx, found);
                         app.ui.last_find_missing = Some(v.clone());
                         app.ui.last_find_missing_result = Some(Ok(v));
                     }
@@ -3483,7 +3498,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             };
             match path {
-                Some(path) => app.run("photo.relink", json!({"id": id.0, "path": path})),
+                Some(path) => {
+                    let r = app.run("photo.relink", json!({"id": id.0, "path": path}));
+                    if let Ok(v) = &r {
+                        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+                        toast_waiting(app, &ctx, v);
+                    }
+                    r
+                }
                 None => Ok(Value::Null),
             }
         }
@@ -4797,5 +4819,24 @@ mod edit_external_notice_tests {
         let clean_two = said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &[]);
         assert!(clean_two.starts_with("2 photos opened for editing") && !clean_two.contains("warning"), "{clean_two}");
         assert_eq!(said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &["a: cut", "b: cut"]), format!("{clean_two} · 2 warnings: a: cut"));
+    }
+}
+
+#[cfg(test)]
+mod waiting_note_tests {
+    use serde_json::json;
+
+    use super::waiting_note;
+
+    /// Said only where a command's result counts photos whose changes no longer wait, with their number.
+    #[test]
+    fn changes_that_no_longer_wait_are_told_of_by_their_number() {
+        for none in [json!({}), json!({"noLongerWaiting": 0}), json!({"noLongerWaiting": "2"}), json!(null)] {
+            assert_eq!(waiting_note(&none), None, "{none}");
+        }
+        for n in [1, 27] {
+            let said = waiting_note(&json!({"noLongerWaiting": n}));
+            assert!(said.as_deref().is_some_and(|said| said.contains(&n.to_string())), "{said:?}");
+        }
     }
 }

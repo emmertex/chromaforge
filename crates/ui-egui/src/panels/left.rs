@@ -2545,7 +2545,7 @@ pub(crate) fn choose_new_location(app: &mut LccApp, ctx: &egui::Context, path: &
     let answer: crate::pick::Answer = |app, ctx, id, p| match app.run(id, p) {
         // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
         Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => app.toast(ctx, crate::i18n::tr_format!("{n} photos relinked", n = 0)),
-        Ok(_) => {}
+        Ok(r) => crate::menus::toast_waiting(app, ctx, &r),
         Err(e) => app.toast_error(ctx, e),
     };
     crate::pick::choose(app, ctx, "folder.relocate", &json!({"path": path}), "to", req, crate::pick::folder_now, Some(answer));

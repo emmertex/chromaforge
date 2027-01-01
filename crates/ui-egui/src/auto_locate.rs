@@ -99,7 +99,8 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let done = move |app: &mut LccApp, ctx: &egui::Context, result: Result<(Option<lcc_engine::cmd::missing::FindPlan>, bool), String>| {
         let answer = match result {
             Ok((Some(plan), _)) => app.run("library.findMissing", plan.to_json()).map(|v| {
-                app.toast(ctx, crate::i18n::tr("Found the file for this photo").to_string());
+                let found = crate::i18n::tr("Found the file for this photo").to_string();
+                app.toast(ctx, crate::menus::waiting_note(&v).map_or(found.clone(), |note| format!("{found} · {note}")));
                 json!({"found": v.get("found").cloned().unwrap_or(Value::Null), "id": id.0})
             }),
             Ok((None, unsure)) => {

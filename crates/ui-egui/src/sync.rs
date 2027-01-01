@@ -431,6 +431,7 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
     parts.extend(warned);
+    parts.extend(crate::menus::waiting_note(&serde_json::json!({"noLongerWaiting": r.no_longer_waiting})));
     // (left as conflicts: the folder is not "up to date" while their sidecars say something else)
     let conflicts = r.conflicts.as_ref().map_or(0, Vec::len);
     if conflicts > 0 {

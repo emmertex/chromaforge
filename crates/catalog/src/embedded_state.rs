@@ -109,10 +109,13 @@ pub struct EmbeddedStamp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<EmbeddedProblem>,
     /// [`embedded_fold`] of the catalog prints for which a write left something unwritten for a standing reason
-    /// (0: none).
+    /// (0: none), or the mark of a detached record ([`EmbeddedStamp::detached`]).
     #[serde(skip_serializing_if = "is_zero")]
     pub refused: u64,
 }
+
+/// The `refused` of a detached record ([`EmbeddedStamp::detached`]); no fold of prints is taken for it.
+const DETACHED: u64 = u64::MAX;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -409,7 +412,46 @@ impl EmbeddedStamp {
         };
         let keeps = had && !dropped;
         (stamp.problem, stamp.refused) = if keeps { (problem, self.refused) } else { (None, 0) };
+        if self.is_detached() {
+            stamp.refused = DETACHED;
+        }
         stamp
+    }
+
+    /// The record of a photo that was pointed at a file not recognised as its own: it has no baseline, and nothing of the
+    /// photo is written into that file on its own, whatever is edited or checked afterwards, until the app has written the
+    /// file or taken values from it because it was asked to ([`EmbeddedStamp::attach`]). It is kept as a mark in
+    /// `refused`: a build that doesn't know the mark reads a record without a baseline.
+    pub fn detached() -> EmbeddedStamp {
+        EmbeddedStamp { refused: DETACHED, ..EmbeddedStamp::default() }
+    }
+
+    /// Whether the record is [`EmbeddedStamp::detached`].
+    pub fn is_detached(&self) -> bool {
+        self.refused == DETACHED
+    }
+
+    /// Ends [`EmbeddedStamp::detached`]: the app has written the file, or taken values from it.
+    pub fn attach(&mut self) {
+        if self.is_detached() {
+            self.refused = 0;
+        }
+    }
+
+    /// Sets what a write was refused for ([`EmbeddedStamp::refused`], 0: nothing). A detached record stays detached.
+    pub fn set_refused(&mut self, fold: u64) {
+        if !self.is_detached() {
+            self.refused = fold;
+        }
+    }
+
+    /// Whether the file saying `file` (a print per category) agrees with the record's half of the file, at the baseline or
+    /// at the last read, in every category that has one.
+    pub fn file_says(&self, file: &EmbeddedPrints) -> bool {
+        self.file.iter().enumerate().all(|(c, was)| {
+            let says = at(file, c);
+            *was == 0 || (says != 0 && (says == *was || says == at(&self.seen, c)))
+        })
     }
 
     /// `old` (or an empty stamp) with `problem` set; baselines untouched.
@@ -481,11 +523,12 @@ impl EmbeddedStamp {
         })
     }
 
-    /// `dirty`, not a conflict, and not refused for exactly this catalog state. A conflict the last read found
+    /// `dirty`, not detached, not a conflict, and not refused for exactly this catalog state. A conflict the last read found
     /// stays one while the file can't be looked at (a problem on the stamp hides it from
     /// [`EmbeddedStamp::state`], not from here).
     pub fn pending(&self, catalog_now: &EmbeddedPrints, mask: u16) -> bool {
-        self.dirty(catalog_now, mask)
+        !self.is_detached()
+            && self.dirty(catalog_now, mask)
             && self.compared(catalog_now, mask) != EmbeddedState::Conflict
             && self.refused != embedded_fold(catalog_now, mask)
     }

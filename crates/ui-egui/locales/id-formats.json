@@ -369,6 +369,7 @@
   "Not emailed: {why}. The photos are in {dir}": "Tidak dikirim lewat email: {why}. Foto ada di {dir}",
   "Not in a collection on {device}": "Tidak dalam koleksi di {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Tidak ada dalam cadangan, karena tautan mengarah ke tempat lain: {names}",
+  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "Tidak dikenali sebagai file foto, jadi tidak lagi menunggu ditulis: {n}",
   "Not selected, the photo has no matte for: {parts}": "Tidak dipilih, foto tidak memiliki matte untuk: {parts}",
   "Not the full size: a {n} px version is shown": "Bukan ukuran penuh: ditampilkan versi {n} px",
   "Not updated automatically: {reason}": "Tidak diperbarui otomatis: {reason}",

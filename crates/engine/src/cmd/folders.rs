@@ -128,22 +128,15 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     let moving: std::collections::HashSet<PhotoId> =
         ops.iter().filter_map(|op| if let Op::Relink { id, .. } = op { Some(*id) } else { None }).collect();
     s.record_embedded_write_of(|id| moving.contains(&id))?;
+    let waited = s.waiting_among(moving.iter().copied());
     let (mut found, mut repointed) = (0usize, Vec::new());
     for op in &ops {
         let Op::Relink { id, source: Source::File { path }, .. } = op else { continue };
-        let Ok(meta) = std::fs::metadata(path) else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        found = found.saturating_add(1);
-        // The record of how a photo's metadata stood to its file's is checked against the header of the file at the new
-        // place, whatever its length: another file of that length can say something else. Reading every file whole would
-        // take too long, so that is done only where the file can be the photo's in its other form, which differs from it
-        // in length by what metadata takes.
         let Some(p) = s.catalog.photo(*id) else { continue };
-        let other = p.file_size != meta.len() && p.file_size.abs_diff(meta.len()) <= lcc_meta::MAX_LENGTH_CHANGE && p.other_content_hash().is_some();
-        let hash = other.then(|| super::missing::file_hash(path)).flatten();
-        repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, hash.as_deref()));
+        // what the file at the new place is to the photo; one that is not there is not recognised either
+        let is = crate::embedded_sync::file_at(&s.catalog, p, path);
+        found = found.saturating_add(usize::from(is.is_some()));
+        repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, &is.unwrap_or(crate::embedded_sync::FileIs::Unrecognised)));
     }
     ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
     ops.extend(repointed);
@@ -152,7 +145,7 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     ops.extend(s.catalog.folder_records_relocate(&from, to));
     s.commit("Update Folder Location", Op::Batch { ops })?;
     super::browse::follow_folder(s, &from, to);
-    Ok(json!({"relinked": n, "found": found, "path": to}))
+    Ok(json!({"relinked": n, "found": found, "path": to, "noLongerWaiting": s.no_longer_waiting(&waited)}))
 }
 
 /// Free and total bytes of the file system holding `path` (Unix, Windows; `None` elsewhere).
@@ -217,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Folder Location",
             [],
             None,
-            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}",
+            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path, noLongerWaiting (photos whose catalog change waited to be written into their image file and no longer does: the file at `to` is not recognised as theirs)}",
             always,
             relocate
         ),

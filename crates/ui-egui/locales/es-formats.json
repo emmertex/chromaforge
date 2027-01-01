@@ -369,6 +369,7 @@
   "Not emailed: {why}. The photos are in {dir}": "No enviado por correo: {why}. Las fotos están en {dir}",
   "Not in a collection on {device}": "En ninguna colección en {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "No está en la copia de seguridad porque un enlace apunta a otro lugar: {names}",
+  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "No reconocido como el archivo de la foto, por lo que ya no está pendiente de escritura: {n}",
   "Not selected, the photo has no matte for: {parts}": "Sin seleccionar, la foto no tiene máscara para: {parts}",
   "Not the full size: a {n} px version is shown": "No es el tamaño completo: se muestra una versión de {n} px",
   "Not updated automatically: {reason}": "No se actualiza automáticamente: {reason}",

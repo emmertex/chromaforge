@@ -3761,7 +3761,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                                 && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
-                                ops.extend(crate::cmd::missing::repoint_ops(&s.catalog, id, &path, hash.as_deref()));
+                                let is = s
+                                    .catalog
+                                    .photo(id)
+                                    .map_or(crate::embedded_sync::FileIs::Unrecognised, |p| crate::embedded_sync::file_by_hash(p, hash.as_deref()));
+                                ops.extend(crate::cmd::missing::repoint_ops(&s.catalog, id, &path, &is));
                             }
                             report.restored.push(id.0);
                         }

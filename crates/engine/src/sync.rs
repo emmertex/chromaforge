@@ -210,6 +210,10 @@ impl Default for SyncChoice {
 pub struct SyncReport {
     pub imported: usize,
     pub relinked: usize,
+    /// Relinked photos whose changes no longer wait to be written into their files: the file was not recognised as the
+    /// photo's own.
+    #[serde(rename = "noLongerWaiting")]
+    pub no_longer_waiting: usize,
     pub removed: usize,
     /// Sidecars read onto photos, by either way of reading ([`SyncChoice`]).
     pub read: usize,
@@ -1195,19 +1199,22 @@ impl SyncCommit {
                 }
                 let there = moved.iter().filter(|(id, ..)| s.catalog.photo(*id).is_some());
                 let n = there.clone().count();
+                let waited = s.waiting_among(there.clone().map(|(id, ..)| *id));
                 let ops: Vec<Op> = there
                     .flat_map(|(id, to, hash)| {
-                        std::iter::once(crate::cmd::missing::relink_op(*id, to)).chain(crate::cmd::missing::repoint_ops(
-                            &s.catalog,
-                            *id,
-                            to,
-                            hash.as_deref(),
-                        ))
+                        let is = s
+                            .catalog
+                            .photo(*id)
+                            .map_or(crate::embedded_sync::FileIs::Unrecognised, |p| crate::embedded_sync::file_by_hash(p, hash.as_deref()));
+                        std::iter::once(crate::cmd::missing::relink_op(*id, to)).chain(crate::cmd::missing::repoint_ops(&s.catalog, *id, to, &is))
                     })
                     .collect();
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
-                        Ok(()) => report.relinked += n,
+                        Ok(()) => {
+                            report.relinked += n;
+                            report.no_longer_waiting = report.no_longer_waiting.saturating_add(s.no_longer_waiting(&waited));
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }

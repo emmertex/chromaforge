@@ -369,6 +369,7 @@
   "Not emailed: {why}. The photos are in {dir}": "Inte skickat via e-post: {why}. Fotona finns i {dir}",
   "Not in a collection on {device}": "I ingen samling på {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Finns inte i säkerhetskopian eftersom en länk leder någon annanstans: {names}",
+  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "Känns inte igen som fotots fil och väntar därför inte längre på att skrivas: {n}",
   "Not selected, the photo has no matte for: {parts}": "Inte markerat, fotot har ingen mask för: {parts}",
   "Not the full size: a {n} px version is shown": "Inte full storlek: en version på {n} px visas",
   "Not updated automatically: {reason}": "Uppdateras inte automatiskt: {reason}",
