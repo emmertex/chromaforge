@@ -1642,4 +1642,49 @@ mod tests {
         assert_eq!(timeout_for(100), Duration::from_secs(1100));
         assert_eq!(timeout_for(usize::MAX), Duration::from_secs(7200));
     }
+
+    /// The earlier batches can add no item (all duplicates) and a later one still fail: the files were sent all the same,
+    /// and the error and the job say so.
+    #[test]
+    fn a_failure_after_batches_that_added_nothing_still_says_the_files_were_sent() {
+        let (dir, paths) = files("nothing-added", 2 * BATCH + 50);
+        let job = import_job(&second_batch_fails(0), &Imports::default(), paths, "Trip", false, None).unwrap();
+        let v = job.json();
+        assert_eq!((v["imported"].as_u64(), v["filesSent"].as_u64()), (Some(0), Some(200)), "{v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("0 item(s) for the first 200 of the 450 files"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A runner whose first batch adds `added` items and whose second fails.
+    fn second_batch_fails(added: usize) -> Runner {
+        let calls = Arc::new(Mutex::new(0));
+        Arc::new(move |_: &[String], _| {
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            let stdout = (0..added).map(|i| format!("ID-{i}\n")).collect();
+            Ok(if *n == 2 { failed("execution error: User canceled. (-128)") } else { Output { status: Some(0), stdout, stderr: String::new() } })
+        })
+    }
+
+    /// `export.addToPhotos` waiting on an import that fails partway: a one-shot process can't ask about the job afterwards,
+    /// so the error itself carries its number and what it added.
+    #[test]
+    fn a_failed_command_keeps_the_job_and_what_it_added_with_the_error() {
+        let (dir, paths) = files("typed", 2 * BATCH + 50);
+        let mut s = crate::Session::new();
+        s.apple_photos = Some(second_batch_fails(BATCH));
+        let params = serde_json::json!({"paths": paths, "album": "Trip", "wait": true});
+        let e = s.execute("export.addToPhotos", &params).unwrap_err();
+        assert_eq!(e.kind().sent_name(), Some("photosImportFailed"), "{e}");
+        assert!(e.to_string().contains("200 item(s) for the first 200 of the 450 files"), "{e}");
+        let data = e.wire_data().unwrap();
+        assert_eq!((data["job"].as_u64(), data["imported"].as_u64(), data["filesSent"].as_u64()), (Some(1), Some(200), Some(200)), "{data}");
+        assert_eq!(data["ids"].as_array().map(Vec::len), Some(200));
+        assert_eq!(s.execute("export.photosImports", &serde_json::json!({"job": 1})).unwrap(), data);
+        // a request that never reached Photos is still a bad request
+        let e = s.execute("export.addToPhotos", &serde_json::json!({"paths": []})).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::BadParams, "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

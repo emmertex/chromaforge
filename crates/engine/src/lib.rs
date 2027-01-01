@@ -300,6 +300,10 @@ pub enum EngineError {
     /// `report` is the result it would have returned, as far as it got.
     #[error("{msg}")]
     ImportStopped { how: import_question::StoppedHow, report: Box<Value>, msg: String },
+    /// An Apple Photos import reached Photos and failed, perhaps partway. `job` is what `export.photosImports` tells of
+    /// it (its number, and what Photos had added): a one-shot process can't ask afterwards.
+    #[error("{msg}")]
+    PhotosImportFailed { job: Box<Value>, msg: String },
     /// The catalog in memory was left half changed by an internal error and was not saved ([`torn`]). `state` says what
     /// became of the library: a frontend decides on it, not on the message.
     #[error("{msg}")]

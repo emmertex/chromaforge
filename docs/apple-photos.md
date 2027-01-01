@@ -8,7 +8,7 @@ Exported files can be added to Apple Photos, optionally into a top-level album (
 - **Control / MCP / CLI:**
   - `app.export {…, addToPhotos: true, photosAlbum?: "Name"}` (`applePhotos` field in result; failed Photos step does not fail `app.export`).
   - `lcc-cli render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Name` (exits with error if Photos fails).
-  - `export.addToPhotos {paths: [abs_paths], album?, wait?}`
+  - `export.addToPhotos {paths: [abs_paths], album?, wait?}` (waiting, a failure is the error `photosImportFailed` with the job in `errorData`: [control-protocol.md](control-protocol.md) → Error replies).
   - `export.photosImports` / `export.photosImports {job}`
 
 ## Execution & Concurrency
