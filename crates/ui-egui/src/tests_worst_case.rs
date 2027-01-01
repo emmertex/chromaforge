@@ -9,7 +9,8 @@ use crate::dialog_window::drawn;
 use crate::headless::Headless;
 use crate::i18n::Locale;
 use crate::state::Dialog;
-use crate::tests_all_windows::{FOOT_KEYS, KEEP, NO_FOOT, app, dialogs, more_windows, no_window};
+use crate::tests_all_windows::app_on;
+use crate::tests_all_windows::{FOOT_KEYS, KEEP, NO_FOOT, dialogs, more_windows, no_window};
 use crate::theme::UiFontSize;
 
 const T: Duration = Duration::from_secs(60);
@@ -128,10 +129,23 @@ fn painted(h: &Headless) -> Vec<Painted> {
 
 /// Opens `window` in an app of `size`, and the texts in it.
 pub(crate) fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &str, window: &Opens) -> (Headless, Vec<Painted>) {
+    open_on(None, size, font, dense, language, name, window)
+}
+
+/// [`open`] on a made-up computer, from the first frame.
+pub(crate) fn open_on(
+    machine: Option<Box<crate::example_machine::Machine>>,
+    size: [f32; 2],
+    font: UiFontSize,
+    dense: bool,
+    language: Locale,
+    name: &str,
+    window: &Opens,
+) -> (Headless, Vec<Painted>) {
     crate::i18n::set_language(language);
     // (the key that opens the custom metadata window is scrolled out of the smallest window)
     let opens_at = if name == "the custom metadata window" { [size[0], size[1].max(1400.0)] } else { size };
-    let mut h = app(opens_at, font, dense);
+    let mut h = app_on(machine, opens_at, font, dense);
     h.app.ui.language = language;
     // (as on macOS, which leaves a window the least room)
     h.app.integrated_titlebar = size[0] == SMALLEST[0];
