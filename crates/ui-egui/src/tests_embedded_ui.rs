@@ -467,9 +467,10 @@ fn a_file_that_was_refused_can_be_shown() {
     h.app.session.execute("photo.setMeta", &json!({"ids": [a], "title": "Changed"})).unwrap();
     let file = dir.join("a.jpg");
     let bytes = [std::fs::read(&file).unwrap().as_slice(), b"a second picture".as_slice()].concat();
-    std::fs::write(&file, &bytes).unwrap();
     run_item(&mut h.app, WRITE, json!({})).unwrap();
     wait(&mut h, |shown| shown.report["preview"] == true);
+    // (the preview reads the file, and offers nothing for one it refuses: this one gets its trailer afterwards)
+    std::fs::write(&file, &bytes).unwrap();
     click(&mut h, "button:embeddedConfirm");
     let shown = wait(&mut h, |shown| shown.report["preview"] == false);
     assert_eq!((&shown.report["written"], &shown.report["failed"]), (&json!(0), &json!(1)), "{}", shown.report);
