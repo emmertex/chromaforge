@@ -235,6 +235,9 @@ pub fn value(p: &Photo, key: &str) -> String {
         "label" => p.label.map(|l| format!("{l:?}").to_lowercase()).unwrap_or_default(),
         "dimensions" => format!("{} × {}", p.width, p.height),
         "cropped" => {
+            if !crate::video_ui::is_video(p) {
+                return pixels(lcc_engine::export::output_size(p, &Default::default()));
+            }
             let c = p.develop.crop.geometry.rect;
             let (w, h) = ((p.width as f64 * c.width()).round() as u64, (p.height as f64 * c.height()).round() as u64);
             if p.develop.orientation.swaps_axes() { format!("{h} × {w}") } else { format!("{w} × {h}") }
@@ -293,8 +296,21 @@ fn video_value(p: &Photo, key: &str) -> String {
     }
 }
 
+fn pixels((w, h): (usize, usize)) -> String {
+    format!("{w} × {h}")
+}
+
+/// [`common`] for the Cropped row, whose size is worked out again only for a photo that changed.
+pub(crate) fn common_cropped(sizes: &mut crate::crop_size::FullSizes, photos: &[Arc<Photo>]) -> Option<String> {
+    sizes.trim(photos);
+    same(photos.iter().map(|p| if crate::video_ui::is_video(p) { value(p, "cropped") } else { pixels(sizes.of(p)) }))
+}
+
 pub fn common(photos: &[Arc<Photo>], key: &str) -> Option<String> {
-    let mut it = photos.iter().map(|p| value(p, key));
+    same(photos.iter().map(|p| value(p, key)))
+}
+
+fn same(mut it: impl Iterator<Item = String>) -> Option<String> {
     let first = it.next().unwrap_or_default();
     it.all(|v| v == first).then_some(first)
 }
@@ -366,6 +382,7 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         for row in rows(&preset) {
             match row {
                 Row::Text(key, label, lines) => text_field(app, ui, &photos, &ids, label, key, lines),
+                Row::Info("cropped", label) => info_row(ui, label, common_cropped(&mut app.full_sizes, &photos).as_deref()),
                 Row::Info(key, label) => info_row(ui, label, common(&photos, key).as_deref()),
                 // a value most cameras don't record: no row unless a selected photo has it
                 Row::Recorded(key, label) => {
