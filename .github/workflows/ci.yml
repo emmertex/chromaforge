@@ -105,6 +105,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           # x86_64-linux-android: the full run checks both ABIs the release ships (docs/android.md)
           targets: wasm32-unknown-unknown, aarch64-linux-android, x86_64-linux-android
           components: rustfmt, clippy
@@ -212,6 +213,7 @@ jobs:
           path: craft-fonts
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           components: clippy
       - name: Low priority
         shell: bash

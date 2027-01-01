@@ -1,3 +1,4 @@
+use crate::widgets::FollowFocus as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -47,7 +48,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
         egui::ScrollArea::horizontal()
             .id_salt("modern-menubar-scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(&mut child, |ui| {
+            .show_following(&mut child, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for title in &bar {

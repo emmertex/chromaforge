@@ -1,38 +1,174 @@
-//! Token text for text cells, captions, page info and identity plates.
+//! Text codes (`{title}`, `{date:%Y}`…): the one list of them ([`Code`]) and the one way text that people read is
+//! filled from a photo ([`expand_in`]): printed pages and books, web gallery captions and slideshow overlays. File
+//! names are filled by the engine's rename module, which looks its codes up here ([`Code::of`]) and writes their
+//! values so that a file system takes them.
 //!
-//! The tokens share their names with the export/rename naming tokens (`{name}`, `{date}`,
-//! `{date:%Y-%m-%d}`, `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{ext}`,
-//! `{folder}`, `{seq}`) plus layout ones: `{filename}` (with extension), `{caption}`, `{headline}`,
-//! `{exposure}` (`1/250 s at f/8`), `{shutter}`, `{aperture}`, `{focal}`, `{copyright}`,
-//! `{keywords}`, `{dimensions}`, `{page}`, `{pages}`. Names are case-insensitive (`{Title}` and
-//! `{title}` are the same); unknown tokens stay as typed, a missing value expands to nothing.
-//! `{{` and `}}` write literal braces.
+//! Names are case-insensitive and may have spaces inside the braces (`{ Title }`); unknown codes stay as typed, a
+//! missing value expands to nothing, and `{{` and `}}` write literal braces.
 //!
-//! The engine fills a [`PhotoInfo`] from the catalog; this crate sits below the engine, so it has
-//! its own expander rather than calling the rename module. Page text is read by people and a file
-//! name is not, so they differ on purpose, as do web gallery captions; the engine's
-//! `the_token_expanders_differ_only_where_written` test holds each difference:
+//! Where file names differ, on purpose (the engine's `the_token_expanders_differ_only_where_written` test holds each):
 //!
-//! | | page text | rename and export names | web gallery captions |
-//! |---|---|---|---|
-//! | `{date}` | `2024-05-01` | `20240501` | the text given |
-//! | `{filename}` | with extension | without | the text given |
-//! | `{iso}` | `ISO 100` | `100` | the text given |
-//! | `{aperture}` | `f/8` | `8` | the text given |
-//! | `{focal}` | `24 mm` | `24mm` | the text given |
-//! | `{rating}` | stars | digit | the text given |
-//! | `{keywords}` | commas | spaces | the text given |
-//! | `{seq}` | three digits | the job's width | none |
-//! | unknown token | stays | stays | nothing |
+//! | | text people read | rename and export names |
+//! |---|---|---|
+//! | `{date}` | `2024-05-01`, only a capture time somebody stated | `20240501`, else the import time |
+//! | `{filename}` | with extension | without |
+//! | `{iso}` | `ISO 100` | `100` |
+//! | `{shutter}` | `1/250 s` | `1/250` |
+//! | `{aperture}` | `f/8` | `8` |
+//! | `{focal}` | `24 mm` | `24mm` |
+//! | `{rating}` | stars | digit |
+//! | `{keywords}` | the ones an export would list, with commas | spaces |
+//! | `{seq}` | three digits | the job's width |
+//! | `{{`, `}}` | one brace | as typed |
 //!
-//! Month names (`%B`, `%b`) are the rename tokens' alone.
+//! Some codes are one place's alone: `{num}`, `{n}`, `{custom}` and `{text:…}` are for file names, `{page}` and
+//! `{pages}` for pages, `{sequence}` and `{total}` for slideshows, `{exposure}` and `{dimensions}` for text people
+//! read. Text saved before these rules keeps what it said ([`TextCodes`]): a page or book under the earlier rules has
+//! only the codes pages had then ([`Code::in_earlier_pages`]), without spaces in the braces and without month names.
 
+use lcc_meta::MONTHS;
+pub use lcc_meta::TextCodes;
 use serde::{Deserialize, Serialize};
 
 use crate::{PageLayout, TextCell};
 
+/// Every text code, by what it means. Each place that fills codes matches on all of them, so a new one has to be given
+/// its answer everywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// The file name without its extension.
+    Name,
+    /// The file name (with its extension where people read it; a file name adds its own).
+    Filename,
+    /// The number at the end of the original file name.
+    Number,
+    Ext,
+    /// The folder the original is in.
+    Folder,
+    /// The capture date and time.
+    Date,
+    Title,
+    Caption,
+    Headline,
+    Creator,
+    JobTitle,
+    Copyright,
+    Category,
+    Keywords,
+    Rating,
+    /// Camera make and model.
+    Camera,
+    Lens,
+    /// The camera body's serial number.
+    Serial,
+    Iso,
+    Shutter,
+    Aperture,
+    Focal,
+    /// Shutter and aperture together.
+    Exposure,
+    /// Pixel width and height.
+    Dimensions,
+    /// The IPTC sublocation; city, state and country have their own codes.
+    Location,
+    City,
+    State,
+    Country,
+    AltText,
+    ExtendedDescription,
+    DescriptionWriter,
+    /// The photo's number in the job, gallery or show.
+    Seq,
+    /// `{n}`: the file names' short spelling of `{seq}`.
+    ShortSeq,
+    Page,
+    Pages,
+    /// The slide's position in its show, unpadded.
+    Sequence,
+    /// Slides in the show.
+    Total,
+    /// The Export dialog's Custom text.
+    Custom,
+    /// `{text:Label}`: asked for when renaming or exporting.
+    Text,
+}
+
+/// How each code is spelled.
+const SPELLINGS: &[(&str, Code)] = &[
+    ("name", Code::Name),
+    ("filename", Code::Filename),
+    ("num", Code::Number),
+    ("ext", Code::Ext),
+    ("folder", Code::Folder),
+    ("date", Code::Date),
+    ("title", Code::Title),
+    ("caption", Code::Caption),
+    ("headline", Code::Headline),
+    ("creator", Code::Creator),
+    ("job_title", Code::JobTitle),
+    ("copyright", Code::Copyright),
+    ("category", Code::Category),
+    ("keywords", Code::Keywords),
+    ("rating", Code::Rating),
+    ("camera", Code::Camera),
+    ("lens", Code::Lens),
+    ("serial", Code::Serial),
+    ("iso", Code::Iso),
+    ("shutter", Code::Shutter),
+    ("aperture", Code::Aperture),
+    ("focal", Code::Focal),
+    ("exposure", Code::Exposure),
+    ("dimensions", Code::Dimensions),
+    ("location", Code::Location),
+    ("city", Code::City),
+    ("state", Code::State),
+    ("country", Code::Country),
+    ("alt_text", Code::AltText),
+    ("extended_description", Code::ExtendedDescription),
+    ("description_writer", Code::DescriptionWriter),
+    ("seq", Code::Seq),
+    ("n", Code::ShortSeq),
+    ("page", Code::Page),
+    ("pages", Code::Pages),
+    ("sequence", Code::Sequence),
+    ("total", Code::Total),
+    ("custom", Code::Custom),
+    ("text", Code::Text),
+];
+
+impl Code {
+    /// The code spelled `name` (any case, spaces around it ignored), `None` for no code.
+    pub fn of(name: &str) -> Option<Code> {
+        let name = name.trim();
+        SPELLINGS.iter().find(|(spelling, _)| spelling.eq_ignore_ascii_case(name)).map(|(_, code)| *code)
+    }
+
+    /// Whether printed pages and books filled this code under [`TextCodes::EARLIER`]; any other stayed as typed there.
+    fn in_earlier_pages(self) -> bool {
+        use Code::*;
+        match self {
+            Name | Filename | Ext | Folder | Date | Title | Caption | Headline | Creator | Copyright | Keywords | Rating | Camera | Lens | Iso
+            | Shutter | Aperture | Focal | Exposure | Dimensions | Seq | Page | Pages => true,
+            Number | JobTitle | Category | Serial | Location | City | State | Country | AltText | ExtendedDescription | DescriptionWriter
+            | ShortSeq | Sequence | Total | Custom | Text => false,
+        }
+    }
+}
+
+/// Where text that people read is shown: which of the one-place codes it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Printed pages and books: `{page}`, `{pages}`. The rules are those of the saved print or book being filled.
+    Page(TextCodes),
+    /// Web gallery captions.
+    Web,
+    /// Slideshow overlays: `{sequence}`, `{total}`.
+    Slide,
+}
+
 /// What tokens can say about a photo and its page.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PhotoInfo {
     /// File name with extension.
     pub filename: String,
@@ -46,6 +182,17 @@ pub struct PhotoInfo {
     pub copyright: String,
     pub camera: String,
     pub lens: String,
+    pub serial: String,
+    pub job_title: String,
+    pub category: String,
+    /// The IPTC sublocation. With city, state and country, left empty for a photo inside a private place.
+    pub location: String,
+    pub city: String,
+    pub state: String,
+    pub country: String,
+    pub alt_text: String,
+    pub extended_description: String,
+    pub description_writer: String,
     pub iso: Option<u32>,
     /// Exposure time in seconds.
     pub shutter: Option<f64>,
@@ -61,6 +208,8 @@ pub struct PhotoInfo {
     /// Page number (1-based) and page count.
     pub page: usize,
     pub pages: usize,
+    /// Slides in a show.
+    pub total: usize,
 }
 
 /// `1/250 s`, `0.4 s`, `2 s` ([`lcc_meta::format_exposure_time`]; third-stop times keep their
@@ -111,10 +260,11 @@ impl<'a> DateParts<'a> {
     }
 }
 
-/// `{date:%Y-%m-%d}` on an ISO date (`%Y %y %m %d %H %M %S`). A part the date does not state is left out together with
+/// `{date:%Y-%m-%d}` on an ISO date (`%Y %y %m %B %b %d %H %M %S`; the month names only with `names`, else they stay
+/// as typed). A part the date does not state is left out together with
 /// the separators dangling beside it (`2024` under `%Y-%m-%d` is `2024`, not `2024--`), and a date that states none of
 /// what the format asks for is empty, the same as a bare `{Date}`.
-fn format_date(iso: &str, fmt: &str) -> String {
+fn format_date(iso: &str, fmt: &str, names: bool) -> String {
     let d = DateParts::of(iso);
     let mut out = String::new();
     let (mut missing, mut found) = (false, false);
@@ -135,6 +285,8 @@ fn format_date(iso: &str, fmt: &str) -> String {
             Some('Y') => put(&mut out, d.year),
             Some('y') => put(&mut out, d.year.and_then(|y| y.get(2..4))),
             Some('m') => put(&mut out, d.month),
+            Some('B') if names => put(&mut out, month_name(d.month)),
+            Some('b') if names => put(&mut out, month_name(d.month).map(|m| m.get(..3).unwrap_or(m))),
             Some('d') => put(&mut out, d.day),
             Some('H') => put(&mut out, d.hour),
             Some('M') => put(&mut out, d.minute),
@@ -156,6 +308,10 @@ fn format_date(iso: &str, fmt: &str) -> String {
     out.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '/' | '.' | ':' | ',')).to_string()
 }
 
+fn month_name(month: Option<&str>) -> Option<&'static str> {
+    month.and_then(|m| m.parse::<usize>().ok()).and_then(|m| m.checked_sub(1)).and_then(|i| MONTHS.get(i)).copied()
+}
+
 /// `2024-05-01`, or as much of it as the date says (`2024-05`, `2024`), or nothing for no date: a missing day is not
 /// written as `2024-05-`, nor an unknown date as `--`.
 fn stated_date(iso: &str) -> String {
@@ -163,54 +319,76 @@ fn stated_date(iso: &str) -> String {
     [d.year, d.month, d.day].into_iter().flatten().collect::<Vec<_>>().join("-")
 }
 
-/// The value of one token (`None` = unknown token).
-fn value(token: &str, p: &PhotoInfo) -> Option<String> {
+/// The code `name` spells at `place`: under the earlier page rules, only one they had, with nothing around it.
+fn code_at(name: &str, place: Place) -> Option<Code> {
+    let code = Code::of(name)?;
+    match place {
+        Place::Page(rules) if !rules.is_current() => (code.in_earlier_pages() && name.trim() == name).then_some(code),
+        Place::Page(_) | Place::Web | Place::Slide => Some(code),
+    }
+}
+
+/// The value of one token in text shown at `place` (`None` = no such code there).
+fn value(token: &str, p: &PhotoInfo, place: Place) -> Option<String> {
     let (name, arg) = match token.split_once(':') {
         Some((n, a)) => (n, Some(a)),
         None => (token, None),
     };
     let (stem, ext) = stem_ext(&p.filename);
     let num = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
-    Some(match name.to_ascii_lowercase().as_str() {
-        "name" => stem.to_string(),
-        "filename" => p.filename.clone(),
-        "ext" => ext.to_string(),
-        "folder" => p.folder.clone(),
-        "date" => match arg {
-            Some(f) => format_date(&p.date, f),
+    let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+    let aperture = || positive(p.aperture).map(|v| format!("f/{}", format_f(v)));
+    let shutter = || p.shutter.map(format_shutter).unwrap_or_default();
+    Some(match code_at(name, place)? {
+        Code::Name => stem.to_string(),
+        Code::Filename => p.filename.clone(),
+        Code::Ext => ext.to_string(),
+        Code::Folder => p.folder.clone(),
+        Code::Date => match arg {
+            Some(f) => format_date(&p.date, f, !matches!(place, Place::Page(rules) if !rules.is_current())),
             None => stated_date(&p.date),
         },
-        "title" => p.title.clone(),
-        "caption" => p.caption.clone(),
-        "headline" => p.headline.clone(),
-        "creator" => p.creator.clone(),
-        "copyright" => p.copyright.clone(),
-        "camera" => p.camera.clone(),
-        "lens" => p.lens.clone(),
-        "iso" => p.iso.map(|v| format!("ISO {v}")).unwrap_or_default(),
-        "shutter" => p.shutter.map(format_shutter).unwrap_or_default(),
-        "aperture" => p.aperture.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("f/{}", format_f(v))).unwrap_or_default(),
-        "focal" => p.focal.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("{} mm", format_f(v))).unwrap_or_default(),
-        "exposure" => {
-            let s = p.shutter.map(format_shutter).unwrap_or_default();
-            let a = p.aperture.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("f/{}", format_f(v)));
-            match (s.is_empty(), a) {
+        Code::Title => p.title.clone(),
+        Code::Caption => p.caption.clone(),
+        Code::Headline => p.headline.clone(),
+        Code::Creator => p.creator.clone(),
+        Code::JobTitle => p.job_title.clone(),
+        Code::Copyright => p.copyright.clone(),
+        Code::Category => p.category.clone(),
+        Code::Keywords => p.keywords.join(", "),
+        Code::Rating => p.rating.map(|r| "★".repeat(r.min(5) as usize)).unwrap_or_default(),
+        Code::Camera => p.camera.clone(),
+        Code::Lens => p.lens.clone(),
+        Code::Serial => p.serial.clone(),
+        Code::Iso => p.iso.map(|v| format!("ISO {v}")).unwrap_or_default(),
+        Code::Shutter => shutter(),
+        Code::Aperture => aperture().unwrap_or_default(),
+        Code::Focal => positive(p.focal).map(|v| format!("{} mm", format_f(v))).unwrap_or_default(),
+        Code::Exposure => {
+            let s = shutter();
+            match (s.is_empty(), aperture()) {
                 (false, Some(a)) => format!("{s} at {a}"),
                 (false, None) => s,
-                (true, Some(a)) => a,
-                (true, None) => String::new(),
+                (true, a) => a.unwrap_or_default(),
             }
         }
-        "rating" => p.rating.map(|r| "★".repeat(r.min(5) as usize)).unwrap_or_default(),
-        "keywords" => p.keywords.join(", "),
-        "dimensions" => p.dimensions.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default(),
-        "seq" => {
+        Code::Dimensions => p.dimensions.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default(),
+        Code::Location => p.location.clone(),
+        Code::City => p.city.clone(),
+        Code::State => p.state.clone(),
+        Code::Country => p.country.clone(),
+        Code::AltText => p.alt_text.clone(),
+        Code::ExtendedDescription => p.extended_description.clone(),
+        Code::DescriptionWriter => p.description_writer.clone(),
+        Code::Seq => {
             let width = arg.and_then(|a| a.parse::<usize>().ok()).unwrap_or(3).min(12);
             format!("{:0width$}", p.seq)
         }
-        "page" => num(u32::try_from(p.page).ok()),
-        "pages" => num(u32::try_from(p.pages).ok()),
-        _ => return None,
+        Code::Page if matches!(place, Place::Page(_)) => num(u32::try_from(p.page).ok()),
+        Code::Pages if matches!(place, Place::Page(_)) => num(u32::try_from(p.pages).ok()),
+        Code::Sequence if place == Place::Slide => p.seq.to_string(),
+        Code::Total if place == Place::Slide => p.total.to_string(),
+        Code::Page | Code::Pages | Code::Sequence | Code::Total | Code::Number | Code::ShortSeq | Code::Custom | Code::Text => return None,
     })
 }
 
@@ -266,42 +444,59 @@ impl<'a> Iterator for Pieces<'a> {
     }
 }
 
-/// Expands every token of `template` against `p`.
+/// Most bytes one expansion yields (far above any caption or page text). A code repeated many times with a long
+/// metadata value would otherwise multiply into gigabytes; the result is cut here.
+pub const MAX_EXPANDED_BYTES: usize = 1 << 20;
+
+/// Expands every code of `template` against `p`, as printed pages and books read it under the current rules. A saved
+/// print or book is filled with its own rules: [`expand_in`] with [`Place::Page`].
 pub fn expand(template: &str, p: &PhotoInfo) -> String {
+    expand_in(Place::Page(TextCodes::CURRENT), template, p)
+}
+
+/// [`expand`] for text shown at `place`.
+pub fn expand_in(place: Place, template: &str, p: &PhotoInfo) -> String {
     let mut out = String::with_capacity(template.len());
     for piece in pieces(template) {
-        push_piece(&mut out, &piece, p);
+        push_piece(&mut out, &piece, p, place, MAX_EXPANDED_BYTES);
     }
     out
 }
 
 /// Appends what `piece` stands for: a literal character, a known token's value, or an unknown token as written.
-fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo) {
+/// `out` is not grown past `cap` bytes.
+fn push_piece(out: &mut String, piece: &Piece<'_>, p: &PhotoInfo, place: Place, cap: usize) {
+    let room = cap.saturating_sub(out.len());
+    let mut push = |s: &str| {
+        let mut n = s.len().min(room);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        out.push_str(s.get(..n).unwrap_or_default());
+    };
     match *piece {
-        Piece::Lit(c) => out.push(c),
-        Piece::Token(tok) => match value(tok, p) {
-            Some(v) => out.push_str(&v),
-            None => {
-                out.push('{');
-                out.push_str(tok);
-                out.push('}');
-            }
+        Piece::Lit(c) => push(c.encode_utf8(&mut [0; 4])),
+        Piece::Token(tok) => match value(tok, p, place) {
+            Some(v) => push(&v),
+            None => push(&format!("{{{tok}}}")),
         },
     }
 }
 
-/// [`expand`] piece by piece, for a caller that places something (manual kerning) by where it stands in the template:
+/// [`expand`] under `rules`, piece by piece, for a caller that places something (manual kerning) by where it stands in the template:
 /// for each character or `{token}`, how many characters of the template it takes and what it expands to. Joined in
-/// order, the texts are [`expand`]'s.
-pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo) -> impl Iterator<Item = (usize, String)> + 'a {
+/// order, the texts are [`expand_in`]'s for [`Place::Page`].
+pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo, rules: TextCodes) -> impl Iterator<Item = (usize, String)> + 'a {
     let mut rest = pieces(template);
+    let mut room = MAX_EXPANDED_BYTES;
     std::iter::from_fn(move || {
         let before = rest.rest();
         let piece = rest.next()?;
         let taken = before.len() - rest.rest().len();
         let chars = before.get(..taken).map_or(0, |t| t.chars().count());
         let mut out = String::new();
-        push_piece(&mut out, &piece, p);
+        push_piece(&mut out, &piece, p, Place::Page(rules), room);
+        room = room.saturating_sub(out.len());
         Some((chars, out))
     })
 }
@@ -309,7 +504,7 @@ pub fn expand_pieces<'a>(template: &'a str, p: &'a PhotoInfo) -> impl Iterator<I
 /// Whether `template` has the token `name` (`seq` for `{Seq}` and `{seq:2}`; not for the literal `{{seq}}`): how a
 /// caller learns that it must supply what only it knows (the job's numbering) before it expands.
 pub fn uses_token(template: &str, name: &str) -> bool {
-    pieces(template).any(|p| matches!(p, Piece::Token(t) if t.split(':').next().is_some_and(|n| n.eq_ignore_ascii_case(name))))
+    pieces(template).any(|p| matches!(p, Piece::Token(t) if t.split(':').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(name))))
 }
 
 /// What each cell of `layout` offers the text cells: a photo cell holding a photo gives that photo's info (from
@@ -342,9 +537,9 @@ pub fn text_info(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: 
     PhotoInfo { page, pages, ..src.unwrap_or_default() }
 }
 
-/// A text cell's text on a page: its tokens expanded ([`text_info`]).
-pub fn text_of(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize) -> String {
-    expand(&t.text, &text_info(t, infos, page, pages))
+/// A text cell's text on a page: its tokens expanded ([`text_info`]) under the document's `rules`.
+pub fn text_of(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize, rules: TextCodes) -> String {
+    expand_in(Place::Page(rules), &t.text, &text_info(t, infos, page, pages))
 }
 
 /// The token names a UI offers, as `{Name}`.
@@ -366,6 +561,10 @@ pub const TOKENS: &[&str] = &[
     "{Lens}",
     "{Creator}",
     "{Copyright}",
+    "{Location}",
+    "{City}",
+    "{State}",
+    "{Country}",
     "{Rating}",
     "{Keywords}",
     "{Dimensions}",
@@ -377,6 +576,81 @@ pub const TOKENS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_is_found_by_any_case_and_with_spaces_and_only_by_its_whole_name() {
+        for (code, spellings) in [(Code::Title, ["title", "TITLE", " Title "]), (Code::ShortSeq, ["n", "N", " n"])] {
+            for s in spellings {
+                assert_eq!(Code::of(s), Some(code), "{s:?}");
+            }
+        }
+        for not in ["", " ", "titles", "titl", "ti tle", "title:", "se", "seqs"] {
+            assert_eq!(Code::of(not), None, "{not:?}");
+        }
+        // every spelling finds its own code, and no spelling is listed twice
+        for (spelling, code) in SPELLINGS {
+            assert_eq!(Code::of(spelling), Some(*code), "{spelling}");
+            assert_eq!(SPELLINGS.iter().filter(|(s, _)| s == spelling).count(), 1, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn month_names_follow_the_month_and_drop_with_it() {
+        for (date, want) in [("2024-01-09", "9 January Jan"), ("2024-12-31", "31 December Dec"), ("2024-05-01", "1 May May")] {
+            let got = format_date(date, "%d %B %b", true).trim_start_matches('0').to_string();
+            assert_eq!(got, want, "{date}");
+        }
+        assert_eq!(format_date("2024", "%B %Y", true), "2024", "a year alone has no month");
+        assert_eq!(format_date("2024-13-01", "%Y %B", true), "2024", "no thirteenth month");
+        assert_eq!(format_date("", "%B", true), "");
+    }
+
+    /// Under the earlier rules a page fills the codes pages had then and leaves every other as it was written: the
+    /// newer codes, spaces inside the braces and the month names. The expected texts are what that build drew.
+    #[test]
+    fn the_earlier_page_rules_leave_newer_codes_as_typed() {
+        let p = PhotoInfo {
+            title: "T".into(),
+            city: "Paris".into(),
+            serial: "42".into(),
+            location: "Attic".into(),
+            date: "2024-05-01".into(),
+            seq: 7,
+            page: 1,
+            pages: 2,
+            ..PhotoInfo::default()
+        };
+        let earlier = |t: &str| expand_in(Place::Page(TextCodes::EARLIER), t, &p);
+        for typed in ["{city}", "{City}", "{serial}", "{location}", "{job_title}", "{alt_text}", "{ title }", "{title }", "{ date}", "{seq :2}"] {
+            assert_eq!(earlier(typed), typed);
+            assert_ne!(expand(typed, &p), typed, "the current rules fill it");
+        }
+        assert_eq!(earlier("{date:%B}|{date:%d %b %Y}|{date}"), "%B|01 %b 2024|2024-05-01");
+        assert_eq!(earlier("{Title} {seq:2} {page}/{pages} {{x}}"), "T 07 1/2 {x}");
+        // the codes it fills are the ones it offered then, `{Location}` to `{Country}` not being among them
+        for (spelling, code) in SPELLINGS {
+            let typed = format!("{{{spelling}}}");
+            assert_eq!(earlier(&typed) != typed, code.in_earlier_pages(), "{spelling}");
+        }
+        // a book's text piece by piece follows the same rules
+        let pieces: String = expand_pieces("{city}{ title }{Title}", &p, TextCodes::EARLIER).map(|(_, t)| t).collect();
+        assert_eq!(pieces, "{city}{ title }T");
+        // a number from a newer build counts as the current rules
+        assert_eq!(expand_in(Place::Page(TextCodes(u32::MAX)), "{city}", &p), "Paris");
+        assert_eq!(expand_in(Place::Page(TextCodes(0)), "{city}", &p), "{city}");
+    }
+
+    #[test]
+    fn a_code_repeated_over_a_long_value_stops_at_the_cap() {
+        let p = PhotoInfo { title: "é".repeat(100_000), ..PhotoInfo::default() };
+        let out = expand(&"{title}".repeat(100), &p);
+        assert!(out.len() <= MAX_EXPANDED_BYTES && out.len() > MAX_EXPANDED_BYTES - 4, "{}", out.len());
+        // piece by piece the same cap holds for the whole
+        let many = "{title}".repeat(100);
+        assert_eq!(expand_pieces(&many, &p, TextCodes::CURRENT).map(|(_, s)| s).collect::<String>(), expand(&many, &p));
+        // under the cap nothing is cut
+        assert_eq!(expand("{title}{title}", &p).chars().count(), 200_000);
+    }
 
     #[test]
     fn unknown_missing_and_literal() {
@@ -420,6 +694,11 @@ mod tests {
             seq: 7,
             page: 1,
             pages: 2,
+            location: "loc".into(),
+            city: "city".into(),
+            state: "st".into(),
+            country: "co".into(),
+            ..PhotoInfo::default()
         };
         for token in TOKENS {
             let said = expand(token, &full);
@@ -521,7 +800,7 @@ mod tests {
         let l = layout(vec![not_a_photo, empty_slot, photo("a"), photo("b")]);
         let infos = page_infos(&l, &info_of, 2, 5);
         assert_eq!(infos.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, true, true]);
-        let said = |source| text_of(&text(source), &infos, 2, 5);
+        let said = |source| text_of(&text(source), &infos, 2, 5, TextCodes::CURRENT);
         assert_eq!(said(Some(3)), "Tb p2/5", "the cell it names");
         assert_eq!(said(Some(2)), "Ta p2/5");
         assert_eq!(said(None), "Ta p2/5", "no source: the first photo");
@@ -530,15 +809,15 @@ mod tests {
         assert_eq!(said(Some(4)), "Ta p2/5", "one past the last cell: the first photo");
         assert_eq!(said(Some(usize::MAX)), "Ta p2/5");
         let none = page_infos(&layout(vec![crate::Cell::photo(crate::Rect::new(0.0, 0.0, 1.0, 1.0))]), &info_of, 1, 1);
-        assert_eq!(text_of(&text(Some(0)), &none, 3, 7), " p3/7", "no photo on the page: only the page numbers");
-        assert_eq!(text_of(&text(None), &[], 1, 1), " p1/1");
+        assert_eq!(text_of(&text(Some(0)), &none, 3, 7, TextCodes::CURRENT), " p3/7", "no photo on the page: only the page numbers");
+        assert_eq!(text_of(&text(None), &[], 1, 1, TextCodes::CURRENT), " p1/1");
     }
 
     /// The page numbers a text cell shows are the ones asked for, whatever the infos were made with.
     #[test]
     fn the_page_numbers_of_a_text_cell_are_the_ones_asked_for() {
         let infos = page_infos(&layout(vec![photo("a")]), &info_of, 9, 9);
-        assert_eq!(text_of(&text(None), &infos, 1, 2), "Ta p1/2");
+        assert_eq!(text_of(&text(None), &infos, 1, 2, TextCodes::CURRENT), "Ta p1/2");
     }
 
     fn exposed() -> PhotoInfo {
@@ -583,8 +862,9 @@ mod tests {
             ("}", "}"),
             ("}}}", "}}"),
             ("{}", "{}"),
-            ("{ Title }", "{ Title }"),
-            ("{Title }", "{Title }"),
+            ("{ Title }", "T"),
+            ("{Title }", "T"),
+            ("{ Nope }", "{ Nope }"),
             ("{a{Title}", "{aT"),
             ("{a{b}", "{a{b}"),
             ("{Title", "{Title"),
@@ -652,11 +932,11 @@ mod tests {
     fn the_pieces_of_a_template_are_its_expansion_and_cover_it() {
         let p = PhotoInfo { title: "Tïtle".into(), ..PhotoInfo::default() };
         for template in ["", "a{Title}b", "{{Title}}", "{Nope}é{", "}{}", "{Title", "{{{Title}}}", "ü{Title}{Title}"] {
-            let pieces: Vec<(usize, String)> = expand_pieces(template, &p).collect();
+            let pieces: Vec<(usize, String)> = expand_pieces(template, &p, TextCodes::CURRENT).collect();
             assert_eq!(pieces.iter().map(|(_, t)| t.as_str()).collect::<String>(), expand(template, &p), "{template:?}");
             assert_eq!(pieces.iter().map(|(n, _)| n).sum::<usize>(), template.chars().count(), "{template:?}");
         }
-        let pieces: Vec<(usize, String)> = expand_pieces("é{{{Title}", &p).collect();
+        let pieces: Vec<(usize, String)> = expand_pieces("é{{{Title}", &p, TextCodes::CURRENT).collect();
         assert_eq!(pieces, [(1, "é".to_string()), (2, "{".to_string()), (7, "Tïtle".to_string())]);
     }
 }

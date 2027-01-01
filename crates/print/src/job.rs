@@ -1,5 +1,8 @@
 //! Print job settings and layout builder (`Single Image/Contact Sheet`, `Picture Package`, `Custom Package`).
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use lcc_layout::grid::Grid;
 use lcc_layout::render::{photo_placement, quarter_turns};
 use lcc_layout::{
@@ -434,6 +437,9 @@ pub struct PrintSettings {
     pub options: PageOptions,
     pub job: JobOptions,
     pub destination: Destination,
+    /// The rules the page text's codes follow; settings saved without it keep the earlier ones.
+    #[serde(default = "lcc_layout::tokens::TextCodes::earlier")]
+    pub text_codes: lcc_layout::tokens::TextCodes,
 }
 
 impl Default for PrintSettings {
@@ -445,6 +451,7 @@ impl Default for PrintSettings {
             options: PageOptions::default(),
             job: JobOptions::default(),
             destination: Destination::Pdf,
+            text_codes: Default::default(),
         }
     }
 }
@@ -628,7 +635,7 @@ impl PrintSettings {
                     held += n;
                     held >= rest
                 });
-                rounds.saturating_mul(per).saturating_add(last.map_or(per, |i| i + 1))
+                rounds.saturating_mul(per).saturating_add(last.map_or(per, |i| i + 1)).max(placed_through(&templates))
             }
         };
         if pages > lcc_layout::MAX_PAGES {
@@ -663,14 +670,34 @@ impl PrintSettings {
         Ok(doc)
     }
 
+    /// The photos a Custom Package already has in a cell: a job doesn't deal them into its empty cells as well, so
+    /// rendering a print with its own photos gives the pages as placed. Empty for other layouts, and with Repeat One
+    /// Photo per Page, where every photo gets pages of its own.
+    pub fn placed_photos(&self) -> HashSet<&str> {
+        match &self.layout {
+            LayoutStyle::CustomPackage { pages } if !self.image.repeat_one => {
+                pages.iter().flat_map(|p| p.photo_cells()).filter_map(|c| c.photo.as_deref()).collect()
+            }
+            _ => HashSet::new(),
+        }
+    }
+
     /// The pages for `photos` (catalog ids as text).
     pub fn build(&self, photos: &[String]) -> Result<Document> {
+        let placed = self.placed_photos();
+        let dealt: Cow<'_, [String]> =
+            if placed.is_empty() { photos.into() } else { photos.iter().filter(|p| !placed.contains(p.as_str())).cloned().collect() };
+        let photos: &[String] = &dealt;
         self.page_count(photos.len())?;
         let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
         let templates = self.templates()?;
         // a picture package is pages of one photo each
         let repeat_one = self.image.repeat_one || matches!(self.layout, LayoutStyle::PicturePackage(_));
         let mut pages = fill(&templates, photos, repeat_one)?;
+        // the photos to deal can run out before a page that has a photo placed on it: that page is still made
+        if let Some(rest) = templates.get(pages.len()..placed_through(&templates)) {
+            pages.extend_from_slice(rest);
+        }
         for p in &mut pages {
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut) {
                 if !matches!(self.layout, LayoutStyle::CustomPackage { .. }) {
@@ -686,7 +713,7 @@ impl PrintSettings {
         }
         let mut page = self.page.clone();
         page.background = self.options.background;
-        let doc = Document { pages, ..Document::new(CreationKind::Print, page) };
+        let doc = Document { pages, text_codes: self.text_codes, ..Document::new(CreationKind::Print, page) };
         doc.validate()?;
         Ok(doc)
     }
@@ -865,6 +892,11 @@ enum Paging {
     Filled { slots: Vec<usize>, total: usize },
 }
 
+/// The pages of `templates` a job makes at least: through the last one with a photo already in a cell.
+fn placed_through(templates: &[PageLayout]) -> usize {
+    templates.iter().rposition(|p| p.photo_cells().any(|c| c.photo.is_some())).map_or(0, |i| i + 1)
+}
+
 /// `templates` filled with `photos` by [`lcc_layout::fill_slots`], the rule layout templates use.
 fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
     // (too many pages is all it refuses)
@@ -996,6 +1028,24 @@ fn says_nothing(v: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Print settings saved without the text-code rules number keep the earlier rules, through loading, patching and
+    /// the layout built from them; new ones have the current rules.
+    #[test]
+    fn saved_print_settings_keep_their_text_code_rules() {
+        use lcc_layout::tokens::TextCodes;
+        let new = super::PrintSettings::default();
+        assert_eq!(new.text_codes, TextCodes::CURRENT);
+        let old = super::PrintSettings::from_json("{}").unwrap();
+        assert_eq!(old.text_codes, TextCodes::EARLIER);
+        assert_eq!(old.build(&["1".to_string()]).unwrap().text_codes, TextCodes::EARLIER);
+        assert_eq!(new.build(&["1".to_string()]).unwrap().text_codes, TextCodes::CURRENT);
+        let patched = old.patched(&serde_json::json!({"options": {"pageNumbers": true}})).unwrap();
+        assert_eq!(patched.text_codes, TextCodes::EARLIER);
+        assert_eq!(old.patched(&serde_json::json!({"textCodes": 2})).unwrap().text_codes, TextCodes::CURRENT);
+        let again: super::PrintSettings = super::PrintSettings::from_json(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(again.text_codes, TextCodes::EARLIER);
+    }
+
     /// Which paper a page is: each paper is itself either way up and none is another; a side within the tolerance
     /// still is, one at it or past it is not; a size that is no number is no paper.
     #[test]
@@ -1106,7 +1156,7 @@ mod tests {
             .cells
             .iter()
             .filter_map(|c| match &c.kind {
-                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1)),
+                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1, Default::default())),
                 _ => None,
             })
             .collect();
@@ -1138,6 +1188,57 @@ mod tests {
         let doc = s.build(&ids(4)).unwrap();
         assert_eq!(doc.pages.len(), 2); // 3 free cells per page
         assert!(doc.pages.iter().all(|p| p.cells[0].as_photo().unwrap().photo.as_deref() == Some("fixed")));
+    }
+
+    /// A saved print rendered with its own photos: a placed photo isn't dealt into an empty cell as well.
+    #[test]
+    fn a_placed_photo_is_not_dealt_into_an_empty_cell() {
+        let (_, mut s) = builtin_templates().into_iter().find(|(n, _)| n == "Custom Centered").unwrap();
+        let LayoutStyle::CustomPackage { pages } = &mut s.layout else { panic!("Custom Centered is a custom package") };
+        let free = pages[0].cells.len() - 1;
+        pages[0].cells[0].as_photo_mut().unwrap().photo = Some("1".into());
+        let only_placed = s.build(&["1".to_string()]).unwrap();
+        assert_eq!(only_placed.pages.len(), 1);
+        assert_eq!(only_placed.pages[0].photo_cells().filter(|c| c.photo.is_none()).count(), free, "empty cells stay empty");
+        // a photo that isn't placed is still dealt, and so is every photo with Repeat One Photo per Page
+        let other = s.build(&["1".to_string(), "2".to_string()]).unwrap();
+        assert_eq!(other.pages.len(), 1);
+        assert_eq!(other.pages[0].photo_cells().filter(|c| c.photo.as_deref() == Some("2")).count(), 1);
+        s.image.repeat_one = true;
+        assert!(s.placed_photos().is_empty());
+        assert_eq!(s.build(&["1".to_string()]).unwrap().pages[0].photo_cells().filter(|c| c.photo.as_deref() == Some("1")).count(), free + 1);
+    }
+
+    /// A photo placed on a later page stays in the job when the photos to deal run out before that page.
+    #[test]
+    fn a_page_with_a_placed_photo_is_made_however_few_photos_are_dealt() {
+        let cell = |photo: Option<&str>| {
+            let mut c = Cell::photo(Rect::new(36.0, 36.0, 100.0, 100.0));
+            c.as_photo_mut().unwrap().photo = photo.map(str::to_string);
+            PageLayout { cells: vec![c], guides: Vec::new() }
+        };
+        let s =
+            PrintSettings { layout: LayoutStyle::CustomPackage { pages: vec![cell(None), cell(Some("9")), cell(None)] }, ..PrintSettings::default() };
+        let held = |d: &Document| d.pages.iter().map(|p| p.photo_cells().next().and_then(|c| c.photo.clone())).collect::<Vec<_>>();
+        let some = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        for (given, dealt, want) in [
+            (&["9"][..], &[][..], &[None, Some("9"), None][..]),
+            (&["1", "9"], &["1"], &[Some("1"), Some("9")]),
+            (&["1"], &["1"], &[Some("1"), Some("9")]),
+            (&["1", "2"], &["1", "2"], &[Some("1"), Some("9"), Some("2")]),
+            // a later round stops at its last photo, as before
+            (&["1", "2", "3"], &["1", "2", "3"], &[Some("1"), Some("9"), Some("2"), Some("3")]),
+        ] {
+            let want: Vec<Option<String>> = want.iter().map(|p| p.map(str::to_string)).collect();
+            let doc = s.build(&some(given)).unwrap();
+            assert_eq!(held(&doc), want, "{given:?}");
+            let dealt = some(dealt);
+            assert_eq!(s.page_count(dealt.len()).unwrap(), want.len(), "{given:?}");
+            for (at, photo) in want.iter().enumerate() {
+                let one = s.build_page(dealt.len(), at, |range| dealt[range].to_vec()).unwrap();
+                assert_eq!(held(&one), std::slice::from_ref(photo), "{given:?} page {at}");
+            }
+        }
     }
 
     #[test]

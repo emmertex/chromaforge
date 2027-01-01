@@ -10,7 +10,7 @@
 
 use lcc_raster::Rgba8;
 
-use crate::tokens::PhotoInfo;
+use crate::tokens::{PhotoInfo, TextCodes};
 use crate::{Align, Cell, CellKind, Color, Fit, GraphicCell, LayoutError, Page, PageLayout, PhotoCell, Rect, Result, Shape, Stroke, TextStyle};
 
 /// Largest rendered page (pixels): 600 MP, a 40×50 in print at 300 dpi.
@@ -216,11 +216,13 @@ pub struct RenderOptions {
     /// Page number (1-based) and count, for `{Page}`/`{Pages}`.
     pub page: usize,
     pub pages: usize,
+    /// The rules text cells' codes follow: the rendered document's `text_codes`.
+    pub text_codes: TextCodes,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { dpi: 72.0, include_bleed: false, show_guides: false, page: 1, pages: 1 }
+        RenderOptions { dpi: 72.0, include_bleed: false, show_guides: false, page: 1, pages: 1, text_codes: TextCodes::CURRENT }
     }
 }
 
@@ -255,7 +257,7 @@ pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, t
             CellKind::Photo(p) => draw_photo(&mut img, r, p, photos, k, &mut warnings),
             CellKind::Graphic(g) => draw_graphic(&mut img, r, g, k),
             CellKind::Text(t) => {
-                let s = crate::tokens::text_of(t, &infos, opt.page, opt.pages);
+                let s = crate::tokens::text_of(t, &infos, opt.page, opt.pages, opt.text_codes);
                 let (tw, th) = (r.w.round().max(0.0) as usize, r.h.round().max(0.0) as usize);
                 if tw == 0 || th == 0 || s.is_empty() {
                     continue;
@@ -509,10 +511,14 @@ pub fn blit(dst: &mut Rgba8, src: &Rgba8, ox: isize, oy: isize) {
 /// output (print PDF and JPEG, book PDF and JPEG).
 pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
 
-/// Renders every page of a document.
+/// Renders every page of a document, its text codes under the document's rules.
 pub fn render_document(doc: &crate::Document, photos: &dyn PhotoSource, text: &dyn TextRenderer, opt: &RenderOptions) -> Result<Vec<Rendered>> {
     let n = doc.pages.len();
-    doc.pages.iter().enumerate().map(|(i, p)| render_page(&doc.page, p, photos, text, &RenderOptions { page: i + 1, pages: n, ..*opt })).collect()
+    doc.pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| render_page(&doc.page, p, photos, text, &RenderOptions { page: i + 1, pages: n, text_codes: doc.text_codes, ..*opt }))
+        .collect()
 }
 
 /// Convenience for a cell list without a [`PageLayout`].
@@ -833,6 +839,19 @@ mod tests {
         let says = Says(Default::default());
         assert_eq!(render_document(&doc, &Solid, &says, &RenderOptions::default()).unwrap().len(), 3);
         assert_eq!(*says.0.borrow(), ["1/3", "2/3", "3/3"]);
+        // the codes follow the document's own rules, whatever the options say: a newer code stays as typed under the
+        // earlier ones, and under the current ones gives nothing for no photo (so nothing is drawn)
+        for p in &mut doc.pages {
+            if let Some(CellKind::Text(t)) = p.cells.first_mut().map(|c| &mut c.kind) {
+                t.text = "{city}".into();
+            }
+        }
+        for (rules, want) in [(TextCodes::EARLIER, vec!["{city}"; 3]), (TextCodes::CURRENT, Vec::new())] {
+            says.0.borrow_mut().clear();
+            doc.text_codes = rules;
+            render_document(&doc, &Solid, &says, &RenderOptions::default()).unwrap();
+            assert_eq!(*says.0.borrow(), want, "{rules:?}");
+        }
     }
 
     #[test]

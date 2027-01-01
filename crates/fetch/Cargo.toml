@@ -13,5 +13,7 @@ workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-brand = { workspace = true }
 lcc-net = { workspace = true }
+# flushing a download, with the fallback for shares that refuse the full flush
+lcc-sysmem = { workspace = true }
 log = { workspace = true }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }

@@ -292,7 +292,11 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, mut n: Naming<'_>) -> bo
     let mut save_changes = false;
     crate::dialog_frame::form_row(ui, n.preset_label, |ui| {
         ui.horizontal(|ui| {
-            let shown = loaded.clone().unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
+            // a built-in preset's name is the app's text; yours is shown as you typed it
+            let shown = match &loaded {
+                Some(name) => crate::i18n::builtin_label(name, user_preset(name).is_none()).to_string(),
+                None => crate::i18n::tr("Custom").to_string(),
+            };
             let width = (ui.available_width() - if differs { 124.0 } else { 0.0 }).max(120.0);
             let c = crate::widgets::combo_box(format!("{scope}NamingPreset")).width(width).selected_text(shown).show_ui(ui, |ui| {
                 let mine: Vec<_> = app.session.naming_presets.iter().map(|p| (p.name.clone(), p.template.clone())).collect();

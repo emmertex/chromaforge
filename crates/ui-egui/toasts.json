@@ -1554,7 +1554,7 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::start::toast_error::Generative Fill failed: {e}",
+   "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast_error::Generative Fill failed: {e}",
    "class": "failure"
   },
   {
@@ -1566,15 +1566,15 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::Accept {}'s terms first: generate a fill once with the Remove tool's Generative mode, which shows what is sent.",
-   "class": "guidance"
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast_error::<e>#2",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::{retired} is no longer offered, so nothing was sent. Press again to fill the edges with {name}.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill.rs::fill_edges::toast::<notice>",
    "class": "guidance"
   },
   {
@@ -1603,6 +1603,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/genfill.rs::frame::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::failed::toast_error::Generative Fill failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/genfill_send.rs::body::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1765,12 +1773,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#5",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::Path copied",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#5",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
@@ -1985,7 +1993,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/notifications.rs::settings_tab::toast_as::<e>",
+   "key": "crates/ui-egui/src/panels/notifications.rs::settings_tab::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2387,11 +2395,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e.to_string()>",
+   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e.to_string()>#2",
+   "key": "crates/ui-egui/src/panels/settings_external.rs::form::toast_error::<e.to_string()>",
    "class": "failure"
   },
   {
@@ -2527,10 +2535,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/print_ui.rs::center::toast_error::<problem>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/print_ui.rs::persist_reported::toast_error::Print settings not saved: {e}",
    "class": "failure"
   },
@@ -2572,6 +2576,10 @@
   },
   {
    "key": "crates/ui-egui/src/print_ui.rs::cmd::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::center::toast_error::<problem>",
    "class": "failure"
   },
   {

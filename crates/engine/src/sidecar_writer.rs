@@ -32,9 +32,9 @@ pub(crate) struct Job {
 /// What a background write did.
 #[derive(Debug)]
 pub(crate) enum Written {
-    /// The sidecar at `path` now holds `bytes`; `stat` is the file as written, `fingerprint` the photo's state the
-    /// packet was made from (what the library is now in step with).
-    Wrote { path: PathBuf, bytes: Vec<u8>, stat: Option<lcc_catalog::SidecarStat>, fingerprint: u64 },
+    /// The sidecar at `path` now holds `bytes`; `stamp` is what the library is now in step with: the file as written
+    /// and the photo's state the packet was made from.
+    Wrote { path: PathBuf, bytes: Vec<u8>, stamp: lcc_catalog::XmpStamp },
     /// Skipped: the original wasn't there.
     Gone,
     /// Skipped: the sidecar at this path was changed by another app since the library was last in step with it.
@@ -259,7 +259,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         } else if let Some(r) = &row {
             r.progress(s.batch_done, s.batch_total);
         }
-        if let Ok(Written::Wrote { stat: Some(stat), .. }) = &result {
+        if let Ok(Written::Wrote { stamp: lcc_catalog::XmpStamp { file: Some(stat), .. }, .. }) = &result {
             s.wrote.insert(job.id, *stat);
         }
         s.done.push((job.id, job.original, result));

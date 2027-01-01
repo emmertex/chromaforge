@@ -475,6 +475,25 @@ fn folder_sync_reports_a_conflict_and_keeps_the_edit() {
     assert_eq!(s.catalog.photo(id).unwrap().rating, 4, "the catalog's change is kept");
 }
 
+/// One saved before the photo's last edit here (a restored copy keeps its old time) is a conflict too, though its date
+/// alone says nothing new.
+#[test]
+fn folder_sync_reports_a_conflict_with_a_sidecar_dated_before_the_last_edit() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-old-conflict");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    rerate_on_disk(&side, 2);
+    let file = std::fs::OpenOptions::new().write(true).open(&side).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800)).unwrap();
+    drop(file);
+    let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    // nor does the explicit read put the older side over the edit
+    let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
 /// A sidecar the automatic read cannot take is told, not dropped: one cut off (still being written) as left alone, typed
 /// `incomplete` (it is no failure: a later look reads it); one whose saved settings are partly unreadable still read, with its
 /// warning in the reply, naming the photo.

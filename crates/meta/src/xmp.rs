@@ -71,6 +71,8 @@ pub enum XmpError {
     Xml(String),
     /// Nesting / size limits exceeded.
     TooComplex,
+    /// A packet with no `rdf:RDF` element: there is nothing in it to merge into ([`crate::merge_xmp`]).
+    NoRdf,
 }
 
 impl std::fmt::Display for XmpError {
@@ -78,6 +80,7 @@ impl std::fmt::Display for XmpError {
         match self {
             XmpError::Xml(e) => write!(f, "XMP is not well-formed XML: {e}"),
             XmpError::TooComplex => write!(f, "XMP packet too deeply nested or too large"),
+            XmpError::NoRdf => write!(f, "XMP is not well-formed XML: no rdf:RDF element"),
         }
     }
 }
@@ -1204,8 +1207,8 @@ mod tests {
 
     fn full() -> Metadata {
         Metadata {
-            // write_xmp doesn't emit regions yet (read-only interchange; see docs/xmp-interop.md), so the
-            // roundtrip fixture must leave this empty or `roundtrip_all_fields` can't round-trip it.
+            // write_xmp itself emits no regions (the engine splices them into a sidecar's packet, see
+            // `regions_element`), so this fixture leaves them empty or `roundtrip_all_fields` can't round-trip it.
             regions: Vec::new(),
             focus: None,
             fuji_recipe: None,

@@ -504,6 +504,8 @@ fn a_print_below_its_resolution_says_so() {
     h.settle(t);
     let dir = lcc_testkit::TempDir::new("lc-ui-print-small");
     let path = dir.join("big.pdf").to_string_lossy().into_owned();
+    // the page is estimated at more than the 8 GiB a 16 GB computer grants a render
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 16})).unwrap();
     h.app.run("module.print", json!({})).unwrap();
     // a 40 in square page at 360 ppi asks for more than 12,000 px
     h.app.run("printui.set", json!({"settings": {"page": {"size": {"w": 2880, "h": 2880}}, "job": {"dpi": 360}}})).unwrap();

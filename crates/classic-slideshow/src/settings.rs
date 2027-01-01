@@ -26,6 +26,9 @@ pub struct Settings {
     pub titles: Titles,
     pub playback: Playback,
     pub music: Music,
+    /// The rules the overlay text's codes follow; a show saved without it keeps the earlier ones ([`crate::tokens`]).
+    #[serde(default = "lcc_layout::tokens::TextCodes::earlier")]
+    pub text_codes: lcc_layout::tokens::TextCodes,
 }
 
 /// How the photo sits in its cell.
@@ -755,6 +758,18 @@ mod tests {
     /// in the serialised form: a `skip_serializing_if`, an `Option` field (`: Option<`) or a `flatten` in the
     /// settings types would make a valid key refused. This reads the types' own source to catch one
     /// being added (fix it by giving the key a default in the schema, or this test by reasoning why).
+    #[test]
+    fn a_show_saved_without_a_rules_number_keeps_the_earlier_rules() {
+        use lcc_layout::tokens::TextCodes;
+        assert_eq!(Settings::default().text_codes, TextCodes::CURRENT);
+        let old = Settings::from_json(&serde_json::json!({})).unwrap();
+        assert_eq!(old.text_codes, TextCodes::EARLIER);
+        assert_eq!(serde_json::from_value::<Settings>(serde_json::json!({})).unwrap().text_codes, TextCodes::EARLIER);
+        assert_eq!(old.patched(&serde_json::json!({"options": {"zoomToFill": true}})).unwrap().text_codes, TextCodes::EARLIER);
+        assert_eq!(old.patched(&serde_json::json!({"textCodes": 2})).unwrap().text_codes, TextCodes::CURRENT);
+        assert_eq!(Settings::default().patched(&serde_json::json!({})).unwrap().text_codes, TextCodes::CURRENT);
+    }
+
     #[test]
     fn the_settings_types_serialise_every_settable_key() {
         let src = include_str!("settings.rs");

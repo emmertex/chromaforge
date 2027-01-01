@@ -226,6 +226,16 @@ fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>
     (names, waiting)
 }
 
+/// What leaving costs while a paid generative fill is on its way: said beside the question to quit or switch.
+fn paid_work(running: &[lcc_engine::activity::TaskInfo]) -> Option<String> {
+    running.iter().any(|t| matches!(t.kind, "genfill" | "genfillEdges")).then(|| {
+        crate::i18n::tr(
+            "A paid generative fill is still on its way: leaving now loses what has not arrived, and it may still be billed. Cancel this to wait for it.",
+        )
+        .to_string()
+    })
+}
+
 /// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
 /// ones it can't stop and may cut off; `None` when none is running.
 pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
@@ -262,7 +272,7 @@ pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Optio
         1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
         n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
     };
-    let parts: Vec<String> = [stops, told, lost, keeps, cut].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, paid_work(&running), told, lost, keeps, cut].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
@@ -329,7 +339,7 @@ pub(crate) fn switch_question(activity: &lcc_engine::activity::Activity) -> Opti
             names = names(&stopping)
         )),
     };
-    let parts: Vec<String> = [stops, told, lost, keeps, waits, winding].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, paid_work(&running), told, lost, keeps, waits, winding].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
@@ -731,8 +741,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if let Some(QuitPrompt::Backup(text)) = app.quit_prompt.clone() {
         let buttons = [
-            ("quitBackUp", "Back Up and Quit", Choice::Retry),
-            ("quitSkipBackup", "Skip This Time", Choice::QuitAnyway),
+            ("quitBackUp", lcc_brand::msgid("Back Up and Quit"), Choice::Retry),
+            ("quitSkipBackup", lcc_brand::msgid("Skip This Time"), Choice::QuitAnyway),
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
         let Some((_, _, choice)) =
@@ -843,11 +853,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let title = if app.model_notices.contains(&text) {
             "AI model problem"
         } else if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) {
-            "Catalog upgraded"
+            lcc_brand::msgid("Catalog upgraded")
         } else {
             "Settings file problem"
         };
-        if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
+        let shown = crate::command_error::in_language(&text);
+        if plain_window(ctx, "settings-notice", title, &shown, None, &buttons).is_some() {
             app.notices.remove(0);
             app.model_notices.retain(|t| *t != text);
         }

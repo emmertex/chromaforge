@@ -112,7 +112,7 @@ fn a_record_under_another_key_fails_its_checksum() {
     assert_eq!(c2.len(), 5);
 }
 
-/// A hit on the mark itself leaves plain-looking bytes: in a format-27 store that is damage too.
+/// A hit on the mark itself leaves plain-looking bytes: in a format-28 store that is damage too.
 #[test]
 fn a_record_that_lost_its_mark_is_damaged() {
     let (s, album) = library("lost-mark", 6);

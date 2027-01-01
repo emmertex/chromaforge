@@ -67,6 +67,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown, aarch64-linux-android, x86_64-linux-android
           components: rustfmt, clippy
       - name: Android NDK (for `cargo xtask android check`)
@@ -107,10 +108,11 @@ jobs:
     # Mesa's lavapipe
     runs-on: [self-hosted, Linux, X64, lcc]
     container:
-      # exact toolchain tag, so reruns are reproducible; bump with the dtolnay pin. No sccache or
+      # exact tag, the version rust-toolchain.toml names: with another one rustup would download that
+      # version on every run (docs/ci.md → Rust version). No sccache or
       # host target-cache here: the container has no host toolchain, so the target lives in a
       # named volume instead
-      image: rust:1.100.0-bookworm
+      image: rust:1.100.1-bookworm
       volumes:
         - lcc-ci-cargo-registry:/usr/local/cargo/registry
         - lcc-ci-target-lavapipe:/ci-target
@@ -150,6 +152,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: "1.100.1"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -185,6 +189,8 @@ jobs:
           ref: b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3 # same pin as ci.yml / release.yml
           path: craft-fonts
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: "1.100.1"
       - name: Low priority
         shell: bash
         run: |
@@ -219,7 +225,7 @@ jobs:
     # --dump-dom and stderr console log. In a container so the host needs no browser.
     runs-on: [self-hosted, Linux, X64, lcc]
     container:
-      image: rust:1.100.0-bookworm
+      image: rust:1.100.1-bookworm
       volumes:
         - lcc-ci-cargo-registry:/usr/local/cargo/registry
         - lcc-ci-target-web-smoke:/ci-target

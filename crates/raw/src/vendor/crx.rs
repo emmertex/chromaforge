@@ -1868,9 +1868,8 @@ mod tests {
     }
 
     #[test]
-    fn optional_cc0_samples_match_external_oracle() {
-        let Some(directory) = lcc_brand::env_os("CR3_CORPUS") else { return };
-        for (name, expected) in [
+    fn corpus_cr3_samples_match_external_oracle() {
+        let cases = [
             ("cr3-canon-r100-raw.cr3", 0xcbe5299ab9c52630u64),
             ("cr3-canon-m50-raw.cr3", 0x62261f0ba81cfcd2u64),
             ("cr3-canon-r100-craw.cr3", 0x341c706b37c38bbfu64),
@@ -1881,9 +1880,8 @@ mod tests {
             ("cr3-canon-rp-craw.cr3", 0xf48df06ca1d67382u64),
             ("cr3-canon-rp-raw-crop.cr3", 0x46808a9de3b3dcc7u64),
             ("cr3-canon-rp-craw-crop.cr3", 0x39a60c4efed4e1f4u64),
-        ] {
-            let path = std::path::Path::new(&directory).join(name);
-            let bytes = std::fs::read(path).unwrap();
+        ];
+        lcc_testkit::corpus::each_case("raw", &cases, |name, bytes, &(_, expected)| {
             let container = lcc_meta::cr3::parse_cr3(&bytes).unwrap();
             let mut candidates = container
                 .tracks
@@ -1902,6 +1900,6 @@ mod tests {
                 .flat_map(|value| value.to_le_bytes())
                 .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
             assert_eq!(hash, expected, "{name}");
-        }
+        });
     }
 }

@@ -15,7 +15,7 @@ use crate::eyes::EyeJob;
 use crate::{Result, Session};
 
 const C: &str = "eyes.analyze";
-pub const LABEL: &str = "Finding eyes for culling";
+pub const LABEL: &str = lcc_brand::msgid("Finding eyes for culling");
 
 /// A run in the background, and what it has done so far.
 #[derive(Default)]

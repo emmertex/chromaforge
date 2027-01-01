@@ -849,13 +849,17 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
 
     let y = title(x, y + g.control_h + g.pad, w, "Device: name and what it does now");
     let devices = Rect::from_min_size(pos2(x, y), vec2(w, g.footer_h));
-    d.state_keys(devices, &[("Keypad", "Offline"), ("MIDI controllers", "Connected"), ("Tangent panels", "Coming later")], 1, "Coming later", |i| {
-        match i {
+    d.state_keys(
+        devices,
+        &[("Keypad", "Offline"), ("MIDI controllers", "Connected"), (lcc_brand::msgid("Tangent panels"), lcc_brand::msgid("Coming later"))],
+        1,
+        lcc_brand::msgid("Coming later"),
+        |i| match i {
             1 => State::Selected,
             2 => State::Disabled,
             _ => State::Normal,
-        }
-    });
+        },
+    );
 
     let y = title(x, devices.bottom() + g.pad, w, "Table row");
     let columns: [Column<'_>; 3] = [("Control", w / 3.0), ("Action", w / 3.0), ("Range", w / 3.0 - g.margin)];

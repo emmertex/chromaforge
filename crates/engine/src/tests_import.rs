@@ -4756,22 +4756,14 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
 /// corpus) import as photos: the raw decoder reads them, so the import must not turn them away.
 #[test]
 fn corpus_panasonic_format_5_and_6_raws_import() {
-    let dir = lcc_brand::env_os("CORPUS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
-        .join("raw");
-    for name in ["rw2-panasonic-g9.rw2", "rw2-panasonic-s1.rw2"] {
-        let path = dir.join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            lcc_testkit::skip!(Corpus, "{} absent", path.display());
-            return;
-        };
+    lcc_testkit::corpus::each_path("raw", &["rw2-panasonic-g9.rw2", "rw2-panasonic-s1.rw2"], |name, path, _| {
+        let bytes = std::fs::read(path).unwrap();
         let probe = crate::files::probe_bytes(name, &bytes);
         assert!(probe.is_ok(), "{name}: probe: {probe:?}");
         let mut s = Session::new().with_fs();
         let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
         assert_eq!(ids(&r, "imported"), 1, "{name}: {r}");
-    }
+    });
 }
 
 /// `library.import` with a rename template numbers from `renameStart` and reports the number the next file

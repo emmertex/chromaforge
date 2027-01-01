@@ -1352,9 +1352,12 @@ fn originals_are_not_read_and_no_catalog_is_merged_while_an_import_is_not_over()
         let b = catalog(&o.root, "b", 2);
         import(&mut o.s, &b, json!({})).unwrap();
         o.s.close_library().unwrap();
-        o
+        // (the program that had it open is gone, and its hold on the library with it)
+        let Lib { root, s } = o;
+        drop(s);
+        root
     };
-    let entry = other.root.join("lib");
+    let entry = other.join("lib");
     let merge = json!({"path": entry.to_string_lossy()});
     let lr = catalog(&l.root, "a", 3);
     let id = stop_at(&mut l.s, &lr, 3);

@@ -1,5 +1,6 @@
 //! Headless tests of the video UI.
 
+use crate::widgets::FollowFocus as _;
 use egui::{Event, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -210,7 +211,7 @@ fn edit_panel_greys_out_for_video_only() {
                     return;
                 }
                 crate::widgets::take_registry(ui.ctx());
-                egui::ScrollArea::vertical().show(ui, |ui| crate::panels::edit::show(app, ui, PhotoId(1)));
+                egui::ScrollArea::vertical().show_following(ui, |ui| crate::panels::edit::show(app, ui, PhotoId(1)));
             },
             app,
         );

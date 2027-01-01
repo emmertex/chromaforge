@@ -16,6 +16,7 @@
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
 use crate::dialog_window::HoldWidth as _;
+use crate::widgets::FollowFocus as _;
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, vec2};
@@ -942,10 +943,10 @@ fn select(app: &mut LccApp, at: usize) {
 /// The activity label of the catalog upgrade ([`start_upgrade`]); its worker is watched for one
 /// that stops without an answer ([`reap_opening`]).
 #[cfg(not(target_arch = "wasm32"))]
-const UPGRADE_LABEL: &str = "Upgrade catalog";
+const UPGRADE_LABEL: &str = lcc_brand::msgid("Upgrade catalog");
 /// The activity label of the catalog open ([`start_open`]).
 #[cfg(not(target_arch = "wasm32"))]
-const OPEN_LABEL: &str = "Open catalog";
+const OPEN_LABEL: &str = lcc_brand::msgid("Open catalog");
 
 /// Upgrade the catalog of the library in `dir` (an older format, see
 /// [`lcc_engine::library::needs_migration`]) on a worker thread, then open it; the window shows
@@ -1519,7 +1520,7 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
                 let list_h = crate::panels::dialogs::list_height(ui, 300.0);
-                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show_following(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for (i, library) in chooser.libraries.iter().enumerate() {
                         let open = open_now.as_deref() == Some(Path::new(&library.path));

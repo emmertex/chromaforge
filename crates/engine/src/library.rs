@@ -720,7 +720,7 @@ impl SettingsLoad {
 }
 
 /// The activity-stack row of [`Session::keep_edited_previews_last`]'s work.
-pub const EDITED_PREVIEWS_LABEL: &str = "Finding edited photos";
+pub const EDITED_PREVIEWS_LABEL: &str = lcc_brand::msgid("Finding edited photos");
 
 /// Most photos [`Session::keep_edited_previews_last`] looks through as the library opens (some
 /// 3 µs each, so under 10 ms; issue #979); a larger library is looked through in the background.
@@ -2134,6 +2134,13 @@ impl Session {
         let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
         self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup(c, &root, settings.keep_backups))
+    }
+
+    /// The library's files a backup reads through a link, which a restore would refuse to replace
+    /// ([`lcc_catalog::library::linked_into_backup`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn linked_into_backup(&self) -> Vec<String> {
+        self.catalog_dir().map(lcc_catalog::library::linked_into_backup).unwrap_or_default()
     }
 
     /// Test the catalog's integrity (a checkpoint first).

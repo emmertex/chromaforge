@@ -71,7 +71,7 @@ pub fn open_creation(app: &mut LccApp, id: u64) -> Result<Value, String> {
 fn take_pending(app: &mut LccApp, st: &mut WebUi) {
     let Some(id) = PENDING.with(std::cell::Cell::take) else { return };
     if let Some(c) = lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Web)).into_iter().find(|c| c.id.0 == id) {
-        st.settings = GallerySettings::default().merged(&c.settings).unwrap_or_default();
+        st.settings = GallerySettings::saved(&c.settings);
         st.gallery_name = c.name;
         st.loaded = false;
     }
@@ -375,9 +375,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi, p: PanelI
             let s = &mut st.settings;
             field(ui, "imageTitle", "Title", &mut s.image_info.title);
             field(ui, "imageCaption", "Caption", &mut s.image_info.caption);
-            ui.label(
-                egui::RichText::new(lcc_webgallery::tokens::KNOWN.iter().map(|k| format!("{{{k}}}")).collect::<Vec<_>>().join(" ")).small().weak(),
-            );
+            let more: &[&str] = if s.text_codes.is_current() { lcc_webgallery::tokens::MORE } else { &[] };
+            let codes = lcc_webgallery::tokens::KNOWN.iter().chain(more).map(|k| format!("{{{k}}}")).collect::<Vec<_>>().join(" ");
+            ui.label(egui::RichText::new(codes).small().weak());
+            crate::widgets::text_codes_checkbox(ui, "webTextCodes", &mut s.text_codes);
         }
         PanelId::WebOutput => {
             let s = &mut st.settings;
@@ -551,9 +552,9 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
         .flatten();
     let steps = job.steps();
     let label = match engine_id {
-        "web.upload" => "Uploading web gallery",
-        "web.shareImmich" => "Sharing via Immich",
-        _ => "Exporting web gallery",
+        "web.upload" => lcc_brand::msgid("Uploading web gallery"),
+        "web.shareImmich" => lcc_brand::msgid("Sharing via Immich"),
+        _ => lcc_brand::msgid("Exporting web gallery"),
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();

@@ -486,7 +486,7 @@ fn fetch_file(
             have = have.saturating_add(n as u64);
             report(have, announced);
         }
-        file.sync_all().map_err(disk)?;
+        lcc_sysmem::sync_file(&file, false).map_err(disk)?;
         if let Some(end) = expected_end
             && have != end
         {
@@ -581,7 +581,7 @@ fn copy_local(src: &Path, part: &Path, limit: u64, size: Option<u64>, cancel: &A
         have = have.saturating_add(n as u64);
         report(have, announced);
     }
-    out.sync_all().map_err(disk)
+    lcc_sysmem::sync_file(&out, false).map_err(disk)
 }
 
 /// A failed request or read: a dropped or stalled connection resumes on the same mirror; anything

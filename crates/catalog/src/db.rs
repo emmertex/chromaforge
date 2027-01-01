@@ -2078,6 +2078,34 @@ fn meta_number<T: std::str::FromStr + Default>(t: &impl ReadableTable<&'static s
         .ok_or_else(|| corrupt(format!("`{key}` of its meta table doesn't read as a number (restore it from a backup)")))
 }
 
+/// How the private copies of [`damage_behind`] are named: `<prefix><unix seconds>-<process>-<number>.redb`.
+pub(crate) const CHECK_COPY_PREFIX: &str = "catalog-check-";
+/// What a check copy leaves free on the temporary folder's drive.
+pub(crate) const CHECK_COPY_LEAVES_FREE: u64 = 1 << 30;
+/// How old a check copy is before it is taken for one a killed process left behind.
+const CHECK_COPY_STALE_SECS: i64 = 24 * 60 * 60;
+
+/// Remove the check copies in `tmp` that a process which was killed during a check left behind. The age is read from the
+/// name: a copy can carry the times of the store it is of.
+fn sweep_check_copies(tmp: &Path, now: i64) {
+    let Ok(entries) = std::fs::read_dir(tmp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let made = name.to_str().and_then(|n| n.strip_prefix(CHECK_COPY_PREFIX)?.strip_suffix(".redb")).and_then(|n| {
+            let mut parts = n.split('-');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(made), Some(_), Some(_), None) => made.parse::<i64>().ok(),
+                _ => None,
+            }
+        });
+        if made.is_some_and(|made| now.saturating_sub(made) > CHECK_COPY_STALE_SECS)
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            log::warn!("catalog: can't remove the old check copy {}: {e}", entry.path().display());
+        }
+    }
+}
+
 /// What a store that claims to be another app's, or a newer format, really is. redb checks page checksums only on a
 /// writable handle, which rewrites the file (even a healthy one), and opening must leave the store as it is: so the check
 /// runs on a private copy in `tmp`, removed again. A copy that fails its checksums makes the store damaged (restore it
@@ -2102,10 +2130,19 @@ fn copy_fails_checksums(path: &Path, tmp: &Path, max_bytes: u64) -> Option<bool>
         }
     }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if std::fs::metadata(path).ok()?.len() > max_bytes {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > max_bytes {
         return None;
     }
-    let copy = Copy(tmp.join(format!("catalog-check-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+    let now = chrono::Utc::now().timestamp();
+    sweep_check_copies(tmp, now);
+    // the copy must not fill the drive the temporary folder is on (a drive that can't say is tried)
+    if crate::upgrade_backup::free_space(tmp).is_some_and(|free| free < len.saturating_add(CHECK_COPY_LEAVES_FREE)) {
+        log::warn!("catalog: not enough room in {} to check {} for damage", tmp.display(), path.display());
+        return None;
+    }
+    let copy =
+        Copy(tmp.join(format!("{CHECK_COPY_PREFIX}{now}-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
     std::fs::copy(path, &copy.0).ok()?;
     let checked = guarded("integrity check of a copy", || {
         let mut db = open_database(&copy.0, false)?;

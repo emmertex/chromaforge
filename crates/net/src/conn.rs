@@ -133,6 +133,14 @@ fn with_alert(e: std::io::Error) -> std::io::Error {
 }
 
 impl Conn {
+    /// Look at another cancel flag from here on.
+    pub(crate) fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
+        match self {
+            Conn::Plain(s) => s.cancel = flag,
+            Conn::Tls(s) => s.sock.cancel = flag,
+        }
+    }
+
     /// After a failed send: the fatal alert the server sent before it closed, if one is already
     /// waiting (it says why, and that the request was not acted on). Looks once, without waiting.
     pub(crate) fn alert(&mut self) -> Option<NetError> {

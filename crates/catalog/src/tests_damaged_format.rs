@@ -114,6 +114,54 @@ fn the_check_has_a_size_limit_and_gives_way_when_it_cannot_copy() {
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
 
+/// The check copy leaves room on the drive it is made on: without it the store is not checked.
+#[test]
+fn the_check_copy_is_not_made_where_it_would_fill_the_drive() {
+    use crate::db::CHECK_COPY_LEAVES_FREE;
+    use crate::upgrade_backup::FREE_SPACE;
+    let s = Scratch::new("room");
+    let p = store(&s);
+    assert!(flip_every(&p, FORMAT.as_bytes()) >= 1);
+    let enough = std::fs::metadata(&p).unwrap().len() + CHECK_COPY_LEAVES_FREE;
+    let tmp = Scratch::new("room-tmp");
+    let with_free = |free: Option<u64>| {
+        FREE_SPACE.with(|c| c.set(Some(free)));
+        let e = damage_behind(&p, CatalogError::Foreign("said".into()), tmp.path(), u64::MAX);
+        FREE_SPACE.with(|c| c.set(None));
+        e
+    };
+    assert!(matches!(with_free(Some(enough - 1)), CatalogError::Foreign(_)), "one byte short");
+    assert!(matches!(with_free(Some(enough)), CatalogError::Corrupt(_)), "just enough");
+    assert!(matches!(with_free(None), CatalogError::Corrupt(_)), "a drive that can't say is tried");
+}
+
+/// A copy a killed process left behind is removed by the next check; a recent one, which may be in use, and any other
+/// file are left alone.
+#[test]
+fn an_old_check_copy_is_swept_and_nothing_else() {
+    use crate::db::CHECK_COPY_PREFIX;
+    let s = Scratch::new("sweep");
+    let p = store(&s);
+    let tmp = Scratch::new("sweep-tmp");
+    let now = chrono::Utc::now().timestamp();
+    let old = format!("{CHECK_COPY_PREFIX}{}-1-0.redb", now - 2 * 24 * 60 * 60);
+    let kept = [
+        format!("{CHECK_COPY_PREFIX}{}-1-0.redb", now - 60),
+        format!("{CHECK_COPY_PREFIX}12-0.redb"),
+        format!("{CHECK_COPY_PREFIX}notatime-1-0.redb"),
+        format!("{CHECK_COPY_PREFIX}1-1-0.other"),
+        "catalog.redb".to_string(),
+    ];
+    for name in kept.iter().chain([&old]) {
+        std::fs::write(tmp.path().join(name), b"x").unwrap();
+    }
+    let _ = damage_behind(&p, CatalogError::Foreign("said".into()), tmp.path(), u64::MAX);
+    assert!(!tmp.path().join(&old).exists(), "the old copy is removed");
+    for name in &kept {
+        assert!(tmp.path().join(name).exists(), "{name} is left");
+    }
+}
+
 /// An intact store that says something odd about itself is not made out to be damaged by the check.
 #[test]
 fn an_intact_copy_is_not_called_damaged() {

@@ -343,7 +343,7 @@ pub fn send_to_system_printer(
         &job,
         &mut |i| {
             let p = doc.pages.get(i).ok_or("no such page")?;
-            let ro = RenderOptions { dpi, include_bleed: false, show_guides: false, page: i + 1, pages };
+            let ro = RenderOptions { dpi, include_bleed: false, show_guides: false, page: i + 1, pages, text_codes: doc.text_codes };
             let r = render_page(&doc.page, p, photos, text, &ro).map_err(|e| e.to_string())?;
             crate::output::source_ok(photos).map_err(|e| e.to_string())?;
             page_warnings.extend(r.warnings.into_iter().map(|w| format!("page {}: {w}", i + 1)));

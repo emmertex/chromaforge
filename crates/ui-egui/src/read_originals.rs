@@ -8,7 +8,7 @@ use lcc_engine::cmd::read_originals;
 use crate::LccApp;
 use crate::i18n::tr_format;
 
-pub const LABEL: &str = "Reading originals";
+pub const LABEL: &str = lcc_brand::msgid("Reading originals");
 
 pub const BATCH: usize = 500;
 

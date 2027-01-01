@@ -4678,6 +4678,7 @@ name = "lcc-book"
 version = "26.53.0"
 dependencies = [
  "hayro",
+ "lcc-brand",
  "lcc-codecs",
  "lcc-color",
  "lcc-fuzzkit",
@@ -4771,6 +4772,7 @@ dependencies = [
  "lcc-color",
  "lcc-engine",
  "lcc-fuzzkit",
+ "lcc-layout",
  "lcc-pdf",
  "lcc-pipeline",
  "lcc-raster",
@@ -4952,6 +4954,7 @@ dependencies = [
  "lcc-brand",
  "lcc-raster",
  "lcc-readcap",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-zipread",
  "miniz_oxide 0.8.9",
@@ -5122,6 +5125,7 @@ version = "26.53.0"
 dependencies = [
  "lcc-brand",
  "lcc-net",
+ "lcc-sysmem",
  "log",
  "sha2 0.10.9",
 ]
@@ -5403,6 +5407,7 @@ dependencies = [
  "lcc-brand",
  "lcc-onnxrt",
  "lcc-readcap",
+ "lcc-sysmem",
  "lcc-testkit",
  "log",
  "serde",
@@ -5419,6 +5424,7 @@ dependencies = [
  "flate2",
  "lcc-brand",
  "lcc-fuzzkit",
+ "lcc-sysmem",
  "log",
  "rustls",
  "rustls-rustcrypto",
@@ -5758,6 +5764,7 @@ name = "lcc-tether"
 version = "26.53.0"
 dependencies = [
  "lcc-fuzzkit",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-watch",
  "nusb",
@@ -5827,6 +5834,7 @@ dependencies = [
  "lcc-diag",
  "lcc-engine",
  "lcc-faces",
+ "lcc-genfill",
  "lcc-geo",
  "lcc-geom",
  "lcc-immich",
@@ -5920,6 +5928,7 @@ dependencies = [
  "filmcraft-prores",
  "lcc-brand",
  "lcc-raster",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-video",
  "thiserror 2.0.21",
@@ -5962,6 +5971,7 @@ name = "lcc-webgallery"
 version = "26.53.0"
 dependencies = [
  "lcc-fuzzkit",
+ "lcc-meta",
  "russh",
  "russh-sftp",
  "serde",
