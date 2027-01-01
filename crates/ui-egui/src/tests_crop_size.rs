@@ -253,7 +253,7 @@ fn a_raw_with_a_lens_correction_whose_file_is_missing_has_its_size() {
     assert_eq!(label(&h), says((3000, 2000), false));
     let cropped = |h: &mut Headless| {
         let p = h.app.session.catalog.photo(id).unwrap().clone();
-        crate::panels::metadata::common_cropped(&mut h.app.full_sizes, &[p])
+        crate::panels::metadata::common_cropped(&mut h.app.full_sizes, &[p]).expect("known at once")
     };
     assert_eq!(cropped(&mut h).as_deref(), Some("3000 × 2000"));
     // the file's lens data arrives later, as a reload brings it: neither number is left as it was
@@ -513,7 +513,7 @@ fn the_cropped_row_is_the_crops_real_size() {
         let row = |h: &mut Headless| {
             let p = h.app.session.catalog.photo(active(h)).unwrap().clone();
             assert_eq!(
-                Some(crate::panels::metadata::value(&p, "cropped")),
+                Some(Some(crate::panels::metadata::value(&p, "cropped"))),
                 crate::panels::metadata::common_cropped(&mut h.app.full_sizes, std::slice::from_ref(&p))
             );
             crate::panels::metadata::value(&p, "cropped")
@@ -544,4 +544,54 @@ fn the_cropped_row_is_the_crops_real_size() {
     d.crop.geometry.rect = lcc_geom::Rect::new(0.0, 0.0, 0.5, 1.0);
     clip.develop = Arc::new(d);
     assert_eq!(crate::panels::metadata::value(&clip, "cropped"), "960 × 1080");
+}
+
+/// The Cropped row of a large selection takes several frames, each going on where the last one stopped; until the end it
+/// has no number, and a change starts again from there.
+#[test]
+fn the_cropped_row_of_a_large_selection_takes_several_frames() {
+    let photo = |id: u64, w: u32| {
+        let p = Photo::new(PhotoId(id), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", w, 200, "now");
+        Arc::new(p)
+    };
+    let text = |p: &Photo| crate::panels::metadata::value(p, "cropped");
+    let known = |size: &str| Some(Some(size.to_string()));
+    let sizes = &mut crate::crop_size::FullSizes::default();
+    // a frame has time for ten photos
+    let frame = |sizes: &mut crate::crop_size::FullSizes, photos: &[Arc<Photo>]| {
+        let left = std::cell::Cell::new(10);
+        let size = |p: &Photo| {
+            left.set(left.get() - 1);
+            text(p)
+        };
+        let row = sizes.common(photos, || left.get() > 0, size);
+        (row, 10 - left.get())
+    };
+    let mut photos: Vec<_> = (1..=35).map(|i| photo(i, 300)).collect();
+    for _ in 0..3 {
+        assert_eq!(frame(sizes, &photos), (None, 10));
+    }
+    assert_eq!(frame(sizes, &photos), (known("300 × 200"), 5));
+    assert_eq!(frame(sizes, &photos), (known("300 × 200"), 0), "at rest");
+    // an edit of one of them that leaves its size: only that one again
+    let mut first = (*photos[0]).clone();
+    first.develop = Arc::new((*first.develop).clone());
+    photos[0] = Arc::new(first);
+    assert_eq!(frame(sizes, &photos), (known("300 × 200"), 1));
+    // another selection halfway
+    let others: Vec<_> = (101..=125).map(|i| photo(i, 400)).collect();
+    assert_eq!(frame(sizes, &others), (None, 10));
+    assert_eq!(frame(sizes, &photos[..5]), (known("300 × 200"), 5), "a small one, in one frame");
+    assert_eq!(frame(sizes, &others), (None, 10));
+    // an edit halfway
+    let mut edited = (*others[3]).clone();
+    let mut d = (*edited.develop).clone();
+    d.crop.geometry.rect = lcc_geom::Rect::new(0.0, 0.0, 0.5, 1.0);
+    edited.develop = Arc::new(d);
+    let edited = [&others[..3], &[Arc::new(edited)], &others[4..]].concat();
+    assert_eq!(frame(sizes, &edited), (Some(None), 1), "mixed, said at once");
+    assert_eq!(frame(sizes, &edited), (Some(None), 0));
+    // mixed only further on
+    photos[24] = photo(25, 500);
+    assert_eq!((0..3).map(|_| frame(sizes, &photos).0).collect::<Vec<_>>(), [None, None, Some(None)]);
 }

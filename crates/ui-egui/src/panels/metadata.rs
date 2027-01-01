@@ -300,17 +300,28 @@ fn pixels((w, h): (usize, usize)) -> String {
     format!("{w} × {h}")
 }
 
-/// [`common`] for the Cropped row, whose size is worked out again only for a photo that changed.
-pub(crate) fn common_cropped(sizes: &mut crate::crop_size::FullSizes, photos: &[Arc<Photo>]) -> Option<String> {
-    sizes.trim(photos);
-    same(photos.iter().map(|p| if crate::video_ui::is_video(p) { value(p, "cropped") } else { pixels(sizes.of(p)) }))
+/// The longest the Cropped row works in one frame.
+const CROPPED_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// [`common`] for the Cropped row, worked out over several frames for a large selection: `None` until it is known.
+pub(crate) fn common_cropped(sizes: &mut crate::crop_size::FullSizes, photos: &[Arc<Photo>]) -> Option<Option<String>> {
+    let start = web_time::Instant::now();
+    sizes.common(photos, || start.elapsed() < CROPPED_BUDGET, |p| value(p, "cropped"))
+}
+
+/// The Cropped row: "…" until its value is known. Scrolled out of view it does no work.
+fn cropped_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, photos: &[Arc<Photo>]) {
+    let row = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 18.0));
+    let shown = ui.is_rect_visible(row);
+    let known = if shown { common_cropped(&mut app.full_sizes, photos) } else { None };
+    if shown && known.is_none() {
+        ui.ctx().request_repaint();
+    }
+    info_row(ui, label, known.unwrap_or(Some("…".into())).as_deref());
 }
 
 pub fn common(photos: &[Arc<Photo>], key: &str) -> Option<String> {
-    same(photos.iter().map(|p| value(p, key)))
-}
-
-fn same(mut it: impl Iterator<Item = String>) -> Option<String> {
+    let mut it = photos.iter().map(|p| value(p, key));
     let first = it.next().unwrap_or_default();
     it.all(|v| v == first).then_some(first)
 }
@@ -382,7 +393,7 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         for row in rows(&preset) {
             match row {
                 Row::Text(key, label, lines) => text_field(app, ui, &photos, &ids, label, key, lines),
-                Row::Info("cropped", label) => info_row(ui, label, common_cropped(&mut app.full_sizes, &photos).as_deref()),
+                Row::Info("cropped", label) => cropped_row(app, ui, label, &photos),
                 Row::Info(key, label) => info_row(ui, label, common(&photos, key).as_deref()),
                 // a value most cameras don't record: no row unless a selected photo has it
                 Row::Recorded(key, label) => {

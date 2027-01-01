@@ -1,7 +1,6 @@
 //! The size in pixels an export would write, shown below the crop box while the Crop tool is open: what it says
-//! ([`FullSizes`], [`exported`]) and where it stands ([`place`]). It is only painted, so it takes no clicks.
+//! ([`file_size`]) and where it stands ([`place`]). It is only painted, so it takes no clicks.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Color32, Rect, Vec2, pos2, vec2};
@@ -24,10 +23,10 @@ const MAP_GAP: f32 = 8.0;
 /// A light red, readable on the dark background over any photo.
 pub(crate) const RED: Color32 = Color32::from_rgb(255, 105, 97);
 
-/// The size a photo is exported at when nothing resizes it, kept until something it depends on changes: with a lens
-/// correction it takes a search, too much for every selected photo on every frame.
+/// The selected photos' full sizes as cropped, in their order, as far as they are worked out: with a lens correction each
+/// takes a search, too much for a large selection in one frame.
 #[derive(Default)]
-pub(crate) struct FullSizes(HashMap<PhotoId, (Source, (usize, usize))>);
+pub(crate) struct FullSizes(Vec<(PhotoId, Source, String)>);
 
 /// What a photo's size depends on.
 struct Source {
@@ -49,23 +48,34 @@ impl Source {
 }
 
 impl FullSizes {
-    pub fn of(&mut self, p: &Photo) -> (usize, usize) {
-        if let Some((of, px)) = self.0.get(&p.id)
-            && of.is(p)
-        {
-            return *px;
+    /// The size all `photos` have, as `size` says it, and `Some(None)` as soon as two differ. `None`: not known yet, as
+    /// there is no time for `more` this frame; the next call goes on. Only a photo that changed is worked out again, and
+    /// another selection starts anew.
+    pub fn common(&mut self, photos: &[Arc<Photo>], more: impl Fn() -> bool, size: impl Fn(&Photo) -> String) -> Option<Option<String>> {
+        self.0.truncate(photos.len());
+        let mut worked = false;
+        for (i, p) in photos.iter().enumerate() {
+            if self.0.get(i).is_some_and(|s| s.0 != p.id) {
+                self.0.truncate(i);
+            }
+            if !self.0.get(i).is_some_and(|s| s.1.is(p)) {
+                // (one at least in each frame, or it would never end)
+                if worked && !more() {
+                    return None;
+                }
+                worked = true;
+                let now = (p.id, Source::of(p), size(p));
+                match self.0.get_mut(i) {
+                    Some(s) => *s = now,
+                    None => self.0.push(now),
+                }
+            }
+            if self.0.get(i).map(|s| &s.2) != self.0.first().map(|s| &s.2) {
+                self.0.truncate(i + 1);
+                return Some(None);
+            }
         }
-        let px = output_size(p, &ExportOptions::default());
-        self.0.insert(p.id, (Source::of(p), px));
-        px
-    }
-
-    /// Forget photos no longer among the `shown` ones once they are the most of what is kept.
-    pub fn trim(&mut self, shown: &[Arc<Photo>]) {
-        if self.0.len() > 2 * shown.len() + 16 {
-            let keep: std::collections::HashSet<PhotoId> = shown.iter().map(|p| p.id).collect();
-            self.0.retain(|id, _| keep.contains(id));
-        }
+        Some(Some(self.0.first().map(|s| s.2.clone()).unwrap_or_default()))
     }
 }
 
