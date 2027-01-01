@@ -377,6 +377,12 @@ impl Reader {
         self.memory.charge(bytes).map_err(|e| format!("{what}: {e}"))
     }
 
+    /// A budget of `bytes` in place of this machine's, for tests of the Capture One reader.
+    #[cfg(test)]
+    pub(crate) fn limit_memory(&mut self, bytes: usize) {
+        self.memory = MemoryBudget::new(bytes);
+    }
+
     /// Whether the read has needed more memory than its budget: it fails then, rather than skipping a table and
     /// importing every photo without what that table holds.
     fn out_of_memory(&self) -> bool {
@@ -1507,7 +1513,7 @@ fn relocated_root(absolute: &str, relative: &str, catalog: &Path) -> Option<Path
 
 /// Whether a folder path or file name from the catalog is absolute: `Path::join` would put it in
 /// place of the root folder.
-fn is_absolute_part(part: &str) -> bool {
+pub(crate) fn is_absolute_part(part: &str) -> bool {
     let bytes = part.as_bytes();
     part.starts_with(['/', '\\'])
         || (bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'))
