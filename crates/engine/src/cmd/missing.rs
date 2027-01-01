@@ -10,7 +10,6 @@ use lcc_catalog::{Catalog, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::embedded_sync::FileIs;
 use crate::{Result, Session};
 
 /// The file Missing Photos checks for `p`, if it is in scope: a library photo (not in Recently
@@ -57,21 +56,6 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
 }
 
-/// What goes along when photo `id` is pointed at the file at `path`, which is `is` to it. The photo's own file keeps the
-/// record of how its metadata stood to its file's (issue #2258), and in its other form gets the content it has there. Any
-/// other file detaches the record ([`crate::embedded_sync::detach_op`]): nothing is written into it on its own.
-pub(crate) fn repoint_ops(cat: &Catalog, id: PhotoId, path: &str, is: &FileIs) -> Vec<Op> {
-    let Some(p) = cat.photo(id) else { return Vec::new() };
-    match is {
-        FileIs::Photos => crate::embedded_sync::keep_record_op(p).into_iter().collect(),
-        FileIs::OtherForm(hash) => {
-            let content = crate::import::other_content_op(cat, id, path, hash);
-            content.into_iter().chain(crate::embedded_sync::repoint_op(cat, p, path)).collect()
-        }
-        FileIs::Unrecognised => crate::embedded_sync::detach_op(p).into_iter().collect(),
-    }
-}
-
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = s.photo_or_active(p, C)?;
@@ -88,27 +72,18 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     s.record_embedded_write_of(|other| other == id)?;
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
     let mut ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
-    // what the file is to the photo: read whole where that takes it
-    let waited = s.waiting_among([id]);
-    let is = s.catalog.photo(id).map_or(FileIs::Unrecognised, |p| {
-        let len = std::fs::metadata(&abs).ok().map(|m| m.len());
-        let needed = crate::embedded_sync::detach_op(p).is_some() || p.other_content_hash().is_some();
-        let hash = len.filter(|_| needed).and_then(|len| crate::embedded_sync::hash_to_judge(p, &abs, len));
-        crate::embedded_sync::file_by_hash(p, hash.as_deref())
-    });
-    // (after what the probe read: what the file was before is what the record keeps)
-    ops.extend(repoint_ops(&s.catalog, id, &abs, &is));
+    let copy = crate::embedded_sync::repoint_written_copy(&s.catalog, id, &abs, None, &mut ops);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
-    s.commit("Relink Photo", op)?;
+    s.commit_repointing("Relink Photo", op, copy.then_some(id).into_iter().collect())?;
     crate::cmd::convert::queue_link_check(s, &hashed);
     s.media.forget(id);
     for c in changed {
         s.media.forget(c);
     }
-    Ok(json!({"id": id.0, "path": abs, "noLongerWaiting": s.no_longer_waiting(&waited)}))
+    Ok(json!({"id": id.0, "path": abs}))
 }
 
 /// The ops that point photo `id` at `path` and bring its record up to date with the file there
@@ -532,11 +507,10 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let ambiguous: Vec<AmbiguousFile> = plan.ambiguous.into_iter().filter(|a| still_at(&s.catalog, a.id, &a.from)).collect();
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
-    let waited = s.waiting_among(found.iter().map(|f| f.id));
     if !found.is_empty() {
         // a record that was never read gets what its file says; the rest, imported from their
         // files, need only the new path (reading every found file would hash them all)
-        let (mut changed, mut hashed) = (Vec::new(), Vec::new());
+        let (mut changed, mut hashed, mut repointed) = (Vec::new(), Vec::new(), Vec::new());
         let ops = found
             .iter()
             .flat_map(|f| {
@@ -544,22 +518,20 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
                     Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
                     _ => vec![relink_op(f.id, &f.to)],
                 };
-                let is = s.catalog.photo(f.id).map_or(FileIs::Unrecognised, |p| crate::embedded_sync::file_by_hash(p, f.hash.as_deref()));
-                ops.extend(repoint_ops(&s.catalog, f.id, &f.to, &is));
+                // (by the hash the search read: a photo whose file was written can be found as a copy of it)
+                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, f.hash.as_deref(), &mut ops) {
+                    repointed.push(f.id);
+                }
                 ops
             })
             .collect();
-        s.commit("Find Missing Photos", Op::Batch { ops })?;
+        s.commit_repointing("Find Missing Photos", Op::Batch { ops }, repointed)?;
         crate::cmd::convert::queue_link_check(s, &hashed);
         for id in found.iter().map(|f| f.id).chain(changed) {
             s.media.forget(id);
         }
     }
-    let mut out = FindPlan { found, missing, ambiguous }.to_json();
-    if let Some(out) = out.as_object_mut() {
-        out.insert("noLongerWaiting".into(), json!(s.no_longer_waiting(&waited)));
-    }
-    Ok(out)
+    Ok(FindPlan { found, missing, ambiguous }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -598,7 +570,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path}: point a photo at its file's new location (undo never moves files) → {id, path, noLongerWaiting (1 where a catalog change waited to be written into the photo's image file and no longer does, the file at `path` not being recognised as the photo's; else 0)}",
+            "{id?, path}: point a photo at its file's new location (undo never moves files) → {id, path}. A file that is, by its content, the photo's image file from before the app wrote metadata into it or after the write brings the photo's record of how its metadata stood to its file's along (the catalog's values stay, what waits to be written goes on waiting); for every other file the record stays as it is",
             always,
             relink
         ),
@@ -607,7 +579,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), noLongerWaiting (photos whose catalog change waited to be written into their image file and no longer does, the file found not being recognised as theirs)}",
+            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}; a photo whose image file the app has written metadata into is also found as that file from before the write or after it (`found` then carries the `hash` read), and its record of how its metadata stood to its file's is brought to it; for every other file the record stays as it is",
             always,
             find_missing
         ),

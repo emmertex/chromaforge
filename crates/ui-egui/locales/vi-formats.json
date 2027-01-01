@@ -369,7 +369,6 @@
   "Not emailed: {why}. The photos are in {dir}": "Chưa gửi qua email: {why}. Ảnh nằm trong {dir}",
   "Not in a collection on {device}": "Không thuộc bộ sưu tập nào trên {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Không có trong bản sao lưu vì liên kết dẫn đến nơi khác: {names}",
-  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "Không được nhận ra là tệp của ảnh nên không còn chờ ghi: {n}",
   "Not selected, the photo has no matte for: {parts}": "Chưa được chọn, ảnh không có mặt nạ cho: {parts}",
   "Not the full size: a {n} px version is shown": "Không phải kích thước đầy đủ: đang hiển thị bản {n} px",
   "Not updated automatically: {reason}": "Không tự động cập nhật: {reason}",

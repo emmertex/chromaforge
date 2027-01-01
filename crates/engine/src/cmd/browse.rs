@@ -597,8 +597,6 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
     // a library folder chosen at or below it follows too, as a source or as a filter, and so do the folders of
     // several sources shown together
-    // and a running job over image files finds those it has still to do
-    s.embedded_run.follow(|_, path| moved_below(path, from, to));
     follow_library_folder(&mut s.library_folder, from, to);
     for m in &mut s.source_union {
         follow_library_folder(&mut m.folder, from, to);
@@ -626,6 +624,12 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str) {
     if let Some(now) = chosen.as_deref().and_then(|c| moved_below(c, from, to)) {
         *chosen = Some(now);
     }
+}
+
+/// A running job over image files finds those it has still to do where the app has moved them: only for a folder the app
+/// moved itself, not one it was told is elsewhere ([`follow_folder`] is for both).
+pub(crate) fn follow_moved_files(s: &mut Session, from: &str, to: &str) {
+    s.embedded_run.follow(|_, path| moved_below(path, from, to));
 }
 
 /// Where `path`, at or below the folder `from`, is once that folder has become `to`; `None` for a path outside it.
@@ -754,6 +758,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         return Err(format!("{e}{back}"));
     }
     follow_folder(s, from, to);
+    follow_moved_files(s, from, to);
     Ok(n)
 }
 

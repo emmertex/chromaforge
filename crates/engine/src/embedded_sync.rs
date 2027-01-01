@@ -487,89 +487,51 @@ fn colour_named(labels: &LabelNames, file: &EmbeddedSnapshot) -> Option<String> 
     labels.label(&file.label).map(|colour| labels.name(colour))
 }
 
-/// What a file a photo is pointed at is to the photo. Changes that wait to be written are written on their own only into a
-/// file that is the photo's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FileIs {
-    /// The file the photo has: it has the content the catalog has of it. Where a folder is pointed elsewhere, also a file
-    /// of the photo's length that is not read whole ([`file_at`]).
-    Photos,
-    /// The photo's file in its other form, before or after a metadata write ([`Photo::other_content_hash`]); its content
-    /// hash.
-    OtherForm(String),
-    /// Not recognised: another file, or nothing to tell by.
-    Unrecognised,
-}
-
-/// [`FileIs`] by the content hash of the file (`None`: it was not read, or could not be).
-pub(crate) fn file_by_hash(p: &Photo, hash: Option<&str>) -> FileIs {
-    let Some(hash) = hash.map(crate::sync::base_hash) else { return FileIs::Unrecognised };
-    let is = |known: Option<&str>| known.is_some_and(|known| crate::sync::base_hash(known) == hash);
-    if is(p.content_hash.as_deref()) {
-        FileIs::Photos
-    } else if is(p.other_content_hash().as_deref()) {
-        FileIs::OtherForm(hash.to_string())
-    } else {
-        FileIs::Unrecognised
+/// What goes along when photo `id` is pointed at the file at `path`, with the content hash `known` where the caller has
+/// read it: the one place that decides (issue #2258).
+///
+/// Only a file that by its content is the photo's own from before or after a metadata write ([`Photo::written_copy`])
+/// changes anything. The ops are added to `ops`, what the step does already, and the answer is `true`: the photo gets the
+/// content and size of that file, and its record of how its metadata stood to its file's is brought to it
+/// ([`EmbeddedStamp::repointed`]). The step holds the record as it was, for Undo. For every other file, and for a photo
+/// whose file the app never wrote (whose file is not read for this), nothing is added: the record stays as it is.
+pub(crate) fn repoint_written_copy(cat: &Catalog, id: PhotoId, path: &str, known: Option<&str>, ops: &mut Vec<Op>) -> bool {
+    let Some(p) = cat.photo(id).filter(|p| p.rewritten.is_some()) else { return false };
+    let Some(hash) = known.map(str::to_string).or_else(|| crate::cmd::missing::file_hash(path)) else { return false };
+    let Some(content) = p.written_copy(&hash) else { return false };
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
+    // (what the step has read of the file already, as Locate does, stands for its other facts)
+    let read = ops.iter().rev().find(|op| matches!(op, Op::SetContent { id: of, .. } if *of == id)).cloned();
+    let mut facts = read.unwrap_or_else(|| Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.preview_checked.clone(),
+    });
+    if let Op::SetContent { file_size, content_hash, .. } = &mut facts
+        && (*file_size != len || content_hash.as_ref() != Some(&content))
+    {
+        (*file_size, *content_hash) = (len, Some(content.clone()));
+        ops.push(facts);
     }
-}
-
-/// The content hash of the file at `path`, of `len` bytes, for [`file_by_hash`]: not read where the length says it is
-/// neither form of the photo's file (a metadata write changes it by [`lcc_meta::MAX_LENGTH_CHANGE`] at most), or where
-/// the catalog has no content to compare with.
-pub(crate) fn hash_to_judge(p: &Photo, path: &str, len: u64) -> Option<String> {
-    let other_form = p.other_content_hash().is_some() && len.abs_diff(p.file_size) <= lcc_meta::MAX_LENGTH_CHANGE;
-    let near = p.file_size == 0 || len == p.file_size || other_form;
-    (p.content_hash.is_some() && near).then(|| crate::cmd::missing::file_hash(path)).flatten()
-}
-
-/// [`FileIs`] for the file at `path`, reading no more of it than it takes, as for a whole folder pointed elsewhere and
-/// after Undo or Redo. A file of the length the catalog has, which the app never wrote into, is taken for the photo's
-/// without being read; one the app did write into, if its header says what the record has of the file. `None`: there is
-/// no file.
-pub(crate) fn file_at(cat: &Catalog, p: &Photo, path: &str) -> Option<FileIs> {
-    let len = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?.len();
-    if len == p.file_size && p.content_hash.is_some() && (p.rewritten.is_none() || header_agrees(cat, p, path)) {
-        return Some(FileIs::Photos);
-    }
-    Some(file_by_hash(p, hash_to_judge(p, path, len).as_deref()))
-}
-
-/// Whether the header of the file at `path` says what photo `p`'s record has of its file.
-fn header_agrees(cat: &Catalog, p: &Photo, path: &str) -> bool {
-    let Some(stamp) = p.embedded.as_ref().filter(|stamp| stamp.file.iter().any(|print| *print != 0)) else { return true };
-    read_file_side(cat, p, path).is_some_and(|file| stamp.file_says(&file.prints()))
+    let same_content = p.content_hash.as_deref().map(crate::sync::base_hash) == Some(crate::sync::base_hash(&content));
+    let stamp = p.embedded.as_ref().map(|old| {
+        // (the header is read only where the record has a half of the file's to check)
+        let file = old.file.iter().any(|print| *print != 0).then(|| read_file_side(cat, p, path)).flatten();
+        let named = file.as_ref().and_then(|file| colour_named(&cat.label_names(), file));
+        old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref(), same_content)
+    });
+    ops.push(Op::SetEmbeddedStamp { id, stamp });
+    true
 }
 
 /// What the header of the file at `path` says, read as photo `p`'s.
 fn read_file_side(cat: &Catalog, p: &Photo, path: &str) -> Option<EmbeddedSnapshot> {
     let (head, _) = read_head(path).ok()?;
     file_side(&head, p, &cat.label_names()).ok().map(|file| file.snapshot)
-}
-
-/// The op that brings photo `p`'s record of how its metadata stood to its file's along when the photo is pointed at its
-/// file in the other form, at `path` ([`EmbeddedStamp::repointed`]). Only the header is read, and only where the record has
-/// a half of the file's to check. `None` for a photo without a record.
-pub(crate) fn repoint_op(cat: &Catalog, p: &Photo, path: &str) -> Option<Op> {
-    let old = p.embedded.as_ref()?;
-    let file = old.file.iter().any(|print| *print != 0).then(|| read_file_side(cat, p, path)).flatten();
-    let named = file.as_ref().and_then(|file| colour_named(&cat.label_names(), file));
-    let stamp = old.repointed(&cat.embedded_snapshot(p), file.as_ref(), named.as_deref());
-    Some(Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp) })
-}
-
-/// The op that puts photo `p`'s record, as it is, into a step that points it at the file it has already: taking the step
-/// back brings it back, whatever was written or found meanwhile. `None` for a photo without a record.
-pub(crate) fn keep_record_op(p: &Photo) -> Option<Op> {
-    p.embedded.as_ref().map(|stamp| Op::SetEmbeddedStamp { id: p.id, stamp: Some(stamp.clone()) })
-}
-
-/// The op that detaches photo `p`'s record when the photo is pointed at a file not recognised as its own
-/// ([`EmbeddedStamp::detached`]): also for a photo that has no record yet but would be given one. `None` for a photo
-/// without a record whose file can never take part.
-pub(crate) fn detach_op(p: &Photo) -> Option<Op> {
-    let may_take_part = p.format == "JPEG" && p.copy_of.is_none() && p.preview_only.is_none() && matches!(p.source, lcc_catalog::Source::File { .. });
-    (p.embedded.is_some() || may_take_part).then(|| Op::SetEmbeddedStamp { id: p.id, stamp: Some(EmbeddedStamp::detached()) })
 }
 
 /// Whether `name` is the label text the photo's file held at its baseline, or where only the catalog's half of one is
@@ -1423,12 +1385,12 @@ fn record(s: &mut Session, p: &Photo, stamp: EmbeddedStamp) {
 
 /// Takes the stamps of photo `id` out of the undo and redo steps, now that its file has been written: a read puts one
 /// into its step, and it describes the file as it was before the write. Brought back, it would call the file the
-/// newer side after an Undo, where it is the catalog that moved. The steps keep their values.
+/// newer side after an Undo, where it is the catalog that moved. The steps keep their values. A step that pointed the
+/// photo at a written copy of its file keeps the record it holds, which is of the file Undo goes back to
+/// ([`crate::UndoEntry::repointed`]).
 fn forget_older_stamps(s: &mut Session, id: PhotoId) {
     for step in s.undo.iter_mut().chain(s.redo.iter_mut()) {
-        // (a step that points the photo at another file holds that file's record, which was not written: taking the
-        // step brings it back, and it is checked against the file then, `Session::recheck_repointed`)
-        if !relinked(&step.op).contains(&id) {
+        if !step.repointed.contains(&id) {
             drop_stamps(&mut step.op, id, 0);
         }
     }
@@ -2283,7 +2245,7 @@ impl EmbeddedJob {
         let mut stamp = EmbeddedStamp::failed(work.photo.embedded.as_ref(), problem);
         if confirm && mode.writes() {
             // (a failure that passes ends an earlier refusal too: the change waits again)
-            stamp.set_refused(if standing { embedded_fold(&prints, mask) } else { 0 });
+            stamp.refused = if standing { embedded_fold(&prints, mask) } else { 0 };
         }
         let state = stamp.state(&prints, mask);
         record(s, &work.photo, stamp);
@@ -2356,17 +2318,12 @@ impl EmbeddedJob {
                 Some(after) => EmbeddedStamp::observed(Some(&look.stamp), &look.catalog, after),
                 None => look.stamp.clone(),
             };
-            // (a file the app has replaced because it was asked to is the photo's)
-            if file.is_some() {
-                stamp.attach();
-            }
             if held != 0 {
                 stamp.problem = Some(EmbeddedProblem::Held);
-                stamp.set_refused(embedded_fold(&look.prints, mask));
+                stamp.refused = embedded_fold(&look.prints, mask);
             } else {
                 // (the write went through, or found nothing to do: nothing stands against it)
-                stamp.problem = None;
-                stamp.set_refused(0);
+                (stamp.problem, stamp.refused) = (None, 0);
             }
             if self.how.give_up(&mut stamp, &look.prints) {
                 row["problem"] = json!(EmbeddedProblem::Held.key());
@@ -2430,7 +2387,7 @@ impl EmbeddedJob {
             },
         };
         // (a failure that passes ends an earlier refusal too: the write was tried again, so the change waits again)
-        stamp.set_refused(if refusal.standing { embedded_fold(&look.prints, self.how.mask) } else { 0 });
+        stamp.refused = if refusal.standing { embedded_fold(&look.prints, self.how.mask) } else { 0 };
         record(s, &now, stamp);
     }
 
@@ -2474,8 +2431,6 @@ impl EmbeddedJob {
         let mut stamp = EmbeddedStamp::observed(Some(&look.stamp), &now, &look.file.snapshot);
         settle(&mut stamp, read, &now.prints(), &look.file.snapshot.prints());
         if changes {
-            // (values taken from the file because they were asked for: it is the photo's)
-            stamp.attach();
             ops.push(Op::SetEmbeddedStamp { id, stamp: Some(stamp) });
             self.reads.push(Reading { id, photo, ops });
         } else {
@@ -2648,8 +2603,7 @@ fn lazy(s: &Session) -> bool {
 
 /// Whether a category has no catalog print to tell a later edit by.
 fn lacks_baseline(stamp: Option<&EmbeddedStamp>) -> bool {
-    // (a detached record is given none: its photo's changes are not to wait)
-    stamp.is_none_or(|stamp| !stamp.is_detached() && (0..EMBEDDED_CATEGORIES.len()).any(|c| stamp.catalog.get(c).copied().unwrap_or(0) == 0))
+    stamp.is_none_or(|stamp| (0..EMBEDDED_CATEGORIES.len()).any(|c| stamp.catalog.get(c).copied().unwrap_or(0) == 0))
 }
 
 /// `old` with the catalog's prints as they are now where it has none, which says nothing about the file: such a
@@ -2845,37 +2799,33 @@ impl Session {
         }
     }
 
-    /// After an undo or redo, `applied`, that pointed photos at other files: what each one's file is to it is judged again
-    /// ([`file_at`]), as the step may hold a record from before the file was written, or none, while the photo has one of
-    /// the other file. A file that is not there leaves the record as the step left it.
-    pub(crate) fn recheck_repointed(&mut self, applied: &Op) {
+    /// After an undo or redo, `applied`, that pointed photos at other files: the file each one is back at is asked about as
+    /// for any other path ([`repoint_written_copy`]), as it can be a written copy of a photo whose record is now that of
+    /// the file it was taken from. Returns what takes that back, for the Redo (or Undo) of the step.
+    pub(crate) fn recheck_repointed(&mut self, applied: &Op) -> Vec<Op> {
+        let mut back = Vec::new();
         for id in relinked(applied) {
             let Some(photo) = self.catalog.photo(id).cloned() else { continue };
             let Some(path) = crate::sidecar::file_path(&photo) else { continue };
-            let op = match file_at(&self.catalog, &photo, path) {
-                None | Some(FileIs::Photos) => None,
-                Some(FileIs::OtherForm(_)) => repoint_op(&self.catalog, &photo, path),
-                Some(FileIs::Unrecognised) => detach_op(&photo),
-            };
-            let Some(op) = op else { continue };
-            if matches!(&op, Op::SetEmbeddedStamp { stamp, .. } if *stamp == photo.embedded) {
+            let mut ops = Vec::new();
+            if !repoint_written_copy(&self.catalog, id, path, None, &mut ops) {
                 continue;
             }
-            if let Err(e) = self.apply_system(op) {
-                log::warn!("photo {}: the record of its image file's metadata was not checked again: {e}", id.0);
+            ops.retain(|op| !matches!(op, Op::SetEmbeddedStamp { stamp, .. } if *stamp == photo.embedded));
+            if ops.is_empty() {
+                continue;
+            }
+            let op = Op::Batch { ops };
+            let applied = op.check_recordable().and_then(|()| self.catalog.apply(op.clone()));
+            match applied {
+                Ok(inverse) => {
+                    self.pending_log.push(op);
+                    back.push(inverse);
+                }
+                Err(e) => log::warn!("photo {}: the record of its image file's metadata was not brought to its file: {e}", id.0),
             }
         }
-    }
-
-    /// Of the photos `ids`, those whose changes wait to be written into their files.
-    pub(crate) fn waiting_among(&self, ids: impl IntoIterator<Item = PhotoId>) -> Vec<PhotoId> {
-        let mask = self.embedded.mask();
-        ids.into_iter().filter(|id| self.catalog.photo(*id).is_some_and(|p| self.catalog.embedded_pending(p, mask))).collect()
-    }
-
-    /// How many of `waited` ([`Session::waiting_among`]) wait no longer.
-    pub(crate) fn no_longer_waiting(&self, waited: &[PhotoId]) -> usize {
-        waited.len().saturating_sub(self.waiting_among(waited.iter().copied()).len())
+        back
     }
 
     /// Saves the record of a file that was just replaced, as a command does what it changed when it ends: with

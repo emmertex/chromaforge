@@ -3168,11 +3168,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let mut warning = None;
     if inside {
         match app.run("folder.relocate", json!({"path": old_s, "to": new_s})) {
-            Ok(v) => {
-                relinked = v.get("relinked").and_then(Value::as_u64).unwrap_or(0);
-                let ctx = app.tasks.repaint.clone().unwrap_or_default();
-                crate::menus::toast_waiting(app, &ctx, &v);
-            }
+            Ok(v) => relinked = v.get("relinked").and_then(Value::as_u64).unwrap_or(0),
             Err(e) => warning = Some(format!("the catalog was renamed, but its photos inside it could not be pointed at the new folder: {e}")),
         }
     }

@@ -128,24 +128,23 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     let moving: std::collections::HashSet<PhotoId> =
         ops.iter().filter_map(|op| if let Op::Relink { id, .. } = op { Some(*id) } else { None }).collect();
     s.record_embedded_write_of(|id| moving.contains(&id))?;
-    let waited = s.waiting_among(moving.iter().copied());
-    let (mut found, mut repointed) = (0usize, Vec::new());
+    let found = ops.iter().filter(|o| matches!(o, Op::Relink { source: Source::File { path }, .. } if Path::new(path).is_file())).count();
+    // (a file at the new place can be a written copy of a photo, from before or after the write)
+    let (mut copies, mut repointed) = (Vec::new(), Vec::new());
     for op in &ops {
         let Op::Relink { id, source: Source::File { path }, .. } = op else { continue };
-        let Some(p) = s.catalog.photo(*id) else { continue };
-        // what the file at the new place is to the photo; one that is not there is not recognised either
-        let is = crate::embedded_sync::file_at(&s.catalog, p, path);
-        found = found.saturating_add(usize::from(is.is_some()));
-        repointed.extend(super::missing::repoint_ops(&s.catalog, *id, path, &is.unwrap_or(crate::embedded_sync::FileIs::Unrecognised)));
+        if crate::embedded_sync::repoint_written_copy(&s.catalog, *id, path, None, &mut copies) {
+            repointed.push(*id);
+        }
     }
     ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
-    ops.extend(repointed);
+    ops.extend(copies);
     // what the library knows about the folder (and those inside it) goes along, in the same step;
     // what it knows about a folder already at the new place stays
     ops.extend(s.catalog.folder_records_relocate(&from, to));
-    s.commit("Update Folder Location", Op::Batch { ops })?;
+    s.commit_repointing("Update Folder Location", Op::Batch { ops }, repointed)?;
     super::browse::follow_folder(s, &from, to);
-    Ok(json!({"relinked": n, "found": found, "path": to, "noLongerWaiting": s.no_longer_waiting(&waited)}))
+    Ok(json!({"relinked": n, "found": found, "path": to}))
 }
 
 /// Free and total bytes of the file system holding `path` (Unix, Windows; `None` elsewhere).
@@ -210,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Folder Location",
             [],
             None,
-            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path, noLongerWaiting (photos whose catalog change waited to be written into their image file and no longer does: the file at `to` is not recognised as theirs)}",
+            "{path, to}: the folder was moved or renamed outside the app: point its library photos at `to` (nothing on disk changes); one undo step → {relinked, found, path}. Where the app has written metadata into a photo's image file, the file at `to` is read whole: one that is, by its content, that file from before the write or after it gives the photo that content, and its record of how its metadata stood to the file's is brought to it (the catalog's values stay, what waits to be written goes on waiting). For every other file the record stays as it is",
             always,
             relocate
         ),

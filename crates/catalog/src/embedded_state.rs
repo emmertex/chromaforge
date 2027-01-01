@@ -109,13 +109,10 @@ pub struct EmbeddedStamp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<EmbeddedProblem>,
     /// [`embedded_fold`] of the catalog prints for which a write left something unwritten for a standing reason
-    /// (0: none), or the mark of a detached record ([`EmbeddedStamp::detached`]).
+    /// (0: none).
     #[serde(skip_serializing_if = "is_zero")]
     pub refused: u64,
 }
-
-/// The `refused` of a detached record ([`EmbeddedStamp::detached`]); no fold of prints is taken for it.
-const DETACHED: u64 = u64::MAX;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -381,13 +378,21 @@ impl EmbeddedStamp {
         EmbeddedStamp { catalog: base_catalog, file: base_file, seen, problem: None, refused: old.map_or(0, |o| o.refused) }
     }
 
-    /// What this record becomes when the photo is pointed at another file, which says `file` (`None`: it was not read, or
-    /// could not be). The catalog's half stays, so that what waits to be written goes on waiting. A category's half of the
-    /// file stays only where the new file says what the old one did, at the baseline or at the last read: anywhere else
-    /// its value would pass for a change made since, and be newer than the catalog's. Then the new file is read as a check
-    /// reads it ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was the old one, and so was what
-    /// a write was refused for: either goes with the first half that does, and where there was none.
-    pub fn repointed(&self, catalog: &EmbeddedSnapshot, file: Option<&EmbeddedSnapshot>, label_name: Option<&str>) -> EmbeddedStamp {
+    /// What this record becomes when the photo is pointed at a copy of its file from before or after a metadata write
+    /// ([`Photo::written_copy`]), which says `file` (`None`: its header could not be read). The catalog's half stays, so
+    /// that what waits to be written goes on waiting. A category's half of the file stays only where the copy says what
+    /// the record has of the file at its baseline, or, where the copy has the content the photo's file had (`same_content`),
+    /// at the last read: anywhere else its value would pass for a change made since, and be newer than the catalog's. Then
+    /// the copy is read as a check reads it ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was
+    /// the old one, and so was what a write was refused for: either goes with the first half that does, and where there
+    /// was none.
+    pub fn repointed(
+        &self,
+        catalog: &EmbeddedSnapshot,
+        file: Option<&EmbeddedSnapshot>,
+        label_name: Option<&str>,
+        same_content: bool,
+    ) -> EmbeddedStamp {
         let now = file.map(EmbeddedSnapshot::prints);
         let mut kept = self.clone();
         let (mut had, mut dropped) = (false, false);
@@ -397,7 +402,7 @@ impl EmbeddedStamp {
             }
             had = true;
             let says = now.as_ref().map_or(0, |now| at(now, c));
-            if says == 0 || (says != *was && says != at(&self.seen, c)) {
+            if says == 0 || (says != *was && !(same_content && says == at(&self.seen, c))) {
                 (*was, dropped) = (0, true);
             }
         }
@@ -410,48 +415,8 @@ impl EmbeddedStamp {
             Some(file) => EmbeddedStamp::observed_named(Some(&kept), catalog, file, label_name),
             None => kept,
         };
-        let keeps = had && !dropped;
-        (stamp.problem, stamp.refused) = if keeps { (problem, self.refused) } else { (None, 0) };
-        if self.is_detached() {
-            stamp.refused = DETACHED;
-        }
+        (stamp.problem, stamp.refused) = if had && !dropped { (problem, self.refused) } else { (None, 0) };
         stamp
-    }
-
-    /// The record of a photo that was pointed at a file not recognised as its own: it has no baseline, and nothing of the
-    /// photo is written into that file on its own, whatever is edited or checked afterwards, until the app has written the
-    /// file or taken values from it because it was asked to ([`EmbeddedStamp::attach`]). It is kept as a mark in
-    /// `refused`: a build that doesn't know the mark reads a record without a baseline.
-    pub fn detached() -> EmbeddedStamp {
-        EmbeddedStamp { refused: DETACHED, ..EmbeddedStamp::default() }
-    }
-
-    /// Whether the record is [`EmbeddedStamp::detached`].
-    pub fn is_detached(&self) -> bool {
-        self.refused == DETACHED
-    }
-
-    /// Ends [`EmbeddedStamp::detached`]: the app has written the file, or taken values from it.
-    pub fn attach(&mut self) {
-        if self.is_detached() {
-            self.refused = 0;
-        }
-    }
-
-    /// Sets what a write was refused for ([`EmbeddedStamp::refused`], 0: nothing). A detached record stays detached.
-    pub fn set_refused(&mut self, fold: u64) {
-        if !self.is_detached() {
-            self.refused = fold;
-        }
-    }
-
-    /// Whether the file saying `file` (a print per category) agrees with the record's half of the file, at the baseline or
-    /// at the last read, in every category that has one.
-    pub fn file_says(&self, file: &EmbeddedPrints) -> bool {
-        self.file.iter().enumerate().all(|(c, was)| {
-            let says = at(file, c);
-            *was == 0 || (says != 0 && (says == *was || says == at(&self.seen, c)))
-        })
     }
 
     /// `old` (or an empty stamp) with `problem` set; baselines untouched.
@@ -523,12 +488,11 @@ impl EmbeddedStamp {
         })
     }
 
-    /// `dirty`, not detached, not a conflict, and not refused for exactly this catalog state. A conflict the last read found
+    /// `dirty`, not a conflict, and not refused for exactly this catalog state. A conflict the last read found
     /// stays one while the file can't be looked at (a problem on the stamp hides it from
     /// [`EmbeddedStamp::state`], not from here).
     pub fn pending(&self, catalog_now: &EmbeddedPrints, mask: u16) -> bool {
-        !self.is_detached()
-            && self.dirty(catalog_now, mask)
+        self.dirty(catalog_now, mask)
             && self.compared(catalog_now, mask) != EmbeddedState::Conflict
             && self.refused != embedded_fold(catalog_now, mask)
     }

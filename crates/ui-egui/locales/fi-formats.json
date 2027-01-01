@@ -369,7 +369,6 @@
   "Not emailed: {why}. The photos are in {dir}": "Ei lähetetty sähköpostilla: {why}. Kuvat ovat kansiossa {dir}",
   "Not in a collection on {device}": "Ei missään kokoelmassa laitteella {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Ei ole varmuuskopiossa, koska linkki johtaa muualle: {names}",
-  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "Ei tunnistettu kuvan tiedostoksi, joten ei enää odota kirjoittamista: {n}",
   "Not selected, the photo has no matte for: {parts}": "Ei valittu, kuvassa ei ole maskia näille: {parts}",
   "Not the full size: a {n} px version is shown": "Ei täysi koko: näytössä on {n} px:n versio",
   "Not updated automatically: {reason}": "Ei päivitetä automaattisesti: {reason}",

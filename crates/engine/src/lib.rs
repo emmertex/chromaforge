@@ -371,6 +371,9 @@ pub struct UndoEntry {
     /// files, also in a step where no photo file changes its name. A folder rename, move or relink, and an import,
     /// re-point records at companions that are already there and move nothing ([`Session::file_moves`]).
     pub(crate) moves_companions: bool,
+    /// The photos the step pointed at a written copy of their file, whose record of the file it left it holds
+    /// ([`embedded_sync::repoint_written_copy`]): a later write into the copy does not take that out of the step.
+    pub(crate) repointed: Vec<PhotoId>,
     /// Destination sidecars (an XMP packet) that the step this one reverses found holding its source sidecar's packet
     /// already, and so dropped the source beside it. A packet that was there before may be another file's, so applying
     /// this step copies those back to the source's name rather than moving them, and the world is as it was before the
@@ -381,6 +384,19 @@ pub struct UndoEntry {
     pub(crate) view: Option<view_undo::ViewStep>,
     /// The selection an edit was made on, put back by its Undo ([`view_undo::SelectionMemo`]).
     pub(crate) selection: Option<view_undo::SelectionMemo>,
+}
+
+/// `step` with `first` ahead of it, as one op; `step` itself where there is nothing to put ahead.
+fn after(first: Vec<Op>, step: Op) -> Op {
+    if first.is_empty() {
+        return step;
+    }
+    let mut ops = first;
+    match step {
+        Op::Batch { ops: rest } => ops.extend(rest),
+        step => ops.push(step),
+    }
+    Op::Batch { ops }
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -1701,17 +1717,23 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_with(label, op, true)
+        self.commit_with(label, op, true, Vec::new())
+    }
+
+    /// [`Session::commit`] for a step that points the photos `repointed` at written copies of their files
+    /// ([`UndoEntry::repointed`]).
+    pub(crate) fn commit_repointing(&mut self, label: &str, op: Op, repointed: Vec<PhotoId>) -> Result<()> {
+        self.commit_with(label, op, true, repointed)
     }
 
     /// [`Session::commit`] for records whose files are already in the system trash: they follow even while sidecar
     /// writes are stuck (the most such a write can leave behind is an `.xmp` with no photo).
     pub(crate) fn commit_files_gone(&mut self, label: &str, op: Op) -> Result<()> {
         self.flush_sidecar_writes();
-        self.commit_with(label, op, false)
+        self.commit_with(label, op, false, Vec::new())
     }
 
-    fn commit_with(&mut self, label: &str, op: Op, settle: bool) -> Result<()> {
+    fn commit_with(&mut self, label: &str, op: Op, settle: bool, repointed: Vec<PhotoId>) -> Result<()> {
         // (an import's chunk or ending is saved by its own checkpoint turn, never as an undo step)
         op.check_recordable()?;
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
@@ -1729,6 +1751,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: false,
+            repointed,
             kept_sidecars: Vec::new(),
             view: None,
             selection: None,
@@ -2034,6 +2057,7 @@ impl Session {
             return;
         }
         let moves_companions = entries.iter().any(|e| e.moves_companions);
+        let repointed = entries.iter().flat_map(|e| e.repointed.iter().copied()).collect();
         let (moves, tail): (Vec<_>, Vec<_>) = self.undo.split_off(self.undo.len() - n).into_iter().partition(UndoEntry::is_navigation);
         // the folded step puts back the selection the first of them was made on, and Redo the last one's
         let selection = match (tail.first().and_then(|e| e.selection.as_ref()), tail.last().and_then(|e| e.selection.as_ref())) {
@@ -2049,6 +2073,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions,
+            repointed,
             kept_sidecars: Vec::new(),
             view: None,
             selection,
@@ -2114,9 +2139,8 @@ impl Session {
         // AI masks still computing for what was undone stop
         self.segmenter.cancel_recompute(single_photo(&e.op, 0));
         self.pending_log.push(e.op);
-        if e.folder.is_none() {
-            self.recheck_repointed(&applied);
-        }
+        let rechecked = if e.folder.is_none() { self.recheck_repointed(&applied) } else { Vec::new() };
+        let redo = after(rechecked, redo);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
@@ -2125,6 +2149,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: e.moves_companions,
+            repointed: std::mem::take(&mut e.repointed),
             kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
@@ -2179,9 +2204,8 @@ impl Session {
             self.want_missing_masks(id);
         }
         self.pending_log.push(e.op);
-        if e.folder.is_none() {
-            self.recheck_repointed(&applied);
-        }
+        let rechecked = if e.folder.is_none() { self.recheck_repointed(&applied) } else { Vec::new() };
+        let undo = after(rechecked, undo);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
@@ -2190,6 +2214,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: e.moves_companions,
+            repointed: std::mem::take(&mut e.repointed),
             kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
@@ -2278,6 +2303,7 @@ impl Session {
             Ok(inv) => {
                 if let Some(f) = folder.filter(|f| !f.from.is_empty() && !f.to.is_empty()) {
                     cmd::browse::follow_folder(self, &f.from, &f.to);
+                    cmd::browse::follow_moved_files(self, &f.from, &f.to);
                 }
                 // the step that reverses this one copies back what this one dropped sources beside
                 entry.kept_sidecars = retired;

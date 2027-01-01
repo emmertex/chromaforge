@@ -1,7 +1,7 @@
 ## Fixes
 
-- **Locating a photo's file no longer lets an old copy replace your metadata:** another file's values are not taken as newer than yours, and changes wait to be written only into a file recognized as the photo's own. (#2258)
-  - Applies to Locate Missing File, Find Missing Photos, Synchronize Folder, Update Folder Location, renaming the library folder in Settings and restoring a photo.
-  - Into any other file nothing is written on its own, also not later edits. The app says how many photos had changes that no longer wait. Write Metadata into Image Files still writes them, with "Also replace" for what the file states.
-  - Update Folder Location takes a file of the recorded size for the photo's, and compares the metadata at its start only where the app has written it.
-  - Undo brings back how the photo stood to its old file, also after the other one was written.
+- **Locating an old copy of a photo's file no longer lets it replace your metadata:** the app knows the file as it was before it wrote metadata into it, and keeps your values and your waiting changes. (#2258)
+  - Applies to Locate Missing File, Find Missing Photos, Synchronize Folder, Update Folder Location, renaming the library folder in Settings, restoring a photo, and Undo and Redo of these.
+  - Known by content: the file from before the app first wrote into it, and the file as the app last wrote it.
+  - Any other file is treated as before: a copy made between two writes, or one another program changed, can still show "File newer", and Synchronize Metadata with Image Files then takes its values.
+  - Update Folder Location reads whole each file the app has written into, which takes a while on a slow drive.

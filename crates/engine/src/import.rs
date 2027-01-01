@@ -3563,23 +3563,6 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
         }
 }
 
-/// The op that makes photo `id` describe the file at `path`, of content `hash`, which it follows from now on, when that is
-/// the photo's file in its other form ([`lcc_catalog::Photo::other_content_hash`]): the size and the content. None for any
-/// other file.
-pub(crate) fn other_content_op(cat: &lcc_catalog::Catalog, id: PhotoId, path: &str, hash: &str) -> Option<Op> {
-    let p = cat.photo(id)?;
-    let other = p.other_content_hash().filter(|h| crate::sync::base_hash(h) == hash)?;
-    Some(Op::SetContent {
-        id,
-        width: p.width,
-        height: p.height,
-        file_size: std::fs::metadata(path).map_or(p.file_size, |m| m.len()),
-        content_hash: Some(other),
-        preview_only: p.preview_only.clone(),
-        preview_checked: p.preview_checked.clone(),
-    })
-}
-
 /// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
 /// that the import is done with (one already gone is fine).
 pub(crate) fn remove_temporaries(files: &[String]) {
@@ -3658,6 +3641,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         }
     };
     let mut ops = Vec::new();
+    // restored photos that follow a file that is a written copy of theirs ([`crate::UndoEntry::repointed`])
+    let mut repointed: Vec<PhotoId> = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
@@ -3761,11 +3746,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                                 && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
-                                let is = s
-                                    .catalog
-                                    .photo(id)
-                                    .map_or(crate::embedded_sync::FileIs::Unrecognised, |p| crate::embedded_sync::file_by_hash(p, hash.as_deref()));
-                                ops.extend(crate::cmd::missing::repoint_ops(&s.catalog, id, &path, &is));
+                                if crate::embedded_sync::repoint_written_copy(&s.catalog, id, &path, hash.as_deref(), &mut ops) {
+                                    repointed.push(id);
+                                }
                             }
                             report.restored.push(id.0);
                         }
@@ -4038,7 +4021,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        && let Err(e) = s.commit_repointing(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }, repointed)
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback_logged);

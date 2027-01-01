@@ -369,7 +369,6 @@
   "Not emailed: {why}. The photos are in {dir}": "メールを作成できませんでした: {why}。写真は {dir} にあります",
   "Not in a collection on {device}": "{device} でコレクションに未登録",
   "Not in the backup, because a link leads elsewhere: {names}": "リンクが別の場所を指しているため、バックアップに含まれていません: {names}",
-  "Not recognized as the photo's file, so no longer waiting to be written: {n}": "写真のファイルと認識できないため、書き込み待ちを解除しました: {n}",
   "Not selected, the photo has no matte for: {parts}": "選択されていません。この写真には次のマットがありません: {parts}",
   "Not the full size: a {n} px version is shown": "フルサイズではありません：{n} px の画像を表示しています",
   "Not updated automatically: {reason}": "自動更新されません: {reason}",

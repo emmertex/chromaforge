@@ -210,10 +210,6 @@ impl Default for SyncChoice {
 pub struct SyncReport {
     pub imported: usize,
     pub relinked: usize,
-    /// Relinked photos whose changes no longer wait to be written into their files: the file was not recognised as the
-    /// photo's own.
-    #[serde(rename = "noLongerWaiting")]
-    pub no_longer_waiting: usize,
     pub removed: usize,
     /// Sidecars read onto photos, by either way of reading ([`SyncChoice`]).
     pub read: usize,
@@ -1197,24 +1193,23 @@ impl SyncCommit {
                     report.failed.push((String::new(), e.to_string()));
                     return;
                 }
-                let there = moved.iter().filter(|(id, ..)| s.catalog.photo(*id).is_some());
-                let n = there.clone().count();
-                let waited = s.waiting_among(there.clone().map(|(id, ..)| *id));
-                let ops: Vec<Op> = there
+                let mut n = 0usize;
+                let mut repointed = Vec::new();
+                let ops: Vec<Op> = moved
+                    .iter()
+                    .filter(|(id, ..)| s.catalog.photo(*id).is_some())
                     .flat_map(|(id, to, hash)| {
-                        let is = s
-                            .catalog
-                            .photo(*id)
-                            .map_or(crate::embedded_sync::FileIs::Unrecognised, |p| crate::embedded_sync::file_by_hash(p, hash.as_deref()));
-                        std::iter::once(crate::cmd::missing::relink_op(*id, to)).chain(crate::cmd::missing::repoint_ops(&s.catalog, *id, to, &is))
+                        n = n.saturating_add(1);
+                        let mut ops = vec![crate::cmd::missing::relink_op(*id, to)];
+                        if crate::embedded_sync::repoint_written_copy(&s.catalog, *id, to, hash.as_deref(), &mut ops) {
+                            repointed.push(*id);
+                        }
+                        ops
                     })
                     .collect();
                 if n > 0 {
-                    match s.commit("Relink Moved Photos", Op::Batch { ops }) {
-                        Ok(()) => {
-                            report.relinked += n;
-                            report.no_longer_waiting = report.no_longer_waiting.saturating_add(s.no_longer_waiting(&waited));
-                        }
+                    match s.commit_repointing("Relink Moved Photos", Op::Batch { ops }, repointed) {
+                        Ok(()) => report.relinked += n,
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }
