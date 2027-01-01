@@ -69,7 +69,11 @@ pub fn cached_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     {
         return v.clone();
     }
-    let v = app.session.execute("ml.status", &json!({})).unwrap_or(Value::Null);
+    let mut v = app.session.execute("ml.status", &json!({})).unwrap_or(Value::Null);
+    if let (Some((devices, runtime)), Some(o)) = (app.example_machine.as_ref().and_then(|m| m.ml.as_ref()), v.as_object_mut()) {
+        o.insert("availableDevices".into(), devices.clone());
+        o.insert("onnxRuntime".into(), runtime.clone());
+    }
     ctx.data_mut(|d| d.insert_temp(status_cache_id(), (now, format!("{dev}|{backend}"), v.clone())));
     v
 }
@@ -555,12 +559,10 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
         .and_then(|devices| devices.iter().find(|device| device["nvidia"].as_bool() == Some(true)))
         .and_then(|device| device["name"].as_str())
         .map(str::to_string);
-    let platform = if cfg!(target_os = "windows") {
-        tr("Windows")
-    } else if cfg!(target_os = "linux") {
-        tr("Linux")
-    } else {
-        tr("Other platform")
+    let platform = match crate::computer::os(app) {
+        "windows" => tr("Windows"),
+        "linux" => tr("Linux"),
+        _ => tr("Other platform"),
     };
     ui.horizontal_wrapped(|ui| {
         let hardware = match &nvidia_name {

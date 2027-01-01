@@ -575,6 +575,99 @@ mod tests {
         assert!(!short.ok && short.checks.iter().any(|(c, ok)| c.contains("finite numbers") && !*ok), "{short:?}");
     }
 
+    /// Whether the self-test's check whose name holds `what` passed.
+    fn held(t: &SelfTest, what: &str) -> bool {
+        match t.checks.iter().find(|(name, _)| name.contains(what)) {
+            Some((_, ok)) => *ok,
+            None => panic!("no `{what}` check: {t:?}"),
+        }
+    }
+
+    /// A stand-in whose every number is `ratio` times the mean brightness of the test picture it is judged against.
+    struct Level {
+        domain: Domain,
+        tile: usize,
+        ratio: f64,
+    }
+    impl TileRunner for Level {
+        fn run(&self, _: &[f32]) -> Result<Vec<f32>, Error> {
+            let (_, base) = test_tile_for(self.domain, self.tile);
+            let mean = base.iter().map(|&v| f64::from(v)).sum::<f64>() / base.len() as f64;
+            let side = self.domain.scale() * self.tile;
+            Ok(vec![(mean * self.ratio) as f32; 3 * side * side])
+        }
+    }
+
+    #[test]
+    fn the_scale_check_allows_four_times_the_manifests_deviation_and_no_more() {
+        let passes = |max_deviation: f32, nominal: f32, of_nominal: f64| {
+            let m = DenoiserManifest { gain: Gain::MatchMean { nominal, max_deviation }, ..manifest(32, nominal) };
+            let stand_in = Level { domain: Domain::BayerToRgb, tile: 32, ratio: f64::from(nominal) * of_nominal };
+            held(&self_test(&stand_in, &m, 0.0), "its scale is")
+        };
+        // 0.1 allows 0.4 either way; a deviation below 0.05 counts as 0.05, which allows 0.2
+        for (deviation, limit) in [(0.1, 0.4), (0.05, 0.2), (0.0, 0.2)] {
+            for nominal in [1.0, 1000.0] {
+                for side in [1.0, -1.0] {
+                    assert!(passes(deviation, nominal, 1.0 + side * (limit - 0.001)), "{deviation} {nominal} {side}: just inside");
+                    assert!(!passes(deviation, nominal, 1.0 + side * (limit + 0.001)), "{deviation} {nominal} {side}: just outside");
+                }
+            }
+        }
+        // with `gain: none` the brightness itself must be within 0.8 to 1.25 times
+        for (ratio, ok) in [(0.799, false), (0.801, true), (1.249, true), (1.251, false)] {
+            let stand_in = Level { domain: Domain::RgbToRgb, tile: 32, ratio };
+            assert_eq!(held(&self_test(&stand_in, &rgb_manifest(32), 0.0), "brightness"), ok, "{ratio}");
+        }
+    }
+
+    #[test]
+    fn the_same_tile_must_give_the_same_answer_twice() {
+        // the second answer differs from the first by `by`, relatively
+        struct Drifts {
+            calls: std::sync::atomic::AtomicUsize,
+            by: f32,
+        }
+        impl TileRunner for Drifts {
+            fn run(&self, _: &[f32]) -> Result<Vec<f32>, Error> {
+                let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let k = if first { 1.0 } else { 1.0 + self.by };
+                Ok(vec![0.27 * k; 3 * 32 * 32])
+            }
+        }
+        for (by, same) in [(0.0, true), (1e-5, true), (-1e-5, true), (1e-3, false), (-1e-3, false)] {
+            let t = self_test(&Drifts { calls: Default::default(), by }, &rgb_manifest(32), 0.0);
+            assert_eq!(held(&t, "same answer"), same, "{by}: {t:?}");
+            assert!(same || !t.ok);
+        }
+    }
+
+    #[test]
+    fn an_upscaler_may_stray_by_half_of_what_the_picture_varies_and_no_more() {
+        // each 4 x 4 block is the input's pixel pulled `off` of the way to the tile's mean, so it strays by exactly `off`
+        // of what the picture varies
+        struct Washed {
+            tile: usize,
+            off: f64,
+        }
+        impl TileRunner for Washed {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                let (t, big) = (self.tile, 4 * self.tile);
+                let mean = input.iter().map(|&v| f64::from(v)).sum::<f64>() / input.len() as f64;
+                Ok((0..3 * big * big)
+                    .map(|k| {
+                        let v = f64::from(input[(k / (big * big)) * t * t + (k % (big * big)) / big / 4 * t + k % big / 4]);
+                        (v + self.off * (mean - v)) as f32
+                    })
+                    .collect())
+            }
+        }
+        for (off, ok) in [(0.0, true), (0.49, true), (0.51, false), (1.0, false)] {
+            let t = self_test(&Washed { tile: 32, off }, &upscale_manifest(32), 0.0);
+            assert_eq!(held(&t, "keeps to the picture"), ok, "{off}: {t:?}");
+        }
+    }
+
     #[test]
     fn the_check_tile_covers_black_to_white() {
         for t in [1, 2, 7, 64] {

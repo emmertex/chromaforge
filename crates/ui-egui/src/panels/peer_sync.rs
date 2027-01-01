@@ -161,7 +161,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
     // Settings ▸ Sync ▸ Previews kept on this device (a lower size removes previews at once; unchanged, nothing)
     app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
-    if !app.peer_sync.started && !app.example_machine {
+    if !app.peer_sync.started && app.example_machine.is_none() {
         app.peer_sync.started = true;
         match app.session.execute("sync.start", &json!({})) {
             Ok(v) => {
@@ -292,7 +292,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         app.peer_sync.seen = now;
         if app.peer_sync.finding.is_none() {
             app.peer_sync.finding = Some(now);
-            if !app.example_machine && run(app, "find", "sync.find", json!({"on": true})).is_some() {
+            if app.example_machine.is_none() && run(app, "find", "sync.find", json!({"on": true})).is_some() {
                 app.peer_sync.polled = now;
             }
         }
@@ -305,8 +305,8 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
     }
     let mut st = app.peer_sync.status.clone();
-    if app.example_machine {
-        crate::example_machine::sync_status(Arc::make_mut(&mut st));
+    if let Some(m) = &app.example_machine {
+        crate::example_machine::sync_status(Arc::make_mut(&mut st), &m.device_name);
     }
     if !app.peer_sync.name_loaded && !s(&st, "name").is_empty() {
         app.peer_sync.name = s(&st, "name").to_string();
@@ -336,7 +336,7 @@ fn previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         "A photo that holds only its thumbnail downloads its full preview once it has been on screen this long, or at once when you zoom in. Photos you swipe past are not downloaded.",
     );
     // (read off screen for the Settings search: nothing is counted then)
-    let kept = if app.example_machine {
+    let kept = if app.example_machine.is_some() {
         Some(crate::example_machine::PREVIEWS_KEPT)
     } else if crate::settings_search::off_screen(ui.ctx()) {
         None
@@ -735,6 +735,11 @@ fn pairing_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
 fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading(ui, t, "This Catalog");
     let cat = st.get("catalogue").filter(|c| !c.is_null()).cloned();
+    if cat.as_ref().is_some_and(|c| c.field("opening") == true) && !crate::settings_search::off_screen(ui.ctx()) {
+        // (whether this catalog syncs, and with what, isn't read yet)
+        ui.label(tr("Opening your catalog"));
+        return;
+    }
     let Some(cat) = cat else {
         super::settings::hint(ui, t, "Open a catalog saved on this computer to sync it.");
         return;
@@ -757,7 +762,11 @@ fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
             group_box(app, ui, t, st, &g);
             collections(app, ui, t, &cat, &g);
         }
-        None => start_box(app, ui, t, st, photos),
+        // (set up, perhaps, but the record that says so can't be read just now)
+        None => match cat.get("error").and_then(Value::as_str) {
+            Some(why) => super::settings::hint(ui, t, why),
+            None => start_box(app, ui, t, st, photos),
+        },
     }
 }
 

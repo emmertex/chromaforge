@@ -173,13 +173,13 @@ fn open_sheet(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"photos": n}))
 }
 
-pub fn export_dir() -> String {
+pub fn export_dir(app: &crate::LccApp) -> String {
     if cfg!(target_os = "android")
         && let Some(d) = lcc_brand::platform_dirs()
     {
         return d.pictures.join("Exports").to_string_lossy().into_owned();
     }
-    crate::control::default_export_dir()
+    crate::computer::export_dir(app)
 }
 
 fn can_hand_off(app: &LccApp) -> bool {
@@ -196,7 +196,7 @@ fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: The
     if app.export.is_some() {
         return Err(lcc_brand::msgid("an export is already running").into());
     }
-    let dir = dir.unwrap_or_else(export_dir);
+    let dir = dir.unwrap_or_else(|| export_dir(app));
     if dir.trim().is_empty() {
         return Err(crate::control::NO_EXPORT_FOLDER.into());
     }
@@ -401,7 +401,7 @@ fn export_sheet(app: &mut LccApp, ctx: &egui::Context) {
                 if action_button(ui, "modern:export:go", None, "Export", true, !busy, w - 32.0).clicked() {
                     go = Some(Then::Folder);
                 }
-                ui.label(egui::RichText::new(export_dir()).size(12.0).color(t.text_dim));
+                ui.label(egui::RichText::new(export_dir(app)).size(12.0).color(t.text_dim));
             }
             if busy {
                 ui.label(egui::RichText::new(crate::i18n::tr("An export is running; see the activity list.")).size(12.0).color(t.text_dim));

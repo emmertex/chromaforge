@@ -132,7 +132,7 @@ fn the_file_that_arrives_later_takes_the_thumbnails_place() {
 }
 
 #[test]
-fn playing_a_video_that_is_elsewhere_says_so_plainly() {
+fn playing_a_video_whose_file_is_gone_says_so_plainly() {
     let mut v = Synced::new("play");
     v.thumbnail_arrives();
     v.s.execute("library.select", &json!({"ids": [v.id.0], "active": v.id.0})).unwrap();
@@ -147,10 +147,59 @@ fn playing_a_video_that_is_elsewhere_says_so_plainly() {
         ("video.captureFrame", json!({})),
     ] {
         let e = v.s.execute(command, &params).expect_err(command).to_string();
-        assert!(e.contains("This video isn't on this device"), "{command}: {e}");
+        // (no sync here: only a video sync never brought "isn't on this device", `a_synced_video_shows_its_thumbnail_…`)
+        assert!(e.contains("File not found") && !e.contains("on this device"), "{command}: {e}");
         assert!(!e.contains("No such file") && !e.contains("I/O"), "{command}: {e}");
     }
     assert!(v.s.execute("video.get", &json!({})).is_ok(), "the clip's facts need no file");
+}
+
+/// A video of this device's own whose drive is unplugged keeps the grid thumbnail made while it was there, in the next
+/// launch too; with a smart preview it is drawn from that, and the kept one is found again when the drive is back.
+#[test]
+fn a_video_whose_drive_is_unplugged_keeps_its_thumbnail() {
+    for smart in [false, true] {
+        let mut v = Synced::new(if smart { "drive-smart" } else { "drive" });
+        v.file_arrives();
+        if smart {
+            let r = v.s.execute("library.smartPreviews", &json!({"ids": [v.id.0]})).unwrap();
+            assert_eq!(r["built"], 1, "{r}");
+        }
+        let away = v.dir.join("unplugged.mp4");
+        // (a launch: nothing in memory, the cache on disk)
+        let launch = |v: &mut Synced| {
+            let mut s = Session::new().with_fs();
+            s.media.smart_dir = Some(crate::smart::dir(&v.dir));
+            s.media.thumb_dir = Some(crate::smart::thumb_dir(&v.dir));
+            s.media.attach_disk_cache(&v.dir.join("cache"), 1 << 30);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(v.photo()) }).unwrap();
+            v.s = s;
+        };
+        launch(&mut v);
+        let job = v.grid();
+        let kept = job.cache.as_ref().unwrap().asked();
+        let (dark, from) = run(&mut v.s, job).expect("the clip's poster");
+        assert!(dark < 80 && from == StandIn::Own, "{dark} {from:?}");
+        let (cache, t) = (v.s.media.rendered.clone(), std::time::Instant::now());
+        while cache.saved_dims(kept).is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(30), "kept on disk");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        std::fs::rename(v.file(), &away).unwrap();
+        launch(&mut v);
+        v.s.media.availability.exists(&v.file().to_string_lossy());
+        let job = v.grid();
+        if !smart {
+            assert_eq!(job.cache.as_ref().unwrap().asked(), kept, "the kept thumbnail is asked for");
+        }
+        let (dark, _) = run(&mut v.s, job).expect("a thumbnail while the drive is away");
+        assert!(dark < 80, "smart {smart}: {dark}");
+
+        std::fs::rename(&away, v.file()).unwrap();
+        launch(&mut v);
+        assert_eq!(v.grid().cache.as_ref().unwrap().asked(), kept, "smart {smart}: found again");
+    }
 }
 
 /// The keeper builds a clip's proxies from the file alone: with the file gone, not from the thumbnail standing in.

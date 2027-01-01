@@ -296,6 +296,8 @@ pub(crate) const CONTEXTUAL: &[(&str, &str)] = &[
     ("time-lapse", "Frame"),
     ("color wheels", "Log"),
     ("plug-in tab", "Log"),
+    // the mark on an import thumbnail names the file, the plain word is the command
+    ("import badge", "Duplicate"),
     // Glow's composite modes: not the Add button, nor the slideshow's Screen aspect
     ("glow composite", "Screen"),
     ("glow composite", "Add"),

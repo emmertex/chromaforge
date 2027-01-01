@@ -111,6 +111,40 @@ fn the_review_offers_the_original_as_a_file_to_import() {
     assert_eq!((found[0].duplicate.clone(), found[0].existing), (None, None));
 }
 
+/// The review that opens at once looks for duplicates in the background: the original is none there either, until the
+/// photo has it.
+#[test]
+fn the_background_check_of_the_review_does_not_call_the_original_a_duplicate() {
+    use crate::import::{ScanInput, ScanProgress, check};
+    let duplicates = |h: &mut Held| {
+        let paths = vec![h.card.to_string_lossy().to_string()];
+        let (input, paths) = ScanInput::new(&mut h.b, &paths);
+        let (out, plan) = check::list_with(input, &paths, &ScanProgress::default(), true);
+        assert_eq!(out.candidates.iter().filter(|c| c.duplicate.is_some()).count(), 0);
+        let checker = check::Checker::start(plan);
+        let t = std::time::Instant::now();
+        while !checker.progress().finished {
+            assert!(t.elapsed() < std::time::Duration::from_secs(30), "the check ends");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        checker
+            .take()
+            .into_iter()
+            .filter_map(|f| if let check::Found::Duplicate { existing, .. } = f { Some(existing) } else { None })
+            .collect::<Vec<_>>()
+    };
+    let mut h = held("check");
+    assert_eq!(duplicates(&mut h), []);
+    let other = h.dir.join("card").join("second.png");
+    std::fs::copy(&h.card, &other).unwrap();
+    import(&mut h.b, json!({"paths": [other.to_string_lossy()]}));
+    assert_eq!(duplicates(&mut h), [Some(h.ib.0)], "it has its original now");
+    // in Recently Deleted it is listed, as it was: the review asks what to do with those
+    let mut h = held("check-deleted");
+    h.b.execute("photo.delete", &json!({"ids": [h.ib.0]})).unwrap();
+    assert_eq!(duplicates(&mut h), [Some(h.ib.0)]);
+}
+
 #[test]
 fn two_copies_of_it_give_one_original_and_one_duplicate() {
     let mut h = held("two");

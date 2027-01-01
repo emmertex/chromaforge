@@ -2301,9 +2301,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Waiting for the other device…"), t.font(13.0), t.text_dim);
         } else if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
-                // a video elsewhere with no poster yet: no error, its file was never expected here
+                // a video with no file here and no poster: said as it is, not as an error in the file
                 Some(_) if app.session.video_not_here(id) => {
-                    let text = crate::i18n::tr(lcc_engine::video::NOT_ON_DEVICE);
+                    let text = crate::i18n::tr(app.session.video_absence(id));
                     p.text(canvas.center(), Align2::CENTER_CENTER, text, t.font(13.0), t.text_dim);
                 }
                 Some(e) => {
@@ -6185,7 +6185,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // start with some (dialed in or a mask effect applied before the first stroke): the first
         // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
-        let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
+        let new_with_settings = crate::panels::masking::own_mask(app).is_some()
+            || app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
         let live = !set.auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
         // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
@@ -6545,6 +6546,10 @@ pub(crate) fn brush_params(
     if sent > 0 {
         *params.field_mut("continue") = json!(true);
         *params.field_mut("replace") = json!(sent);
+    }
+    if let Some((name, values)) = crate::panels::masking::own_mask(app) {
+        *params.field_mut("name") = json!(name);
+        *params.field_mut("values") = values.clone();
     }
     if app.ui.mask_new.is_some() {
         return params;
@@ -8879,6 +8884,7 @@ mod tests {
             latest_max_edge: None,
             discard_source: false,
             load_only: false,
+            every_spot: false,
             latest: None,
             kept: None,
             placement: None,

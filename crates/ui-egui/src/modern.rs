@@ -621,8 +621,14 @@ fn library_bar(app: &mut LccApp, ui: &mut egui::Ui, form: Form) {
                 crate::modern_menu::toggle(app);
             }
             if app.ui.modern.menu.is_none() {
-                let at = if r.width() < 560.0 { Rect::from_min_size(pos2(menu.right() + 4.0, r.top()), vec2(170.0, r.height())) } else { r };
-                switch(app, ui, at);
+                if r.width() < 560.0 {
+                    // between the menu button and the leftmost of the four buttons drawn below
+                    let buttons = r.right() - 8.0 - 4.0 * BUTTON;
+                    let room = Rect::from_x_y_ranges(menu.right() + 2.0..=buttons - 2.0, r.y_range());
+                    switch(app, ui, room, menu.right() + 4.0 + 85.0);
+                } else {
+                    switch(app, ui, r, r.center().x);
+                }
             }
         }
         if app.ui.modern.menu.is_some() {
@@ -718,15 +724,24 @@ fn actions_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     );
 }
 
-fn switch(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
+/// The Library | Develop switch, centred on `centre` as far as it stays inside `room`. A narrow room takes the cells'
+/// side padding first, then elides the longer names.
+fn switch(app: &mut LccApp, ui: &mut egui::Ui, room: Rect, centre: f32) {
     let t = Tokens::get(ui.ctx());
     let names = [("Library", ModuleId::Library), ("Develop", ModuleId::Develop)];
     let font = t.semibold(13.0);
-    let widths: Vec<f32> =
-        names.iter().map(|(n, _)| ui.painter().layout_no_wrap(crate::i18n::tr(n).to_string(), font.clone(), t.text).size().x + 28.0).collect();
+    let texts = names.map(|(n, _)| ui.painter().layout_no_wrap(crate::i18n::tr(n).to_string(), font.clone(), t.text).size().x);
+    let sum = texts[0] + texts[1];
+    let pad = ((room.width() - 6.0 - sum) / 2.0).clamp(6.0, 28.0);
+    let text_room = (room.width() - 6.0 - 2.0 * pad).max(0.0);
+    // a name shorter than half the room leaves the rest of its half to the other
+    let half = text_room / 2.0;
+    let fit = |own: f32, other: f32| if sum <= text_room { own } else { own.min(half.max(text_room - other)) };
+    let widths = [fit(texts[0], texts[1]) + pad, fit(texts[1], texts[0]) + pad];
     let h = 34.0;
-    let w = widths.iter().sum::<f32>() + 6.0;
-    let r = Rect::from_center_size(pos2(bar.center().x, bar.center().y), vec2(w, h));
+    let w = widths[0] + widths[1] + 6.0;
+    let x = centre.min(room.right() - w / 2.0).max(room.left() + w / 2.0);
+    let r = Rect::from_center_size(pos2(x, room.center().y), vec2(w, h));
     glass(ui.painter(), r, h / 2.0, &t);
     let mut x = r.left() + 3.0;
     let mut picked = None;
@@ -742,7 +757,9 @@ fn switch(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         if on {
             ui.painter().rect_filled(cell, cell.height() / 2.0, Color32::from_white_alpha(40));
         }
-        ui.painter().text(cell.center(), Align2::CENTER_CENTER, label, font.clone(), if on { t.text } else { t.text_label });
+        let colour = if on { t.text } else { t.text_label };
+        let shown = crate::widgets::one_line(ui.painter(), label, font.clone(), colour, cw - pad + 0.5);
+        ui.painter().galley(cell.center() - shown.size() / 2.0, shown, colour);
         if resp.clicked() && !on {
             picked = Some(*module);
         }
@@ -1152,7 +1169,8 @@ fn develop_top(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     }
     egui::Area::new(Id::new("modern-switch")).fixed_pos(pos2(area.center().x - 110.0, top + 2.0)).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(220.0, BUTTON), Sense::hover());
-        switch(app, ui, r);
+        // (centred here, and as wide as its names need: in some languages that is more than these 220 pt)
+        switch(app, ui, r.expand2(vec2(80.0, 0.0)), r.center().x);
     });
 }
 
@@ -1330,4 +1348,70 @@ pub(crate) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::Headless;
+    use crate::i18n::Locale;
+    use std::time::Duration;
+
+    const T: Duration = Duration::from_secs(20);
+
+    fn library(size: [f32; 2], language: Locale) -> Headless {
+        let app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, size, 1.0);
+        crate::i18n::set_language(language);
+        h.app.ui.language = language;
+        for (command, params) in [("view.modernLayout", json!({"on": true})), ("view.photoGrid", json!({}))] {
+            let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+        }
+        h.settle(Duration::from_secs(60));
+        h
+    }
+
+    fn rect(h: &Headless, id: &str) -> Rect {
+        h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is not on screen"))
+    }
+
+    #[test]
+    fn the_library_module_switch_keeps_clear_of_the_buttons_on_a_phone() {
+        for language in [Locale::En, Locale::De, Locale::Fi, Locale::Fr, Locale::Ru] {
+            for width in [360.0, 384.0, 412.0] {
+                let mut h = library([width, 832.0], language);
+                let cells = [rect(&h, "modern:mode:library"), rect(&h, "modern:mode:develop")];
+                for cell in cells {
+                    for button in ["modern:menu", "modern:filters"] {
+                        let button = rect(&h, button);
+                        assert!(!cell.intersect(button).is_positive(), "{language:?} at {width}: {cell:?} lies on {button:?}");
+                    }
+                    assert!(cell.width() >= 44.0, "{language:?} at {width}: {cell:?} is too narrow to tap");
+                }
+                assert!(!cells[0].intersect(cells[1]).is_positive(), "{cells:?}");
+                let r = h.request("ui.clickWidget", json!({"id": "modern:mode:develop"}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                h.settle(T);
+                assert_eq!(h.app.ui.module, ModuleId::Develop, "{language:?} at {width}");
+            }
+        }
+        let h = library([1280.0, 800.0], Locale::En);
+        let both = rect(&h, "modern:mode:library").union(rect(&h, "modern:mode:develop"));
+        assert!((both.center().x - 640.0).abs() < 1.0, "in the middle of a wide window: {both:?}");
+    }
+
+    #[test]
+    fn the_develop_views_switch_keeps_its_padding_for_long_names() {
+        let mut h = library([1280.0, 800.0], Locale::Fr);
+        let wide = [rect(&h, "modern:mode:library"), rect(&h, "modern:mode:develop")].map(|r| r.width());
+        let r = h.request("ui.clickWidget", json!({"id": "modern:mode:develop"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("engine.execute", json!({"command": "modern.chrome", "params": {"on": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert_eq!(h.app.ui.module, ModuleId::Develop);
+        let here = [rect(&h, "modern:mode:library"), rect(&h, "modern:mode:develop")].map(|r| r.width());
+        assert!(here.iter().zip(wide).all(|(a, b)| (a - b).abs() < 0.5), "as in the Library's wide bar: {here:?}, {wide:?}");
+    }
 }

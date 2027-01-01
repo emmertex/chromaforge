@@ -44,7 +44,7 @@ fn ctx(s: &mut Session, c: &str) -> Result<Ctx> {
         && adapter::is_video(s, id)
         && adapter::clip_path(s, id).is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
     {
-        return Err(EngineError::Other(crate::video::NOT_ON_DEVICE.into()));
+        return Err(EngineError::Other(s.video_absence(id).into()));
     }
     let meta = adapter::meta(s, id)?;
     let bounds = player::bounds(&meta);

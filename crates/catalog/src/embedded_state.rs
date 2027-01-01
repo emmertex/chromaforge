@@ -337,17 +337,37 @@ impl EmbeddedStamp {
     /// baselines stay. `seen` = the file's prints (stored empty when equal to `file`). `problem` is cleared, `refused`
     /// kept.
     pub fn observed(old: Option<&EmbeddedStamp>, catalog: &EmbeddedSnapshot, file: &EmbeddedSnapshot) -> EmbeddedStamp {
+        EmbeddedStamp::observed_named(old, catalog, file, None)
+    }
+
+    /// [`EmbeddedStamp::observed`] where the file's label text stands for a colour the catalog calls `label_name` (a
+    /// file saying "Red" under a label set that names red "Urgent"): a catalog that has that name, or had it at its
+    /// provisional baseline, agreed with the file, whose text stays its half of the baseline. A category with both
+    /// halves is not touched by this.
+    pub fn observed_named(
+        old: Option<&EmbeddedStamp>,
+        catalog: &EmbeddedSnapshot,
+        file: &EmbeddedSnapshot,
+        label_name: Option<&str>,
+    ) -> EmbeddedStamp {
         let (catalog_now, file_now) = (catalog.prints(), file.prints());
+        let named = label_name.map(|name| {
+            let snapshot = EmbeddedSnapshot { label: name.to_string(), ..Default::default() }.canonical();
+            at(&snapshot.prints(), LABEL)
+        });
         let none: &[u64] = &[];
         let (old_catalog, old_file) = old.map_or((none, none), |o| (o.catalog.as_slice(), o.file.as_slice()));
         let mut base_catalog = Vec::with_capacity(catalog_now.len());
         let mut base_file = Vec::with_capacity(file_now.len());
         for (c, (now, seen)) in catalog_now.iter().zip(file_now.iter()).enumerate() {
             let (was_catalog, was_file) = (at(old_catalog, c), at(old_file, c));
+            let alias = named.filter(|_| c == LABEL);
             let (bc, bf) = if catalog.same(file, c) {
                 (*now, *seen)
-            } else if was_catalog != 0 && was_file == 0 && was_catalog == *seen {
+            } else if was_catalog != 0 && was_file == 0 && (was_catalog == *seen || alias == Some(was_catalog)) {
                 (was_catalog, *seen)
+            } else if was_catalog == 0 && was_file == 0 && alias == Some(*now) {
+                (*now, *seen)
             } else {
                 (was_catalog, was_file)
             };
@@ -356,6 +376,34 @@ impl EmbeddedStamp {
         }
         let seen = if base_file.as_slice() == file_now.as_slice() { Vec::new() } else { file_now.to_vec() };
         EmbeddedStamp { catalog: base_catalog, file: base_file, seen, problem: None, refused: old.map_or(0, |o| o.refused) }
+    }
+
+    /// What this record becomes when the photo is pointed at a copy of its file from before or after a metadata write
+    /// ([`Photo::written_copy`]), which says `file` (`None`: the record has nothing of a file to compare). The catalog's
+    /// half stays, so that what waits to be written goes on waiting. Where the record has a half of the file, that becomes
+    /// what the copy says: its value is then no change made since, and never newer than the catalog's, while a catalog
+    /// change, waiting or made later, is written into it. The copy is read as a check reads it
+    /// ([`EmbeddedStamp::observed_named`]). A file that is missing or unreadable was the old one, and so was what a write
+    /// was refused for: either goes where the copy says something else than the record had, and where the record had
+    /// nothing of a file.
+    pub fn repointed(&self, catalog: &EmbeddedSnapshot, file: Option<&EmbeddedSnapshot>, label_name: Option<&str>) -> EmbeddedStamp {
+        let now = file.map(EmbeddedSnapshot::prints);
+        let mut kept = self.clone();
+        let (mut had, mut changed) = (false, false);
+        for (c, was) in kept.file.iter_mut().enumerate().filter(|(_, was)| **was != 0) {
+            had = true;
+            let says = now.as_ref().map_or(0, |now| at(now, c));
+            if says != 0 && says != *was {
+                (*was, changed) = (says, true);
+            }
+        }
+        let problem = kept.problem.filter(|p| !matches!(p, EmbeddedProblem::Missing | EmbeddedProblem::Unreadable));
+        let mut stamp = match file {
+            Some(file) => EmbeddedStamp::observed_named(Some(&kept), catalog, file, label_name),
+            None => kept,
+        };
+        (stamp.problem, stamp.refused) = if had && !changed { (problem, self.refused) } else { (None, 0) };
+        stamp
     }
 
     /// `old` (or an empty stamp) with `problem` set; baselines untouched.

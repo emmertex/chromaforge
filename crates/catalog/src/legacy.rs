@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::journal::{LOG, SNAPSHOT};
+use crate::journal::{Follow, LOG, Line, LogEnd, SNAPSHOT, frame};
 use crate::{Catalog, CatalogError, Op, Photo, PhotoId, Result};
 
 pub const FORMAT: &str = "lightcraft-catalog";
@@ -323,39 +323,12 @@ fn convert(v: &mut Value, depth: usize, report: &mut LegacyReport) {
     }
 }
 
-/// Apply the log's records after the snapshot (`seq`) in order: the first must be the next number after it, then each
-/// the next after the one before. A damaged record, or a number that isn't the next (a record is missing), ends the
-/// replay there and is counted; a number already used is skipped. This is how this app's own `Journal` follows its log
-/// (LightCraft's, the app this one was forked from, is read as that one is: the repository holds no real LightCraft log
-/// to check the numbering against).
+/// Apply the log's records after the snapshot (`seq`), followed as this app's own log is ([`Follow`]): a damaged record,
+/// or a number that isn't the next, ends the replay there and is counted. (LightCraft's log, the app this one was forked
+/// from, is read as this one is: the repository holds no real LightCraft log to check the numbering against.)
 fn replay(cat: &mut Catalog, log: &[u8], seq: u64, report: &mut LegacyReport) {
-    let lines: Vec<&[u8]> = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).collect();
-    let last = lines.len().saturating_sub(1);
-    // the number the next record must have: the one after the snapshot's, then each after the one applied
-    let mut next = seq.saturating_add(1);
-    for (i, line) in lines.into_iter().enumerate() {
-        let Some((s, op)) = std::str::from_utf8(line).ok().and_then(|l| record(l.trim_end_matches('\r'))) else {
-            // a torn last record is dropped; damage earlier stops the replay
-            report.skipped_records += 1;
-            if i < last {
-                report.records_after_damage += last - i;
-                break;
-            }
-            continue;
-        };
-        if s < next {
-            // already in the snapshot
-            continue;
-        }
-        if s != next {
-            // a record is missing (the log was cut, or belongs to another snapshot): what follows would be applied to a
-            // state that lacks it, so the replay stops here as it does at a damaged record, and says so
-            report.skipped_records += 1;
-            report.records_after_damage += last - i;
-            break;
-        }
-        next = next.saturating_add(1);
-        let mut op = op;
+    let mut follow = Follow::new(log, seq, record);
+    for (_, mut op) in follow.by_ref() {
         convert(&mut op, 0, report);
         if apply(cat, op, 0, report) {
             report.replayed += 1;
@@ -363,19 +336,23 @@ fn replay(cat: &mut Catalog, log: &[u8], seq: u64, report: &mut LegacyReport) {
             report.skipped_records += 1;
         }
     }
+    match follow.end {
+        // (a torn last record is dropped, and counted: the older app's library is only read, so say what is left out)
+        LogEnd::Torn => report.skipped_records += 1,
+        LogEnd::Damaged { unread, .. } => {
+            report.skipped_records += 1;
+            report.records_after_damage += unread.saturating_sub(1);
+        }
+        LogEnd::Clean | LogEnd::Newer(_) => {}
+    }
 }
 
-/// One log line `{"seq":N,"crc":C,"op":{…}}` whose CRC matches: (seq, op).
-fn record(line: &str) -> Option<(u64, Value)> {
-    let rest = line.strip_prefix("{\"seq\":")?;
-    let (seq, rest) = rest.split_once(",\"crc\":")?;
-    let (crc, rest) = rest.split_once(",\"op\":")?;
-    let body = rest.strip_suffix('}')?;
-    let (seq, crc) = (seq.parse::<u64>().ok()?, crc.parse::<u32>().ok()?);
-    if crc32fast::hash(body.as_bytes()) != crc {
-        return None;
+/// One log line as the older app wrote it: this app's frame, with the op as JSON to convert.
+fn record(line: &str) -> Line<Value> {
+    match frame(line).and_then(|(seq, body)| Some((seq, serde_json::from_str(body).ok()?))) {
+        Some((seq, op)) => Line::Record(seq, op),
+        None => Line::Bad,
     }
-    Some((seq, serde_json::from_str(body).ok()?))
 }
 
 /// Apply one converted LightCraft op. → whether it took.

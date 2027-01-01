@@ -65,6 +65,7 @@ pub mod enhance;
 mod errors;
 pub mod expand;
 pub mod export;
+pub mod export_hdr_preview;
 mod export_jpeg_meta;
 pub mod export_video;
 pub mod export_warnings;
@@ -97,7 +98,11 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+#[cfg(not(target_arch = "wasm32"))]
+mod genfill_records;
 pub mod genfill_send;
+#[cfg(not(target_arch = "wasm32"))]
+mod genfill_upload;
 pub mod guard;
 pub mod hdr_texture;
 pub mod history_groups;
@@ -371,6 +376,9 @@ pub struct UndoEntry {
     /// files, also in a step where no photo file changes its name. A folder rename, move or relink, and an import,
     /// re-point records at companions that are already there and move nothing ([`Session::file_moves`]).
     pub(crate) moves_companions: bool,
+    /// The photos the step pointed at a written copy of their file, whose record of the file it left it holds
+    /// ([`embedded_sync::repoint_written_copy`]): a later write into the copy does not take that out of the step.
+    pub(crate) repointed: Vec<PhotoId>,
     /// Destination sidecars (an XMP packet) that the step this one reverses found holding its source sidecar's packet
     /// already, and so dropped the source beside it. A packet that was there before may be another file's, so applying
     /// this step copies those back to the source's name rather than moving them, and the world is as it was before the
@@ -381,6 +389,19 @@ pub struct UndoEntry {
     pub(crate) view: Option<view_undo::ViewStep>,
     /// The selection an edit was made on, put back by its Undo ([`view_undo::SelectionMemo`]).
     pub(crate) selection: Option<view_undo::SelectionMemo>,
+}
+
+/// `step` with `first` ahead of it, as one op; `step` itself where there is nothing to put ahead.
+fn after(first: Vec<Op>, step: Op) -> Op {
+    if first.is_empty() {
+        return step;
+    }
+    let mut ops = first;
+    match step {
+        Op::Batch { ops: rest } => ops.extend(rest),
+        step => ops.push(step),
+    }
+    Op::Batch { ops }
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -796,9 +817,14 @@ pub struct Session {
     pub workflow: cmd::actions::Workflow,
     /// Ops applied since the last `drain_log` (for persistence).
     pending_log: Vec<Op>,
+    /// While a batch from another device is applied: the inverses of its changes ([`device_sync::store::receive`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_undo: Option<Vec<Op>>,
     /// Ops handed to the catalog log so far (a running count): a command that saved its own changes while it ran
     /// (an import commits in batches) still waits for them to reach the disk before it reports success (#1359).
     logged_ops: u64,
+    /// What the running command saved before it ended ([`embedded_sync`]), for the report of what it changed.
+    saved_early: Vec<Op>,
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
@@ -1269,7 +1295,10 @@ impl Session {
             journal: Vec::new(),
             workflow: Default::default(),
             pending_log: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_undo: None,
             logged_ops: 0,
+            saved_early: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             depth: 0,
@@ -1396,6 +1425,8 @@ impl Session {
         "faces.pump",
         "focus.pump",
         "folder.metadataPump",
+        "genfill.applyRecord",
+        "genfill.fetch",
         "immich.setSync",
         "immich.sync",
         "photo.embeddedMetadataPump",
@@ -1525,10 +1556,18 @@ impl Session {
         let (commits_before, silent_before) = (self.commits, self.silent_changes);
         // where the view stood, and the history: a command that changes the view and leaves the history as it was is navigation
         let navigating = (self.depth == 0 && self.record_view_steps).then(|| (self.view_state(), self.undo_mark(), self.redo.len()));
+        if self.depth == 0 {
+            self.saved_early.clear();
+        }
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // (a command can save what it changed while it runs, which takes it off the queue: `log_start` is where what is
+        // still queued of this command begins, `queued_start` where it began when the command did)
+        let queued_start = log_start;
+        let saved = usize::try_from(self.logged_ops.wrapping_sub(logged_before)).unwrap_or(usize::MAX);
+        let log_start = queued_start.saturating_sub(saved);
         // A torn or panicked apply left the records half changed: nothing of them is saved, written beside the originals
         // (the automatic version and the sidecar auto-write below would) or sent anywhere. The library is opened again
         // from what is on disk, if it can be now, and the command did not succeed whatever it said.
@@ -1603,7 +1642,7 @@ impl Session {
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             // (ops it saved while it ran count too: an import hands its batches to the log as it goes, which left
             // nothing queued here and skipped the wait, reporting success before the import was on disk, #1359)
-            let produced = self.pending_log.len() > log_start || self.logged_ops != logged_before;
+            let produced = self.pending_log.len() > queued_start || self.logged_ops != logged_before;
             let mut persisted = self.persist();
             if persisted.is_ok() && produced && self.wait_for_catalog_log {
                 persisted = self.flush_catalog();
@@ -1624,8 +1663,10 @@ impl Session {
         if change_report::is_background(id) {
             return;
         }
-        let logged = self.pending_log.get(log_start..).unwrap_or_default();
-        let (photos, kind, live) = match change_report::summarize(logged) {
+        // (with what the command saved while it ran)
+        let mut logged = std::mem::take(&mut self.saved_early);
+        logged.extend_from_slice(self.pending_log.get(log_start..).unwrap_or_default());
+        let (photos, kind, live) = match change_report::summarize(&logged) {
             Some((n, k)) => (n, k, false),
             None if self.silent_changes != silent_before => {
                 // a drag or a turning dial: the active photo, and the ones moving along
@@ -1706,17 +1747,23 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_with(label, op, true)
+        self.commit_with(label, op, true, Vec::new())
+    }
+
+    /// [`Session::commit`] for a step that points the photos `repointed` at written copies of their files
+    /// ([`UndoEntry::repointed`]).
+    pub(crate) fn commit_repointing(&mut self, label: &str, op: Op, repointed: Vec<PhotoId>) -> Result<()> {
+        self.commit_with(label, op, true, repointed)
     }
 
     /// [`Session::commit`] for records whose files are already in the system trash: they follow even while sidecar
     /// writes are stuck (the most such a write can leave behind is an `.xmp` with no photo).
     pub(crate) fn commit_files_gone(&mut self, label: &str, op: Op) -> Result<()> {
         self.flush_sidecar_writes();
-        self.commit_with(label, op, false)
+        self.commit_with(label, op, false, Vec::new())
     }
 
-    fn commit_with(&mut self, label: &str, op: Op, settle: bool) -> Result<()> {
+    fn commit_with(&mut self, label: &str, op: Op, settle: bool, repointed: Vec<PhotoId>) -> Result<()> {
         // (an import's chunk or ending is saved by its own checkpoint turn, never as an undo step)
         op.check_recordable()?;
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
@@ -1734,6 +1781,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: false,
+            repointed,
             kept_sidecars: Vec::new(),
             view: None,
             selection: None,
@@ -1804,7 +1852,12 @@ impl Session {
                         pixels: before.map(|p| media::content_key(p)),
                     });
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } => {
+                Op::SetFile { id, .. } => {
+                    seen.invalidated.push(*id);
+                    seen.moved.push(*id);
+                    seen.renamed.push(*id);
+                }
+                Op::Relink { id, .. } => {
                     seen.invalidated.push(*id);
                     seen.moved.push(*id);
                 }
@@ -1828,7 +1881,13 @@ impl Session {
 
     /// What `apply_through` does after the catalog took an op: forget what the session cached of the photos it replaced.
     fn after_apply(&mut self, seen: Applying) {
-        let Applying { invalidated, replaced, moved, added_photo } = seen;
+        let Applying { invalidated, replaced, moved, renamed, added_photo } = seen;
+        // (the app renamed or moved these files itself: a running job over image files reads them where they are now)
+        if !renamed.is_empty() {
+            let (renamed, cat) = (renamed.into_iter().collect::<std::collections::HashSet<_>>(), &self.catalog);
+            self.embedded_run
+                .follow(|id, _| renamed.contains(&id).then(|| cat.photo(id).and_then(|p| sidecar::file_path(p)).map(str::to_string)).flatten());
+        }
         for id in invalidated {
             self.media.forget(id);
         }
@@ -1922,8 +1981,14 @@ impl Session {
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         op.check_recordable()?;
         let fwd = op.clone();
-        self.catalog.apply(op)?;
+        let inverse = self.catalog.apply(op)?;
         self.pending_log.push(fwd);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(undo) = &mut self.sync_undo {
+            undo.push(inverse);
+        }
+        #[cfg(target_arch = "wasm32")]
+        drop(inverse);
         Ok(())
     }
 
@@ -2028,6 +2093,7 @@ impl Session {
             return;
         }
         let moves_companions = entries.iter().any(|e| e.moves_companions);
+        let repointed = entries.iter().flat_map(|e| e.repointed.iter().copied()).collect();
         let (moves, tail): (Vec<_>, Vec<_>) = self.undo.split_off(self.undo.len() - n).into_iter().partition(UndoEntry::is_navigation);
         // the folded step puts back the selection the first of them was made on, and Redo the last one's
         let selection = match (tail.first().and_then(|e| e.selection.as_ref()), tail.last().and_then(|e| e.selection.as_ref())) {
@@ -2043,6 +2109,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions,
+            repointed,
             kept_sidecars: Vec::new(),
             view: None,
             selection,
@@ -2075,6 +2142,10 @@ impl Session {
         if e.view.is_some() {
             return Ok(self.take_view_step(e, true));
         }
+        if let Err(err) = self.record_embedded_write_before(&e.op) {
+            self.undo.push(e);
+            return Err(err);
+        }
         // a replaced camera profile's file goes back first (nothing else changes when that fails)
         let swapped = match e.profile.as_ref().map(|sw| chart_profiling::apply_swap(self, sw)) {
             Some(Err(err)) => {
@@ -2104,6 +2175,8 @@ impl Session {
         // AI masks still computing for what was undone stop
         self.segmenter.cancel_recompute(single_photo(&e.op, 0));
         self.pending_log.push(e.op);
+        let rechecked = if e.folder.is_none() { self.recheck_repointed(&applied) } else { Vec::new() };
+        let redo = after(rechecked, redo);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
@@ -2112,6 +2185,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: e.moves_companions,
+            repointed: std::mem::take(&mut e.repointed),
             kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
@@ -2130,6 +2204,10 @@ impl Session {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         if e.view.is_some() {
             return Ok(self.take_view_step(e, false));
+        }
+        if let Err(err) = self.record_embedded_write_before(&e.op) {
+            self.redo.push(e);
+            return Err(err);
         }
         // a replaced camera profile's file goes back first (nothing else changes when that fails)
         let swapped = match e.profile.as_ref().map(|sw| chart_profiling::apply_swap(self, sw)) {
@@ -2162,6 +2240,8 @@ impl Session {
             self.want_missing_masks(id);
         }
         self.pending_log.push(e.op);
+        let rechecked = if e.folder.is_none() { self.recheck_repointed(&applied) } else { Vec::new() };
+        let undo = after(rechecked, undo);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
@@ -2170,6 +2250,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: e.moves_companions,
+            repointed: std::mem::take(&mut e.repointed),
             kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
@@ -2258,6 +2339,7 @@ impl Session {
             Ok(inv) => {
                 if let Some(f) = folder.filter(|f| !f.from.is_empty() && !f.to.is_empty()) {
                     cmd::browse::follow_folder(self, &f.from, &f.to);
+                    cmd::browse::follow_moved_files(self, &f.from, &f.to);
                 }
                 // the step that reverses this one copies back what this one dropped sources beside
                 entry.kept_sidecars = retired;
@@ -3683,6 +3765,8 @@ struct Applying {
     replaced: Vec<ReplacedFile>,
     /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
     moved: Vec<PhotoId>,
+    /// Those of them whose file the app renamed or moved itself, rather than being pointed at another.
+    renamed: Vec<PhotoId>,
     added_photo: bool,
 }
 

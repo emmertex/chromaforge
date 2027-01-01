@@ -2,6 +2,7 @@
 
 use super::mock::{MockServer, mean_filler};
 use super::*;
+use std::sync::Mutex;
 
 const KEY: &str = "test-key-not-real-0001";
 
@@ -16,7 +17,7 @@ fn request_as(w: usize, h: usize, prompt: &str, n: u32, intent: Intent) -> Reque
 }
 
 fn ctl(cancel: &AtomicBool) -> Control<'_> {
-    Control { cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), accepted: None }
+    Control { cancel, stall: Duration::from_secs(10), deadline: Duration::from_secs(30), journal: None }
 }
 
 #[test]
@@ -209,8 +210,57 @@ fn a_broken_connection_while_polling_is_tried_again() {
     assert!(mock.seen().iter().filter(|s| s.path == "/v1/get_result").count() >= 3);
 }
 
-/// A paid result fetch failing for good keeps the accepted generation: retry fetches it instead of
-/// paying again (BFL/fal hand back an address to ask).
+/// What a journal was told, in order.
+#[derive(Default)]
+struct Told {
+    lines: Mutex<Vec<String>>,
+    addresses: Mutex<Vec<(u32, Value)>>,
+    /// Refuse to record a request.
+    full: bool,
+}
+
+impl Told {
+    fn say(&self, line: String) {
+        self.lines.lock().unwrap().push(line);
+    }
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.lines.lock().unwrap())
+    }
+}
+
+impl Journal for Told {
+    fn sending(&self, slot: u32, model: &str) -> Result<(), String> {
+        if self.full {
+            return Err("the disk is full".into());
+        }
+        self.say(format!("{slot} sending {model}"));
+        Ok(())
+    }
+    fn accepted(&self, slot: u32, addresses: &Value) {
+        self.addresses.lock().unwrap().push((slot, addresses.clone()));
+        self.say(format!("{slot} accepted"));
+    }
+    fn replied(&self, slot: u32, reply: &[u8]) {
+        assert!(!reply.is_empty());
+        self.say(format!("{slot} replied"));
+    }
+    fn picture(&self, slot: u32, k: u32, bytes: &[u8]) {
+        assert!(!bytes.is_empty());
+        self.say(format!("{slot} picture {k}"));
+    }
+    fn received(&self, slot: u32) {
+        self.say(format!("{slot} received"));
+    }
+    fn failed(&self, slot: u32, error: &GenError, billed: Billed) {
+        assert!(!error.to_string().contains(KEY));
+        self.say(format!("{slot} failed {billed:?}"));
+    }
+    fn gone(&self, slot: u32) {
+        self.say(format!("{slot} gone"));
+    }
+}
+
+/// A result that could not be fetched is fetched by its address, without sending (or paying for) anything again.
 #[test]
 fn a_paid_generation_is_fetched_again_not_bought_again() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
@@ -218,17 +268,60 @@ fn a_paid_generation_is_fetched_again_not_bought_again() {
     let cancel = AtomicBool::new(false);
     for (p, poll) in [(Provider::Bfl, "/v1/get_result"), (Provider::Fal, "/fal-ai/object-removal/mask/requests/")] {
         let before = posts(&mock);
-        let accepted = Accepted::default();
-        let c = Control { accepted: Some(&accepted), ..ctl(&cancel) };
+        let told = Told::default();
+        let c = Control { journal: Some(&told), ..ctl(&cancel) };
         mock.drop_next(poll, READ_TRIES as usize);
         let e = generate(p, KEY, &at, &request(64, 64, "", 1), &c).unwrap_err();
         assert!(matches!(&e, GenError::Network(m) if m.contains("tried 3 times")), "{p:?}: {e}");
-        assert_eq!((posts(&mock) - before, accepted.len()), (1, 1), "{p:?}: paid once, kept");
-        // Retry fetches the same accepted generation
-        let out = generate(p, KEY, &at, &request(64, 64, "", 1), &c).unwrap();
-        assert_eq!(out.len(), 1);
+        assert_eq!(posts(&mock) - before, 1, "{p:?}: paid once");
+        let lines = told.take();
+        assert!(lines.first().is_some_and(|l| l.starts_with("0 sending")), "{p:?}: {lines:?}");
+        // not over: nothing says it failed
+        assert_eq!(&lines[1..], ["0 accepted"], "{p:?}");
+        let (slot, addresses) = told.addresses.lock().unwrap().pop().unwrap();
+        let out = fetch_result(p, KEY, &at, slot, &addresses, 1, &c);
+        assert_eq!((out.images.len(), &out.error), (1, &None), "{p:?}");
         assert_eq!(posts(&mock) - before, 1, "{p:?}: not paid for again");
+        assert_eq!(told.take(), ["0 replied", "0 picture 0", "0 received"], "{p:?}");
     }
+}
+
+#[test]
+fn a_request_is_written_down_before_it_is_posted_or_not_posted() {
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    let at = Endpoint::mock(&mock.base).unwrap();
+    let cancel = AtomicBool::new(false);
+    for p in SERVICES {
+        let full = Told { full: true, ..Told::default() };
+        let c = Control { journal: Some(&full), ..ctl(&cancel) };
+        let e = generate(p, KEY, &at, &request(64, 64, "", 1), &c).unwrap_err();
+        assert!(e.to_string().contains("not sent: the disk is full"), "{p:?}: {e}");
+    }
+    assert_eq!(posts(&mock), 0);
+    // OpenAI answers at once: reply, then its pictures, then received
+    let told = Told::default();
+    let c = Control { journal: Some(&told), ..ctl(&cancel) };
+    generate(Provider::OpenAi, KEY, &at, &request(64, 64, "x", 2), &c).unwrap();
+    let lines = told.take();
+    assert!(lines.first().is_some_and(|l| l.starts_with("0 sending gpt-image")), "{lines:?}");
+    assert_eq!(&lines[1..], ["0 replied", "0 picture 0", "0 picture 1", "0 received"]);
+}
+
+#[test]
+fn what_is_billed_is_said_only_when_it_is_certain() {
+    let billed = |p, status, body: &str| billed_of(p, status, body.as_bytes());
+    for status in [401, 402, 403] {
+        assert_eq!(billed(Provider::Bfl, status, "{}"), Billed::No, "{status}");
+    }
+    assert_eq!(billed(Provider::Bfl, 400, "{}"), Billed::Unknown);
+    assert_eq!(billed(Provider::Bfl, 404, "{}"), Billed::Unknown);
+    assert_eq!(billed(Provider::OpenAi, 400, r#"{"error":{"type":"invalid_request_error"}}"#), Billed::No);
+    assert_eq!(billed(Provider::OpenAi, 400, r#"{"error":{"type":"invalid_request_error","code":"moderation_blocked"}}"#), Billed::Unknown);
+    assert_eq!(billed(Provider::OpenAi, 400, "{}"), Billed::Unknown);
+    assert_eq!(billed(Provider::OpenAi, 500, "{}"), Billed::Unknown);
+    assert_eq!(billed(Provider::Fal, 500, "{}"), Billed::No);
+    assert_eq!(billed(Provider::Fal, 599, "{}"), Billed::No);
+    assert_eq!(billed(Provider::Fal, 422, "{}"), Billed::Unknown);
 }
 
 /// A paid request whose connection broke after delivery is not resent by itself (may have been

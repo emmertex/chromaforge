@@ -714,7 +714,7 @@ fn the_plugin_manager_shows_a_made_up_folder_only_for_a_picture() {
     let _restore = Restore;
     let (mut h, _market, _counting) = served_app();
     for example in [true, false] {
-        h.app.example_machine = example;
+        h.app.example_machine = example.then(|| Box::new(crate::example_machine::Machine::pictures()));
         open(&mut h, true, None);
         exec(&mut h, "plugins.manager", json!({"open": true}));
         finish(&mut h);

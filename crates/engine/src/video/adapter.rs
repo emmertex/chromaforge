@@ -22,6 +22,12 @@ impl Session {
         self.video_awaiting_thumbnail(id) || self.media.availability.is_offline(path)
     }
 
+    /// What to say of a video that is not here ([`Session::video_not_here`]): one device sync never brought is on
+    /// another device, any other one's file is gone or its drive is away.
+    pub fn video_absence(&self, id: PhotoId) -> &'static str {
+        if self.original_elsewhere(id) { super::NOT_ON_DEVICE } else { super::FILE_GONE }
+    }
+
     /// Whether photo `id` is a synced video of which nothing has arrived yet, not even its thumbnail.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn video_awaiting_thumbnail(&self, id: PhotoId) -> bool {

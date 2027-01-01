@@ -174,3 +174,67 @@ fn on_a_phone_the_info_card_is_a_bottom_sheet() {
     h.settle(std::time::Duration::from_secs(60));
     assert!(!h.app.ui.modern.info, "✕ closed it");
 }
+
+/// The Library on a phone, and where its title (the source picker's button) lies.
+fn phone() -> (Headless, egui::Rect) {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [384.0, 832.0], 1.0);
+    assert_eq!(exec(&mut h, "view.modernLayout", json!({"on": true}))["ok"], true);
+    exec(&mut h, "view.photoGrid", json!({}));
+    let title = rect(&h, "button:modernSources").expect("the Library's title");
+    (h, title)
+}
+
+fn rect(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+#[test]
+fn a_tap_in_settings_does_not_reach_the_library_title_behind_it() {
+    let (mut h, title) = phone();
+    // another section than the one at the top, which is the one that lies over the title
+    exec(&mut h, "app.settings", json!({"tab": "display"}));
+    let over = h.app.widgets.iter().find_map(|(w, r)| {
+        let key = w.strip_prefix("settings:section:").filter(|k| *k != "display")?;
+        let both = r.intersect(title);
+        both.is_positive().then(|| (key.to_string(), both.center()))
+    });
+    let (section, at) = over.expect("a Settings section over the title");
+    ask(&mut h, "ui.click", json!({"x": at.x, "y": at.y}));
+    let open = match &h.app.ui.dialog {
+        Some(crate::state::Dialog::Settings { tab }) => tab.clone(),
+        other => panic!("Settings stays open: {other:?}"),
+    };
+    assert_eq!(crate::settings_screen::section_of(&open), section);
+    assert!(!has(&h, "panel:modernSources"), "the Library's list stays shut");
+}
+
+#[test]
+fn an_open_source_list_does_not_stay_over_settings() {
+    let (mut h, _) = phone();
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:modernSources"}));
+    assert!(has(&h, "panel:modernSources"), "the title still opens the list");
+    exec(&mut h, "app.settings", json!({}));
+    assert!(!has(&h, "panel:modernSources"));
+    assert_eq!(exec(&mut h, "app.settings", json!({}))["ok"], true);
+    h.app.ui.dialog = None;
+    h.settle(SETTLE);
+    assert!(!has(&h, "panel:modernSources"), "nor comes back after it");
+}
+
+#[test]
+fn a_tap_on_a_menu_over_the_title_is_the_menus_and_the_title_shuts_its_list_again() {
+    let (mut h, title) = phone();
+    ask(&mut h, "ui.clickWidget", json!({"id": "modern:menu"}));
+    let items = rect(&h, "modern:menuItems").expect("the menu");
+    let both = items.intersect(title);
+    assert!(both.is_positive(), "the menu lies over the title: {items:?}, {title:?}");
+    ask(&mut h, "ui.click", json!({"x": both.center().x, "y": both.center().y}));
+    assert!(!has(&h, "panel:modernSources"), "the tap is the menu's");
+
+    let (mut h, _) = phone();
+    for open in [true, false] {
+        ask(&mut h, "ui.clickWidget", json!({"id": "button:modernSources"}));
+        assert_eq!(has(&h, "panel:modernSources"), open);
+    }
+}

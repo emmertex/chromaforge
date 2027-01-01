@@ -14,7 +14,6 @@ pub mod mock;
 pub mod util;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lcc_net::{Client, ClientConfig, Method, NetError, Stage, Url};
@@ -542,47 +541,47 @@ pub struct Control<'a> {
     pub stall: Duration,
     /// Longest whole generation (polling included).
     pub deadline: Duration,
-    /// Requests the provider already accepted (and bills), kept across failures so a retry fetches
-    /// their results instead of paying for new ones. `None`: not kept.
-    pub accepted: Option<&'a Accepted>,
+    /// Where each paid request's life is written down. `None`: nowhere (nothing is billed, or a test).
+    pub journal: Option<&'a dyn Journal>,
 }
 
-/// Accepted generations awaiting their results: `(provider, slot, addresses)`; slot = the request's
-/// place in the generation (a variation); addresses are where to fetch the result (`{"polling"}`
-/// BFL, `{"status", "response"}` fal). OpenAI answers at once and has none.
-#[derive(Debug, Default)]
-pub struct Accepted(Mutex<Vec<(Provider, u32, Value)>>);
+/// Whether a request that failed was billed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Billed {
+    /// It was not delivered, or was turned away before anything was generated.
+    No,
+    /// The service reported a finished generation.
+    Yes,
+    Unknown,
+}
 
-impl Accepted {
-    fn get(&self, p: Provider, slot: u32) -> Option<Value> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(q, s, _)| *q == p && *s == slot).map(|(_, _, v)| v.clone())
-    }
-
-    fn put(&self, p: Provider, slot: u32, v: Value) {
-        let mut l = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        l.retain(|(q, s, _)| !(*q == p && *s == slot));
-        l.push((p, slot, v));
-    }
-
-    /// Accepted generations awaiting results.
-    pub fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+/// What each paid request is told to, one request (`slot`, its place in the generation) at a time. Called on the
+/// thread that makes the requests, in this order: [`Self::sending`], then [`Self::failed`], or [`Self::accepted`]
+/// (services that answer with an address), [`Self::replied`], [`Self::picture`] for each and [`Self::received`].
+/// [`Self::failed`] comes last instead of `received` when no picture can be taken from the reply.
+pub trait Journal: Sync {
+    /// Before request `slot` is posted. An error: it is not posted.
+    fn sending(&self, slot: u32, model: &str) -> Result<(), String>;
+    /// The service took it: `addresses` says where its result will be (`{"polling"}` BFL, `{"status", "response"}`
+    /// fal), the form [`fetch_result`] takes.
+    fn accepted(&self, slot: u32, addresses: &Value);
+    /// The reply that holds its result, whole, before anything reads it.
+    fn replied(&self, slot: u32, reply: &[u8]);
+    /// Picture `k` of it, as the bytes the service sent, before it is decoded.
+    fn picture(&self, slot: u32, k: u32, bytes: &[u8]);
+    /// Every picture it made is here.
+    fn received(&self, slot: u32);
+    /// It is over without a result. `error` holds no key.
+    fn failed(&self, slot: u32, error: &GenError, billed: Billed);
+    /// The service no longer has it.
+    fn gone(&self, slot: u32);
 }
 
 impl Control<'_> {
-    fn remember(&self, p: Provider, slot: u32, v: Value) {
-        if let Some(a) = self.accepted {
-            a.put(p, slot, v);
+    fn journal(&self, f: impl FnOnce(&dyn Journal)) {
+        if let Some(j) = self.journal {
+            f(j);
         }
-    }
-
-    fn accepted(&self, p: Provider, slot: u32) -> Option<Value> {
-        self.accepted.and_then(|a| a.get(p, slot))
     }
 }
 
@@ -615,14 +614,17 @@ fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>
         "DELETE" => Method::Delete,
         _ => return Err(GenError::Network(format!("unsupported request method {method}"))),
     };
-    send(verb, url, headers, body, ctl, None)
+    send(verb, url, headers, body, ctl, None).map_err(|(e, _)| e)
 }
 
 /// Post one generation. `may_post` was asked for the first try by the caller and is asked again before a second one;
 /// `abort_unsent` breaks off a try that has not fully left.
-fn call_post(url: &Url, headers: &[(&str, String)], body: &[u8], ctl: &Control, post: &Posting) -> Result<(u16, Vec<u8>), GenError> {
+fn call_post(url: &Url, headers: &[(&str, String)], body: &[u8], ctl: &Control, post: &Posting) -> Result<(u16, Vec<u8>), Unanswered> {
     send(Method::Post, url, headers, Some(body), ctl, Some(post))
 }
+
+/// A request without a reply: why, and whether it may have reached the service.
+type Unanswered = (GenError, bool);
 
 /// Send one request, read the whole reply: `(status, body)`; each try a new connection (never
 /// reused). Failed GETs retry up to [`READ_TRIES`] times; a POST retrying a paid generation only
@@ -635,9 +637,9 @@ fn send(
     body: Option<&[u8]>,
     ctl: &Control,
     post: Option<&Posting>,
-) -> Result<(u16, Vec<u8>), GenError> {
+) -> Result<(u16, Vec<u8>), Unanswered> {
     if body.is_some_and(|b| b.len() > MAX_REQUEST) {
-        return Err(GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)));
+        return Err((GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)), false));
     }
     // no redirects: a provider's answer is read as it is
     let client = Client::new(ClientConfig {
@@ -647,7 +649,7 @@ fn send(
         max_body: MAX_RESPONSE as u64,
         ..ClientConfig::default()
     })
-    .map_err(|e| net(e, 1))?;
+    .map_err(|e| (net(e, 1), false))?;
     let run = |unsent: Option<(&std::sync::Arc<AtomicBool>, &dyn Fn() -> bool)>| {
         lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag, unsent))
     };
@@ -668,7 +670,7 @@ fn call_with(
     flag: &std::sync::Arc<AtomicBool>,
     // a generation's: the flag that breaks off an unfinished upload, and the question before a second try
     post: Option<(&std::sync::Arc<AtomicBool>, &dyn Fn() -> bool)>,
-) -> Result<(u16, Vec<u8>), GenError> {
+) -> Result<(u16, Vec<u8>), Unanswered> {
     let mut tries = 0u32;
     loop {
         tries += 1;
@@ -696,20 +698,22 @@ fn call_with(
         };
         let again = lcc_net::transient(&e) && if method == Method::Get { tries < READ_TRIES } else { tries < 2 && lcc_net::not_delivered(&e, stage) };
         if !again {
-            return Err(net(e, tries));
+            // (a POST broken off by Cancel had not fully left: nothing else cancels one)
+            let delivered = !(lcc_net::not_delivered(&e, stage) || matches!(e, NetError::Cancelled));
+            return Err((net(e, tries), delivered));
         }
         log::warn!("generative fill: {} {} failed ({e}); trying again on a new connection", method.as_str(), url.display());
         // backoff before the next try, cancellable
         let until = Instant::now() + Duration::from_millis(400 * u64::from(tries));
         while Instant::now() < until {
             if ctl.cancel.load(Ordering::Relaxed) {
-                return Err(GenError::Cancelled);
+                return Err((GenError::Cancelled, false));
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         // a second POST is a second send: it is asked for like the first
         if method == Method::Post && !post.is_some_and(|(_, may_post)| may_post()) {
-            return Err(GenError::Cancelled);
+            return Err((GenError::Cancelled, false));
         }
     }
 }
@@ -801,6 +805,57 @@ fn check_status(p: Provider, status: u16, body: &[u8]) -> Result<(), GenError> {
     })
 }
 
+/// Whether a request `p` answered with an error was billed. Anything not surely turned away is unknown.
+fn billed_of(p: Provider, status: u16, body: &[u8]) -> Billed {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let reason = typed_reason(p, &v);
+    // (a moderation refusal may be billed whatever its status)
+    if reason == Some(Reason::Moderated) {
+        return Billed::Unknown;
+    }
+    let turned_away = match status {
+        401..=403 => true,
+        400 => p == Provider::OpenAi && v.pointer("/error/type").and_then(Value::as_str) == Some("invalid_request_error"),
+        404 => reason == Some(Reason::NoModel),
+        429 => p == Provider::OpenAi,
+        500..=599 => p == Provider::Fal,
+        _ => false,
+    };
+    if turned_away { Billed::No } else { Billed::Unknown }
+}
+
+/// Post request `slot`: asked for, written down, then sent. The reply's body when it says yes.
+#[allow(clippy::too_many_arguments)]
+fn post_once(
+    p: Provider,
+    slot: u32,
+    model: &str,
+    key: &str,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: &[u8],
+    ctl: &Control,
+    post: &Posting,
+) -> Result<Vec<u8>, GenError> {
+    if !(post.may_post)() {
+        return Err(GenError::Cancelled);
+    }
+    if let Some(j) = ctl.journal {
+        j.sending(slot, model).map_err(|e| GenError::Provider(format!("the request could not be recorded, so it was not sent: {e}")))?;
+    }
+    let fail = |e: GenError, billed: Billed| {
+        ctl.journal(|j| j.failed(slot, &redacted(e.clone(), key), billed));
+        e
+    };
+    match call_post(url, headers, body, ctl, post) {
+        Err((e, delivered)) => Err(fail(e, if delivered { Billed::Unknown } else { Billed::No })),
+        Ok((status, reply)) => match check_status(p, status, &reply) {
+            Err(e) => Err(fail(e, billed_of(p, status, &reply))),
+            Ok(()) => Ok(reply),
+        },
+    }
+}
+
 /// A reply to a download (no key sent): nothing it says is about the account.
 fn check_download(status: u16, body: &[u8]) -> Result<(), GenError> {
     if (200..300).contains(&status) { Ok(()) } else { Err(GenError::Provider(format!("{status}: {}", error_text(body)))) }
@@ -813,11 +868,6 @@ fn json_body(body: &[u8]) -> Result<Value, GenError> {
 fn decode_png(bytes: &[u8]) -> Result<Image, GenError> {
     let (w, h, rgb) = png_decode_rgb(bytes).map_err(GenError::Provider)?;
     Ok(Image { width: w, height: h, rgb })
-}
-
-fn decode_b64_png(s: &str) -> Result<Image, GenError> {
-    let bytes = b64_decode(s).ok_or_else(|| GenError::Provider("unreadable image data".into()))?;
-    decode_png(&bytes)
 }
 
 /// The request's images as the provider wants them: (image PNG, mask PNG).
@@ -900,7 +950,7 @@ pub struct Outcome {
 
 impl Outcome {
     fn failed(e: GenError) -> Outcome {
-        Outcome { images: Vec::new(), error: Some(e) }
+        Outcome { error: Some(e), ..Outcome::default() }
     }
 }
 
@@ -909,7 +959,7 @@ impl Outcome {
 pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control, post: &Posting) -> Outcome {
     if p.is_local() {
         return match local(r, ctl) {
-            Ok(images) => Outcome { images, error: None },
+            Ok(images) => Outcome { images, ..Outcome::default() },
             Err(e) => Outcome::failed(e),
         };
     }
@@ -944,7 +994,12 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
         Provider::Fal => fal(key, at, r, n, ctl, started, post, &mut out),
         Provider::Local => local(r, ctl).map(|images| out.extend(images)),
     };
-    let error = done.err().map(|e| match e {
+    Outcome { images: out, error: done.err().map(|e| redacted(e, key)) }
+}
+
+/// `e` with the key taken out of what the service said.
+fn redacted(e: GenError, key: &str) -> GenError {
+    match e {
         GenError::Unauthorized(t) => GenError::Unauthorized(redact(&t, key)),
         GenError::NoAccess(t) => GenError::NoAccess(redact(&t, key)),
         GenError::NoModel(t) => GenError::NoModel(redact(&t, key)),
@@ -955,8 +1010,38 @@ pub fn post_generation(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: 
         GenError::Failed(t) => GenError::Failed(redact(&t, key)),
         GenError::Provider(t) => GenError::Provider(redact(&t, key)),
         e => e,
-    });
-    Outcome { images: out, error }
+    }
+}
+
+/// Fetch the result of request `slot` that the service accepted before, at `addresses` ([`Journal::accepted`]):
+/// `asked` pictures of it. Reads only: nothing is sent, and nothing is billed.
+pub fn fetch_result(p: Provider, key: &str, at: &Endpoint, slot: u32, addresses: &Value, asked: u32, ctl: &Control) -> Outcome {
+    let key = key.trim();
+    if key.is_empty() {
+        return Outcome::failed(GenError::NoKey);
+    }
+    let started = Instant::now();
+    let text = |k: &str| addresses.get(k).and_then(Value::as_str);
+    // these addresses were read from disk and are read with the key: fal's key goes to its queue alone
+    let queue_only = |u: &str| at.mock || Url::parse(u).is_ok_and(|u| u.host == "queue.fal.run");
+    if p == Provider::Fal && ![text("status"), text("response")].into_iter().flatten().all(queue_only) {
+        return Outcome::failed(GenError::Provider("the result address on record is not the service's".into()));
+    }
+    let mut out = Vec::new();
+    let done = match (p, text("polling"), text("status"), text("response")) {
+        (Provider::Bfl, Some(polling), ..) => bfl_collect(key, at, slot, polling, ctl, started).map(|image| out.push(image)),
+        (Provider::Fal, _, Some(status), Some(response)) => fal_collect(key, at, slot, (status, response), asked.clamp(1, 8), ctl, started, &mut out),
+        _ => Err(GenError::Provider("there is nothing to fetch this result by".into())),
+    };
+    Outcome { images: out, error: done.err().map(|e| redacted(e, key)) }
+}
+
+/// The pictures a stored OpenAI reply holds ([`Journal::replied`]), in order; `None` for one without readable data.
+/// For a reply that arrived and whose pictures were not all saved.
+pub fn openai_pictures(reply: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let Ok(v) = json_body(reply) else { return Vec::new() };
+    let Some(data) = v.get("data").and_then(Value::as_array) else { return Vec::new() };
+    data.iter().take(8).map(|d| d.get("b64_json").and_then(Value::as_str).and_then(b64_decode)).collect()
 }
 
 /// [`post_generation`] with the default models and nothing held back, for the tests of the requests themselves.
@@ -1025,6 +1110,7 @@ fn openai_with(
     };
     // one request returns up to per_request images; a short reply is never asked for again (it would be billed again)
     let mut left = n;
+    let mut slot = 0u32;
     while left > 0 {
         let ask = left.min(OPENAI.per_request);
         left -= ask;
@@ -1039,35 +1125,70 @@ fn openai_with(
             .file("image", "image.png", "image/png", &image)
             .file("mask", "mask.png", "image/png", &mask);
         let (ct, body) = m.finish();
-        if !(post.may_post)() {
-            return Err(GenError::Cancelled);
-        }
         let headers = [("Authorization", format!("Bearer {key}")), ("Content-Type", ct)];
-        let (status, reply) = call_post(&at.url("/v1/images/edits")?, &headers, &body, ctl, post)?;
-        check_status(Provider::OpenAi, status, &reply)?;
+        let reply = post_once(Provider::OpenAi, slot, model, key, &at.url("/v1/images/edits")?, &headers, &body, ctl, post)?;
+        ctl.journal(|j| j.replied(slot, &reply));
         let v = json_body(&reply)?;
         let data = v.get("data").and_then(Value::as_array).ok_or_else(|| GenError::Provider("no images in the reply".into()))?;
         if data.is_empty() {
             return Err(GenError::Provider("no images in the reply".into()));
         }
-        // never more decoded than asked for
-        for d in data.iter().take(ask as usize) {
-            let b = d.get("b64_json").and_then(Value::as_str).ok_or_else(|| GenError::Provider("an image without data".into()))?;
-            out.push(decode_b64_png(b)?);
+        // never more decoded than asked for; one that can't be read takes none of the others (all are paid for)
+        let mut unreadable = None;
+        let mut came = false;
+        for (k, d) in data.iter().take(ask as usize).enumerate() {
+            let bytes = d
+                .get("b64_json")
+                .and_then(Value::as_str)
+                .ok_or_else(|| GenError::Provider("an image without data".into()))
+                .and_then(|b| b64_decode(b).ok_or_else(|| GenError::Provider("unreadable image data".into())));
+            match bytes.and_then(|bytes| {
+                came = true;
+                ctl.journal(|j| j.picture(slot, k as u32, &bytes));
+                decode_png(&bytes)
+            }) {
+                Ok(image) => out.push(image),
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
+            }
+        }
+        // (a reply none of whose pictures could be taken from it holds nothing to be had, and was paid for)
+        match &unreadable {
+            Some(e) if !came => ctl.journal(|j| j.failed(slot, e, Billed::Yes)),
+            _ => ctl.journal(|j| j.received(slot)),
+        }
+        slot += 1;
+        if let Some(e) = unreadable {
+            return Err(e);
         }
     }
     Ok(())
 }
 
-/// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline.
+/// A read of an accepted job answered with `status` and `e`: told to the journal when the job is over (asking again
+/// would only be told the same).
+fn job_read_failed(slot: u32, status: u16, e: &GenError, key: &str, ctl: &Control) {
+    if status == 410 {
+        ctl.journal(|j| j.gone(slot));
+    } else if matches!(e, GenError::Refused(_)) || status == 422 {
+        ctl.journal(|j| j.failed(slot, &redacted(e.clone(), key), Billed::Unknown));
+    }
+}
+
+/// Poll `url` (with `headers`) until `done` says the reply holds the result, at most until the deadline. Returns the
+/// reply and its body.
+#[allow(clippy::too_many_arguments)]
 fn poll(
     p: Provider,
+    slot: u32,
+    key: &str,
     url: &Url,
     headers: &[(&str, String)],
     ctl: &Control,
     started: Instant,
     done: impl Fn(&Value) -> Result<bool, GenError>,
-) -> Result<Value, GenError> {
+) -> Result<(Value, Vec<u8>), GenError> {
     let mut wait = Duration::from_millis(500);
     loop {
         if ctl.cancel.load(Ordering::Relaxed) {
@@ -1077,10 +1198,13 @@ fn poll(
             return Err(GenError::Network("the provider took too long".into()));
         }
         let (status, reply) = call("GET", url, headers, None, ctl)?;
-        check_status(p, status, &reply)?;
+        if let Err(e) = check_status(p, status, &reply) {
+            job_read_failed(slot, status, &e, key, ctl);
+            return Err(e);
+        }
         let v = json_body(&reply)?;
         if done(&v)? {
-            return Ok(v);
+            return Ok((v, reply));
         }
         // sleep in short steps so Cancel is quick
         let until = Instant::now() + wait;
@@ -1094,23 +1218,23 @@ fn poll(
     }
 }
 
-/// Download a result image (no key: pre-signed links), or read a data URI.
-fn fetch_image(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<Image, GenError> {
+/// A result picture's bytes: a download (no key: pre-signed links), or a data URI.
+fn fetch_bytes(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<Vec<u8>, GenError> {
     if let Some(bytes) = data_uri_bytes(url) {
-        return decode_png(&bytes);
+        return Ok(bytes);
     }
     let u = at.follow(p, url)?;
     let (status, bytes) = call("GET", &u, &[], None, ctl)?;
     check_download(status, &bytes)?;
-    decode_png(&bytes)
+    Ok(bytes)
 }
 
 fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: Instant, post: &Posting) -> Result<Image, GenError> {
     let (image, mask) = pngs(Provider::Bfl, r)?;
     let seed = r.seed.wrapping_add(u64::from(i)) % 4_294_967_294;
-    let (path, body) = match r.intent {
+    let (model, body) = match r.intent {
         Intent::Erase => (
-            "/v1/flux-tools/erase-v1".to_string(),
+            "flux-tools/erase-v1",
             json!({"image": b64_encode(&image), "mask": b64_encode(&mask), "dilate_pixels": 4, "seed": seed, "output_format": "png", "safety_tolerance": 2}),
         ),
         // FLUX.2 [pro] has no mask field: crop with the selection painted green plus an instruction
@@ -1119,39 +1243,44 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
                 .map_err(|e| GenError::Provider(format!("could not encode the crop: {e}")))?;
             let model = if r.intent == Intent::Fill { BFL.fill_model } else { BFL.edit_model };
             (
-                format!("/v1/{model}"),
-                json!({"prompt": marked_prompt(r.intent, r.prompt.trim()), "input_image": b64_encode(&marked), "seed": seed, "output_format": "png", "safety_tolerance": 2}),
+                model,
+                json!({"prompt": marked_prompt(r.intent, r.prompt.trim()), "input_image": b64_encode(&marked), "width": r.width, "height": r.height, "seed": seed, "output_format": "png", "safety_tolerance": 2}),
             )
         }
     };
     let headers = [("x-key", key.to_string()), ("Content-Type", "application/json".to_string()), ("Accept", "application/json".to_string())];
-    // reuse an accepted generation instead of paying twice
-    let polling = match ctl.accepted(Provider::Bfl, i).and_then(|v| v.get("polling").and_then(Value::as_str).map(str::to_string)) {
-        Some(p) => p,
-        None => {
-            let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
-            if !(post.may_post)() {
-                return Err(GenError::Cancelled);
-            }
-            let (status, reply) = call_post(&at.url(&path)?, &headers, &body, ctl, post)?;
-            check_status(Provider::Bfl, status, &reply)?;
-            let v = json_body(&reply)?;
-            let polling =
-                v.get("polling_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no polling address in the reply".into()))?.to_string();
-            ctl.remember(Provider::Bfl, i, json!({"polling": polling}));
-            polling
-        }
+    let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
+    let reply = post_once(Provider::Bfl, i, model, key, &at.url(&format!("/v1/{model}"))?, &headers, &body, ctl, post)?;
+    let v = json_body(&reply)?;
+    let polling = v.get("polling_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no polling address in the reply".into()))?;
+    ctl.journal(|j| j.accepted(i, &json!({"polling": polling})));
+    bfl_collect(key, at, i, polling, ctl, started)
+}
+
+/// Wait for and download what BFL accepted at `polling`.
+fn bfl_collect(key: &str, at: &Endpoint, i: u32, polling: &str, ctl: &Control, started: Instant) -> Result<Image, GenError> {
+    let polling = at.follow(Provider::Bfl, polling)?;
+    let headers = [("x-key", key.to_string())];
+    let over = |e: GenError| {
+        ctl.journal(|j| j.failed(i, &redacted(e.clone(), key), Billed::No));
+        e
     };
-    let polling = at.follow(Provider::Bfl, &polling)?;
-    let res = poll(Provider::Bfl, &polling, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
-        "Ready" => Ok(true),
-        "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
-        s if s.contains("Moderated") => Err(GenError::Refused(s.to_string())),
-        s @ ("Error" | "Failed") => Err(GenError::Failed(format!("status {s}"))),
-        s => Err(GenError::Provider(format!("status {s}"))),
-    })?;
+    let (res, reply) =
+        poll(Provider::Bfl, i, key, &polling, &headers, ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+            "Ready" => Ok(true),
+            "Pending" | "Reasoning" | "Generating" | "Queued" | "Task not found" => Ok(false),
+            s if s.contains("Moderated") => Err(over(GenError::Refused(s.to_string()))),
+            s @ ("Error" | "Failed") => Err(over(GenError::Failed(format!("status {s}")))),
+            s => Err(GenError::Provider(format!("status {s}"))),
+        })?;
+    ctl.journal(|j| j.replied(i, &reply));
     let sample = res.pointer("/result/sample").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no result image".into()))?;
-    fetch_image(Provider::Bfl, at, sample, ctl)
+    let bytes = fetch_bytes(Provider::Bfl, at, sample, ctl)?;
+    ctl.journal(|j| j.picture(i, 0, &bytes));
+    // (what cannot be read is not what was paid for: it stays to be fetched again)
+    let image = decode_png(&bytes)?;
+    ctl.journal(|j| j.received(i));
+    Ok(image)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1165,74 +1294,31 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
         ("Accept", "application/json".to_string()),
         ("X-Fal-Store-IO", "0".to_string()),
     ];
-    let one = |slot: u32, model: &str, body: Value, asked: u32| -> Result<Vec<Image>, GenError> {
-        let addresses =
-            |v: &Value| -> Option<(String, String)> { Some((v.get("status")?.as_str()?.to_string(), v.get("response")?.as_str()?.to_string())) };
-        // reuse an accepted generation instead of paying twice
-        let (status_url, response_url) = match ctl.accepted(Provider::Fal, slot).as_ref().and_then(addresses) {
-            Some(a) => a,
-            None => {
-                let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
-                if !(post.may_post)() {
-                    return Err(GenError::Cancelled);
-                }
-                let (status, reply) = call_post(&at.url(&format!("/{model}"))?, &headers, &body, ctl, post)?;
-                check_status(Provider::Fal, status, &reply)?;
-                let v = json_body(&reply)?;
-                let status_url = v
-                    .get("status_url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| GenError::Provider("no status address in the reply".into()))?
-                    .to_string();
-                let response_url = v
-                    .get("response_url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| GenError::Provider("no result address in the reply".into()))?
-                    .to_string();
-                ctl.remember(Provider::Fal, slot, json!({"status": status_url, "response": response_url}));
-                // stopped while this was on its way: ask the service to drop it, if it has not started it
-                // (the status read below says what happened; one already running finishes and is fetched)
-                if (post.stopping)()
-                    && let Some(cancel_url) = v.get("cancel_url").and_then(Value::as_str)
-                {
-                    match at.follow(Provider::Fal, cancel_url).and_then(|u| call("PUT", &u, &headers[..1], None, ctl)) {
-                        Ok((status, _)) if (200..300).contains(&status) => {}
-                        Ok((status, _)) => log::info!("generative fill: the queued request was not cancelled ({status})"),
-                        Err(e) => log::info!("generative fill: the queued request was not cancelled ({e})"),
-                    }
-                }
-                (status_url, response_url)
-            }
-        };
-        let (su, ru) = (at.follow(Provider::Fal, &status_url)?, at.follow(Provider::Fal, &response_url)?);
-        poll(Provider::Fal, &su, &headers[..1], ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
-            "COMPLETED" => Ok(true),
-            "IN_QUEUE" | "IN_PROGRESS" => Ok(false),
-            s => Err(GenError::Provider(format!("status {s}"))),
-        })?;
-        let (status, reply) = call("GET", &ru, &headers[..1], None, ctl)?;
-        check_status(Provider::Fal, status, &reply)?;
+    let one = |slot: u32, model: &str, body: Value, asked: u32, out: &mut Vec<Image>| -> Result<(), GenError> {
+        let body = serde_json::to_vec(&body).map_err(|e| GenError::Provider(e.to_string()))?;
+        let reply = post_once(Provider::Fal, slot, model, key, &at.url(&format!("/{model}"))?, &headers, &body, ctl, post)?;
         let v = json_body(&reply)?;
-        if v.get("has_nsfw_concepts").and_then(Value::as_array).is_some_and(|a| a.iter().any(|b| b.as_bool() == Some(true))) {
-            return Err(GenError::Refused("the result was filtered".into()));
+        let status_url = v.get("status_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no status address in the reply".into()))?;
+        let response_url =
+            v.get("response_url").and_then(Value::as_str).ok_or_else(|| GenError::Provider("no result address in the reply".into()))?;
+        ctl.journal(|j| j.accepted(slot, &json!({"status": status_url, "response": response_url})));
+        // stopped while this was on its way: ask the service to drop it, if it has not started it
+        // (the status read below says what happened; one already running finishes and is fetched)
+        if (post.stopping)()
+            && let Some(cancel_url) = v.get("cancel_url").and_then(Value::as_str)
+        {
+            match at.follow(Provider::Fal, cancel_url).and_then(|u| call("PUT", &u, &headers[..1], None, ctl)) {
+                Ok((status, _)) if (200..300).contains(&status) => {}
+                Ok((status, _)) => log::info!("generative fill: the queued request was not cancelled ({status})"),
+                Err(e) => log::info!("generative fill: the queued request was not cancelled ({e})"),
+            }
         }
-        let imgs: Vec<&str> = match v.get("images").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(|i| i.get("url").and_then(Value::as_str)).collect(),
-            None => v.pointer("/image/url").and_then(Value::as_str).into_iter().collect(),
-        };
-        if imgs.is_empty() {
-            return Err(GenError::Provider("no images in the reply".into()));
-        }
-        imgs.into_iter().take(asked as usize).map(|u| fetch_image(Provider::Fal, at, u, ctl)).collect()
+        fal_collect(key, at, slot, (status_url, response_url), asked, ctl, started, out)
     };
     if erase {
         for slot in 0..n {
-            out.extend(one(
-                slot,
-                FAL.remove_model,
-                json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4}),
-                1,
-            )?);
+            let body = json!({"image_url": img_uri, "mask_url": mask_uri, "model": "best_quality", "mask_expansion": 4});
+            one(slot, FAL.remove_model, body, 1, out)?;
         }
         Ok(())
     } else {
@@ -1241,9 +1327,103 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             FAL.fill_model,
             json!({"prompt": r.prompt.trim(), "image_url": img_uri, "mask_url": mask_uri, "num_images": n.min(FAL.per_request), "output_format": "png", "safety_tolerance": "2", "sync_mode": true, "seed": r.seed % 4_294_967_294}),
             n.min(FAL.per_request),
+            out,
         )
-        .map(|images| out.extend(images))
     }
+}
+
+/// Wait for and download what fal accepted: `(status address, result address)`, `asked` pictures.
+#[allow(clippy::too_many_arguments)]
+fn fal_collect(
+    key: &str,
+    at: &Endpoint,
+    slot: u32,
+    (status_url, response_url): (&str, &str),
+    asked: u32,
+    ctl: &Control,
+    started: Instant,
+    out: &mut Vec<Image>,
+) -> Result<(), GenError> {
+    let headers = [("Authorization", format!("Key {key}"))];
+    let (su, ru) = (at.follow(Provider::Fal, status_url)?, at.follow(Provider::Fal, response_url)?);
+    let over = |e: GenError, billed: Billed| {
+        ctl.journal(|j| j.failed(slot, &redacted(e.clone(), key), billed));
+        e
+    };
+    poll(Provider::Fal, slot, key, &su, &headers, ctl, started, |v| match v.get("status").and_then(Value::as_str).unwrap_or_default() {
+        // (a failed request is completed too, and says so)
+        "COMPLETED" if v.get("error").is_some_and(|e| !e.is_null()) => {
+            Err(over(GenError::Failed(error_text(v.to_string().as_bytes())), Billed::Unknown))
+        }
+        "COMPLETED" => Ok(true),
+        "IN_QUEUE" | "IN_PROGRESS" => Ok(false),
+        s => Err(GenError::Provider(format!("status {s}"))),
+    })?;
+    let (status, reply) = call("GET", &ru, &headers, None, ctl)?;
+    if let Err(e) = check_status(Provider::Fal, status, &reply) {
+        job_read_failed(slot, status, &e, key, ctl);
+        return Err(e);
+    }
+    ctl.journal(|j| j.replied(slot, &reply));
+    let v = json_body(&reply)?;
+    // each picture stands for itself: one filtered or unreadable one takes none of the others with it
+    let asked = asked as usize;
+    let flags: Vec<bool> = v
+        .get("has_nsfw_concepts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().take(asked).map(|b| b.as_bool() == Some(true)).collect())
+        .unwrap_or_default();
+    let imgs: Vec<Option<&str>> = match v.get("images").and_then(Value::as_array) {
+        Some(a) => a.iter().take(asked).map(|i| i.get("url").and_then(Value::as_str)).collect(),
+        None => v.pointer("/image/url").and_then(Value::as_str).map(Some).into_iter().collect(),
+    };
+    let filtered = flags.iter().filter(|f| **f).count();
+    let (mut unfetched, mut unreadable, mut nameless, mut came) = (None, None, false, 0usize);
+    for (k, url) in imgs.iter().enumerate() {
+        if flags.get(k) == Some(&true) {
+            continue;
+        }
+        let Some(url) = url else {
+            nameless = true;
+            continue;
+        };
+        match fetch_bytes(Provider::Fal, at, url, ctl) {
+            Ok(bytes) => {
+                ctl.journal(|j| j.picture(slot, k as u32, &bytes));
+                came += 1;
+                match decode_png(&bytes) {
+                    Ok(image) => out.push(image),
+                    Err(e) => {
+                        unreadable.get_or_insert(e);
+                    }
+                }
+            }
+            Err(e) => {
+                unfetched.get_or_insert(e);
+            }
+        }
+    }
+    // (a picture that did not download, or cannot be read, is still there to be fetched)
+    if let Some(e) = unfetched.or(unreadable) {
+        return Err(e);
+    }
+    if came == 0 {
+        // nothing came and nothing will: the job is over
+        let e = if filtered > 0 {
+            GenError::Refused(format!("{filtered} of {} pictures filtered", imgs.len().max(filtered)))
+        } else {
+            GenError::Provider("no images in the reply".into())
+        };
+        return Err(over(e, Billed::Yes));
+    }
+    ctl.journal(|j| j.received(slot));
+    if filtered > 0 {
+        return Err(GenError::Refused(format!("{filtered} of {} pictures filtered", imgs.len().max(filtered))));
+    }
+    if nameless {
+        return Err(GenError::Provider("no images in the reply".into()));
+    }
+    Ok(())
 }
 
 /// [`Provider::Local`]: the model on this computer, where this build has it.

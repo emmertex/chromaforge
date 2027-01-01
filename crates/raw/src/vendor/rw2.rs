@@ -349,7 +349,7 @@ fn decode_words(src: &[u8], shift: u32, out: &mut [u16]) {
 /// A tag as a `u16` array: SHORT values, or the little-endian contents of an UNDEFINED / BYTE value.
 fn u16_array(ifd: &Ifd, tag: u16, order: ByteOrder) -> Option<Vec<u16>> {
     match ifd.value(tag)? {
-        Value::Undefined(b) | Value::Byte(b) => Some(b.as_chunks::<2>().0.iter().map(|c| order.u16(*c)).collect()),
+        Value::Undefined(b) | Value::Byte(b) => Some(super::byte_words(b, order).collect()),
         Value::Short(v) => Some(v.clone()),
         other => Some(other.to_u64_vec().into_iter().map(|v| v.min(u16::MAX as u64) as u16).collect()),
     }

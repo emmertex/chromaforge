@@ -621,11 +621,22 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
 /// way the filter does, by folder identity, so a differently spelled choice is not widened to
 /// the folder itself.
 fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str) {
-    let Some(c) = chosen.as_deref() else { return };
-    if let Some(rest) = lcc_catalog::query::folder_rest(c, from) {
-        // joined by the platform, so the result is spelled like `to` and like a path read from disk
-        *chosen = Some(rest.iter().fold(std::path::PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
+    if let Some(now) = chosen.as_deref().and_then(|c| moved_below(c, from, to)) {
+        *chosen = Some(now);
     }
+}
+
+/// A running job over image files finds those it has still to do where the app has moved them: only for a folder the app
+/// moved itself, not one it was told is elsewhere ([`follow_folder`] is for both).
+pub(crate) fn follow_moved_files(s: &mut Session, from: &str, to: &str) {
+    s.embedded_run.follow(|_, path| moved_below(path, from, to));
+}
+
+/// Where `path`, at or below the folder `from`, is once that folder has become `to`; `None` for a path outside it.
+fn moved_below(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = lcc_catalog::query::folder_rest(path, from)?;
+    // joined by the platform, so the result is spelled like `to` and like a path read from disk
+    Some(rest.iter().fold(std::path::PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string())
 }
 
 /// `path` spelled the way the open library spells its own folder, when the two differ only in
@@ -747,6 +758,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         return Err(format!("{e}{back}"));
     }
     follow_folder(s, from, to);
+    follow_moved_files(s, from, to);
     Ok(n)
 }
 

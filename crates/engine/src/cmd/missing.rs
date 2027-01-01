@@ -86,13 +86,16 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "only photos from files can be relinked"));
     }
     let abs = abs.to_string_lossy().to_string();
+    // (the record of a file being replaced goes to the photo before it points elsewhere)
+    s.record_embedded_write_of(|other| other == id)?;
     let (mut changed, mut hashed) = (Vec::new(), Vec::new());
-    let ops = relink_ops(s, id, &abs, &mut changed, &mut hashed);
+    let (mut ops, read) = relink_ops(s, id, &abs, &mut changed, &mut hashed);
+    let copy = crate::embedded_sync::repoint_written_copy(&s.catalog, id, &abs, read.as_deref(), &mut ops);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
-    s.commit("Relink Photo", op)?;
+    s.commit_repointing("Relink Photo", op, copy.then_some(id).into_iter().collect())?;
     crate::cmd::convert::queue_link_check(s, &hashed);
     s.media.forget(id);
     for c in changed {
@@ -110,16 +113,18 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets `id` when it takes the new file's SHA-1, to queue once committed
 /// ([`crate::cmd::convert::queue_link_check`]). Only `id` itself takes any of the new file's facts,
 /// never its family ([`crate::cmd::convert::Reach::Target`]): the family is read before the relink
-/// applies and still names the old file.
-pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec<PhotoId>, hashed: &mut Vec<PhotoId>) -> Vec<Op> {
+/// applies and still names the old file. Returned with the ops: the content hash of the file, where the probe read it.
+pub(crate) fn relink_ops(s: &Session, id: PhotoId, path: &str, changed: &mut Vec<PhotoId>, hashed: &mut Vec<PhotoId>) -> (Vec<Op>, Option<String>) {
     let mut ops = vec![relink_op(id, path)];
+    let mut read = None;
     if s.media.file_probe.is_some()
         && let Some(Ok(info)) = crate::import::probe_paths(s, std::slice::from_ref(&path.to_string())).pop()
     {
+        read = info.content_hash.clone();
         let reach = crate::cmd::convert::Reach::Target;
         crate::cmd::convert::reload_ops(&s.catalog, id, &info, reach, &mut ops, changed, hashed);
     }
-    ops
+    (ops, read)
 }
 
 /// A record that takes what its file says when it is found again: one whose original was never read (a Lightroom
@@ -136,10 +141,18 @@ fn stored_hash(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many files [`file_hash`] was asked to read whole on this thread.
+    pub(crate) static FILES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The content hash of the file at `path` (as import computes it), if it can be read. Read in
 /// pieces: the file is whatever is on the disk, of any size.
 pub(crate) fn file_hash(path: &str) -> Option<String> {
     use std::io::Read;
+    #[cfg(test)]
+    FILES_HASHED.with(|n| n.set(n.get().saturating_add(1)));
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
     let (file, len) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).ok()?;
     hash_reader(file.take(len))
@@ -171,6 +184,8 @@ pub struct FindCandidate {
     pub path: String,
     pub size: u64,
     pub hash: Option<String>,
+    /// The content hash of the photo's file in its other form ([`Photo::other_content_hash`]).
+    pub earlier: Option<String>,
 }
 
 /// Every in-scope photo, for [`plan_find_missing`]: the missing ones are looked for, and no
@@ -185,6 +200,7 @@ pub fn find_candidates(cat: &Catalog) -> Vec<FindCandidate> {
                 path: f.to_string(),
                 size: p.file_size,
                 hash: stored_hash(p).map(str::to_string),
+                earlier: p.other_content_hash().map(|h| crate::sync::base_hash(&h).to_string()),
             })
         })
         .collect()
@@ -302,17 +318,28 @@ fn name_key(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase()
 }
 
+/// A way Find Missing knows a photo's file, the surest first: the numbered rules of [`plan_find_missing`].
+#[derive(Clone, Copy)]
+enum Pass {
+    SameName,
+    Renamed,
+    OtherForm,
+    NameAndSize,
+}
+
 /// The file-system half of Find Missing Photos: which `candidates` are gone, and which file in
 /// `folder` (recursively) is each one's. Touches only the disk — never the session — so the app
 /// runs it on a worker thread (walking a big folder on a network share and hashing look-alikes
 /// takes a while) and relinks the result with `library.findMissing {found, missing, ambiguous}`.
 ///
-/// Matching, per photo:
+/// Matching, each rule for all the photos before the next:
 /// 1. a file with the same name ([`name_key`]: any letter case), the same size and the same
 ///    content hash;
 /// 2. renamed: a file with the same content hash (and the same size, when one is on record; with
 ///    no size on record every file is read, but the hash alone confirms identity);
-/// 3. without a hash to confirm (or the file was edited in place): the one file with the same
+/// 3. the photo's file in its other form, as before or after the app wrote metadata into it
+///    ([`FindCandidate::earlier`]): one of the same name, else one whose size is within what such a write changes;
+/// 4. without a hash to confirm (or the file was edited in place): the one file with the same
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
 ///
@@ -359,59 +386,94 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
     let mut hash_of = |f: &str| if stopped() { None } else { hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone() };
     let size_of = |f: &str| if stopped() { None } else { std::fs::metadata(f).map(|m| m.len()).ok() };
     let mut plan = FindPlan::default();
-    for c in &lost {
-        if stopped() {
-            return Err(FIND_MISSING_STOPPED.into());
-        }
-        let name = name_key(&c.path);
-        let size = c.size;
-        let hash = c.hash.as_deref();
-        let named: Vec<&String> = by_name
-            .get(&name)
-            .map(|v| v.iter().filter(|f| free_for(&owners, f, c.original) && (size == 0 || size_of(f) == Some(size))).collect())
-            .unwrap_or_default();
-        // 1. same name and size, confirmed by the content hash
-        let mut hit: Option<(String, MatchBy)> =
-            hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
-        // 2. renamed: same content, and same size when one is on record
-        if hit.is_none()
-            && let Some(h) = hash
-        {
-            if size > 0 {
-                let sizes = by_size.get_or_insert_with(|| {
-                    let mut m: HashMap<u64, Vec<String>> = HashMap::new();
-                    for f in &files {
-                        if let Some(n) = size_of(f) {
-                            m.entry(n).or_default().push(f.clone());
-                        }
-                    }
-                    m
-                });
-                hit = sizes
-                    .get(&size)
-                    .and_then(|v| v.iter().find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h)))
-                    .map(|f| (f.clone(), MatchBy::Content));
-            } else {
-                hit = files
-                    .iter()
-                    .find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h))
-                    .map(|f| (f.clone(), MatchBy::Content));
+    // One pass over all the lost photos for each way of knowing a file, the surest first: a file that is one photo's as it
+    // is now is not taken by an earlier photo that only had it before, or only shares its name and size.
+    let mut hits: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
+    for pass in [Pass::SameName, Pass::Renamed, Pass::OtherForm, Pass::NameAndSize] {
+        for (c, slot) in lost.iter().zip(hits.iter_mut()) {
+            if slot.is_some() {
+                continue;
             }
-        }
-        // 3. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed
-        if hit.is_none() {
-            match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
-                [] => {}
-                _ => {
-                    plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
-                    continue;
+            if stopped() {
+                return Err(FIND_MISSING_STOPPED.into());
+            }
+            let name = name_key(&c.path);
+            let size = c.size;
+            let hash = c.hash.as_deref();
+            let named = |owners: &HashMap<String, HashSet<PhotoId>>| -> Vec<&String> {
+                by_name
+                    .get(&name)
+                    .map(|v| v.iter().filter(|f| free_for(owners, f, c.original) && (size == 0 || size_of(f) == Some(size))).collect())
+                    .unwrap_or_default()
+            };
+            let mut hit: Option<(String, MatchBy)> = None;
+            match pass {
+                // 1. same name and size, confirmed by the content hash
+                Pass::SameName => {
+                    hit =
+                        hash.and_then(|h| named(&owners).into_iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.clone(), MatchBy::Name));
+                }
+                // 2. renamed: same content, and same size when one is on record
+                Pass::Renamed => {
+                    let Some(h) = hash else { continue };
+                    if size > 0 {
+                        let sizes = by_size.get_or_insert_with(|| {
+                            let mut m: HashMap<u64, Vec<String>> = HashMap::new();
+                            for f in &files {
+                                if let Some(n) = size_of(f) {
+                                    m.entry(n).or_default().push(f.clone());
+                                }
+                            }
+                            m
+                        });
+                        hit = sizes
+                            .get(&size)
+                            .and_then(|v| v.iter().find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h)))
+                            .map(|f| (f.clone(), MatchBy::Content));
+                    } else {
+                        hit = files
+                            .iter()
+                            .find(|f| free_for(&owners, f, c.original) && hash_of(f).as_deref() == Some(h))
+                            .map(|f| (f.clone(), MatchBy::Content));
+                    }
+                }
+                // 3. the file in its other form, which is not of the size on record
+                Pass::OtherForm => {
+                    let Some(h) = c.earlier.as_deref() else { continue };
+                    let free = |f: &&String| free_for(&owners, f, c.original);
+                    hit = by_name
+                        .get(&name)
+                        .and_then(|v| v.iter().filter(free).find(|f| hash_of(f).as_deref() == Some(h)))
+                        .map(|f| (f.clone(), MatchBy::Name));
+                    if hit.is_none() {
+                        let near = |f: &&String| size == 0 || size_of(f).is_some_and(|n| n.abs_diff(size) <= lcc_meta::MAX_LENGTH_CHANGE);
+                        hit =
+                            files.iter().filter(free).filter(near).find(|f| hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
+                    }
+                }
+                // 4. same name and size only (no hash, or the file was edited in place): one candidate
+                //    is taken, several are ambiguous and skipped rather than guessed
+                Pass::NameAndSize => {
+                    let named = named(&owners);
+                    match named.as_slice() {
+                        [one] => hit = Some(((*one).clone(), MatchBy::Name)),
+                        [] => {}
+                        _ => plan.ambiguous.push(AmbiguousFile {
+                            id: c.id,
+                            from: c.path.clone(),
+                            candidates: named.iter().map(|f| (*f).clone()).collect(),
+                        }),
+                    }
                 }
             }
+            if let Some((path, _)) = &hit {
+                owners.entry(path.clone()).or_default().insert(c.original);
+                *slot = hit;
+            }
         }
+    }
+    for (c, hit) in lost.iter().zip(hits) {
         let Some((path, by)) = hit else { continue };
-        owners.entry(path.clone()).or_default().insert(c.original);
         plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
     }
     if stopped() {
@@ -429,6 +491,7 @@ pub fn plan_find_missing_until(candidates: &[FindCandidate], folder: &str, stopp
 /// share one. `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
+    s.record_embedded_write_of(|id| plan.found.iter().any(|f| f.id == id))?;
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| checked_path(p)) == Some(from);
     let mut owners = file_owners(&find_candidates(&s.catalog));
     let mut found = Vec::new();
@@ -452,15 +515,23 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     if !found.is_empty() {
         // a record that was never read gets what its file says; the rest, imported from their
         // files, need only the new path (reading every found file would hash them all)
-        let (mut changed, mut hashed) = (Vec::new(), Vec::new());
+        let (mut changed, mut hashed, mut repointed) = (Vec::new(), Vec::new(), Vec::new());
         let ops = found
             .iter()
-            .flat_map(|f| match s.catalog.photo(f.id) {
-                Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
-                _ => vec![relink_op(f.id, &f.to)],
+            .flat_map(|f| {
+                let (mut ops, read) = match s.catalog.photo(f.id) {
+                    Some(p) if never_read(p) => relink_ops(s, f.id, &f.to, &mut changed, &mut hashed),
+                    _ => (vec![relink_op(f.id, &f.to)], None),
+                };
+                // (a photo whose file was written can be found as a copy of it: what the search, or a caller, says the
+                // file holds does not count, only what is read of it now)
+                if crate::embedded_sync::repoint_written_copy(&s.catalog, f.id, &f.to, read.as_deref(), &mut ops) {
+                    repointed.push(f.id);
+                }
+                ops
             })
             .collect();
-        s.commit("Find Missing Photos", Op::Batch { ops })?;
+        s.commit_repointing("Find Missing Photos", Op::Batch { ops }, repointed)?;
         crate::cmd::convert::queue_link_check(s, &hashed);
         for id in found.iter().map(|f| f.id).chain(changed) {
             s.media.forget(id);
@@ -505,7 +576,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path}: point a photo at its file's new location (undo never moves files)",
+            "{id?, path}: point a photo at its file's new location (undo never moves files) → {id, path}. A file that is, by its content, the photo's image file from before the app wrote metadata into it or after the write brings the photo's record of how its metadata stood to its file's along (the catalog's values stay, what waits to be written goes on waiting); for every other file the record stays as it is",
             always,
             relink
         ),
@@ -514,7 +585,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder}: relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or, if renamed, same content (and size, when the library knows it); or {found, missing, ambiguous}: relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}; a photo whose image file the app has written metadata into is also found as that file from before the write or after it, and where the file found has another length than the one on record it is read again at relinking and, if it is one of those two by its content, the photo's record of how its metadata stood to its file's is brought to it; for every other file the record stays as it is",
             always,
             find_missing
         ),
@@ -562,6 +633,26 @@ mod tests {
             assert_eq!(file_hash(f.to_str().unwrap()), Some(lcc_preview::hash_bytes(b"pixels").to_string()));
             assert_eq!(file_hash(dir.0.join("nope").to_str().unwrap()), None);
         }
+    }
+
+    /// The background readers of a photo's file are refused a FIFO in its place, not left waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_photo_stalls_no_background_reader() {
+        let dir = lcc_testkit::TempDir::new("lc-fifo-background");
+        let fifo = dir.join("pipe.nef");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let path = fifo.to_string_lossy().into_owned();
+        let p = path.clone();
+        assert_eq!(lcc_testkit::within(20, move || file_hash(&p)).expect("file_hash"), None);
+        let p = path.clone();
+        assert!(lcc_testkit::within(20, move || crate::focus_scan::read_focus(&p).is_err()).expect("read_focus"));
+        let p = path.clone();
+        assert!(lcc_testkit::within(20, move || crate::source_colour_scan::read_file(&p).is_err()).expect("source colour"));
+        assert!(lcc_testkit::within(20, move || crate::vignetting_calibration_placement::header_info(&path).is_none()).expect("header_info"));
     }
 
     /// A scratch folder that goes away with the test, however it ends.

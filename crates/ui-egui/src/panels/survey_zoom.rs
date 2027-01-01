@@ -53,6 +53,8 @@ pub struct SurveyZoom {
     pub(crate) gesturing: bool,
     /// Stands in for the system's free memory (tests).
     pub(crate) free_memory: Option<fn() -> Option<u64>>,
+    /// Stands in for whether the system says it is short of memory (tests).
+    pub(crate) under_pressure: Option<fn() -> bool>,
 }
 
 impl SurveyZoom {

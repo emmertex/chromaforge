@@ -210,10 +210,7 @@ pub fn draw(app: &LccApp, p: &egui::Painter, photo: Rect) {
                 let mut img = img.clone();
                 // shown through the monitor profile like every other preview; one it can't be put through is not
                 // shown in wrong colours without a word
-                let profiled = match app.renderer.display() {
-                    Some(d) => d.profile.from_srgb(&mut img).map_err(|e| format!("the monitor's colour profile can't be applied: {e}")),
-                    None => Ok(()),
-                };
+                let profiled = app.renderer.to_display(&mut img).map_err(|e| format!("the monitor's colour profile can't be applied: {e}"));
                 Some(profiled.map(|()| {
                     let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.as_bytes());
                     ctx.load_texture("loupe-layout-image", color, egui::TextureOptions::LINEAR)

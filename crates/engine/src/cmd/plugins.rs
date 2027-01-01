@@ -190,6 +190,20 @@ fn engine_ids(params: &Value) -> std::result::Result<Value, String> {
     Ok(p)
 }
 
+/// Refuses a value `photo.setMeta` would leave out without saying so: a text field takes a string, a
+/// keyword field a comma-separated string or a list of strings; `null` leaves the field as it is.
+/// (`gps` is read, and refused, by `photo.setMeta` itself, where `null` removes the location.)
+fn standard_value(field: &str, v: &Value) -> std::result::Result<(), String> {
+    let (ok, wants) = match field {
+        "gps" => (true, ""),
+        "keywords" | "addKeywords" | "removeKeywords" => {
+            (v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)), "a list of strings or a comma-separated string")
+        }
+        _ => (v.is_string(), "a string"),
+    };
+    if ok || v.is_null() { Ok(()) } else { Err(format!("metadata.setStandard: `{field}` must be {wants}")) }
+}
+
 /// `metadata.setStandard`'s params as `photo.setMeta` takes them: ids as numbers, only the standard fields.
 pub(super) fn standard_params(params: &Value) -> std::result::Result<Value, String> {
     let params = &engine_ids(params)?;
@@ -198,6 +212,7 @@ pub(super) fn standard_params(params: &Value) -> std::result::Result<Value, Stri
     p.insert("ids".into(), Value::Array(ids.clone()));
     for (k, v) in params.as_object().into_iter().flatten() {
         if STANDARD_FIELDS.contains(&k.as_str()) {
+            standard_value(k, v)?;
             p.insert(k.clone(), v.clone());
         } else if k != "ids" {
             return Err(format!("metadata.setStandard: `{k}` is not a standard field"));
@@ -206,6 +221,8 @@ pub(super) fn standard_params(params: &Value) -> std::result::Result<Value, Stri
     Ok(Value::Object(p))
 }
 
+// (each method written out: one added to the trait must not fall to its refusing default unseen)
+#[deny(clippy::missing_trait_methods)]
 impl HostApi for SessionHost<'_> {
     fn catalog(&mut self, method: &str, params: &Value) -> std::result::Result<Value, String> {
         // lcc-plugins only forwards the read-only methods; check again: this is the boundary
@@ -676,6 +693,17 @@ pub(crate) fn signer_answer(p: &Value, cmd: &str) -> Result<lcc_plugins::SignerA
     }
 }
 
+/// Whether a command installs a file signed as `signature` over `pin` with no `acceptSigner` /
+/// `acceptUnsigned`: signed exactly as the pin says (by its key, or not at all). A signed file
+/// over a plug-in installed unsigned is not: only the user's own click installs that unasked.
+pub(super) fn signed_as_pinned(pin: &lcc_plugins::Pin, signature: &lcc_plugins::Signature) -> bool {
+    match pin {
+        lcc_plugins::Pin::None => signature.signer().is_none(),
+        lcc_plugins::Pin::Key(k) => signature.signer() == Some(*k),
+        lcc_plugins::Pin::Unreadable(_) => false,
+    }
+}
+
 /// Plug-ins and pixel filters share the folder's `<id>.wasm` names: why a filter with `id` can't be
 /// installed while plug-in `id` is (loaded, or a plug-in module in the folder that didn't load:
 /// it needs features this version lacks, can't be read, or a filter with its id came first).
@@ -775,11 +803,7 @@ fn inspect_file(_: &mut Session, p: &Value) -> Result<Value> {
         let pin = m.pin(id);
         let pinned =
             pin.as_ref().map(|p| json!({"signer": p.signer().map(|s| s.fingerprint()), "readable": !matches!(p, lcc_plugins::Pin::Unreadable(_))}));
-        let matches_pin = pin.map(|p| match &p {
-            lcc_plugins::Pin::None => true,
-            lcc_plugins::Pin::Key(k) => signature.signer() == Some(*k),
-            lcc_plugins::Pin::Unreadable(_) => false,
-        });
+        let matches_pin = pin.map(|p| signed_as_pinned(&p, &signature));
         let invalid = match &signature {
             lcc_plugins::Signature::Invalid(why) => Some(why.clone()),
             _ => None,
@@ -2315,6 +2339,7 @@ impl RelayHost {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl HostApi for RelayHost {
     fn catalog(&mut self, method: &str, params: &Value) -> std::result::Result<Value, String> {
         self.ask(Relayed::Catalog(method.to_string()), params)
@@ -2379,6 +2404,8 @@ impl HostApi for RelayHost {
     fn write_dng(&mut self, req: &lcc_plugins::DngRequest) -> std::result::Result<u64, String> {
         super::plugin_fs::to_dng(req, None)
     }
+    /// Nothing to answer meanwhile: this host is on a worker, not the session's thread.
+    fn waiting(&mut self) {}
     /// Here, on a worker: the network needs no session.
     fn sftp_host_key(&mut self, host: &str, port: u16) -> std::result::Result<String, String> {
         super::plugin_sftp::host_key(host, port)
@@ -2429,6 +2456,7 @@ impl HookSession<'_> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl HostApi for HookSession<'_> {
     fn catalog(&mut self, method: &str, params: &Value) -> std::result::Result<Value, String> {
         self.0.catalog(method, params)
@@ -2731,7 +2759,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted, exists?: (fs) the folder is there, readHeld?: (fs) the write asked for isn't allowed but reading is still granted, installed?: (programs) it is installed here, absent while the desktop is still looking}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
         cmd!(query "plugin.setAutoUpdate", "Update Plug-in Automatically", [], None, "{id, on: bool}: turns automatic updates on or off for one installed plug-in (off by default; pixel filters have none). With it on for any plug-in, the app checks for updates when it starts and once a day while it runs (marketplace.autoUpdate), and installs one by itself only when it is the file its feed or the marketplace names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is (an unsigned plug-in's update is installed with nothing allowed; a signed version of an unsigned plug-in waits); anything else waits for the user on the Installed tab (plugin.list → updates.waiting) → {id, autoUpdate}", always, set_auto_update),
-        cmd!(query "plugin.inspectFile", "Inspect Plug-in File", [], None, "{path, verify?: false}: reads a .wasm without installing it. A plug-in stamped with its manifest (a photo-plugin.manifest section) is read from the section without running it: source: \"section\", verified: false (the file's claim; install checks it against lcc_manifest). One without a section, or any plug-in with verify: true, is loaded in the sandbox and read through lcc_manifest (a section that differs is an error naming the fields): source: \"export\", verified: true → {manifest, source, verified, installed: {version, granted, same: the installed version and code are this file's (installing it changes nothing), loaded?: false (it needs features this version lacks)} | null, missing: [features this version lacks], versionError: why `version` isn't semver | null, downgrade: older than the installed version (pixel filters too), conflict: why a module of the other kind (plug-in or pixel filter) with this id stops it | null, unknownFields: manifest fields this version doesn't know, by path (they're ignored; installing still goes ahead), dropped: manifest values this version can't use, each with why (`homepage: not an https:// link`; left out, installing still goes ahead)}; manifest.about: {homepage?, repository?, changelog?, license?, issues?}; plugin.install refuses each of these (a downgrade only without allowDowngrade); signature: \"none\" | \"valid\" | \"invalid\" (the author signature, a photo-plugin.signature section; read without running the module; invalid: install refuses it, signatureError says why), signer: the valid signature's key fingerprint | null, signerKey: that key in base64 (what acceptSigner says yes to exactly) | null, pinned: {signer: the fingerprint pinned for the installed plug-in | null (installed unsigned), readable: false when plugins.json's pin can't be read} | null (not installed), matchesPin: installing this file needs no acceptSigner/acceptUnsigned (true when the installed plug-in is unsigned) | null (not installed). A file over the install size limit is refused as install refuses it. The install dialog inspects with verify: true and lists the permissions it may ask for", always, inspect_file),
+        cmd!(query "plugin.inspectFile", "Inspect Plug-in File", [], None, "{path, verify?: false}: reads a .wasm without installing it. A plug-in stamped with its manifest (a photo-plugin.manifest section) is read from the section without running it: source: \"section\", verified: false (the file's claim; install checks it against lcc_manifest). One without a section, or any plug-in with verify: true, is loaded in the sandbox and read through lcc_manifest (a section that differs is an error naming the fields): source: \"export\", verified: true → {manifest, source, verified, installed: {version, granted, same: the installed version and code are this file's (installing it changes nothing), loaded?: false (it needs features this version lacks)} | null, missing: [features this version lacks], versionError: why `version` isn't semver | null, downgrade: older than the installed version (pixel filters too), conflict: why a module of the other kind (plug-in or pixel filter) with this id stops it | null, unknownFields: manifest fields this version doesn't know, by path (they're ignored; installing still goes ahead), dropped: manifest values this version can't use, each with why (`homepage: not an https:// link`; left out, installing still goes ahead)}; manifest.about: {homepage?, repository?, changelog?, license?, issues?}; plugin.install refuses each of these (a downgrade only without allowDowngrade); signature: \"none\" | \"valid\" | \"invalid\" (the author signature, a photo-plugin.signature section; read without running the module; invalid: install refuses it, signatureError says why), signer: the valid signature's key fingerprint | null, signerKey: that key in base64 (what acceptSigner says yes to exactly) | null, pinned: {signer: the fingerprint pinned for the installed plug-in | null (installed unsigned), readable: false when plugins.json's pin can't be read} | null (not installed), matchesPin: installing this file needs no acceptSigner/acceptUnsigned (false for a signed file over an unsigned plug-in: a command needs acceptSigner then, the user's own click in the Plug-in Manager doesn't ask) | null (not installed). A file over the install size limit is refused as install refuses it. The install dialog inspects with verify: true and lists the permissions it may ask for", always, inspect_file),
         cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; what the user allowed was for the code they saw: a file whose module differs from the installed one (or replaces one that stopped loading) keeps none of it, and the folders and hosts chosen in its settings are cleared (its log says so); the same module again keeps it, cut back to what the version asks for. What the user denied stays denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
         cmd!(query "plugin.uninstall", "Remove Plug-in", [], None, "{id} | {file}, keepData?: bool = false: removes the module and its data (with keepData its data and settings stay, for a later install of the same id; a pixel filter keeps none); also a plug-in listed under plugin.list → failed (by its id there). With `file` (a plugin.list → failed row's): only that module file when another module has its id (the first by file name loads), else the plug-in as by its id", always, uninstall),
         cmd!(query "plugin.rollback", "Go Back to Previous Plug-in Version", [], None, "{id, acceptSigner?, acceptUnsigned?}: goes back to the version the plug-in's last update replaced (plugin.list → previousVersion), with its settings as they were before that update; one level deep. That file must still be signed as it was when it was replaced (the signer recorded beside it): another key, unsigned or an invalid signature is refused naming both, unless acceptSigner (its signerKey or fingerprint) or acceptUnsigned says yes, as for plugin.install. A grant is for the code the user saw: going back to different code from this command keeps nothing allowed and clears the folders and hosts chosen in its settings (only Go Back, clicked by the user, keeps them, cut back to what that version asks for). An error when no version is kept; nothing changes when the old module can't be written → the plug-in, as plugin.list lists it", always, rollback),

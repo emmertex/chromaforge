@@ -56,7 +56,7 @@ pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
-pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp, merge_original_jpeg_xmp};
+pub use jpeg_xmp_write::{JpegXmpWriteError, MAX_LENGTH_CHANGE, merge_jpeg_xmp, merge_original_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use nikon_notes::CameraNotes;
 pub use positions::{UnverifiablePosition, stated_positions};

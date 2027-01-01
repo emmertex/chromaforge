@@ -2,7 +2,7 @@
 //! paints a warning where two do, and only for what it draws, so every surface is opened here.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -140,6 +140,89 @@ fn save_editor(h: &mut Headless, name: &str) {
 fn click(h: &mut Headless, widget: &str) {
     let r = h.request("ui.clickWidget", json!({"id": widget}), T);
     assert_eq!(r["ok"], true, "{widget}: {r}");
+}
+
+const EDITOR_A: &str = "unlaunched-editor-a";
+const EDITOR_B: &str = "unlaunched-editor-b";
+
+fn editor_presets_on_disk(dir: &Path) -> Value {
+    use lcc_engine::{Session, cmd::actions::Workflow};
+
+    let mut fresh = Session::new();
+    fresh.workflow = Workflow::in_dir(Some(dir.to_path_buf()));
+    fresh.execute("editIn.presets", &json!({})).unwrap()["user"].clone()
+}
+
+fn editor_settings(dir: &Path) -> Headless {
+    let mut h = laid_out(Layout::Classic);
+    h.app.session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.to_path_buf()));
+    for (name, app, depth) in [("A", EDITOR_A, 8), ("B", EDITOR_B, 16)] {
+        h.app.session.execute("editIn.savePreset", &json!({"name": name, "app": app, "bitDepth": depth})).unwrap();
+    }
+    let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "external"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(T));
+    h
+}
+
+fn editor_click(h: &mut Headless, id: &str) {
+    click(h, id);
+    assert!(h.settle(T), "after {id}");
+}
+
+#[test]
+fn external_editor_save_keeps_both_presets_after_switching_rows() {
+    let scenarios: &[(&[&str], &str)] = &[(&["B"], EDITOR_B), (&["A", "A", "B"], EDITOR_B), (&["A", "B"], EDITOR_B), (&["A", "B", "A"], EDITOR_A)];
+    let mut problems = Vec::new();
+    for (i, &(rows, expected_app)) in scenarios.iter().enumerate() {
+        problems.extend(alone(move || {
+            let dir = lcc_testkit::TempDir::new(&format!("cf-editor-switch-{i}"));
+            let mut h = editor_settings(&dir);
+            let before = editor_presets_on_disk(&dir);
+            for name in rows {
+                editor_click(&mut h, &format!("button:editorRow-{name}"));
+            }
+            let shown = crate::panels::settings_external::draft_application();
+            assert_eq!(editor_presets_on_disk(&dir), before, "{rows:?}: switching must not write presets");
+            editor_click(&mut h, "button:editorSave");
+            drop(h);
+            let after = editor_presets_on_disk(&dir);
+            (shown.as_deref() != Some(expected_app) || after != before)
+                .then(|| format!("{rows:?}: expected {expected_app}, showed {shown:?}, reloaded {after}"))
+        }));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn external_editor_cancel_and_rename_keep_row_drafts_separate() {
+    alone(|| {
+        let dir = lcc_testkit::TempDir::new("cf-editor-cancel-and-rename");
+        let mut h = editor_settings(&dir);
+        let before = editor_presets_on_disk(&dir);
+        editor_click(&mut h, "button:editorRow-A");
+        assert!(crate::panels::settings_external::set_draft_application("discard-this-path"));
+        editor_click(&mut h, "button:editorCancel");
+        assert_eq!(editor_presets_on_disk(&dir), before);
+
+        editor_click(&mut h, "button:editorRow-B");
+        assert_eq!(crate::panels::settings_external::draft_application().as_deref(), Some(EDITOR_B));
+        editor_click(&mut h, "field:editorName");
+        let cursor = h.request("ui.key", json!({"key": "ArrowRight"}), T);
+        assert_eq!(cursor["ok"], true, "{cursor}");
+        let text = h.request("ui.text", json!({"text": " revised"}), T);
+        assert_eq!(text["ok"], true, "{text}");
+        editor_click(&mut h, "button:editorSave");
+        let mut renamed = before;
+        renamed[1]["name"] = json!("B revised");
+        assert_eq!(editor_presets_on_disk(&dir), renamed);
+
+        editor_click(&mut h, "button:editorRow-A");
+        assert_eq!(crate::panels::settings_external::draft_application().as_deref(), Some(EDITOR_A));
+        editor_click(&mut h, "button:editorSave");
+        drop(h);
+        assert_eq!(editor_presets_on_disk(&dir), renamed);
+    });
 }
 
 /// Settings ▸ External Editing with each of its rows open in turn, without and with an editor of the user's.

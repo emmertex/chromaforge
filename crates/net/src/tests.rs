@@ -402,6 +402,20 @@ const CA_B64: &str = "MIIBjDCCATGgAwIBAgIUabPpTeBrc750uF10VHKviz4AX94wCgYIKoZIzj
 const LEAF_B64: &str = "MIIBqTCCAU6gAwIBAgIUHPx6OQjNVD01xDDk464Uj1xwmzcwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yNjEwMTAwMDA1NDlaGA8yMTI2MDkxNjAwMDU0OVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFPSyEHSnzWNFWHjo6Fsccp8IUISLOIv2JcW4dwim6VlrvmcgH4fSRtMLq9JDbrs7eGp5J/7qj5VL3iqt4kGTI6N+MHwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFIkl10ciEZxIBMwplQXH2M/FHL6EMB8GA1UdIwQYMBaAFKqM68Y6JJb+RsT9hW35DdCWbtsTMAoGCCqGSM49BAMCA0kAMEYCIQCGcYFLw3UXrn8ea/Hfn4plLzgTQLoQzYhaA86WzbiexQIhAM/ozbpH7BFWxXjrbJfUwlFZ5A6k670RBOEwjjudfnO4";
 const KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgP7on22FsY1CzXydImw0X41brmtJ52CZx4n9+5T6HDV+hRANCAAQU9LIQdKfNY0VYeOjoWxxynwhQhIs4i/Ylxbh3CKbpWWu+ZyAfh9JG0wur0kNuuzt4ankn/uqPlUveKq3iQZMj";
 
+/// More certificates made with openssl for these tests only (P-256 unless named RSA, which is
+/// 2048-bit): a second CA with an expired leaf and one for another host, a self-signed leaf, and an
+/// RSA CA with a leaf it signed. The long-lived ones run until 2125 or 2126.
+const CA2_B64: &str = "MIIBjzCCATWgAwIBAgIUYI4vg6pfUBJ7fkvTavbJvy8KzhIwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJVGVzdCBDQSAyMCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAwMDAwWjAUMRIwEAYDVQQDDAlUZXN0IENBIDIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATEBYrJdxIMnJpKODIbj8rI4oCfFJYuX3fqlNSWyKdu0X+5XX9rc2ia4ZeLhqSp7TJ6HXavGG0qQhINiPP9RPcio2MwYTAdBgNVHQ4EFgQURnSSM6qfMlewZrXZEOiHUvXG6JUwHwYDVR0jBBgwFoAURnSSM6qfMlewZrXZEOiHUvXG6JUwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSAAwRQIhALF7P+CrnRzfzxqTaNgb1P9/51gD5a2iStAku6YcWi84AiBzcrd6wy3g7nETucetrKC16yUTghspXQrcJ+pnLCOCWg==";
+const RSA_CA_B64: &str = "MIIDHzCCAgegAwIBAgIUOgGuyT/iJ5kbcYT+iFGlAnx0+egwDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLVGVzdCBSU0EgQ0EwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBYxFDASBgNVBAMMC1Rlc3QgUlNBIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzy2sNiWubvFFryjxz4Q8noytI90cQnKX+yjmMIrfaOSTR4GjWDNvSwwqCbEBOdKDjfqHgjx22RNcunoC7XxPDEeCLm8iqu7uASPIfintaKttDYeWw9WgD+SsUx0uLlFhE88auEYzblbjfKdFOS1TUM/+7RteGsXaTEPTA4sXMNVSyga6/4uec9F1SPp89f2FLj7wbE29rFwb40a/HSVbpQyYD+H0MAKJ5qM2/YLr394FYlzFKghJLDDpurkioYq/dZpUkcUsSE8BlZSahLyup852aqeAO+A+ne9M7+RcRnzV3GyVaGL9TBYZ7oSeVUAFnC2g7Mz5JHrZcvvS3NKYawIDAQABo2MwYTAdBgNVHQ4EFgQUtcnaeUOoLdrO1a8P5FO6hYloJZMwHwYDVR0jBBgwFoAUtcnaeUOoLdrO1a8P5FO6hYloJZMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQELBQADggEBAAhUVFA9zDPyHKrMHe0AdKgMs4oWfxmW+z7pRcYc3xlrNjqDylPtHJVRJXasksL37gi75iuVezpJ/fwB1+SPZn99nl7JM4zreFlEfNKfpiTC4zptchEKcJ78Ar1lx3PJ1LG74dWk6KZYkqbaLmMROVlTC4k5TcSzMklQSif7BnH24OU2RRcX+68B0RksEca/jii8ORItVgaFqcK0lHMCISh6LF0HfCty4RbPKygiJ5a3M+auRwwJgItri1vdL9J58v5/C8RMW9xpxQv6jKYlxlJQcqhXmx2uB++48cOJAB2JblvBXbUL3Yc3aWR++hpGQEaIpqkYXVPBnxEJP5zWyTA=";
+const EXPIRED_B64: &str = "MIIBojCCAUmgAwIBAgIUa6zf/nazu891I7zuuBUOvZafewcwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJVGVzdCBDQSAyMB4XDTI2MDEwMTAwMDAwMFoXDTI2MDEwMjAwMDAwMFowDzENMAsGA1UEAwwEbGVhZjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABM4FVUlphuKFGJSaFi9MuUHQlMoi0vh/+Rz1CGZ5aJB+HeB9yG6vqOksRy04eV/VhC0Tz16JDP+Ek6z/tq1TIsmjfjB8MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBRj6QFOUk6Yj0tWQY2zlXkhzFM0ozAfBgNVHSMEGDAWgBRGdJIzqp8yV7BmtdkQ6IdS9cbolTAKBggqhkjOPQQDAgNHADBEAiAKt+dKN84Q7fCVLjs0vNMEiQvwU0soEe7lZJEdInrM8wIgZNIDDXPGH4++IpjBQapr/0AdhCiqmVvrj0anjFDJOJU=";
+const EXPIRED_KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOeyOvctZ+UCOLnES8RqJ4GFAlTVK1bWS+aNJP4EsWSGhRANCAATOBVVJaYbihRiUmhYvTLlB0JTKItL4f/kc9QhmeWiQfh3gfchur6jpLEctOHlf1YQtE89eiQz/hJOs/7atUyLJ";
+const WRONG_HOST_B64: &str = "MIIBojCCAUmgAwIBAgIUa6zf/nazu891I7zuuBUOvZafewgwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJVGVzdCBDQSAyMCAXDTI2MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEsxmi4o8tEQ2zVA0iePogvumQPILRFfd6ZmMlQR8xAkx5UWj0C1R9cnUrFKeOpKfh2CyeTH24bzJi6ql30H7bJKN8MHowGAYDVR0RBBEwD4INb3RoZXIuaW52YWxpZDAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBR71CRP/5ndRv0uzUnFqC0IDO56eDAfBgNVHSMEGDAWgBRGdJIzqp8yV7BmtdkQ6IdS9cbolTAKBggqhkjOPQQDAgNHADBEAiBDlLHVK25dKve47A3vfZhS9XkK7kiDiq6hpDt7MhDi0AIgG2iNmwPLbC41O/+sK9JEHduuuF+cvtEVMfHgXe45oYI=";
+const WRONG_HOST_KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgH33teqKm+gCjCWL8AYWPFbOoOeRs4TiMnyqc2nktOqKhRANCAASzGaLijy0RDbNUDSJ4+iC+6ZA8gtEV93pmYyVBHzECTHlRaPQLVH1ydSsUp46kp+HYLJ5MfbhvMmLqqXfQftsk";
+const SELF_SIGNED_B64: &str = "MIIBrzCCAVSgAwIBAgIUFmPYUa6NKVCu8IHeJc88d1pDYhcwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASsZigg4id2EelVojCAf3QQ53fHIZs9fZnjlwW4AxGZP7D3QR/GdLsT75dE+ERBnt/t9w1pr83GvIDcmn6l5xOoo4GBMH8wHQYDVR0OBBYEFIAruD348mscz9PB4CZPf4VHyhJQMB8GA1UdIwQYMBaAFIAruD348mscz9PB4CZPf4VHyhJQMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAMBgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqGSM49BAMCA0kAMEYCIQCVx4nWYPDYV4h5+6kOCgb/MYF9SbZRfxa0TMpDeS+FvwIhAL/5OKuUimOmYjDJdVXnHRCXA+D9NqMcwi3koU5rQVqr";
+const SELF_SIGNED_KEY_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgLRZHX8A41JZssDlsXPkITBvpgiFyIPekBJVOXdwyvbOhRANCAASsZigg4id2EelVojCAf3QQ53fHIZs9fZnjlwW4AxGZP7D3QR/GdLsT75dE+ERBnt/t9w1pr83GvIDcmn6l5xOo";
+const RSA_LEAF_B64: &str = "MIIDMzCCAhugAwIBAgIUDf3oXZ077wEnVIuR0qYYeB0GY8EwDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLVGVzdCBSU0EgQ0EwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBGxlYWYwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDa1RibIz7xsTO2ikFvMKhG4KNRhlapIsIZag5hUv2s+E43l04wX52IDSrpa1u4Kw14obwc2wj8oBQETtRbKyuEm1MV5H9XOxEwSjBi2ubTLl5M+BjPTBAQBS4dONRTycGhvZ800G3YyTnAOt9SEH48ex+DvjVjNQIOaKNqaL2cszQqKx72QmN8sOFHvqIgy5B/+Kwc/g++CQhmRNAcqA0MI2g6IQ/8AXtyYmL5NwJSYpYGpukE/cK/TyR+DOm2dPmgkphht7T2xEeJDrJGMIdhy/ADBb79ALj+pK9I3o0EvnHQobfIxxhirccadkERcWtcxQQJsrju7pJb43E8o8qbAgMBAAGjfjB8MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBQ5Ze/Agrk4ByHXDcm2moyK7xnyNzAfBgNVHSMEGDAWgBS1ydp5Q6gt2s7Vrw/kU7qFiWglkzANBgkqhkiG9w0BAQsFAAOCAQEAMQHfhdOiJXklnibkfbevPA8azI7lK7xNpNeavQjxEAb9GcEfSDC0K1dsjkpt1NYs10xCZhMKGNx+Ddb49+esUj073Ph9NFRmy53Y1Pl5kFdYFyQ5Ax/ZUj2I8OrcgrykEPfQaT/agP0g0pZsCz1ZsHbU/FAvrKnqr5quLdeXcRq9W89JCc8krRgYx2vcYyFpg5VCUjzH345tNEIV4JIwAjso2xtdgRNAGg9wNDcO5jZc7Cg+Qdw/iSk3t8sQ/jJz9b8yphlgWkD2bYqmnPuL0Pbm1l8HLqh3CWrNANIBAur8j9Od+yux3gJiF2ue0RokLf5By/D/GTEnR9tbFNcS5g==";
+const RSA_LEAF_KEY_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDa1RibIz7xsTO2ikFvMKhG4KNRhlapIsIZag5hUv2s+E43l04wX52IDSrpa1u4Kw14obwc2wj8oBQETtRbKyuEm1MV5H9XOxEwSjBi2ubTLl5M+BjPTBAQBS4dONRTycGhvZ800G3YyTnAOt9SEH48ex+DvjVjNQIOaKNqaL2cszQqKx72QmN8sOFHvqIgy5B/+Kwc/g++CQhmRNAcqA0MI2g6IQ/8AXtyYmL5NwJSYpYGpukE/cK/TyR+DOm2dPmgkphht7T2xEeJDrJGMIdhy/ADBb79ALj+pK9I3o0EvnHQobfIxxhirccadkERcWtcxQQJsrju7pJb43E8o8qbAgMBAAECggEAHDHwpax447MtMovFuonOZLN014Azkj9EOvoLOEb1IGAt08PO8zSem3T23nRSsPv7FFviXOVr1wDZE2UEv2pkhQVuQxfZwGd/43TrnxENRJBo3gnpSGxIdYf1VRaJZPJN3IUOCkQAoznqEvaC55Pwb+J9QQA06L9fsHOS+pbcN2AyiX5Zdmg15LU36kAz/Cj5xBqHVPT3vJMXAAXKZ5+qydBnJzWa/gx0UaQ2C8lpaSN741Lt68rrK575CkkwLhb6s7oDRzrfM/pdrbhdihcPMWWmx7b13rF4smU7kg4YKDeyfGxfxQVAvma7VBU4tkljj3xKPVWBUrQEgfoBHwBD4QKBgQDytpgo5yA7QBCnjiHQdWvQyxJYYXusdSyECRCtkgFeE3hr1o4E4CNwCcgDT9QTlBnuPwgI6nFXzxQzuFQZytyuh2g1vPE388JouANty0Fuz04kEI4H8pEDpG2pXVSWCgtpbsZgt12IIxDSOKV3LWKfEE9cCHRtP5eQPtx3wn7s7QKBgQDmz9VTxwxw2XROmXj6CoqesEhUecWr4NkDXDWjSXdvvrnAX06Uo5WyNkKVgWJKOXdvLttZ5aZHkmyFC/2eV8r1w4cQv8DWDvcl/8rGSRLz71u27RQ51yjIwnK/2Q4z6GRePMhqjNVwm40jm1dfrHPhfoxnE5AScHtKsYGa+kispwKBgQDLm8X1uj5dthbCmQdg2sBBfbm8DrszJ3Daqsgk83DWPLsuq+SjzmusF2iE7rjYW8uNA69320SOBxfJc36JzJZoiwsu2Xv6FjEmrAekWXhgvuOseX7Mx/5C8fNUuwi0fWSpY9ZjWC/Mfq4jzIVyfs5W5dXNPQJ+i3RX+4Pzq2PS2QKBgQDKSdCv0j4nEY6L7JpImsCO//UEhI0obLIF7eTcrWDOQRxPa7hVMWHbhQ6qNXFNmDwC59A7Y7ht9fjCSpYHFu68opdXqJd7hDY7yYmQay7/OALrubEGWHpYKYOkfLmj6MM+jIsiRzgxr0LtuBHFukD9mom3NUAJySdleVkb2Muk9QKBgDlpC6ZC6781d2K37r5me+s7LjNmuyCYUM/5+45nTElNpq+yo0qC0zhnItEJdOZYF4sbCE6sjzW5jD469OGDkfggC3TvbseyriGkacGCkJvN0OOAj2GEUuPctALuJtxVC92WeZx7nj9nmrHppxNqSnkMDiv2o02m/vML0X0hK0d0";
+
 fn b64(s: &str) -> Vec<u8> {
     tls::base64_decode(s).unwrap()
 }
@@ -495,7 +509,10 @@ fn a_tls_download_cut_without_close_notify_is_never_renamed_into_place() {
 
 /// An HTTPS server for `n` connections answering "secure".
 fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
-    let config = tls_server_config();
+    tls_serve_config(tls_server_config(), n)
+}
+
+fn tls_serve_config(config: Arc<rustls::ServerConfig>, n: usize) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
@@ -548,6 +565,97 @@ fn tls_trust_ca_pin_and_tofu() {
     assert_eq!(*seen.lock().unwrap(), Some(leaf_fp));
     assert_eq!(trust.pinned(), vec![leaf_fp]);
     h.join().unwrap();
+}
+
+type TestCert = (&'static str, &'static str);
+
+/// An HTTPS server for `n` connections answering "secure" with this certificate and these TLS
+/// versions. A client that refuses the certificate just ends its connection.
+fn tls_serve_cert((cert, key): TestCert, versions: &[&'static rustls::SupportedProtocolVersion], n: usize) -> (u16, JoinHandle<()>) {
+    tls_serve_provider(rustls_rustcrypto::provider(), (cert, key), versions, n)
+}
+
+fn tls_serve_provider(
+    provider: rustls::crypto::CryptoProvider,
+    (cert, key): TestCert,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    n: usize,
+) -> (u16, JoinHandle<()>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(b64(cert))], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64(key))))
+        .unwrap();
+    tls_serve_config(Arc::new(config), n)
+}
+
+/// Why `trust` refuses the server: the reason the trust-on-first-use hook is shown.
+fn refusal(trust: Trust, cert: TestCert) -> String {
+    let (port, h) = tls_serve_cert(cert, rustls::ALL_VERSIONS, 1);
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s2 = seen.clone();
+    let trust = trust.with_tofu(Arc::new(move |info: &CertInfo| {
+        *s2.lock().unwrap() = info.reason.clone();
+        false
+    }));
+    let r = get_tls(trust, port);
+    h.join().unwrap();
+    assert!(matches!(r, Err(NetError::UntrustedCertificate { .. })), "the certificate was not refused: {r:?}");
+    std::mem::take(&mut *seen.lock().unwrap())
+}
+
+#[test]
+fn bad_certificates_are_refused_for_what_is_wrong_with_them() {
+    let ca2 = || Trust::new().with_ca(&b64(CA2_B64)).unwrap();
+    let expired = refusal(ca2(), (EXPIRED_B64, EXPIRED_KEY_B64));
+    assert!(expired.to_lowercase().contains("expired"), "{expired}");
+    let wrong = refusal(ca2(), (WRONG_HOST_B64, WRONG_HOST_KEY_B64));
+    assert!(wrong.to_lowercase().contains("not valid for name"), "{wrong}");
+    let self_signed = refusal(Trust::new(), (SELF_SIGNED_B64, SELF_SIGNED_KEY_B64));
+    assert!(self_signed.contains("UnknownIssuer"), "{self_signed}");
+    // signed by a CA, but not one this connection trusts
+    let unknown = refusal(ca2(), (LEAF_B64, KEY_B64));
+    assert!(unknown.contains("UnknownIssuer"), "{unknown}");
+    // another certificate than the pinned one
+    refusal(Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64))), (SELF_SIGNED_B64, SELF_SIGNED_KEY_B64));
+}
+
+#[test]
+fn a_pinned_self_signed_certificate_is_accepted() {
+    let (port, h) = tls_serve_cert((SELF_SIGNED_B64, SELF_SIGNED_KEY_B64), rustls::ALL_VERSIONS, 1);
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(SELF_SIGNED_B64)));
+    assert_eq!(get_tls(trust, port).unwrap(), "secure");
+    h.join().unwrap();
+}
+
+#[test]
+fn tls_1_2_and_1_3_connect_with_ecdsa_and_rsa_certificates() {
+    for versions in [&[&rustls::version::TLS12], &[&rustls::version::TLS13]] {
+        for (ca, cert) in [(CA_B64, (LEAF_B64, KEY_B64)), (RSA_CA_B64, (RSA_LEAF_B64, RSA_LEAF_KEY_B64))] {
+            let (port, h) = tls_serve_cert(cert, versions, 1);
+            let r = get_tls(Trust::new().with_ca(&b64(ca)).unwrap(), port);
+            h.join().unwrap();
+            assert_eq!(r.as_deref().ok(), Some("secure"), "{versions:?}: {r:?}");
+        }
+    }
+}
+
+/// The client offers several key exchange groups and a server picks one: each must work.
+#[test]
+fn every_key_exchange_group_connects() {
+    let groups = rustls_rustcrypto::provider().kx_groups;
+    assert!(groups.len() > 1, "{groups:?}");
+    for group in groups {
+        for versions in [&[&rustls::version::TLS12], &[&rustls::version::TLS13]] {
+            let provider = rustls::crypto::CryptoProvider { kx_groups: vec![group], ..rustls_rustcrypto::provider() };
+            let (port, h) = tls_serve_provider(provider, (LEAF_B64, KEY_B64), versions, 1);
+            let r = get_tls(Trust::new().with_ca(&b64(CA_B64)).unwrap(), port);
+            h.join().unwrap();
+            assert_eq!(r.as_deref().ok(), Some("secure"), "{group:?} {versions:?}: {r:?}");
+        }
+    }
 }
 
 #[test]
