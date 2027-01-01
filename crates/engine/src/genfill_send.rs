@@ -100,9 +100,30 @@ pub struct PlanView {
     pub skipped: Vec<String>,
     /// Fills made earlier for one of these areas that no spot shows: restoring one is free.
     pub restorable: Vec<String>,
-    /// Requests the service already accepted: their results are fetched, not sent or paid for again.
-    pub resumed: u32,
+    /// Fills of this photo with requests still on record: any rules out sending without being asked.
+    pub open: u32,
+    /// Of these areas, those an earlier request got no result for and may have billed.
+    pub maybe_billed: u32,
     pub pictures: usize,
+}
+
+/// A fill with requests still on record ([`Session::genfill_on_record`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnRecord {
+    pub id: String,
+    pub edges: bool,
+    pub provider: String,
+    pub prompt: String,
+    pub key_hint: String,
+    /// Seconds since 1970.
+    pub time: u64,
+    /// The service can be asked for a result of it.
+    pub fetchable: bool,
+    /// Pictures of it are on disk, waiting to be applied.
+    pub ready: bool,
+    /// A request of it got no result and may have been billed.
+    pub maybe_billed: bool,
+    pub failure: Option<String>,
 }
 
 /// A running or finished send of one photo's areas.
@@ -141,6 +162,10 @@ pub struct SendState {
     planning: Option<Arc<native::Planning>>,
     #[cfg(not(target_arch = "wasm32"))]
     ready: Option<Box<native::SendPlan>>,
+    /// The generations whose fetch got nothing since the app started: a press no longer stops at fetching them, and
+    /// the Send window says they may have been billed.
+    #[cfg(not(target_arch = "wasm32"))]
+    stuck: std::collections::HashSet<String>,
 }
 
 /// The person pressed Send on plan `id`: records their consent to the service's terms if it is their first send to it,
@@ -153,6 +178,20 @@ pub fn send_by_user(s: &mut Session, id: &str) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (s, id);
+        Err(WEB.into())
+    }
+}
+
+/// The person chose to throw away the result on record `generation` of `photo`: it was paid for, or may have been, and
+/// cannot be got back. Not a command.
+pub fn dismiss_by_user(s: &mut Session, photo: PhotoId, generation: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        person(s, "genfill.dismiss", |s| s.genfill_dismiss(photo, generation))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, photo, generation);
         Err(WEB.into())
     }
 }
@@ -253,6 +292,12 @@ impl Session {
     }
     pub fn genfill_poll(&mut self) -> Option<Result<Generated, String>> {
         None
+    }
+    pub fn genfill_fetch(&mut self, _: PhotoId, _: Option<&str>, _: bool) -> Result<(), String> {
+        Err(WEB.into())
+    }
+    pub fn genfill_on_record(&self, _: PhotoId) -> Vec<OnRecord> {
+        Vec::new()
     }
     pub fn genfill_answer_waiting(&mut self) {}
     pub fn genfill_run_local(&mut self, _: Wanted) -> Result<Option<Generated>, String> {

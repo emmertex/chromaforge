@@ -32,6 +32,10 @@ pub(crate) fn wanted(s: &Session, p: &Value) -> Wanted {
 /// Plan `wanted`, wait for the plan, and press Send.
 pub(crate) fn send(s: &mut Session, wanted: Wanted) -> Result<(), String> {
     s.genfill_plan_start(wanted)?;
+    // what was waiting is being fetched: there is nothing to press
+    if !s.genfill_planning() {
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     loop {
         if let Some(planned) = s.genfill_plan_poll() {

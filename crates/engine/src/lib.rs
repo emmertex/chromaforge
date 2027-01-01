@@ -98,7 +98,11 @@ pub mod folder_notify;
 pub mod folder_watch;
 pub mod fonts;
 pub mod genfill;
+#[cfg(not(target_arch = "wasm32"))]
+mod genfill_records;
 pub mod genfill_send;
+#[cfg(not(target_arch = "wasm32"))]
+mod genfill_upload;
 pub mod guard;
 pub mod hdr_texture;
 pub mod history_groups;
@@ -1402,6 +1406,8 @@ impl Session {
         "faces.pump",
         "focus.pump",
         "folder.metadataPump",
+        "genfill.applyRecord",
+        "genfill.fetch",
         "immich.setSync",
         "immich.sync",
         "photo.embeddedMetadataPump",

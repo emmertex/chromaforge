@@ -19,6 +19,8 @@
 //! Either runs off the UI thread with an activity row and ✕ ([`Session::edge_fill_start`]); the result lands on the
 //! photo in one undo step ([`Session::edge_fill_poll`]).
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::genfill_upload::Scrub;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -208,7 +210,7 @@ fn keep(
 }
 
 /// Run a Fill Edges job (on any thread): content-aware from the full-size source, or the planned generative send.
-pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> Result<EdgeFill, String> {
+pub(crate) fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> Result<(EdgeFill, OnDisk), String> {
     match w.kind {
         EdgeFillKind::ContentAware => {
             let source = w.source.load_source()?;
@@ -225,7 +227,7 @@ pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> 
                 return Err("cancelled".into());
             }
             let fill = GenFill { id: w.id, variants: 1, provider: "contentAware".into(), scale: layer.info.scale, ..Default::default() };
-            keep(w.kind, fill, &layer, &w.dir, cache)
+            Ok((keep(w.kind, fill, &layer, &w.dir, cache)?, None))
         }
         EdgeFillKind::Generative => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -240,7 +242,8 @@ pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> 
                     scale: made.layer.info.scale,
                     ..Default::default()
                 };
-                keep(w.kind, fill, &made.layer, &w.dir, cache)
+                // (its record stays until the fill is on the photo)
+                Ok((keep(w.kind, fill, &made.layer, &w.dir, cache)?, made.record))
             }
             #[cfg(target_arch = "wasm32")]
             Err("generative fill is not available in the web version".into())
@@ -248,10 +251,31 @@ pub fn run(w: Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> 
     }
 }
 
+/// What using a reply to [`edge_prepare`]'s upload needs, beside the canvas itself ([`EdgePrepared::reference`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EdgeMeta {
+    /// The canvas's size.
+    canvas: (usize, usize),
+    offset: (usize, usize),
+    canvas_in: (usize, usize),
+    pub(crate) turn: crate::genfill_upload::Turn,
+    rect: [f64; 4],
+    k: f64,
+    src: (usize, usize),
+    gain: f32,
+}
+
 /// What a generative edge fill uploads and needs to use the reply.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct EdgePrepared {
     canvas: Canvas,
+    /// Canvas pixels that are not the photo's own.
+    altered: Vec<bool>,
+    /// Where the canvas lies in the picture sent, and that picture's size before the person's Rotate.
+    offset: (usize, usize),
+    canvas_in: (usize, usize),
+    turn: crate::genfill_upload::Turn,
     rect: [f64; 4],
     /// Sent size ÷ native size.
     pub(crate) k: f64,
@@ -259,9 +283,82 @@ pub(crate) struct EdgePrepared {
     src_h: usize,
     neutral: lcc_genfill::Neutral,
     pub(crate) send: (usize, usize),
-    /// The picture and mask as sent.
+    /// The picture and mask as sent (`send` is their size).
     pub(crate) rgb: Vec<u8>,
     pub(crate) mask: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EdgePrepared {
+    pub(crate) fn meta(&self) -> EdgeMeta {
+        EdgeMeta {
+            canvas: (self.canvas.img.width, self.canvas.img.height),
+            offset: self.offset,
+            canvas_in: self.canvas_in,
+            turn: self.turn,
+            rect: self.rect,
+            k: self.k,
+            src: (self.src_w, self.src_h),
+            gain: self.neutral.gain,
+        }
+    }
+
+    /// The canvas as bytes: its pixels, weights, holes, filled and altered pixels.
+    pub(crate) fn reference(&self) -> Result<Vec<u8>, String> {
+        let c = &self.canvas;
+        let n = c.img.data.len();
+        let mut out = Vec::new();
+        out.try_reserve_exact(n.saturating_mul(19)).map_err(|_| "not enough memory to keep the area".to_string())?;
+        out.extend(c.img.data.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        out.extend((0..n).flat_map(|i| c.alpha.get(i).copied().unwrap_or(0.0).to_le_bytes()));
+        for bits in [&c.hole, &c.fill, &self.altered] {
+            out.extend((0..n).map(|i| u8::from(bits.get(i) == Some(&true))));
+        }
+        Ok(out)
+    }
+
+    /// [`Self::reference`] read back. The record may be anyone's: every size is checked before it is used.
+    pub(crate) fn restore(m: &EdgeMeta, reference: impl FnOnce(usize) -> Result<Vec<u8>, String>) -> Result<EdgePrepared, String> {
+        const DAMAGED: &str = "its record is damaged";
+        let (w, h) = m.canvas;
+        let side = lcc_genfill::patch::MAX_SIDE as usize;
+        let sized = |(a, b): (usize, usize)| a > 0 && b > 0 && a <= side && b <= side && (a as u64 * b as u64) <= lcc_genfill::patch::MAX_PIXELS;
+        let placed = m.offset.0.checked_add(w).is_some_and(|x| x <= m.canvas_in.0) && m.offset.1.checked_add(h).is_some_and(|y| y <= m.canvas_in.1);
+        let numbers = m.rect.iter().all(|v| v.is_finite()) && m.k > 0.0 && m.k <= 1.0 && m.gain.is_finite() && m.gain > 0.0;
+        // (the photo's own size: nothing is reserved by it, and it may hold far more than one patch)
+        let src = m.src.0 > 0 && m.src.1 > 0 && m.src.0 <= 1 << 17 && m.src.1 <= 1 << 17;
+        if !(sized(m.canvas) && sized(m.canvas_in) && src && placed && numbers) {
+            return Err(DAMAGED.into());
+        }
+        let n = w * h;
+        let bytes = reference(n.checked_mul(19).ok_or(DAMAGED)?)?;
+        let floats = |from: usize, count: usize| -> Vec<f32> {
+            bytes.get(from..from + count * 4).unwrap_or_default().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+        };
+        let bits = |from: usize| -> Vec<bool> { bytes.get(from..from + n).unwrap_or_default().iter().map(|v| *v != 0).collect() };
+        let pixels = floats(0, n * 3);
+        let img = Rgb32f { width: w, height: h, data: pixels.as_chunks::<3>().0.to_vec() };
+        let alpha = floats(n * 12, n);
+        let (hole, fill, altered) = (bits(n * 16), bits(n * 17), bits(n * 18));
+        if img.data.len() != n || alpha.len() != n || altered.len() != n {
+            return Err(DAMAGED.into());
+        }
+        Ok(EdgePrepared {
+            canvas: Canvas { img, hole, alpha, fill },
+            altered,
+            offset: m.offset,
+            canvas_in: m.canvas_in,
+            turn: m.turn,
+            rect: m.rect,
+            k: m.k,
+            src_w: m.src.0,
+            src_h: m.src.1,
+            neutral: lcc_genfill::Neutral { gain: m.gain },
+            send: (0, 0),
+            rgb: Vec::new(),
+            mask: Vec::new(),
+        })
+    }
 }
 
 /// The size `rect` (source px) is sent at to `provider`, and the resolution that is (≤ 1).
@@ -269,7 +366,7 @@ pub(crate) struct EdgePrepared {
 pub(crate) fn edge_send_size(provider: lcc_genfill::cloud::Provider, rect: [f64; 4]) -> ((usize, usize), f64) {
     let info = provider.info();
     let (aw, ah) = (rect[2] - rect[0], rect[3] - rect[1]);
-    // one of the service's sizes nearest the area's shape, or the area up to its longest side
+    // one of the service's sizes nearest the area's shape, or the area up to its longest side in the shapes it takes
     let send = match info.sizes.iter().min_by(|a, b| {
         let ar = aw / ah.max(1e-9);
         let da = (f64::from(a.0) / f64::from(a.1) / ar).ln().abs();
@@ -279,45 +376,67 @@ pub(crate) fn edge_send_size(provider: lcc_genfill::cloud::Provider, rect: [f64;
         Some(&(a, b)) => (a as usize, b as usize),
         None => {
             let k = (f64::from(info.max_side) / aw.max(ah).max(1.0)).min(1.0);
-            (((aw * k).round() as usize).max(16), ((ah * k).round() as usize).max(16))
+            crate::genfill::free_shape((aw * k).round() as usize, (ah * k).round() as usize, info.max_side as usize)
         }
     };
-    // the canvas at the resolution sent (a fixed size's slightly different shape is undone on the way back)
-    let k = (send.0 as f64 / aw.max(1.0)).max(send.1 as f64 / ah.max(1.0)).min(1.0);
+    // the canvas at a resolution it fits in what is sent; what it leaves over is blank (nothing is stretched)
+    let k = (send.0 as f64 / aw.max(1.0)).min(send.1 as f64 / ah.max(1.0)).min(1.0);
     (send, k)
 }
 
 /// The upload of a generative fill of `rect` of `src`: the area past the photo with the photo around it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f, rect: [f64; 4]) -> Result<EdgePrepared, String> {
-    use lcc_raster::resample::{Filter, resize};
+pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f, rect: [f64; 4], scrub: &Scrub) -> Result<EdgePrepared, String> {
     let (send, k) = edge_send_size(provider, rect);
-    let c = canvas(src, rect, k)?;
-    // the hole sent as the photo's average colour (the encoding is measured on the photo)
-    let known: Vec<[f32; 3]> = c.img.data.iter().zip(&c.hole).filter(|(_, h)| !**h).map(|(p, _)| *p).collect();
-    let n = known.len().max(1) as f32;
-    let mean = known.iter().fold([0.0f32; 3], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n]);
-    let mut flat = c.img.clone();
-    for (p, h) in flat.data.iter_mut().zip(&c.hole) {
-        if *h {
-            *p = mean;
+    let mut c = canvas(src, rect, k)?;
+    let (w, h) = (c.img.width, c.img.height);
+    let origin = (rect[0], rect[1]);
+    let painted = c.fill.clone();
+    let altered = scrub.apply(&mut c.img, origin, k, &|i| painted.get(i) == Some(&true), None)?;
+    // the patch weighs nothing on photo pixels that are not the photo's own, or in a Generate spot's hole
+    let holes = scrub.other_holes(None, origin, k, w, h);
+    for (i, a) in c.alpha.iter_mut().enumerate() {
+        if c.hole.get(i) == Some(&false) && (altered.get(i) == Some(&true) || holes.get(i) == Some(&true)) {
+            *a = 0.0;
         }
     }
-    let crop = if (flat.width, flat.height) == send { flat } else { resize(&flat, send.0, send.1, Filter::Mitchell) };
-    let neutral = lcc_genfill::Neutral::for_crop(&crop);
+    // the hole sent as the photo's average colour (the encoding is measured on the photo's own pixels)
+    let known: Vec<[f32; 3]> =
+        c.img.data.iter().enumerate().filter(|(i, _)| c.hole.get(*i) == Some(&false) && altered.get(*i) == Some(&false)).map(|(_, p)| *p).collect();
+    let known = Rgb32f { width: known.len(), height: 1, data: known };
+    let mean = crate::genfill_upload::mean_of(&known, |_| true);
+    let neutral = lcc_genfill::Neutral::for_crop(&known);
     // a send pixel is generated when any canvas pixel under it is filled (grown a little: no seam left)
-    let grown = lcc_inpaint::mask::dilate(c.img.width, c.img.height, &c.fill, 2);
-    let mut mask = vec![0u8; send.0 * send.1];
-    let (fx, fy) = (c.img.width as f64 / send.0 as f64, c.img.height as f64 / send.1 as f64);
-    for (i, m) in mask.iter_mut().enumerate() {
-        let (x, y) = (i % send.0, i / send.0);
-        let (cx, cy) = (((x as f64 + 0.5) * fx) as usize, ((y as f64 + 0.5) * fy) as usize);
-        if grown.get(cy.min(c.img.height - 1) * c.img.width + cx.min(c.img.width - 1)).copied().unwrap_or(false) {
-            *m = 255;
-        }
-    }
-    let rgb = neutral.encode(&crop);
-    Ok(EdgePrepared { canvas: c, rect, k, src_w: src.width, src_h: src.height, neutral, send, rgb, mask })
+    let grown = lcc_inpaint::mask::dilate(w, h, &c.fill, 2);
+    let offset = (send.0.saturating_sub(w) / 2, send.1.saturating_sub(h) / 2);
+    let on_canvas =
+        |x: usize, y: usize| (x >= offset.0 && y >= offset.1 && x - offset.0 < w && y - offset.1 < h).then(|| (y - offset.1) * w + (x - offset.0));
+    let flat = Rgb32f::from_fn(send.0, send.1, |x, y| match on_canvas(x, y) {
+        Some(i) if c.hole.get(i) == Some(&false) => c.img.data.get(i).copied().unwrap_or(mean),
+        _ => mean,
+    });
+    let mask =
+        lcc_raster::Image::from_fn(send.0, send.1, |x, y| if on_canvas(x, y).is_some_and(|i| grown.get(i) == Some(&true)) { 255u8 } else { 0 });
+    let turn = scrub.turn();
+    let picture = turn.turn(flat);
+    let rgb = neutral.encode(&picture);
+    let mask = turn.turn(mask).data;
+    let sent = (picture.width, picture.height);
+    Ok(EdgePrepared {
+        canvas: c,
+        altered,
+        offset,
+        canvas_in: send,
+        turn,
+        rect,
+        k,
+        src_w: src.width,
+        src_h: src.height,
+        neutral,
+        send: sent,
+        rgb,
+        mask,
+    })
 }
 
 /// The patch of a reply to [`edge_prepare`]'s upload, matched to the photo along the edge.
@@ -325,11 +444,13 @@ pub(crate) fn edge_prepare(provider: lcc_genfill::cloud::Provider, src: &Rgb32f,
 pub(crate) fn edge_finish(p: &EdgePrepared, img: &lcc_genfill::cloud::Image, provider: &str) -> Result<PatchLayer, String> {
     use lcc_raster::resample::{Filter, resize};
     let c = &p.canvas;
-    let lin = p.neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?;
-    let mut lin =
-        if (lin.width, lin.height) == (c.img.width, c.img.height) { lin } else { resize(&lin, c.img.width, c.img.height, Filter::Mitchell) };
-    let near = lcc_inpaint::mask::dilate(c.img.width, c.img.height, &c.fill, 16);
-    let ring: Vec<bool> = near.iter().zip(&c.fill).map(|(n, f)| *n && !*f).collect();
+    let lin = p.turn.back(p.neutral.decode(img.width, img.height, &img.rgb).ok_or("the provider sent an unreadable image")?);
+    let (sw, sh) = p.canvas_in;
+    let full = if (lin.width, lin.height) == (sw, sh) { lin } else { resize(&lin, sw, sh, Filter::Mitchell) };
+    let (w, h) = (c.img.width, c.img.height);
+    let mut lin = Rgb32f::from_fn(w, h, |x, y| full.get_clamped((x + p.offset.0) as isize, (y + p.offset.1) as isize));
+    let near = lcc_inpaint::mask::dilate(w, h, &c.fill, 16);
+    let ring: Vec<bool> = near.iter().zip(&c.fill).enumerate().map(|(i, (n, f))| *n && !*f && p.altered.get(i) == Some(&false)).collect();
     let _ = lcc_genfill::matching::match_to_surroundings(&mut lin, &c.img, &c.fill, &ring);
     patch(c, lin, p.rect, p.src_w, p.src_h, p.k, provider, p.neutral)
 }
@@ -341,7 +462,11 @@ pub struct Job {
     library: u64,
     /// The service it sends to; `None` when it is made on this computer.
     to: Option<String>,
-    outcome: Mutex<Option<Result<EdgeFill, String>>>,
+    /// The generation on record it fetches, when it sends nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fetching: Option<String>,
+    /// The fill, and the record it was made from, which goes once the fill is on the photo.
+    outcome: Mutex<Option<Result<(EdgeFill, OnDisk), String>>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -353,6 +478,9 @@ impl Job {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+
+/// A request record to take off once its fill is on the photo: the photo's folder and the generation.
+type OnDisk = Option<(std::path::PathBuf, String)>;
 
 /// The session's Fill Edges state.
 #[derive(Default)]
@@ -443,8 +571,20 @@ impl crate::Session {
         let service = to.is_some();
         let kind = work.kind;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Arc::new(Job { photo: id, kind, library: self.library_generation, to, outcome: Mutex::new(None), cancel: cancel.clone() });
-        let activity = if service { "genfillEdges" } else { "edgeFill" };
+        #[cfg(not(target_arch = "wasm32"))]
+        let fetching = work.send.as_deref().and_then(EdgeSend::fetching_edges);
+        #[cfg(target_arch = "wasm32")]
+        let fetching: Option<String> = None;
+        // (fetching a result on record loses nothing if the app quits: its own kind)
+        let activity = if !service {
+            "edgeFill"
+        } else if fetching.is_some() {
+            "genfillFetch"
+        } else {
+            "genfillEdges"
+        };
+        let library = self.library_generation;
+        let job = Arc::new(Job { photo: id, kind, library, to, fetching, outcome: Mutex::new(None), cancel: cancel.clone() });
         let guard = self.activity.start(activity, "Filling edges", Cancel::Flag(cancel.clone()));
         let cache = self.genfill.cache.clone();
         let j = job.clone();
@@ -485,7 +625,14 @@ impl crate::Session {
         let job = self.edge_fill.job.clone()?;
         let outcome = job.outcome.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         self.edge_fill.job = None;
-        Some(outcome.and_then(|fill| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if outcome.is_err()
+            && !job.cancel.load(Ordering::Relaxed)
+            && let Some(id) = &job.fetching
+        {
+            self.genfill_fetch_failed(id);
+        }
+        Some(outcome.and_then(|(fill, record)| {
             if job.library != self.library_generation {
                 return Err("another catalog was opened, so the fill was not put on the photo; its file is in that catalog's folder".into());
             }
@@ -494,6 +641,13 @@ impl crate::Session {
             d.crop.extend = true;
             d.edge_fill = Some(fill.clone());
             self.set_develop(job.photo, d, "Fill Edges").map_err(|e| e.to_string())?;
+            // the fill is on the photo: its request's record has done its work
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((photo_dir, id)) = &record {
+                crate::genfill_records::remove(photo_dir, id);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = record;
             Ok(fill)
         }))
     }
@@ -523,7 +677,7 @@ pub(crate) fn running_for_test(s: &mut crate::Session, photo: PhotoId, to: Optio
     let cancel = Arc::new(AtomicBool::new(false));
     let to = to.map(str::to_string);
     let kind = EdgeFillKind::Generative;
-    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, to, outcome: Mutex::new(None), cancel: cancel.clone() }));
+    s.edge_fill.job = Some(Arc::new(Job { photo, kind, library: 0, to, fetching: None, outcome: Mutex::new(None), cancel: cancel.clone() }));
     cancel
 }
 
@@ -536,6 +690,23 @@ mod tests {
         s.crop.extend = true;
         s.crop.geometry.rect = lcc_geom::Rect::new(rect[0], rect[1], rect[2], rect[3]);
         s
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_record_of_a_large_photo_is_restored_whatever_its_size() {
+        let src = Rgb32f::from_fn(200, 100, |_, _| [0.3; 3]);
+        let s = extended([-0.2, 0.0, 1.4, 1.0]);
+        let scrub = crate::genfill_upload::Scrub::new(200, 100, &s, None, None, false).unwrap();
+        let rect = fill_area(&s, None, 200, 100).unwrap();
+        let prepared = edge_prepare(lcc_genfill::cloud::Provider::Bfl, &src, rect, &scrub).unwrap();
+        let reference = prepared.reference().unwrap();
+        let mut meta = prepared.meta();
+        // (more pixels than one patch may hold: the photo is not a patch)
+        meta.src = (12_000, 9_000);
+        assert!(EdgePrepared::restore(&meta, |_| Ok(reference.clone())).is_ok());
+        meta.src = (1 << 20, 9_000);
+        assert!(EdgePrepared::restore(&meta, |_| Ok(reference.clone())).is_err());
     }
 
     #[test]
