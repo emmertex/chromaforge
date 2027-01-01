@@ -100,7 +100,7 @@ Every Generate, Remove, Fill Edges and Retry first plans: the photo is loaded, e
 plan are the bytes sent), and the price is worked out. Then:
 
 - **At once** only when all of these hold: one area, one request, the service's terms already accepted, a known price,
-  nothing to retry or restore, the plan matches what the panel showed beside the button, and the press was the
+  nothing on record for the photo, nothing to restore, the plan matches what the panel showed beside the button, and the press was the
   person's own pointer click.
 - **Otherwise the Send dialog**: a picture of every upload (the area to fill tinted), the prompt, the server and model
   list, which key pays, requests, price and the service's data policy. **Show What Will Be Sent** opens it at any time;
@@ -116,6 +116,16 @@ plan are the bytes sent), and the price is worked out. Then:
   cannot be saved stops the run; declined content and a service's own failure on one area do not. A plan lasts 15
   minutes and holds at most 16 requests.
 
+### What is uploaded (`crates/engine/src/genfill_upload.rs`)
+Area crops, their preview and Fill Edges go through one builder, from the file's own pixels:
+- Generative patches the photo shows are composited, each area's own excepted (it is made again from the photo); in a send of several areas the others' are in each crop. One that cannot be read stops the send to a service: nothing is sent.
+- Every spot that hides something (Remove, Heal, Clone, Fill, Cable; `lcc_pipeline::spots::hides`) is replaced by a smooth fill, dab by dab with a margin. Even Out (`Flat`) changes tone only.
+- Pixels outside the crop are the mean colour, except the painted area with its feather. The model on this computer gets them as they are.
+- Rotate and Flip are applied to the picture and mask, and undone on the reply.
+- A crop past the photo's edge is padded, not stretched; a free-size service gets at most 3:1 in multiples of 16.
+- Tone, masks and local blur are **not** applied, and the Send dialog says so.
+- The patch weighs nothing on pixels outside its own area that were not the photo's own, or lie in another Generate spot's area.
+
 ### Prices and failures
 - **Price:** `lcc_genfill::cloud::price` computes it from each service's formula for the size sent, for every area Generate will send; shown as *About* or *Up to* (an upper bound), rounded up to the cent, with the date the pricing pages were read (`PRICES_CHECKED`). With `CHROMAFORGE_GENFILL_OPENAI_MODEL` set the price is unknown and shown so.
 - **Failures** are told apart by HTTP status and the service's typed code (OpenAI `error.code`, fal `detail[].type`), never by the wording: refused key (401), no access, often a model the account may not use (403), payment or quota (402, OpenAI quota codes, fal 403), rate limit (429), content refused. Only OpenAI's `model_not_found` moves on to the next model.
@@ -126,7 +136,27 @@ plan are the bytes sent), and the price is worked out. Then:
 - **Backups:** a backup holds the whole `genfill/` folder (local and cloud results alike, and the `edge/` fills); Library Settings ▸ **Include generative fills** (`catalog.settings {backupGenfill}`) leaves it out, and shows what it takes now. The copy kept before an upgrade does not take it.
 - **Locked spot geometry:** Generated spots refuse drag/resize (*"A generated fill stays where it was made"*); sliders/`[`/`]` affect next stroke. Legacy moved spots offer **Put Back** (`spot.putBack`).
 - **History & restore:** Up to 32 generations retained per spot (`spot.variation` `result`/`delta`). Completed generations always attach even if spot moved/deleted while running. Deleted/older generations remain restorable (`genfill.results`, `spot.restoreGenerated`).
-- **No double-charge retry:** BFL/fal polling URLs are retained for several minutes so **Retry** fetches the existing job instead of re-submitting.
+- **Nothing is bought twice:** every paid request has a record on disk (below) until its result is on the photo. Asking for the same area again (Remove, Generate, **Retry** or **Fill Edges**) first fetches what is waiting, which posts nothing; only then can you send.
+- **Each picture for itself:** one filtered or unreadable picture is reported and the pictures that arrived are applied. Black Forest Labs and fal Erase take one request per picture and send no more after one fails.
+
+### Request records (`crates/engine/src/genfill_records.rs`)
+In the photo's folder, `genfill/<photo id>/requests/`: `<generation>.plan.json` (what the requests were made for, and what applying a reply needs), `<generation>.ref` (the area as it was uploaded, which the reply is matched against), and per request `<generation>-<n>.json` (its state), `.reply` (the body received) and `.<k>.img` (each picture). The plan holds the prompt and the key's last four characters, never the key. Backups of `genfill/` take them.
+
+| State | Meaning |
+|---|---|
+| `sending` | written before the POST; if it cannot be written, nothing is posted. Found later: the app stopped mid-request, and it may have been billed |
+| `accepted` | Black Forest Labs and fal: where the result is; it can be fetched for as long as the service keeps it |
+| `received` | the pictures are on disk and can be applied |
+| `failed` | no result, and it was or may have been billed (a request certainly not billed leaves no record) |
+| `gone` | the service no longer has it |
+
+- A record goes when its pictures are on the photo, when a request approved to replace one with nothing to fetch has left, or when the person throws it away. Nothing is removed for its age, and opening a library writes and fetches nothing.
+- **Fetch** and **Apply** send none of the photo. They need the key that made the request (its last four characters), and only when the file is still the one it was cut from. Pressing Remove or Generate fetches by itself only while the painted area is on the same pixels of the file; after a lens or geometry change that moves it, use **Fetch** in the panel.
+- A picture of another size than was asked for is kept and not applied until **Apply Resized**.
+- A picture that cannot be saved is used as it arrived; if that fails too, its request stays on record and OpenAI's pictures are taken from the saved reply later. A file that cannot be read is left alone, and bytes that are no picture are set aside as `.bad`.
+- A fetch that gets nothing is not tried again by a press: until the app is restarted the next press plans a send, and the Send window says the area may have been billed. **Fetch** in the panel still tries.
+- A generation part of whose requests were never made is applied with what arrived; the rest is not sent by itself.
+- A record may come with someone else's library: it is read with size limits, its numbers are checked, and a key is sent only over https to the service's own hosts.
 
 ### Networking (`crates/net`)
 - Fresh connection per request (no pooling). Retries up to 3× on read/fetch drops; auto-retries paid POST only if TLS/socket failed before reaching server, and only if it may still be sent.
@@ -161,6 +191,9 @@ plan are the bytes sent), and the price is worked out. Then:
 | `genfill.results` | `{}` | every generation in the library for the photo: id, service, prompt, when, the spot that keeps it |
 | `spot.restoreGenerated` | `{id}` | shows that generation again (its spot, or a new spot where it was made) |
 | `genfill.status`, `genfill.cancel` | `{}` | the running generation |
+| `genfill.records` | `{}` | the photo's requests still on record (fetchable, ready, may have been billed), and how many other photos have some |
+| `genfill.fetch` | `{id?}` | fetches results the service already made and applies them; posts nothing |
+| `genfill.applyRecord` | `{id, resize?}` | applies a result on record; `resize` uses a picture of another size |
 
 ### Model ids and prices (checked 9 Dec 2026 on the services' own pages)
 

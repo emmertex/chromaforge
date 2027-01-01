@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
-use lcc_engine::genfill_send::{Wanted, WantedJob, set_key_by_user};
+use lcc_engine::genfill_send::{OnRecord, Wanted, WantedJob, dismiss_by_user, set_key_by_user};
 
 #[derive(Clone, Default)]
 pub struct GenfillUi {
@@ -340,6 +340,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             ui.label(RichText::new(crate::i18n::tr("Runs on this computer: nothing is sent or paid for.")).size(11.0).color(t.text_label));
         }
         error_box(app, ui, &t, true);
+        on_record(app, ui, &t);
         earlier_fills(app, ui, &t);
         return;
     };
@@ -545,7 +546,107 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             );
         }
     }
+    on_record(app, ui, &t);
     earlier_fills(app, ui, &t);
+}
+
+/// What [`on_record`] last read: the photo, when, whether a run was going, its records and how many other photos have
+/// some.
+type Recorded = (u64, f64, bool, Vec<OnRecord>, usize);
+
+/// The active photo's fills with a request still on record: a result to fetch or apply for free, or one that may have
+/// been billed. Read from disk at most once a second.
+fn on_record(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(photo) = app.session.active() else { return };
+    let cache = egui::Id::new("genfill-on-record");
+    let now = ui.input(|i| i.time);
+    let running = app.session.genfill.running() || app.session.edge_fill.running();
+    let kept = ui.data(|d| d.get_temp::<Recorded>(cache));
+    let (list, others) = match kept {
+        Some((of, at, ran, list, others)) if of == photo.0 && ran == running && now - at < 1.0 => (list, others),
+        _ => {
+            let (list, others) = (app.session.genfill_on_record(photo), app.session.genfill_other_on_record(photo));
+            ui.data_mut(|d| d.insert_temp::<Recorded>(cache, (photo.0, now, running, list.clone(), others)));
+            (list, others)
+        }
+    };
+    // (the run's own requests are on record while it goes)
+    if running {
+        return;
+    }
+    if others > 0 {
+        let more = crate::i18n::tr_format!("Other photos with requests on record: {n}.", n = others);
+        let r = ui.add(egui::Label::new(RichText::new(more).size(11.0).color(t.text_dim)).wrap());
+        register(ui.ctx(), "genfill:recordElsewhere", r.rect);
+    }
+    if list.is_empty() {
+        return;
+    }
+    let asking = egui::Id::new("genfill-dismiss-asked");
+    ui.label(RichText::new(crate::i18n::tr("Requests on record")).size(11.0).color(t.text_label));
+    for (n, r) in list.iter().enumerate() {
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, t.caution)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let name = providers(app).iter().find(|p| p["id"] == r.provider.as_str()).map_or_else(|| r.provider.clone(), short_name);
+            let what = if r.ready {
+                crate::i18n::tr_format!("{name}: a result is here, not yet on the photo.", name = name)
+            } else if r.fetchable {
+                crate::i18n::tr_format!("{name}: a result is waiting at the service. Fetching it costs nothing.", name = name)
+            } else if r.maybe_billed {
+                crate::i18n::tr_format!("{name}: a request got no result and may have been billed.", name = name)
+            } else {
+                crate::i18n::tr_format!("{name}: a result that can no longer be put on this photo.", name = name)
+            };
+            let line = ui.add(egui::Label::new(RichText::new(what).size(11.0).color(t.text)).wrap());
+            register(ui.ctx(), format!("genfill:record-{n}"), line.rect);
+            if let Some(why) = &r.failure {
+                ui.add(egui::Label::new(RichText::new(why.as_str()).size(10.0).color(t.text_dim)).wrap());
+            }
+            if ui.data(|d| d.get_temp::<String>(asking)).is_some_and(|id| id == r.id) {
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Throw it away? It cannot be got back.")).size(11.0).color(t.caution)).wrap());
+                ui.horizontal(|ui| {
+                    let yes = text_button(ui, &format!("genfillRecordThrow-{n}"), crate::i18n::tr("Throw Away"), false);
+                    // only the person's own click: a paid result is lost by it
+                    if yes.clicked_by(egui::PointerButton::Primary) && !app.synthetic_frame {
+                        if let Err(e) = dismiss_by_user(&mut app.session, photo, &r.id) {
+                            app.toast_error(ui.ctx(), e);
+                        }
+                        ui.data_mut(|d| {
+                            d.remove::<String>(asking);
+                            d.remove::<Recorded>(cache);
+                        });
+                    }
+                    if text_button(ui, &format!("genfillRecordKeep-{n}"), crate::i18n::tr("Keep"), false).clicked() {
+                        ui.data_mut(|d| d.remove::<String>(asking));
+                    }
+                });
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let run = if r.ready {
+                    text_button(ui, &format!("genfillRecordApply-{n}"), crate::i18n::tr("Apply"), false)
+                        .clicked()
+                        .then_some(("genfill.applyRecord", false))
+                } else {
+                    (r.fetchable && text_button(ui, &format!("genfillRecordFetch-{n}"), crate::i18n::tr("Fetch"), false).clicked())
+                        .then_some(("genfill.fetch", false))
+                };
+                // (a picture of another size than was asked for waits for this)
+                let resized = (r.ready && text_button(ui, &format!("genfillRecordResize-{n}"), crate::i18n::tr("Apply Resized"), false).clicked())
+                    .then_some(("genfill.applyRecord", true));
+                if let Some((command, resize)) = resized.or(run) {
+                    app.session.genfill.last = None;
+                    if let Err(e) = app.run(command, json!({"id": r.id, "resize": resize})) {
+                        app.session.genfill.last = Some(Err(e.to_string()));
+                    }
+                    ui.data_mut(|d| d.remove::<Recorded>(cache));
+                }
+                if text_button(ui, &format!("genfillRecordDismiss-{n}"), crate::i18n::tr("Throw Away…"), false).clicked() {
+                    ui.data_mut(|d| d.insert_temp(asking, r.id.clone()));
+                }
+            });
+        });
+    }
 }
 
 fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: bool) {

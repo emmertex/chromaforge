@@ -83,6 +83,9 @@ fn send(s: &mut Session, provider: &str, prompt: &str) -> Result<(), String> {
         variations: 1,
     };
     s.genfill_plan_start(wanted)?;
+    if !s.genfill_planning() {
+        return Err("results are on record for this photo: they are being fetched instead".into());
+    }
     loop {
         if let Some(planned) = s.genfill_plan_poll() {
             planned?;
