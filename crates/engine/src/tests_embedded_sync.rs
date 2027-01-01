@@ -965,8 +965,9 @@ fn a_position_off_the_globe_is_held() {
             position_unreadable: unreadable,
             stars_unstated: false,
             regions_partial: false,
+            regions_extra: false,
         };
-        catalog_ops(&p, &file, gps, gps, &s.catalog.label_names(), &path)
+        catalog_ops(&p, &file, gps, gps, &s.catalog.label_names(), &path, false)
     };
     for bad in [(f64::NAN, 1.0), (1.0, f64::INFINITY), (90.5, 1.0), (1.0, -181.0)] {
         let (ops, q, held) = from(Some(bad), false);
@@ -3793,4 +3794,112 @@ fn a_cleared_position_takes_everything_that_says_where() {
     assert_eq!(r["written"].as_u64(), Some(1), "{r}");
     assert!(!packet_of(&file).contains("exif:GPS"), "{}", packet_of(&file));
     assert_eq!(state(&check(&mut s)), "inSync");
+}
+
+// ---- face regions: what the app does not model ----
+
+/// `faces(["Ada"])` with `extra` inside the region's entry.
+fn face_with(extra: &str) -> String {
+    let mut xmp = faces(&["Ada"]);
+    let at = xmp.rfind("</rdf:li>").unwrap();
+    xmp.insert_str(at, extra);
+    xmp
+}
+
+/// A write that renames the face is held, the file stays, and only `overwrite` replaces the list.
+fn people_are_held(s: &mut Session, id: PhotoId, file: &Path) {
+    let bytes = std::fs::read(file).unwrap();
+    edit(s, id, |m| m.regions.iter_mut().filter(|r| r.name.is_some()).for_each(|r| r.name = Some("Bea".into())));
+    let r = write_selected(s);
+    assert_eq!((&r["photos"][0]["held"], r["written"].as_u64()), (&json!(["people"]), Some(0)), "{r}");
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    let r = write(s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((r["written"].as_u64(), people_of(&stated(file).regions)), (Some(1), vec!["face\u{1f}Bea".to_string()]), "{r}");
+}
+
+#[test]
+fn region_details_the_app_does_not_keep_are_not_dropped() {
+    for (tag, extra) in [
+        ("extensions", "<mwg-rs:Extensions rdf:parseType=\"Resource\"><mwg-rs:Other>42</mwg-rs:Other></mwg-rs:Extensions>"),
+        ("barcode", "<mwg-rs:BarCodeValue>123</mwg-rs:BarCodeValue>"),
+    ] {
+        let (_src, file, mut s, id) = imported(&format!("region-{tag}"), Some(&face_with(extra)), None);
+        assert_eq!(state(&check(&mut s)), "inSync");
+        people_are_held(&mut s, id, &file);
+    }
+    // on the area too
+    let mut xmp = faces(&["Ada"]);
+    xmp = xmp.replacen("stArea:unit=", "stArea:d=\"0.1\" stArea:unit=", 1);
+    let (_src, file, mut s, id) = imported("region-diameter", Some(&xmp), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    people_are_held(&mut s, id, &file);
+}
+
+/// The same number of unnamed boxes, and not the same boxes.
+#[test]
+fn an_unnamed_box_moved_by_another_program_is_not_replaced() {
+    let listed = |second_x: f64| {
+        let face = |x: f64, name: Option<&str>| lcc_meta::Region {
+            rect: lcc_meta::Rect { x0: x, y0: 0.1, x1: x + 0.15, y1: 0.4 },
+            kind: lcc_meta::RegionKind::Face,
+            name: name.map(str::to_string),
+            description: None,
+        };
+        with_element(&lcc_meta::regions_element(&[face(0.05, Some("Ada")), face(second_x, None)], Some((32, 24))).unwrap())
+    };
+    let (_src, file, mut s, id) = imported("region-moved", Some(&listed(0.4)), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    jpeg(&file, Some(&listed(0.75)), None);
+    assert_eq!(state(&check(&mut s)), "inSync", "boxes without a name are no difference");
+    people_are_held(&mut s, id, &file);
+    // a box where the catalog has it is no reason to hold anything
+    let (_src, file, mut s, id) = imported("region-stayed", Some(&listed(0.4)), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    edit(&mut s, id, |m| m.regions.iter_mut().filter(|r| r.name.is_some()).for_each(|r| r.name = Some("Bea".into())));
+    let r = write_selected(&mut s);
+    assert_eq!((r["written"].as_u64(), stated(&file).regions.len()), (Some(1), 2), "{r}");
+    // and naming that box keeps it
+    edit(&mut s, id, |m| m.regions.iter_mut().filter(|r| r.name.is_none()).for_each(|r| r.name = Some("Cleo".into())));
+    let r = write_selected(&mut s);
+    assert_eq!(
+        (r["written"].as_u64(), people_of(&stated(&file).regions)),
+        (Some(1), vec!["face\u{1f}Bea".to_string(), "face\u{1f}Cleo".to_string()]),
+        "{r}"
+    );
+}
+
+/// `faces(names)` with the last entry's area made unreadable.
+fn faces_but_the_last(names: &[&str]) -> String {
+    let xmp = faces(names);
+    let at = xmp.rfind("stArea:w=").unwrap();
+    format!("{}stArea:width={}", &xmp[..at], &xmp[at + "stArea:w=".len()..])
+}
+
+#[test]
+fn a_read_of_a_partly_unreadable_region_list_removes_nobody() {
+    let (_src, file, mut s, id) = imported("region-partial", Some(&faces(&["Ada", "Grace"])), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    let people = |s: &Session| people_of(&s.catalog.photo(id).unwrap().meta.regions);
+    let both = people(&s);
+    assert_eq!(both.len(), 2);
+    jpeg(&file, Some(&faces_but_the_last(&["Ada", "Grace"])), None);
+    for r in [read_selected(&mut s), sync(&mut s, json!({"confirm": true}))] {
+        assert_eq!((&r["photos"][0]["held"], &r["photos"][0]["changed"]), (&json!(["people"]), &json!([])), "{r}");
+        assert_eq!(people(&s), both);
+    }
+    assert_eq!(status(&mut s, id).0, "fileNewer", "it goes on being reported");
+    // told to, it takes what can be read
+    let r = read(&mut s, json!({"confirm": true, "overwrite": true}));
+    assert_eq!((r["read"].as_u64(), people(&s)), (Some(1), vec!["face\u{1f}Ada".to_string()]), "{r}");
+}
+
+/// A list with an entry that can't be read loses nothing where every name the catalog has is among the rest.
+#[test]
+fn a_read_of_a_partly_unreadable_region_list_takes_added_names() {
+    let (_src, file, mut s, id) = imported("region-partial-add", Some(&faces(&["Ada"])), None);
+    assert_eq!(state(&check(&mut s)), "inSync");
+    jpeg(&file, Some(&faces_but_the_last(&["Ada", "Cara", "Dee"])), None);
+    let r = read_selected(&mut s);
+    assert_eq!((r["read"].as_u64(), r["held"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert_eq!(people_of(&s.catalog.photo(id).unwrap().meta.regions), ["face\u{1f}Ada", "face\u{1f}Cara"]);
 }

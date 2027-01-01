@@ -114,6 +114,32 @@ impl XmpData {
         if turned { None } else { applied_to(regions) }
     }
 
+    /// Whether `mwg-rs:Regions` states more than [`Metadata::regions`] keeps: another app's extensions or bar code
+    /// value, a circle's diameter, a name in more than one language. A list written anew from those regions
+    /// ([`regions_element`]) would not have it.
+    pub fn regions_hold_more(&self) -> bool {
+        const LIST: &[&str] = &["mwg-rs:AppliedToDimensions", "mwg-rs:RegionList"];
+        const DIMENSIONS: &[&str] = &["stDim:w", "stDim:h", "stDim:unit"];
+        // (a rotation is kept too: the box is turned by it)
+        const ITEM: &[&str] = &["mwg-rs:Area", "mwg-rs:Name", "mwg-rs:Type", "mwg-rs:Description", "mwg-rs:Rotation"];
+        const AREA: &[&str] = &["stArea:x", "stArea:y", "stArea:w", "stArea:h", "stArea:unit"];
+        let Some(regions) = self.values.get("mwg-rs:Regions") else { return false };
+        let beyond = |value: Option<&XmpValue>, known: &[&str]| matches!(value, Some(XmpValue::Struct(fields)) if fields.keys().any(|k| !known.contains(&k.as_str())));
+        // one value, where the reader takes one
+        let several = |item: &XmpValue| {
+            ITEM.iter().filter(|key| **key != "mwg-rs:Area").any(|key| match item.field(key) {
+                Some(XmpValue::Array(values)) => values.len() > 1,
+                Some(XmpValue::Struct(_)) => true,
+                Some(XmpValue::Text(_)) | None => false,
+            })
+        };
+        beyond(Some(regions), LIST)
+            || beyond(regions.field("mwg-rs:AppliedToDimensions"), DIMENSIONS)
+            || regions.field("mwg-rs:RegionList").is_some_and(|list| {
+                list.items().iter().any(|item| beyond(Some(item), ITEM) || beyond(item.field("mwg-rs:Area"), AREA) || several(item))
+            })
+    }
+
     /// Which way to turn the regions of a photo whose pixels were turned a quarter turn after they were drawn
     /// ([`crate::regions_onto_turned_pixels`]). Apple's face regions say how each face leans on the frame they were
     /// drawn on (`apple-fi:AngleInfoRoll`, degrees): about 270 is a photo shot upright on a phone held the usual way
@@ -2081,5 +2107,30 @@ mod tests {
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description{decls} p1:a=\"1\"/></rdf:RDF></x:xmpmeta>"
         );
         assert!(matches!(parse_xmp(&xmp), Err(XmpError::TooComplex)));
+    }
+
+    #[test]
+    fn regions_hold_more_only_for_what_the_reader_keeps_nothing_of() {
+        let packet = |item: &str, area: &str, list: &str| {
+            format!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:mwg-rs=\"http://www.metadataworkinggroup.com/schemas/regions/\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"><mwg-rs:Regions rdf:parseType=\"Resource\"><mwg-rs:AppliedToDimensions stDim:w=\"40\" stDim:h=\"30\" stDim:unit=\"pixel\"/>{list}<mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType=\"Resource\"><mwg-rs:Area stArea:x=\"0.5\" stArea:y=\"0.5\" stArea:w=\"0.2\" stArea:h=\"0.2\" stArea:unit=\"normalized\" {area}/>{item}</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"
+            )
+        };
+        let more = |item: &str, area: &str, list: &str| parse_xmp(&packet(item, area, list)).unwrap().regions_hold_more();
+        assert!(!more("", "", ""));
+        assert!(!more(
+            "<mwg-rs:Name>Ada</mwg-rs:Name><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Description>d</mwg-rs:Description><mwg-rs:Rotation>0</mwg-rs:Rotation>",
+            "",
+            ""
+        ));
+        let one = "<mwg-rs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Ada</rdf:li></rdf:Alt></mwg-rs:Name>";
+        assert!(!more(one, "", ""), "one name, however it is wrapped");
+        let two = "<mwg-rs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Ada</rdf:li><rdf:li xml:lang=\"fr\">Ada</rdf:li></rdf:Alt></mwg-rs:Name>";
+        assert!(more(two, "", ""));
+        assert!(more("<mwg-rs:Extensions rdf:parseType=\"Resource\"><mwg-rs:A>1</mwg-rs:A></mwg-rs:Extensions>", "", ""));
+        assert!(more("<mwg-rs:BarCodeValue>1</mwg-rs:BarCodeValue>", "", ""));
+        assert!(more("", "stArea:d=\"0.1\"", ""));
+        assert!(more("", "", "<mwg-rs:Other>1</mwg-rs:Other>"));
+        assert!(!parse_xmp("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap().regions_hold_more(), "no regions at all");
     }
 }

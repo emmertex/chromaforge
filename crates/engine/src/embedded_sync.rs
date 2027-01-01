@@ -15,7 +15,8 @@
 //! - **A read** copies the categories the file changed since the baseline into the catalog, values the file no longer
 //!   states included. A category without a baseline is read only where the catalog has nothing, and one the catalog
 //!   changed, or both sides did, is left, unless the call says `overwrite`. What the catalog can't take over (a label
-//!   name its set does not know, coordinates that give no position on the globe, a region list that can't be read, the
+//!   name its set does not know, coordinates that give no position on the globe, a region list that can't be read or
+//!   one read in part that would remove a name, the
 //!   stars of a photo another app rejected while the reject itself is not in the catalog) is `held`: the catalog keeps
 //!   its own value. Without `confirm` nothing but the check is done. The values and the new baseline are one undo step
 //!   for the whole job, made when it ends, so Undo brings back both; a photo changed in between is not touched. Once
@@ -335,6 +336,9 @@ pub(crate) struct FileSide {
     pub stars_unstated: bool,
     /// The packet lists regions of which some, or all, can't be read: replacing the list would lose them.
     pub regions_partial: bool,
+    /// The packet's region list states more than the app keeps ([`lcc_meta::XmpData::regions_hold_more`]): replacing
+    /// it would lose that.
+    pub regions_extra: bool,
 }
 
 impl FileSide {
@@ -486,7 +490,7 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
     // effective values: Exif, IPTC filling what it leaves out, XMP over both
     let m = lcc_meta::extract(bytes);
     let rejected = m.rating.is_some_and(|r| r < 0);
-    let (sc, regions_unreadable, regions_partial, stars_unstated, packet_places) = match e.xmp.as_deref() {
+    let (sc, regions_unreadable, regions_partial, regions_extra, stars_unstated, packet_places) = match e.xmp.as_deref() {
         Some(x) => {
             // (what `parse_sidecar` does, with the packet at hand for the regions)
             let packet = lcc_meta::parse_xmp(x).map_err(|why| (EmbeddedProblem::Unreadable, format!("{} {why}", reasons::PACKET_UNREADABLE)))?;
@@ -501,9 +505,9 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
             // (`lc:rating` counts beside the packet's own rating only, by `sidecar_from_xmp`'s rule)
             let stars = packet.properties.get("lc:rating").and_then(|v| v.first()).is_some_and(|r| r.trim().parse::<u8>().is_ok());
             let unstated = rejected && !(stars && sc.rating.is_some());
-            (sc, unreadable, partial, unstated, packet.states(is_coordinate))
+            (sc, unreadable, partial, packet.regions_hold_more(), unstated, packet.states(is_coordinate))
         }
-        None => (crate::sidecar::SidecarData::default(), false, false, rejected, false),
+        None => (crate::sidecar::SidecarData::default(), false, false, false, rejected, false),
     };
     let position_unreadable = m.gps.is_none() && (packet_places || e.exif.as_deref().is_some_and(lcc_meta::exif_has_gps_coordinates));
     // the stars and a reject as an import reads them; the packet's own rules (`lc:flag`, `lc:rating`) win where it states them
@@ -531,13 +535,34 @@ pub(crate) fn file_side(bytes: &[u8], p: &Photo, labels: &LabelNames) -> std::re
         gps: m.gps.map(|g| (g.latitude, g.longitude)),
     }
     .canonical();
-    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated, regions_partial })
+    Ok(FileSide { snapshot, meta: m, sidecar: sc, regions_unreadable, position_unreadable, stars_unstated, regions_partial, regions_extra })
+}
+
+/// Whether somebody named in `before` is not named as often in `after`.
+fn loses_a_name(before: &[lcc_meta::Region], after: &[lcc_meta::Region]) -> bool {
+    let mut left = people_of(after);
+    people_of(before).iter().any(|name| match left.iter().position(|other| other == name) {
+        Some(at) => {
+            left.swap_remove(at);
+            false
+        }
+        None => true,
+    })
 }
 
 /// The ops that give photo `p` the file's values of the categories in `read`, the photo as they leave it, and the
 /// categories the catalog can't take over, whose values stay as they are. Only what differs gets an op. `enabled` are
-/// the categories that are compared at all, `path` is the photo's file.
-pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, labels: &LabelNames, path: &str) -> (Vec<Op>, Photo, u16) {
+/// the categories that are compared at all, `path` is the photo's file, and `overwrite` takes a region list that can
+/// only partly be read even where that removes a name.
+pub(crate) fn catalog_ops(
+    p: &Photo,
+    file: &FileSide,
+    read: u16,
+    enabled: u16,
+    labels: &LabelNames,
+    path: &str,
+    overwrite: bool,
+) -> (Vec<Op>, Photo, u16) {
     let mut q = p.clone();
     let mut held = 0u16;
     // (a text of blanks alone is compared as none, and stored as none)
@@ -587,6 +612,11 @@ pub(crate) fn catalog_ops(p: &Photo, file: &FileSide, read: u16, enabled: u16, l
             .with_file_orientation(path);
             // (regions alone: no develop settings change, so the time of the edit is not used)
             crate::sidecar::merge_into(&mut q, &regions, "");
+            // an entry that can't be read does not say that its person is gone
+            if file.regions_partial && !overwrite && loses_a_name(&p.meta.regions, &q.meta.regions) {
+                q.meta.regions = p.meta.regions.clone();
+                held |= bit(PEOPLE);
+            }
         } else {
             // the file names nobody: boxes without a name, and faces ignored here, are the catalog's own
             q.meta.regions.retain(|r| r.kind == lcc_meta::RegionKind::IgnoredFace || r.name.as_deref().is_none_or(|name| name.trim().is_empty()));
@@ -774,12 +804,13 @@ fn couple(p: &Photo, look: &Look, wanted: u16, enabled: u16, overwrite: bool) ->
             held |= bit(RATING);
         }
     }
-    if has(wanted, PEOPLE) && !overwrite {
-        // regions of the file the catalog has not read would be lost with the list that is replaced
-        let unnamed = |regions: &[lcc_meta::Region]| regions.iter().filter(|r| r.name.as_deref().is_none_or(|name| name.trim().is_empty())).count();
-        if look.file.regions_partial || unnamed(&look.file.meta.regions) > unnamed(&crate::sidecar::written_regions(p)) {
-            held |= bit(PEOPLE);
-        }
+    // what the file's list has and the catalog's does not would be lost with the list that is replaced
+    let file = &look.file;
+    if has(wanted, PEOPLE)
+        && !overwrite
+        && (file.regions_partial || file.regions_extra || crate::sidecar::drops_unnamed_boxes(&file.sidecar, file.meta.orientation, p))
+    {
+        held |= bit(PEOPLE);
     }
     (held, stars)
 }
@@ -1519,7 +1550,7 @@ impl Work {
 
     /// The ops that copy the categories in `wanted` from the file (its orientation can be needed for that).
     fn read(&self, look: &Look, wanted: u16) -> Went {
-        let (ops, after, held) = catalog_ops(&self.photo, &look.file, wanted, self.how.mask, &self.labels, &self.path);
+        let (ops, after, held) = catalog_ops(&self.photo, &look.file, wanted, self.how.mask, &self.labels, &self.path, self.how.overwrite);
         Went::ToCatalog { wanted, ops, after: Box::new(after), held }
     }
 }

@@ -760,17 +760,43 @@ fn regions_onto_photo(
     }
 }
 
+/// Whether two region boxes are at the same place: half of the smaller one is shared.
+fn same_place(a: &lcc_meta::Rect, b: &lcc_meta::Rect) -> bool {
+    let shared = a.intersect(b);
+    let smaller = a.area().min(b.area());
+    !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
+}
+
+/// Whether writing photo `p`'s list ([`written_regions`]) over `file`'s would lose a box without a name: the list is
+/// written whole, and boxes without a name are not compared, so one another app added or moved is not in the
+/// catalog. Each box of the file, put on the photo as a read puts it (`orientation`: the file's own), needs a region
+/// of its own kind at the same place; named boxes take theirs first, whatever the name says now.
+pub(crate) fn drops_unnamed_boxes(file: &SidecarData, orientation: Option<lcc_meta::Orientation>, p: &Photo) -> bool {
+    let Some(mut theirs) = file.regions.clone() else { return false };
+    if let Some(drawn_on) = file.regions_drawn_on {
+        let turn = file.regions_turn.unwrap_or(lcc_meta::Orientation::Rotate90);
+        regions_onto_photo(&mut theirs, drawn_on, orientation.or(file.orientation), turn, (p.width, p.height));
+    }
+    let unnamed = |r: &lcc_meta::Region| r.name.as_deref().is_none_or(|name| name.trim().is_empty());
+    // (a face ignored here is still that face)
+    let face = |k: &lcc_meta::RegionKind| matches!(k, lcc_meta::RegionKind::Face | lcc_meta::RegionKind::IgnoredFace);
+    theirs.sort_by_key(unnamed);
+    let mut ours = written_regions(p);
+    theirs.iter().any(|t| {
+        let at = ours.iter().position(|o| (o.kind == t.kind || face(&o.kind) && face(&t.kind)) && same_place(&o.rect, &t.rect));
+        if let Some(i) = at {
+            ours.swap_remove(i);
+        }
+        at.is_none() && unnamed(t)
+    })
+}
+
 /// The faces the user ignored here and the unnamed ones Detect Faces found (`before`) that the sidecar's list leaves
 /// out, added back to it (`regions`): both are the app's own, and a sidecar another app wrote, or one written before the
 /// app wrote faces, doesn't know them (the app doesn't write detections: [`written_regions`]), so reading one must not
 /// lose that work and bring an ignored face back to detection (issue #1799). A face the list has a region for at the
 /// same place (half of the smaller box shared) is the list's, whatever it says of it.
 fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Region>) {
-    let same_place = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| {
-        let shared = a.intersect(b);
-        let smaller = a.area().min(b.area());
-        !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
-    };
     let kept: Vec<lcc_meta::Region> = before
         .into_iter()
         .filter(|o| o.kind == lcc_meta::RegionKind::IgnoredFace || crate::cmd::face_detect::is_detected(o))
