@@ -352,6 +352,8 @@ fn the_remove_button_stays_in_its_cell_when_zoomed() {
 struct Shown {
     uploads: std::collections::HashMap<u8, (usize, usize, Vec<f32>)>,
     released: std::collections::HashSet<u8>,
+    /// The display's colour range, on a monitor wider than sRGB.
+    gamut: Option<lcc_pipeline::DisplaySpace>,
 }
 
 impl Shown {
@@ -365,6 +367,9 @@ struct HdrDisplay(std::rc::Rc<std::cell::RefCell<Shown>>);
 impl crate::HdrOutput for HdrDisplay {
     fn headroom(&mut self) -> Option<f32> {
         Some(4.0)
+    }
+    fn gamut(&mut self) -> Option<lcc_pipeline::DisplaySpace> {
+        self.0.borrow().gamut
     }
     fn upload(&mut self, slot: u8, width: usize, height: usize, rgb: &[f32]) -> Result<egui::TextureId, String> {
         let mut shown = self.0.borrow_mut();
@@ -506,6 +511,25 @@ fn hdr_windows_are_freed_at_fit_on_removal_and_on_leaving() {
     h.settle(T);
     h.step();
     assert_eq!(shown.borrow().zoomed(), 0, "Survey left");
+}
+
+/// On a wide monitor the HDR job is fitted to its range, with HDR Preview on or off: a pane waiting for its turn
+/// keeps the window it has.
+#[test]
+fn a_wide_monitors_waiting_panes_keep_their_hdr_windows() {
+    for preview in [true, false] {
+        let (mut h, ids, shown) = hdr_survey(&[0, 1, 2, 3]);
+        shown.borrow_mut().gamut = lcc_pipeline::DisplaySpace::of(lcc_pipeline::OutputSpace::DisplayP3, 3);
+        h.app.ui.hdr_preview = preview;
+        h.step();
+        look_at(&mut h, &ids, 100.0, (0.5, 0.5));
+        sharpen_in_turn(&mut h, &ids);
+        for frame in 0..10 {
+            h.step();
+            let held = [0, 1, 2, 3].map(|i| hdr_frame(&h, i).is_some());
+            assert_eq!(held, [true; 4], "HDR Preview {preview}, frame {frame}");
+        }
+    }
 }
 
 #[test]

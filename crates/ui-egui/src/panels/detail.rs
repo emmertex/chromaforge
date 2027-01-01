@@ -3909,6 +3909,12 @@ pub(crate) fn adjust_drafts(app: &LccApp) -> bool {
     !app.ui.settings.high_quality_adjustment_previews || app.hq_drag.quality(Some((i.photo, i.label.as_str()))).drafts()
 }
 
+/// The HDR render of `job` as this window shows it now: [`hdr_view_job`] for `headroom`, then [`wide_view_job`] for the
+/// monitor's colour range and View ▸ HDR Preview. Whatever asks for an HDR view, or compares its key, builds it here.
+fn shown_hdr_job(app: &LccApp, job: lcc_engine::media::RenderJob, headroom: Option<f32>) -> lcc_engine::media::RenderJob {
+    wide_view_job(hdr_view_job(job, headroom), app.hdr_gamut, !app.ui.hdr_preview)
+}
+
 /// Ask for view `view`'s HDR render of `job` ([`hdr_view_job`]) when HDR edits show in HDR and
 /// `job` is one, as a draft while `job` shows the settings being edited (`edited`: the job has
 /// the photo's own settings, not its Before). Returns the HDR job's key, which [`hdr_texture`]
@@ -3920,7 +3926,7 @@ pub(crate) fn request_hdr(app: &mut LccApp, view: u8, job: lcc_engine::media::Re
     let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
     app.renderer.set_hdr_headroom(headroom);
     let job = if edited && editing(app, job.photo) && adjust_drafts(app) { job.draft() } else { job };
-    let mut job = wide_view_job(hdr_view_job(job, headroom), app.hdr_gamut, !app.ui.hdr_preview);
+    let mut job = shown_hdr_job(app, job, headroom);
     // (on the GPU its texture's texels are made there, for the headroom the output uploads with)
     job.hdr_texels = app.services.hdr_output.as_ref().and_then(|o| o.texel_headroom());
     app.renderer.prepare_hdr_view(view, &job);
@@ -4058,7 +4064,7 @@ fn held_hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize
     {
         let job = app.session.region_job(c.id, full.0, full.1, window, !c.crop_tool).map(|j| j.with_hidden_grading(app.ui.grading_hidden_for(c.id)));
         let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
-        if job.is_some_and(|j| hdr_view_job(j, headroom).key == held.key) {
+        if job.is_some_and(|j| shown_hdr_job(app, j, headroom).key == held.key) {
             return HdrPane::Frame(held);
         }
         app.renderer.forget_hdr_frame(view);

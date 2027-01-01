@@ -2362,7 +2362,8 @@ Some(crate::ScreenManaged::AutoColour) => "Windows manages this monitor's colour
 None => "Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
 };
 hint(ui, t, crate::i18n::tr(about));
-if managed == Some(crate::ScreenManaged::Hdr) {
+// (a range only while the window has an HDR view: not for one opened while the monitor was in SDR)
+if managed == Some(crate::ScreenManaged::Hdr) && app.hdr_gamut.is_some() {
 hint(ui, t, crate::i18n::tr("Only the HDR view shows colours beyond sRGB."));
 }
 if managed.is_some() && !app.ui.settings.display_profile.is_empty() {
