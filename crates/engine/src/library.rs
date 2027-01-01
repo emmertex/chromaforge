@@ -981,6 +981,10 @@ impl Session {
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
         self.settle_queued_sidecar_writes()?;
+        // (and what came of an image file being replaced is recorded in the library it is of)
+        if !self.record_replaced_files(crate::embedded_sync::PATIENCE) {
+            log::warn!("opening a library: an image file of the last one is still being replaced; what comes of it is not recorded");
+        }
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
@@ -1666,6 +1670,10 @@ impl Session {
             return self.close_torn_library();
         }
         let _ = self.end_interaction();
+        // what came of an image file being replaced is recorded while this library is still open
+        if !self.record_replaced_files(crate::embedded_sync::PATIENCE) {
+            log::warn!("closing the library: an image file is still being replaced; what comes of it is not recorded");
+        }
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();
@@ -1741,11 +1749,38 @@ impl Session {
     }
 
     /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_seq(&self) -> Option<u64> {
         let lib = self.library.as_ref()?;
         let queued: u64 = self.pending_log.iter().map(lcc_catalog::journal::record_count).sum();
         Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(queued))
+    }
+
+    /// Whether changes are known not to be getting to disk: a save failed, and saving what waits again does not help.
+    pub(crate) fn catalog_save_failing(&mut self) -> bool {
+        let failing = |lib: &Library| lib.unsaved_error.is_some() || lib.journal.lost() > 0;
+        let Some(lib) = self.library.as_mut() else { return false };
+        lib.poll_log();
+        if !failing(lib) {
+            return false;
+        }
+        self.persist().is_err() || self.library.as_ref().is_some_and(failing)
+    }
+
+    /// Whether every change up to `mark` ([`Session::live_seq`] from right after it was made) is on disk, without waiting
+    /// for the catalog log's thread: `false` while it is on its way. A change the log did not take is saved by a snapshot,
+    /// made now; an error when that fails too.
+    pub(crate) fn saved_up_to(&mut self, mark: u64) -> Result<bool> {
+        if let Some(lib) = self.library.as_mut() {
+            lib.poll_log();
+            if lib.journal.lost() > 0 || !self.pending_log.is_empty() {
+                self.persist()?;
+            }
+        }
+        let Some(lib) = self.library.as_ref() else { return Ok(true) };
+        if lib.journal.lost() > 0 {
+            return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
+        }
+        Ok(self.pending_log.is_empty() && lib.journal.durable_seq() >= mark)
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written

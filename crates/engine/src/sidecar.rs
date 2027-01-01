@@ -760,17 +760,43 @@ fn regions_onto_photo(
     }
 }
 
+/// Whether two region boxes are at the same place: half of the smaller one is shared.
+fn same_place(a: &lcc_meta::Rect, b: &lcc_meta::Rect) -> bool {
+    let shared = a.intersect(b);
+    let smaller = a.area().min(b.area());
+    !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
+}
+
+/// Whether writing photo `p`'s list ([`written_regions`]) over `file`'s would lose a box without a name: the list is
+/// written whole, and boxes without a name are not compared, so one another app added or moved is not in the
+/// catalog. Each box of the file, put on the photo as a read puts it (`orientation`: the file's own), needs a region
+/// of its own kind at the same place; named boxes take theirs first, whatever the name says now.
+pub(crate) fn drops_unnamed_boxes(file: &SidecarData, orientation: Option<lcc_meta::Orientation>, p: &Photo) -> bool {
+    let Some(mut theirs) = file.regions.clone() else { return false };
+    if let Some(drawn_on) = file.regions_drawn_on {
+        let turn = file.regions_turn.unwrap_or(lcc_meta::Orientation::Rotate90);
+        regions_onto_photo(&mut theirs, drawn_on, orientation.or(file.orientation), turn, (p.width, p.height));
+    }
+    let unnamed = |r: &lcc_meta::Region| r.name.as_deref().is_none_or(|name| name.trim().is_empty());
+    // (a face ignored here is still that face)
+    let face = |k: &lcc_meta::RegionKind| matches!(k, lcc_meta::RegionKind::Face | lcc_meta::RegionKind::IgnoredFace);
+    theirs.sort_by_key(unnamed);
+    let mut ours = written_regions(p);
+    theirs.iter().any(|t| {
+        let at = ours.iter().position(|o| (o.kind == t.kind || face(&o.kind) && face(&t.kind)) && same_place(&o.rect, &t.rect));
+        if let Some(i) = at {
+            ours.swap_remove(i);
+        }
+        at.is_none() && unnamed(t)
+    })
+}
+
 /// The faces the user ignored here and the unnamed ones Detect Faces found (`before`) that the sidecar's list leaves
 /// out, added back to it (`regions`): both are the app's own, and a sidecar another app wrote, or one written before the
 /// app wrote faces, doesn't know them (the app doesn't write detections: [`written_regions`]), so reading one must not
 /// lose that work and bring an ignored face back to detection (issue #1799). A face the list has a region for at the
 /// same place (half of the smaller box shared) is the list's, whatever it says of it.
 fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Region>) {
-    let same_place = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| {
-        let shared = a.intersect(b);
-        let smaller = a.area().min(b.area());
-        !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
-    };
     let kept: Vec<lcc_meta::Region> = before
         .into_iter()
         .filter(|o| o.kind == lcc_meta::RegionKind::IgnoredFace || crate::cmd::face_detect::is_detected(o))
@@ -2328,15 +2354,15 @@ pub(crate) fn stat_of(m: &std::fs::Metadata) -> SidecarStat {
 const GPS_TAGS: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
 /// The altitude tags: the app neither reads nor writes them into a sidecar, so they can only be left or removed.
-const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
+pub(crate) const ALTITUDE_TAGS: &[&str] = &["exif:GPSAltitude", "exif:GPSAltitudeRef"];
 
-/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a sidecar states to be
+/// How far (in degrees of latitude or longitude, about a metre) a position must be from the one a file states to be
 /// another place, whose altitude the old one says nothing about. Closer is the same place written with fewer decimals.
 const ANOTHER_PLACE_DEGREES: f64 = 1e-5;
 
 /// Whether positions `a` and `b` (latitude, longitude) are more than [`ANOTHER_PLACE_DEGREES`] apart (longitude
 /// measured the short way round, so the two sides of the date line are neighbours).
-fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
+pub(crate) fn another_place(a: (f64, f64), b: (f64, f64)) -> bool {
     let longitude = (a.1 - b.1).abs();
     (a.0 - b.0).abs() > ANOTHER_PLACE_DEGREES || longitude.min((360.0 - longitude).abs()) > ANOTHER_PLACE_DEGREES
 }

@@ -368,6 +368,7 @@ fn the_selections_edits_remember_stay_within_the_id_budget() {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             moves_companions: false,
+            repointed: Vec::new(),
             kept_sidecars: Vec::new(),
             view: None,
             selection: Some(crate::view_undo::SelectionMemo::new(big.clone(), big.clone())),

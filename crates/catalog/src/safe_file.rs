@@ -52,6 +52,9 @@ thread_local! {
     static SPOIL: Cell<bool> = const { Cell::new(false) };
     static FAIL_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
     static FOREIGN_OWNER: Cell<bool> = const { Cell::new(false) };
+    /// Tests: a temp file stays where it is when it is to be removed.
+    #[cfg(test)]
+    static FAIL_TEMP_REMOVAL: Cell<bool> = const { Cell::new(false) };
 }
 
 #[doc(hidden)]
@@ -276,12 +279,39 @@ fn write_temp_into(
     }
 }
 
+/// A temp file for a new version of `path`: private (0600) from the moment it exists where `path` is there already, so
+/// that its bytes are never more readable than that file's ([`keep_mode`] gives it that file's mode once it is written).
+/// A new file gets the usual mode.
+fn create_temp_for(path: &Path) -> io::Result<(PathBuf, File)> {
+    let new = matches!(fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    create_temp_mode(path, (!new).then_some(0o600))
+}
+
+/// Takes away the temp name a finished write has no more use for. The file is written whatever comes of this, so a name
+/// that stays is only logged.
+fn drop_temp_name(tmp: &Path) {
+    match remove_temp(tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => log::warn!("a temporary file is left at {} ({e})", tmp.display()),
+        _ => {}
+    }
+}
+
+fn remove_temp(tmp: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_TEMP_REMOVAL.with(Cell::get) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    fs::remove_file(tmp)
+}
+
 /// Remove the temp file of a write that failed with `e`, and give the error to report: `e`, or when the temp file stays
 /// (it may be a whole copy of a large file) `e` naming it, so it doesn't sit there unreported. (An error with a temp
 /// file left is never `AlreadyExists`: a caller reading that as "the name is taken" would drop the message.)
 fn discard_temp(tmp: &Path, e: io::Error) -> io::Error {
-    match fs::remove_file(tmp) {
+    match remove_temp(tmp) {
         Err(left) if left.kind() != io::ErrorKind::NotFound => {
+            // (logged as well: a caller that was told to stop drops the error)
+            log::warn!("a partial file is left at {} ({left})", tmp.display());
             let kind = if e.kind() == io::ErrorKind::AlreadyExists { io::ErrorKind::Other } else { e.kind() };
             io::Error::new(kind, format!("{e}; a partial file is left at {} ({left})", tmp.display()))
         }
@@ -357,7 +387,7 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
     let path = real.as_path();
     #[cfg(test)]
     lcc_testkit::crash::step(path);
-    let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
+    let (tmp, n) = write_temp_into(create_temp_for(path)?, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
     #[cfg(test)]
     lcc_testkit::crash::step(path);
     if let Err(e) = keep_mode(&tmp, path).and_then(|()| rename_into_place(&tmp, path)) {
@@ -392,8 +422,47 @@ pub fn replace_verified_same_owner_if(
     replace_checked(path, data, keep_owner, progress, unchanged)
 }
 
+/// Whether a new version of the file at `path` could be given its owner and group, as [`replace_verified_same_owner_if`]
+/// asks of it; the file is not changed. Where both are the user's own, nothing is written for the answer. Elsewhere an
+/// empty file is made beside it, asked, and taken away again: which ids a new file gets, and may be given, is up to the
+/// folder and the volume.
+pub fn would_keep_owner(path: &Path) -> io::Result<bool> {
+    if FOREIGN_OWNER.with(Cell::get) {
+        return Ok(false);
+    }
+    let real = replace_target(path)?;
+    probe_owner(&real)
+}
+
+#[cfg(unix)]
+fn probe_owner(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let old = fs::metadata(path)?;
+    let own = (old.uid(), old.gid()) == (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+    // (tests: ask a new file also about one of the user's own, as for a file that is someone else's)
+    #[cfg(test)]
+    let own = own && !PROBE_OWN.with(Cell::get);
+    if own {
+        return Ok(true);
+    }
+    let (tmp, file) = create_temp_for(path)?;
+    drop(file);
+    let kept = keep_owner(&tmp, path);
+    match remove_temp(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(discard_temp(&tmp, e)),
+        _ => kept,
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_owner(_: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
 /// Why a file was not replaced: `unchanged` said no.
 pub const CHANGED_MEANWHILE: &str = "it changed while the new file was being made, so it was left as it is now; try again";
+/// Why a file was not replaced: the new one can't be given the old one's owner.
+pub const OWNER_NOT_KEPT: &str = "the file belongs to another user or group, which a rewrite would change";
 /// Why a file was not replaced: the new one can't be trusted.
 pub const READ_BACK_DIFFERENT: &str = "the new file read back different from what was written (a failing drive or connection?), so it did not replace the original, which was left as it was";
 
@@ -407,14 +476,19 @@ fn replace_checked(
 ) -> io::Result<bool> {
     let real = replace_target(path)?;
     let path = real.as_path();
-    let (tmp, _) = write_temp(path, Some(progress), &mut |w| write_chunks(w, data, REPLACE_CHUNK, progress))?;
+    let made = create_temp_for(path)?;
+    let (tmp, _) = write_temp_into(made, Some(progress), &mut |w| write_chunks(w, data, REPLACE_CHUNK, progress))?;
     // (before the mode is set: a file given to someone else can lose bits of it)
     match owned(&tmp, path) {
         Ok(true) => {}
-        other => {
-            let _ = fs::remove_file(&tmp);
-            return other;
+        Ok(false) => {
+            // (a copy that stays is an error, which names it)
+            return match remove_temp(&tmp) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(discard_temp(&tmp, io::Error::other(OWNER_NOT_KEPT))),
+                _ => Ok(false),
+            };
         }
+        Err(e) => return Err(discard_temp(&tmp, e)),
     }
     let checked = match keep_mode(&tmp, path).and_then(|()| same_content(&tmp, data, progress)) {
         Ok(true) => match unchanged(path) {
@@ -426,8 +500,7 @@ fn replace_checked(
         Err(e) => Err(e),
     };
     if let Err(e) = checked {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(discard_temp(&tmp, e));
     }
     sync_dir(parent_of(path));
     Ok(true)
@@ -443,15 +516,45 @@ fn keep_owner(tmp: &Path, path: &Path) -> io::Result<bool> {
     }
     let owner = |p: &Path| fs::metadata(p).map(|m| (m.uid(), m.gid()));
     let (old, new) = (owner(path)?, owner(tmp)?);
+    // (tests: the original is of a group the new file can't be given)
+    #[cfg(test)]
+    let old = if CHOWN_FAULT.with(Cell::get).is_some() { (old.0, old.1.wrapping_add(1)) } else { old };
     if old == new {
         return Ok(true);
     }
     // (a user may give their own file to another of their groups; only the system's administrator gives files away)
-    if let Err(e) = std::os::unix::fs::chown(tmp, (old.0 != new.0).then_some(old.0), (old.1 != new.1).then_some(old.1)) {
+    if let Err(e) = give_owner(tmp, (old.0 != new.0).then_some(old.0), (old.1 != new.1).then_some(old.1)) {
         log::info!("a new file for {} can't be given its owner and group ({e})", path.display());
         return Ok(false);
     }
     Ok(owner(tmp)? == old)
+}
+
+#[cfg(unix)]
+fn give_owner(tmp: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    #[cfg(test)]
+    match CHOWN_FAULT.with(Cell::get) {
+        Some(ChownFault::Refused) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Some(ChownFault::Ignored) => return Ok(()),
+        None => {}
+    }
+    std::os::unix::fs::chown(tmp, uid, gid)
+}
+
+/// Test fault injection: what the system does when [`keep_owner`] asks for another owner.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug)]
+enum ChownFault {
+    /// It says no.
+    Refused,
+    /// It says yes and changes nothing, as some network and removable volumes do.
+    Ignored,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CHOWN_FAULT: Cell<Option<ChownFault>> = const { Cell::new(None) };
+    static PROBE_OWN: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(not(unix))]
@@ -560,7 +663,7 @@ pub fn write_new_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -
     match publish_new(&tmp, path) {
         Ok(()) => {
             // (a hard link leaves the temp name behind, a second name of the file; a rename has taken it)
-            let _ = fs::remove_file(&tmp);
+            drop_temp_name(&tmp);
             Ok(())
         }
         Err(e) => Err(discard_temp(&tmp, e)),
@@ -652,8 +755,13 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: no free file name", first.display())))
     })();
-    let _ = fs::remove_file(&tmp);
-    r
+    match r {
+        Ok(path) => {
+            drop_temp_name(&tmp);
+            Ok(path)
+        }
+        Err(e) => Err(discard_temp(&tmp, e)),
+    }
 }
 
 /// Publish `tmp` at `path` without replacing a file there: by hard link, which is atomic. Where the volume has no hard
@@ -674,8 +782,8 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
     before_claim();
     OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(e) = fs::rename(tmp, path) {
-        let _ = fs::remove_file(path);
-        return Err(e);
+        // (the empty file that claimed the name)
+        return Err(discard_temp(path, e));
     }
     Ok(())
 }
@@ -712,9 +820,9 @@ pub fn is_at(file: &File, path: &Path) -> io::Result<bool> {
         {
             use winapi_util::{Handle, file::information};
             let (a, b) = (information(file)?, information(&Handle::from_path_any(path)?)?);
-            // (some volumes number no files: the length and the time have to do there)
-            if a.file_index() != 0 && b.file_index() != 0 {
-                return Ok(same_file_id((a.volume_serial_number(), a.file_index()), (b.volume_serial_number(), b.file_index())));
+            let ids = ((a.volume_serial_number(), a.file_index()), (b.volume_serial_number(), b.file_index()));
+            if let Some(same) = same_by_index((ours.len(), there.len()), ids.0, ids.1) {
+                return Ok(same);
             }
         }
         Ok(ours.len() == there.len() && ours.modified().ok() == there.modified().ok())
@@ -844,6 +952,17 @@ fn file_ids(a: &Path, b: &Path) -> io::Result<((u64, u64), (u64, u64))> {
     let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
     let (ia, ib) = (information(&ha)?, information(&hb)?);
     Ok(((ia.volume_serial_number(), ia.file_index()), (ib.volume_serial_number(), ib.file_index())))
+}
+
+/// What the lengths and the file indexes (each with its volume's serial number) say about whether two opens are of one
+/// file; `None` where the volume numbers no files.
+#[cfg(any(windows, test))]
+fn same_by_index(len: (u64, u64), a: (u64, u64), b: (u64, u64)) -> Option<bool> {
+    // On ReFS two files can share the 64-bit file index, so the lengths are compared first.
+    if len.0 != len.1 {
+        return Some(false);
+    }
+    (a.1 != 0 && b.1 != 0).then(|| same_file_id(a, b))
 }
 
 /// File index 0 is not a valid identity.
@@ -1304,6 +1423,75 @@ mod tests {
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
         assert!(replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true)).unwrap());
         assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"new".to_vec(), vec!["IMG_1.jpg".to_string()]));
+    }
+
+    /// Asking whether the owner would be kept changes nothing and leaves nothing beside the file.
+    #[test]
+    fn asking_about_the_owner_changes_nothing() {
+        let d = lcc_testkit::TempDir::new("safe-file-would-keep");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        assert!(would_keep_owner(&p).unwrap());
+        {
+            let _foreign = foreign_owner();
+            assert!(!would_keep_owner(&p).unwrap());
+        }
+        assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]));
+    }
+
+    /// The owner is the new file's own after `chown`, whatever the call answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_whose_new_file_does_not_get_the_owner_is_not_made() {
+        let d = lcc_testkit::TempDir::new("safe-file-chown");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        for fault in [ChownFault::Refused, ChownFault::Ignored] {
+            CHOWN_FAULT.with(|c| c.set(Some(fault)));
+            let replaced = replace_verified_same_owner_if(&p, b"new", &NoProgress, &mut |_| Ok(true));
+            CHOWN_FAULT.with(|c| c.set(None));
+            assert!(!replaced.unwrap(), "{fault:?}");
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]), "{fault:?}");
+        }
+    }
+
+    /// Where a new file has to be asked, it is made beside the file and taken away again, whatever the answer is.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_made_to_ask_about_the_owner_is_taken_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = lcc_testkit::TempDir::new("safe-file-probe");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        let only_the_file = (b"old".to_vec(), vec!["IMG_1.jpg".to_string()]);
+        let ask = |fault: Option<ChownFault>| {
+            PROBE_OWN.with(|c| c.set(true));
+            CHOWN_FAULT.with(|c| c.set(fault));
+            let kept = would_keep_owner(&p);
+            CHOWN_FAULT.with(|c| c.set(None));
+            PROBE_OWN.with(|c| c.set(false));
+            kept
+        };
+        for (fault, kept) in [(None, true), (Some(ChownFault::Refused), false), (Some(ChownFault::Ignored), false)] {
+            assert_eq!(ask(fault).unwrap(), kept, "{fault:?}");
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), only_the_file, "{fault:?}");
+        }
+        // a folder no file can be made in gives no answer (root writes into any folder)
+        if !rustix::process::geteuid().is_root() {
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            let kept = ask(None);
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!((fs::read(&p).unwrap(), names(d.path())), only_the_file);
+        }
+        // one that can't be taken away is an error that names it
+        FAIL_TEMP_REMOVAL.with(|c| c.set(true));
+        let kept = ask(Some(ChownFault::Refused));
+        FAIL_TEMP_REMOVAL.with(|c| c.set(false));
+        let left: Vec<_> = names(d.path()).into_iter().filter(|name| name != "IMG_1.jpg").collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let said = kept.unwrap_err().to_string();
+        assert!(said.contains(left[0].as_str()), "{said}");
     }
 
     #[test]
@@ -1817,5 +2005,131 @@ mod tests_streamed {
                 assert_eq!(e.to_string(), "the copy failed");
             }
         }
+    }
+}
+
+/// What stays beside a user's file when a write does not finish as it should.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests_leftovers {
+    use super::*;
+
+    /// While it lives, no temp file can be removed on this thread.
+    struct Stuck;
+
+    impl Stuck {
+        fn new() -> Stuck {
+            FAIL_TEMP_REMOVAL.with(|c| c.set(true));
+            Stuck
+        }
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            FAIL_TEMP_REMOVAL.with(|c| c.set(false));
+        }
+    }
+
+    fn temps(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "tmp")).collect()
+    }
+
+    fn named(e: &io::Error, dir: &Path) {
+        let left = temps(dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        let name = left[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(e.to_string().contains(&name), "the error does not name {name}: {e}");
+    }
+
+    #[test]
+    fn a_copy_that_stays_beside_the_original_is_named() {
+        let file = |name: &str| {
+            let d = lcc_testkit::TempDir::new(name);
+            let p = d.path().join("IMG_1.jpg");
+            fs::write(&p, b"old").unwrap();
+            (d, p)
+        };
+        let _stuck = Stuck::new();
+        // refused right before the rename
+        let (d, p) = file("safe-file-left-changed");
+        let e = replace_verified_if(&p, b"the new file", &mut |_| Ok(false)).unwrap_err();
+        named(&e, d.path());
+        // read back different
+        let (d, p) = file("safe-file-left-spoiled");
+        let e = {
+            let _spoil = spoil_written_files();
+            replace_verified(&p, b"the new file").unwrap_err()
+        };
+        named(&e, d.path());
+        // an owner that can't be kept (only Unix looks)
+        #[cfg(unix)]
+        {
+            let (d, p) = file("safe-file-left-foreign");
+            let _foreign = foreign_owner();
+            let e = replace_verified_same_owner_if(&p, b"the new file", &NoProgress, &mut |_| Ok(true)).unwrap_err();
+            named(&e, d.path());
+            assert_eq!(fs::read(&p).unwrap(), b"old");
+        }
+        // no free name for a new file
+        let (d, p) = file("safe-file-left-taken");
+        let e = write_new(&p, b"the new file").unwrap_err();
+        named(&e, d.path());
+    }
+
+    #[test]
+    fn a_length_that_differs_is_another_file_whatever_the_index_says() {
+        assert_eq!(same_by_index((3, 3), (1, 7), (1, 7)), Some(true));
+        assert_eq!(same_by_index((3, 4), (1, 7), (1, 7)), Some(false), "ReFS gives two files one 64-bit index");
+        assert_eq!(same_by_index((4, 3), (1, 7), (1, 7)), Some(false));
+        assert_eq!(same_by_index((3, 3), (1, 7), (1, 8)), Some(false));
+        assert_eq!(same_by_index((3, 3), (1, 7), (2, 7)), Some(false), "another volume");
+        assert_eq!(same_by_index((3, 3), (1, 0), (1, 0)), None, "no numbers: the caller looks at the times");
+        assert_eq!(same_by_index((3, 3), (1, 7), (1, 0)), None);
+    }
+
+    /// The new bytes are no more readable than the file they replace, also while they are being written.
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_of_a_private_file_is_private_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Watch<'a> {
+            dir: &'a Path,
+            modes: std::cell::RefCell<Vec<u32>>,
+        }
+        impl WriteProgress for Watch<'_> {
+            fn wrote(&self, _: usize) {
+                self.modes.borrow_mut().extend(temps(self.dir).iter().map(|t| fs::metadata(t).unwrap().permissions().mode() & 0o777));
+            }
+            fn read_back(&self, _: usize) {}
+            fn flushing(&self, flush: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+                flush()
+            }
+        }
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = lcc_testkit::TempDir::new("safe-file-private-temp");
+        let p = d.path().join("IMG_1.jpg");
+        fs::write(&p, b"old").unwrap();
+        for was in [0o600, 0o644, 0o444] {
+            fs::set_permissions(&p, fs::Permissions::from_mode(was)).unwrap();
+            let watch = Watch { dir: d.path(), modes: Default::default() };
+            assert!(replace_verified_same_owner_if(&p, b"the new file", &watch, &mut |_| Ok(true)).unwrap());
+            assert_eq!(*watch.modes.borrow(), [0o600], "while written over a file of mode {was:o}");
+            assert_eq!(mode(&p), was, "afterwards");
+
+            // the other replacing writer
+            let mut seen = Vec::new();
+            write_atomic_with(&p, &mut |w| {
+                seen.extend(temps(d.path()).iter().map(|t| mode(t)));
+                w.write_all(b"newer")
+            })
+            .unwrap();
+            assert_eq!(seen, [0o600], "while written over a file of mode {was:o}");
+            assert_eq!(mode(&p), was, "afterwards");
+        }
+        // a new file gets the usual mode, not a private one
+        let (usual, new) = (d.path().join("usual"), d.path().join("new"));
+        File::create(&usual).unwrap();
+        write_atomic(&new, b"x").unwrap();
+        assert_eq!(mode(&new), mode(&usual));
     }
 }

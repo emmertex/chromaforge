@@ -327,7 +327,13 @@ fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 ui.waits = (done, total) == ui.progress;
                 ui.progress = (done, total);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(if ui.waits { 10 } else { 0 }));
+            // (a stopped job's file is still being replaced on a slow drive: asked again in a while)
+            let next = match (reply.field("waiting") == true, ui.waits) {
+                (true, _) => again,
+                (false, true) => std::time::Duration::from_millis(10),
+                (false, false) => std::time::Duration::ZERO,
+            };
+            ctx.request_repaint_after(next);
         }
         // refused for now (a backup of the catalog is being made): the job waits
         Err(e) if app.session.embedded_job_running() => {

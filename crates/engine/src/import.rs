@@ -1414,9 +1414,9 @@ fn note_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, value: V
     }
 }
 
-/// [`note_content`] for what photo `id`'s file was before the app wrote metadata into it
-/// ([`Photo::earlier_content_hash`]): the card's file is still that, and is the same photo. A photo whose file has
-/// this content now comes first, whichever is noted first.
+/// [`note_content`] for the photo's file in its other form ([`Photo::other_content_hash`]), such as what it was before
+/// the app wrote metadata into it: the card's file is still that, and is the same photo. A photo whose file has this
+/// content now comes first, whichever is noted first.
 fn note_earlier_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, value: V) {
     by_hash.entry(crate::sync::base_hash(key).to_string()).or_insert((false, value));
 }
@@ -1432,7 +1432,7 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
     }
     let asked = |h: &&str| wanted.contains(crate::sync::base_hash(h));
     for p in library.photos().filter(|p| !p.local) {
-        let earlier = p.earlier_content_hash();
+        let earlier = p.other_content_hash();
         let (now, earlier) = (p.content_hash.as_deref().filter(asked), earlier.as_deref().filter(asked));
         if (now.is_none() && earlier.is_none()) || trashed_file_still_there(p, lib_dir) {
             continue;
@@ -2106,7 +2106,7 @@ impl Prepared {
                 (Some(hash), _) => note_content(&mut hashes, hash, photo.id),
                 _ => {}
             }
-            if let Some(earlier) = photo.earlier_content_hash() {
+            if let Some(earlier) = photo.other_content_hash() {
                 match &photo.source {
                     Source::File { path } if photo.deleted => note_earlier_content(&mut trashed, &earlier, (photo.id, path.as_str())),
                     _ => note_earlier_content(&mut hashes, &earlier, photo.id),
@@ -2419,7 +2419,7 @@ impl ImportJob {
                     _ => note_content(&mut by_hash, h, Some(p.id)),
                 }
                 // (and what its file was before the app wrote metadata into it)
-                if let Some(earlier) = p.earlier_content_hash() {
+                if let Some(earlier) = p.other_content_hash() {
                     match &p.source {
                         Source::File { path } if p.deleted => note_earlier_content(&mut trashed, &earlier, (p.id, path.clone())),
                         _ => note_earlier_content(&mut by_hash, &earlier, Some(p.id)),
@@ -3573,24 +3573,6 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
         }
 }
 
-/// The ops that make photo `id` describe the file at `path`, of content `hash`, which it follows from now on, when that is
-/// its file as it was before the app wrote metadata into it: the size and the content, and no embedded-metadata baseline
-/// (it was of the file that is gone, and would call the metadata this one has a change). None for any other file.
-fn earlier_file_ops(cat: &lcc_catalog::Catalog, id: PhotoId, path: &str, hash: &str) -> Vec<Op> {
-    let Some(p) = cat.photo(id) else { return Vec::new() };
-    let Some(earlier) = p.earlier_content_hash().filter(|h| crate::sync::base_hash(h) == hash) else { return Vec::new() };
-    let content = Op::SetContent {
-        id,
-        width: p.width,
-        height: p.height,
-        file_size: std::fs::metadata(path).map_or(p.file_size, |m| m.len()),
-        content_hash: Some(earlier),
-        preview_only: p.preview_only.clone(),
-        preview_checked: p.preview_checked.clone(),
-    };
-    vec![content, Op::SetEmbeddedStamp { id, stamp: None }]
-}
-
 /// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
 /// that the import is done with (one already gone is fine).
 pub(crate) fn remove_temporaries(files: &[String]) {
@@ -3669,6 +3651,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         }
     };
     let mut ops = Vec::new();
+    // restored photos that follow a file that is a written copy of theirs ([`crate::UndoEntry::repointed`])
+    let mut repointed: Vec<PhotoId> = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
     // plug-in fields from sidecars: into the plug-ins' data once the photos are catalogued
@@ -3689,7 +3673,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
             if let Some(h) = &p.content_hash {
                 note_content(&mut trash_content, h, p.id);
             }
-            if let Some(h) = p.earlier_content_hash() {
+            if let Some(h) = p.other_content_hash() {
                 note_earlier_content(&mut trash_content, &h, p.id);
             }
             if let Source::File { path } = &p.source {
@@ -3700,7 +3684,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // "Don't Import Suspected Duplicates" off: contents already in the library (or earlier in this
     // import), so a copy gets its own `<hash>:dup<id>` key, as Photo > Duplicate does
     // (with what a file was before the app wrote metadata into it: its previews are kept under that)
-    let contents = |p: &Photo| p.content_hash.clone().into_iter().chain(p.earlier_content_hash());
+    let contents = Photo::content_hashes;
     let mut live_hash: std::collections::HashSet<String> =
         if opts.import_duplicates { s.catalog.photos().filter(|p| !p.deleted).flat_map(|p| contents(p)).collect() } else { Default::default() };
     // A photo in Recently Deleted keeps its key too (unless "Import as new" replaces it): a file
@@ -3775,7 +3759,9 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                                 && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
-                                ops.extend(hash.as_deref().map(|h| earlier_file_ops(&s.catalog, id, &path, h)).unwrap_or_default());
+                                if crate::embedded_sync::repoint_written_copy(&s.catalog, id, &path, hash.as_deref(), &mut ops) {
+                                    repointed.push(id);
+                                }
                             }
                             report.restored.push(id.0);
                         }
@@ -4048,7 +4034,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        && let Err(e) = s.commit_repointing(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }, repointed)
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback_logged);

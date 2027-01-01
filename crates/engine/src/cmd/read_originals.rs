@@ -403,11 +403,13 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
     let (mut ops, mut hashed) = (Vec::new(), Vec::new());
     let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut out = ReadOriginals::default();
-    let mut hashes: std::collections::HashMap<String, PhotoId> = s
-        .catalog
-        .photos()
-        .filter(|p| p.copy_of.is_none())
-        .filter_map(|p| p.content_hash.as_deref().map(|h| (crate::sync::base_hash(h).to_string(), p.id)))
+    // (a file's other form, before or after a metadata write, is the photo's too; one that has a content now goes first,
+    // as the later entry)
+    let originals = || s.catalog.photos().filter(|p| p.copy_of.is_none());
+    let key = |h: String, id: PhotoId| (crate::sync::base_hash(&h).to_string(), id);
+    let mut hashes: std::collections::HashMap<String, PhotoId> = originals()
+        .filter_map(|p| p.other_content_hash().map(|h| key(h, p.id)))
+        .chain(originals().filter_map(|p| p.content_hash.clone().map(|h| key(h, p.id))))
         .collect();
     for (item, info) in results {
         let Ok(info) = info else {
@@ -669,6 +671,17 @@ mod tests {
         assert_eq!(r["duplicates"], json!([{"id": 2, "sameAs": 1}]), "{r}");
         assert_eq!(s.catalog.len(), 2, "both records are kept");
         assert_eq!(r["remaining"], 0, "the duplicate is read, not listed again: {r}");
+    }
+
+    /// A copy of a file as it was before the app wrote metadata into it is the same photo.
+    #[test]
+    fn a_read_original_that_another_photo_was_written_from_is_reported_as_a_duplicate() {
+        let mut written = unread_photo(1, "/x/a.NEF");
+        written.content_hash = Some("hash-after".into());
+        written.rewritten = Some(Box::new(lcc_catalog::Rewritten { from: "hash-/y/a.NEF".into(), to: "hash-after".into() }));
+        let mut s = session_with(vec![written, unread_photo(2, "/y/a.NEF")], probe_hashing(Arc::new(AtomicUsize::new(0))));
+        let r = s.execute("library.readOriginals", &json!({})).unwrap();
+        assert_eq!(r["duplicates"], json!([{"id": 2, "sameAs": 1}]), "{r}");
     }
 
     #[test]
