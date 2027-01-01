@@ -120,8 +120,17 @@ fn size_changed(len: u64, got: u64, at_end: bool) -> Option<&'static str> {
 }
 
 /// An export's reason `why` about the photo, file or parameter `name`, kept so that a frontend can show the reason translated.
-pub(crate) fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String {
+fn per_file(name: &dyn std::fmt::Display, why: &dyn std::fmt::Display) -> String {
     crate::said::message("{name}: {why}", &[("name", name), ("why", why)])
+}
+
+/// A render's reason `why` with the photo's file `name` before it, unless the reason already starts with that name (as
+/// Denoise's and the export's size refusals do).
+pub(crate) fn naming(name: &str, why: String) -> String {
+    match why.strip_prefix(name) {
+        Some(rest) if rest.starts_with(": ") => why,
+        _ => per_file(&name, &why),
+    }
 }
 
 /// The folder of `path`, made (with its parents) if it is not there: the one place a writer makes the folder of a file
@@ -9146,6 +9155,18 @@ mod tests {
     /// A saved spot with no room for its buffers fails the output, rather than be left out of it: nothing is written, a
     /// file already there stays as it is, and the same export writes it once there is room. The preview on screen still
     /// renders without the spot.
+    #[test]
+    fn a_reason_is_named_once_and_stays_translatable() {
+        let named = super::naming("a.jpg", "a.jpg: no model".to_string());
+        assert_eq!(named, "a.jpg: no model", "already named");
+        for why in ["no model", "a.jpg is unreadable", "a.jpg.bak: gone", "b.jpg: gone"] {
+            let named = super::naming("a.jpg", why.to_string());
+            assert_eq!(named, format!("a.jpg: {why}"));
+            let said = crate::said::recall(&named).expect("kept for the frontend to translate");
+            assert_eq!(said.template, "{name}: {why}");
+        }
+    }
+
     #[test]
     fn a_saved_spot_too_large_for_memory_fails_the_export_and_writes_nothing() {
         let mut s = crate::Session::with_demo();

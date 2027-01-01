@@ -353,7 +353,7 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
         let o = image_options(g, r.long_edge, r.large);
         let name = s.catalog.photo(id).map_or_else(|| r.path.clone(), |p| p.file_name.clone());
         // a video clip shows as its poster frame (the page's image), not a movie under the image's name
-        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, crate::export::per_file(&name, &e)))?;
+        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, crate::export::naming(&name, e)))?;
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
@@ -488,14 +488,14 @@ impl WebJob {
                 return Err("web gallery cancelled".into());
             }
             let photo = im.work.photo;
-            let e = im.work.run().map_err(|e| crate::export::per_file(&im.name, &e))?;
+            let e = im.work.run().map_err(|e| crate::export::naming(&im.name, e))?;
             for w in &e.warnings {
                 let line = super::publish::named_warning(&e.file_name, w);
                 if seen.insert((photo, line.clone())) {
                     warnings.push(line);
                 }
             }
-            let file = e.into_contents().map_err(|e| crate::export::per_file(&im.name, &e))?;
+            let file = e.into_contents().map_err(|e| crate::export::naming(&im.name, e))?;
             rendered.push((im.path, file, im.created));
         }
         progress(total.saturating_sub(1), total);

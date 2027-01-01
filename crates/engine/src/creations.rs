@@ -869,7 +869,7 @@ fn prepare(
         let name = photo.file_name.clone();
         let job = s
             .export_job(id, size.side, size.side, OutputSpace::Srgb, depth)
-            .map_err(|why| PrepareError::Failed(crate::export::per_file(&name, &why)))?;
+            .map_err(|why| PrepareError::Failed(crate::export::naming(&name, why)))?;
         jobs.push((key, job));
     }
     Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, &shapes, dpi), finish: None, scratch, width, held })
@@ -945,7 +945,7 @@ pub fn run_jobs_watched(
             let (mut image, d) = image.map_err(|why| {
                 // the file name, which a person can look for, rather than the library's number for the photo
                 let name = infos.get(&key).map_or(key.as_str(), |i| i.filename.as_str());
-                RenderStop::Failed(crate::export::per_file(&name, &why))
+                RenderStop::Failed(crate::export::naming(name, why))
             })?;
             if let Some(finish) = &finish {
                 finish.apply8(&mut image);
