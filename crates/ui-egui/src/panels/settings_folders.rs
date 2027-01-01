@@ -9,6 +9,9 @@ use crate::widgets::register;
 
 const REFRESH_SECS: f64 = 2.0;
 
+/// The width a folder's path is given where the page has it.
+const PATH_W: f32 = 380.0;
+
 fn entry(id: &str, label: &str, path: Option<String>, custom: bool, change: bool, reset: bool, note: &str) -> Value {
     json!({"id": id, "label": label, "path": path, "custom": custom, "change": change, "reset": reset, "note": note})
 }
@@ -206,13 +209,21 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 None if id == "library" => tr("In memory (nothing is saved)").to_string(),
                 None => tr("None").to_string(),
             };
-            let label = egui::Label::new(RichText::new(&text).color(if path.is_some() { t.text } else { t.text_dim })).truncate();
-            let l = ui.allocate_ui(egui::vec2(380.0, 20.0), |ui| ui.add(label)).inner.on_hover_text(&text);
+            let label = egui::Label::new(RichText::new(&text).color(if path.is_some() { t.text } else { t.text_dim }));
+            let width = ui.available_width();
+            let l = if width < PATH_W {
+                // a phone has no pointer to hover for the rest of a shortened path: all of it, on as many lines as it takes
+                ui.vertical(|ui| ui.add(label.wrap())).inner
+            } else {
+                ui.allocate_ui(egui::vec2(PATH_W, 20.0), |ui| ui.add(label.truncate())).inner.on_hover_text(&text)
+            };
             register(ui.ctx(), format!("label:folder-{id}"), l.rect);
         });
         let (change, reset) = (f["change"].as_bool().unwrap_or(false), f["reset"].as_bool().unwrap_or(false));
         crate::dialog_frame::control_row(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            // a phone: the note goes under the buttons, where it has the whole column to wrap in
+            let narrow = ui.available_width() < PATH_W;
             let change_label = if id == "cameraRoll" { "Import…" } else { "Change…" };
             if change && crate::widgets::text_button(ui, &format!("folderChange-{id}"), change_label, false).clicked() {
                 action = Some((id.to_string(), false));
@@ -236,7 +247,17 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             } else {
                 tr(note).to_string()
             };
-            ui.label(RichText::new(note).size(11.0).color(t.text_dim));
+            let note = egui::Label::new(RichText::new(note).size(11.0).color(t.text_dim)).wrap();
+            let r = if narrow {
+                if change || reset || f["watch"].is_boolean() {
+                    ui.end_row();
+                }
+                // (a block of its own: text wrapped in the row itself has its lines a button's height apart)
+                ui.vertical(|ui| ui.add(note)).inner
+            } else {
+                ui.add(note)
+            };
+            register(ui.ctx(), format!("note:folder-{id}"), r.rect);
         });
     }
     if let Some((id, reset)) = action {
@@ -311,6 +332,84 @@ mod tests {
         let r = app.run("app.allFilesAccess", json!({})).unwrap();
         assert_eq!(r["granted"], json!(true));
         assert!(granted.load(Ordering::Relaxed));
+    }
+
+    /// Settings > Folders in a window `size` large, as a phone offers it (camera roll, storage access) and with an export folder whose path is wider than a phone.
+    fn folders_page(size: [f32; 2]) -> crate::headless::Headless {
+        let services = crate::Services {
+            camera_roll: Some(Box::new(|| Err("none in a test".into()))),
+            storage_access: Some(crate::StorageAccess { granted: Box::new(|| false), ask: Box::new(|| Ok(())) }),
+            ..Default::default()
+        };
+        let mut h = crate::headless::Headless::new(LccApp::new(lcc_engine::Session::new(), services), size, 1.0);
+        let t = std::time::Duration::from_secs(20);
+        let dir = std::env::temp_dir().join("a-folder-with-a-long-name".repeat(6)).display().to_string();
+        for (command, params) in
+            [("view.modernLayout", json!({"on": true})), ("app.exportFolder", json!({"dir": dir})), ("app.settings", json!({"tab": "folders"}))]
+        {
+            let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+        }
+        h.settle(std::time::Duration::from_secs(120));
+        h
+    }
+
+    #[test]
+    fn the_folders_page_fits_a_phone() {
+        let h = folders_page([384.0, 832.0]);
+        let page = h.app.widgets.iter().find(|(w, _)| w == "settings:rows").map(|(_, r)| *r).expect("the page");
+        let shown: Vec<_> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("label:folder-") || w.starts_with("note:folder-")).collect();
+        for id in ["export", "cameraRoll", "deviceStorage"] {
+            assert!(shown.iter().any(|(w, _)| *w == format!("note:folder-{id}")), "{id}: {shown:?}");
+        }
+        assert!(shown.iter().any(|(w, _)| w == "label:folder-export"), "{shown:?}");
+        for (id, r) in shown {
+            assert!(r.left() >= page.left() && r.right() <= page.right(), "{id} {r:?} leaves the page {page:?}");
+        }
+    }
+
+    /// A phone cannot hover for the rest of a shortened path, so the page shows all of it, and a finger reaches its end.
+    #[test]
+    fn a_phone_shows_whole_paths_and_scrolls_to_the_last_folder() {
+        let mut h = folders_page([384.0, 832.0]);
+        let rect = |h: &crate::headless::Headless, id: &str| h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r);
+        let (one, path) = (rect(&h, "label:folder-library").expect("a short one"), rect(&h, "label:folder-export").expect("the long path"));
+        assert!(path.height() >= 3.0 * one.height(), "the path takes the lines it needs: {path:?}, one line {one:?}");
+
+        let last = folders(&mut h.app).as_array().and_then(|l| l.last()).map(|f| format!("note:folder-{}", f["id"].as_str().unwrap_or_default()));
+        let last = last.expect("a folder");
+        let page = rect(&h, "settings:rows").expect("the page");
+        let t = std::time::Duration::from_secs(20);
+        // (the offer to add the camera roll lies over Settings until it is answered)
+        let r = h.request("ui.clickWidget", json!({"id": "button:cameraRollNotNow"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(t);
+        for _ in 0..12 {
+            // one finger, as Android sends it: a touch and the pointer it moves
+            for k in 0..=8 {
+                let pos = egui::pos2(page.center().x, 700.0 - 60.0 * k as f32);
+                let phase = [egui::TouchPhase::Start, egui::TouchPhase::Move, egui::TouchPhase::End][usize::from(k > 0) + usize::from(k == 8)];
+                let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase, pos, force: None };
+                h.app.synthetic.extend([touch, egui::Event::PointerMoved(pos)]);
+                if k % 8 == 0 {
+                    let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::default());
+                    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: k == 0, modifiers });
+                }
+                h.step();
+            }
+            h.settle(t);
+        }
+        let r = rect(&h, &last).expect("the last note is drawn");
+        assert!(r.top() >= page.top() && r.bottom() <= page.bottom(), "{last} {r:?} can be read in {page:?}");
+    }
+
+    #[test]
+    fn a_wide_folders_page_gives_a_path_its_usual_width() {
+        let h = folders_page([1280.0, 800.0]);
+        let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).expect("drawn");
+        let path = rect("label:folder-export");
+        assert!(path.width() > 360.0 && path.width() <= 380.0, "{path:?}");
+        assert!(rect("note:folder-export").left() > path.left() + 60.0, "the note stays after the buttons");
     }
 
     #[test]
