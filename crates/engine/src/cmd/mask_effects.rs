@@ -360,13 +360,9 @@ fn name_of(p: &Value, key: &str, c: &str) -> Result<String> {
     str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing `{key}`")))
 }
 
-fn strings(p: &Value, key: &str) -> Option<Vec<String>> {
-    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-}
-
 /// The names a command acts on: `names: [...]` or `name`.
 fn names_param(p: &Value, c: &str) -> Result<Vec<String>> {
-    match strings(p, "names").filter(|v| !v.is_empty()) {
+    match super::lenient_strs(p, "names").filter(|v| !v.is_empty()) {
         Some(v) => Ok(v),
         None => name_param(p, c).map(|n| vec![n]),
     }
@@ -489,12 +485,13 @@ fn apply_effect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // the next mask made with this tool starts with the effect
     if p.get("remember").and_then(Value::as_bool).unwrap_or(true) {
+        let before = s.mask_tool_effects.clone();
         for m in d.masks.iter().filter(|m| ids.contains(&m.id)) {
             if let Some(tool) = mask_tool(m) {
                 s.mask_tool_effects.insert(tool, effect.name.clone());
             }
         }
-        s.save_prefs()?;
+        super::save_prefs_or_restore(s, |s| &mut s.mask_tool_effects, before)?;
     }
     Ok(json!({"name": effect.name, "masks": ids, "photos": photos, "brush": effect.brush}))
 }
@@ -539,8 +536,9 @@ fn save_effect(s: &mut Session, p: &Value) -> Result<Value> {
         point_colors,
         ..Default::default()
     };
+    let before = s.mask_effects.clone();
     upsert(s, e.normalized());
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok(list(s))
 }
 
@@ -553,6 +551,7 @@ fn update_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mask = selected_mask(s, p, C)?;
     let (adjust, point_colors) = (mask.adjust, mask.point_colors.clone());
     let brush = brush_param(p, C)?;
+    let before = s.mask_effects.clone();
     let e = s.mask_effects.get_mut(i).ok_or_else(|| bad(C, format!("no effect `{name}`")))?;
     let mut next = MaskEffect { adjust, point_colors, extra: Map::new(), ..e.clone() };
     if let Some(f) = p.get("fields").filter(|v| !v.is_null()) {
@@ -565,7 +564,7 @@ fn update_effect(s: &mut Session, p: &Value) -> Result<Value> {
         next.brush = brush;
     }
     *e = next.normalized();
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok(list(s))
 }
 
@@ -577,6 +576,7 @@ fn rename_effect(s: &mut Session, p: &Value) -> Result<Value> {
     if position(s, &to).is_some_and(|j| j != i) {
         return Err(bad(C, format!("an effect named `{to}` exists already")));
     }
+    let before = (s.mask_effects.clone(), s.mask_tool_effects.clone());
     if let Some(e) = s.mask_effects.get_mut(i) {
         e.name = to.clone();
     }
@@ -585,7 +585,7 @@ fn rename_effect(s: &mut Session, p: &Value) -> Result<Value> {
             *v = to.clone();
         }
     }
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.mask_effects, s.mask_tool_effects) = before)?;
     Ok(list(s))
 }
 
@@ -606,8 +606,9 @@ fn duplicate_effect(s: &mut Session, p: &Value) -> Result<Value> {
         Some(t) => t.to_string(),
         None => free_name(s, &format!("{} copy", e.name)),
     };
+    let before = s.mask_effects.clone();
     s.mask_effects.push(MaskEffect { name: to.clone(), favorite: false, ..e });
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     let mut out = list(s);
     out["name"] = json!(to);
     Ok(out)
@@ -619,9 +620,10 @@ fn delete_effect(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(missing) = names.iter().find(|n| position(s, n).is_none()) {
         return Err(bad(C, format!("no effect `{missing}`")));
     }
+    let before = (s.mask_effects.clone(), s.mask_tool_effects.clone());
     s.mask_effects.retain(|x| !names.iter().any(|n| n.eq_ignore_ascii_case(&x.name)));
     s.mask_tool_effects.retain(|_, v| !names.iter().any(|n| n.eq_ignore_ascii_case(v)));
-    s.save_prefs()?;
+    super::save_prefs_or_undo(s, |s| (s.mask_effects, s.mask_tool_effects) = before)?;
     Ok(list(s))
 }
 
@@ -633,12 +635,13 @@ fn favorite_effect(s: &mut Session, p: &Value) -> Result<Value> {
         idx.push(effect_index(s, n, C)?);
     }
     let want = p.get("favorite").and_then(Value::as_bool);
+    let before = s.mask_effects.clone();
     for i in idx {
         if let Some(e) = s.mask_effects.get_mut(i) {
             e.favorite = want.unwrap_or(!e.favorite);
         }
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok(list(s))
 }
 
@@ -652,12 +655,13 @@ fn set_group(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // an existing group's spelling wins
     let group = s.mask_effects.iter().map(|e| &e.group).find(|g| g.eq_ignore_ascii_case(&group)).cloned().unwrap_or(group);
+    let before = s.mask_effects.clone();
     for i in idx {
         if let Some(e) = s.mask_effects.get_mut(i) {
             e.group = group.clone();
         }
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok(list(s))
 }
 
@@ -665,6 +669,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.renameEffectGroup";
     let group = name_of(p, "group", C)?;
     let to = str_param(p, "to").map(|g| g.trim().to_string()).ok_or_else(|| bad(C, "missing `to` (\"\" = ungroup)"))?;
+    let before = s.mask_effects.clone();
     let mut n = 0;
     for e in s.mask_effects.iter_mut().filter(|e| e.group.eq_ignore_ascii_case(&group)) {
         e.group = to.clone();
@@ -673,13 +678,14 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(bad(C, format!("no group `{group}`")));
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_effects, before)?;
     Ok(list(s))
 }
 
 fn tool_effect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "mask.toolEffect";
     let tool = name_of(p, "tool", C)?;
+    let before = s.mask_tool_effects.clone();
     match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => {
             let i = effect_index(s, n, C)?;
@@ -690,7 +696,7 @@ fn tool_effect(s: &mut Session, p: &Value) -> Result<Value> {
             s.mask_tool_effects.remove(&tool);
         }
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.mask_tool_effects, before)?;
     Ok(json!({"toolEffects": s.mask_tool_effects}))
 }
 
@@ -722,8 +728,9 @@ fn style_brush(s: &mut Session, p: &Value) -> Result<Value> {
     s.set_develop(id, d, &format!("Style Brush: {}", effect.name))?;
     s.active_mask = Some(next);
     if p.get("remember").and_then(Value::as_bool).unwrap_or(true) {
+        let before = s.mask_tool_effects.clone();
         s.mask_tool_effects.insert("brush".into(), effect.name.clone());
-        s.save_prefs()?;
+        super::save_prefs_or_restore(s, |s| &mut s.mask_tool_effects, before)?;
     }
     Ok(json!({"name": effect.name, "activeMask": next, "brush": effect.brush}))
 }

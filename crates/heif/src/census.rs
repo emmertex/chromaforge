@@ -1,5 +1,5 @@
 //! Caps on `ipma` and `iloc` box payloads before `heic-rs` parses them.
-//! `heic-rs =0.1.4` rescans seen item ids per `ipma` entry (O(n^2)) and re-decodes method-2
+//! `heic-rs =0.2.1` rescans seen item ids per `ipma` entry (O(n^2)) and re-decodes method-2
 //! `iloc` sources per extent.
 
 use heic_rs::boxes::BoxIter;

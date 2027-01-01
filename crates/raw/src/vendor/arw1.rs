@@ -13,6 +13,7 @@
 //!   JPEG: a Huffman-coded bit length `s`, then `s` bits, a leading 0 bit meaning a negative difference.
 //! - The Huffman code is fixed, see [`CODES`]. Every decoded sample must stay in 0..4096.
 
+use super::pef::Bits;
 use crate::{RawError, Result};
 
 /// The fixed prefix code, in code order: `(code length, difference bit length)`. Codes are consecutive from all zeros,
@@ -56,37 +57,6 @@ fn lookup() -> Vec<(u8, u8)> {
     table
 }
 
-struct Bits<'a> {
-    src: &'a [u8],
-    pos: usize,
-    acc: u64,
-    n: u32,
-}
-
-impl Bits<'_> {
-    /// Keep at least 32 bits in the accumulator; past the end, zeros (callers check [`Bits::overrun`]).
-    fn fill(&mut self) {
-        while self.n <= 56 {
-            let b = self.src.get(self.pos).copied().unwrap_or(0);
-            self.pos += 1;
-            self.acc |= u64::from(b) << (56 - self.n);
-            self.n += 8;
-        }
-    }
-    fn peek(&mut self, k: u32) -> u32 {
-        self.fill();
-        (self.acc >> (64 - k)) as u32
-    }
-    fn skip(&mut self, k: u32) {
-        self.acc <<= k;
-        self.n -= k;
-    }
-    /// More bits consumed than the strip holds (with a few bytes of slack for the look-ahead).
-    fn overrun(&self) -> bool {
-        self.pos.saturating_sub(self.n as usize / 8) > self.src.len()
-    }
-}
-
 /// Decode a `w` × `h` image from an ARW1 strip (coded as `h + 8` rows).
 pub(crate) fn decode(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     let n = w.checked_mul(h).filter(|n| *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
@@ -99,7 +69,7 @@ pub(crate) fn decode(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
     })?;
     let table = lookup();
     let mut cols = vec![0u16; n];
-    let mut bits = Bits { src, pos: 0, acc: 0, n: 0 };
+    let mut bits = Bits::new(src);
     let mut sum: i32 = 0;
     for x in (0..w).rev() {
         for y in (0..coded_h).step_by(2).chain((1..coded_h).step_by(2)) {

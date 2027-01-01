@@ -958,6 +958,7 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
     let mut have: std::collections::HashSet<(String, String)> = s.export_presets.iter().map(|x| key(&x.name, &x.params)).collect();
     let mut rows = Vec::new();
     let mut changed = false;
+    let before = s.export_presets.clone();
     for f in found.into_iter().take(MAX_PRESETS) {
         if have.contains(&key(&f.preset.name, &f.preset.params)) {
             rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.preset.unmapped, "skipped": true}));
@@ -973,7 +974,7 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
         }
     }
     if changed {
-        s.save_prefs()?;
+        super::save_prefs_or_restore(s, |s| &mut s.export_presets, before)?;
     }
     Ok(rows)
 }
@@ -1070,11 +1071,7 @@ fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Resul
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "export.exportPresets";
-    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing `path`"))?;
-    let mut path = std::path::PathBuf::from(path);
-    if path.extension().is_none() {
-        path.set_extension(EXPORT_PRESET_EXT);
-    }
+    let path = super::export_path(p, EXPORT_PRESET_EXT).ok_or_else(|| bad(C, "missing `path`"))?;
     let names = strict_strings(p, "names", C, "preset names")?;
     let chosen: Vec<ExportPreset> = s
         .export_presets
@@ -1088,9 +1085,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let count = chosen.len();
     let text =
         serde_json::to_string_pretty(&PresetFile { format: FILE_FORMAT.into(), version: 1, presets: chosen }).map_err(|e| bad(C, e.to_string()))?;
-    let target = path.to_string_lossy().to_string();
-    s.check_write_target(&target).map_err(|e| bad(C, e))?;
-    crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
+    let target = super::write_export(s, &path, text.as_bytes(), C)?;
     Ok(json!({"path": target, "count": count}))
 }
 
@@ -1104,10 +1099,11 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if !new.eq_ignore_ascii_case(&name) && s.export_presets.iter().any(|x| x.name.eq_ignore_ascii_case(&new)) {
         return Err(bad(C, format!("an export preset `{new}` already exists")));
     }
+    let before = s.export_presets.clone();
     let x =
         s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(C, format!("no user export preset `{name}`")))?;
     x.name = new;
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.export_presets, before)?;
     s.execute("export.presets", &json!({}))
 }
 

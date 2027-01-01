@@ -980,9 +980,19 @@ pub struct SpotLayout {
     pub flat: bool,
 }
 
-/// `spot`'s layout in a `w × h` output of `frame` (`ppl` = output pixels per long-edge unit);
-/// `None` when it has no points or its box misses the image.
-pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<SpotLayout> {
+/// A spot's stroke in output pixels, and the box around it, not yet clipped to the image.
+pub(crate) struct Extent {
+    r: f32,
+    pts: Vec<(f32, f32)>,
+    reach: f32,
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+}
+
+/// `spot`'s extent in a `w × h` output of `frame`; `None` when it has no points.
+pub(crate) fn extent(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<Extent> {
     let to_out = frame.norm_to_out(w, h);
     let r = radius_px(spot.size, ppl) as f32;
     let pts: Vec<(f32, f32)> = spot
@@ -994,6 +1004,25 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
         })
         .collect();
     pts.first()?;
+    // a rebuilt area grows by itself, to take in an object's soft edge
+    let reach = if synthesises(spot) { r * GROW + 1.0 } else { r };
+    // Bounding box of the stroke.
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in &pts {
+        x0 = x0.min(p.0 - reach);
+        y0 = y0.min(p.1 - reach);
+        x1 = x1.max(p.0 + reach);
+        y1 = y1.max(p.1 + reach);
+    }
+    let pad = box_pad(spot) * r;
+    Some(Extent { r, pts, reach, left: x0 - pad, top: y0 - pad, right: x1 + pad, bottom: y1 + pad })
+}
+
+/// `spot`'s layout in a `w × h` output of `frame` (`ppl` = output pixels per long-edge unit);
+/// `None` when it has no points or its box misses the image.
+pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<SpotLayout> {
+    let Extent { r, pts, reach, left, top, right, bottom } = extent(spot, frame, w, h, ppl)?;
+    let to_out = frame.norm_to_out(w, h);
     let fill = synthesises(spot);
     let flat = spot.mode == SpotMode::Flat;
     let offset = if !reads_a_source(spot) {
@@ -1005,19 +1034,8 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
             ((b.x - a.x) as f32, (b.y - a.y) as f32)
         })
     };
-    // a rebuilt area grows by itself, to take in an object's soft edge
-    let reach = if fill { r * GROW + 1.0 } else { r };
-    // Bounding box of the stroke.
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &pts {
-        x0 = x0.min(p.0 - reach);
-        y0 = y0.min(p.1 - reach);
-        x1 = x1.max(p.0 + reach);
-        y1 = y1.max(p.1 + reach);
-    }
-    let pad = box_pad(spot) * r;
-    let (bx0, by0) = (((x0 - pad).floor().max(0.0)) as usize, ((y0 - pad).floor().max(0.0)) as usize);
-    let (bx1, by1) = (((x1 + pad).ceil() as usize).min(w), ((y1 + pad).ceil() as usize).min(h));
+    let (bx0, by0) = ((left.floor().max(0.0)) as usize, (top.floor().max(0.0)) as usize);
+    let (bx1, by1) = ((right.ceil() as usize).min(w), (bottom.ceil() as usize).min(h));
     if bx1 <= bx0 || by1 <= by0 {
         return None;
     }
@@ -1415,15 +1433,26 @@ fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u
 
 /// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit.
 pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
-    apply_skipping(img, spots, frame, ppl, &[], &[], Process::LATEST);
+    apply_skipping(img, spots, frame, ppl, 1.0, &[], &[], Process::LATEST);
 }
 
 /// [`apply`], leaving out the spots marked in `skip` (generative spots whose patch was composited
 /// already, see [`crate::genpatch`]); the caller also marks a generative spot that has no patch (not generated yet, moved
 /// since, or its file missing): it changes nothing, with no content-aware stand-in.
 /// Content-Aware networks make the hole's pixels and copy nothing, so `_avoid` (face boxes in output pixels) is unused;
-/// kept for the callers.
-pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], _avoid: &[[f32; 4]], process: Process) {
+/// kept for the callers. A spot whose working buffers don't fit in memory is left out ([`crate::spot_memory`]);
+/// `detail_scale` is the output's pixels per photo pixel, by which its size at full resolution is known.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_skipping(
+    img: &mut Rgb32f,
+    spots: &[Spot],
+    frame: &Frame,
+    ppl: f64,
+    detail_scale: f32,
+    skip: &[bool],
+    _avoid: &[[f32; 4]],
+    process: Process,
+) {
     if spots.is_empty() {
         return;
     }
@@ -1433,10 +1462,11 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         if skip.get(k).copied().unwrap_or(false) {
             continue;
         }
-        let Some(SpotLayout { r, pts, offset, bx: bx0, by: by0, bw, bh, inner, reach, opacity, heal, fill, flat }) = layout(spot, frame, w, h, ppl)
-        else {
+        let Some(laid) = layout(spot, frame, w, h, ppl) else { continue };
+        if !crate::spot_memory::fits(spot, &laid, frame, w, h, ppl, detail_scale) {
             continue;
-        };
+        }
+        let SpotLayout { r, pts, offset, bx: bx0, by: by0, bw, bh, inner, reach, opacity, heal, fill, flat } = laid;
         let Some(&first) = pts.first() else { continue };
         let offset = offset.unwrap_or_else(|| auto_source(img, first, r));
         // alpha of the stroke and source patch in the box
@@ -2078,7 +2108,7 @@ mod tests {
         };
         let on = |process| {
             let mut out = img.clone();
-            apply_skipping(&mut out, std::slice::from_ref(&spot), &frame, frame.px_per_long(200), &[], &[], process);
+            apply_skipping(&mut out, std::slice::from_ref(&spot), &frame, frame.px_per_long(200), 1.0, &[], &[], process);
             out
         };
         let old = on(Process::V11);
@@ -2732,6 +2762,7 @@ mod tests {
             std::slice::from_ref(&spot),
             &frame,
             frame.px_per_long(w),
+            1.0,
             &[],
             &[[0.0, 0.0, w as f32, h as f32]],
             Process::LATEST,

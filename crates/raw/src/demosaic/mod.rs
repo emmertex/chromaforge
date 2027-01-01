@@ -55,6 +55,13 @@ mod xtrans;
 mod xtrans_ri;
 mod xtrans_taps;
 
+/// The pieces of the X-Trans demosaic that `examples/xtrans_bench` fits its filters with, so the trainer and the
+/// demosaic cannot disagree. Not part of the API.
+#[doc(hidden)]
+pub mod xtrans_fit {
+    pub use super::xtrans_ri::{CLASSES, POSITIONS, classify_with, first_pass_green, gaussian_window, positions, strength_coherence};
+}
+
 pub use ahd::{
     AHD_CUBE_ROOT_BIAS, AHD_LAB_A_SCALE, AHD_LAB_B_SCALE, AHD_LAB_CLAMP_MAX, AHD_LAB_EPSILON, AHD_LAB_KAPPA, AHD_LAB_MATRIX, AHD_LAB_OFFSET_DEN,
     AHD_LAB_OFFSET_NUM, AHD_LAB_WHITE_X, AHD_LAB_WHITE_Z, AHD_MARGIN,

@@ -32,6 +32,11 @@ pub fn depth(path: &str) -> usize {
     path.matches('/').count()
 }
 
+/// Is group `path` the group `root` or one inside it? By whole path parts (`Studio2` is not inside `Studio`).
+pub fn in_subtree(path: &str, root: &str) -> bool {
+    path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The sort key of group `path` among its siblings. `user_rank`: the "user's own first" part of
 /// the key (all `false` when that option is off or below the top level).
 pub fn sibling_key(order: &[String], path: &str, user_rank: (bool, bool)) -> (usize, (bool, bool), String) {
@@ -128,7 +133,7 @@ pub fn drop_place<'a>(moved: &str, target: &'a str) -> Option<&'a str> {
     let inside = |outer: Option<&str>, inner: Option<&str>| match (outer, inner) {
         (None, _) => true,
         (Some(_), None) => false,
-        (Some(a), Some(b)) => a == b || b.starts_with(&format!("{a}/")),
+        (Some(a), Some(b)) => in_subtree(b, a),
     };
     let mut t = target;
     for _ in 0..MAX_DEPTH {
@@ -137,7 +142,7 @@ pub fn drop_place<'a>(moved: &str, target: &'a str) -> Option<&'a str> {
         }
         t = parent(t)?;
     }
-    (t != moved && !t.starts_with(&format!("{moved}/"))).then_some(t)
+    (!in_subtree(t, moved)).then_some(t)
 }
 
 /// A short hash of `order` (the lists built from it are rebuilt when it changes).
@@ -196,6 +201,16 @@ mod tests {
         // onto itself or a group inside it
         assert_eq!(drop_place("Studio", "Studio/Enhance AI"), None);
         assert_eq!(drop_place("Studio", "Studio"), None);
+    }
+
+    #[test]
+    fn a_subtree_is_the_group_and_what_is_inside_it_by_whole_parts() {
+        for (path, root) in [("Studio", "Studio"), ("Studio/A", "Studio"), ("Studio/A/B", "Studio/A"), ("", "")] {
+            assert!(in_subtree(path, root), "{path:?} in {root:?}");
+        }
+        for (path, root) in [("Studio2", "Studio"), ("Studio", "Studio/A"), ("Other/Studio", "Studio"), ("Studio", ""), ("", "Studio")] {
+            assert!(!in_subtree(path, root), "{path:?} not in {root:?}");
+        }
     }
 
     #[test]

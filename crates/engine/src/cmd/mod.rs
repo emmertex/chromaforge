@@ -655,19 +655,61 @@ pub(crate) fn name_param(p: &Value, cmd: &str) -> Result<String> {
 }
 
 /// Writes prefs.json after `field` of the session changed, or restores `before` if the write fails: the menu's list is
-/// the list the write was asked to save. One mechanism for user lists in prefs.json (saved ratios, point-curve presets)
-/// so they fail alike.
-///
-/// Limits: `save_prefs` writes the app store, then prefs.json, and says only that something failed; when the first
-/// write landed and the second didn't, the list is restored in memory while shared.json already holds the new one (a
-/// later save overwrites it with the restored list). prefs.json lists not routed through here (filter presets, mask
-/// effects, metadata/export presets, LUT profiles, `library.holdView`) keep a change in memory when the write fails.
+/// the list the write was asked to save. [`save_prefs_or_undo`] for one field.
 pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) -> &mut T, before: T) -> Result<()> {
+    save_prefs_or_undo(s, |s| *field(s) = before)
+}
+
+/// Writes prefs.json after a change to the user's saved lists, or takes the change back (`undo`) if the write fails:
+/// the one way presets, saved ratios, effects, sets and `library.holdView` are saved, so they fail alike.
+///
+/// `save_prefs` writes both the app store and prefs.json and says only that something failed, so one of the two may
+/// have taken the change: after `undo` both are written again with the lists as they were (only what differs from disk
+/// is written to the store; a failure then is logged). Not routed through here: camera-profile management, camera
+/// defaults and the other preferences, the keyword shortcut and picking a keyword set, remembered dialog choices and
+/// naming boxes, which keep a change in memory when the write fails.
+pub(crate) fn save_prefs_or_undo(s: &mut Session, undo: impl FnOnce(&mut Session)) -> Result<()> {
     if let Err(e) = s.save_prefs() {
-        *field(s) = before;
+        undo(s);
+        if let Err(again) = s.save_prefs() {
+            log::error!("prefs: after a failed save, writing the lists back failed too: {again}");
+        }
         return Err(e);
     }
     Ok(())
+}
+
+/// The two numbers of `"16x9"`: split at the first of `separators` (each caller says which it takes), each side trimmed
+/// and parsed. `None` when there is no separator or a side is no number.
+pub(crate) fn parse_pair<T: std::str::FromStr>(s: &str, separators: &[char]) -> Option<(T, T)> {
+    let (a, b) = s.split_once(|c: char| separators.contains(&c))?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+// ---------- what the preset import and export commands share
+
+/// The texts of `p[key]` when it is an array (other entries are skipped); `None` when absent or not an array. For the
+/// commands that take a list leniently; the strict rule is [`str_list_opt`].
+pub(crate) fn lenient_strs(p: &Value, key: &str) -> Option<Vec<String>> {
+    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
+/// The `path` parameter of an export, with `ext` added when it has no extension. `None` when absent, not a text or blank.
+pub(crate) fn export_path(p: &Value, ext: &str) -> Option<std::path::PathBuf> {
+    let mut path = std::path::PathBuf::from(str_param(p, "path").filter(|x| !x.trim().is_empty())?);
+    if path.extension().is_none() {
+        path.set_extension(ext);
+    }
+    Some(path)
+}
+
+/// Write an export to the file the user named: refused where [`Session::check_write_target`] refuses, written durably.
+/// Returns the path as text.
+pub(crate) fn write_export(s: &Session, path: &std::path::Path, bytes: &[u8], cmd: &str) -> Result<String> {
+    let target = path.to_string_lossy().to_string();
+    s.check_write_target(&target).map_err(|e| bad(cmd, e))?;
+    crate::export::write_file_durable(&target, bytes).map_err(crate::EngineError::Other)?;
+    Ok(target)
 }
 
 pub(crate) fn bool_or(p: &Value, key: &str, d: bool) -> bool {
@@ -786,6 +828,32 @@ mod tests {
         let shape = &d.masks.last().unwrap().components[0].shape;
         let lcc_develop::MaskShape::Radial { center, .. } = shape else { panic!("a radial: {shape:?}") };
         assert_eq!((center.x, center.y), (0.2, 0.7), "where it was drawn");
+    }
+
+    /// One splitter for every `WxH` text; each caller's separators stay its own.
+    #[test]
+    fn a_pair_splits_at_the_first_listed_separator_only() {
+        let at = |s: &str| super::parse_pair::<u32>(s, &['x', ':']);
+        assert_eq!(at("16x9"), Some((16, 9)));
+        assert_eq!(at(" 16 : 9 "), Some((16, 9)));
+        for bad in ["16X9", "16×9", "16", "x9", "16x", "16x9x2", "-1x2", ""] {
+            assert_eq!(at(bad), None, "{bad:?}");
+        }
+    }
+
+    /// What every preset export takes as its file: the extension is added only when there is none, a blank or non-text
+    /// `path` is none. A lenient list skips what is no text.
+    #[test]
+    fn preset_commands_read_a_path_and_a_list_one_way() {
+        let at = |p: serde_json::Value| super::export_path(&p, "lcx").map(|p| p.to_string_lossy().to_string());
+        assert_eq!(at(json!({"path": "out"})).as_deref(), Some("out.lcx"));
+        assert_eq!(at(json!({"path": "out.zip"})).as_deref(), Some("out.zip"));
+        for none in [json!({}), json!({"path": "  "}), json!({"path": 3})] {
+            assert_eq!(at(none.clone()), None, "{none}");
+        }
+        assert_eq!(super::lenient_strs(&json!({"ids": ["a", 1, "b"]}), "ids"), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(super::lenient_strs(&json!({"ids": []}), "ids"), Some(Vec::new()));
+        assert_eq!(super::lenient_strs(&json!({"ids": "a"}), "ids"), None);
     }
 
     #[test]

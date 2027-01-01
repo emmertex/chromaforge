@@ -2332,3 +2332,23 @@ fn the_focus_stack_estimate_holds_its_parallel_decodes() {
     let decodes = threads * DECODE_WORKING_BYTES_PER_PIXEL * (6000 * 4000);
     assert!(estimate_merge_working_bytes(&kind, &[photo; 12], Some(PREVIEW_EDGE)).unwrap() >= decodes);
 }
+
+/// A FIFO in place of a frame is refused as unreadable, not waited on.
+#[cfg(unix)]
+#[test]
+fn a_fifo_as_a_pixel_shift_frame_is_refused() {
+    let dir = lcc_testkit::TempDir::new("lc-fifo-frame");
+    let fifo = dir.join("pipe.nef");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    let path = fifo.to_string_lossy().into_owned();
+    let refused = lcc_testkit::within(20, move || {
+        let mut s = Session::new();
+        let id = s.catalog.alloc_photo_id();
+        s.plan_pixel_shift_checked(&[(id, path)]).map(|_| ())
+    })
+    .expect("a FIFO must not be opened");
+    assert!(matches!(refused, Err(crate::merge::PixelShiftRefusal::Unreadable { .. })));
+}

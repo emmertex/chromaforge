@@ -46,11 +46,8 @@ pub(crate) fn hand_over(from: &mut Session, fp: &lcc_peer::Peer, to: &mut Sessio
         let batch: lcc_sync::proto::Batch = serde_json::from_slice(&serde_json::to_vec(&batch).unwrap()).unwrap();
         let mut lt = to.device_sync.lib.take().unwrap();
         super::catalog::scan(to, &mut lt);
-        super::catalog::apply(to, &mut lt, fp, &batch).unwrap();
-        // (as `Job::Apply` does: what the pills and counts show may have changed)
-        if !batch.items.is_empty() {
-            lt.generation = lt.generation.wrapping_add(1);
-        }
+        // (as `Job::Apply` does: on disk before it is confirmed)
+        super::store::receive(to, &mut lt, fp, &batch).unwrap();
         to.device_sync.lib = Some(lt);
         from.device_sync.lib.as_mut().unwrap().replica.confirmed(&tp.device_id, &out);
         if !out.more {
@@ -172,6 +169,17 @@ pub fn thumbnail_only(dir: &std::path::Path, n: usize, size: [usize; 2]) -> (Ses
     let mut photos: Vec<(String, lcc_catalog::PhotoId)> = lib.keys.iter().map(|(k, id)| (k.clone(), *id)).collect();
     photos.sort();
     (b, photos)
+}
+
+/// The original of photo `id` arrives: `from`'s bytes, at the photo's own path.
+pub fn original_arrives(b: &mut Session, id: lcc_catalog::PhotoId, from: &std::path::Path) {
+    let lib = b.device_sync.lib.as_ref().expect("b's replica");
+    let key = lib.ids.get(&id).expect("a synced photo").clone();
+    let Some(lcc_catalog::Source::File { path }) = b.catalog.photo(id).map(|p| p.source.clone()) else { panic!("a file") };
+    std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::copy(from, path).unwrap();
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(b, &h, super::Job::Got { key, depth: lcc_sync::pill::Depth::Full, original: None });
 }
 
 /// The photos waiting for their preview because they were opened, latest first (`Lib::opened`).

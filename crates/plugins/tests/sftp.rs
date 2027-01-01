@@ -3,7 +3,8 @@
 //! logins from the plug-in's secrets, a key file or a saved upload server, one connection reused
 //! for the whole call, streamed transfers into the granted folder, and hostile requests failing
 //! before anything is sent or written. The real connection (russh) is tested in `lcc-webgallery`
-//! (`sftp::tests`) and the engine against an in-process SFTP server.
+//! (`sftp::tests`) and the engine against an in-process SFTP server, where it is held to the same
+//! contract as the fake here (`sftp_contract`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -13,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use lcc_plugins::sftp::{Method, SavedServer, SftpConn, SftpEntry, SftpLogin, SftpOpenError, SftpStat, SftpTarget};
 use lcc_plugins::{Begun, Group, HostApi, Limits, Manager, Permissions, Request};
 use serde_json::{Value, json};
+
+mod sftp_contract;
 
 const ID: &str = "test.sftp";
 
@@ -180,8 +183,8 @@ impl SftpConn for Conn {
                 .map(|(f, d)| SftpEntry { name: name(f), stat: SftpStat { dir: false, size: d.len() as u64, mtime: Some(2) } }),
         );
         out.extend(r.extra_names.iter().map(|n| SftpEntry { name: n.clone(), stat: SftpStat { dir: false, size: 0, mtime: None } }));
-        out.sort_by(|a, b| a.name.cmp(&b.name));
         out.truncate(max);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
@@ -1022,21 +1025,26 @@ fn an_upload_that_took_fewer_bytes_than_the_file_had_says_so() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A file that grew after it was opened is cut at the size it had: the server gets no more than that.
+/// A file that grew after it was opened is not sent cut at the size it had: the upload fails, and
+/// what was at the name on the server stays.
 #[test]
-fn an_upload_of_a_growing_file_sends_the_size_it_had_when_opened() {
+fn an_upload_of_a_growing_file_fails_and_replaces_nothing() {
     let root = folder("upgrow");
     std::fs::write(root.join("p.jpg"), b"0123456789abcdef").unwrap();
     let mut host = Fake::new();
-    host.remote.lock().unwrap().grows = Some(root.join("p.jpg"));
+    {
+        let mut remote = host.remote.lock().unwrap();
+        remote.grows = Some(root.join("p.jpg"));
+        remote.files.insert("/p.jpg".into(), b"the good copy".to_vec());
+    }
     let r = run(
         &root,
         trusting(&root),
-        &[json!({"method": "sftp.upload", "params": {"server": server(), "from": at(&root, "p.jpg"), "to": "/p.jpg"}})],
+        &[json!({"method": "sftp.upload", "params": {"server": server(), "from": at(&root, "p.jpg"), "to": "/p.jpg", "overwrite": true}})],
         &mut host,
     );
-    assert_eq!(r[0], json!({"ok": {"size": 16}}), "{r:?}");
-    assert_eq!(host.remote.lock().unwrap().files.get("/p.jpg").map(Vec::as_slice), Some(&b"0123456789abcdef"[..]));
+    assert!(err(&r[0]).contains("changed while it was sent; nothing on the server was replaced"), "{r:?}");
+    assert_eq!(host.remote.lock().unwrap().files.get("/p.jpg").map(Vec::as_slice), Some(&b"the good copy"[..]));
     assert!(std::fs::metadata(root.join("p.jpg")).unwrap().len() > 16, "it did grow");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1251,7 +1259,7 @@ fn in_a_job_a_transfer_reports_its_bytes_and_a_cancel_stops_it() {
     std::fs::remove_file(root.join("got.jpg")).unwrap();
     host.remote.lock().unwrap().files.remove("/up.jpg");
 
-    // cancelled as soon as it reports: both calls fail "cancelled" and leave nothing
+    // cancelled as soon as it reports: the transfer in flight fails "cancelled" and nothing is left
     let rep = Rec { cancel: true, ..Rec::default() };
     host.remote.lock().unwrap().slow = std::time::Duration::ZERO;
     let mut call = begin(&mut m, &mut host);
@@ -1301,43 +1309,18 @@ fn outside_a_job_a_transfer_stops_with_the_calls_budget_or_when_the_app_stops_it
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// What every [`SftpConn`] does (the trait's documentation, as checks). Only the fake of these tests
-/// is held to it: the real connections need a server and have no run of these checks.
-fn conn_contract(conn: &mut dyn SftpConn, dir: &str) {
-    let p = |name: &str| format!("{dir}/{name}");
-    assert_eq!(conn.stat(&p("missing")).unwrap(), None, "a path with nothing at it is not an error");
-    conn.mkdir(&p("sub")).unwrap();
-    assert!(conn.mkdir(&p("sub")).is_err(), "making a folder that is there fails");
-    assert_eq!(conn.stat(&p("sub")).unwrap().map(|s| s.dir), Some(true));
-    let mut sent = |n: &str, data: &[u8], overwrite: bool| conn.upload(&mut std::io::Cursor::new(data.to_vec()), &p(n), overwrite, &mut |_| true);
-    assert_eq!(sent("b.txt", b"bb", false), Ok(2), "an upload answers the bytes it sent");
-    assert!(sent("b.txt", b"x", false).is_err(), "nothing at the name is replaced without `overwrite`");
-    assert_eq!(sent("b.txt", b"bbb", true), Ok(3));
-    assert_eq!(sent("a.txt", b"a", false), Ok(1));
-    assert_eq!(sent("c.txt", b"c", false), Ok(1));
-    assert_eq!(conn.stat(&p("b.txt")).unwrap().map(|s| (s.dir, s.size)), Some((false, 3)));
-    let names = |conn: &mut dyn SftpConn, max: usize| conn.list(dir, max).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
-    assert_eq!(names(conn, 100), ["a.txt", "b.txt", "c.txt", "sub"], "sorted by name");
-    let cut = names(conn, 2);
-    assert_eq!(cut.len(), 2, "at most `max`");
-    assert!(cut.windows(2).all(|w| w[0] <= w[1]), "what is kept is sorted: {cut:?}");
-    assert!(conn.list(&p("missing"), 10).is_err(), "a folder that isn't there");
-    assert!(conn.rename(&p("a.txt"), &p("b.txt"), false).is_err(), "a rename onto a file fails without `replace`");
-    conn.rename(&p("a.txt"), &p("b.txt"), true).unwrap();
-    assert_eq!(conn.stat(&p("a.txt")).unwrap(), None);
-    let mut got = Vec::new();
-    assert_eq!(conn.download(&p("b.txt"), &mut got, &mut |_| true), Ok(1), "a download answers the bytes it got");
-    assert_eq!(got, b"a");
-    assert!(conn.upload(&mut std::io::Cursor::new(b"zz".to_vec()), &p("z.txt"), false, &mut |_| false).is_err(), "a tick that says stop stops it");
-    assert_eq!(conn.stat(&p("z.txt")).unwrap(), None, "and leaves nothing");
-    conn.remove(&p("b.txt"), false).unwrap();
-    conn.remove(&p("sub"), true).unwrap();
-    assert!(conn.remove(&p("sub"), true).is_err(), "removing what isn't there fails");
-}
-
 #[test]
 fn the_fake_connection_keeps_the_contract_of_the_trait() {
     let mut conn = Conn(Arc::default());
     conn.0.lock().unwrap().dirs.insert("/work".into());
-    conn_contract(&mut conn, "/work");
+    sftp_contract::conn_contract(&mut conn, "/work");
+    // a long folder is cut in the server's order (here folders first), then sorted: as the real one
+    let mut conn = Conn(Arc::default());
+    {
+        let mut r = conn.0.lock().unwrap();
+        r.dirs.extend(["/work".into(), "/work/z".into()]);
+        r.files.extend([("/work/a.txt".into(), Vec::new()), ("/work/b.txt".into(), Vec::new())]);
+    }
+    let names: Vec<String> = conn.list("/work", 2).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["a.txt", "z"]);
 }

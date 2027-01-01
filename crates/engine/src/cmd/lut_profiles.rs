@@ -198,8 +198,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.import";
-    let paths: Vec<String> =
-        p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let paths = super::lenient_strs(p, "paths").unwrap_or_default();
     if paths.is_empty() {
         return Err(bad(C, "no paths"));
     }
@@ -208,7 +207,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
     }
     let (files, mut failed) = cube_files(&paths);
+    let before = s.lut_profiles.clone();
     let mut imported = Vec::new();
+    // what this import adds outside the list, taken away again if the list can't be saved
+    let (mut added, mut new_files) = (Vec::new(), Vec::new());
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
@@ -234,6 +236,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let file = match &dir {
             Some(d) => {
                 let f = d.join(format!("{}.cube", id.trim_start_matches("lut:")));
+                if f.symlink_metadata().is_err() {
+                    new_files.push(f.clone());
+                }
                 // replaced, never written through a link at the name (issue #2122)
                 lcc_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| bad(C, format!("{}: {e}", f.display())))?;
                 f.to_string_lossy().to_string()
@@ -243,10 +248,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             None => String::new(),
         };
         lcc_pipeline::lut::register(&id, lut);
+        added.push(id.clone());
         s.lut_profiles.push(LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file });
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.lut_profiles, before).inspect_err(|_| forget_unsaved(&added, &new_files))?;
     // presets that name these profiles use them now
     crate::profile_refs::refresh(s);
     // the user's own DNG camera profiles (.dcp) among the paths go to the camera-profile library
@@ -265,6 +271,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"imported": imported, "camera": camera, "failed": failed}))
 }
 
+/// Unregisters the profiles `ids` and removes the copies made for them: the list that names them couldn't be saved.
+fn forget_unsaved(ids: &[String], files: &[std::path::PathBuf]) {
+    ids.iter().for_each(|id| lcc_pipeline::lut::unregister(id));
+    for f in files {
+        if let Err(e) = std::fs::remove_file(f) {
+            log::warn!("profiles: {}: {e}", f.display());
+        }
+    }
+}
+
 /// Add one generated `.cube` look as an imported profile in `group`, named `name` (a fresh `lut:` id),
 /// saved with the library like an imported file. Returns its id.
 pub(crate) fn add_generated(s: &mut Session, cmd: &str, name: &str, group: &str, text: &str) -> Result<String> {
@@ -276,18 +292,24 @@ pub(crate) fn add_generated(s: &mut Session, cmd: &str, name: &str, group: &str,
         id = format!("lut:{slug}-{n}");
         n = n.saturating_add(1);
     }
+    let mut new_file = None;
     let file = match profiles_dir(s) {
         Some(d) => {
             std::fs::create_dir_all(&d).map_err(|e| bad(cmd, format!("{}: {e}", d.display())))?;
             let f = d.join(format!("{}.cube", id.trim_start_matches("lut:")));
+            if f.symlink_metadata().is_err() {
+                new_file = Some(f.clone());
+            }
             lcc_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| bad(cmd, format!("{}: {e}", f.display())))?;
             f.to_string_lossy().to_string()
         }
         None => String::new(),
     };
     lcc_pipeline::lut::register(&id, lut);
+    let before = s.lut_profiles.clone();
     s.lut_profiles.push(LutProfile { id: id.clone(), name: name.to_string(), group: group.to_string(), file });
-    s.save_prefs()?;
+    super::save_prefs_or_restore(s, |s| &mut s.lut_profiles, before)
+        .inspect_err(|_| forget_unsaved(std::slice::from_ref(&id), new_file.as_slice()))?;
     crate::profile_refs::refresh(s);
     Ok(id)
 }
@@ -308,7 +330,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else {
                 return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
             };
+            let before = s.lut_profiles.clone();
             let gone = s.lut_profiles.remove(i);
+            // saved first: a profile the list still holds on disk keeps its file
+            super::save_prefs_or_restore(s, |s| &mut s.lut_profiles, before)?;
             // only the library's own copy, and only when no other profile is read from it
             if let Some(dir) = profiles_dir(s)
                 && let Some(f) = own_copy(&dir, &gone)
@@ -318,7 +343,6 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             lcc_pipeline::lut::unregister(&id);
             s.lut_profiles_unloaded.retain(|u| u.id != id);
-            s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))
         }),

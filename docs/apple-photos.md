@@ -13,7 +13,8 @@ Exported files can be added to Apple Photos, optionally into a top-level album (
 
 ## Execution & Concurrency
 
-- **Job states:** `{job, running, requested, album}` + `{imported, ids, warning?}` | `{error}` | `{skipped, cancelled?}` (`exporting: true` while writing).
+- **Job states:** `{job, running, requested, album}` + `{imported, ids, warning?}` | `{error, imported?, ids?, filesSent?}` | `{skipped, cancelled?}` (`exporting: true` while writing).
+- **Partial failure:** with more than 200 files, a failure of a later batch gives `error` with `imported` and `ids` (what the finished batches added) and `filesSent` (the files in those batches, in request order). Photos may also have some or all of the batch that failed: check there before adding those again.
 - **Desktop:** Never blocks UI thread (`wait: true` refused). Returns `{running: true}` immediately; shows toast on completion.
 - **Headless (CLI/MCP/snapshot):** Waits by default (`wait: false` returns running job, but process exit still waits for active imports up to 3 h 1 m total).
 - **Single-import lock:** Only one import runs or is reserved by an export at a time; concurrent requests fail immediately with the blocking job id.

@@ -25,3 +25,4 @@ mod sparse_common;
 mod sparse_corpus;
 mod sparse_synthetic;
 mod vendor_robust;
+mod xtrans_trainer;

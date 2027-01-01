@@ -36,7 +36,7 @@
       "name": "Actions", "file": "src/edit_in.rs", "function": "actions_window", "kind": "exception", "id": ["actions-panel"], "content": "palette", "at": "the top left, beside other palettes", "resizable": "both", "opens": "360",
       "reason": "a recording is made of the keys and clicks on the photos, so they must reach them while it is open"
     },
-    { "name": "Import Warnings", "file": "src/import_report.rs", "function": "show", "kind": "modal", "id": ["import-warnings"], "content": "content", "width": 560 },
+    { "name": "Import Report", "file": "src/import_report.rs", "function": "show", "kind": "modal", "id": ["import-warnings"], "content": "content", "width": 560 },
     {
       "name": "Edit Location", "file": "src/map/view.rs", "function": "location_editor", "kind": "exception", "id": ["map-location-editor"], "content": "palette", "at": "the map's top left", "width": 300, "resizable": "no", "scrolls": false,
       "reason": "the location's circle and its handles are dragged on the map while it is open, as Lightroom Classic's Edit Location allows"

@@ -9,6 +9,7 @@
 //!   xtrans_ri.rs` runs, written out by [`write_rust`].
 
 use super::proto::{self, M};
+use lcc_raw::demosaic::xtrans_fit::{CLASSES, POSITIONS, classify_with, gaussian_window, positions, strength_coherence};
 use lcc_raw::{Cfa, Rgb32f};
 use rayon::prelude::*;
 use std::fmt::Write as _;
@@ -23,8 +24,8 @@ pub enum Classifier {
         split: f32,
     },
     /// Structure tensor of a first-pass green (`proto::green_dir`, or the 3×3 mean of the green samples when
-    /// `cheap`) over a 5×5 Gaussian window, classified by [`classify`] (72 classes). Thresholds of NaN are set
-    /// from training quantiles.
+    /// `cheap`) over a 5×5 Gaussian window, classified by the demosaic's [`classify_with`] (72 classes). Thresholds
+    /// of NaN are set from training quantiles.
     Tensor {
         s: [f32; 2],
         k: [f32; 2],
@@ -37,7 +38,7 @@ impl Classifier {
         match self {
             Classifier::None => 1,
             Classifier::Dir4 { .. } => 9,
-            Classifier::Tensor { .. } => 72,
+            Classifier::Tensor { .. } => CLASSES,
         }
     }
 
@@ -47,7 +48,7 @@ impl Classifier {
             Classifier::None => vec![0; m.w * m.h],
             Classifier::Dir4 { split } => proto::par_plane(m.w, m.h, |x, y| dir4(m, x, y, split) as f32).into_iter().map(|v| v as u16).collect(),
             Classifier::Tensor { s, k, cheap } => {
-                tensor_features(m, cheap).into_iter().map(|[a, b, c, mean]| classify(a, b, c, mean, s, k) as u16).collect()
+                tensor_features(m, cheap).into_iter().map(|[a, b, c, mean]| classify_with(a, b, c, mean, s, k) as u16).collect()
             }
         }
     }
@@ -90,42 +91,6 @@ fn dir4(m: &M, x: usize, y: usize, split: f32) -> usize {
     }
 }
 
-/// Relative strength `√λ₁ / (mean + 0.02)` and coherence `(√λ₁ − √λ₂) / (√λ₁ + √λ₂)` of the tensor
-/// `[[a, c], [c, b]]`. Must match `crates/raw/src/demosaic/xtrans_ri.rs`.
-fn strength_coherence(a: f32, b: f32, c: f32, mean: f32) -> (f32, f32) {
-    let half = 0.5 * (a - b);
-    let root = (half * half + c * c).sqrt();
-    let l1 = 0.5 * (a + b) + root;
-    let l2 = (0.5 * (a + b) - root).max(0.0);
-    let (s1, s2) = (l1.max(0.0).sqrt(), l2.sqrt());
-    (s1 / (mean.max(0.0) + 0.02), (s1 - s2) / (s1 + s2 + 1e-9))
-}
-
-/// The class (`0..72`) of a pixel: gradient angle (8 bins of π / 8: the octant of the doubled angle) × strength
-/// (split at `s`) × coherence (split at `k`). Must match `classify` in `crates/raw/src/demosaic/xtrans_ri.rs`.
-pub fn classify(a: f32, b: f32, c: f32, mean: f32, s: [f32; 2], k: [f32; 2]) -> usize {
-    let (u, v) = (a - b, 2.0 * c);
-    let octant = if v >= 0.0 {
-        if u >= 0.0 {
-            usize::from(v > u)
-        } else if v >= -u {
-            2
-        } else {
-            3
-        }
-    } else if u < 0.0 {
-        if -u >= -v { 4 } else { 5 }
-    } else if -v >= u {
-        6
-    } else {
-        7
-    };
-    let (strength, coherence) = strength_coherence(a, b, c, mean);
-    let sb = usize::from(strength >= s[0]) + usize::from(strength >= s[1]);
-    let kb = usize::from(coherence >= k[0]) + usize::from(coherence >= k[1]);
-    (octant * 3 + sb) * 3 + kb
-}
-
 /// Per pixel: the structure tensor `(a, b, c)` of a first-pass green and the green's mean, over a 5×5 Gaussian
 /// window (σ = 1.2).
 pub fn tensor_features(m: &M, cheap: bool) -> Vec<[f32; 4]> {
@@ -141,7 +106,7 @@ pub fn tensor_features(m: &M, cheap: bool) -> Vec<[f32; 4]> {
             [gx * gx, gy * gy, gx * gy]
         })
         .collect();
-    let wts: Vec<f32> = (-2..=2).map(|d: i32| (-(d * d) as f32 / (2.0 * 1.44)).exp()).collect();
+    let wts = gaussian_window();
     (0..w * h)
         .into_par_iter()
         .map(|i| {
@@ -205,29 +170,11 @@ pub enum Slots {
     Positions,
 }
 
-/// The canonical X-Trans pattern's red/blue positions up to its (3, 3) shift: per phase, the position or None for
-/// green. Must match `Pattern::canonical` in `crates/raw/src/demosaic/xtrans_ri.rs`.
-pub fn positions() -> [Option<u8>; 36] {
-    let canon = Cfa::xtrans();
-    let mut slot = [None; 36];
-    let mut next = 0u8;
-    for i in 0..36 {
-        if canon.color_at(i % 6, i / 6) == 1 || slot[i].is_some() {
-            continue;
-        }
-        let twin = ((i / 6 + 3) % 6) * 6 + (i % 6 + 3) % 6;
-        slot[i] = Some(next);
-        slot[twin] = Some(next);
-        next += 1;
-    }
-    slot
-}
-
 impl Slots {
     fn count(self) -> usize {
         match self {
             Slots::Phase => 36,
-            Slots::Positions => 8,
+            Slots::Positions => POSITIONS,
         }
     }
     /// The slot of pixel (x, y) of the canonical pattern; None for a pixel the set doesn't filter.

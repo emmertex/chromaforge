@@ -265,13 +265,7 @@ fn ratio_param(p: &Value, c: &str) -> Result<[f64; 2]> {
             (Some(w), Some(h)) => (w, h),
             _ => return Err(bad(c, "use [w, h] with two numbers")),
         },
-        Some(Value::String(s)) => {
-            let (w, h) = s.split_once(['x', 'X', ':']).ok_or_else(|| bad(c, "use [w, h] or \"WxH\""))?;
-            match (w.trim().parse::<f64>(), h.trim().parse::<f64>()) {
-                (Ok(w), Ok(h)) => (w, h),
-                _ => return Err(bad(c, "use [w, h] or \"WxH\"")),
-            }
-        }
+        Some(Value::String(s)) => super::parse_pair::<f64>(s, &['x', 'X', ':']).ok_or_else(|| bad(c, "use [w, h] or \"WxH\""))?,
         Some(_) => return Err(bad(c, "use [w, h] or \"WxH\"")),
         None => return Err(bad(c, "missing `aspect`")),
     };
