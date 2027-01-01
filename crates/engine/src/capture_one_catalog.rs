@@ -1615,7 +1615,8 @@ mod tests {
             id: "user.punch".into(),
             name: "punch".into(),
             group: "User".into(),
-            settings: json!({"light": {"shadows": 40.0}}),
+            // (Contrast is one the importer never writes: with it in the preset, the photo is never the preset's look itself)
+            settings: json!({"light": {"shadows": 40.0, "contrast": 10.0}}),
             favorite: false,
             builtin: false,
         });
